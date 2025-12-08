@@ -17,7 +17,7 @@ from .vnet_utils import generate_dut_config_files, safe_open_template, \
 
 from tests.common.flow_counter.flow_counter_utils \
     import RouteFlowCounterTestContext, is_route_flow_counter_supported  # noqa: F401
-from tests.common.arp_utils import set_up, tear_down, testWrArp as run_wr_arp
+from tests.common.arp_utils import set_up, tear_down, wrArp as run_wr_arp
 from tests.common.config_reload import config_reload
 
 logger = logging.getLogger(__name__)
