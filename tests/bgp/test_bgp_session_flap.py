@@ -283,6 +283,7 @@ def pre_flap_stats(duthosts):
 
 @pytest.fixture(scope='module')
 def setup(
+    frr_config_mode,
     tbinfo,
     nbrhosts,
     duthosts,

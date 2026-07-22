@@ -128,7 +128,7 @@ def verify_port_accessibility_fpmsyncd(duthost, asic=None):
     pytest_assert("fpmsyncd" in output and "zebra" in output, "Connection issue detected")
 
 
-def test_zebra_uid(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
+def test_zebra_uid(frr_config_mode, duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     uid_command = "ps -ef | grep /usr/lib/frr/zebra | grep -v grep | awk '{print $1}'"
     uid_output = duthost.shell(uid_command)["stdout"].strip()
@@ -140,7 +140,7 @@ def test_zebra_uid(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
 
 
 def test_daemon_tcp_port_access_restrictions(
-    duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index
+    frr_config_mode, duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index
 ):
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     asic = duthost.asic_instance(enum_rand_one_frontend_asic_index)
@@ -152,7 +152,7 @@ def test_daemon_tcp_port_access_restrictions(
 
 
 def test_iptables_rule_persistence(
-    duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index
+    frr_config_mode, duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index
 ):
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     asic = duthost.asic_instance(enum_rand_one_frontend_asic_index)
@@ -165,7 +165,7 @@ def test_iptables_rule_persistence(
 
 
 def test_add_remove_stress(
-    duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index,
+    frr_config_mode, duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index,
     restart_caclmgrd_after_stress_test
 ):
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
