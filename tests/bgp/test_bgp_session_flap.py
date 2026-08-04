@@ -36,7 +36,10 @@ FLAP_COMPLETION_TIMEOUT = 120
 KILL_BGPD_TRIES = 3
 KILL_BGPD_RETRY_DELAY = 5
 
-pytestmark = [pytest.mark.topology('t1', 't2', 'lrh', 'urh', 'm1', 'lt2', 'ft2', 'c0', 'lma', 'uma')]
+pytestmark = [
+    pytest.mark.frr_generic,
+    pytest.mark.topology('t1', 't2', 'lrh', 'urh', 'm1', 'lt2', 'ft2', 'c0', 'lma', 'uma')
+]
 
 
 def get_bgp_session_states(duthost, asic_index):
