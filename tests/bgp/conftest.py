@@ -30,6 +30,7 @@ from tests.common import constants
 from tests.common.devices.eos import EosHost
 from tests.common.devices.sonic import SonicHost
 from tests.common.devices.csonic import CsonicHost
+from tests.common.helpers.bgp import flatten_bgp_neighbors
 
 
 # Every BGP test runs in BOTH FRR config-programming modes by default.
@@ -78,7 +79,10 @@ def setup_bgp_graceful_restart(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo
     duthost = duthosts[rand_one_dut_hostname]
 
     config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
-    bgp_neighbors = config_facts.get('BGP_NEIGHBOR', {})
+    # frrcfgd keys BGP_NEIGHBOR by VRF, so a bare read yields VRF names instead of
+    # neighbor IPs and check_bgp_session_state() below would wait for a peer literally
+    # named 'default' and never see it come up.
+    bgp_neighbors = flatten_bgp_neighbors(config_facts.get('BGP_NEIGHBOR', {}))
 
     gr_neighbors = {}
     for name, neighbor in nbrhosts.items():
