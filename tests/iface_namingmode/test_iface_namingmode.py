@@ -1,3 +1,4 @@
+import ast
 import logging
 import pytest
 import re
@@ -1142,6 +1143,128 @@ class TestShowVlan():
         ).format(v_intf, show_vlan)
 
 
+# CMIS host-side electrical interface identifiers (application_advertisement's
+# host_electrical_interface_id) that indicate 40G/100G host-side support, per
+# https://github.com/sonic-net/sonic-mgmt/issues/27568. Only the canonical
+# families named in that issue are recognized; matching is done against the
+# uppercased identifier so e.g. "40GBASE-CR4" matches the "40GBASE" token.
+CMIS_HOST_INTERFACE_SPEED_TOKENS = {
+    '40000': ('XLAUI', 'XLPPI', '40GBASE'),
+    '100000': ('CAUI-4', '100GAUI', '100GBASE'),
+}
+
+
+def parse_port_lane_count(lanes):
+    """
+    Count the lanes in a CONFIG_DB PORT|<interface> 'lanes' value, a
+    comma-separated list of lane ids such as "0,1,2,3".
+
+    Returns None (lane count unknown) for an empty, non-string or malformed
+    value (blank or non-numeric entries, duplicate lane ids).
+    """
+    if not isinstance(lanes, str):
+        return None
+    entries = [entry.strip() for entry in lanes.split(',')]
+    if not all(re.fullmatch(r'[0-9]+', entry) for entry in entries):
+        return None
+    if len(set(entries)) != len(entries):
+        return None
+    return len(entries)
+
+
+def get_port_lane_count(duthost, asic_index, interface):
+    """
+    Read CONFIG_DB PORT|<interface> lanes and return the number of configured
+    lanes, or None when the field is absent or malformed.
+    """
+    db_cmd = 'sudo {} CONFIG_DB HGET "PORT|{}" lanes'\
+        .format(duthost.asic_instance(asic_index).sonic_db_cli, interface)
+    result = duthost.shell(db_cmd, module_ignore_errors=True)
+    return parse_port_lane_count(result.get('stdout', '').strip())
+
+
+def parse_cmis_advertised_speeds(application_advertisement, port_lane_count=None):
+    """
+    Parse a STATE_DB application_advertisement dict into SONiC speed strings
+    ('40000'/'100000'), inspecting only host_electrical_interface_id and
+    host_lane_count per #27568.
+
+    Returns None if the schema can't be understood (not a dict, or no entry
+    has a usable host_electrical_interface_id) so callers preserve old
+    behavior. Otherwise returns (confirmed, undecided), two sets of speeds:
+
+    confirmed -- speeds with an application whose own
+        host_electrical_interface_id matches the speed's family and, when
+        port_lane_count is known, whose own host_lane_count is valid and equal
+        to port_lane_count (e.g. a 100GAUI-2 application does not make a
+        4-lane port 100G capable). When port_lane_count is None the lane
+        count can't be checked and the speed family alone confirms.
+    undecided -- speeds, not already confirmed, with an application of the
+        matching family whose host_lane_count is missing, zero or malformed
+        while port_lane_count is known: support for that speed can't be
+        determined from the advertisement.
+
+    A speed in neither set was definitively rejected: no application matches
+    its family, or those that do have a different lane count.
+    """
+    if not isinstance(application_advertisement, dict):
+        return None
+    confirmed = set()
+    undecided = set()
+    usable = False
+    for app in application_advertisement.values():
+        if not isinstance(app, dict):
+            continue
+        host_if = str(app.get('host_electrical_interface_id') or '').upper()
+        if not host_if:
+            continue
+        usable = True
+        lanes_known = True
+        if port_lane_count is not None:
+            try:
+                host_lane_count = int(str(app.get('host_lane_count')).strip())
+            except ValueError:
+                host_lane_count = 0
+            if host_lane_count <= 0:
+                lanes_known = False
+            elif host_lane_count != port_lane_count:
+                continue
+        for speed, tokens in CMIS_HOST_INTERFACE_SPEED_TOKENS.items():
+            if host_if.startswith(tokens):
+                (confirmed if lanes_known else undecided).add(speed)
+    if not usable:
+        return None
+    return confirmed, undecided - confirmed
+
+
+def get_cmis_advertised_speeds(duthost, asic_index, interface):
+    """
+    Read and parse STATE_DB TRANSCEIVER_INFO|<interface> application_advertisement
+    for the transceiver currently inserted in `interface`, matching each
+    application against the port's configured lane count (CONFIG_DB
+    PORT|<interface> lanes).
+
+    Returns the (confirmed, undecided) speed sets from
+    parse_cmis_advertised_speeds(), or None when the field is absent, empty,
+    or cannot be parsed -- callers should preserve pre-#27568 behavior (i.e.
+    not skip on account of this check) when None is returned. If the port's
+    lane count is unavailable, applications are matched on speed family only.
+    """
+    db_cmd = 'sudo {} STATE_DB HGET "TRANSCEIVER_INFO|{}" application_advertisement'\
+        .format(duthost.asic_instance(asic_index).sonic_db_cli, interface)
+    result = duthost.shell(db_cmd, module_ignore_errors=True)
+    raw = result.get('stdout', '').strip()
+    if not raw:
+        return None
+    try:
+        application_advertisement = ast.literal_eval(raw)
+    except (SyntaxError, ValueError):
+        logger.warning('Could not parse application_advertisement for %s: %s', interface, raw)
+        return None
+    port_lane_count = get_port_lane_count(duthost, asic_index, interface)
+    return parse_cmis_advertised_speeds(application_advertisement, port_lane_count)
+
+
 # Tests to be run in t1 topology
 @pytest.mark.topology('t1', 'lt2', 'ft2')
 class TestConfigInterface():
@@ -1430,6 +1553,22 @@ class TestConfigInterface():
             pytest.skip(f"Supported speeds for {interface} are None on fanout")
         if (native_speed not in supported_speeds_fanout or target_speed not in supported_speeds_fanout):
             pytest.skip(f"Native speed {native_speed} or target speed {target_speed} is not supported on fanout")
+
+        # The DUT/fanout supported_speeds checks above only reflect NPU and fanout
+        # port capability -- they don't account for the inserted CMIS transceiver,
+        # which may not advertise a host-side application for target_speed (see
+        # https://github.com/sonic-net/sonic-mgmt/issues/27568). If the advertisement
+        # is unavailable or unparsable, cmis_support is None and behavior is
+        # unchanged; otherwise skip only when target_speed is neither confirmed nor
+        # undecidable (e.g. a matching application with no host_lane_count).
+        cmis_support = get_cmis_advertised_speeds(duthost, asic_index, interface)
+        if cmis_support is not None:
+            cmis_confirmed_speeds, cmis_undecided_speeds = cmis_support
+            if target_speed not in cmis_confirmed_speeds and target_speed not in cmis_undecided_speeds:
+                pytest.skip(
+                    "Transceiver on {} does not advertise a CMIS host application for target speed {} "
+                    "(advertised: {})".format(interface, target_speed, sorted(cmis_confirmed_speeds))
+                )
 
         def _set_speed(speed):
             # Configure speed on the DUT and Fanout
