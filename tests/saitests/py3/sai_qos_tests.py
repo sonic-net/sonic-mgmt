@@ -3282,7 +3282,7 @@ class PFCXonTest(sai_base_test.ThriftInterfaceDataPlane):
                 pkts_num_leak_out = 0
 
             if hwsku in ('DellEMC-Z9332f-M-O16C64', 'DellEMC-Z9332f-O32') or 'Arista-7060X6' in hwsku \
-                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku:
+                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku or 'M2-W6950' in hwsku:
                 send_packet(
                     self, src_port_id, pkt,
                     (pkts_num_egr_mem + pkts_num_leak_out + pkts_num_trig_pfc -
@@ -3325,7 +3325,7 @@ class PFCXonTest(sai_base_test.ThriftInterfaceDataPlane):
                 self.dst_client, asic_type, port_list['dst'][dst_port_2_id]
             )
             if hwsku in ('DellEMC-Z9332f-M-O16C64', 'DellEMC-Z9332f-O32') or 'Arista-7060X6' in hwsku \
-                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku:
+                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku or 'M2-W6950' in hwsku:
                 send_packet(
                     self, src_port_id, pkt2,
                     (pkts_num_egr_mem + pkts_num_leak_out + pkts_num_dismiss_pfc +
@@ -3377,7 +3377,7 @@ class PFCXonTest(sai_base_test.ThriftInterfaceDataPlane):
             xmit_3_counters_base, _ = sai_thrift_read_port_counters(
                 self.dst_client, asic_type, port_list['dst'][dst_port_3_id])
             if hwsku in ('DellEMC-Z9332f-M-O16C64', 'DellEMC-Z9332f-O32') or 'Arista-7060X6' in hwsku \
-                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku:
+                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku or 'M2-W6950' in hwsku:
                 send_packet(self, src_port_id, pkt3,
                             pkts_num_egr_mem + pkts_num_leak_out + 1)
             elif 'cisco-8000' in asic_type:
@@ -5243,7 +5243,7 @@ class LossyQueueTest(sai_base_test.ThriftInterfaceDataPlane):
 
             # send packets short of triggering egress drop
             if hwsku in ('DellEMC-Z9332f-M-O16C64', 'DellEMC-Z9332f-O32') or 'Arista-7060X6' in hwsku \
-                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku:
+                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku or 'M2-W6950' in hwsku:
                 # send packets short of triggering egress drop
                 send_packet(self, src_port_id, pkt, pkts_num_egr_mem +
                             pkts_num_leak_out + pkts_num_trig_egr_drp - 1 - margin)
@@ -6101,7 +6101,7 @@ class PGHeadroomWatermarkTest(sai_base_test.ThriftInterfaceDataPlane):
 
             # send packets to trigger pfc but not trek into headroom
             if hwsku in ('DellEMC-Z9332f-M-O16C64', 'DellEMC-Z9332f-O32') or 'Arista-7060X6' in hwsku \
-                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku:
+                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku or 'M2-W6950' in hwsku:
                 send_packet(self, src_port_id, pkt, (pkts_num_egr_mem +
                                                      pkts_num_leak_out + pkts_num_trig_pfc) // cell_occupancy - margin)
             elif 'cisco-8000' in asic_type:
@@ -6514,7 +6514,7 @@ class QSharedWatermarkTest(sai_base_test.ThriftInterfaceDataPlane):
             # TH2 uses scheduler-based TX enable, this does not require sending packets
             # to leak out
             if hwsku in ('DellEMC-Z9332f-O32', 'DellEMC-Z9332f-M-O16C64') or 'Arista-7060X6' in hwsku \
-                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku:
+                    or 'Nokia-IXR7220-H6' in hwsku or 'M2-W6940' in hwsku or 'M2-W6950' in hwsku:
                 que_min_pkts_num = pkts_num_egr_mem + pkts_num_leak_out + pkts_num_fill_min
                 send_packet(self, src_port_id, pkt, que_min_pkts_num)
             elif platform_asic and platform_asic == "broadcom":
@@ -6564,7 +6564,7 @@ class QSharedWatermarkTest(sai_base_test.ThriftInterfaceDataPlane):
                 assert start_wm > 0, \
                     "{} probe packets did not reach queue {}; the egress path is deeper".format(
                         egr_mem_probe, queue)
-            elif 'Arista-7060X6' in hwsku or 'M2-W6940' in hwsku:
+            elif 'Arista-7060X6' in hwsku or 'M2-W6940' in hwsku or 'M2-W6950' in hwsku:
                 assert (q_wm_res[queue] <= (margin + 1) * cell_size)
             elif pkts_num_fill_min:
                 assert (q_wm_res[queue] == 0)
