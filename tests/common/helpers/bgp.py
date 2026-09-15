@@ -210,6 +210,17 @@ def run_bgp_facts(duthost, enum_asic_index):
         )
 
 
+def get_exabgp_url(host, port):
+    """Build an ExaBGP HTTP API URL, bracketing IPv6 literals per RFC 3986."""
+    try:
+        is_ipv6 = ipaddress.ip_address(host).version == 6
+    except ValueError:
+        is_ipv6 = False
+    if is_ipv6:
+        return "http://[{}]:{}".format(host, port)
+    return "http://{}:{}".format(host, port)
+
+
 class BGPNeighbor(object):
 
     def __init__(self, duthost, ptfhost, name,
