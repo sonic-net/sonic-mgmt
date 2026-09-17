@@ -6,7 +6,7 @@ from tests.common.fixtures.conn_graph_facts import conn_graph_facts, fanout_grap
 from tests.common.snappi_tests.snappi_fixtures import snappi_api_serv_ip, snappi_api_serv_port, \
     snappi_api, snappi_multi_base_config, cleanup_config, get_snappi_ports_for_rdma, \
     get_snappi_ports, get_snappi_ports_multi_dut, clear_fabric_counters, check_fabric_counters, \
-    get_snappi_ports_single_dut, tgen_port_info, snappi_port_selection                               # noqa: F401
+    get_snappi_ports_single_dut, tgen_port_info, snappi_port_selection, fabric_counter_context      # noqa: F401
 from tests.common.snappi_tests.qos_fixtures import prio_dscp_map, lossless_prio_list, \
     lossy_prio_list, all_prio_list                                                                  # noqa: F401
 from tests.common.helpers.assertions import pytest_assert
@@ -122,6 +122,7 @@ def test_pfcwd_drop_90_10(snappi_api,                  # noqa: F811
                           conn_graph_facts,             # noqa: F811
                           fanout_graph_facts_multidut,  # noqa: F811
                           duthosts,
+                          fabric_counter_context,       # noqa: F811
                           prio_dscp_map,                # noqa: F811
                           lossless_prio_list,           # noqa: F811
                           lossy_prio_list,              # noqa: F811
@@ -137,6 +138,7 @@ def test_pfcwd_drop_90_10(snappi_api,                  # noqa: F811
         conn_graph_facts (pytest fixture): connection graph
         fanout_graph_facts_multidut (pytest fixture): fanout graph
         duthosts (pytest fixture): list of DUTs
+        fabric_counter_context (pytest fixture): check fabric counters for DNX platforms.
         prio_dscp_map (pytest fixture): priority vs. DSCP map (key = priority).
         lossless_prio_list(list): list of lossless priorities
         lossy_prio_list(list): list of lossy priorities.
@@ -188,8 +190,7 @@ def test_pfcwd_drop_90_10(snappi_api,                  # noqa: F811
 
     dut_list = list(set([snappi_ports[0]['duthost'], snappi_ports[-1]['duthost']]))
 
-    for dut in duthosts:
-        clear_fabric_counters(dut)
+    clear_fabric_counters(fabric_counter_context)
 
     bef_pfcwd_stats = log_pfcwd_stats(test_prio_list, snappi_ports, dut_list, when='start',
                                       egress_count=port_map[0])
@@ -225,6 +226,7 @@ def test_pfcwd_drop_uni(snappi_api,                  # noqa: F811
                         conn_graph_facts,             # noqa: F811
                         fanout_graph_facts_multidut,  # noqa: F811
                         duthosts,
+                        fabric_counter_context,       # noqa: F811
                         prio_dscp_map,                # noqa: F811
                         lossless_prio_list,           # noqa: F811
                         lossy_prio_list,              # noqa: F811
@@ -240,6 +242,7 @@ def test_pfcwd_drop_uni(snappi_api,                  # noqa: F811
         conn_graph_facts (pytest fixture): connection graph
         fanout_graph_facts_multidut (pytest fixture): fanout graph
         duthosts (pytest fixture): list of DUTs
+        fabric_counter_context (pytest fixture): check fabric counters for DNX platforms.
         prio_dscp_map (pytest fixture): priority vs. DSCP map (key = priority).
         lossless_prio_list(list): list of lossless priorities
         lossy_prio_list(list): list of lossy priorities.
@@ -291,8 +294,7 @@ def test_pfcwd_drop_uni(snappi_api,                  # noqa: F811
 
     dut_list = list(set([snappi_ports[0]['duthost'], snappi_ports[-1]['duthost']]))
 
-    for dut in duthosts:
-        clear_fabric_counters(dut)
+    clear_fabric_counters(fabric_counter_context)
 
     bef_pfcwd_stats = log_pfcwd_stats(test_prio_list, snappi_ports, dut_list, when='start',
                                       egress_count=port_map[0])
@@ -328,6 +330,7 @@ def test_pfcwd_frwd_90_10(snappi_api,                  # noqa: F811
                           conn_graph_facts,             # noqa: F811
                           fanout_graph_facts_multidut,  # noqa: F811
                           duthosts,
+                          fabric_counter_context,       # noqa: F811
                           prio_dscp_map,                # noqa: F811
                           lossless_prio_list,           # noqa: F811
                           lossy_prio_list,              # noqa: F811
@@ -344,6 +347,7 @@ def test_pfcwd_frwd_90_10(snappi_api,                  # noqa: F811
         conn_graph_facts (pytest fixture): connection graph
         fanout_graph_facts_multidut (pytest fixture): fanout graph
         duthosts (pytest fixture): list of DUTs
+        fabric_counter_context (pytest fixture): check fabric counters for DNX platforms.
         prio_dscp_map (pytest fixture): priority vs. DSCP map (key = priority).
         lossless_prio_list(list): list of lossless priorities
         lossy_prio_list(list): list of lossy priorities.
@@ -397,8 +401,7 @@ def test_pfcwd_frwd_90_10(snappi_api,                  # noqa: F811
     snappi_extra_params.multi_dut_params.multi_dut_ports = snappi_ports
     dut_list = list(set([snappi_ports[0]['duthost'], snappi_ports[-1]['duthost']]))
 
-    for dut in duthosts:
-        clear_fabric_counters(dut)
+    clear_fabric_counters(fabric_counter_context)
 
     bef_pfcwd_stats = log_pfcwd_stats(test_prio_list, snappi_ports, dut_list, when='start',
                                       egress_count=port_map[0])
@@ -434,6 +437,7 @@ def test_pfcwd_drop_over_subs_40_09(snappi_api,                  # noqa: F811
                                     conn_graph_facts,             # noqa: F811
                                     fanout_graph_facts_multidut,  # noqa: F811
                                     duthosts,
+                                    fabric_counter_context,       # noqa: F811
                                     prio_dscp_map,                # noqa: F811
                                     lossless_prio_list,           # noqa: F811
                                     lossy_prio_list,              # noqa: F811
@@ -450,6 +454,7 @@ def test_pfcwd_drop_over_subs_40_09(snappi_api,                  # noqa: F811
         conn_graph_facts (pytest fixture): connection graph
         fanout_graph_facts_multidut (pytest fixture): fanout graph
         duthosts (pytest fixture): list of DUTs
+        fabric_counter_context (pytest fixture): check fabric counters for DNX platforms.
         prio_dscp_map (pytest fixture): priority vs. DSCP map (key = priority).
         lossless_prio_list(list): list of lossless priorities
         lossy_prio_list(list): list of lossy priorities.
@@ -505,8 +510,7 @@ def test_pfcwd_drop_over_subs_40_09(snappi_api,                  # noqa: F811
     snappi_extra_params.multi_dut_params.multi_dut_ports = snappi_ports
     dut_list = list(set([snappi_ports[0]['duthost'], snappi_ports[-1]['duthost']]))
 
-    for dut in duthosts:
-        clear_fabric_counters(dut)
+    clear_fabric_counters(fabric_counter_context)
 
     bef_pfcwd_stats = log_pfcwd_stats(test_prio_list, snappi_ports, dut_list, when='start',
                                       egress_count=port_map[0])
@@ -542,6 +546,7 @@ def test_pfcwd_frwd_over_subs_40_09(snappi_api,                  # noqa: F811
                                     conn_graph_facts,             # noqa: F811
                                     fanout_graph_facts_multidut,  # noqa: F811
                                     duthosts,
+                                    fabric_counter_context,       # noqa: F811
                                     prio_dscp_map,                # noqa: F811
                                     lossless_prio_list,           # noqa: F811
                                     lossy_prio_list,              # noqa: F811
@@ -559,6 +564,7 @@ def test_pfcwd_frwd_over_subs_40_09(snappi_api,                  # noqa: F811
         conn_graph_facts (pytest fixture): connection graph
         fanout_graph_facts_multidut (pytest fixture): fanout graph
         duthosts (pytest fixture): list of DUTs
+        fabric_counter_context (pytest fixture): check fabric counters for DNX platforms.
         prio_dscp_map (pytest fixture): priority vs. DSCP map (key = priority).
         lossless_prio_list(list): list of lossless priorities
         lossy_prio_list(list): list of lossy priorities.
@@ -615,8 +621,7 @@ def test_pfcwd_frwd_over_subs_40_09(snappi_api,                  # noqa: F811
     snappi_extra_params.multi_dut_params.multi_dut_ports = snappi_ports
     dut_list = list(set([snappi_ports[0]['duthost'], snappi_ports[-1]['duthost']]))
 
-    for dut in duthosts:
-        clear_fabric_counters(dut)
+    clear_fabric_counters(fabric_counter_context)
 
     bef_pfcwd_stats = log_pfcwd_stats(test_prio_list, snappi_ports, dut_list, when='start',
                                       egress_count=port_map[0])
@@ -651,6 +656,7 @@ def test_pfcwd_disable_pause_cngtn(snappi_api,                  # noqa: F811
                                    conn_graph_facts,             # noqa: F811
                                    fanout_graph_facts_multidut,  # noqa: F811
                                    duthosts,
+                                   fabric_counter_context,       # noqa: F811
                                    prio_dscp_map,                # noqa: F811
                                    lossless_prio_list,           # noqa: F811
                                    lossy_prio_list,              # noqa: F811
@@ -672,6 +678,7 @@ def test_pfcwd_disable_pause_cngtn(snappi_api,                  # noqa: F811
         conn_graph_facts (pytest fixture): connection graph
         fanout_graph_facts_multidut (pytest fixture): fanout graph
         duthosts (pytest fixture): list of DUTs
+        fabric_counter_context (pytest fixture): check fabric counters for DNX platforms.
         prio_dscp_map (pytest fixture): priority vs. DSCP map (key = priority).
         lossless_prio_list(list): list of lossless priorities
         lossy_prio_list(list): list of lossy priorities.
@@ -728,8 +735,8 @@ def test_pfcwd_disable_pause_cngtn(snappi_api,                  # noqa: F811
     snappi_extra_params.multi_dut_params.multi_dut_ports = snappi_ports
     dut_list = list(set([snappi_ports[0]['duthost'], snappi_ports[-1]['duthost']]))
 
+    clear_fabric_counters(fabric_counter_context)
     for dut in duthosts:
-        clear_fabric_counters(dut)
         if dut.facts.get('asic_type') == "cisco-8000":
             modify_voq_watchdog_cisco_8000(dut, False)
 
