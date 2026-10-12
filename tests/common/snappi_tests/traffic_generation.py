@@ -818,8 +818,10 @@ def run_traffic(duthost,
                     {'arg1': 52, 'arg2': 'FF FF FF FF'},
                     {'arg1': 52, 'arg2': 'FF FF FF FF'}
                 ]
+        # sonic-clear macsec only exists on images built with the macsec docker
+        # (INCLUDE_MACSEC); non-MACsec runs don't need it.
+        clear_macsec_counters(duthost)
 
-    clear_macsec_counters(duthost)
     """ Starting Protocols """
     logger.info("Starting all protocols ...")
     cs = api.control_state()
