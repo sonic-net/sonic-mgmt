@@ -290,7 +290,9 @@ class TestPfcwdAllTimer(object):
         logger.info("sorted all restore time {}".format(self.all_restore_time))
 
         check_point = ITERATION_NUM // 2 - 1
-        config_detect_time = self.timers['pfc_wd_detect_time'] + self.timers['pfc_wd_poll_time']
+        detect_time = self.timers['pfc_wd_detect_time']
+        poll_time = self.timers['pfc_wd_poll_time']
+        config_detect_time = detect_time + poll_time
         # Loose the check if two conditions are met
         # 1. Leaf-fanout is Non-Onyx or non-Mellanox SONiC devices
         # 2. Device is Mellanox plaform, Loose the check
@@ -306,12 +308,11 @@ class TestPfcwdAllTimer(object):
                     break
                 elif self.dut.facts['asic_type'] == "broadcom":
                     logger.info("Configuring detect time for broadcom DUT")
-                    config_detect_time = (
-                        self.timers['pfc_wd_detect_time'] +
-                        self.timers['pfc_wd_poll_time'] +
-                        (self.timers['pfc_wd_poll_time'] // 2)
-                    )
+                    config_detect_time = detect_time + poll_time + (poll_time // 2)
                     break
+
+        if self.dut.facts['asic_type'] == "broadcom" and detect_time <= poll_time:
+            config_detect_time += poll_time
 
         # Validate that we have enough samples before accessing list by index
         # If more than half of iterations failed to collect timestamps, fail with a clear message
@@ -344,16 +345,14 @@ class TestPfcwdAllTimer(object):
             logger.info("Timer results will not be saved to file due to --save-timer-results not set")
 
         err_msg = ("Real detection time is greater than configured: Real detect time: {} "
-                   "Expected: {} (wd_detect_time + wd_poll_time)".format(self.all_detect_time[check_point],
-                                                                         config_detect_time))
+                   "Expected upper bound: {}".format(self.all_detect_time[check_point], config_detect_time))
         pytest_assert(self.all_detect_time[check_point] < config_detect_time, err_msg)
 
-        if self.timers['pfc_wd_poll_time'] < self.timers['pfc_wd_detect_time']:
+        if poll_time < detect_time:
             logger.info("Verify that real detection time is not less than configured")
             err_msg = ("Real detection time is less than configured: Real detect time: {} "
-                       "Expected: {} (wd_detect_time)".format(self.all_detect_time[check_point],
-                                                              self.timers['pfc_wd_detect_time']))
-            pytest_assert(self.all_detect_time[check_point] > self.timers['pfc_wd_detect_time'], err_msg)
+                       "Expected: {} (wd_detect_time)".format(self.all_detect_time[check_point], detect_time))
+            pytest_assert(self.all_detect_time[check_point] > detect_time, err_msg)
 
         if self.timers['pfc_wd_poll_time'] < self.timers['pfc_wd_restore_time']:
             logger.info("Verify that real restoration time is not less than configured")
