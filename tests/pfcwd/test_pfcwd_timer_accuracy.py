@@ -306,11 +306,13 @@ class TestPfcwdAllTimer(object):
                     break
                 elif self.dut.facts['asic_type'] == "broadcom":
                     logger.info("Configuring detect time for broadcom DUT")
+                    poll_time = self.timers['pfc_wd_poll_time']
                     config_detect_time = (
                         self.timers['pfc_wd_detect_time'] +
-                        self.timers['pfc_wd_poll_time'] +
-                        (self.timers['pfc_wd_poll_time'] // 2)
+                        poll_time + (poll_time // 2)
                     )
+                    if self.timers['pfc_wd_detect_time'] <= poll_time:
+                        config_detect_time += poll_time
                     break
 
         # Validate that we have enough samples before accessing list by index
