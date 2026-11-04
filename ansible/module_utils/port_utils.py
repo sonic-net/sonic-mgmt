@@ -742,6 +742,26 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
                     port_alias_to_name_map[alias] = eth_name
             port_alias_to_name_map['etp65a'] = "Ethernet512"
             port_alias_to_name_map['etp65b'] = "Ethernet513"
+        elif hwsku in ["Mellanox-SN6600_LD-V320P48C2", "Mellanox-SN6600_LD-P32O16V320C2"]:
+            # 24 cages are 2x800G[400G] (etpNa/etpNb, lane offsets 0 and 4);
+            # the remaining 40 cages are 8x200G[100G] (etpNa..etpNh); etp65a/b are the 100G service ports.
+            # P32O16V320C2 has the same cages; 8 of the 2-port cages are 2x400G[800G] there.
+            split_2_port_indexs = \
+                [1, 2, 5, 9, 13, 14, 17, 18, 21, 25, 29, 30, 33, 34, 37, 41, 45, 46, 49, 50, 53, 57, 61, 62]
+            split_alias_list = ["a", "b", "c", "d", "e", "f", "g", "h"]
+            for i in range(1, 65):
+                if i in split_2_port_indexs:
+                    for idx, split_alias in enumerate(["a", "b"]):
+                        alias = "etp{}{}".format(i, split_alias)
+                        eth_name = "Ethernet{}".format((i - 1) * 8 + idx * 4)
+                        port_alias_to_name_map[alias] = eth_name
+                else:
+                    for idx, split_alias in enumerate(split_alias_list):
+                        alias = "etp{}{}".format(i, split_alias)
+                        eth_name = "Ethernet{}".format((i - 1) * 8 + idx)
+                        port_alias_to_name_map[alias] = eth_name
+            port_alias_to_name_map['etp65a'] = "Ethernet512"
+            port_alias_to_name_map['etp65b'] = "Ethernet513"
         elif hwsku in ["Mellanox-SN4280-O8C80"]:
             idx = 0
             for i in range(1, 13):
