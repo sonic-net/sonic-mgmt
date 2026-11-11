@@ -156,6 +156,7 @@ class TestDataPlane():
         PKT_OCTET = 1024
 
         # Select some one macsec link
+        assert len(ctrl_links) > 0, "No controlled MACsec links found for this DUT/topology"
         port_name = list(ctrl_links)[0]
         nbr_ip_addr = upstream_links[port_name]['local_ipv4_addr']
         pc = find_portchannel_from_member(port_name, get_portchannel(duthost))
@@ -225,6 +226,7 @@ class TestDataPlane():
         PKT_OCTET = 1024
 
         # Select some one macsec link
+        assert len(ctrl_links) > 0, "No controlled MACsec links found for this DUT/topology"
         port_name = list(ctrl_links)[0]
         nbr_ip_addr = upstream_links[port_name]['local_ipv4_addr']
         pc = find_portchannel_from_member(port_name, get_portchannel(duthost))
