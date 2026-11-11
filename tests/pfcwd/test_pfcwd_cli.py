@@ -401,6 +401,10 @@ class TestPfcwdFunc(SetupPfcwdFunc):
             action(string) : PTF test action
         """
         asic_type = dut.facts['asic_type']
+        # The storm runs for a fixed time; refresh the PTF MACsec keys before
+        # it starts so both traffic runs land inside the storm window.
+        if getattr(self.ptf, "macsec_enabled", False):
+            self.ptf.create_macsec_info()
         pfcwd_stat = self.dut.show_and_parse('show pfcwd stat')
         logger.info("before storm start: pfcwd_stat {}".format(pfcwd_stat))
 

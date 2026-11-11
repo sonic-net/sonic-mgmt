@@ -13,6 +13,15 @@ from tests.common.mellanox_data import is_mellanox_device as isMellanoxDevice
 from tests.common.cisco_data import is_cisco_device, check_dshell_ready
 from tests.common.utilities import str2bool, wait_until
 
+
+@pytest.fixture(scope="module", autouse=True)
+def prime_ptf_macsec(ptfhost):
+    """Load the PTF MACsec keys before any storm starts: a storm runs for a
+    fixed time, so the key setup must not happen inside one."""
+    if ptfhost and getattr(ptfhost, "macsec_enabled", False):
+        ptfhost.create_macsec_info()
+
+
 logger = logging.getLogger(__name__)
 
 SET_PFC_TIME_SUCCESS_MSG = "PFC bit time set successful"
