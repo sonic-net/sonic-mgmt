@@ -405,9 +405,10 @@ def config_reload(sonic_host, config_source='config_db', wait=120, start_bgp=Tru
     # Retrieve the enable_macsec passed by user for this test run
     # If macsec is enabled, use the override option to get macsec profile from golden config
     macsec_en = False
-    request = sonic_host.duthosts.request
-    if request:
-        macsec_en = request.config.getoption("--enable_macsec", default=False)
+    if hasattr(sonic_host, "duthosts"):
+        request = sonic_host.duthosts.request
+        if request:
+            macsec_en = request.config.getoption("--enable_macsec", default=False)
 
     if config_source == 'minigraph':
         if start_dynamic_buffer and sonic_host.facts['asic_type'] == 'mellanox':
@@ -419,7 +420,18 @@ def config_reload(sonic_host, config_source='config_db', wait=120, start_bgp=Tru
         cmd = 'config load_minigraph -y'
         if traffic_shift_away:
             cmd += ' -t'
-        golden_override = override_config or macsec_en
+        macsec_override = False
+        if is_dut and not (override_config or macsec_en):
+            gcp = golden_config_path or DEFAULT_GOLDEN_CONFIG_PATH
+            # An always-on MACsec testbed binds PORT.macsec, MACSEC_PROFILE and
+            # FEATURE.macsec only through the golden config and runs without
+            # --enable_macsec, so a minigraph reload needs -o or MACsec
+            # silently disappears mid-run.
+            if sonic_host.shell('grep -q MACSEC_PROFILE {}'.format(gcp),
+                                module_ignore_errors=True).get('rc') == 0:
+                macsec_override = True
+                logger.info("Golden config carries MACSEC_PROFILE; adding -o to restore MACsec")
+        golden_override = override_config or macsec_en or macsec_override
         if golden_override:
             cmd += ' -o'
         if golden_config_path:
@@ -540,3 +552,7 @@ def config_reload(sonic_host, config_source='config_db', wait=120, start_bgp=Tru
             wait_until(120, 30, 0, sonic_host.yang_validate),
             "Yang validation failed after config_reload"
         )
+
+    # The reload restarted the macsec container, so every MKA session re-keyed.
+    from tests.common.macsec.macsec_helper import refresh_macsec_info
+    refresh_macsec_info(sonic_host)

@@ -597,6 +597,10 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
             "Not all bgp sessions are established after reboot",
         )
 
+    # Every MKA session re-keyed across the reboot.
+    from tests.common.macsec.macsec_helper import refresh_macsec_info
+    refresh_macsec_info(duthost)
+
 
 def get_reboot_cause(dut):
     """
