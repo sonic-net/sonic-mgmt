@@ -405,7 +405,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         # it starts so both traffic runs land inside the storm window.
         if getattr(self.ptf, "macsec_enabled", False):
             self.ptf.create_macsec_info()
-        pfcwd_stat = self.dut.show_and_parse('show pfcwd stat')
+        pfcwd_stat = self.dut.show_and_parse('show pfcwd stats')
         logger.info("before storm start: pfcwd_stat {}".format(pfcwd_stat))
 
         logger.info("--- Storm detection path for port {} ---".format(port))
