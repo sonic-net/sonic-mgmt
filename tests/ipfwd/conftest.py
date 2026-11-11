@@ -136,7 +136,8 @@ def arptable_on_switch(dut, asic_host, mg_facts):
 
 
 @pytest.fixture(scope='function')
-def gather_facts(tbinfo, duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index):
+def gather_facts(tbinfo, duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index,
+                 is_macsec_enabled_for_test):
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     asichost = duthost.asic_instance(enum_rand_one_frontend_asic_index)
     facts = {}
@@ -189,6 +190,20 @@ def gather_facts(tbinfo, duthosts, enum_rand_one_per_hwsku_frontend_hostname, en
 
     if src is None or dst is None:
         pytest.fail("Did not find 2 lag or interfaces that are up on host {}".format(duthost.hostname))
+
+    # MACsec links run a reduced L3 MTU; expose it only for src/dst interfaces carrying MACsec.
+    alias_to_name = mg_facts.get('minigraph_port_alias_to_name_map', {})
+    macsec_ports = {alias_to_name.get(p, p) for p in mg_facts.get('macsec_enabled_ports', [])}
+    cfg = None
+    for key in ('src', 'dst'):
+        facts[key + '_router_intf_mtu'] = None
+        if not (is_macsec_enabled_for_test and macsec_ports.intersection(facts.get(key + '_port', []))):
+            continue
+        if cfg is None:
+            cfg = asichost.config_facts(source="running")['ansible_facts']
+        intf = facts[key + '_router_intf_name']
+        facts[key + '_router_intf_mtu'] = \
+            cfg.get('PORTCHANNEL', {}).get(intf, cfg.get('PORT', {}).get(intf, {})).get('mtu')
     logger.info("gathered_new_facts={}".format(json.dumps(facts, indent=2)))
 
     yield facts
