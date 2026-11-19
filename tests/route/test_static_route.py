@@ -25,6 +25,7 @@ from tests.common import config_reload
 from tests.common.reboot import reboot
 from tests.common.mellanox_data import is_mellanox_device, is_issu_enabled
 from tests.common.plugins.allure_wrapper import allure_step_wrapper as allure
+from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer
 import ptf.testutils as testutils
 import ptf.mask as mask
 import ptf.packet as packet
@@ -888,6 +889,10 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
     is performed, the route still exists in the kernel because no daemon clears it.
 
     This test validates both IPv4 and IPv6 blackhole routes.
+
+    It also retains a blackhole-only IPv6 static route (only 'blackhole=true', no 'nexthop')
+    across config reload and verifies the route remains installed, staticroutebfd (when
+    configured) stays running with a stable PID, and staticroutebfd logs no traceback.
     """
     duthost = rand_selected_dut
     unselected_duthost = rand_unselected_dut
@@ -895,17 +900,19 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
 
     ipv4_prefix = "7.7.7.0/24"
     ipv6_prefix = "1000::/120"
+    blackhole_fields = 'blackhole true distance 0 ifname "" nexthop blackhole nexthop-vrf ""'
+    # Blackhole-only route: no 'nexthop' field, key in "<vrf>|<prefix>" form
+    blackhole_only_prefix = "1000:7::/120"
+    blackhole_only_key = "default|{}".format(blackhole_only_prefix)
 
-    def add_blackhole_route(prefix, ipv6=False):
+    def add_blackhole_route(prefix, ipv6=False, fields=blackhole_fields):
         """Add a blackhole static route via CONFIG_DB."""
         duthost.shell(
-            'sonic-db-cli CONFIG_DB hmset "STATIC_ROUTE|{}" '
-            'blackhole true distance 0 ifname "" nexthop blackhole nexthop-vrf ""'.format(prefix)
+            'sonic-db-cli CONFIG_DB hmset "STATIC_ROUTE|{}" {}'.format(prefix, fields)
         )
         if is_dual_tor and unselected_duthost:
             unselected_duthost.shell(
-                'sonic-db-cli CONFIG_DB hmset "STATIC_ROUTE|{}" '
-                'blackhole true distance 0 ifname "" nexthop blackhole nexthop-vrf ""'.format(prefix)
+                'sonic-db-cli CONFIG_DB hmset "STATIC_ROUTE|{}" {}'.format(prefix, fields)
             )
 
     def remove_blackhole_route(prefix):
@@ -927,10 +934,25 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
         output = duthost.shell(cmd, module_ignore_errors=True)["stdout"]
         return prefix in output
 
+    def get_staticroutebfd_status():
+        """Return the supervisorctl status of staticroutebfd in the bgp container."""
+        return duthost.shell("docker exec bgp supervisorctl status staticroutebfd",
+                             module_ignore_errors=True)["stdout"]
+
+    def get_staticroutebfd_pid():
+        """Return the PID of staticroutebfd, or None if it is not RUNNING."""
+        match = re.search(r"RUNNING\s+pid (\d+)", get_staticroutebfd_status())
+        return match.group(1) if match else None
+
+    loganalyzer = LogAnalyzer(ansible_host=duthost, marker_prefix="test_static_route_blackhole_only")
+    loganalyzer.match_regex = [r".*staticroutebfd.*Traceback.*"]
+    marker = loganalyzer.init()
+
     try:
         # Step 1: Add blackhole routes and save config
         add_blackhole_route(ipv4_prefix, ipv6=False)
         add_blackhole_route(ipv6_prefix, ipv6=True)
+        add_blackhole_route(blackhole_only_key, ipv6=True, fields="blackhole true")
         time.sleep(5)
 
         # Verify routes are present
@@ -942,10 +964,14 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
             wait_until(30, 5, 0, check_blackhole_route_present, ipv6_prefix, True),
             "IPv6 blackhole route {} not found after adding".format(ipv6_prefix)
         )
+        pytest_assert(
+            wait_until(30, 5, 0, check_blackhole_route_present, blackhole_only_prefix, True),
+            "Blackhole-only route {} not found after adding".format(blackhole_only_prefix)
+        )
 
         duthost.shell('config save -y')
 
-        # Step 2: Remove blackhole routes and save
+        # Step 2: Remove blackhole routes and save. The blackhole-only route stays in the saved config.
         remove_blackhole_route(ipv4_prefix)
         remove_blackhole_route(ipv6_prefix)
         duthost.shell('config save -y')
@@ -972,10 +998,31 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
         check_route_redistribution(duthost, ipv4_prefix, ipv6=False, removed=True)
         check_route_redistribution(duthost, ipv6_prefix, ipv6=True, removed=True)
 
+        # Step 6: Verify the blackhole-only route is back and staticroutebfd did not crash on it
+        pytest_assert(
+            wait_until(60, 5, 0, check_blackhole_route_present, blackhole_only_prefix, True),
+            "Blackhole-only route {} not found after config reload".format(blackhole_only_prefix)
+        )
+        status = get_staticroutebfd_status()
+        logger.info("staticroutebfd status after config reload: {}".format(status))
+        # supervisorctl reports "no such process" when staticroutebfd is not configured in the bgp container
+        if "no such process" not in status:
+            pytest_assert(
+                wait_until(60, 5, 0, lambda: get_staticroutebfd_pid() is not None),
+                "staticroutebfd is not running after config reload: {}".format(get_staticroutebfd_status())
+            )
+            pid = get_staticroutebfd_pid()
+            pytest_assert(
+                pid is not None and not wait_until(20, 5, 0, lambda: get_staticroutebfd_pid() != pid),
+                "staticroutebfd restarted (PID was {}): {}".format(pid, get_staticroutebfd_status())
+            )
+        loganalyzer.analyze(marker)
+
     finally:
         # Cleanup: Ensure routes are removed
         remove_blackhole_route(ipv4_prefix)
         remove_blackhole_route(ipv6_prefix)
+        remove_blackhole_route(blackhole_only_key)
         duthost.shell('config save -y')
 
 
