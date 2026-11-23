@@ -65,7 +65,7 @@ def test_event(duthost, tbinfo, gnxi_path, ptfhost, ptfadapter, data_dir, valida
     else:
         skip_pfc_hwskus = []
 
-    if duthost.facts["hwsku"] not in skip_pfc_hwskus:
+    if duthost.facts["hwsku"] not in skip_pfc_hwskus and _supports_debug_pfc_storm(duthost):
         run_test(
             duthost,
             tbinfo,
@@ -91,6 +91,19 @@ def test_event(duthost, tbinfo, gnxi_path, ptfhost, ptfadapter, data_dir, valida
         "sonic-events-swss:chk_crm_threshold",
         tag,
     )
+
+
+def _supports_debug_pfc_storm(duthost):
+    """DEBUG_STORM is consumed by the software watchdog detection scripts."""
+    mechanism = duthost.shell(
+        'sonic-db-cli STATE_DB HGET "PFC_WD_STATE_TABLE|PFC_WD" "RECOVERY_MECHANISM"'
+    )["stdout"].strip().lower()
+    assert mechanism in ("", "software", "hardware"), "Unknown PFC watchdog recovery mechanism: {}".format(mechanism)
+    if mechanism == "hardware":
+        logger.info("Skipping pfc-storm event: DEBUG_STORM injection requires software PFC watchdog recovery")
+        return False
+    # Older software watchdog implementations do not publish RECOVERY_MECHANISM.
+    return True
 
 
 def shutdown_interface(duthost, tbinfo):
