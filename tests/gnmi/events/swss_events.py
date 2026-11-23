@@ -9,6 +9,7 @@ from run_events_test import run_test
 
 from tests.common.broadcom_data import LOSSY_ONLY_HWSKUS as BROADCOM_LOSSY_ONLY_HWSKUS
 from tests.common.broadcom_data import NO_QOS_HWSKUS as BROADCOM_NO_QOS_HWSKUS
+from tests.common.helpers.pfcwd_helper import calculate_pfcwd_default_timers
 from tests.common.marvell_prestera_data import (
     NO_QOS_HWSKUS as MARVELL_PRESTERA_NO_QOS_HWSKUS,
 )
@@ -22,8 +23,6 @@ logger = logging.getLogger(__name__)
 tag = "sonic-events-swss"
 
 PFC_STORM_TEST_QUEUE = "4"
-PFC_STORM_DETECTION_TIME = 100
-PFC_STORM_RESTORATION_TIME = 100
 CRM_DEFAULT_POLLING_INTERVAL = 300
 CRM_DEFAULT_ACL_GROUP_HIGH = 85
 CRM_TEST_IPV4_ROUTE_FREE_LOW = 52530
@@ -128,13 +127,16 @@ def generate_pfc_storm(duthost, tbinfo):
     assert PFC_STORM_TEST_PORT is not None, "Unable to find valid interface for test"
 
     queue_oid = duthost.get_queue_oid(PFC_STORM_TEST_PORT, PFC_STORM_TEST_QUEUE)
+    pfcwd_timers = calculate_pfcwd_default_timers(duthost)
     duthost.shell('sonic-db-cli COUNTERS_DB HSET "COUNTERS:{}" "DEBUG_STORM" "enabled"'.format(queue_oid))
     duthost.shell(
         "pfcwd start --action drop {} {} --restoration-time {}".format(
-            PFC_STORM_TEST_PORT, PFC_STORM_DETECTION_TIME, PFC_STORM_RESTORATION_TIME
+            PFC_STORM_TEST_PORT,
+            pfcwd_timers["pfc_wd_detect_time"],
+            pfcwd_timers["pfc_wd_restore_time"],
         )
     )
-    time.sleep(WAIT_TIME)  # give time for pfcwd to detect pfc storm
+    time.sleep(max(WAIT_TIME, pfcwd_timers["pfc_wd_detect_time"] / 1000 + 2))  # give time for pfcwd to detect pfc storm
     duthost.shell("pfcwd stop")
     duthost.shell('sonic-db-cli COUNTERS_DB HDEL "COUNTERS:{}" "DEBUG_STORM"'.format(queue_oid))
 
