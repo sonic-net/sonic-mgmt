@@ -174,8 +174,8 @@ def check_interfaces_and_services(dut, interfaces, xcvr_skip_list,
         logging.info("Check reboot cause")
         if not wait_until(MAX_WAIT_TIME_FOR_REBOOT_CAUSE, 20, 30,
                           check_reboot_cause, dut, reboot_type):
-            actual_type = get_reboot_cause(dut)
             raw_output = dut.shell('show reboot-cause')['stdout']
+            actual_type = get_reboot_cause(dut, raw_output)
             expected_pattern = reboot_ctrl_dict.get(
                 reboot_type, {}
             ).get('cause', 'N/A')
