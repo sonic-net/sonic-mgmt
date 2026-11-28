@@ -665,7 +665,8 @@ def run_test_on_single_container(duthost, container_name, service_name, tbinfo):
         # will appear established in the error message after recovery.
         failed_check = "[Critical Process] " if not critical_proceses else ""
         failed_check += "[BGP] " if not bgp_check else ""
-        # The DUT must be reloaded even if querying a broken DUT raises.
+        # Reload for ordinary diagnostic errors, but let the watchdog timeout
+        # reach the bounded recovery handler in test_containers_autorestart.
         try:
             processes_status = duthost.all_critical_process_status()
             if not critical_proceses:
@@ -690,7 +691,12 @@ def run_test_on_single_container(duthost, container_name, service_name, tbinfo):
             ]
             if not bgp_check:
                 logger.info("Post-check: BGP sessions not established: {}".format(bgp_failures))
-        finally:
+        except ContainerAutorestartTimeout:
+            raise
+        except (Exception, OutcomeException):
+            reload_and_restore_autorestart(duthost)
+            raise
+        else:
             reload_and_restore_autorestart(duthost)
 
         if (duthost.get_facts().get("modular_chassis") and
