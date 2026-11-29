@@ -200,6 +200,13 @@ arp/test_arp_dualtor.py::test_standby_unsolicited_neigh_learning[IPv4-active-sta
     conditions:
       - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-mgmt/issues/17441"
 
+arp/test_arp_dualtor.py::test_standby_unsolicited_neigh_learning[IPv6]:
+  xfail:
+    reason: "Unsolicited IPv6 neighbor learning does not reach REACHABLE on VPP dual-ToR.
+             See https://github.com/sonic-net/sonic-mgmt/issues/29586"
+    conditions:
+      - "asic_type == 'vpp' and https://github.com/sonic-net/sonic-mgmt/issues/29586"
+
 arp/test_arp_extended.py::test_arp_garp_enabled:
   xfail:
     reason: "xfail for IPv6-only topologies, with issue it try to parse with IPv4 style"
