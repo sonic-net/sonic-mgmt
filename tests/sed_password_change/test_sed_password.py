@@ -90,6 +90,7 @@ def test_password_length_negative(duthosts, enum_rand_one_per_hwsku_hostname, ve
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     if loganalyzer:
         loganalyzer[duthost.hostname].ignore_regex.append(".*SED password length is not valid.*")
+    vendor_sed_class.reset_sed_pass_via_cli(duthost)
     min_len, max_len = vendor_sed_class.get_min_and_max_pass_len(duthost)
 
     for desc, pass_len in (("longer than maximum", max_len + 1), ("shorter than minimum", min_len - 1)):

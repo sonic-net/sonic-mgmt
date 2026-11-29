@@ -147,7 +147,7 @@ SED password reset process completed successfully
 
 ### 5.3 `test_password_length_negative`
 
-- **Setup:** The default password is set (module setup).
+- **Setup:** Reset to the default password with `reset_sed_pass_via_cli`, so the test does not depend on the tests that run before it.
 - **Procedure:** Try `change_sed_pass_via_cli` with a password of `max_len + 1` characters, then with `min_len - 1` characters.
 - **Expected:** For each attempt, the CLI does not report success, syslog has `SED password length is not valid: <len>.`, and `verify_default_pass` passes.
 - **Teardown:** None.

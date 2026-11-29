@@ -269,7 +269,9 @@ class SED_Change_Password_General:
             'tpm2_createprimary -C o --key-algorithm=rsa --key-context=prim.ctx > /dev/null 2>&1',
             tpm_create_cmd,
             'tpm2_load -C prim.ctx -u seal.pub -r seal.priv -n seal.name -c seal.ctx',
-            f'tpm2_evictcontrol -C o -c "{tpm_bank}" > /dev/null 2>&1',
+            'if tpm2_getcap handles-persistent | grep -qi "' + tpm_bank + '"; then',
+            f'    tpm2_evictcontrol -C o -c "{tpm_bank}" > /dev/null 2>&1',
+            'fi',
             f'tpm2_evictcontrol -C o -c seal.ctx "{tpm_bank}"',
             'rm -f seal.* prim.ctx',
         ]
@@ -320,7 +322,8 @@ class SED_Change_Password_General:
         """
         Return True if the message appears in /var/log/syslog after the line number start_line.
         """
-        cmd = f"sudo tail -n +{start_line + 1} /var/log/syslog | grep -c -F {shlex.quote(message)}"
+        cmd = (f"sudo tail -n +{start_line + 1} /var/log/syslog | grep -v 'Invoked with _raw_params' "
+               f"| grep -c -F {shlex.quote(message)}")
         result = duthost.shell(cmd, module_ignore_errors=True)
         return result['rc'] == 0 and int(result['stdout'].strip() or 0) > 0
 
@@ -338,7 +341,8 @@ class SED_Change_Password_General:
         """
         Return True if the TPM recovery service logged the message in this boot.
         """
-        cmd = f"sudo journalctl -b --no-pager | grep -c -F {shlex.quote(message)}"
+        cmd = (f"sudo journalctl -b --no-pager | grep -v 'Invoked with _raw_params' "
+               f"| grep -c -F {shlex.quote(message)}")
         result = duthost.shell(cmd, module_ignore_errors=True)
         return result['rc'] == 0 and int(result['stdout'].strip() or 0) > 0
 
