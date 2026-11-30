@@ -65,18 +65,9 @@ _DEFAULT_RESET_I2C_RECOVER_SEC = 5
 _OIR_EVENT_PATTERN = r": Got SFP (removed|inserted) event"
 
 
-def _max_system_attr(port_attributes_dict, ports, key, default):
-    """Largest ``key`` across ``ports``' SYSTEM_ATTRIBUTES - the one shared
-    wait that covers every port in a batched step."""
-    return max(
-        port_attributes_dict[port].get(SYSTEM_ATTRIBUTES_KEY, {}).get(key, default)
-        for port in ports
-    )
-
-
 def test_system_transceiver_reset(
     duthost, port_attributes_dict, expected_pid_changes,
-    lport_to_first_subport_mapping,
+    lport_to_first_subport_mapping, port_peers,
 ):
     """A reset with the ports still admin-up takes every sub-port down without an OIR
     event and leaves the module in low power, with DataPath deactivated and
@@ -100,14 +91,14 @@ def test_system_transceiver_reset(
     health_baseline = capture_baseline(duthost)
     failures = []
 
-    recover_sec = _max_system_attr(
+    recover_sec = scenario_ops.max_system_attr(
         port_attributes_dict, ports,
         "transceiver_reset_i2c_recover_sec", _DEFAULT_RESET_I2C_RECOVER_SEC,
     )
-    shutdown_wait = scenario_ops.scale_bulk_wait(_max_system_attr(
+    shutdown_wait = scenario_ops.scale_bulk_wait(scenario_ops.max_system_attr(
         port_attributes_dict, ports, "port_shutdown_wait_sec", _DEFAULT_PORT_SHUTDOWN_WAIT_SEC,
     ), len(ports))
-    startup_wait = scenario_ops.scale_bulk_wait(_max_system_attr(
+    startup_wait = scenario_ops.scale_bulk_wait(scenario_ops.max_system_attr(
         port_attributes_dict, ports, "port_startup_wait_sec", _DEFAULT_PORT_STARTUP_WAIT_SEC,
     ), len(ports))
 
@@ -185,6 +176,7 @@ def test_system_transceiver_reset(
         link_up_timeout_sec=startup_wait,
         health_baseline=health_baseline,
         lport_to_first_subport_mapping=lport_to_first_subport_mapping,
+        port_peers=port_peers,
         expected_pid_changes=expected_pid_changes,
     )
     if not result["passed"]:
