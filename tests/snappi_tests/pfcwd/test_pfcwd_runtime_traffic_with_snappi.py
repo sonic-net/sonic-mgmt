@@ -9,7 +9,7 @@ from tests.common.snappi_tests.snappi_fixtures import snappi_api_serv_ip, snappi
     snappi_api, get_snappi_ports, get_snappi_ports_for_rdma, cleanup_config                         # noqa: F401
 from tests.common.snappi_tests.qos_fixtures import prio_dscp_map                                    # noqa: F401
 from tests.snappi_tests.pfcwd.files.\
-    pfcwd_runtime_traffic_helper_macsec import run_pfcwd_runtime_traffic_test
+    pfcwd_runtime_traffic_helper import run_pfcwd_runtime_traffic_test
 from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
 logger = logging.getLogger(__name__)
 pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
