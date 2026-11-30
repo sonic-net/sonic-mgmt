@@ -555,7 +555,8 @@ class TestThermalctldDaemon:
                         leak_mocker.set_sensor_state(sensor_index, 'None')
                 finally:
                     leak_mocker.restore_all_sensors()
-            _wait_for_system_leak_status(leak_mocker, 'None', 2 * poll_interval + 10, poll_interval)
+            status_cleared = _wait_for_system_leak_status(
+                leak_mocker, 'None', 2 * poll_interval + 10, poll_interval)
             # Only a vendor mocker injecting a real leak can power the switch-host off: CRITICAL,
             # or MAJOR when system_major_leak_action is a power-down action
             if (not isinstance(leak_mocker, LeakTestApiInjector)
@@ -564,6 +565,8 @@ class TestThermalctldDaemon:
                              and power_down_action_configured(self.duthost, 'system_major_leak_action')))):
                 recover_switch_host_after_power_off(self.duthost, host)
 
+            pytest_assert(status_cleared,
+                          f"SYSTEM_LEAK_STATUS did not return to None, got {leak_mocker.get_device_leak_status()}")
             recovery_syslog_la = la._get_syslog_analyzer()
             recovery_syslog_la.expect_regex = [
                 _leak_recovered_syslog_regex(name, leak_severity == 'CRITICAL')

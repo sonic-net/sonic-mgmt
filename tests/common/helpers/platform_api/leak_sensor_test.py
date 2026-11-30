@@ -129,3 +129,20 @@ def is_test_leak_enabled(conn, sensor_name):
 def clear_test_leaks(conn):
     """LeakageSensorTestBase.clear_test_leaks()"""
     return leak_sensor_test_api(conn, 'clear_test_leaks')
+
+
+def withdraw_all_test_leaks(conn, sensor_names):
+    """Clear every injected test leak, falling back to per-sensor withdrawal if the bulk clear fails.
+
+    Raises RuntimeError if a test leak could not be confirmed removed, so cleanup never passes silently.
+    """
+    if clear_test_leaks(conn) is True:
+        return
+    logger.warning("clear_test_leaks() did not return True, withdrawing test leaks per sensor")
+    still_enabled = []
+    for name in sensor_names:
+        set_test_leak(conn, name, False)
+        if is_test_leak_enabled(conn, name) is not False:
+            still_enabled.append(name)
+    if still_enabled or clear_test_leaks(conn) is not True:
+        raise RuntimeError("Failed to clear test leaks on sensor(s): {}".format(still_enabled))

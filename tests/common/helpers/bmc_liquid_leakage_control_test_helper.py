@@ -187,16 +187,7 @@ class LeakTestApiInjector(LiquidLeakageMockerBMC):
 
     def restore_all_sensors(self):
         """Withdraw every injected test leak, forcing per-sensor withdrawal if the bulk clear fails."""
-        if leak_sensor_test.clear_test_leaks(self.conn) is True:
-            return
-        logger.warning("clear_test_leaks() did not return True, withdrawing test leaks per sensor")
-        still_enabled = []
-        for name in self.sensor_names:
-            leak_sensor_test.set_test_leak(self.conn, name, False)
-            if leak_sensor_test.is_test_leak_enabled(self.conn, name) is not False:
-                still_enabled.append(name)
-        if still_enabled or leak_sensor_test.clear_test_leaks(self.conn) is not True:
-            raise RuntimeError("Failed to clear test leaks on sensor(s): {}".format(still_enabled))
+        leak_sensor_test.withdraw_all_test_leaks(self.conn, self.sensor_names)
 
     def supports_sensor_state(self, index, state):
         """Some platforms accept only a fixed severity per sensor; ask the common platform API helper."""
