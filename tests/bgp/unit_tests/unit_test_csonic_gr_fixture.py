@@ -324,6 +324,42 @@ def test_shared_setup_failure_rolls_back_every_partially_configured_peer():
         )
 
 
+def test_shared_worker_exception_before_results_still_rolls_back():
+    helpers = _load(include_fixture=True)
+    first = FakeCsonicHost("prime", "VrfARISTA01T2")
+    second = FakeCsonicHost("prime", "VrfARISTA03T2")
+    original_parallel_run = helpers["parallel_run"]
+
+    def failing_configure_parallel_run(function, *args, **kwargs):
+        if function.__name__ == "configure_nbr_gr":
+            # Model parallel_run propagating an exception after one worker has
+            # already changed the shared container.
+            function(node=args[2][0], results={})
+            pytest.fail("configuration worker failed")
+        return original_parallel_run(function, *args, **kwargs)
+
+    helpers["parallel_run"] = failing_configure_parallel_run
+    generator = helpers["setup_bgp_graceful_restart"](
+        {"dut": FakeDut()}, "dut",
+        {
+            "ARISTA01T2": _peer(first, "ARISTA01T2"),
+            "ARISTA03T2": _peer(second, "ARISTA03T2"),
+        },
+        T1_LAG,
+    )
+
+    with pytest.raises(pytest.fail.Exception, match="worker failed"):
+        next(generator)
+
+    assert first.start_count == 1
+    assert second.start_count == 0
+    for host in (first, second):
+        assert any(
+            "no bgp graceful-restart" in call["lines"]
+            for call in host.config_calls
+        )
+
+
 def test_setup_failure_rollback_is_limited_to_shared_t1_lag_groups():
     helpers = _load(include_fixture=True)
     shared = FakeCsonicHost("prime", "VrfARISTA01T2")

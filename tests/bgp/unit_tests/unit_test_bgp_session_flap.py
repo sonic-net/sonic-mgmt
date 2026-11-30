@@ -588,12 +588,11 @@ def test_later_linecard_keeps_baseline_from_before_first_flap(
     ), namespace)
 
     samples = iter([depleted] * 4 + [recovered] * 8)
-    completed = threading.Event()
-    completed.set()
     flap_helpers.update({
         "all_bgp_sessions_established": lambda *args: True,
         "get_cpu_stats": lambda _: next(samples),
-        "start_flap_worker": lambda *_: (CapturingThread(), completed),
+        "start_flap_worker": lambda neighbors, *_: (
+            CapturingThread(), {neighbor.hostname for neighbor in neighbors}),
         "stop_flap_workers": lambda *args: [],
         "time": SimpleNamespace(sleep=lambda _: None),
     })

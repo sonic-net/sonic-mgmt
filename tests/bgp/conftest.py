@@ -404,9 +404,10 @@ def setup_bgp_graceful_restart(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo
         results[node['host'].hostname] = node_results
 
     # enable graceful restart on neighbors
-    results = parallel_run(configure_nbr_gr, (), {}, list(gr_neighbors.values()), timeout=120, concurrent_tasks=cct)
-
     try:
+        results = parallel_run(
+            configure_nbr_gr, (), {}, list(gr_neighbors.values()),
+            timeout=120, concurrent_tasks=cct)
         check_results(results)
     except pytest.fail.Exception:
         # A generator fixture that fails before ``yield`` never runs its normal
