@@ -199,8 +199,10 @@ class LeakTestApiInjector(LiquidLeakageMockerBMC):
             if self._probe_cache[name]:
                 # Let thermalctld observe the probe withdrawal so it is not mistaken for the real injection.
                 # The poll interval comes from the DUT's pmon_daemon_control.json.
+                # Delay first so stale pre-probe "No leak" data cannot satisfy the wait before
+                # thermalctld has polled the probe injection and withdrawal.
                 poll_interval = get_liquid_cooling_update_interval(self.dut) or DEFAULT_POLL_INTERVAL_SEC
-                settled = wait_until(2 * poll_interval + 10, poll_interval, 0,
+                settled = wait_until(2 * poll_interval + 10, poll_interval, 2 * poll_interval,
                                      lambda: not self.get_sensor_status(index)[0])
                 if not settled:
                     logger.warning("Sensor %s still reports a leak after the probe was withdrawn", name)
