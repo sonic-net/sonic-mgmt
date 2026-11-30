@@ -4,7 +4,8 @@ Usage: python3 dhcp_server_match_flood.py <config.json>
 
 The configuration lists the clients (interface, MAC, Option 60, expected addresses), the send rate,
 the duration, the reply deadline and the drain time. Every DISCOVER has a unique transaction ID, and
-replies are correlated by transaction ID and client hardware address. A JSON summary is printed.
+replies are correlated by transaction ID and client hardware address. A reply counts as delivered only
+when it arrives on the requesting client's interface. A JSON summary is printed.
 """
 import json
 import random
@@ -33,6 +34,41 @@ def message_type(pkt):
     return None
 
 
+def summarize(sent, replies, deadline):
+    """Account each sent DISCOVER against the captured replies.
+
+    sent holds (xid, client, sent_at); replies maps (xid, chaddr) to (time, yiaddr, message type, iface).
+    Invalid or unexpected replies are errors on any interface, but delivery and latency require a valid
+    OFFER on the client's own interface, so copies seen only on other ports do not hide a forwarding failure.
+    """
+    result = {"sent": len(sent), "offers": 0, "missing": 0, "late": 0,
+              "wrong_pool": 0, "unexpected": 0, "latencies": [], "errors": []}
+    for xid, client, sent_at in sent:
+        client_replies = replies.get((xid, bytes(mac2str(client["mac"]))), [])
+        expected = client.get("expect")
+        if not expected:
+            if client_replies:
+                result["unexpected"] += 1
+                result["errors"].append("unmatched {} got {}".format(client["mac"], client_replies[0][1]))
+            continue
+        invalid = [reply for reply in client_replies if reply[2] != 2 or reply[1] not in expected]
+        if invalid:
+            result["wrong_pool"] += 1
+            result["errors"].append("{} with {} got type {} address {}".format(
+                client["mac"], client.get("opt60"), invalid[0][2], invalid[0][1]))
+        delivered = [reply for reply in client_replies if reply[3] == client["iface"] and reply not in invalid]
+        if not delivered:
+            result["missing"] += 1
+            continue
+        result["offers"] += 1
+        latency = delivered[0][0] - sent_at
+        result["latencies"].append(round(latency, 4))
+        if not invalid and latency > deadline:
+            result["late"] += 1
+    result["errors"] = result["errors"][:20]
+    return result
+
+
 def main(config_path):
     with open(config_path) as config_file:
         config = json.load(config_file)
@@ -47,7 +83,7 @@ def main(config_path):
         if BOOTP not in pkt or pkt[BOOTP].op != 2 or DHCP not in pkt:
             return
         key = (pkt[BOOTP].xid, bytes(pkt[BOOTP].chaddr)[:6])
-        replies.setdefault(key, []).append((time.time(), pkt[BOOTP].yiaddr, message_type(pkt)))
+        replies.setdefault(key, []).append((time.time(), pkt[BOOTP].yiaddr, message_type(pkt), pkt.sniffed_on))
 
     sniffer = AsyncSniffer(iface=ifaces, filter="udp and (port 67 or port 68)", prn=on_packet, store=False)
     sniffer.start()
@@ -74,31 +110,8 @@ def main(config_path):
     for sock in sockets.values():
         sock.close()
 
-    result = {"sent": len(sent), "send_seconds": round(send_elapsed, 2), "offers": 0, "missing": 0, "late": 0,
-              "wrong_pool": 0, "unexpected": 0, "latencies": [], "errors": []}
-    for xid, client, sent_at in sent:
-        client_replies = replies.get((xid, bytes(mac2str(client["mac"]))), [])
-        expected = client.get("expect")
-        if not expected:
-            if client_replies:
-                result["unexpected"] += 1
-                result["errors"].append("unmatched {} got {}".format(client["mac"], client_replies[0][1]))
-            continue
-        if not client_replies:
-            result["missing"] += 1
-            continue
-        # Latency is measured to the first reply; any invalid reply, even after a valid one, is an error.
-        result["offers"] += 1
-        latency = client_replies[0][0] - sent_at
-        result["latencies"].append(round(latency, 4))
-        invalid = [reply for reply in client_replies if reply[2] != 2 or reply[1] not in expected]
-        if invalid:
-            result["wrong_pool"] += 1
-            result["errors"].append("{} with {} got type {} address {}".format(
-                client["mac"], client.get("opt60"), invalid[0][2], invalid[0][1]))
-        elif latency > deadline:
-            result["late"] += 1
-    result["errors"] = result["errors"][:20]
+    result = summarize(sent, replies, deadline)
+    result["send_seconds"] = round(send_elapsed, 2)
     print(json.dumps(result))
 
 
