@@ -122,6 +122,17 @@
   - name: Load topo variables
     include_vars: "vars/topo_{{ topo }}.yml"
 
+  - name: Verify converged topology data for cSONiC T1-LAG
+    fail:
+      msg: >-
+        cSONiC topo='t1-lag' requires a converged topology definition;
+        run testbed-cli.sh so csonic_topo_converger prepares the topology.
+    when:
+      - vm_type | default('ceos') == 'csonic'
+      - topo == 't1-lag'
+      - use_converged_peers | default(false) | bool
+      - not (topo_is_multi_vrf | default(false) | bool)
+
   - name: Read duts minigraph
     conn_graph_facts:
       host: "{{ duts_name }}"

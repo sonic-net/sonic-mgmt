@@ -211,19 +211,35 @@ def _run_cli(tmp_path, action, file_format="yaml",
     return result, log
 
 
-def test_direct_add_playbook_has_target_only_fail_closed_guard():
+def test_direct_add_playbook_has_target_only_fail_closed_guards():
     plays = yaml.safe_load(ADD_TOPO_PLAYBOOK_PATH.read_text())
-    task = next(
-        task for task in plays[0]["pre_tasks"]
+    tasks = plays[0]["pre_tasks"]
+    request_guard = next(
+        task for task in tasks
         if task.get("name") == "Require converged peers for cSONiC T1-LAG"
     )
+    topology_guard = next(
+        task for task in tasks
+        if task.get("name") == "Verify converged topology data for cSONiC T1-LAG"
+    )
 
-    assert task["when"] == [
+    assert request_guard["when"] == [
         "vm_type | default('ceos') == 'csonic'",
         "topo == 't1-lag'",
         "not (use_converged_peers | default(false) | bool)",
     ]
-    assert "unconverged cSONiC T1-LAG is not supported" in task["fail"]["msg"]
+    assert "unconverged cSONiC T1-LAG is not supported" in request_guard["fail"]["msg"]
+    assert topology_guard["when"] == [
+        "vm_type | default('ceos') == 'csonic'",
+        "topo == 't1-lag'",
+        "use_converged_peers | default(false) | bool",
+        "not (topo_is_multi_vrf | default(false) | bool)",
+    ]
+    assert "requires a converged topology definition" in topology_guard["fail"]["msg"]
+    assert tasks.index(topology_guard) > next(
+        index for index, task in enumerate(tasks)
+        if task.get("name") == "Load topo variables"
+    )
 
 
 @pytest.mark.parametrize("flag", [False, "False", "false"])
@@ -372,6 +388,15 @@ def test_cli_refresh_dut_forwards_converged_flag_to_direct_playbook(tmp_path):
         if "testbed_add_vm_topology.yml" in line
     )
     assert "use_converged_peers=True" in refresh_call
+
+
+def test_cli_config_vm_preserves_requested_testbed_name(tmp_path):
+    result, command_log = _run_cli(
+        tmp_path, "config-vm", use_converged_peers="true", vm_type="ceos")
+
+    assert result.returncode == 0, result.stderr
+    assert "found testbed unit-testbed" in result.stdout
+    assert "eos.yml" in command_log
 
 
 @pytest.mark.parametrize(
