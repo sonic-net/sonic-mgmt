@@ -258,7 +258,8 @@ def setup_dut_ptf(ptfhost, duthost, tbinfo, vlan_intfs_dict, asic=None):
     host_interfaces = tbinfo["topo"]["ptf_map"][str(dut_indx)]
     ptf_ports_available_in_topo = {}
     for key in host_interfaces:
-        ptf_ports_available_in_topo[host_interfaces[key]] = "eth{}".format(key)
+        ptf_ports_available_in_topo[host_interfaces[key]] = "eth{}".format(
+            host_interfaces[key] if asic is not None else key)
 
     # Get ptf_ports (behind / not behind lag) used for creating ptf lag by ptf_ports_available_in_topo and dut_ports
     for port_id in ptf_ports_available_in_topo:
@@ -370,25 +371,30 @@ def running_vlan_ports_list(duthosts, rand_one_dut_hostname, rand_selected_dut, 
 
     if config_portchannels:
         for po in config_portchannels:
+            if po not in config_ports_vlan:
+                continue
+            # Members without a PTF index (e.g. internal ports of multi-ASIC DUTs) can't be used
+            port_index = [config_port_indices[member] for member in list(config_portchannels[po].keys())
+                          if member in config_port_indices]
+            if not port_index:
+                continue
             vlan_port = {
                 'dev': po,
-                'port_index': [config_port_indices[member] for member in list(config_portchannels[po].keys())],
+                'port_index': port_index,
                 'permit_vlanid': [],
-                'ip_version': None
+                'ip_version': None,
+                'pvid': 0
             }
-            if po in config_ports_vlan:
-                vlan_port['pvid'] = 0
-                for vlan in config_ports_vlan[po]:
-                    if 'vlanid' not in vlan or 'ip' not in vlan or 'tagging_mode' not in vlan:
-                        continue
-                    if vlan['tagging_mode'] == 'untagged':
-                        vlan_port['pvid'] = vlan['vlanid']
-                    vlan_port['permit_vlanid'].append(vlan['vlanid'])
-                    # Store IP version (use the first one found)
-                    if vlan_port['ip_version'] is None and 'ip_version' in vlan:
-                        vlan_port['ip_version'] = vlan['ip_version']
-            if 'pvid' in vlan_port:
-                vlan_ports_list.append(vlan_port)
+            for vlan in config_ports_vlan[po]:
+                if 'vlanid' not in vlan or 'ip' not in vlan or 'tagging_mode' not in vlan:
+                    continue
+                if vlan['tagging_mode'] == 'untagged':
+                    vlan_port['pvid'] = vlan['vlanid']
+                vlan_port['permit_vlanid'].append(vlan['vlanid'])
+                # Store IP version (use the first one found)
+                if vlan_port['ip_version'] is None and 'ip_version' in vlan:
+                    vlan_port['ip_version'] = vlan['ip_version']
+            vlan_ports_list.append(vlan_port)
 
     for i, port in enumerate(ports_list):
         vlan_port = {
