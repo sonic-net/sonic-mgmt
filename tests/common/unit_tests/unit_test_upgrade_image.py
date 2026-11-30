@@ -72,7 +72,7 @@ def environment():
 
 def assert_targeted_reboot(hosts):
     hosts.command.assert_called_once_with(
-        "sudo /sbin/reboot", target_hosts=["dut-no-pdu"], module_attrs={"async": 300, "poll": 0}
+        "/sbin/reboot", target_hosts=["dut-no-pdu"], module_attrs={"become": True, "async": 300, "poll": 0}
     )
 
 
@@ -229,7 +229,7 @@ def test_missing_graph_entries_reach_fallback(environment, graph):
     env.localhost.conn_graph_facts.return_value = {"ansible_facts": graph}
     env.ns["main"](env.args)
     assert env.hosts.command.call_args_list == [
-        call("sudo /sbin/reboot", target_hosts=[name], module_attrs={"async": 300, "poll": 0})
+        call("/sbin/reboot", target_hosts=[name], module_attrs={"become": True, "async": 300, "poll": 0})
         for name in env.hosts.hostnames
     ]
     env.hosts.get_host_visible_vars.assert_not_called()

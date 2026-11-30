@@ -4,7 +4,8 @@
 
 Main purpose of this script is to upgrade SONiC image for nightly tests. Based on the arguments passed in, the script
 may power cycle the devices before upgrade. Or only power cycle the devices only when they are unreachable.
-If no PDU manager is available, it attempts sudo /sbin/reboot over SSH instead. This fallback requires working SSH;
+If no PDU manager is available, it attempts /sbin/reboot over SSH using Ansible privilege escalation instead.
+This fallback requires working SSH;
 it cannot recover an SSH-unreachable device.
 
 Before upgrade to the target image, this script may upgrade to a previous image firstly. This is to avoid that the
@@ -161,12 +162,12 @@ def upgrade_dpu_images(sonichosts, dpu_image_url):
 
 def reboot_without_pdu(sonichosts, hostname):
     """Request an asynchronous SSH reboot of only this host when no PDU manager is available."""
-    logger.warning("No PDU manager for %s, trying sudo /sbin/reboot over SSH", hostname)
+    logger.warning("No PDU manager for %s, trying /sbin/reboot over SSH with Ansible privilege escalation", hostname)
     try:
         sonichosts.command(
-            "sudo /sbin/reboot",
+            "/sbin/reboot",
             target_hosts=[hostname],
-            module_attrs={"async": 300, "poll": 0}
+            module_attrs={"become": True, "async": 300, "poll": 0}
         )
     except HostsUnreachable as e:
         logger.error("Cannot reboot %s over SSH: host is SSH-unreachable; manual recovery required: %s", hostname, e)
