@@ -29,6 +29,8 @@ pytestmark = [
 TABLE = 'PMON_DAEMON'
 STATE_TABLE = 'PMON_DAEMON_TABLE'
 YANG_MODEL = '/usr/local/yang-models/sonic-pmon-daemon.yang'
+# The command line of a daemon's process, Python or Rust; not that of a wrapper shell.
+DAEMON_COMMAND = r'^([^ ]*python[0-9.]* )?/usr/(local/)?bin/{}( |$)'
 # Why a daemon asked to run in Rust runs in Python. Not 'not_supported': an image that
 # installs a daemon's Rust binary without the template's choice for it is broken.
 PYTHON_REASONS = ('rust_not_installed', 'python2_platform_api')
@@ -73,6 +75,22 @@ def rust_installed(duthost, daemon):
     return duthost.shell('docker exec pmon test -x /usr/bin/{}'.format(daemon), module_ignore_errors=True)['rc'] == 0
 
 
+def daemon_exe(duthost, daemon):
+    """The executable running the daemon. Its supervisor program can start it through a wrapper,
+    as delay_ycabled's 'bash -c "sleep 30 && ..."' does, so find the process by its command line."""
+    exe = {}
+
+    def started():
+        pid = duthost.shell("docker exec pmon pgrep -o -f '{}'".format(DAEMON_COMMAND.format(daemon)),
+                            module_ignore_errors=True)['stdout'].strip()
+        exe['path'] = pid and duthost.shell('docker exec pmon readlink /proc/{}/exe'.format(pid),
+                                            module_ignore_errors=True)['stdout'].strip()
+        return bool(exe['path'])
+
+    pytest_assert(wait_until(60, 5, 0, started), '{} does not run in pmon'.format(daemon))
+    return exe['path']
+
+
 def restart_pmon(duthost, daemons):
     # Several restarts in a row would hit the service's start limit.
     duthost.shell('sudo systemctl reset-failed pmon; sudo systemctl restart pmon')
@@ -82,8 +100,7 @@ def restart_pmon(duthost, daemons):
 def check_daemon(duthost, daemon, row, implementation, sources):
     """The daemon's process runs what STATE_DB says, which is `implementation`
     unless pmon says why not, chosen by one of `sources`."""
-    _, pid = duthost.get_pmon_daemon_status(daemon)
-    exe = duthost.shell('docker exec pmon readlink /proc/{}/exe'.format(pid))['stdout'].strip()
+    exe = daemon_exe(duthost, daemon)
     rust = exe == '/usr/bin/' + daemon
     pytest_assert(row['implementation'] == ('rust' if rust else 'python'),
                   '{} runs {}, but STATE_DB says {}'.format(daemon, exe, row))
