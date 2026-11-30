@@ -29,11 +29,11 @@ Execution order::
     `- test_system_cmis_bootup_low_power_mode
          |- <body>: skip unless at least one CMIS active optical port
                     has cmis_bootup_low_power_test_supported True
-         `-         disable xcvrd at boot -> fail early if pmon would
-                    still define critical xcvrd -> cold reboot (safe_reboot:
+         `-         disable xcvrd at boot -> cold reboot (safe_reboot:
                     waits for critical services/processes) -> wait for
-                    port creation -> verify LPMode
-                    On -> revert + restart pmon -> Standard Port Recovery
+                    port creation -> setup error if xcvrd is RUNNING,
+                    else verify LPMode On -> revert + restart pmon ->
+                    Standard Port Recovery
   session end
     `- _system_post_session_checks (system/conftest.py)
 
@@ -71,18 +71,9 @@ _DEFAULT_COLD_REBOOT_SETTLE_SEC = 400
 _DEFAULT_PMON_RESTART_SETTLE_SEC = 120
 
 
-def _max_system_attr(port_attributes_dict, ports, key, default):
-    """Largest ``key`` across ``ports``' SYSTEM_ATTRIBUTES - the one shared
-    wait that covers every port in a batched step."""
-    return max(
-        port_attributes_dict[port].get(SYSTEM_ATTRIBUTES_KEY, {}).get(key, default)
-        for port in ports
-    )
-
-
 def test_system_low_power_mode(
     duthost, port_attributes_dict, expected_pid_changes,
-    lport_to_first_subport_mapping,
+    lport_to_first_subport_mapping, port_peers,
 ):
     """
     Toggle each transceiver that supports it into low power mode and back,
@@ -98,19 +89,19 @@ def test_system_low_power_mode(
     health_baseline = capture_baseline(duthost)
     failures = []
 
-    recover_sec = _max_system_attr(
+    recover_sec = scenario_ops.max_system_attr(
         port_attributes_dict, ports,
         "transceiver_reset_i2c_recover_sec", _DEFAULT_RESET_I2C_RECOVER_SEC,
     )
-    settle_wait = scenario_ops.scale_bulk_wait(_max_system_attr(
+    settle_wait = scenario_ops.scale_bulk_wait(scenario_ops.max_system_attr(
         port_attributes_dict, ports, "port_startup_wait_sec", _DEFAULT_PORT_STARTUP_WAIT_SEC,
     ), len(ports))
 
-    failures.extend(scenario_ops.perform_ports_lpmode_set(duthost, ports, low_power=False))
+    failures.extend(scenario_ops.perform_ports_lpmode_set(duthost, ports, low_power=False)[0])
 
     try:
         logger.info("Setting %d port(s) to low power mode", len(ports))
-        failures.extend(scenario_ops.perform_ports_lpmode_set(duthost, ports, low_power=True))
+        failures.extend(scenario_ops.perform_ports_lpmode_set(duthost, ports, low_power=True)[0])
         time.sleep(recover_sec)
 
         failures.extend(wait_ports_oper_status(
@@ -128,12 +119,25 @@ def test_system_low_power_mode(
         ))
     finally:
         logger.info("Restoring %d port(s) to high power mode", len(ports))
-        restore_failures = scenario_ops.perform_ports_lpmode_set(duthost, ports, low_power=False)
-        if restore_failures:
+        restore_failures, lpmode_by_port = scenario_ops.perform_ports_lpmode_set(
+            duthost, ports, low_power=False,
+        )
+        # Only a module left in low power ends the session: a port that still
+        # shows On in the post-restore read, or every port if that read failed.
+        # A set error on a port that never entered low power (e.g. sfputil
+        # prints Failed for a flat-memory module) is an ordinary failure.
+        if lpmode_by_port is None:
             pytest.exit(
-                "Could not restore high power mode after low power mode test: "
+                "Could not confirm high power mode after low power mode test: "
                 + "; ".join(restore_failures)
             )
+        stuck = [port for port in ports if lpmode_by_port.get(port) == "On"]
+        if stuck:
+            pytest.exit(
+                f"Could not restore high power mode on {', '.join(stuck)} after low power "
+                "mode test: " + "; ".join(restore_failures)
+            )
+        failures.extend(f"[restore] {failure}" for failure in restore_failures)
     time.sleep(recover_sec)
 
     logger.info(
@@ -145,6 +149,7 @@ def test_system_low_power_mode(
         link_up_timeout_sec=settle_wait,
         health_baseline=health_baseline,
         lport_to_first_subport_mapping=lport_to_first_subport_mapping,
+        port_peers=port_peers,
         expected_pid_changes=expected_pid_changes,
     )
     if not result["passed"]:
@@ -163,7 +168,7 @@ def test_system_low_power_mode(
 @pytest.mark.disable_loganalyzer
 def test_system_cmis_bootup_low_power_mode(
     duthost, localhost, port_attributes_dict, expected_pid_changes,
-    lport_to_first_subport_mapping,
+    lport_to_first_subport_mapping, port_peers,
 ):
     """
     Disable xcvrd at boot, cold-reboot, and verify every CMIS transceiver
@@ -183,10 +188,10 @@ def test_system_cmis_bootup_low_power_mode(
             "no CMIS active optical port has cmis_bootup_low_power_test_supported True"
         )
 
-    cold_reboot_settle_sec = _max_system_attr(
+    cold_reboot_settle_sec = scenario_ops.max_system_attr(
         port_attributes_dict, ports, "cold_reboot_settle_sec", _DEFAULT_COLD_REBOOT_SETTLE_SEC,
     )
-    pmon_restart_settle_sec = _max_system_attr(
+    pmon_restart_settle_sec = scenario_ops.max_system_attr(
         port_attributes_dict, ports, "pmon_restart_settle_sec", _DEFAULT_PMON_RESTART_SETTLE_SEC,
     )
 
@@ -195,28 +200,38 @@ def test_system_cmis_bootup_low_power_mode(
     # A cold reboot restarts every monitored process, not just xcvrd.
     expected_pid_changes.update(DEFAULT_MONITORED_PROCESSES)
 
-    original_daemon_control, setup_err = state_management.enable_pmon_skip_xcvrd(duthost)
+    original_daemon_control, written, setup_err = state_management.enable_pmon_skip_xcvrd(duthost)
     if setup_err:
-        restore_err = state_management.restore_pmon_daemon_control(duthost, original_daemon_control)
+        # Revert only a file the helper wrote: after a failed read nothing changed,
+        # and restoring original_text=None would delete the file.
+        restore_err = (
+            state_management.restore_pmon_daemon_control(duthost, original_daemon_control)
+            if written else None
+        )
         if restore_err:
             pytest.exit(f"Could not disable xcvrd at boot ({setup_err}) nor revert it ({restore_err})")
         pytest.fail(f"Could not disable xcvrd at boot: {setup_err}")
 
     try:
-        # Fail now rather than wait out a boot that can't come up healthy.
-        mismatch_err = state_management.check_skip_xcvrd_critical_mismatch(duthost)
-        if mismatch_err:
-            pytest.fail(f"Cannot run CMIS boot-up low power mode test: {mismatch_err}")
-
         logger.info("Cold rebooting DUT with xcvrd disabled at boot")
         scenario_ops.perform_cold_reboot(duthost, localhost, safe_reboot=True)
         scenario_ops.wait_ports_created(duthost, ports, cold_reboot_settle_sec)
 
-        logger.info("Verifying CMIS transceivers are in low power mode after boot-up")
-        lpmode_by_port, lpmode_err = cli_helpers.sfputil_show_lpmode(duthost)
+        # Precondition: the boot-up power state is only observable if xcvrd did
+        # not start. A RUNNING xcvrd means skip_xcvrd was not honored.
+        xcvrd_status, _ = duthost.get_pmon_daemon_status("xcvrd")
+        lpmode_by_port, lpmode_err = None, None
+        if xcvrd_status == "RUNNING":
+            failures.append(
+                "setup error: xcvrd is RUNNING after boot with skip_xcvrd set in "
+                "pmon_daemon_control.json, so the boot-up power state cannot be observed"
+            )
+        else:
+            logger.info("Verifying CMIS transceivers are in low power mode after boot-up")
+            lpmode_by_port, lpmode_err = cli_helpers.sfputil_show_lpmode(duthost)
         if lpmode_err:
             failures.append(lpmode_err)
-        else:
+        elif lpmode_by_port is not None:
             for port in ports:
                 actual = (lpmode_by_port.get(port) or "").strip()
                 if actual.lower() != "on":
@@ -248,6 +263,7 @@ def test_system_cmis_bootup_low_power_mode(
         link_up_timeout_sec=pmon_restart_settle_sec,
         health_baseline=health_baseline,
         lport_to_first_subport_mapping=lport_to_first_subport_mapping,
+        port_peers=port_peers,
         expected_pid_changes=expected_pid_changes,
     )
     if not result["passed"]:
