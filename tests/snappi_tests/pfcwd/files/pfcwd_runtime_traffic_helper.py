@@ -318,7 +318,7 @@ def __run_traffic(api, config, duthost, port, all_flow_names, pfcwd_start_delay_
         cs.protocol.all.state = cs.protocol.all.START
         api.set_control_state(cs)
         wait(30, "For Protocols To start")
-        import pdb; pdb.set_trace()
+
         protocolsSummary = StatViewAssistant(ixnet, 'Protocols Summary')
         for row in protocolsSummary.Rows:
             if row['Sessions Not Started'] != '0' or row['Sessions Down'] != '0':
@@ -342,7 +342,7 @@ def __run_traffic(api, config, duthost, port, all_flow_names, pfcwd_start_delay_
     else:
         logger.info('Wait for Arp to Resolve ...')
         wait_for_arp(api, max_attempts=30, poll_interval_sec=2)
-    import pdb; pdb.set_trace()
+
     logger.info('Starting transmit on all flows ...')
     if ptype:
         for trafficItem in ixnet.Traffic.TrafficItem.find():
