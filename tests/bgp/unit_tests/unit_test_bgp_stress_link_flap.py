@@ -13,6 +13,7 @@ from bgp import test_bgp_stress_link_flap as bgp_stress  # noqa: E402
 from bgp.test_bgp_stress_link_flap import (  # noqa: E402
     add_route_to_dut_lo,
     get_bgp_monitor_backplane,
+    is_bgp_monitor_session_established,
 )
 
 
@@ -130,3 +131,45 @@ def test_ordinary_route_commands_remain_unchanged():
         "ip route add fc00:1::32 via fc0a::1d",
         "ping fc00:1::32 -c 3 -I backplane",
     ]
+
+
+def test_converged_route_probe_retries_until_backplane_is_ready():
+    ptfhost = Mock()
+    responses = iter([
+        {"rc": 0},  # IPv4 route
+        {"rc": 1}, {"rc": 0},  # IPv4 probes
+        {"rc": 0},  # IPv6 route
+        {"rc": 1}, {"rc": 0},  # IPv6 probes
+    ])
+    ptfhost.shell.side_effect = lambda *args, **kwargs: next(responses)
+
+    def retry(_timeout, _interval, _delay, probe):
+        return probe() or probe()
+
+    with patch.object(bgp_stress.time, "sleep"), patch.object(bgp_stress, "wait_until", retry):
+        assert add_route_to_dut_lo(
+            ptfhost,
+            {"ARISTA01T1": {"ipv4": "10.10.246.100", "ipv6": "fc0a::64"}},
+            "10.1.0.32",
+            "fc00:1::32",
+            "10.10.246.101",
+            "fc0a::65",
+            True,
+        ) == ("10.10.246.100", "fc0a::64")
+
+
+def test_monitor_readiness_requires_every_requested_session():
+    duthost = Mock()
+    duthost.shell.return_value = {"stdout": '''{
+        "ipv4Unicast": {"peers": {"10.10.246.101": {"state": "Established"}}},
+        "ipv6Unicast": {"peers": {"fc0a::65": {"state": "Active"}}}
+    }'''}
+    assert not is_bgp_monitor_session_established(
+        duthost, ["10.10.246.101", "fc0a::65"])
+
+    duthost.shell.return_value = {"stdout": '''{
+        "ipv4Unicast": {"peers": {"10.10.246.101": {"state": "Established"}}},
+        "ipv6Unicast": {"peers": {"fc0a::65": {"state": "Established"}}}
+    }'''}
+    assert is_bgp_monitor_session_established(
+        duthost, ["10.10.246.101", "fc0a::65"])
