@@ -107,9 +107,16 @@ def restore_image_ut2(localhost, duthosts, upgrade_path_lists, tbinfo, conn_grap
     if 't2_single_node' in tbinfo['topo']['name']:
         dut = duthosts[0]
         config = json.loads(dut.shell("sonic-cfggen -d --print-data", verbose=False)['stdout'])
-        preserved_config = {"DNS_NAMESERVER": config.get("DNS_NAMESERVER", {})}
-        if config.get("MACSEC_PROFILE"):
-            preserved_config["MACSEC_PROFILE"] = config["MACSEC_PROFILE"]
+        preserved_config = {"dns": config.get("DNS_NAMESERVER", {}), "macsec_profiles": {}}
+        namespaces = dut.get_asic_namespace_list() if dut.is_multi_asic else [None]
+        for namespace in namespaces:
+            namespace_config = config
+            if dut.is_multi_asic:
+                namespace_config = json.loads(dut.shell(
+                    "sonic-cfggen -n {} -d --print-data".format(namespace), verbose=False)['stdout'])
+            profiles = namespace_config.get("MACSEC_PROFILE", {})
+            if profiles:
+                preserved_config["macsec_profiles"][namespace] = profiles
 
     yield preserved_config
 
