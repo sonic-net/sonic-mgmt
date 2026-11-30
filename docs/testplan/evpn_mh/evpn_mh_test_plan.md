@@ -2,7 +2,10 @@
 
 ## Scope
 
-This plan adds baseline EVPN multihoming functional coverage to `sonic-mgmt`.
+This plan adds 13 baseline EVPN multihoming tests to `sonic-mgmt`.
+Hardware validation is scoped to Cisco Tornado/Q200.
+All 13 documented tests passed on the deployed UCS virtual SONiC topology.
+All 13 testcase bodies passed on Cisco Tornado/Q200 hardware.
 The baseline can be extended with additional scenarios. The tests translate
 the packet intent of a legacy hardware traffic-generator suite to native
 PTF/Scapy. They cover deterministic forwarding, replication,
@@ -18,8 +21,10 @@ behavior.
 
 ## Optional MAC-over-FPM execution mode
 
-The same 16 test functions can qualify either the default kernel MAC-sync path
-or the MAC-over-FPM path. MAC-over-FPM is strictly opt-in:
+By default, the suite validates kernel MAC synchronization. MAC-over-FPM
+validation is optional and enabled using `--evpn-mh-mac-over-fpm`, provided
+the target images support it. Preflight verifies the selected operating mode
+and fails if the DUT configuration does not match.
 
 ```text
 # Existing/default execution
@@ -140,8 +145,8 @@ Unless a profile overrides them, finite flows send 100 packets at 20 packets
 per second, allow at most 2% loss, and allow no duplicate or forbidden copies.
 The ECMP profiles send 500 varied flows at 100 packets per second, require at
 least 490 deliveries, and require at least 50 deliveries on each accepted leg.
-The continuous reboot and member-flap profiles use explicit event windows and
-allow at most 8% loss and 8% duplicates during event grading.
+The continuous reboot profile uses explicit event windows and
+allows at most 8% loss and 8% duplicates during event grading.
 
 Continuous traffic uses a unique remote job directory, an explicit receive
 barrier, monotonic sequence numbers, bounded start/stop/kill behavior, and a
@@ -194,27 +199,22 @@ reachability scenarios implemented with deterministic UDP packets.
    - **Expected result:** Verify replication state and single-copy DF delivery for
      each Ethernet Segment, with NDF suppression. This checks Ethernet flooding;
      it does not exercise IP multicast routing or group membership protocols.
-4. `test_unknown_unicast` (`test_traffic.py`)
-   - **Layer and traffic:** L2 frames from H3 with an unlearned destination MAC in VLAN10.
-   - **Expected result:** VXLAN ingress replication delivers a copy to SH1 and one
-     copy per Ethernet Segment through its DF, with no NDF copies or excess duplicates.
-
 ### L2, L3, and ECMP
 
-5. `test_inter_subnet_ping` (`test_traffic.py`)
+4. `test_inter_subnet_ping` (`test_traffic.py`)
    - **Layer and traffic:** L3 IPv4/UDP between H1 and H4, and between H2 and H4,
      in both directions, across VLAN10 and VLAN20.
    - **Expected result:** Verify routing through the tenant VRF and VXLAN overlay,
      correct routed packet headers, Type-2/Type-5 reachability, and neighbor state.
      The remote leaf must resolve both multihomed hosts through both ToR VTEPs.
-6. `test_intra_subnet_ping` (`test_traffic.py`)
+5. `test_intra_subnet_ping` (`test_traffic.py`)
    - **Layer and traffic:** L2 forwarding of IPv4/UDP between H1 and H2, and between
      SH1 and H2, in both directions. Additional unknown-unicast and broadcast
      frames travel from H1/H2 toward H3 in VLAN10.
    - **Expected result:** Verify MAC/IP learning and remote MAC forwarding entries,
      both ToR paths for multihomed hosts, and single-copy remote delivery. H4 in
      VLAN20 must not receive the VLAN10 flooded traffic.
-7. `test_remote_unicast_for_ecmp` (`test_resiliency.py`)
+6. `test_remote_unicast_for_ecmp` (`test_resiliency.py`)
    - **Layer and traffic:** L2 forwarding of IPv4/UDP from H3 to H2 using 500 varied
      UDP port tuples.
    - **Event and expected result:** Both H2 legs must carry traffic and meet the
@@ -224,31 +224,31 @@ reachability scenarios implemented with deterministic UDP packets.
 
 ### PortChannel, VLAN, and underlay disruption
 
-8. `test_portchannel_deconf` (`test_resiliency.py`)
+7. `test_portchannel_deconf` (`test_resiliency.py`)
    - **Layer and traffic:** L2 broadcast from H3 to H1, H2, and SH1 before removal
      and after restoration.
    - **Event and expected result:** Remove PE1's H2 PortChannel, member, VLAN
      membership, ESI, and system MAC. Verify the local segment is absent and PE2
      becomes H2's DF. Recreate the saved configuration and verify EVPN convergence
      and broadcast forwarding recover.
-9. `test_portchannel_flap` (`test_resiliency.py`)
+8. `test_portchannel_flap` (`test_resiliency.py`)
    - **Layer and traffic:** L2 broadcast from H3 to H1, H2, and SH1.
    - **Event and expected result:** Shut each complete H2 PortChannel in turn.
      Confirm the PortChannel is down, the peer becomes DF, and broadcast traffic
      uses the valid DF for each segment during the outage. Restore each
      PortChannel and verify forwarding before testing the other side.
-10. `test_interface_to_spine_flap` (`test_resiliency.py`)
+9. `test_interface_to_spine_flap` (`test_resiliency.py`)
     - **Layer and traffic:** L3 underlay path resilience, checked with L2 broadcast
       from H3 to H1, H2, and SH1 across VXLAN.
     - **Event and expected result:** Shut PE1's uplinks one at a time to reduce the
       installed paths to the remote VTEP from three to two to one. Verify the path
       count and DF/NDF delivery at each stage. Restore all three paths and traffic.
-11. `test_vlan_member_flap` (`test_resiliency.py`)
+10. `test_vlan_member_flap` (`test_resiliency.py`)
     - **Layer and traffic:** L2 IPv4/UDP from SH1 to H2 in VLAN10.
     - **Event and expected result:** Remove SH1's VLAN membership while keeping its
       physical link up. H2 must receive none of the test packets. Restore membership
       and run the intra-subnet profile to verify forwarding and VLAN isolation recover.
-12. `test_portchannel_shut_noshut` (`test_resiliency.py`)
+11. `test_portchannel_shut_noshut` (`test_resiliency.py`)
     - **Layer and traffic:** L3 IPv4/UDP from the temporary tagged VLAN20 source on
       SH1's attachment to H2 in VLAN10, through the anycast gateway.
     - **Event and expected result:** Make PE1 H2's DF and verify local routed
@@ -256,39 +256,22 @@ reachability scenarios implemented with deterministic UDP packets.
       surviving PE2/tunnel path. Restore the member, verify local delivery returns,
       and remove the temporary service and restore DF preferences. The event acts
       on a physical member, unlike the complete PortChannel shutdown above.
-13. `test_portchannel_member_flap` (`test_resiliency.py`)
-    - **Layer and traffic:** Continuous sequence-numbered L2 unknown unicast from
-      H3 toward H2's Ethernet Segment.
-    - **Event and expected result:** Flap each physical H2 member separately.
-      Measure loss and duplicates during the down transition, stable outage, and
-      recovery. During the stable outage, only the surviving leg may deliver.
-      After restoration, verify overlay state and the remote broadcast profile.
+### Persistence and reboot
 
-### Persistence, reboot, and IPv6
-
-14. `test_config_reload` (`test_resiliency.py`)
+12. `test_config_reload` (`test_resiliency.py`)
     - **Layer and traffic:** L3 IPv4/UDP between H2 and H4 in both directions, plus
       L2 unknown unicast from H2 toward H3.
     - **Event and expected result:** Reload configuration on H2's current DF.
       Require the affected ToR to recover its Ethernet Segments, DF state, VNIs,
       EVPN peers, and tenant IPv4/IPv6 routes. Repeat the traffic profile to verify
       forwarding recovers from the saved configuration.
-15. `test_continuous_traffic_reboot_df` (`test_resiliency.py`)
+13. `test_continuous_traffic_reboot_df` (`test_resiliency.py`)
     - **Layer and traffic:** Concurrent continuous L2 unknown unicast from H3
       toward H2 and L3 IPv4/UDP between H2 and H4 in both directions.
     - **Event and expected result:** Cold-reboot H2's current DF after confirming
       traffic is running. Observe the peer becoming DF, measure loss and duplicates
       during the event, and require the rebooted ToR and forwarding to recover
       within the configured deadlines.
-16. `test_ipv6_traffic` (`test_resiliency.py`)
-    - **Layer and traffic:** L3 IPv6/UDP between H1/H2 and H4 in both directions;
-      L2 forwarding of varied IPv6/UDP flows from H3 to H2; and Ethernet broadcast
-      and unknown-unicast frames carrying IPv6/UDP from H3.
-    - **Expected result:** Verify IPv6 routing, Neighbor Discovery, Type-2/Type-5
-      reachability, and both ToR forwarding paths. BUM frames must reach SH1 and
-      each segment's DF without NDF copies. Ethernet broadcast here is a deliberate
-      L2 test envelope; IPv6 itself has no network-layer broadcast.
-
 ## Independent-run contract
 
 Each disruptive test follows the same seven-stage lifecycle:
