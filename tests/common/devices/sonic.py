@@ -56,6 +56,16 @@ PROCESS_TO_CONTAINER_MAP = {
     "syncd": "syncd"
 }
 UNKNOWN_ASIC = "unknown"
+
+
+def _ospf_interface_options(interface):
+    if isinstance(interface, dict):
+        name = interface['name'].replace('Port-Channel', 'PortChannel')
+        return name, interface.get('network', name), bool(interface.get('mtu_ignore'))
+    name = interface.replace('Port-Channel', 'PortChannel')
+    return name, name, False
+
+
 COUNTER_TYPE_CLI_MAP = {
     'QUEUE_STAT': 'queue',
     'PORT_STAT': 'port',
@@ -2853,6 +2863,97 @@ Totals               6450                 6449
                 'lag': lag_hash_fields,
                 'ecmp_algo': ecmp_hash_algorithm,
                 'lag_algo': lag_hash_algorithm}
+
+    def _run_ospf_vtysh(self, commands):
+        command = 'docker exec bgp vtysh {}'.format(
+            ' '.join('-c {}'.format(shlex.quote(item)) for item in commands)
+        )
+        result = self.shell(command, module_ignore_errors=True)
+        output = '{}\n{}'.format(result.get('stdout', ''), result.get('stderr', '')).lower()
+        if any(marker in output for marker in ('% unknown command', 'error', 'invalid')):
+            result = dict(result)
+            result['failed'] = True
+        return result
+
+    def add_static_route(self, prefix, nexthop, vrf=None):
+        """Add an FRR static route used by routing protocol tests."""
+        route = 'ip route {} {}'.format(prefix, nexthop)
+        if vrf:
+            route = '{} vrf {}'.format(route, vrf)
+        return self._run_ospf_vtysh([
+            'configure terminal',
+            route,
+            'do write',
+            'end',
+        ])
+
+    def remove_static_route(self, prefix, nexthop, vrf=None):
+        """Remove the static route added by :meth:`add_static_route`."""
+        route = 'no ip route {} {}'.format(prefix, nexthop)
+        if vrf:
+            route = '{} vrf {}'.format(route, vrf)
+        return self._run_ospf_vtysh([
+            'configure terminal',
+            route,
+            'do write',
+            'end',
+        ])
+
+    def configure_ospf(self, interfaces, router_id, area='0.0.0.0', bfd=False):
+        """Configure FRR OSPF using the same intent accepted by EosHost."""
+        daemons = ['ospfd']
+        if bfd:
+            daemons.append('bfdd')
+        starts = '; '.join(
+            'pgrep -x {0} >/dev/null || /usr/lib/frr/{0} -d'.format(daemon)
+            for daemon in daemons
+        )
+        result = self.shell(
+            'docker exec bgp bash -lc {}'.format(shlex.quote(starts)),
+            module_ignore_errors=True,
+        )
+        if result.get('rc', 0) != 0:
+            return result
+
+        interface_options = [_ospf_interface_options(interface) for interface in interfaces]
+        commands = [
+            'configure terminal',
+            'router ospf',
+            'router-id {}'.format(router_id),
+        ]
+        commands.extend(
+            'network {} area {}'.format(network, area)
+            for _, network, _ in interface_options
+        )
+        commands.extend([
+            'redistribute bgp',
+            'default-information originate',
+            'redistribute static',
+            'exit',
+        ])
+        for name, _, mtu_ignore in interface_options:
+            commands.extend(['interface {}'.format(name)])
+            if mtu_ignore:
+                commands.append('ip ospf mtu-ignore')
+            if bfd and not name.startswith('Loopback'):
+                commands.append('ip ospf bfd')
+            commands.append('exit')
+        commands.extend(['do write', 'end'])
+        return self._run_ospf_vtysh(commands)
+
+    def remove_ospf(self, interfaces=None, area='0.0.0.0', bfd=False):
+        """Remove fixture-owned OSPF state without creating explicit BFD peers."""
+        commands = ['configure terminal']
+        for interface in reversed(interfaces or []):
+            name, _, mtu_ignore = _ospf_interface_options(interface)
+            commands.append('interface {}'.format(name))
+            if bfd and not name.startswith('Loopback'):
+                commands.append('no ip ospf bfd')
+            if mtu_ignore:
+                commands.append('no ip ospf mtu-ignore')
+            commands.append('exit')
+        commands.extend(['no router ospf', 'do write', 'end'])
+        return self._run_ospf_vtysh(commands)
 
     def get_counter_poll_status(self):
         result_dict = {}
