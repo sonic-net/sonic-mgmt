@@ -13,7 +13,7 @@ TABLE_FIELDS = {
     "Interface", "OE", "OE Lanes", "ELS", "ELS Lasers", "Presence",
     "Module State", "Status", "Temperature (C)", "Low-power Mode", "Lane",
     "Tx Disable Status", "Configured Application", "Active Application",
-    "Data Path State", "Laser", "ELS Lane State", "Shared",
+    "Data Path State", "Laser", "ELS Lane State",
 }
 DIAGNOSTICS = ("not implemented", "invalid", "failed", "traceback", "no such command", "no such option",
                "missing option", "missing argument", "requires an argument", "must be supplied together")
@@ -73,30 +73,39 @@ def table_summary(output):
                 value = {"oe": {"id": oe[1], "bank": int(oe[2]), "lanes": lanes},
                          "els": {"id": els[1], "lasers": lasers}}
             elif headers == ["Interface", "ELS", "Presence"]:
-                if cells[2] not in ("Present", "Not present"):
+                presence = {"Present": True, "Not present": False, "N/A": None}
+                if cells[2] not in presence:
                     raise ValueError("Malformed presence cell")
-                value = {"present": cells[2] == "Present"}
+                value = {"present": presence[cells[2]]}
             elif len(headers) == 2 and headers[0] in ("OE", "ELS"):
                 name = name.lower()
-                if headers[1] == "Low-power Mode":
-                    if cells[1] not in ("On", "Off"):
-                        raise ValueError("Malformed low-power cell")
-                    value = cells[1] == "On"
-                elif headers[1] == "Temperature (C)":
-                    value = float(cells[1])
-                elif headers[1] in ("Module State", "Status"):
-                    value = bool(cells[1]) and cells[1] != "N/A"
-                    if cells[1] == "ModuleReady":
-                        ready_resources.append(name)
+                if cells[1] not in ("N/A", "Not Present"):
+                    if headers[1] == "Low-power Mode":
+                        if cells[1] not in ("On", "Off"):
+                            raise ValueError("Malformed low-power cell")
+                        value = cells[1] == "On"
+                    elif headers[1] == "Temperature (C)":
+                        value = float(cells[1])
+                    elif headers[1] in ("Module State", "Status"):
+                        value = bool(cells[1])
+                        if cells[1] == "ModuleReady":
+                            ready_resources.append(name)
+                if name in records:
+                    raise ValueError("Duplicate resource row")
+                records[name] = value
+                continue
             elif headers == ["Interface", "Lane", "Tx Disable Status"]:
                 lane = re.fullmatch(r"Lane ([1-9]\d*)", cells[1])
-                if not lane or cells[2] not in ("true", "false"):
+                states = {"true": True, "false": False, "N/A": None}
+                if not lane or cells[2] not in states:
                     raise ValueError("Malformed TX lane row")
                 key = "lane{:02d}".format(int(lane[1]) - 1)
                 if key in records.setdefault(name, {}):
                     raise ValueError("Duplicate TX lane row")
-                records[name][key] = cells[2] == "true"
+                records[name][key] = states[cells[2]]
             elif headers == ["Interface", "Lane", "Data Path State"]:
+                if cells[1] == "N/A" and cells[2] in ("N/A", "Not supported"):
+                    continue  # No datapath data to validate for this row.
                 lane = re.fullmatch(r"Lane ([1-9]\d*)", cells[1])
                 if not lane:
                     raise ValueError("Malformed datapath lane")
@@ -106,7 +115,13 @@ def table_summary(output):
                 datapath_lanes.add(key)
                 # Return the exact public-state comparison, not arbitrary text.
                 lane_rows.append({"port": name, "lane": key[1], "activated": cells[2] == "DataPathActivated"})
+            elif headers == ["Interface", "ELS", "Laser", "ELS Lane State"]:
+                unresolved = cells[2] == "N/A (needs laser_to_asic_lane_mapping)"
+                lane_rows.append({"port": name,
+                                  "valid_display": unresolved or cells[3] not in ("", "N/A", "Not Present")})
             elif headers == ["Interface", "Lane", "Configured Application", "Active Application"]:
+                if cells[1:] == ["N/A", "N/A", "N/A"]:
+                    continue  # A failed bulk read contains no application lanes.
                 lane = re.fullmatch(r"Lane ([1-9]\d*)", cells[1])
                 if not lane:
                     raise ValueError("Malformed Application lane")

@@ -2,9 +2,10 @@
 
 The suite follows the basic functional scope of
 [test_sfputil.py](../../tests/platform_tests/sfp/test_sfputil.py).
-The CLI contract is merged sonic-utilities #4864; lane-status requires the
-two-table output in sonic-utilities #5012 at
-`8383e122ba046346dd3fc1fc98dfbda364d181f6`.
+The CLI contract includes merged sonic-utilities #4864 and
+[sonic-utilities #5012](https://github.com/sonic-net/sonic-utilities/pull/5012)
+at `9e8675c5a4cbbd8c495ef958d6d6855aabb19fb0` for lane status and bulk
+readback behavior.
 
 ## Selection and checks
 
@@ -88,12 +89,17 @@ field names by endpoint/section, counts and read-status flags, never values or
 private labels. A field in another endpoint, info/monitor/threshold group or
 AdditionalValues cannot satisfy a missing required field.
 
-Lane status requires the exact public `DataPathActivated` state for every OE
-lane row displayed for connected CPO ports. Other states, empty/N/A and
-arbitrary nonempty text fail; malformed/duplicate datapath lane rows fail.
-Only port/lane identifiers and an activation boolean leave the DUT filter.
-ELS table headers and connected-port rows retain their existing checks,
-including unresolved-laser N/A output; no new ELS state requirement is added.
+Lane status checks the OE datapath and ELS lane tables. Every displayed
+connected-port OE lane must be `DataPathActivated`, and each connected port
+must have OE lane data. An ELS row with `Not supported` or unresolved laser
+mapping still allows the OE check to run. An absent ELS or unavailable
+ELS lane state fails for a connected port. The filter returns port/lane
+identifiers and validity flags.
+
+An unavailable row for a port or endpoint outside the connected test set
+can appear in bulk presence, temperature, low-power, Application, TX and
+lane-status output. The DUT filter keeps the remaining results parseable.
+The tests still require data for the connected ports and their endpoints.
 
 EEPROM sanity has two cases, OE and ELS. It reads each distinct associated
 endpoint once and each connected port's interface alias. The CLI selects its
@@ -113,12 +119,11 @@ An initially down port is not required to become up.
 
 The endpoint status case requires every associated connected OE to display the
 exact public state `ModuleReady`. For OE, ModuleLowPwr, transitional/fault states,
-empty/N/A and arbitrary nonempty text fail. ELS status instead checks only a
-nonempty, non-N/A displayed value: implementations may report power mode rather
-than CMIS readiness. No ELS status string or pending display change is prescribed,
-and a passing ELS status check does not establish readiness. The filter returns
-validity flags/ready resource IDs without raw status text. Temperature and
-low-power checks are unchanged; reset retains its independent readable-state check.
+empty/N/A and arbitrary nonempty text fail. ELS status requires a nonempty
+value and rejects `Not Present` and `N/A`. Implementations may report power mode.
+The filter returns validity flags and ready resource IDs. An explicitly
+unimplemented low-power readback leaves the status and temperature checks
+active. Reset retains its independent readable-state check.
 
 Like sfputil lpmode, the low-power case does not shut down/start up interfaces
 or change DOM polling. It changes only the endpoint low-power configuration;

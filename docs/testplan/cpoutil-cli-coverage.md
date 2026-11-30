@@ -1,7 +1,7 @@
 # cpoutil basic command coverage
 
-Updated 2026-11-10. Contract: merged sonic-utilities #4864; lane-status uses
-sonic-utilities #5012 at `8383e122ba046346dd3fc1fc98dfbda364d181f6`.
+Updated 2026-11-30. The CLI contract includes merged sonic-utilities #4864 and
+sonic-utilities #5012 at `9e8675c5a4cbbd8c495ef958d6d6855aabb19fb0`.
 There are 15 cases; this is not exhaustive command/argument acceptance.
 
 | Command after cpoutil | Basic test | Output/result checks |
@@ -11,10 +11,10 @@ There are 15 cases; this is not exhaustive command/argument acceptance.
 | show interface dom | test_cpoutil_dom | Detected, no Read errors, OE/ELS sections; public identifier/revision fields, Temperature/Vcc and their eight alarm/warning thresholds in the correct groups |
 | show interface tx-disable | test_cpoutil_tx_disable_query | true/false text cells, PORT lane count and common columns/resources |
 | show interface speed application | test_cpoutil_application | Exact subport lane rows, populated configured/active cells and public AppSel/Host/Media display syntax or N/A |
-| show interface lane-status | test_cpoutil_lane_status | Exactly two public tables, headers/connected-port rows; every displayed connected-port OE lane must be DataPathActivated |
+| show interface lane-status | test_cpoutil_lane_status | Two public tables with connected-port rows. Require DataPathActivated for the OE lanes. ELS Not supported or unresolved laser mapping still allows checking OE. |
 | show oe status / show els status | test_cpoutil_endpoint_status | OE ModuleReady; ELS nonempty/non-N/A status; OE Module State / ELS Status columns and associated rows |
 | show oe temperature / show els temperature | test_cpoutil_endpoint_status | Finite numeric value and common column |
-| show oe lpmode / show els lpmode | test_cpoutil_endpoint_status | On/Off text value and common column |
+| show oe lpmode / show els lpmode | test_cpoutil_endpoint_status | On/Off text value and common column where implemented |
 | config interface tx-disable | test_cpoutil_tx_disable | All associated restorable OE banks: save all, invert all, verify, restore all, verify, presence/link recovery |
 | config oe lpmode / config els lpmode | test_cpoutil_low_power | All associated supported endpoints: save all, invert all, verify, restore all, verify, presence/link recovery |
 | config oe reset / config els reset | test_cpoutil_reset | Deduplicated endpoints: rc=0, readable module, present interfaces and environment/link recovery |

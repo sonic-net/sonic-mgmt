@@ -272,7 +272,7 @@ def test_cpoutil_presence(duthosts, enum_rand_one_per_hwsku_frontend_hostname, c
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     records = run_cpoutil(duthost, "show interface presence")["table"]["records"]
     for port in connected_cpo_ports:
-        assert records[port]["present"] is True, "Connected CPO port is absent: " + port
+        assert records[port]["present"] is True, "Connected CPO port is absent or presence is unavailable: " + port
 
 
 def test_cpoutil_dom(duthosts, enum_rand_one_per_hwsku_frontend_hostname, connected_cpo_ports):
@@ -311,7 +311,13 @@ def test_cpoutil_endpoint_status(duthosts, enum_rand_one_per_hwsku_frontend_host
     state_heading = "Module State" if target == "oe" else "Status"
     queries = (("status", state_heading), ("temperature", "Temperature (C)"), ("lpmode", "Low-power Mode"))
     for command, heading in queries:
-        table = run_cpoutil(duthost, "show {} {}".format(target, command), optional=command == "lpmode")["table"]
+        result = run_cpoutil(duthost, "show {} {}".format(target, command),
+                             expected_rc=None if command == "lpmode" else 0)
+        if command == "lpmode" and result["rc"] == 1 and "not implemented" in result["stderr"]:
+            logger.info("Platform does not implement %s lpmode readback", target.upper())
+            continue
+        assert result["rc"] == 0, "{} {} failed: {}".format(target, command, result["stderr"])
+        table = result["table"]
         assert table["headers"] == [target.upper(), heading]
         records = table["records"]
         assert expected <= set(records)
@@ -325,7 +331,7 @@ def test_cpoutil_endpoint_status(duthosts, enum_rand_one_per_hwsku_frontend_host
                     # Check displayed data without prescribing a state string.
                     assert value is True, "ELS status is empty or N/A: " + name
             elif command == "temperature":
-                assert not isinstance(value, bool) and math.isfinite(value)
+                assert type(value) in (int, float) and math.isfinite(value), "Temperature unavailable: " + name
             else:
                 assert isinstance(value, bool)
 
@@ -569,10 +575,10 @@ def test_cpoutil_reset(duthosts, enum_rand_one_per_hwsku_frontend_hostname, conn
 def test_cpoutil_lane_status(duthosts, enum_rand_one_per_hwsku_frontend_hostname, connected_cpo_ports):
     """Check both lane tables and require connected OE lanes to be DataPathActivated."""
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-    tables = run_cpoutil(duthost, "show interface lane-status", optional=True)["table"]["tables"]
+    tables = run_cpoutil(duthost, "show interface lane-status")["table"]["tables"]
     assert [table["headers"] for table in tables] == [
         ["Interface", "Lane", "Data Path State"],
-        ["Interface", "ELS", "Laser", "ELS Lane State", "Shared"],
+        ["Interface", "ELS", "Laser", "ELS Lane State"],
     ], "Expected only the OE datapath and ELS lane tables"
     for table in tables:
         assert set(connected_cpo_ports) <= set(table["resources"]), "Connected CPO port missing from lane table"
@@ -580,3 +586,5 @@ def test_cpoutil_lane_status(duthosts, enum_rand_one_per_hwsku_frontend_hostname
         rows = [row for row in tables[0]["lane_rows"] if row["port"] == port]
         assert rows, "OE datapath lanes missing for " + port
         assert all(row["activated"] for row in rows), "Expected DataPathActivated for all OE lanes: " + port
+        assert all(row["valid_display"] for row in tables[1]["lane_rows"] if row["port"] == port), \
+            "ELS lane state unavailable for " + port
