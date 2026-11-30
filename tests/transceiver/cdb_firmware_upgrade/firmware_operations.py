@@ -631,7 +631,10 @@ def _download_invalid_binary_op(duthost, port, port_context, metadata_map,
                 )
         finally:
             if download_attempted:
-                _issue_cdb_abort(duthost, port, physical_index, "invalid-image cleanup")
+                phase = "invalid-image cleanup"
+                _, cleanup_err = _issue_cdb_abort(duthost, port, physical_index, phase)
+                if cleanup_err:
+                    failures.append(f"{phase} CDB abort failed: {cleanup_err}")
     return failures
 
 
