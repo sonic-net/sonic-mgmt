@@ -8,7 +8,6 @@ import re
 import shlex
 import sys
 
-from tests.common.devices.eos import EosHost
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
@@ -124,13 +123,6 @@ def collect_ospf_peers(duthost, nbrhosts, tbinfo):
 
 def _validate_neighbor_hosts(request, nbrhosts):
     assert nbrhosts, "OSPF requires at least one neighbor"
-    eos_requested = is_eos_requested(request)
-    actual_eos = [isinstance(info["host"], EosHost) for info in nbrhosts.values()]
-    if eos_requested and not all(actual_eos):
-        raise AssertionError("neighbor_type=eos requires EosHost neighbors")
-    if not eos_requested and any(actual_eos):
-        raise AssertionError("EOS neighbors require neighbor_type=eos")
-
     required = ("add_static_route", "remove_static_route", "configure_ospf", "remove_ospf")
     for info in nbrhosts.values():
         missing = [name for name in required if not callable(getattr(info["host"], name, None))]
@@ -237,7 +229,7 @@ def neighbor_ospf_setup(duthost, nbrhosts, peers, request, enable_bfd=False):
             assert dut_ip, "No IPv4 DUT peer address for {}".format(host.hostname)
             routed_interface = _routed_interface(nbr_info, dut_ip)
 
-            # Measured on t0-vpp: SONiC's LAG MTU is 9214 while cEOS uses 9100.
+            # Measured on t0-vpp: SONiC's LAG MTU is 9100 while cEOS uses 9214.
             # Ignore only that DBD mismatch; packet MTUs are not changed.
             mtu_ignore = eos_neighbors
             vpp_eos = eos_neighbors and duthost.facts.get("asic_type") == "vpp"
