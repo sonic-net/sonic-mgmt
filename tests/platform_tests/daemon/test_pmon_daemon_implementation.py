@@ -4,9 +4,9 @@ platform's pmon_daemon_control.json, and pmon applies it when it starts. pmon re
 PMON_DAEMON_TABLE|<daemon> what each daemon it can switch runs, where that choice came from, and the
 PMON_DAEMON fields it read.
 
-For the daemons pmon runs and can switch, these tests choose Python, then Rust, then the platform's
-choice, with 'config pmon-daemon' and with GCU, and check that each daemon's process, STATE_DB and
-'show pmon-daemon' agree.
+For the daemons pmon runs and can switch, these tests choose Python and Rust, then go back to the
+platform's choice, with 'config pmon-daemon' and with GCU. They check that each daemon's process,
+STATE_DB and 'show pmon-daemon' agree, and that going back restores what ran before.
 """
 import ast
 import logging
@@ -118,10 +118,18 @@ def check_daemon(duthost, daemon, row, implementation, sources):
                       '{} should run {}: {}'.format(daemon, implementation, row))
 
 
+def check_baseline(duthost, rows, baseline, daemons):
+    """Each of `daemons` runs as it did without PMON_DAEMON: its STATE_DB row is the baseline's."""
+    for daemon in daemons:
+        check_daemon(duthost, daemon, rows[daemon], None, ('platform', 'default'))
+        pytest_assert(rows[daemon] == baseline[daemon],
+                      '{}: {}, but {} without PMON_DAEMON'.format(daemon, rows[daemon], baseline[daemon]))
+
+
 @pytest.fixture
 def switchable(duthosts, rand_one_dut_hostname):
-    """The DUT and the daemons pmon runs and can switch, each running the platform's choice,
-    without a PMON_DAEMON entry. Restores PMON_DAEMON after the test."""
+    """The DUT and the STATE_DB rows of the daemons pmon runs and can switch, each running the
+    platform's choice: the baseline, without a PMON_DAEMON entry. Restores PMON_DAEMON after the test."""
     duthost = duthosts[rand_one_dut_hostname]
     daemons = sorted(running(duthost))
     if not daemons:
@@ -136,7 +144,7 @@ def switchable(duthosts, rand_one_dut_hostname):
         if saved or PENDING in duthost.shell('show pmon-daemon')['stdout']:
             write_rows(duthost, {})
             restart_pmon(duthost, daemons)
-        yield duthost, daemons
+        yield duthost, running(duthost)
     finally:
         write_rows(duthost, saved)
         restart_pmon(duthost, daemons)
@@ -145,8 +153,11 @@ def switchable(duthosts, rand_one_dut_hostname):
 def test_pmon_daemon_cli(switchable):
     """'config pmon-daemon implementation all' takes effect when pmon restarts, which
     'show pmon-daemon' notes meanwhile."""
-    duthost, daemons = switchable
-    for implementation in ('python', 'rust'):
+    duthost, baseline = switchable
+    daemons = sorted(baseline)
+    # End on the implementation the platform does not choose, so that 'default' shows.
+    rust_platform = any(row['implementation'] == 'rust' for row in baseline.values())
+    for implementation in ('rust', 'python') if rust_platform else ('python', 'rust'):
         duthost.shell('sudo config pmon-daemon implementation all {}'.format(implementation))
         pytest_assert(PENDING in duthost.shell('show pmon-daemon')['stdout'],
                       "'show pmon-daemon' does not note the change before pmon restarts")
@@ -161,34 +172,35 @@ def test_pmon_daemon_cli(switchable):
 
     duthost.shell('sudo config pmon-daemon implementation all default')
     restart_pmon(duthost, daemons)
-    rows = running(duthost)
-    for daemon in daemons:
-        check_daemon(duthost, daemon, rows[daemon], None, ('platform', 'default'))
+    check_baseline(duthost, running(duthost), baseline, daemons)
+
+
+def apply_gcu_patch(duthost, patch, tmpfile, daemons):
+    """Apply a GCU patch to PMON_DAEMON, which must restart pmon."""
+    started = pmon_started_at(duthost)
+    # PMON_DAEMON is a host table: /localhost on a multi-ASIC DUT.
+    patch = format_json_patch_for_multiasic(duthost=duthost, json_data=patch, is_host_specific=True)
+    expect_op_success(duthost, apply_patch(duthost, json_data=patch, dest_file=tmpfile))
+    pytest_assert(pmon_started_at(duthost) != started, 'GCU did not restart pmon to apply {}'.format(patch))
+    wait_for_pmon(duthost, daemons)
 
 
 def test_pmon_daemon_gcu(switchable):
-    """A GCU patch to PMON_DAEMON restarts pmon to apply it."""
-    duthost, daemons = switchable
+    """A GCU patch to PMON_DAEMON restarts pmon to apply it, to one daemon alone."""
+    duthost, baseline = switchable
+    daemons = sorted(baseline)
     # Switch a daemon that runs Rust to Python, else one whose Rust binary is installed to Rust.
-    rows = running(duthost)
-    daemon = min(daemons, key=lambda name: (rows[name]['implementation'] != 'rust',
+    daemon = min(daemons, key=lambda name: (baseline[name]['implementation'] != 'rust',
                                             not rust_installed(duthost, name)))
-    target = 'python' if rows[daemon]['implementation'] == 'rust' else 'rust'
-    patches = [
-        ([{'op': 'add', 'path': '/' + TABLE, 'value': {daemon: {'implementation': target}}}],
-         target, ('config_db',)),
-        ([{'op': 'remove', 'path': '/' + TABLE}], None, ('platform', 'default')),
-    ]
+    target = 'python' if baseline[daemon]['implementation'] == 'rust' else 'rust'
     tmpfile = generate_tmpfile(duthost)
     try:
-        for patch, implementation, sources in patches:
-            started = pmon_started_at(duthost)
-            # PMON_DAEMON is a host table: /localhost on a multi-ASIC DUT.
-            patch = format_json_patch_for_multiasic(duthost=duthost, json_data=patch, is_host_specific=True)
-            output = apply_patch(duthost, json_data=patch, dest_file=tmpfile)
-            expect_op_success(duthost, output)
-            pytest_assert(pmon_started_at(duthost) != started, 'GCU did not restart pmon to apply {}'.format(patch))
-            wait_for_pmon(duthost, daemons)
-            check_daemon(duthost, daemon, running(duthost)[daemon], implementation, sources)
+        apply_gcu_patch(duthost, [{'op': 'add', 'path': '/' + TABLE, 'value': {daemon: {'implementation': target}}}],
+                        tmpfile, daemons)
+        rows = running(duthost)
+        check_daemon(duthost, daemon, rows[daemon], target, ('config_db',))
+        check_baseline(duthost, rows, baseline, [name for name in daemons if name != daemon])
+        apply_gcu_patch(duthost, [{'op': 'remove', 'path': '/' + TABLE}], tmpfile, daemons)
+        check_baseline(duthost, running(duthost), baseline, daemons)
     finally:
         delete_tmpfile(duthost, tmpfile)
