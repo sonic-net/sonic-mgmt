@@ -669,7 +669,8 @@ def verify_current_routes_announced_to_neighs(dut_host, neigh_hosts, orig_routes
     return True
 
 
-def check_and_log_routes_diff(duthost, neigh_hosts, orig_routes_on_all_nbrs, cur_routes_on_all_nbrs, ip_ver):
+def check_and_log_routes_diff(duthost, neigh_hosts, orig_routes_on_all_nbrs,
+                              cur_routes_on_all_nbrs, ip_ver, exp_community=[]):
     cur_nbrs = set(cur_routes_on_all_nbrs.keys())
     orig_nbrs = set(orig_routes_on_all_nbrs.keys())
     if cur_nbrs != orig_nbrs:
@@ -679,11 +680,23 @@ def check_and_log_routes_diff(duthost, neigh_hosts, orig_routes_on_all_nbrs, cur
     routes_dut = parse_rib(duthost, ip_ver)
     all_diffs_in_host_aspath = True
     first_host = list(neigh_hosts.items())[0][1]['host']
+    unfiltered_routes = None
+    if (exp_community and isinstance(first_host, CsonicHost)
+            and first_host.bgp_vrf):
+        unfiltered_routes = parse_routes_on_neighbors(
+            duthost, neigh_hosts, ip_ver)
     for hostname in list(orig_routes_on_all_nbrs.keys()):
         if orig_routes_on_all_nbrs[hostname] != cur_routes_on_all_nbrs[hostname]:
             routes_diff = set(orig_routes_on_all_nbrs[hostname]) ^ set(
                 cur_routes_on_all_nbrs[hostname])
             for route in routes_diff:
+                if (unfiltered_routes is not None
+                        and route in unfiltered_routes.get(hostname, {})):
+                    all_diffs_in_host_aspath = False
+                    logger.warning(
+                        "Route on host {} lacks an expected community: {}"
+                        .format(hostname, route))
+                    continue
                 if route not in list(routes_dut.keys()):
                     all_diffs_in_host_aspath = False
                     logger.warning(
