@@ -8,7 +8,7 @@ from jinja2 import Template
 from tests.common.platform.device_utils import fanout_switch_port_lookup
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.bgp import get_asic_config_facts, map_bgp_neighbor_to_interfaces
-from tests.common.utilities import wait_until, wait_tcp_connection, get_upstream_neigh_type
+from tests.common.utilities import wait_until, wait_tcp_connection, get_image_type, get_upstream_neigh_type
 from tests.common.config_reload import config_reload
 from bgp_helpers import BGPMON_TEMPLATE_FILE, BGP_MONITOR_NAME
 from bgp_helpers import BGPSENTINEL_CONFIG_FILE
@@ -276,6 +276,26 @@ def is_bgp_monitor_session_established(duthost, monitor_ips):
         return False
 
     logger.info("All BGP Monitor sessions established: %s", sorted(established))
+    return True
+
+
+def configure_bgp_monitor_v6_passive(duthost, dut_asn, monitor_ip, enable=True):
+    """Let the IPv6 ExaBGP monitor initiate on non-internal images.
+
+    Non-internal images do not preconfigure BGP Monitor peers as passive. This
+    matches the established IPv6 BGP Monitor test behavior and avoids relying
+    on two simultaneous active opens. Return whether runtime state changed so
+    the caller can undo only changes made by this test.
+    """
+    if get_image_type(duthost) == "internal":
+        return False
+
+    action = "" if enable else "no "
+    duthost.run_vtysh(
+        "-c 'configure terminal' -c 'router bgp {}' -c '{}neighbor {} passive'".format(
+            dut_asn, action, monitor_ip),
+        asic_index='all',
+    )
     return True
 
 
@@ -870,6 +890,7 @@ def test_bgp_stress_link_flap_with_monitor(duthosts, enum_frontend_dut_hostname,
 
     bgp_monitor_ips = []
     bgp_monitor_routes = {}
+    bgp_monitor_v6_passive = False
     dut_lo_addr = (lo_ipv4_addr, lo_ipv6_addr)
 
     try:
@@ -883,9 +904,12 @@ def test_bgp_stress_link_flap_with_monitor(duthosts, enum_frontend_dut_hostname,
                 ipv4_nh is not None and ipv6_nh is not None,
                 "Both converged BGP Monitor transport paths must be reachable before session setup")
 
-        # Setup BGP Monitor
+        # Setup BGP Monitor. Non-internal images require passive DUT
+        # peering so the IPv6 ExaBGP process can initiate the session.
         bgp_monitor_ips = setup_bgp_monitor(duthost, ptfhost, ptf_bp_v4, ptf_bp_v6,
                                             lo_ipv4_addr, lo_ipv6_addr, dut_asn)
+        bgp_monitor_v6_passive = configure_bgp_monitor_v6_passive(
+            duthost, dut_asn, ptf_bp_v6)
 
         # Start ExaBGP processes on PTF
         start_exabgp_monitors(ptfhost, ptf_bp_v4, ptf_bp_v6, lo_ipv4_addr, lo_ipv6_addr, dut_asn)
@@ -911,6 +935,8 @@ def test_bgp_stress_link_flap_with_monitor(duthosts, enum_frontend_dut_hostname,
 
     finally:
         # Cleanup BGP Monitor configuration
+        if bgp_monitor_v6_passive:
+            configure_bgp_monitor_v6_passive(duthost, dut_asn, ptf_bp_v6, enable=False)
         cleanup_bgp_monitor(duthost, ptfhost, bgp_monitor_ips=bgp_monitor_ips,
                             bgp_monitor_routes=bgp_monitor_routes, dut_lo_addr=dut_lo_addr)
 
@@ -966,6 +992,7 @@ def test_bgp_stress_link_flap_with_sentinel_and_monitor(duthosts, enum_frontend_
 
     bgp_monitor_ips = []
     bgp_monitor_routes = {}
+    bgp_monitor_v6_passive = False
     dut_lo_addr = (lo_ipv4_addr, lo_ipv6_addr)
 
     try:
@@ -982,9 +1009,12 @@ def test_bgp_stress_link_flap_with_sentinel_and_monitor(duthosts, enum_frontend_
                 ipv4_nh is not None and ipv6_nh is not None,
                 "Both converged BGP Monitor transport paths must be reachable before session setup")
 
-        # Setup BGP Monitor
+        # Setup BGP Monitor. Non-internal images require passive DUT
+        # peering so the IPv6 ExaBGP process can initiate the session.
         bgp_monitor_ips = setup_bgp_monitor(duthost, ptfhost, ptf_bp_v4, ptf_bp_v6,
                                             lo_ipv4_addr, lo_ipv6_addr, dut_asn)
+        bgp_monitor_v6_passive = configure_bgp_monitor_v6_passive(
+            duthost, dut_asn, ptf_bp_v6)
 
         # Start ExaBGP processes on PTF
         start_exabgp_monitors(ptfhost, ptf_bp_v4, ptf_bp_v6, lo_ipv4_addr, lo_ipv6_addr, dut_asn)
@@ -1010,6 +1040,8 @@ def test_bgp_stress_link_flap_with_sentinel_and_monitor(duthosts, enum_frontend_
 
     finally:
         # Cleanup both BGP Sentinel and Monitor configurations
+        if bgp_monitor_v6_passive:
+            configure_bgp_monitor_v6_passive(duthost, dut_asn, ptf_bp_v6, enable=False)
         cleanup_bgp_sentinel(duthost)
         cleanup_bgp_monitor(duthost, ptfhost, bgp_monitor_ips=bgp_monitor_ips,
                             bgp_monitor_routes=bgp_monitor_routes, dut_lo_addr=dut_lo_addr)
