@@ -1,0 +1,253 @@
+"""Mock-based pre-upgrade reboot tests without Ansible/SNMP dependencies.
+
+Run with::
+
+    python -m pytest --noconftest --confcutdir=tests/common/unit_tests \
+        -o 'log_format=%(levelname)s %(message)s' tests/common/unit_tests/unit_test_upgrade_image.py -v
+"""
+
+import ast
+import logging
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def load_definitions(path, namespace, names=None):
+    """Load production definitions only, avoiding testbed-dependent imports."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    nodes = [
+        node for node in tree.body
+        if (
+            isinstance(node, (ast.FunctionDef, ast.ClassDef))
+            and (names is None or node.name in names)
+        ) or (
+            isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id.startswith("RC_") for target in node.targets)
+        )
+    ]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+
+
+@pytest.fixture
+def environment():
+    localhost = Mock()
+    hosts = Mock()
+    hosts.hostnames = ["dut-pdu", "dut-no-pdu"]
+    hosts.sonic_version = {name: {"build_version": "mock-image"} for name in hosts.hostnames}
+    pdu = Mock()
+    namespace = {
+        "logger": logging.getLogger("upgrade_image_test"),
+        "sys": sys,
+        "os": os,
+        "ansible_path": str(ROOT / "ansible"),
+        "init_localhost": Mock(return_value=localhost),
+        "init_testbed_sonichosts": Mock(return_value=hosts),
+        "get_pdu_managers": Mock(return_value={"dut-pdu": pdu, "dut-no-pdu": None}),
+        "check_reachability": Mock(return_value=dict.fromkeys(hosts.hostnames, True)),
+        "upgrade_image": Mock(return_value=True),
+    }
+    load_definitions(
+        ROOT / "ansible" / "devutil" / "devices" / "ansible_hosts.py",
+        namespace, {"HostsUnreachable", "RunAnsibleModuleFailed"}
+    )
+    load_definitions(ROOT / ".azure-pipelines" / "upgrade_image.py", namespace)
+    namespace["validate_args"] = Mock()
+    args = SimpleNamespace(
+        inventory=["inventory"], testbed_name="mock", tbfile="testbed.yaml", verbosity=0,
+        always_power_cycle=True, power_cycle_unreachable=True,
+        image_url="target-image", skip_prev_image=True, upgrade_type="sonic", onie_pause_time=30,
+        dpu_image_url=None, enable_fips=False, docker_folder_size=""
+    )
+    localhost.conn_graph_facts.return_value = {"ansible_facts": {}}
+    return SimpleNamespace(ns=namespace, localhost=localhost, hosts=hosts, pdu=pdu, args=args)
+
+
+def assert_targeted_reboot(hosts):
+    hosts.command.assert_called_once_with(
+        "sudo /sbin/reboot", target_hosts=["dut-no-pdu"], module_attrs={"async": 300, "poll": 0}
+    )
+
+
+def test_always_mode_reboots_only_host_without_pdu(environment):
+    """Keep PDU cycling and request a host-targeted asynchronous SSH reboot."""
+    env = environment
+    env.ns["main"](env.args)
+    assert_targeted_reboot(env.hosts)
+    env.pdu.turn_off_outlet.assert_called_once_with()
+    env.pdu.turn_on_outlet.assert_called_once_with()
+    assert [c.kwargs["seconds"] for c in env.localhost.pause.call_args_list] == [30, 180]
+    env.ns["check_reachability"].assert_called_once_with(env.localhost, env.hosts)
+    env.ns["upgrade_image"].assert_called_once()
+
+
+@pytest.mark.parametrize("error", ["HostsUnreachable", "RunAnsibleModuleFailed"])
+def test_always_failure_restores_pdu_before_aborting(environment, error, caplog):
+    """Power on other DUTs before aborting when the SSH fallback fails."""
+    env = environment
+    events = Mock()
+    events.attach_mock(env.pdu.turn_off_outlet, "off")
+    events.attach_mock(env.hosts.command, "reboot")
+    events.attach_mock(env.pdu.turn_on_outlet, "on")
+    env.hosts.command.side_effect = env.ns[error]("SSH reboot failed")
+    with pytest.raises(SystemExit) as exc:
+        env.ns["main"](env.args)
+    assert exc.value.code == env.ns["RC_SHUTDOWN_FAILED"]
+    assert [c[0] for c in events.mock_calls] == ["off", "reboot", "on"]
+    assert_targeted_reboot(env.hosts)
+    env.ns["upgrade_image"].assert_not_called()
+    assert "SSH reboot failed" in caplog.text
+    if error == "HostsUnreachable":
+        assert "SSH-unreachable; manual recovery required" in caplog.text
+
+
+@pytest.mark.parametrize("with_pdu", [False, True])
+def test_unreachable_fallback_success_waits_before_final_check(environment, with_pdu):
+    """Reboot ICMP-unreachable hosts with working SSH, leaving healthy hosts alone."""
+    env = environment
+    env.args.always_power_cycle = False
+    env.ns["check_reachability"].side_effect = [
+        {"dut-pdu": not with_pdu, "dut-no-pdu": False},
+        dict.fromkeys(env.hosts.hostnames, True),
+    ]
+    events = Mock()
+    events.attach_mock(env.localhost.pause, "pause")
+    events.attach_mock(env.ns["check_reachability"], "check")
+    env.ns["main"](env.args)
+    assert_targeted_reboot(env.hosts)
+    assert [c.kwargs["seconds"] for c in env.localhost.pause.call_args_list] == (
+        [30, 180] if with_pdu else [180]
+    )
+    assert events.mock_calls[-2] == call.pause(
+        seconds=180, prompt="Add some sleep to allow power cycled DUTs to come back"
+    )
+    assert events.mock_calls[-1] == call.check(env.localhost, env.hosts)
+    assert env.pdu.turn_off_outlet.call_count == int(with_pdu)
+    assert env.pdu.turn_on_outlet.call_count == int(with_pdu)
+    env.ns["upgrade_image"].assert_called_once()
+
+
+@pytest.mark.parametrize("error", ["HostsUnreachable", "RunAnsibleModuleFailed"])
+@pytest.mark.parametrize("with_pdu", [False, True])
+def test_unreachable_failure_keeps_final_reachability_gate(environment, error, with_pdu, caplog):
+    """Log SSH failure and rely on the existing final gate after restoring PDU power."""
+    env = environment
+    env.args.always_power_cycle = False
+    env.hosts.command.side_effect = env.ns[error]("cannot SSH reboot")
+    env.ns["check_reachability"].side_effect = [
+        {"dut-pdu": not with_pdu, "dut-no-pdu": False},
+        {"dut-pdu": True, "dut-no-pdu": False},
+    ]
+    with pytest.raises(SystemExit) as exc:
+        env.ns["main"](env.args)
+    assert exc.value.code == env.ns["RC_HOSTS_UNREACHABLE"]
+    assert_targeted_reboot(env.hosts)
+    assert env.ns["check_reachability"].call_count == 2
+    assert env.pdu.turn_on_outlet.call_count == int(with_pdu)
+    assert [c.kwargs["seconds"] for c in env.localhost.pause.call_args_list] == (
+        [30, 180] if with_pdu else []
+    )
+    env.ns["upgrade_image"].assert_not_called()
+    assert "cannot SSH reboot" in caplog.text
+
+
+@pytest.mark.parametrize("always", [False, True])
+def test_successful_reboot_does_not_bypass_final_gate(environment, always):
+    """Do not upgrade if a reboot was dispatched but the host remains unreachable."""
+    env = environment
+    env.args.always_power_cycle = always
+    env.ns["check_reachability"].return_value = {"dut-pdu": True, "dut-no-pdu": False}
+    with pytest.raises(SystemExit) as exc:
+        env.ns["main"](env.args)
+    assert exc.value.code == env.ns["RC_HOSTS_UNREACHABLE"]
+    assert_targeted_reboot(env.hosts)
+    env.ns["upgrade_image"].assert_not_called()
+
+
+def test_unreachable_mode_only_cycles_pdu_for_unreachable_host(environment):
+    """Preserve PDU-only recovery without rebooting the healthy host lacking a PDU."""
+    env = environment
+    env.args.always_power_cycle = False
+    env.ns["check_reachability"].side_effect = [
+        {"dut-pdu": False, "dut-no-pdu": True},
+        dict.fromkeys(env.hosts.hostnames, True),
+    ]
+    env.ns["main"](env.args)
+    env.hosts.command.assert_not_called()
+    env.pdu.turn_off_outlet.assert_called_once_with()
+    env.pdu.turn_on_outlet.assert_called_once_with()
+    assert [c.kwargs["seconds"] for c in env.localhost.pause.call_args_list] == [30, 180]
+    env.ns["upgrade_image"].assert_called_once()
+
+
+def test_unreachable_mode_failed_fallback_allows_later_recovery(environment):
+    """A failed fallback does not replace the unreachable-only mode's final reachability decision."""
+    env = environment
+    env.args.always_power_cycle = False
+    env.hosts.command.side_effect = env.ns["HostsUnreachable"]("SSH temporarily unavailable")
+    env.ns["check_reachability"].side_effect = [
+        {"dut-pdu": True, "dut-no-pdu": False},
+        dict.fromkeys(env.hosts.hostnames, True),
+    ]
+    env.ns["main"](env.args)
+    env.localhost.pause.assert_not_called()
+    env.ns["upgrade_image"].assert_called_once()
+
+
+@pytest.mark.parametrize("power_cycle_unreachable", [False, True])
+def test_healthy_hosts_are_not_rebooted(environment, power_cycle_unreachable):
+    """Neither disabled recovery nor unreachable-only recovery should reboot healthy hosts."""
+    env = environment
+    env.args.always_power_cycle = False
+    env.args.power_cycle_unreachable = power_cycle_unreachable
+    env.ns["main"](env.args)
+    env.hosts.command.assert_not_called()
+    env.pdu.turn_off_outlet.assert_not_called()
+    env.pdu.turn_on_outlet.assert_not_called()
+    env.localhost.pause.assert_not_called()
+    assert env.ns["get_pdu_managers"].call_count == int(power_cycle_unreachable)
+
+
+@pytest.mark.parametrize("graph", [{}, {"device_pdu_links": {}, "device_pdu_info": {}}])
+def test_missing_graph_entries_reach_fallback(environment, graph):
+    """Missing global or per-host PDU entries yield None via the real factory."""
+    env = environment
+    namespace = {"logger": env.ns["logger"], "PduManager": Mock(return_value=SimpleNamespace(PSUs={}))}
+    load_definitions(
+        ROOT / "tests" / "common" / "plugins" / "pdu_controller" / "pdu_manager.py",
+        namespace, {"_build_pdu_manager", "pdu_manager_factory"}
+    )
+    load_definitions(ROOT / ".azure-pipelines" / "common.py", namespace, {"get_pdu_managers"})
+    env.ns["get_pdu_managers"] = namespace["get_pdu_managers"]
+    env.localhost.conn_graph_facts.return_value = {"ansible_facts": graph}
+    env.ns["main"](env.args)
+    assert env.hosts.command.call_args_list == [
+        call("sudo /sbin/reboot", target_hosts=[name], module_attrs={"async": 300, "poll": 0})
+        for name in env.hosts.hostnames
+    ]
+    env.hosts.get_host_visible_vars.assert_not_called()
+
+
+def test_configured_pdu_lookup_is_unchanged(environment):
+    """Pass configured PDU links, metadata, and inventory variables to the factory."""
+    env = environment
+    namespace = {"pdu_manager_factory": Mock(return_value=env.pdu)}
+    load_definitions(ROOT / ".azure-pipelines" / "common.py", namespace, {"get_pdu_managers"})
+    links = {"PSU1": {"A": {"peerdevice": "pdu1", "peerport": "1"}}}
+    info = {"pdu1": {"ManagementIp": "192.0.2.1", "Protocol": "snmp"}}
+    result = namespace["get_pdu_managers"](env.hosts, {
+        "device_pdu_links": {"dut-pdu": links}, "device_pdu_info": {"dut-pdu": info}
+    })
+    assert result == dict.fromkeys(env.hosts.hostnames, env.pdu)
+    env.hosts.get_host_visible_vars.assert_called_once_with("pdu1")
+    assert namespace["pdu_manager_factory"].call_args_list == [
+        call("dut-pdu", links, info, {"pdu1": env.hosts.get_host_visible_vars.return_value}),
+        call("dut-no-pdu", {}, {}, {}),
+    ]
