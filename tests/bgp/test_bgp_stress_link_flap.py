@@ -213,8 +213,13 @@ def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
                 probe_cmd = "ping {} -c 3 -I backplane".format(lo_ipv4_addr)
             ptfhost.shell(route_cmd, module_ignore_errors=True)
             time.sleep(5)
-            ipv4_res = ptfhost.shell(probe_cmd, module_ignore_errors=True)
-            if ipv4_res['rc'] != 0:
+            if use_converged_backplane:
+                ipv4_reachable = wait_until(
+                    60, 5, 0,
+                    lambda: ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0)
+            else:
+                ipv4_reachable = ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0
+            if not ipv4_reachable:
                 ptfhost.shell("ip route del {} via {}".format(lo_ipv4_addr, v['ipv4']), module_ignore_errors=True)
             else:
                 ipv4_nh = v['ipv4']
@@ -231,8 +236,13 @@ def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
                 probe_cmd = "ping {} -c 3 -I backplane".format(lo_ipv6_addr)
             ptfhost.shell(route_cmd, module_ignore_errors=True)
             time.sleep(5)
-            ipv6_res = ptfhost.shell(probe_cmd, module_ignore_errors=True)
-            if ipv6_res['rc'] != 0:
+            if use_converged_backplane:
+                ipv6_reachable = wait_until(
+                    60, 5, 0,
+                    lambda: ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0)
+            else:
+                ipv6_reachable = ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0
+            if not ipv6_reachable:
                 ptfhost.shell("ip -6 route del {} via {}".format(lo_ipv6_addr, v['ipv6']), module_ignore_errors=True)
             else:
                 ipv6_nh = v['ipv6']
@@ -242,24 +252,31 @@ def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
 
 
 def is_bgp_monitor_session_established(duthost, monitor_ips):
-    """Check if BGP Monitor sessions are established"""
+    """Check that every requested BGP Monitor session is established."""
     bgp_summary = duthost.shell('vtysh -c "show bgp summary json"', module_ignore_errors=True)['stdout']
     if not bgp_summary:
         return False
 
     bgp_data = json.loads(bgp_summary)
+    established = set()
+    peer_states = {}
 
-    for ip in monitor_ips:
-        # Check both IPv4 and IPv6 BGP instances
-        for af in ['ipv4Unicast', 'ipv6Unicast']:
-            if af in bgp_data:
-                peers = bgp_data[af].get('peers', {})
-                if ip in peers:
-                    state = peers[ip].get('state', '')
-                    if state.lower() == 'established':
-                        logger.info("BGP Monitor session established for {}".format(ip))
-                        return True
-    return False
+    for af in ['ipv4Unicast', 'ipv6Unicast']:
+        peers = bgp_data.get(af, {}).get('peers', {})
+        for ip in monitor_ips:
+            if ip in peers:
+                state = peers[ip].get('state', '')
+                peer_states[ip] = state
+                if state.lower() == 'established':
+                    established.add(ip)
+
+    missing = sorted(set(monitor_ips) - established)
+    if missing:
+        logger.info("BGP Monitor sessions not established: %s; observed states: %s", missing, peer_states)
+        return False
+
+    logger.info("All BGP Monitor sessions established: %s", sorted(established))
+    return True
 
 
 def setup_bgp_sentinel(duthost, ipv4_subnet, ipv6_subnet, lo_ipv4_addr, lo_ipv6_addr, ptf_bp_v4, ptf_bp_v6):
@@ -861,6 +878,10 @@ def test_bgp_stress_link_flap_with_monitor(duthosts, enum_frontend_dut_hostname,
             ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
             ptf_bp_v4, ptf_bp_v6, use_converged_backplane)
         bgp_monitor_routes = {'ipv4_nh': ipv4_nh, 'ipv6_nh': ipv6_nh}
+        if use_converged_backplane:
+            pytest_assert(
+                ipv4_nh is not None and ipv6_nh is not None,
+                "Both converged BGP Monitor transport paths must be reachable before session setup")
 
         # Setup BGP Monitor
         bgp_monitor_ips = setup_bgp_monitor(duthost, ptfhost, ptf_bp_v4, ptf_bp_v6,
@@ -956,6 +977,10 @@ def test_bgp_stress_link_flap_with_sentinel_and_monitor(duthosts, enum_frontend_
             ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
             ptf_bp_v4, ptf_bp_v6, use_converged_backplane)
         bgp_monitor_routes = {'ipv4_nh': ipv4_nh, 'ipv6_nh': ipv6_nh}
+        if use_converged_backplane:
+            pytest_assert(
+                ipv4_nh is not None and ipv6_nh is not None,
+                "Both converged BGP Monitor transport paths must be reachable before session setup")
 
         # Setup BGP Monitor
         bgp_monitor_ips = setup_bgp_monitor(duthost, ptfhost, ptf_bp_v4, ptf_bp_v6,
