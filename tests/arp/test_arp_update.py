@@ -26,26 +26,26 @@ pytestmark = [
 
 
 @pytest.fixture(scope="module", autouse=True)
-def setup_vlan_arp_responder(ptfhost, rand_selected_dut, tbinfo, asic_under_test):
+def setup_vlan_arp_responder(ptfhost, dut_under_test, tbinfo, asic_under_test):
     """
     ARP responder for the first VLAN of the ASIC under test (of the DUT on single-ASIC DUTs)
     """
     asic = asic_under_test if asic_under_test.ns_arg else None
-    yield from vlan_arp_responder(ptfhost, rand_selected_dut, tbinfo, asic)
+    yield from vlan_arp_responder(ptfhost, dut_under_test, tbinfo, asic)
 
 
 @pytest.fixture
-def pause_arp_update(rand_selected_dut, asic_under_test):
+def pause_arp_update(dut_under_test, asic_under_test):
     asic = asic_under_test
     swss = asic.get_docker_name("swss")
     cmds = [
         f"docker exec {swss} supervisorctl stop arp_update",
         f"{asic.ns_arg}ip neigh flush all"
     ]
-    rand_selected_dut.shell_cmds(cmds=cmds)
+    dut_under_test.shell_cmds(cmds=cmds)
     yield
     cmds[0] = f"docker exec {swss} supervisorctl start arp_update"
-    rand_selected_dut.shell_cmds(cmds=cmds)
+    dut_under_test.shell_cmds(cmds=cmds)
 
 
 @pytest.fixture
@@ -71,11 +71,11 @@ def ptf_interface_info(ip_and_intf_info, ptfadapter):
 
 
 @pytest.fixture
-def dut_interface_info(rand_selected_dut, asic_under_test, config_facts, tbinfo, ptf_interface_info):
+def dut_interface_info(dut_under_test, asic_under_test, config_facts, tbinfo, ptf_interface_info):
     """
     Get DUT interface information, matching the VLAN subnet that contains the PTF IP.
     """
-    duthost = rand_selected_dut
+    duthost = dut_under_test
     asic = asic_under_test
     dut_mac = get_dut_mac(duthost, config_facts, tbinfo, asic.cli_ns_option)
 
@@ -102,11 +102,11 @@ def dut_interface_info(rand_selected_dut, asic_under_test, config_facts, tbinfo,
 
 
 @pytest.fixture
-def clean_environment(rand_selected_dut, asic_under_test, ptfadapter):
+def clean_environment(dut_under_test, asic_under_test, ptfadapter):
     """
     Cleanup FDB and DUT ARP/neighbor cache before and after test run
     """
-    duthost = rand_selected_dut
+    duthost = dut_under_test
     ns_option = asic_under_test.cli_ns_option
 
     logger.info("Setting up clean environment: clearing FDB and ARP/neighbor cache")
@@ -161,7 +161,7 @@ def test_kernel_asic_mac_mismatch(
     pause_arp_update,
     setup_standby_ports_on_non_enum_rand_one_per_hwsku_frontend_host_m_unconditionally,
     toggle_all_simulator_ports_to_rand_selected_tor,  # noqa: F811
-    rand_selected_dut, ip_version, setup_vlan_arp_responder,
+    dut_under_test, ip_version, setup_vlan_arp_responder,
     tbinfo, asic_under_test
 ):
     # This test just needs a valid responder IP to ping; use the last configured
@@ -171,7 +171,7 @@ def test_kernel_asic_mac_mismatch(
     arp = setup_vlan_arp_responder
     vlan_name = arp.vlan
     if 'dualtor' in tbinfo['topo']['name']:
-        servers = mux_cable_server_ip(rand_selected_dut)
+        servers = mux_cable_server_ip(dut_under_test)
         intf = random.choice(list(servers))
         if ip_version == 4:
             target_ip = servers[intf]['server_ipv4'].split('/')[0]
@@ -182,26 +182,26 @@ def test_kernel_asic_mac_mismatch(
         # values are [ipv4, ipv6]; [ipv6] on IPv6-only topos.
         target_ip = responder_ips[0] if ip_version == 4 else responder_ips[-1]
 
-    rand_selected_dut.shell(f"{asic.ns_arg}ping -c1 -W1 {target_ip}; true")  # noqa: E702
+    dut_under_test.shell(f"{asic.ns_arg}ping -c1 -W1 {target_ip}; true")  # noqa: E702
 
-    pt_assert(wait_until(10, 1, 0, neighbor_learned, rand_selected_dut, target_ip, asic.ns_arg),
-              f"Neighbor {target_ip} not learned on {rand_selected_dut}")
+    pt_assert(wait_until(10, 1, 0, neighbor_learned, dut_under_test, target_ip, asic.ns_arg),
+              f"Neighbor {target_ip} not learned on {dut_under_test}")
 
-    neighbor_info = rand_selected_dut.shell(f"{asic.ns_arg}ip neigh show {target_ip}")["stdout"].split()
+    neighbor_info = dut_under_test.shell(f"{asic.ns_arg}ip neigh show {target_ip}")["stdout"].split()
     target_mac = neighbor_info[4]
 
     pt_assert(neighbor_info[2] == vlan_name)
 
-    pt_assert(wait_until(5, 1, 0, appl_db_neighbor_syncd, rand_selected_dut, vlan_name, target_ip, target_mac, db_cli),
-              f"APPL_DB not synced for vlan {vlan_name}, ip {target_ip} on {rand_selected_dut}")
+    pt_assert(wait_until(5, 1, 0, appl_db_neighbor_syncd, dut_under_test, vlan_name, target_ip, target_mac, db_cli),
+              f"APPL_DB not synced for vlan {vlan_name}, ip {target_ip} on {dut_under_test}")
 
     logger.info(f"Neighbor {target_ip} has been learned, APPL_DB and kernel are in sync")
 
     logger.info("Manually setting APPL_DB MAC address")
-    rand_selected_dut.shell(
+    dut_under_test.shell(
         f"{db_cli} APPL_DB hset 'NEIGH_TABLE:{vlan_name}:{target_ip}' 'neigh' '00:00:00:00:00:00'"  # noqa: E231
     )
-    asic_db_mac = rand_selected_dut.shell(
+    asic_db_mac = dut_under_test.shell(
         f"{db_cli} APPL_DB hget 'NEIGH_TABLE:{vlan_name}:{target_ip}' 'neigh'"  # noqa: E231
     )['stdout']
     pt_assert(target_mac.lower() != asic_db_mac.lower(),
@@ -209,11 +209,11 @@ def test_kernel_asic_mac_mismatch(
               "Ensure arp_update is stopped before modifying APPL_DB.")
     logger.info("APPL_DB and kernel are out of sync (expected)")
 
-    rand_selected_dut.shell(f"docker exec {asic.get_docker_name('swss')} supervisorctl start arp_update")
+    dut_under_test.shell(f"docker exec {asic.get_docker_name('swss')} supervisorctl start arp_update")
 
     pt_assert(
-        wait_until(30, 2, 0, appl_db_neighbor_syncd, rand_selected_dut, vlan_name, target_ip, target_mac, db_cli),
-        f"APPL_DB not re-synced to kernel MAC {target_mac} for {target_ip} on {rand_selected_dut}"
+        wait_until(30, 2, 0, appl_db_neighbor_syncd, dut_under_test, vlan_name, target_ip, target_mac, db_cli),
+        f"APPL_DB not re-synced to kernel MAC {target_mac} for {target_ip} on {dut_under_test}"
     )
 
 
