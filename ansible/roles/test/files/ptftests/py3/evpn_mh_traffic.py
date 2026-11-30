@@ -1,6 +1,7 @@
 """Native PTF executor for semantic EVPN-MH traffic profiles."""
 
 import errno
+import json
 import math
 import os
 import socket
@@ -30,12 +31,48 @@ class EvpnMhTraffic(BaseTest):
         self.port_map = params["port_map"]
         self.dataplane = ptf.dataplane_instance
         self.tx_sockets = {}
+        self._capture_writer = None
+        self._serialize_capture_writer()
         self.dataplane.flush()
 
     def tearDown(self):
-        for tx_socket in self.tx_sockets.values():
-            tx_socket.close()
-        BaseTest.tearDown(self)
+        try:
+            for tx_socket in self.tx_sockets.values():
+                tx_socket.close()
+        finally:
+            try:
+                self._restore_capture_writer()
+            finally:
+                BaseTest.tearDown(self)
+
+    def _serialize_capture_writer(self):
+        # PTF 0.10 writes one record in multiple stream operations. Its RX
+        # thread holds cvar, but TX writers do not. Share that reentrant lock
+        # for this writer instance without holding it across packet sends.
+        with self.dataplane.cvar:
+            writer = self.dataplane.pcap_writer
+            if writer is None:
+                return
+            original_write = writer.write
+
+            def serialized_write(data, timestamp, device, port):
+                with self.dataplane.cvar:
+                    return original_write(data, timestamp, device, port)
+
+            self._capture_writer = (writer, original_write, serialized_write)
+            writer.write = serialized_write
+
+    def _restore_capture_writer(self):
+        with self.dataplane.cvar:
+            if self._capture_writer is None:
+                return
+            writer, original_write, serialized_write = self._capture_writer
+            if self.dataplane.pcap_writer is not writer:
+                raise RuntimeError("diagnostic capture writer instance changed")
+            if writer.write is not serialized_write:
+                raise RuntimeError("diagnostic capture writer ownership changed")
+            writer.write = original_write
+            self._capture_writer = None
 
     def _endpoint_ports(self, endpoint):
         bond = self.profile.get("bond_endpoints", {}).get(endpoint)
@@ -176,11 +213,14 @@ class EvpnMhTraffic(BaseTest):
                         or not ptf.dataplane.match_exp_pkt(
                             expected, result.packet)):
                     continue
-                counts[observation] += 1
                 if identity is not None:
                     value = identity(result.packet)
-                    if self._identity_is_allowed(value, allowed_identities):
-                        unique[observation].add(value)
+                    # Header masks also match unrelated payloads and tuples.
+                    # Grade copies only after proving this burst's identity.
+                    if not self._identity_is_allowed(value, allowed_identities):
+                        break
+                    unique[observation].add(value)
+                counts[observation] += 1
                 break
         return counts, unique
 
@@ -240,7 +280,67 @@ class EvpnMhTraffic(BaseTest):
             interface = self.profile["bond_endpoints"][endpoint]["host_interface"]
         return (self._endpoint_ports(endpoint)[0], interface)
 
-    def _send(self, tx_port, tx_interface, pkt, count=1):
+    def _tx_failure_context(self, tx_port, tx_interface, context):
+        """Capture bounded local state without changing a failed transmission."""
+        detail = dict(context or {})
+        detail.update({"tx_port": tx_port, "tx_interface": tx_interface})
+        interface = tx_interface or (
+            "backplane" if tx_port == self.port_map.get("backplane")
+            else "eth{}".format(tx_port))
+        interfaces = {interface}
+        bonds = {}
+        for bond in self.profile.get("bond_endpoints", {}).values():
+            if bond["host_interface"] != tx_interface:
+                continue
+            bond_name = bond["bond_interface"]
+            if os.path.basename(bond_name) != bond_name:
+                continue
+            if bond_name in bonds:
+                continue
+            interfaces.add(bond_name)
+            interfaces.update(
+                "eth{}".format(self.port_map[role])
+                for role in bond["member_roles"])
+            try:
+                with open("/proc/net/bonding/{}".format(bond_name),
+                          encoding="utf-8") as stream:
+                    bonds[bond_name] = stream.read(8192)
+            except OSError as error:
+                bonds[bond_name] = "unavailable: {}".format(error)
+        detail["bond_state"] = bonds
+        link_state = {}
+        for interface in sorted(interfaces):
+            if not interface or os.path.basename(interface) != interface:
+                continue
+            fields = {}
+            for name in ("operstate", "carrier", "tx_queue_len",
+                         "statistics/tx_packets", "statistics/tx_dropped",
+                         "statistics/tx_errors"):
+                try:
+                    with open("/sys/class/net/{}/{}".format(interface, name),
+                              encoding="utf-8") as stream:
+                        fields[name] = stream.read(128).strip()
+                except OSError as error:
+                    fields[name] = "unavailable: {}".format(error)
+            link_state[interface] = fields
+        detail["link_state"] = link_state
+        return json.dumps(detail, sort_keys=True)
+
+    def _send(self, tx_port, tx_interface, pkt, count=1, context=None):
+        try:
+            self._send_packets(tx_port, tx_interface, pkt, count)
+        except OSError as error:
+            try:
+                detail = self._tx_failure_context(tx_port, tx_interface, context)
+            except Exception as diagnostic_error:
+                # A diagnostic read must never replace the transmit error.
+                detail = "diagnostic collection failed: {}".format(
+                    diagnostic_error)
+            raise OSError(
+                error.errno, "{}; EVPN-MH transmit context: {}".format(
+                    error.strerror or str(error), detail)) from error
+
+    def _send_packets(self, tx_port, tx_interface, pkt, count):
         if tx_interface:
             tx_socket = self.tx_sockets.get(tx_interface)
             if tx_socket is None:
@@ -275,7 +375,9 @@ class EvpnMhTraffic(BaseTest):
                     vlan_vid=vlan_id,
                     arp_op=1, ip_snd=host["ipv4"], ip_tgt=host["gateway_ipv4"],
                     hw_snd=mac)
-                self._send(port, interface, arp)
+                self._send(port, interface, arp, context={
+                    "phase": "neighbor_priming", "endpoint": endpoint,
+                    "packet_kind": "arp_request"})
 
                 target = socket.inet_pton(socket.AF_INET6, host["gateway_ipv6"])
                 multicast = in6_getnsma(target)
@@ -287,16 +389,20 @@ class EvpnMhTraffic(BaseTest):
                            hlim=255)
                 ns /= ICMPv6ND_NS(tgt=host["gateway_ipv6"])
                 ns /= ICMPv6NDOptSrcLLAddr(lladdr=mac)
-                self._send(port, interface, ns)
+                self._send(port, interface, ns, context={
+                    "phase": "neighbor_priming", "endpoint": endpoint,
+                    "packet_kind": "ipv6_ns"})
         time.sleep(1)
         self.dataplane.flush()
 
     def _send_for_duration(self, tx_port, tx_interface, pkt, duration,
-                           packets_per_second, sent):
+                           packets_per_second, sent, flow_name=None):
         interval = 1.0 / packets_per_second
         deadline = time.time() + duration
         while time.time() < deadline:
-            self._send(tx_port, tx_interface, pkt)
+            self._send(tx_port, tx_interface, pkt, context={
+                "flow": flow_name, "phase": "measured",
+                "sequence": sent[0]})
             sent[0] += 1
             time.sleep(interval)
 
@@ -545,7 +651,9 @@ class EvpnMhTraffic(BaseTest):
                 state["sent"] += 1
                 try:
                     self._send(
-                        state["tx_port"], state["tx_interface"], current)
+                        state["tx_port"], state["tx_interface"], current,
+                        context={"flow": flow["name"], "phase": "continuous",
+                                 "sequence": sequence})
                 except Exception:
                     state["sent"] -= 1
                     raise
@@ -701,6 +809,15 @@ class EvpnMhTraffic(BaseTest):
                 state["groups"], state["forbidden"], valid_sequences)
 
     def runTest(self):
+        if self.profile.get("prime_only", False):
+            if self.profile.get("continuous_parallel", False):
+                raise ValueError("neighbor priming cannot run a continuous profile")
+            if not self.profile.get("prime_neighbors", True):
+                raise ValueError("neighbor priming is disabled for this profile")
+            # Separate host learning from the measured profile so the
+            # controller can verify convergence before grading any packets.
+            self._prime_neighbors()
+            return
         defaults = self.profile["defaults"]
         if self.profile.get("continuous_parallel", False):
             self._run_continuous_parallel(self.profile["flows"], defaults)
@@ -731,7 +848,8 @@ class EvpnMhTraffic(BaseTest):
                 sender = threading.Thread(
                     target=self._send_for_duration,
                     args=(tx_port, tx_interface, pkt, duration,
-                          float(self._flow_value(flow, "packets_per_second", 100)), sent))
+                          float(self._flow_value(flow, "packets_per_second", 100)),
+                          sent, flow["name"]))
                 sender.daemon = True
                 sender.start()
                 counts, _ = self._poll_counts(
@@ -808,11 +926,15 @@ class EvpnMhTraffic(BaseTest):
                             generated.add(index)
                         else:
                             current = pkt
-                        self._send(tx_port, tx_interface, current)
+                        self._send(tx_port, tx_interface, current, context={
+                            "flow": flow["name"], "phase": "measured",
+                            "sequence": index})
                         if interval:
                             time.sleep(interval)
                 else:
-                    self._send(tx_port, tx_interface, pkt, count=count)
+                    self._send(tx_port, tx_interface, pkt, count=count, context={
+                        "flow": flow["name"], "phase": "measured",
+                        "packet_count": count})
                 if variation and len(generated) != count:
                     raise AssertionError(
                         "{} generated {} unique UDP tuples for {} packets".format(

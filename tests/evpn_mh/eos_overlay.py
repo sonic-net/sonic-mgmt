@@ -6,6 +6,7 @@ EOS object is treated as a SONiC ``duthost`` and no SONiC database command is
 ever issued through this module.
 """
 
+from collections.abc import Mapping
 import ipaddress
 import re
 import uuid
@@ -27,8 +28,9 @@ class EosOverlayError(RuntimeError):
     """EOS capability, configuration, or exact-restore failure."""
 
 
+# Ansible command results can wrap their fields in a Mapping rather than dict.
 def _result_failed(result):
-    if not isinstance(result, dict):
+    if not isinstance(result, Mapping):
         return False
     if result.get("failed") or result.get("unreachable"):
         return True
@@ -42,7 +44,7 @@ def _result_failed(result):
 
 
 def _stdout(result):
-    if not isinstance(result, dict):
+    if not isinstance(result, Mapping):
         return result
     value = result.get("stdout", "")
     if isinstance(value, list):
@@ -67,7 +69,7 @@ def eos_text(eos_host, command):
             )
         )
     value = _stdout(result)
-    if isinstance(value, (dict, list)):
+    if isinstance(value, (Mapping, list)):
         raise EosOverlayError(
             "{} did not return text on {}".format(
                 command, getattr(eos_host, "hostname", "EOS")
@@ -170,7 +172,7 @@ def snapshot_eos_config(eos_host):
     )
     try:
         eos_text(eos_host, "copy running-config {}".format(filename))
-        stored = eos_text(eos_host, "show file {}".format(filename))
+        stored = eos_text(eos_host, "more {}".format(filename))
         if normalize_eos_config(stored) != canonical:
             raise EosOverlayError(
                 "{} snapshot bytes do not match running configuration".format(
@@ -183,8 +185,8 @@ def snapshot_eos_config(eos_host):
             _interactive(
                 eos_host,
                 "delete {}".format(filename),
-                (r".*[Cc]onfirm.*", r".*[Dd]elete.*"),
-                ("y", "y"),
+                (r"(?i)(?:delete[^\r\n]*\?|confirm)",),
+                ("y",),
             )
         except Exception as delete_error:
             cleanup_error = delete_error
@@ -216,8 +218,8 @@ def restore_eos_config(eos_host, snapshot):
         _interactive(
             eos_host,
             "configure replace {}".format(filename),
-            (r".*[Pp]roceed.*", r".*continue.*"),
-            ("y", "y"),
+            (r"(?i)(?:proceed|continue)[^\r\n]*[?:]",),
+            ("y",),
         )
         restored = normalize_eos_config(
             eos_text(eos_host, "show running-config")
@@ -236,8 +238,8 @@ def restore_eos_config(eos_host, snapshot):
             _interactive(
                 eos_host,
                 "delete {}".format(filename),
-                (r".*[Cc]onfirm.*", r".*[Dd]elete.*"),
-                ("y", "y"),
+                (r"(?i)(?:delete[^\r\n]*\?|confirm)",),
+                ("y",),
             )
         except Exception as error:
             failures.append("snapshot deletion: {}".format(error))
@@ -398,13 +400,13 @@ def _configure_transit_bgp(plan, topology):
         # DUTs, so each leaf can accept the peer leaf's loopback route without
         # an uncheckpointed FRR neighbor mutation on SONiC.
         lines.extend(
-            "neighbor {} as-path remote-as replace-out".format(peer)
+            "neighbor {} as-path remote-as replace out".format(peer)
             for peer in details["direct_dut_peers"]
         )
         _eos_config(details["host"], lines,
                     parents=["router bgp {}".format(asn)])
 
-    lines = ["maximum-paths ibgp 3"]
+    lines = ["maximum-paths 3 ecmp 3"]
     for role in UNDERLAY_ROLES:
         peer = plan[role]["transit_ip"]
         lines.extend((
@@ -420,6 +422,36 @@ def _configure_transit_bgp(plan, topology):
     ], parents=["router bgp {}".format(asn), "address-family ipv4"])
 
 
+def _remote_svi_ipv6_address(endpoint, topology, subnet):
+    """Reserve gateway+1 as A04's ordinary address without changing VARP."""
+    try:
+        interface = ipaddress.IPv6Interface("{}/{}".format(
+            endpoint["gateway_ipv6"], endpoint["ipv6_prefixlen"]
+        ))
+        network = ipaddress.IPv6Network(str(subnet))
+        address = interface.ip + 1
+        declared = list(topology["endpoints"].values())
+        declared.append(topology.get("l3_orphan_endpoint", {}))
+        occupied = {
+            ipaddress.IPv6Interface(str(details[field])).ip
+            for details in declared
+            for field in ("ipv6", "gateway_ipv6")
+            if details.get(field)
+        }
+    except (KeyError, TypeError, ValueError) as error:
+        raise EosOverlayError("invalid remote SVI IPv6 intent: {}".format(error)) from error
+    if (interface.network != network or address not in network
+            or address.is_multicast or address.is_unspecified
+            or address.is_loopback or address.is_link_local
+            or address in occupied):
+        raise EosOverlayError(
+            "remote SVI IPv6 gateway+1 {} is unusable or collides in {}".format(
+                address, network
+            )
+        )
+    return "{}/{}".format(address, network.prefixlen)
+
+
 def _configure_remote_evpn(remote, topology):
     host = remote["host"]
     asn = int(topology["remote_overlay_asn"])
@@ -428,6 +460,15 @@ def _configure_remote_evpn(remote, topology):
     # differs, but it must import/export the same RT values as the two DUTs.
     rt_asn = int(topology["overlay_asn"])
     vrf = topology["vrf"]
+    remote_svis = [
+        (vlan, endpoint, _remote_svi_ipv6_address(endpoint, topology, subnet))
+        for vlan, endpoint, subnet in (
+            (int(topology["mh_vlan"]), topology["endpoints"]["h3"],
+             topology["mh_ipv6_prefix"]),
+            (int(topology["remote_vlan"]), topology["endpoints"]["h4"],
+             topology["remote_ipv6_prefix"]),
+        )
+    ]
     for vlan, name in (
             (int(topology["mh_vlan"]), "EVPN_MH_LOCAL"),
             (int(topology["remote_vlan"]), "EVPN_MH_REMOTE"),
@@ -440,17 +481,21 @@ def _configure_remote_evpn(remote, topology):
     _eos_config(host, ["description EVPN-MH tenant VRF"],
                 parents=["vrf instance {}".format(vrf)])
 
-    for vlan, endpoint in (
-            (int(topology["mh_vlan"]), topology["endpoints"]["h3"]),
-            (int(topology["remote_vlan"]), topology["endpoints"]["h4"])):
+    _eos_config(host, [
+        "ip routing vrf {}".format(vrf),
+        "ipv6 unicast-routing vrf {}".format(vrf),
+    ])
+
+    for vlan, endpoint, local_ipv6 in remote_svis:
         _eos_config(host, [
             "vrf {}".format(vrf),
             "ip address virtual {}/{}".format(
                 endpoint["gateway_ipv4"], endpoint["ipv4_prefixlen"]
             ),
-            "ipv6 address virtual {}/{}".format(
-                endpoint["gateway_ipv6"], endpoint["ipv6_prefixlen"]
-            ),
+            # EOS VARP needs an ordinary SVI address for the connected prefix;
+            # the virtual gateway retains the service's original address/MAC.
+            "ipv6 address {}".format(local_ipv6),
+            "ipv6 virtual-router address {}".format(endpoint["gateway_ipv6"]),
             "no shutdown",
         ], parents=["interface Vlan{}".format(vlan)])
     _eos_config(host, ["vrf {}".format(vrf), "no shutdown"],
@@ -751,6 +796,66 @@ def eos_aliasing_vteps(routes, mac, candidate_vteps):
         found.update(expected.intersection(values))
     return found
 
+
+def eos_installed_aliasing_vteps(vxlan_table, mac_table, mac, vlan):
+    """Return installed VTEPs for one dynamic MAC/VLAN, not retained routes."""
+    target_mac = _eos_normalized_value(mac)
+    if not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", target_mac):
+        raise EosOverlayError("Invalid target MAC")
+    if type(vlan) is not int or not 1 <= vlan <= 4094:
+        raise EosOverlayError("Invalid target VLAN")
+    unicast = (mac_table.get("unicastTable")
+               if isinstance(mac_table, Mapping) else None)
+    # Require both native table schemas before matching exact MAC/VLAN ownership.
+    for table, field, label in ((vxlan_table, "addresses", "VXLAN address"),
+                                (unicast, "tableEntries", "unicast MAC")):
+        if not isinstance(table, Mapping) or not isinstance(table.get(field), list):
+            raise EosOverlayError("EOS {} table schema is unsupported".format(label))
+
+    def matching(rows):
+        found = []
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise EosOverlayError("EOS address table row is malformed")
+            if (_eos_normalized_value(row.get("macAddress", "")) == target_mac
+                    and type(row.get("vlanId")) is int
+                    and row["vlanId"] == vlan):
+                found.append(row)
+        if len(found) > 1:
+            raise EosOverlayError("EOS MAC/VLAN ownership is ambiguous")
+        return found[0] if found else None
+
+    def vxlan_interface(value):
+        if not isinstance(value, str):
+            return None
+        match = re.fullmatch(r"(?:vxlan|vx)([1-9][0-9]*)", value.lower())
+        return int(match.group(1)) if match else None
+
+    installed = matching(vxlan_table["addresses"])
+    fdb = matching(unicast["tableEntries"])
+    if installed is None or fdb is None:
+        return set()
+    interface = vxlan_interface(installed.get("interface"))
+    if (installed.get("addrType") != "evpn"
+            or fdb.get("entryType") != "dynamic"
+            or interface is None
+            or vxlan_interface(fdb.get("interface")) != interface):
+        return set()
+    destinations = installed.get("vteps")
+    if not isinstance(destinations, list):
+        raise EosOverlayError("EOS installed VTEP destinations are malformed")
+    found = set()
+    for destination in destinations:
+        if not isinstance(destination, str) or "%" in destination:
+            raise EosOverlayError("EOS installed VTEP address is malformed")
+        try:
+            address = ipaddress.ip_address(destination)
+        except ValueError as error:
+            raise EosOverlayError("EOS installed VTEP address is malformed") from error
+        if address.is_unspecified or address.is_multicast:
+            raise EosOverlayError("EOS installed VTEP address is not unicast")
+        found.add(str(address))
+    return found
 
 def collect_remote_eos_evidence(eos_host):
     """Collect all mandatory remote control/dataplane evidence surfaces."""

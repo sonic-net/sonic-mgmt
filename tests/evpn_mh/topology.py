@@ -235,6 +235,10 @@ def load_service_model(path=SERVICE_MODEL_PATH):
             "service model is missing: {}".format(", ".join(missing))
         )
 
+    ttl_mode = properties.get("vxlan_decap_ttl_mode")
+    if ttl_mode is not None and ttl_mode not in ("pipe", "uniform"):
+        raise TopologyContractError("vxlan_decap_ttl_mode must be pipe or uniform")
+
     endpoints = properties["endpoints"]
     expected_endpoints = {"h1", "h2", "h3", "h4", "sh1"}
     if set(endpoints) != expected_endpoints:
@@ -329,6 +333,24 @@ def _derive_underlay_peers(tbinfo):
     return peers
 
 
+def _derive_remote_direct_peers(tbinfo):
+    """Resolve the stock direct peers intentionally disabled on remote EOS."""
+    name = NEIGHBOR_NAMES["remote_leaf"]
+    interfaces = _configuration(tbinfo).get(name, {}).get("interfaces", {})
+    peers = {}
+    # Require both families for each stock DUT-facing PortChannel.
+    for index, role in enumerate(REQUIRED_DUT_ROLES, start=1):
+        channel = interfaces.get("Port-Channel{}".format(index), {})
+        peers[role] = []
+        for family in ("ipv4", "ipv6"):
+            value = channel.get(family)
+            if not value:
+                raise TopologyContractError(
+                    "{} Port-Channel{} lacks {}".format(name, index, family))
+            peers[role].append(_strip_prefix(value))
+    return peers
+
+
 def evpn_mh_properties(tbinfo, service_model=None):
     """Augment validated service intent only with stock-derived facts."""
     validate_stock_topology(tbinfo)
@@ -337,6 +359,7 @@ def evpn_mh_properties(tbinfo, service_model=None):
     )
     properties["vtep_ip"] = _derive_vtep_addresses(tbinfo)
     properties["underlay_peers"] = _derive_underlay_peers(tbinfo)
+    properties["remote_direct_peers"] = _derive_remote_direct_peers(tbinfo)
     properties["underlay_neighbor_names"] = [
         NEIGHBOR_NAMES[role] for role in UNDERLAY_NEIGHBOR_ROLES
     ]

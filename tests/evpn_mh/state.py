@@ -42,25 +42,47 @@ def command_json(duthost, command):
 
 
 def route_nexthop_count(routes):
-    """Return the first installed route's active next-hop count.
+    """Count active forwarding next hops on the selected route."""
+    # A losing route can retain active next hops, so select before counting.
+    route_flags = ("destSelected", "selected", "installed")
 
-    FRR has emitted both ``nexthops`` and ``paths[].nexthops`` layouts across
-    releases, so walk the response rather than binding the test to one JSON
-    nesting shape.  Inactive/dead entries never count toward the 3->2->1
-    underlay contract.
-    """
-    for item in walk_json(routes):
-        if not isinstance(item, dict) or not isinstance(item.get("nexthops"), list):
+    def is_true(value):
+        return str(value).lower() in ("true", "1")
+
+    def candidates(value, inherited=None):
+        if isinstance(value, dict):
+            status = dict(inherited or {})
+            status.update((key, value[key]) for key in route_flags if key in value)
+            if isinstance(value.get("nexthops"), list):
+                yield value["nexthops"], status
+            for key, child in value.items():
+                if key != "nexthops":
+                    yield from candidates(child, status)
+        elif isinstance(value, list):
+            for child in value:
+                yield from candidates(child, inherited)
+
+    entries = list(candidates(routes))
+    for field in route_flags:
+        if any(field in status for _, status in entries):
+            entries = [(hops, status) for hops, status in entries
+                       if is_true(status.get(field))]
+            break
+
+    for hops, status in entries:
+        if "installed" in status and not is_true(status["installed"]):
             continue
-        nexthops = [
-            nexthop for nexthop in item["nexthops"]
-            if isinstance(nexthop, dict)
-            and not nexthop.get("inactive", False)
-            and not nexthop.get("dead", False)
-            and str(nexthop.get("active", "true")).lower() not in ("false", "0")
-        ]
-        if nexthops:
-            return len(nexthops)
+        hops = [hop for hop in hops if isinstance(hop, dict)]
+        # Native flags require positive active/FIB evidence; unmarked legacy
+        # layouts still work without inventing flags they do not report.
+        positive_flags = [flag for flag in ("active", "fib")
+                          if any(flag in hop or "flags" in hop for hop in hops)]
+        return sum(
+            not any(is_true(hop.get(flag))
+                    for flag in ("inactive", "dead", "linkDown"))
+            and all(is_true(hop.get(flag)) for flag in positive_flags)
+            for hop in hops
+        )
     return 0
 
 
@@ -196,6 +218,32 @@ def vni_is_present(vnis, vni):
     return False
 
 
+def l3vni_binding_errors(bgp_vrf, evpn_vni, vrf, vni):
+    """Require matching BGP and Zebra tenant VRF/L3VNI readbacks."""
+    # VNI presence can match L2; routed service needs both native L3 bindings.
+    expected_vni = str(vni)
+    errors = []
+    if not isinstance(bgp_vrf, dict):
+        bgp_vrf = {}
+    if (bgp_vrf.get("vrf") != vrf
+            or str(bgp_vrf.get("l3vni")) != expected_vni):
+        errors.append(
+            "BGP VRF binding expected vrf={} l3vni={}; observed vrf={!r} "
+            "l3vni={!r}".format(
+                vrf, vni, bgp_vrf.get("vrf"), bgp_vrf.get("l3vni")))
+    if not isinstance(evpn_vni, dict):
+        evpn_vni = {}
+    if (str(evpn_vni.get("vni")) != expected_vni
+            or evpn_vni.get("type") != "L3"
+            or evpn_vni.get("tenantVrf") != vrf):
+        errors.append(
+            "Zebra VNI expected vni={} type=L3 tenantVrf={}; observed "
+            "vni={!r} type={!r} tenantVrf={!r}".format(
+                vni, vrf, evpn_vni.get("vni"), evpn_vni.get("type"),
+                evpn_vni.get("tenantVrf")))
+    return errors
+
+
 def _shell_stdout(duthost, command):
     result = duthost.shell(command, module_ignore_errors=True)
     if result.get("rc", 1) != 0:
@@ -288,8 +336,8 @@ def segment_vteps(segment):
     return set(values)
 
 
-def _segment_flags(segment):
-    flags = segment.get("flags", [])
+def _segment_flags(segment, field="flags"):
+    flags = segment.get(field, [])
     if isinstance(flags, str):
         return {part.strip().lower() for part in re.split(r"[,\s]+", flags) if part.strip()}
     if isinstance(flags, dict):
@@ -302,10 +350,9 @@ def _segment_flags(segment):
 def _segment_locality(segment):
     """Return True for local, False for remote, or None when unproven."""
     flags = _segment_flags(segment)
-    if flags:
-        local = "local" in flags
-        remote = "remote" in flags
-        return local if local != remote else None
+    if "local" in flags or "remote" in flags:
+        # Remote VTEPs do not remove the ES's local attachment.
+        return "local" in flags
 
     if "local" in segment:
         value = segment["local"]
@@ -321,15 +368,11 @@ def _segment_locality(segment):
     value = str(segment.get("type", "")).strip()
     compact = value.upper()
     if re.fullmatch(r"[LRN]+", compact):
-        local = "L" in compact
-        remote = "R" in compact
-        return local if local != remote else None
-    tokens = {
-        part for part in re.split(r"[,\s]+", value.lower()) if part
-    }
-    local = "local" in tokens
-    remote = "remote" in tokens
-    return local if local != remote else None
+        return True if "L" in compact else (False if "R" in compact else None)
+    tokens = _segment_flags(segment, "type")
+    if "local" in tokens or "remote" in tokens:
+        return "local" in tokens
+    return None
 
 
 def segment_is_remote(segment):
@@ -355,7 +398,7 @@ def segment_is_df(segment):
     value = str(segment.get("type", "")).strip()
     compact = value.upper()
     if re.fullmatch(r"[LRN]+", compact) and "L" in compact:
-        return "R" not in compact and "N" not in compact
+        return "N" not in compact
     tokens = {
         part for part in re.split(r"[,\s]+", value.lower()) if part
     }

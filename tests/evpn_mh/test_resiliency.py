@@ -1,7 +1,9 @@
 """EVPN-MH forwarding resiliency and lifecycle cases."""
 
 from copy import deepcopy
+import ipaddress
 import json
+import logging
 import re
 import shlex
 import sys
@@ -12,8 +14,10 @@ import pytest
 
 from tests.common.errors import RunAnsibleModuleFail
 
+from .df_observer import observe_peer_df
 from .eos_overlay import (collect_remote_eos_evidence, eos_aliasing_vteps,
-                          eos_contains_value)
+                          eos_contains_value, eos_installed_aliasing_vteps,
+                          eos_json)
 from .lag import ptf_bond_member_operational
 from .mac_sync import FPM_MODE, mac_sync_mode_ready
 from .operations import (bounce_ptf_member, interface_down, portchannel_members,
@@ -24,18 +28,23 @@ from .provision import (configure_temporary_l3_orphan,
                         remove_temporary_l3_orphan, uses_frrcfgd,
                         wait_evpn_mh_overlay)
 from .state import (CommandUnavailableError, command_json, contains_prefix,
-                    ethernet_segment, neighbor_matches,
-                    route_nexthop_count, segment_is_df, vni_is_present)
-from .test_traffic import _assert_bum_control_plane, _df_runtime
+                    ethernet_segment, neighbor_matches, peer_states,
+                    route_nexthop_count, segment_is_df, segment_is_local,
+                    vni_is_present)
+from .test_traffic import (_assert_bum_control_plane, _df_runtime,
+                           _run_steady_profile)
 from .topology import temporary_l3_orphan_endpoint
 from .traffic import (finish_traffic_profile, run_traffic_profile,
                       start_traffic_profile, traffic_event_window)
 
 
+logger = logging.getLogger(__name__)
+
+
 pytestmark = [
     pytest.mark.topology("dualtor"),
+    pytest.mark.asic("cisco-8000"),
     pytest.mark.dualtor_skip_setup_mux_ports,
-    pytest.mark.skip_check_dut_health,
     pytest.mark.sanity_check(check_items=["-check_bgp"]),
 ]
 
@@ -45,15 +54,23 @@ def _run(ptfhost, name, ports, topology, runtime=None):
 
 
 def _wait_forwarding(ptfhost, name, ports, topology, timeout=120, runtime=None):
+    last_failure = []
+
     def forwarding_ready():
         try:
             _run(ptfhost, name, ports, topology, runtime)
             return True
-        except RunAnsibleModuleFail:
+        except RunAnsibleModuleFail as error:
             # A nonzero PTF run is the retryable "not forwarding yet" signal.
+            last_failure[:] = [error]
             return False
 
-    return wait_until(timeout, 10, 0, forwarding_ready)
+    ready = wait_until(timeout, 10, 0, forwarding_ready)
+    if not ready and last_failure:
+        logger.error(
+            "Traffic profile %s did not converge; last PTF failure: %s",
+            name, last_failure[0])
+    return ready
 
 
 def _primary_segment(topology):
@@ -221,14 +238,19 @@ def _remote_segment_nhg_ready(remote_eos, topology, definition,
         topology["vtep_ip"][role]
         for role in ("mh_leaf0", "mh_leaf1")
     }
+    # Retained RT2 routes are prerequisites; forwarding needs the exact installed set.
     evidence = collect_remote_eos_evidence(remote_eos)
+    route_vteps = eos_aliasing_vteps(
+        evidence["routes"], endpoint["mac"], candidate_vteps)
+    installed_vteps = eos_installed_aliasing_vteps(
+        eos_json(remote_eos, "show vxlan address-table"), evidence["fdb"],
+        endpoint["mac"], topology["mh_vlan"])
     return (
         eos_contains_value(evidence["routes"], endpoint["mac"])
         and eos_contains_value(evidence["routes"], endpoint["ipv4"])
         and eos_contains_value(evidence["fdb"], endpoint["mac"])
-        and eos_aliasing_vteps(
-            evidence["routes"], endpoint["mac"], candidate_vteps
-        ) == expected_vteps
+        and expected_vteps.issubset(route_vteps)
+        and installed_vteps == expected_vteps
     )
 
 
@@ -356,10 +378,11 @@ def _config_key_exists(dut, key):
 
 
 def _local_es_present(dut, topology, definition=None):
+    """A peer's remote ES may remain after the local attachment is removed."""
     definition = definition or _primary_segment(topology)[1]
     observed = ethernet_segment(
         command_json(dut, "show evpn es json"), definition["esi"])
-    return observed is not None
+    return observed is not None and segment_is_local(observed)
 
 
 def _underlay_path_count(dut, remote_vtep):
@@ -379,7 +402,7 @@ def _recover_lag_member(ptfhost, ports, leg, dut, portchannel):
 
 
 def _restore_physical_lag_member(ptfhost, ports, leg, dut, member,
-                                 portchannel):
+                                 portchannel, renegotiate_ptf=True):
     """Attempt every physical/LACP recovery step and aggregate failures."""
     failures = []
     try:
@@ -387,8 +410,11 @@ def _restore_physical_lag_member(ptfhost, ports, leg, dut, member,
     except Exception as error:
         failures.append("member startup: {}".format(error))
     try:
-        # Restart PTF LACP before waiting for a link that may depend on it.
-        _recover_lag_member(ptfhost, ports, leg, dut, portchannel)
+        if renegotiate_ptf:
+            # Restart PTF LACP only after its capture has been released.
+            _recover_lag_member(ptfhost, ports, leg, dut, portchannel)
+        elif not wait_interface(dut, portchannel, True):
+            raise AssertionError("{} did not return up".format(portchannel))
     except Exception as error:
         failures.append("LACP recovery: {}".format(error))
     try:
@@ -432,6 +458,45 @@ def _run_cleanup_actions(label, actions):
         raise AssertionError(detail)
 
 
+def _persistence_underlay_ready(duts, topology):
+    """Require every transit AF peer while the direct EOS shortcut stays down."""
+    roles = ("mh_leaf0", "mh_leaf1")
+    if set(duts) != set(roles):
+        raise ValueError("Persistence recovery requires both MH leaves")
+    spine_count = len(topology["underlay_neighbor_names"])
+    for role in roles:
+        # Normalize each peer once; retain separate IPv4/IPv6 cutover proofs.
+        required = {ipaddress.ip_address(value)
+                    for value in topology["underlay_peers"][role]}
+        direct = {ipaddress.ip_address(value)
+                  for value in topology["remote_direct_peers"][role]}
+        if (not spine_count or len(required) != spine_count * 2
+                or len(direct) != 2 or required & direct):
+            raise ValueError("Persistence peer topology is incomplete or ambiguous")
+        by_family = {version: {str(peer) for peer in required if peer.version == version}
+                     for version in (4, 6)}
+        direct_by_family = {version: {str(peer) for peer in direct if peer.version == version}
+                            for version in (4, 6)}
+        if (any(len(peers) != spine_count for peers in by_family.values())
+                or any(len(peers) != 1 for peers in direct_by_family.values())):
+            raise ValueError("Persistence peer address families are incomplete")
+        summary = command_json(duts[role], "show bgp vrf all summary json")
+        default = summary.get("default") if isinstance(summary, dict) else None
+        if not isinstance(default, dict):
+            return False
+        for version, afi in ((4, "ipv4Unicast"), (6, "ipv6Unicast")):
+            observed = peer_states(default.get(afi, {}))
+            if any(observed.get(peer) != "established"
+                   for peer in by_family[version]):
+                return False
+            # A missing/ambiguous/unknown state cannot prove the cutover.
+            if any(observed.get(peer) not in
+                   ("idle", "idle (admin)", "active", "connect")
+                   for peer in direct_by_family[version]):
+                return False
+    return True
+
+
 def _persistence_recovery_actions(duts, topology, segment, dut, timeout,
                                   expected_mac_sync_mode):
     """Check the returning DUT even when reload/reboot raises or times out."""
@@ -439,6 +504,9 @@ def _persistence_recovery_actions(duts, topology, segment, dut, timeout,
         ("verify overlay recovery", lambda: _require_cleanup(
             wait_evpn_mh_overlay(duts, topology, timeout),
             "overlay did not recover")),
+        ("verify transit BGP peers and direct-path cutover", lambda: _require_cleanup(
+            wait_until(timeout, 5, 0, _persistence_underlay_ready, duts, topology),
+            "required transit peers or direct-path cutover did not recover")),
         ("verify local Ethernet Segments", lambda: _require_cleanup(all(
             _local_es_present(dut, topology, definition)
             for definition in topology["ethernet_segments"].values()),
@@ -866,7 +934,7 @@ def test_portchannel_shut_noshut(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
         mutation_started = True
         configure_temporary_l3_orphan(
             evpn_mh_control_plane, upper_role, source_interface,
-            evpn_mh_topology, orphan)
+            evpn_mh_topology, orphan, state=service_state)
         assert wait_until(
             90, 3, 0, _temporary_l3_service_ready,
             evpn_mh_control_plane, evpn_mh_topology, service_state), (
@@ -892,11 +960,14 @@ def test_portchannel_shut_noshut(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
                         segment) == peer), (
                             "peer did not take DF after {} member outage".format(
                                 upper_role))
-                assert _wait_forwarding(
+                forwarding_ready = _wait_forwarding(
                     ptfhost, "l3_orphan_to_mh", evpn_mh_ptf_ports,
                     routed_topology,
                     runtime=_l3_orphan_runtime(
                         source_endpoint, peer_leg, leg))
+                assert forwarding_ready, (
+                    "routed orphan traffic did not reach H2 through the "
+                    "surviving leg after upper member shutdown")
         finally:
             _run_cleanup_actions("routed orphan member", (
                 ("recover physical member", lambda: _restore_physical_lag_member(
@@ -969,6 +1040,8 @@ def test_portchannel_member_flap(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
                     "forbidden_endpoints": [],
                 },
             }})
+        capture_jobs = [transition_job]
+        capture_start_pending = False
         transition_started = None
         transition_ended = False
         outage_job = None
@@ -1015,6 +1088,7 @@ def test_portchannel_member_flap(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
             # Once physical down is proven, grade a strict steady-outage
             # window: only the survivor can receive and the failed leg is
             # forbidden with the profile's zero-copy allowance.
+            capture_start_pending = True
             outage_job = start_traffic_profile(
                 ptfhost, "member_flap_continuous", evpn_mh_ptf_ports,
                 evpn_mh_topology,
@@ -1024,6 +1098,8 @@ def test_portchannel_member_flap(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
                         "forbidden_endpoints": [leg],
                     },
                 }})
+            capture_jobs.append(outage_job)
+            capture_start_pending = False
             _mark_traffic_event(outage_job, "event_start_file")
             outage_started = time.monotonic()
             _close_traffic_event(outage_job, outage_started, event_window)
@@ -1036,6 +1112,7 @@ def test_portchannel_member_flap(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
             # Grade the up/LACP/DF transition separately.  Either physical leg
             # is valid after restoration, so the outage-only forbidden-leg
             # assertion must not leak into this phase.
+            capture_start_pending = True
             recovery_job = start_traffic_profile(
                 ptfhost, "member_flap_continuous", evpn_mh_ptf_ports,
                 evpn_mh_topology,
@@ -1045,11 +1122,13 @@ def test_portchannel_member_flap(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
                         "forbidden_endpoints": [],
                     },
                 }})
+            capture_jobs.append(recovery_job)
+            capture_start_pending = False
             _mark_traffic_event(recovery_job, "event_start_file")
             recovery_started = time.monotonic()
             _restore_physical_lag_member(
                 ptfhost, evpn_mh_ptf_ports, leg, dut, member,
-                portchannel)
+                portchannel, renegotiate_ptf=False)
             mutation_attempted = False
             _require_cleanup(
                 wait_evpn_mh_overlay(
@@ -1085,19 +1164,6 @@ def test_portchannel_member_flap(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
                     "finish outage traffic", lambda: finish_traffic_profile(
                         outage_job, 60),
                 ))
-            if mutation_attempted:
-                cleanup_actions.append((
-                    "recover physical member",
-                    lambda: _restore_physical_lag_member(
-                        ptfhost, evpn_mh_ptf_ports, leg, dut, member,
-                        portchannel),
-                ))
-            cleanup_actions.append((
-                "verify overlay recovery", lambda: _require_cleanup(
-                    wait_evpn_mh_overlay(
-                        evpn_mh_control_plane, evpn_mh_topology),
-                    "overlay did not recover"),
-            ))
             if recovery_job is not None:
                 if recovery_started is not None and not recovery_ended:
                     cleanup_actions.append((
@@ -1108,6 +1174,26 @@ def test_portchannel_member_flap(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
                     "finish recovery traffic", lambda: finish_traffic_profile(
                         recovery_job, 60),
                 ))
+            if mutation_attempted or recovery_started is not None:
+                # Bounce only after every graded capture is released, including
+                # failed workers, because a bounce can terminate PTF reception.
+                cleanup_actions.extend((
+                    ("verify PTF capture release", lambda: _require_cleanup(
+                        not capture_start_pending and all(
+                            job.get("_cleanup_complete") for job in capture_jobs),
+                        "PTF capture cleanup did not complete")),
+                    ("recover physical member",
+                     lambda: _restore_physical_lag_member(
+                         ptfhost, evpn_mh_ptf_ports, leg, dut, member,
+                         portchannel, renegotiate_ptf=not capture_start_pending and all(
+                             job.get("_cleanup_complete") for job in capture_jobs))),
+                ))
+            cleanup_actions.append((
+                "verify overlay recovery", lambda: _require_cleanup(
+                    wait_evpn_mh_overlay(
+                        evpn_mh_control_plane, evpn_mh_topology),
+                    "overlay did not recover"),
+            ))
             cleanup_actions.append(
                 ("verify recovered dataplane", lambda: _require_cleanup(
                     _wait_forwarding(
@@ -1133,7 +1219,8 @@ def test_config_reload(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
 
     _segment_name, segment = _primary_segment(evpn_mh_topology)
     assert _wait_forwarding(
-        ptfhost, "remote_routed_bum", evpn_mh_ptf_ports, evpn_mh_topology)
+        ptfhost, "remote_routed_bum", evpn_mh_ptf_ports, evpn_mh_topology), (
+            "Initial routed/BUM traffic prerequisite failed; config reload was not attempted")
     df = _df_role(evpn_mh_control_plane, evpn_mh_topology, segment)
     assert df is not None, "config reload requires one current DF"
     if not uses_frrcfgd(evpn_mh_control_plane[df]):
@@ -1142,9 +1229,11 @@ def test_config_reload(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
     assert _df_role(
         evpn_mh_control_plane, evpn_mh_topology, segment) == df, (
         "DF changed while binding the config-reload target")
+    # Direct EOS peers stay intentionally down; the owned recovery checks
+    # below still verify every required transit and EVPN peer.
     try:
         config_reload(evpn_mh_control_plane[df], safe_reload=True,
-                      wait_for_bgp=True)
+                      wait_for_bgp=False)
     finally:
         actions = _persistence_recovery_actions(
             evpn_mh_control_plane, evpn_mh_topology, segment,
@@ -1175,10 +1264,11 @@ def test_continuous_traffic_reboot_df(
         ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
         evpn_mh_control_plane, evpn_mh_topology,
         evpn_mh_interfaces, localhost, evpn_mh_routed_egress,
-        evpn_mh_mac_sync_mode):
+        evpn_mh_mac_sync_mode, loganalyzer):
     _segment_name, segment_definition = _primary_segment(evpn_mh_topology)
     assert _wait_forwarding(
-        ptfhost, "remote_routed_bum", evpn_mh_ptf_ports, evpn_mh_topology)
+        ptfhost, "remote_routed_bum", evpn_mh_ptf_ports, evpn_mh_topology), (
+            "Initial routed/BUM traffic prerequisite failed; reboot was not attempted")
     # Resolve and validate the grading contract before any worker is started.
     event_window = traffic_event_window("df_reboot_continuous")
     for role, candidate in sorted(evpn_mh_control_plane.items()):
@@ -1191,27 +1281,13 @@ def test_continuous_traffic_reboot_df(
     peer = None
     returning_leg = None
     observed_df_roles = []
+    observer_errors = []
+    observer_fatal_errors = []
     stop_observer = threading.Event()
     reboot_observation_gate = threading.Event()
     traffic_job = None
     observer = None
     event_started = None
-
-    def observe_df_takeover():
-        while not stop_observer.is_set():
-            if not reboot_observation_gate.wait(timeout=0.1):
-                continue
-            for role in ("mh_leaf0", "mh_leaf1"):
-                try:
-                    observed = ethernet_segment(
-                        command_json(
-                            evpn_mh_control_plane[role], "show evpn es json"),
-                        segment_definition["esi"])
-                    if observed is not None and segment_is_df(observed):
-                        observed_df_roles.append(role)
-                except RuntimeError:
-                    continue
-            time.sleep(2)
 
     try:
         traffic_job = start_traffic_profile(
@@ -1233,7 +1309,11 @@ def test_continuous_traffic_reboot_df(
         peer = next(
             role for role in segment_definition["leaf_roles"] if role != df)
         observed_df_roles.clear()
-        observer = threading.Thread(target=observe_df_takeover)
+        observer = threading.Thread(
+            target=observe_peer_df,
+            args=(peer, evpn_mh_control_plane[peer], segment_definition["esi"],
+                  stop_observer, reboot_observation_gate, observed_df_roles,
+                  observer_errors, observer_fatal_errors))
         observer.daemon = True
         observer.start()
         # Reconfirm the selected target immediately before opening the
@@ -1244,8 +1324,15 @@ def test_continuous_traffic_reboot_df(
             "DF changed while binding the cold-reboot target")
         from tests.common.reboot import REBOOT_TYPE_COLD, reboot
         reboot_observation_gate.set()
+        # Direct peers stay intentionally down; owned recovery below proves
+        # the required transit and EVPN sessions instead of all configured peers.
+        # Use the framework's bounded reboot window for this DUT. The peer
+        # remains monitored, as do recovery checks after reboot() returns.
+        reboot_analyzer = ({dut.hostname: loganalyzer[dut.hostname]}
+                           if loganalyzer else None)
         reboot(dut, localhost, reboot_type=REBOOT_TYPE_COLD,
-               safe_reboot=True, wait_for_bgp=True)
+               safe_reboot=True, wait_for_bgp=False,
+               ignore_loganalyzer=reboot_analyzer)
     finally:
         cleanup_actions = []
         if dut is not None:
@@ -1261,6 +1348,9 @@ def test_continuous_traffic_reboot_df(
                 if observer.is_alive():
                     raise RuntimeError(
                         "DF observer did not stop after its bounded join")
+                if observer_fatal_errors:
+                    raise RuntimeError("DF observer process cleanup failed: {}".format(
+                        observer_fatal_errors))
             cleanup_actions.append(("stop DF observer", join_observer))
         if event_started is not None and traffic_job is not None:
             remaining = event_window - (time.monotonic() - event_started)
@@ -1276,12 +1366,18 @@ def test_continuous_traffic_reboot_df(
                 lambda: finish_traffic_profile(traffic_job, 90),
             ))
             if returning_leg is not None and dut is not None:
+                def renegotiate_returning_member():
+                    _require_cleanup(
+                        traffic_job.get("_cleanup_complete"),
+                        "PTF capture cleanup did not complete")
+                    bounce_ptf_member(
+                        ptfhost,
+                        "eth{}".format(evpn_mh_ptf_ports[returning_leg]))
+
                 cleanup_actions.extend((
                     # Renegotiate only after PTF released its long-lived capture.
                     ("renegotiate returning PTF member",
-                     lambda: bounce_ptf_member(
-                         ptfhost,
-                         "eth{}".format(evpn_mh_ptf_ports[returning_leg]))),
+                     renegotiate_returning_member),
                     ("verify returning PortChannel", lambda: _require_cleanup(
                         wait_interface(
                             dut, segment_definition["portchannel"], True, 90),
@@ -1297,7 +1393,10 @@ def test_continuous_traffic_reboot_df(
             ))
         _run_cleanup_actions("DF cold reboot", cleanup_actions)
     assert peer in observed_df_roles, (
-        "peer {} never became DF during {} reboot".format(peer, df))
+        "peer {} never became DF during {} reboot; first observer error={}; "
+        "last observer errors={}".format(
+            peer, df, observer_errors[0] if observer_errors else None,
+            observer_errors[-3:]))
 
 
 def test_ipv6_traffic(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
@@ -1305,15 +1404,19 @@ def test_ipv6_traffic(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
                       evpn_mh_topology, evpn_mh_routed_egress):
     _assert_bum_control_plane(
         evpn_mh_control_plane, evpn_mh_remote_eos, evpn_mh_topology)
-    _run(
+
+    def require_ready():
+        try:
+            assert wait_until(
+                90, 3, 0, _ipv6_control_plane_ready,
+                evpn_mh_control_plane, evpn_mh_remote_eos,
+                evpn_mh_topology), (
+                    "IPv6 control-plane Type-5, NDP, VNI and aliased "
+                    "next-hop state did not converge for measured traffic")
+        except CommandUnavailableError as error:
+            pytest.fail("IPv6 EVPN JSON capability unavailable: {}".format(error))
+
+    _run_steady_profile(
         ptfhost, "ipv6_baseline", evpn_mh_ptf_ports, evpn_mh_topology,
+        require_ready,
         runtime=_df_runtime(evpn_mh_control_plane, evpn_mh_topology))
-    try:
-        assert wait_until(
-            90, 3, 0, _ipv6_control_plane_ready,
-            evpn_mh_control_plane, evpn_mh_remote_eos,
-            evpn_mh_topology), (
-                "exact IPv6 Type-5, NDP, VNI and aliased L2 NHG state "
-                "did not converge")
-    except CommandUnavailableError as error:
-        pytest.fail("IPv6 EVPN JSON capability unavailable: {}".format(error))

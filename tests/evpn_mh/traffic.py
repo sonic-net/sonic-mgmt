@@ -18,8 +18,11 @@ PTF_PROGRAM_SOURCE = PTF_TEST_ROOT / "py3" / "evpn_mh_traffic.py"
 PTF_PROGRAM = "/root/ptftests/py3/evpn_mh_traffic.py"
 PTF_PLATFORM_SOURCE = PTF_TEST_ROOT / "evpn_mh_remote.py"
 PTF_PLATFORM = "/root/ptftests/evpn_mh_remote.py"
+PTF_REMOTE_SOURCE = PTF_TEST_ROOT / "remote.py"
+PTF_REMOTE = "/root/ptftests/remote.py"
 PTF_PAYLOADS = (
     (PTF_PROGRAM_SOURCE, PTF_PROGRAM),
+    (PTF_REMOTE_SOURCE, PTF_REMOTE),
     (PTF_PLATFORM_SOURCE, PTF_PLATFORM),
 )
 PTF_JOB_ROOT = "/root/evpn_mh_jobs"
@@ -139,6 +142,9 @@ def _prepare_job(ptfhost, job):
 
 def _cleanup_job(job):
     job_dir = _safe_job_dir(job)
+    # Completed removal already proved the worker stopped.
+    if job.get("_cleanup_complete"):
+        return
     if "/continuous-" in job_dir:
         if not _wait_job_stopped(job, timeout=2):
             raise RuntimeError(
@@ -153,6 +159,7 @@ def _cleanup_job(job):
     if result.get("rc", 1) != 0 or verified.get("rc", 1) != 0:
         raise RuntimeError(
             "failed to remove PTF job directory {}".format(job_dir))
+    job["_cleanup_complete"] = True
 
 
 def _cleanup_after_error(job, primary):
@@ -233,6 +240,14 @@ def run_traffic_profile(ptfhost, profile_name, port_map, topology, runtime=None)
     else:
         _cleanup_job(job)
         return result
+
+
+def prime_traffic_profile(ptfhost, profile_name, port_map, topology, runtime=None):
+    """Learn host identities without starting a counted traffic measurement."""
+    prime_runtime = deepcopy(runtime or {})
+    prime_runtime.setdefault("profile_overrides", {})["prime_only"] = True
+    return run_traffic_profile(
+        ptfhost, profile_name, port_map, topology, prime_runtime)
 
 
 def _ptf_binary(ptfhost):
@@ -648,17 +663,17 @@ def finish_traffic_profile(job, timeout):
         wait_traffic_profile(job, 0 if marker_failed else timeout)
     except Exception as error:
         failures.append("worker reap: {}".format(error))
-        # wait_traffic_profile normally performs these actions itself.  Its
-        # first remote status query can also fail, so make one final bounded
-        # termination/cleanup attempt and aggregate every failure.
-        try:
-            _terminate_bounded(job)
-        except Exception as cleanup_error:
-            failures.append("fallback termination: {}".format(cleanup_error))
-        try:
-            _cleanup_job(job)
-        except Exception as cleanup_error:
-            failures.append("fallback cleanup: {}".format(cleanup_error))
+        # Repeat fallback only when stop/removal checks have not completed;
+        # a removed job directory no longer contains PID proof.
+        if not job.get("_cleanup_complete"):
+            try:
+                _terminate_bounded(job)
+            except Exception as cleanup_error:
+                failures.append("fallback termination: {}".format(cleanup_error))
+            try:
+                _cleanup_job(job)
+            except Exception as cleanup_error:
+                failures.append("fallback cleanup: {}".format(cleanup_error))
 
     if failures:
         raise RuntimeError(

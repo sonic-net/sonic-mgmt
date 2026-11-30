@@ -1,9 +1,13 @@
 """Topology-driven SONiC configuration for the EVPN-MH pytest topology."""
 
+import json
 import shlex
 
 from .operations import portchannel_members, wait_overlay, wait_until
 from .topology import ethernet_segments
+
+
+_REMOTE_EVPN_PERMIT_MAP = "EVPN_MH_REMOTE_PERMIT"
 
 
 _IDEMPOTENT_ERROR_MARKERS = (
@@ -61,6 +65,22 @@ def _caclmgrd_active(dut):
         module_ignore_errors=True,
     )
     return result.get("rc", 1) == 0
+
+
+def _mux_neighbor_mode_absent(dut, interface):
+    """Require MuxOrch to release its neighbor-checker ownership field."""
+    key = "MUX_CABLE_TABLE|{}".format(interface)
+    output = _command_stdout(
+        dut, "sonic-db-cli STATE_DB HEXISTS {} neighbor_mode".format(
+            shlex.quote(key)),
+    ).strip()
+    # sonic-db-cli formats HEXISTS as True/False. Also accept the underlying
+    # Redis integer reply used by compatible clients.
+    if output not in ("0", "1", "False", "True"):
+        raise RuntimeError(
+            "STATE_DB HEXISTS returned {!r} for {} on {}".format(
+                output, key, dut.hostname))
+    return output in ("0", "False")
 
 
 def restart_caclmgrd(dut):
@@ -151,6 +171,12 @@ def _prepare_single_homed_interface(dut, interface, attachment):
         ])
         if _config_db_key_exists(dut, mux_key):
             raise RuntimeError("{} was not removed".format(mux_key))
+        # CONFIG_DB deletion is asynchronous.  The native neighbor checker
+        # must stop treating this port as a MUX before an EVPN host uses it.
+        if not wait_until(30, 1, 0, _mux_neighbor_mode_absent, dut, interface):
+            raise RuntimeError(
+                "{} retained MUX neighbor ownership for {} after {} "
+                "deletion".format(dut.hostname, interface, mux_key))
         # caclmgrd consumes STATE_DB MUX_CABLE_TABLE but does not subscribe to
         # direct CONFIG_DB MUX_CABLE changes.  Restart it immediately after
         # the proven deletion so stale MUX iptables rules cannot survive.
@@ -166,6 +192,28 @@ def _prepare_single_homed_interface(dut, interface, attachment):
     ])
     if _config_db_key_exists(dut, vlan_key):
         raise RuntimeError("{} was not removed".format(vlan_key))
+
+
+def _prepare_single_homed_dscp_policy(dut, interface):
+    """Give the owned source port the default DSCP classification.
+
+    A retained per-port map can remark the outer VXLAN header after routing,
+    and uniform decapsulation then changes the inner header on peer takeover.
+    These forwarding checks expect unchanged DSCP.  Release only this binding;
+    the module checkpoint restores it with the original port configuration.
+    Shared maps and every other QoS field remain owned by the testbed.
+    """
+    key = shlex.quote("PORT_QOS_MAP|{}".format(interface))
+    query = "sonic-db-cli CONFIG_DB HGET {} dscp_to_tc_map".format(key)
+    if not _command_stdout(dut, query).strip():
+        return
+    _run(dut, [
+        "sudo sonic-db-cli CONFIG_DB HDEL {} dscp_to_tc_map".format(key)
+    ])
+    if _command_stdout(dut, query).strip():
+        raise RuntimeError(
+            "{} retained DSCP classification on owned source {}".format(
+                dut.hostname, interface))
 
 
 def _bgp_asn(dut):
@@ -192,6 +240,34 @@ def wait_evpn_mh_overlay(duts, topology, timeout=180):
     return wait_overlay(duts, topology, timeout=timeout)
 
 
+def _remote_evpn_policy_commands(dut, remote_peer):
+    """Reserve a new peer policy under the module's SONiC checkpoint."""
+    owned_keys = (
+        "ROUTE_MAP_SET|{}".format(_REMOTE_EVPN_PERMIT_MAP),
+        "BGP_NEIGHBOR|default|{}".format(remote_peer),
+        "BGP_NEIGHBOR_AF|default|{}|l2vpn_evpn".format(remote_peer),
+    )
+    for key in owned_keys:
+        if _config_db_key_exists(dut, key):
+            raise RuntimeError(
+                "{} already has fixture-owned EVPN policy object {}".format(
+                    dut.hostname, key))
+    # Any existing statement would become part of this attached policy.
+    pattern = "ROUTE_MAP|{}|*".format(_REMOTE_EVPN_PERMIT_MAP)
+    if _command_stdout(
+            dut, "sonic-db-cli CONFIG_DB KEYS {}".format(
+                shlex.quote(pattern))).strip():
+        raise RuntimeError(
+            "{} already has statements for fixture route map {}".format(
+                dut.hostname, _REMOTE_EVPN_PERMIT_MAP))
+    return [
+        "sudo sonic-db-cli CONFIG_DB HSET {} NULL NULL".format(
+            shlex.quote("ROUTE_MAP_SET|{}".format(_REMOTE_EVPN_PERMIT_MAP))),
+        "sudo sonic-db-cli CONFIG_DB HSET {} route_operation permit".format(
+            shlex.quote("ROUTE_MAP|{}|10".format(_REMOTE_EVPN_PERMIT_MAP))),
+    ]
+
+
 def _configure_overlay_bgp(dut, role, duts, topology):
     if not uses_frrcfgd(dut):
         raise RuntimeError(
@@ -205,28 +281,31 @@ def _configure_overlay_bgp(dut, role, duts, topology):
     local_peer = topology["vtep_ip"][local_peer_role]
     remote_peer = topology["vtep_ip"]["remote_leaf"]
     remote_asn = int(topology["remote_overlay_asn"])
-    commands = [
+    # Keep the ASN global and use native redistribution plus a peer-owned policy.
+    commands = _remote_evpn_policy_commands(dut, remote_peer) + [
         "sudo sonic-db-cli CONFIG_DB HMSET 'BGP_GLOBALS|default' "
         "local_asn {} router_id {}".format(asn, router_id),
         "sudo sonic-db-cli CONFIG_DB HMSET 'BGP_GLOBALS|{}' "
         "local_asn {} router_id {}".format(topology["vrf"], asn, router_id),
         "sudo sonic-db-cli CONFIG_DB HMSET 'BGP_PEER_GROUP|default|EVPN' "
-        "admin_status up local_asn {} asn {} local_addr {} "
+        "admin_status up asn {} local_addr {} "
         "capability_ext_nexthop true name EVPN".format(
-            asn, asn, local_address),
+            asn, local_address),
         "sudo sonic-db-cli CONFIG_DB HMSET "
         "'BGP_PEER_GROUP|default|EVPN_REMOTE' "
-        "admin_status up local_asn {} asn {} local_addr {} "
+        "admin_status up asn {} local_addr {} "
         "ebgp_multihop true ebgp_multihop_ttl 5 "
         "capability_ext_nexthop true name EVPN_REMOTE".format(
-            asn, remote_asn, local_address),
+            remote_asn, local_address),
         "sudo sonic-db-cli CONFIG_DB HMSET 'BGP_GLOBALS_AF|default|l2vpn_evpn' "
         "advertise-all-vni true advertise-ipv4-unicast true "
         "advertise-ipv6-unicast true",
-        "sudo sonic-db-cli CONFIG_DB HSET 'BGP_GLOBALS_AF|{}|ipv4_unicast' "
-        "redistribute_connected true".format(topology["vrf"]),
-        "sudo sonic-db-cli CONFIG_DB HSET 'BGP_GLOBALS_AF|{}|ipv6_unicast' "
-        "redistribute_connected true".format(topology["vrf"]),
+        "sudo sonic-db-cli CONFIG_DB HSET "
+        "'ROUTE_REDISTRIBUTE|{}|connected|bgp|ipv4' NULL NULL".format(
+            topology["vrf"]),
+        "sudo sonic-db-cli CONFIG_DB HSET "
+        "'ROUTE_REDISTRIBUTE|{}|connected|bgp|ipv6' NULL NULL".format(
+            topology["vrf"]),
         "sudo sonic-db-cli CONFIG_DB HMSET 'BGP_GLOBALS_AF|{}|l2vpn_evpn' "
         "advertise-ipv4-unicast true advertise-ipv6-unicast true".format(
             topology["vrf"]),
@@ -239,16 +318,21 @@ def _configure_overlay_bgp(dut, role, duts, topology):
     for peer, peer_group, peer_asn in (
             (local_peer, "EVPN", asn),
             (remote_peer, "EVPN_REMOTE", remote_asn)):
+        af_fields = "admin_status up"
+        if peer_group == "EVPN_REMOTE":
+            # CONFIG_DB's @ suffix encodes the YANG singleton leaf-lists.
+            af_fields += " 'route_map_in@' {} 'route_map_out@' {}".format(
+                _REMOTE_EVPN_PERMIT_MAP, _REMOTE_EVPN_PERMIT_MAP)
         commands.extend([
             "sudo sonic-db-cli CONFIG_DB HMSET 'BGP_NEIGHBOR|default|{}' "
-            "admin_status up local_addr {} local_asn {} asn {} "
+            "admin_status up local_addr {} asn {} "
             "peer_group_name {} "
             "capability_ext_nexthop true name EVPN-{}".format(
-                peer, local_address, asn, peer_asn, peer_group,
+                peer, local_address, peer_asn, peer_group,
                 peer.replace(":", "-")),
             "sudo sonic-db-cli CONFIG_DB HSET "
-            "'BGP_NEIGHBOR_AF|default|{}|l2vpn_evpn' admin_status up".format(
-                peer),
+            "'BGP_NEIGHBOR_AF|default|{}|l2vpn_evpn' {}".format(
+                peer, af_fields),
         ])
     _run(dut, commands)
 
@@ -403,10 +487,111 @@ def clear_evpn_mh_runtime_state(duts, topology):
             "proxy state did not drain")
 
 
+def resolve_vxlan_ttl_mode(duts, topology):
+    """Use a decapsulation mode compatible with both existing tunnel baselines.
+
+    Some implementations share one decapsulation policy between IP-in-IP and
+    VXLAN tunnels.  Inspect the existing policy before creating either VTEP;
+    changing an already-created VXLAN object can be too late for its consumer.
+    """
+    requested = topology.get("vxlan_decap_ttl_mode")
+    if requested is not None and requested not in ("pipe", "uniform"):
+        raise RuntimeError("vxlan_decap_ttl_mode must be pipe or uniform")
+    source = r'''
+import json
+import redis
+from swsscommon import swsscommon as s
+
+config = s.ConfigDBConnector()
+config.connect()
+configured = []
+for row in config.get_table('TUNNEL').values():
+    if str(row.get('tunnel_type', '')).upper() == 'IPINIP':
+        configured.append(str(row.get('ttl_mode', 'uniform')).lower())
+for row in config.get_table('VXLAN_TUNNEL').values():
+    configured.append(str(row.get('ttl_mode', 'uniform')).lower())
+asic = redis.Redis(unix_socket_path=s.SonicDBConfig.getDbSock('ASIC_DB'),
+                   db=s.SonicDBConfig.getDbId('ASIC_DB'),
+                   decode_responses=True, socket_timeout=5)
+programmed = []
+modes = {'SAI_TUNNEL_TTL_MODE_PIPE_MODEL': 'pipe',
+         'SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL': 'uniform'}
+for count, key in enumerate(asic.scan_iter(
+        match='ASIC_STATE:SAI_OBJECT_TYPE_TUNNEL:*', count=100), 1):
+    if count > 256:
+        raise RuntimeError('Tunnel baseline exceeds inspection bound')
+    row = asic.hgetall(key)
+    if row.get('SAI_TUNNEL_ATTR_TYPE') not in (
+            'SAI_TUNNEL_TYPE_IPINIP', 'SAI_TUNNEL_TYPE_VXLAN'):
+        continue
+    mode = row.get('SAI_TUNNEL_ATTR_DECAP_TTL_MODE',
+                   'SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL')
+    if mode not in modes:
+        raise RuntimeError('Existing tunnel has an unknown decapsulation mode')
+    programmed.append(modes[mode])
+print(json.dumps({'configured': sorted(set(configured)),
+                  'programmed': sorted(set(programmed))}))
+'''
+    selected = {}
+    for role, dut in sorted(duts.items()):
+        if getattr(dut, "is_multi_asic", False):
+            raise RuntimeError(
+                "{} requires namespace-aware tunnel baseline inspection".format(role))
+        raw = _command_stdout(dut, "sudo python3 -c " + shlex.quote(source))
+        try:
+            observed = json.loads(raw)
+        except (TypeError, ValueError) as error:
+            raise RuntimeError("{} tunnel baseline is not valid JSON".format(role)) from error
+        if (not isinstance(observed, dict)
+                or set(observed) != {"configured", "programmed"}
+                or any(not isinstance(observed[key], list)
+                       for key in ("configured", "programmed"))):
+            raise RuntimeError("{} tunnel baseline is unverified".format(role))
+        modes = observed["configured"] + observed["programmed"]
+        if any(mode not in ("pipe", "uniform") for mode in modes):
+            raise RuntimeError("{} tunnel baseline has an unknown TTL mode".format(role))
+        compatible = set(modes)
+        if len(compatible) > 1:
+            raise RuntimeError("{} existing tunnel TTL modes conflict".format(role))
+        baseline = next(iter(compatible), None)
+        if requested is not None and baseline is not None and requested != baseline:
+            raise RuntimeError(
+                "{} requested VXLAN TTL mode differs from existing tunnels".format(role))
+        selected[role] = requested or baseline or "uniform"
+    if len(set(selected.values())) != 1:
+        raise RuntimeError("The two DUT tunnel baselines require different TTL modes")
+    return next(iter(selected.values()))
+
+
+def _create_vxlan_tunnel(dut, vtep, ttl_mode):
+    """Publish the complete native tunnel row in its first CONFIG_DB write."""
+    source = r'''
+import json
+import sys
+from swsscommon.swsscommon import ConfigDBConnector
+
+vtep, ttl_mode = sys.argv[1:]
+if ttl_mode not in ('pipe', 'uniform'):
+    raise RuntimeError('Invalid VXLAN decapsulation TTL mode')
+db = ConfigDBConnector()
+db.connect()
+desired = {'src_ip': vtep, 'ttl_mode': ttl_mode}
+current = db.get_table('VXLAN_TUNNEL')
+if current:
+    if current != {'VXLAN': desired}:
+        raise RuntimeError('Refusing to replace an existing VXLAN tunnel baseline')
+else:
+    db.set_entry('VXLAN_TUNNEL', 'VXLAN', desired)
+if db.get_entry('VXLAN_TUNNEL', 'VXLAN') != desired:
+    raise RuntimeError('Complete VXLAN tunnel row did not read back')
+'''
+    _command_stdout(dut, "sudo python3 -c {} {} {}".format(
+        shlex.quote(source), shlex.quote(str(vtep)), shlex.quote(ttl_mode)))
+
+
 def _base_commands(topology, vtep):
     l3vni_vlan = int(topology["l3vni_vlan"])
     return [
-        "sudo config vxlan add VXLAN {}".format(vtep),
         "sudo config vxlan evpn_nvo add NVO VXLAN",
         "sudo config vlan add {}".format(l3vni_vlan),
         "sudo config vrf add {}".format(topology["vrf"]),
@@ -420,10 +605,15 @@ def _base_commands(topology, vtep):
     ]
 
 
-def _vlan_commands(topology, vlan, vni, interface, ipv4, ipv6):
+def _vlan_commands(topology, vlan, vni, interface, ipv4, ipv6,
+                   configure_service=True):
+    member = "sudo config vlan member add -u {} {}".format(vlan, interface)
+    # Configure each shared SVI once; later attachments add only membership.
+    if not configure_service:
+        return [member]
     return [
         "sudo config vlan add {}".format(vlan),
-        "sudo config vlan member add -u {} {}".format(vlan, interface),
+        member,
         "sudo config interface vrf bind Vlan{} {}".format(vlan, topology["vrf"]),
         "sudo config vxlan map add VXLAN {} {}".format(vlan, vni),
         "sudo config interface ip add Vlan{} {}".format(vlan, ipv4),
@@ -432,73 +622,197 @@ def _vlan_commands(topology, vlan, vni, interface, ipv4, ipv6):
     ]
 
 
+def _validate_shared_vlan_settings(topology):
+    """Require every attachment to agree on its shared per-DUT SVI service."""
+    attachments = [
+        (value["dut_role"], int(value["vlan"]), int(value["l2vni"]), name)
+        for name, value in topology.get("single_homed_endpoints", {}).items()
+    ]
+    for name, segment in ethernet_segments(topology).items():
+        missing = [field for field in ("vlan", "l2vni", "system_mac")
+                   if not segment.get(field)]
+        if missing:
+            raise RuntimeError(
+                "Ethernet Segment {} is missing provisioning fields {}".format(
+                    name, ", ".join(missing)))
+        attachments.extend(
+            (role, int(segment["vlan"]), int(segment["l2vni"]),
+             segment["endpoint"])
+            for role in segment["leaf_roles"])
+
+    # Each shared VLAN has one SVI service; reject conflicts before creating members.
+    services = {}
+    for role, vlan, vni, endpoint_name in attachments:
+        endpoint = topology["endpoints"][endpoint_name]
+        settings = (
+            topology["vrf"], vni, topology["anycast_gateway_mac"],
+            "{}/{}".format(endpoint["gateway_ipv4"],
+                           int(endpoint.get("ipv4_prefixlen", 24))),
+            "{}/{}".format(endpoint["gateway_ipv6"],
+                           int(endpoint.get("ipv6_prefixlen", 64))),
+        )
+        key = (role, vlan)
+        if key in services and services[key] != settings:
+            raise RuntimeError(
+                "Conflicting shared SVI settings for {} Vlan{}".format(
+                    role, vlan))
+        services[key] = settings
+
+
+def _temporary_l3_conflicts(dut, vlan, vni):
+    """Identify existing service rows before claiming a temporary VLAN."""
+    source = r"""
+import json
+import sys
+from swsscommon.swsscommon import ConfigDBConnector
+
+interface, vni = sys.argv[1:]
+db = ConfigDBConnector()
+db.connect()
+conflicts = []
+for table in ('VLAN', 'VLAN_INTERFACE', 'VLAN_MEMBER', 'VXLAN_TUNNEL_MAP'):
+    for key, row in db.get_table(table).items():
+        owner = key[0] if isinstance(key, tuple) else key
+        relevant = (owner == interface if table != 'VXLAN_TUNNEL_MAP'
+                    else row.get('vlan') == interface or str(row.get('vni')) == vni)
+        if relevant:
+            conflicts.append({'table': table, 'key': db.serialize_key(key)})
+print(json.dumps(conflicts))
+"""
+    output = _command_stdout(dut, "python3 -c {} {} {}".format(
+        shlex.quote(source), shlex.quote("Vlan{}".format(vlan)),
+        shlex.quote(str(vni))))
+    conflicts = json.loads(output)
+    if not isinstance(conflicts, list):
+        raise RuntimeError("temporary L3 ownership query returned invalid data")
+    return conflicts
+
+
 def configure_temporary_l3_orphan(duts, source_role, source_interface,
-                                  topology, endpoint):
-    """Create the topology-owned tagged VLAN20 source used by testcase 12."""
+                                  topology, endpoint, state=None):
+    """Create an owned tagged source and retain partial-setup cleanup state."""
     vlan = int(topology["remote_vlan"])
     prefix = "{}/{}".format(endpoint["ipv4"], endpoint["ipv4_prefixlen"])
     gateway_prefix = "{}/{}".format(
         endpoint["gateway_ipv4"], endpoint["ipv4_prefixlen"])
-    for role in ("mh_leaf0", "mh_leaf1"):
-        _run(duts[role], [
-            "sudo config vlan add {}".format(vlan),
-            "sudo config vxlan map add VXLAN {} {}".format(
-                vlan, topology["remote_l2vni"]),
-            "sudo config interface vrf bind Vlan{} {}".format(
-                vlan, topology["vrf"]),
-            "sudo config interface ip add Vlan{} {}".format(
-                vlan, gateway_prefix),
-            "sudo config vlan static-anycast-gateway enable {}".format(vlan),
-        ], tolerate_existing=True)
-    _run(duts[source_role], [
-        # No -u: the source emits real 802.1Q frames for VLAN20 while the
-        # physical orphan port retains its baseline untagged VLAN10 member.
-        "sudo config vlan member add {} {}".format(vlan, source_interface),
-    ], tolerate_existing=True)
-    return {
+    if state is None:
+        state = {}
+    state.update({
         "vlan": vlan,
         "gateway_prefix": gateway_prefix,
         "host_prefix": prefix,
         "source_role": source_role,
         "source_interface": source_interface,
-    }
+        "owned_services": {},
+        "member_created": False,
+    })
+    # Check every leaf before creating anything. Existing VLAN services may
+    # belong to another fixture and must survive this testcase unchanged.
+    for role in ("mh_leaf0", "mh_leaf1"):
+        conflicts = _temporary_l3_conflicts(duts[role], vlan, topology["remote_l2vni"])
+        if conflicts:
+            raise RuntimeError("temporary L3 service already exists on {}: {}".format(
+                duts[role].hostname, conflicts))
+
+    for role in ("mh_leaf0", "mh_leaf1"):
+        owned = state["owned_services"][role] = []
+        commands = (
+            ("vlan", "sudo config vlan add {}".format(vlan)),
+            ("mapping", "sudo config vxlan map add VXLAN {} {}".format(
+                vlan, topology["remote_l2vni"])),
+            ("svi", "sudo config interface vrf bind Vlan{} {}".format(
+                vlan, topology["vrf"])),
+            ("address", "sudo config interface ip add Vlan{} {}".format(
+                vlan, gateway_prefix)),
+            ("sag", "sudo config vlan static-anycast-gateway enable {}".format(vlan)),
+        )
+        for resource, command in commands:
+            # A failed native command may have made part of its change. The
+            # preflight proved these resources absent, so cleanup owns them.
+            owned.append(resource)
+            _run(duts[role], [command])
+    state["member_created"] = True
+    _run(duts[source_role], [
+        # No -u: the source emits real 802.1Q frames for VLAN20 while the
+        # physical orphan port retains its baseline untagged VLAN10 member.
+        "sudo config vlan member add {} {}".format(vlan, source_interface),
+    ])
+    return state
+
+
+def _temporary_l3_svi_removed(dut, topology, state):
+    """Wait for owned SVI configuration and native VRF/address teardown."""
+    interface = "Vlan{}".format(state["vlan"])
+    for key in ("VLAN_INTERFACE|" + interface,
+                "VLAN_INTERFACE|{}|{}".format(interface, state["gateway_prefix"])):
+        if _config_db_key_exists(dut, key):
+            return False
+    output = _command_stdout(dut, "sonic-db-cli STATE_DB EXISTS {}".format(
+        shlex.quote("INTERFACE_TABLE|" + interface))).strip()
+    if output not in ("0", "1"):
+        raise RuntimeError("temporary L3 SVI state query returned {!r}".format(output))
+    if output == "1":
+        return False
+    result = dut.shell("ip -j address show dev {}".format(shlex.quote(interface)),
+                       module_ignore_errors=True)
+    if result.get("rc", 1) != 0:
+        if "does not exist" in result.get("stderr", "").lower():
+            return True
+        raise RuntimeError("temporary L3 SVI kernel query failed on {}: {}".format(
+            dut.hostname, result))
+    rows = json.loads(result.get("stdout", ""))
+    if not isinstance(rows, list) or len(rows) != 1 or rows[0].get("ifname") != interface:
+        raise RuntimeError("temporary L3 SVI kernel query returned invalid data")
+    row = rows[0]
+    addresses = {"{}/{}".format(address["local"], address["prefixlen"])
+                 for address in row.get("addr_info", [])}
+    return (not row.get("master")
+            and state["gateway_prefix"] not in addresses)
 
 
 def remove_temporary_l3_orphan(duts, topology, state):
     """Remove every object created by ``configure_temporary_l3_orphan``."""
     vlan = state["vlan"]
-    commands = [(
-        duts[state["source_role"]],
-        "sudo config vlan member del {} {}".format(
-            vlan, state["source_interface"]),
-    )]
-    for role in ("mh_leaf0", "mh_leaf1"):
-        dut = duts[role]
-        commands.extend((
-            (dut, "sudo config vlan static-anycast-gateway disable {}".format(vlan)),
-            (dut, "sudo config interface ip remove Vlan{} {}".format(
-                vlan, state["gateway_prefix"])),
-            (dut, "sudo config interface vrf unbind Vlan{}".format(vlan)),
-            (dut, "sudo config vxlan map del VXLAN {} {}".format(
-                vlan, topology["remote_l2vni"])),
-            (dut, "sudo config vlan del {}".format(vlan)),
-        ))
-
     failures = []
-    for dut, command in commands:
+
+    def remove(dut, command):
         try:
             result = dut.shell(command, module_ignore_errors=True)
         except Exception as error:
             failures.append("{} on {}: {}".format(
                 command, dut.hostname, error))
-            continue
+            return
         if result.get("rc", 1) == 0:
-            continue
+            return
         output = "\n".join(str(result.get(field, ""))
                            for field in ("stderr", "stdout", "msg")).lower()
         if any(marker in output for marker in _ABSENT_ERROR_MARKERS):
-            continue
+            return
         failures.append("{} on {}: {}".format(command, dut.hostname, output.strip()))
+
+    if state.get("member_created"):
+        remove(duts[state["source_role"]], "sudo config vlan member del {} {}".format(
+            vlan, state["source_interface"]))
+    for role, owned in state.get("owned_services", {}).items():
+        dut = duts[role]
+        if "svi" in owned:
+            # Unbind the owned SVI once; separate IP removal can flush neighbors
+            # that FRR immediately reinstalls. Prove native teardown below.
+            remove(dut, "sudo config interface vrf unbind Vlan{}".format(vlan))
+            try:
+                removed = wait_until(60, 2, 0, _temporary_l3_svi_removed,
+                                     dut, topology, state)
+            except Exception as error:
+                failures.append("SVI teardown on {}: {}".format(dut.hostname, error))
+                continue
+            if not removed:
+                failures.append("SVI teardown did not converge on {}".format(dut.hostname))
+                continue
+        if "mapping" in owned:
+            remove(dut, "sudo config vxlan map del VXLAN {} {}".format(
+                vlan, topology["remote_l2vni"]))
+        if "vlan" in owned:
+            remove(dut, "sudo config vlan del {}".format(vlan))
     if failures:
         raise RuntimeError("temporary L3 orphan cleanup failed: {}".format(
             "; ".join(failures)))
@@ -648,7 +962,11 @@ def configure_evpn_mh(duts, interfaces, topology):
                 ", ".join(sorted(unsupported))
             )
         )
+    _validate_shared_vlan_settings(topology)
+    ttl_mode = resolve_vxlan_ttl_mode(duts, topology)
+    configured_vlans = set()
     for role in duts:
+        _create_vxlan_tunnel(duts[role], topology["vtep_ip"][role], ttl_mode)
         _run(duts[role], _base_commands(topology, topology["vtep_ip"][role]),
              tolerate_existing=True)
 
@@ -657,8 +975,10 @@ def configure_evpn_mh(duts, interfaces, topology):
         role = attachment["dut_role"]
         dut = duts[role]
         interface = interfaces[endpoint_name]["interface"]
+        vlan_key = (role, int(attachment["vlan"]))
         endpoint = topology["endpoints"][endpoint_name]
         _prepare_single_homed_interface(dut, interface, attachment)
+        _prepare_single_homed_dscp_policy(dut, interface)
         _run(
             dut,
             _vlan_commands(
@@ -668,27 +988,22 @@ def configure_evpn_mh(duts, interfaces, topology):
                                int(endpoint.get("ipv4_prefixlen", 24))),
                 "{}/{}".format(endpoint["gateway_ipv6"],
                                int(endpoint.get("ipv6_prefixlen", 64))),
+                configure_service=vlan_key not in configured_vlans,
             ),
             tolerate_existing=True,
         )
+        configured_vlans.add(vlan_key)
         _run(dut, [
             "sudo config interface startup {}".format(interface),
         ])
 
     segments = ethernet_segments(topology)
-    for name, segment in segments.items():
-        missing = [
-            field for field in ("vlan", "l2vni", "system_mac")
-            if not segment.get(field)
-        ]
-        if missing:
-            raise RuntimeError(
-                "Ethernet Segment {} is missing provisioning fields {}".format(
-                    name, ", ".join(missing)))
+    for segment in segments.values():
         endpoint = topology["endpoints"][segment["endpoint"]]
         for role, member_role in zip(
                 segment["leaf_roles"], segment["ptf_member_roles"]):
             dut = duts[role]
+            vlan_key = (role, int(segment["vlan"]))
             member = interfaces[member_role]["interface"]
             segment_portchannel = segment["portchannel"]
             _run(dut, [
@@ -711,9 +1026,11 @@ def configure_evpn_mh(duts, interfaces, topology):
                                    int(endpoint.get("ipv4_prefixlen", 24))),
                     "{}/{}".format(endpoint["gateway_ipv6"],
                                    int(endpoint.get("ipv6_prefixlen", 64))),
+                    configure_service=vlan_key not in configured_vlans,
                 ),
                 tolerate_existing=True,
             )
+            configured_vlans.add(vlan_key)
             _run(dut, [
                 "sudo config interface sys-mac add {} {}".format(
                     segment_portchannel, segment["system_mac"]),

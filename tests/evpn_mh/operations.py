@@ -32,17 +32,26 @@ def set_interface_admin(duthost, interface, up):
 
 
 def interface_oper_up(duthost, interface):
+    """Return the observed Oper state, or None when it cannot be determined."""
     result = duthost.shell("show interface status {}".format(interface),
                            module_ignore_errors=True)
     if result.get("rc", 1) != 0:
-        return False
-    for line in reversed(result.get("stdout_lines", [])):
+        return None
+    # Read Oper explicitly: an admin-up column cannot prove the link is up.
+    oper_index = None
+    for line in result.get("stdout_lines", []):
         fields = line.split()
-        if fields and fields[0].lower() == interface.lower():
-            states = [field.lower() for field in fields
-                      if field.lower() in ("up", "down")]
-            return bool(states and states[0] == "up")
-    return False
+        if not fields:
+            continue
+        if fields[0].lower() == "interface":
+            headers = [field.lower() for field in fields]
+            oper_index = headers.index("oper") if "oper" in headers else None
+        elif fields[0].lower() == interface.lower():
+            if oper_index is None or len(fields) <= oper_index:
+                return None
+            state = fields[oper_index].lower()
+            return {"up": True, "down": False}.get(state)
+    return None
 
 
 def wait_interface(duthost, interface, up, timeout=90):

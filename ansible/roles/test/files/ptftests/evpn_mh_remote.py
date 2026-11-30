@@ -1,6 +1,15 @@
 """EVPN-MH PTF platform wrapper with the topology backplane enabled."""
 
-import remote
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+
+
+# PTF loads a platform by filename without necessarily adding its directory
+# to sys.path.  Resolve SONiC's adjacent platform explicitly in either order.
+_remote_spec = spec_from_file_location(
+    "_evpn_mh_sonic_remote", Path(__file__).with_name("remote.py"))
+remote = module_from_spec(_remote_spec)
+_remote_spec.loader.exec_module(remote)
 
 
 def platform_config_update(config):

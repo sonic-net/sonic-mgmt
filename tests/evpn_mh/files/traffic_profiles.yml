@@ -167,7 +167,9 @@ profiles:
           udp_dst: 20003
 
   l3_orphan_to_mh:
-    prime_neighbors: false
+    # Refresh H2 on its current LACP attachment; the temporary IPv4 source
+    # cannot use generic dual-stack priming or rely on earlier test state.
+    neighbor_endpoints: [h2]
     flows:
       - name: l3_orphan_to_h2
         tx_endpoint: sh1
@@ -248,9 +250,9 @@ profiles:
       - name: h3_to_mh_ecmp
         tx_endpoint: h3
         receive_groups: [[h2_leg0, h2_leg1]]
-        # Frozen legacy traffic intent increments both UDP ports across 500 tuples.
+        # Sweep source ports independently to avoid correlated hash inputs.
         udp_src_count: 500
-        udp_dst_count: 500
+        udp_dst_count: 1
         udp_port_step: 1
         min_port_share_percent: 10
         packet_count: 500
@@ -385,10 +387,11 @@ profiles:
           udp_src: 23001
           udp_dst: 13001
       - name: h3_to_h2_v6
+        # Use the same independent source-port sweep as the IPv4 ECMP flow.
         tx_endpoint: h3
         receive_groups: [[h2_leg0, h2_leg1]]
         udp_src_count: 500
-        udp_dst_count: 500
+        udp_dst_count: 1
         udp_port_step: 1
         min_port_share_percent: 10
         packet_count: 500

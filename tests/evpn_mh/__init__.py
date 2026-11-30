@@ -1,1 +1,1 @@
-"""Public EVPN-MH exact-16 pytest package."""
+"""Public EVPN-MH baseline pytest package."""

@@ -1,6 +1,7 @@
 r, "\.ERR", "crash"
 r, "kernel:.*Oops", "kernel:.*hung", "kernel.*oom\s"
 r, "kernel:.*scheduling", "kernel:.*panic"
-r, "kernel:.*\serr", "kernel:.*allocation", "kernel:.*kill"
+# Match the kernel log tag rather than helper names ending in _kernel.
+r, "\bkernel:.*\serr", "kernel:.*allocation", "kernel:.*kill"
 r, "kernel:.*kmemleak.*", "kernel:.* Err:"
 s, " ERR "

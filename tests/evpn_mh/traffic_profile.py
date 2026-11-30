@@ -1,6 +1,7 @@
 """Load and validate semantic EVPN-MH traffic profiles."""
 
 from copy import deepcopy
+from math import gcd
 import ipaddress
 import re
 from pathlib import Path
@@ -60,6 +61,17 @@ def validate_profiles(data):
     if not isinstance(profiles, dict) or not profiles:
         raise ValueError("traffic profiles must be a non-empty mapping")
     for profile_name, profile in profiles.items():
+        # Explicit priming must name a nonempty, duplicate-free endpoint set.
+        neighbor_endpoints = profile.get("neighbor_endpoints")
+        if neighbor_endpoints is not None and (
+                not isinstance(neighbor_endpoints, list)
+                or not neighbor_endpoints
+                or not all(isinstance(endpoint, str) and endpoint
+                           for endpoint in neighbor_endpoints)
+                or len(set(neighbor_endpoints)) != len(neighbor_endpoints)):
+            raise ValueError(
+                "profile {} needs unique neighbor endpoint names".format(
+                    profile_name))
         flows = profile.get("flows", [])
         if not flows:
             raise ValueError("profile {} has no flows".format(profile_name))
@@ -101,11 +113,15 @@ def validate_profiles(data):
                         "packet".format(profile_name, flow["name"]))
                 packet_count = int(flow.get(
                     "packet_count", defaults["packet_count"]))
-                if (values["udp_src_count"] != packet_count
-                        or values["udp_dst_count"] != packet_count):
+                # Both counters advance by packet index. Their least common
+                # multiple is the period before a UDP tuple repeats.
+                tuple_period = (values["udp_src_count"] * values["udp_dst_count"]
+                                // gcd(values["udp_src_count"],
+                                       values["udp_dst_count"]))
+                if tuple_period < packet_count:
                     raise ValueError(
-                        "profile {} flow {} must define one unique paired "
-                        "UDP tuple per packet".format(profile_name, flow["name"]))
+                        "profile {} flow {} must define one unique UDP tuple "
+                        "per packet".format(profile_name, flow["name"]))
 
 
 def _compile_packet(packet, topology):
@@ -309,6 +325,18 @@ def resolved_profile(name, topology, runtime=None, path=PROFILE_PATH):
              or endpoint == details.get("source_alias"))
         and (not details.get("traffic_only") or endpoint in referenced)
     })
+    # Restrict priming only after all requested endpoints have resolved.
+    neighbor_endpoints = profile.get("neighbor_endpoints")
+    if neighbor_endpoints is not None:
+        missing = set(neighbor_endpoints) - set(profile["neighbors"])
+        if missing:
+            raise ValueError(
+                "profile {} cannot prime neighbor endpoints {}".format(
+                    name, ", ".join(sorted(missing))))
+        profile["neighbors"] = {
+            endpoint: profile["neighbors"][endpoint]
+            for endpoint in neighbor_endpoints
+        }
     profile["bond_endpoints"] = _bond_endpoints(topology)
     # Preserve the legacy scalar view only as an explicit primary-segment
     # compatibility surface.  All native PTF resolution uses bond_endpoints.

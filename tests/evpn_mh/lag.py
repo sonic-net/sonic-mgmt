@@ -89,7 +89,11 @@ def configure_ptf_segment(ptfhost, ports, segment, endpoints, duts):
     for member in members:
         ptfhost.shell("ip link set {} up".format(member))
     for port in sorted(set(ports.values())):
-        interface = "eth{}".format(port)
+        # H3/H4 share the named backplane, not an eth<PTF index> device.
+        interface = (
+            "backplane" if port == ports.get("backplane")
+            else "eth{}".format(port)
+        )
         if interface not in members:
             ptfhost.shell("ip link set {} up".format(interface))
 

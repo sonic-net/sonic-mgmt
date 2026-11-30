@@ -59,16 +59,36 @@ def _device_subtype(dut):
 
 
 def _supervisor_states(dut, container):
-    output = _checked_stdout(
-        dut, "docker exec {} supervisorctl status".format(container))
+    result = dut.shell(
+        "docker exec {} supervisorctl status".format(container),
+        module_ignore_errors=True,
+    )
+    # Completed startup tasks can return rc=3; required daemons are checked below.
+    if result.get("rc", 1) not in (0, 3):
+        raise MacSyncModeError(
+            "{} {} supervisor query failed: {}".format(
+                dut.hostname, container, _result_detail(result)))
     states = {}
-    for line in output.splitlines():
+    known_states = {
+        "STOPPED", "STARTING", "RUNNING", "BACKOFF", "STOPPING",
+        "EXITED", "FATAL", "UNKNOWN",
+    }
+    for line in result.get("stdout", "").splitlines():
         fields = line.split()
-        if len(fields) >= 2:
-            states[fields[0].rsplit(":", 1)[-1]] = fields[1]
+        if not fields:
+            continue
+        if len(fields) < 2 or fields[1] not in known_states:
+            raise MacSyncModeError(
+                "{} {} supervisor returned malformed status".format(
+                    dut.hostname, container))
+        states[fields[0].rsplit(":", 1)[-1]] = fields[1]
     if not states:
         raise MacSyncModeError(
             "{} {} supervisor state is empty".format(
+                dut.hostname, container))
+    if result.get("rc") == 3 and all(state == "RUNNING" for state in states.values()):
+        raise MacSyncModeError(
+            "{} {} supervisor rc=3 has no non-running program evidence".format(
                 dut.hostname, container))
     return states
 

@@ -7,21 +7,23 @@ import pytest
 
 from tests.common.fixtures.ptfhost_utils import copy_ptftests_directory  # noqa: F401
 
+from .checkpoint_restore import (
+    snapshot_native_af, snapshot_native_vrfs,
+    verify_native_af_restored, verify_native_vrfs_restored,
+    snapshot_native_objects, restore_empty_native_objects,
+)
 from .dualtor_overlay import (
     OverlayCommandError,
     RollbackError,
     RollbackStack,
     assert_mux_overlay_restored,
-    mux_bridge_name,
-    mux_ptf_port_name,
+    nic_forwarding_state,
     mux_service_active,
     prepare_mux_overlay,
     prepare_vxlan_path_bridges,
     require_ptf_backplane,
     resolve_mux_overlay,
-    resolve_tor_ports,
     resolve_vxlan_path_bridges,
-    snapshot_bridge,
 )
 from .eos_overlay import (
     EosOverlayError,
@@ -40,6 +42,7 @@ from .eos_overlay import (
     snapshot_eos_config,
 )
 from .lag import configure_ptf_segment, remove_ptf_segment
+from .ptf_host import configure_ptf_single_homed, remove_ptf_single_homed
 from .mac_sync import (
     FPM_MODE,
     KERNEL_MODE,
@@ -56,16 +59,16 @@ from .provision import (
     clear_evpn_mh_runtime_state,
     configure_evpn_mh,
     restart_caclmgrd,
+    resolve_vxlan_ttl_mode,
     uses_frrcfgd,
     wait_evpn_mh_overlay,
 )
 from .state import (CommandJsonError, CommandUnavailableError, command_json,
-                    established_peers, ethernet_segment,
-                    route_nexthop_count, segment_is_remote, vni_is_present,
+                    established_peers, ethernet_segment, l3vni_binding_errors,
+                    route_nexthop_count, vni_is_present,
                     walk_json)
 
 from .topology import (
-    FEATURE_PINNED_PAIRS,
     TopologyContractError,
     ethernet_segments,
     evpn_mh_properties,
@@ -82,7 +85,11 @@ from .traffic import reap_stale_traffic_jobs
 collect_ignore_glob = ["unit_tests/test_*.py"]
 
 
-CHECKPOINT_NAME = "evpn_mh_16cases_before_suite"
+CHECKPOINT_NAME = "evpn_mh_baseline_before_suite"
+Q200_PLATFORMS = frozenset((
+    "x86_64-8101_32fh_o-r0",
+    "x86_64-8101_32fh_o2-r0",
+))
 
 
 @pytest.fixture(scope="session")
@@ -105,8 +112,22 @@ def evpn_mh_topology_contract(tbinfo):
 @pytest.fixture(scope="session")
 def evpn_mh_duts(upper_tor_host, lower_tor_host, tbinfo,
                  evpn_mh_topology_contract):
-    """The local MH pair only; the remote EOS VM is never a duthost."""
-    return resolve_dut_roles((upper_tor_host, lower_tor_host), tbinfo)
+    """Require the supported Cisco Q200 pair before EVPN-MH setup."""
+    duts = resolve_dut_roles((upper_tor_host, lower_tor_host), tbinfo)
+    unsupported = []
+    for role, dut in sorted(duts.items()):
+        asic_type = dut.facts.get("asic_type")
+        if not isinstance(asic_type, str) or not asic_type:
+            pytest.fail("{} ASIC identity is unavailable before EVPN-MH setup".format(role))
+        platform = dut.facts.get("platform")
+        if not isinstance(platform, str) or not platform:
+            pytest.fail("{} platform identity is unavailable before EVPN-MH setup".format(role))
+        if asic_type != "cisco-8000" or platform not in Q200_PLATFORMS:
+            unsupported.append(role)
+    if unsupported:
+        pytest.skip("EVPN-MH baseline tests currently require supported Cisco Q200 platforms on both ToRs: {}".format(
+            ", ".join(unsupported)))
+    return duts
 
 
 @pytest.fixture(scope="session")
@@ -138,8 +159,8 @@ def evpn_mh_interfaces(evpn_mh_duts, evpn_mh_ptf_ports, tbinfo):
 @pytest.fixture(scope="module")
 def evpn_mh_capability_preflight(ptfhost, vmhost, mux_server_info, tbinfo,
                                  evpn_mh_neighbors, evpn_mh_duts,
-                                 conn_graph_facts,
-                                 evpn_mh_mac_over_fpm):
+                                 conn_graph_facts, nic_simulator_client,
+                                 evpn_mh_mac_over_fpm, evpn_mh_topology):
     """Perform all non-mutating stock-topology/EOS feasibility checks first."""
     failures = []
     try:
@@ -157,26 +178,16 @@ def evpn_mh_capability_preflight(ptfhost, vmhost, mux_server_info, tbinfo,
             mux_service_active(vmhost, service_port)
         except OverlayCommandError as error:
             failures.append("MUX service-state binding: {}".format(error))
-        for pair_index in FEATURE_PINNED_PAIRS:
-            try:
-                # Pure snapshot: prove membership, flows and inventory-derived
-                # upper/lower identities before stopping the MUX service.
-                snapshot = snapshot_bridge(
-                    vmhost, mux_bridge_name(vm_set_name, pair_index)
-                )
-                ptf_port = mux_ptf_port_name(vm_set_name, pair_index)
-                if ptf_port not in snapshot["ports"]:
-                    raise OverlayCommandError(
-                        "{} lacks expected PTF port {}".format(
-                            snapshot["bridge"], ptf_port
-                        )
-                    )
-                resolve_tor_ports(
-                    (port for port in snapshot["ports"] if port != ptf_port),
-                    pair_index, evpn_mh_duts, tbinfo, conn_graph_facts,
-                )
-            except OverlayCommandError as error:
-                failures.append("pair {}: {}".format(pair_index, error))
+        try:
+            # Use the same strict cable-type and identity checks as runtime setup.
+            mapping = resolve_mux_overlay(
+                vmhost, mux_server_info, tbinfo, evpn_mh_duts, conn_graph_facts,
+            )
+            for details in mapping.values():
+                if details.get("soc_address"):
+                    nic_forwarding_state(nic_simulator_client, details["soc_address"])
+        except OverlayCommandError as error:
+            failures.append("access bridge binding: {}".format(error))
         try:
             # Resolve all six A01--A03 DUT-facing bridges before any OVS
             # mutation.  This also proves exact VM/PTF/DUT port membership.
@@ -188,6 +199,10 @@ def evpn_mh_capability_preflight(ptfhost, vmhost, mux_server_info, tbinfo,
             failures.append("VXLAN path binding: {}".format(error))
 
     failures.extend(probe_eos_overlay_capabilities(evpn_mh_neighbors))
+    try:
+        resolve_vxlan_ttl_mode(evpn_mh_duts, evpn_mh_topology)
+    except RuntimeError as error:
+        failures.append("VXLAN tunnel TTL compatibility: {}".format(error))
     for role, dut in sorted(evpn_mh_duts.items()):
         if not uses_frrcfgd(dut):
             failures.append(
@@ -198,8 +213,7 @@ def evpn_mh_capability_preflight(ptfhost, vmhost, mux_server_info, tbinfo,
             peer_states = _bgp_peer_states(dut)
             if any(state.strip().lower() != "established"
                    for state in peer_states.values()):
-                failures.append("{} stock BGP peers are not established".format(
-                    role))
+                failures.append("{} stock BGP peers are not established".format(role))
             swss_states = _swss_process_states(dut)
             for process in ("orchagent", "intfmgrd", "portmgrd"):
                 if swss_states.get(process) != "RUNNING":
@@ -256,7 +270,7 @@ def evpn_mh_mac_sync_mode(evpn_mh_duts, evpn_mh_mac_over_fpm,
 def evpn_mh_dualtor_wiring(vmhost, mux_server_info, tbinfo,
                            evpn_mh_capability_preflight, evpn_mh_duts,
                            conn_graph_facts, evpn_mh_config_checkpoint,
-                           evpn_mh_mac_sync_mode):
+                           nic_simulator_client, evpn_mh_mac_sync_mode):
     """Create independent upper/lower PTF legs and restore exact OVS state."""
     rollback_stack = RollbackStack()
     mapping = resolve_mux_overlay(
@@ -267,6 +281,7 @@ def evpn_mh_dualtor_wiring(vmhost, mux_server_info, tbinfo,
         mapping = prepare_mux_overlay(
             vmhost, mux_server_info, tbinfo, rollback_stack,
             evpn_mh_duts, conn_graph_facts, mapping=mapping,
+            nic_simulator_client=nic_simulator_client,
         )
         yield mapping
     finally:
@@ -439,6 +454,10 @@ def evpn_mh_clean_start(ptfhost, evpn_mh_duts, evpn_mh_ptf_ports,
         reap_stale_traffic_jobs(ptfhost)
     except Exception as error:
         pytest.fail("stale EVPN-MH PTF worker cleanup failed: {}".format(error))
+    for name, attachment in evpn_mh_topology["single_homed_endpoints"].items():
+        remove_ptf_single_homed(
+            ptfhost, evpn_mh_ptf_ports, name, attachment,
+            evpn_mh_topology["endpoints"][name])
     for segment in ethernet_segments(evpn_mh_topology).values():
         remove_ptf_segment(ptfhost, evpn_mh_ptf_ports, segment)
     segments = ethernet_segments(evpn_mh_topology)
@@ -565,15 +584,26 @@ def _swss_process_states(dut):
     result = dut.shell(
         "docker exec swss supervisorctl status", module_ignore_errors=True
     )
-    if result.get("rc", 1) != 0:
+    # rc=3 includes normally completed startup tasks. Parse every state;
+    # required daemons and exact baseline restoration must still be verified.
+    if result.get("rc", 1) not in (0, 3):
         raise RuntimeError("{} SWSS supervisor query failed".format(dut.hostname))
     states = {}
+    known_states = {
+        "STOPPED", "STARTING", "RUNNING", "BACKOFF", "STOPPING",
+        "EXITED", "FATAL", "UNKNOWN",
+    }
     for line in result.get("stdout", "").splitlines():
         fields = line.split()
-        if len(fields) >= 2:
-            states[fields[0].rsplit(":", 1)[-1]] = fields[1]
+        if not fields:
+            continue
+        if len(fields) < 2 or fields[1] not in known_states:
+            raise RuntimeError("{} SWSS supervisor returned malformed status".format(dut.hostname))
+        states[fields[0].rsplit(":", 1)[-1]] = fields[1]
     if not states:
         raise RuntimeError("{} SWSS supervisor state is empty".format(dut.hostname))
+    if result.get("rc") == 3 and all(state == "RUNNING" for state in states.values()):
+        raise RuntimeError("{} SWSS supervisor rc=3 has no non-running program evidence".format(dut.hostname))
     return states
 
 
@@ -587,34 +617,180 @@ def _critical_services_ready(dut):
         return False
 
 
-def _checkpoint_runtime_ready(dut, expected_config):
+def _checkpoint_not_ready(failure, predicate, error=None):
+    """Record the failed predicate without exposing configuration contents."""
+    if failure is not None:
+        failure["predicate"] = predicate
+        if error is not None:
+            failure["query_error_type"] = type(error).__name__
+    return False
+
+
+def _checkpoint_runtime_ready(dut, expected_config, failure=None):
+    predicate = "live_config"
     try:
         if _canonical_config_db(dut) != expected_config["running"]:
-            return False
+            return _checkpoint_not_ready(failure, predicate)
+        predicate = "bgp_peer_states"
         if _bgp_peer_states(dut) != expected_config["bgp_peers"]:
-            return False
+            return _checkpoint_not_ready(failure, predicate)
+        predicate = "swss_process_states"
         if _swss_process_states(dut) != expected_config["swss_processes"]:
-            return False
+            return _checkpoint_not_ready(failure, predicate)
+        predicate = "mac_sync_mode"
         if not mac_sync_mode_ready(dut, expected_config["mac_sync_mode"]):
-            return False
-    except RuntimeError:
-        return False
-    return _critical_services_ready(dut)
+            return _checkpoint_not_ready(failure, predicate)
+    except RuntimeError as error:
+        return _checkpoint_not_ready(failure, predicate, error)
+    if not _critical_services_ready(dut):
+        return _checkpoint_not_ready(failure, "critical_services")
+    return True
 
 
-def _checkpoint_restore_ready(dut, expected_config):
-    if not _checkpoint_runtime_ready(dut, expected_config):
+def _checkpoint_restore_ready(dut, expected_config, failure=None):
+    if not _checkpoint_runtime_ready(dut, expected_config, failure):
         return False
     try:
-        return (
-            _canonical_persistent_config_db(dut)
-            == expected_config["persistent"]
-        )
-    except RuntimeError:
+        if _canonical_persistent_config_db(dut) != expected_config["persistent"]:
+            return _checkpoint_not_ready(failure, "persistent_config")
+        return True
+    except RuntimeError as error:
         # Persistent storage may be briefly unreadable while config save is
         # replacing the file.  Let wait_until retry instead of escaping the
         # finalizer and losing the explicit checkpoint-retention diagnostic.
-        return False
+        return _checkpoint_not_ready(failure, "persistent_config", error)
+
+
+def _owned_feature_segments(role, topology, baseline, current):
+    """Identify only test-owned attachments without modifying their parents."""
+    owned = []
+    for segment in ethernet_segments(topology).values():
+        if role not in segment["leaf_roles"]:
+            continue
+        pc = segment["portchannel"]
+        baseline_es = baseline.get("EVPN_ETHERNET_SEGMENT", {})
+        current_es = current.get("EVPN_ETHERNET_SEGMENT", {})
+        if pc in baseline_es:
+            if current_es.get(pc) != baseline_es[pc]:
+                raise RuntimeError("Refusing to detach a pre-existing ES: " + pc)
+            continue
+        if pc in current_es and (
+                current_es[pc].get("type") != "TYPE_3_MAC_BASED"
+                or current.get("PORTCHANNEL", {}).get(pc, {}).get("system_mac")
+                != segment["system_mac"]):
+            raise RuntimeError("Feature ES ownership differs: " + pc)
+        owned.append(segment)
+    return owned
+
+
+def _feature_es_cleanup_command(dut, text):
+    result = dut.shell(
+        "timeout --signal=TERM --kill-after=3s 25s " + text,
+        module_ignore_errors=True)
+    if result.get("rc", 1) != 0:
+        raise RuntimeError("{} ES cleanup command failed: {}".format(
+            dut.hostname, text))
+    return result.get("stdout", "")
+
+
+def _feature_es_cleanup_json(dut, text, frr=False):
+    if frr:
+        text = ("docker exec bgp timeout --signal=TERM --kill-after=3s 20s "
+                "vtysh -c " + shlex.quote(text))
+    try:
+        return json.loads(_feature_es_cleanup_command(dut, text))
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("{} ES cleanup readback is not valid JSON".format(
+            dut.hostname)) from error
+
+
+def _feature_segments_absent(dut, segments):
+    config = _feature_es_cleanup_json(dut, "sonic-cfggen -d --print-data")
+    observed = _feature_es_cleanup_json(dut, "show evpn es json", frr=True)
+    # Native FRR emits an array, including [] when all ESs have retired.
+    # An unknown document or an ESI lacking locality must not prove absence.
+    if (not isinstance(config, dict) or not isinstance(observed, list)
+            or any(not isinstance(row, dict)
+                   or not isinstance(row.get("esi", row.get("ESI")), str)
+                   for row in observed)):
+        raise RuntimeError("{} native ES cleanup shape is unverified".format(
+            dut.hostname))
+    return all(
+        segment["portchannel"] not in config.get("EVPN_ETHERNET_SEGMENT", {})
+        and ethernet_segment(observed, segment["esi"]) is None
+        for segment in segments)
+
+
+def _owned_feature_svis(topology, baseline, current):
+    """Validate owned SVI intent while its native VNI parents still exist."""
+    owned_svis = {}
+    for vlan, vni in ((topology["mh_vlan"], topology["l2vni"]),
+                      (topology["l3vni_vlan"], topology["l3vni"]),
+                      (topology["remote_vlan"], topology["remote_l2vni"])):
+        alias = "Vlan{}".format(int(vlan))
+
+        def references(table):
+            return any(key == alias or key.startswith(alias + "|")
+                       for key in table)
+        if references(baseline.get("VLAN_INTERFACE", {})):
+            continue
+        if not references(current.get("VLAN_INTERFACE", {})):
+            continue
+        if current.get("VLAN_INTERFACE", {}).get(alias, {}).get(
+                "vrf_name") != topology["vrf"]:
+            raise RuntimeError("Feature SVI ownership differs: " + alias)
+        if not any(row.get("vlan") == alias and str(row.get("vni")) == str(vni)
+                   for row in current.get("VXLAN_TUNNEL_MAP", {}).values()):
+            raise RuntimeError("Feature VNI parent is already absent: " + alias)
+        if alias in baseline.get("VLAN", {}):
+            raise RuntimeError("Refusing to shut down a pre-existing VLAN: " + alias)
+        owned_svis[alias] = int(vni)
+
+    return owned_svis
+
+
+def _feature_vni_parents_alive(dut, owned_svis):
+    vnis = _feature_es_cleanup_json(dut, "show evpn vni json", frr=True)
+    return all(vni_is_present(vnis, vni) for vni in owned_svis.values())
+
+
+def _detach_feature_segments(duts, topology, snapshots):
+    """Detach every local attachment before waiting for shared ES withdrawal."""
+    plan = {}
+    # Validate ownership on the whole pair before the first destructive step.
+    for role, dut in sorted(duts.items()):
+        baseline = json.loads(snapshots[role]["running"])
+        current = _feature_es_cleanup_json(dut, "sonic-cfggen -d --print-data")
+        if not isinstance(current, dict):
+            raise RuntimeError("{} ES baseline shape is unverified".format(role))
+        segments = _owned_feature_segments(role, topology, baseline, current)
+        owned_svis = _owned_feature_svis(topology, baseline, current)
+        if owned_svis and not _feature_vni_parents_alive(dut, owned_svis):
+            raise RuntimeError(
+                "{} feature VNI parents are not active before ES pair detach".format(role))
+        plan[role] = (segments, current)
+    failures = []
+    for role, dut in sorted(duts.items()):
+        segments, current = plan[role]
+        for segment in segments:
+            pc = segment["portchannel"]
+            if pc not in current.get("EVPN_ETHERNET_SEGMENT", {}):
+                continue
+            try:
+                _feature_es_cleanup_command(
+                    dut, "sudo config interface shutdown " + shlex.quote(pc))
+                _feature_es_cleanup_command(
+                    dut, "sudo config interface evpn-esi del " + shlex.quote(pc))
+            except RuntimeError as error:
+                failures.append(str(error))
+    # A peer can keep advertising the ES until its own local attachment is
+    # removed.  Both sides have now been detached; require actual retirement.
+    if failures:
+        raise RuntimeError("; ".join(failures))
+    for role, dut in sorted(duts.items()):
+        segments, _current = plan[role]
+        if segments and not wait_until(30, 1, 0, _feature_segments_absent, dut, segments):
+            raise RuntimeError("{} feature ESs did not retire after pair detach".format(role))
 
 
 def _quiesce_feature_dependencies(dut, role, topology, baseline_json):
@@ -648,74 +824,17 @@ def _quiesce_feature_dependencies(dut, role, topology, baseline_json):
                     dut.hostname)) from error
 
     current = native_json("sonic-cfggen -d --print-data")
-    owned_segments = []
-    for segment in ethernet_segments(topology).values():
-        if role not in segment["leaf_roles"]:
-            continue
-        pc = segment["portchannel"]
-        baseline_es = baseline.get("EVPN_ETHERNET_SEGMENT", {})
-        current_es = current.get("EVPN_ETHERNET_SEGMENT", {})
-        if pc in baseline_es:
-            if current_es.get(pc) != baseline_es[pc]:
-                raise RuntimeError("Refusing to detach a pre-existing ES: " + pc)
-            continue
-        if pc in current_es and (
-                current_es[pc].get("type") != "TYPE_3_MAC_BASED"
-                or current.get("PORTCHANNEL", {}).get(pc, {}).get("system_mac")
-                != segment["system_mac"]):
-            raise RuntimeError("Feature ES ownership differs: " + pc)
-        owned_segments.append(segment)
+    owned_segments = _owned_feature_segments(role, topology, baseline, current)
+    if owned_segments and not _feature_segments_absent(dut, owned_segments):
+        raise RuntimeError("Feature ES pair detach has not completed")
 
-    owned_svis = {}
-    for vlan, vni in ((topology["mh_vlan"], topology["l2vni"]),
-                      (topology["l3vni_vlan"], topology["l3vni"]),
-                      (topology["remote_vlan"], topology["remote_l2vni"])):
-        alias = "Vlan{}".format(int(vlan))
-
-        def references(table):
-            return any(key == alias or key.startswith(alias + "|")
-                       for key in table)
-        if references(baseline.get("VLAN_INTERFACE", {})):
-            continue
-        if not references(current.get("VLAN_INTERFACE", {})):
-            continue
-        if current.get("VLAN_INTERFACE", {}).get(alias, {}).get(
-                "vrf_name") != topology["vrf"]:
-            raise RuntimeError("Feature SVI ownership differs: " + alias)
-        if not any(row.get("vlan") == alias and str(row.get("vni")) == str(vni)
-                   for row in current.get("VXLAN_TUNNEL_MAP", {}).values()):
-            raise RuntimeError("Feature VNI parent is already absent: " + alias)
-        if alias in baseline.get("VLAN", {}):
-            raise RuntimeError("Refusing to shut down a pre-existing VLAN: " + alias)
-        owned_svis[alias] = int(vni)
+    owned_svis = _owned_feature_svis(topology, baseline, current)
 
     def parents_alive():
-        vnis = native_json("show evpn vni json", frr=True)
-        return all(vni_is_present(vnis, vni) for vni in owned_svis.values())
+        return _feature_vni_parents_alive(dut, owned_svis)
 
     if owned_svis and not parents_alive():
         raise RuntimeError("Feature VNI parents are not active before cleanup")
-    for segment in owned_segments:
-        pc = shlex.quote(segment["portchannel"])
-        if segment["portchannel"] in current.get("EVPN_ETHERNET_SEGMENT", {}):
-            command("sudo config interface shutdown " + pc)
-            command("sudo config interface evpn-esi del " + pc)
-
-    def segments_detached():
-        config = native_json("sonic-cfggen -d --print-data")
-        observed = native_json("show evpn es json", frr=True)
-        for segment in owned_segments:
-            if segment["portchannel"] in config.get("EVPN_ETHERNET_SEGMENT", {}):
-                return False
-            entry = ethernet_segment(observed, segment["esi"])
-            # A remote-only copy can remain until the other ToR detaches.
-            # Unknown locality is not proof of successful local cleanup.
-            if entry is not None and not segment_is_remote(entry):
-                return False
-        return True
-
-    if owned_segments and not wait_until(30, 1, 0, segments_detached):
-        raise RuntimeError("Feature local ES attachments did not disappear")
     # Drain SAG's intentional down/up MAC-change operation before the VLAN
     # is quiesced. Keep SAG|GLOBAL alive until its consumers finish.
     sag_svis = [alias for alias in owned_svis if str(current.get(
@@ -783,6 +902,469 @@ def _quiesce_feature_dependencies(dut, role, topology, baseline_json):
     if owned_svis and not wait_until(30, 1, 0, svis_down):
         raise RuntimeError("Feature SVIs did not quiesce with live VNI parents")
 
+    # Reverse only this fixture's native child creation before parent rollback.
+    maps = {}
+    for vlan, vni in ((topology["mh_vlan"], topology["l2vni"]),
+                      (topology["l3vni_vlan"], topology["l3vni"]),
+                      (topology["remote_vlan"], topology["remote_l2vni"])):
+        alias = "Vlan{}".format(vlan)
+        if alias in baseline.get("VLAN", {}):
+            continue
+        if any(key.split("|", 1)[0] == alias for key in baseline.get("VLAN_INTERFACE", {})):
+            raise RuntimeError("Refusing to detach a pre-existing SVI: " + alias)
+        rows = [(key, row) for key, row in current.get("VXLAN_TUNNEL_MAP", {}).items()
+                if row.get("vlan") == alias]
+        if not rows and alias not in owned_svis:
+            continue
+        if (alias not in current.get("VLAN", {}) or len(rows) != 1
+                or rows[0][0] in baseline.get("VXLAN_TUNNEL_MAP", {})
+                or rows[0][1] != {"vlan": alias, "vni": str(vni)}):
+            raise RuntimeError("Feature VLAN-VNI ownership differs: " + alias)
+        key = rows[0][0]
+        tunnel, separator, name = key.partition("|")
+        expected_names = ("map_{}_{}".format(vni, alias), "map_{}_{}".format(vni, alias[4:]))
+        if not separator or not tunnel or name not in expected_names:
+            raise RuntimeError("Feature VLAN-VNI native CLI key differs: " + key)
+        maps[alias] = (key, tunnel, vni)
+    if set(owned_svis) - set(maps):
+        raise RuntimeError("Feature SVI lacks its owned VLAN-VNI map")
+    if not maps:
+        return
+    vrf = topology["vrf"]
+    current_vni = str(current.get("VRF", {}).get(vrf, {}).get("vni", "0"))
+    if current_vni not in ("0", str(topology["l3vni"])):
+        raise RuntimeError("Feature VRF-VNI ownership differs")
+    clear_vni = current_vni == str(topology["l3vni"])
+    if clear_vni:
+        if str(baseline.get("VRF", {}).get(vrf, {}).get("vni", "0")) != "0":
+            raise RuntimeError("Refusing to detach a pre-existing VRF-VNI binding")
+        if "Vlan{}".format(topology["l3vni_vlan"]) not in maps:
+            raise RuntimeError("Feature VRF VNI lacks its owned VLAN map")
+
+    # Capture bounded native dependencies before deleting their VLAN parents.
+    source = r"""
+import json
+import redis
+from swsscommon import swsscommon as s
+
+aliases = ALIASES_REPLACE
+vnis = VNIS_REPLACE
+result = {
+    'vlans': {alias: [] for alias in aliases},
+    'vlan_maps': {vni: [] for vni in vnis},
+    'rifs': [], 'maps': [], 'interfaces': [], 'app_maps': [],
+}
+object_count = 0
+
+def rows(db, pattern):
+    global object_count
+    for key in db.scan_iter(match=pattern, count=200):
+        object_count += 1
+        if object_count > 10000:
+            raise RuntimeError('Native SVI dependency snapshot exceeded bound')
+        yield key, db.hgetall(key)
+
+def owned_map(row):
+    fields = (
+        ('VLAN_ID_KEY', aliases.values()), ('VLAN_ID_VALUE', aliases.values()),
+        ('VNI_ID_KEY', vnis), ('VNI_ID_VALUE', vnis),
+    )
+    return any(str(row.get('SAI_TUNNEL_MAP_ENTRY_ATTR_' + field)) in values
+               for field, values in fields)
+
+for name in ('ASIC_DB', 'APPL_DB'):
+    db = redis.Redis(unix_socket_path=s.SonicDBConfig.getDbSock(name),
+                     db=s.SonicDBConfig.getDbId(name), decode_responses=True, socket_timeout=5)
+    if name == 'ASIC_DB':
+        for kind in ('VLAN', 'ROUTER_INTERFACE', 'TUNNEL_MAP_ENTRY'):
+            prefix = 'ASIC_STATE:SAI_OBJECT_TYPE_' + kind + ':'
+            for key, row in rows(db, prefix + '*'):
+                if kind == 'VLAN':
+                    alias = 'Vlan' + str(row.get('SAI_VLAN_ATTR_VLAN_ID'))
+                    if alias in aliases:
+                        result['vlans'][alias].append(key[len(prefix):])
+                elif kind == 'ROUTER_INTERFACE':
+                    result['rifs'].append(row.get('SAI_ROUTER_INTERFACE_ATTR_VLAN_ID'))
+                elif owned_map(row):
+                    result['maps'].append(key)
+                    vni = str(row.get('SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_KEY'))
+                    vlan = str(row.get('SAI_TUNNEL_MAP_ENTRY_ATTR_VLAN_ID_VALUE'))
+                    if vni in vnis and vlan in aliases.values():
+                        result['vlan_maps'][vni].append(vlan)
+    else:
+        for key, row in rows(db, 'INTF_TABLE:*'):
+            if any(key == 'INTF_TABLE:' + alias or key.startswith('INTF_TABLE:' + alias + ':')
+                   for alias in aliases):
+                result['interfaces'].append(key)
+        for key, row in rows(db, 'VXLAN_TUNNEL_MAP_TABLE:*'):
+            if row.get('vlan') in aliases or str(row.get('vni')) in vnis:
+                result['app_maps'].append(key)
+vlans = {oid for matches in result['vlans'].values() for oid in matches}
+result['rifs'] = [oid for oid in result['rifs'] if oid in vlans]
+print(json.dumps(result))
+""".replace('ALIASES_REPLACE', repr({alias: alias[4:] for alias in maps})).replace(
+        'VNIS_REPLACE', repr(sorted(str(row[2]) for row in maps.values())))
+    expected_parents = {
+        alias: (dict(current["VLAN"][alias], admin_status="down")
+                if alias in owned_svis else current["VLAN"][alias])
+        for alias in maps
+    }
+
+    def dependencies():
+        cfg = native_json("sonic-cfggen -d --print-data")
+        state = native_json("sudo python3 -c " + shlex.quote(source))
+        fields = {"vlans", "vlan_maps", "rifs", "maps", "interfaces", "app_maps"}
+        if not isinstance(state, dict) or set(state) != fields:
+            raise RuntimeError("Native SVI dependency query returned invalid data")
+        for alias, expected in expected_parents.items():
+            if (len(state["vlans"].get(alias, [])) != 1
+                    or cfg.get("VLAN", {}).get(alias) != expected):
+                raise RuntimeError("Feature VLAN parent changed during cleanup")
+        return cfg, state
+
+    _cfg, before = dependencies()
+
+    def unchanged_parents(state):
+        if state["vlans"] != before["vlans"]:
+            raise RuntimeError("Feature native VLAN identity changed during cleanup")
+
+    for alias in owned_svis:
+        # Drain native neighbor references before removing the SVI binding.
+        for key in current.get("VLAN_INTERFACE", {}):
+            name, separator, prefix = key.partition("|")
+            if name == alias and separator:
+                command("sudo config interface ip remove {} {}".format(
+                    shlex.quote(alias), shlex.quote(prefix)))
+        command("sudo config interface vrf unbind " + shlex.quote(alias))
+
+    def svis_removed():
+        cfg, state = dependencies()
+        unchanged_parents(state)
+        configured = any(key.split("|", 1)[0] in owned_svis
+                         for key in cfg.get("VLAN_INTERFACE", {}))
+        if state["rifs"] or state["interfaces"] or configured:
+            return False
+        for alias in owned_svis:
+            observed = native_json("show interface {} vrf all json".format(alias), frr=True)
+            rows = [node[alias] for node in walk_json(observed)
+                    if isinstance(node, dict) and isinstance(node.get(alias), dict)]
+            if (observed and not rows) or any(row.get("vrfName") != "default" for row in rows):
+                return False
+        return True
+
+    if not wait_until(60, 1, 0, svis_removed):
+        raise RuntimeError("Feature native SVIs did not retire before map cleanup")
+    if clear_vni:
+        command("sudo config vrf del_vrf_vni_map " + shlex.quote(vrf))
+
+    def maps_ready_for_delete():
+        cfg, state = dependencies()
+        unchanged_parents(state)
+        if clear_vni and str(cfg.get("VRF", {}).get(vrf, {}).get("vni")) != "0":
+            return False
+        # VRF unbinding must finish its native L3-to-L2 map transition first.
+        return all(state["vlan_maps"].get(str(vni)) == [alias[4:]]
+                   for alias, (_key, _tunnel, vni) in maps.items())
+
+    if not wait_until(60, 1, 0, maps_ready_for_delete):
+        raise RuntimeError("Feature native VLAN maps are not ready for ordered deletion")
+    for alias, (_key, tunnel, vni) in maps.items():
+        command("sudo config vxlan map del {} {} {}".format(shlex.quote(tunnel), alias[4:], vni))
+
+    def maps_removed():
+        cfg, state = dependencies()
+        unchanged_parents(state)
+        configured = any(key in cfg.get("VXLAN_TUNNEL_MAP", {}) for key, _tunnel, _vni in maps.values())
+        if state["maps"] or state["app_maps"] or configured:
+            return False
+        observed = native_json("show evpn vni json", frr=True)
+        if not isinstance(observed, dict) or any(isinstance(row, dict) and "error" in row
+                                                for row in walk_json(observed)):
+            raise RuntimeError("Native VNI query returned invalid data during cleanup")
+        return all(not vni_is_present(observed, vni) for _key, _tunnel, vni in maps.values())
+
+    if not wait_until(60, 1, 0, maps_removed):
+        raise RuntimeError("Feature native VLAN-VNI maps did not retire before checkpoint")
+
+
+def _native_mux_state(dut, config):
+    """Capture native state and the peer from fresh periodic hardware queries."""
+    ports = sorted(port for port, row in config.get("MUX_CABLE", {}).items()
+                   if row.get("cable_type") == "active-active")
+    if not ports:
+        return {}
+    source = r"""
+from datetime import datetime, timezone
+import json
+from swsscommon import swsscommon as s
+
+db = s.DBConnector('STATE_DB', 0, False)
+tables = {name: s.Table(db, name) for name in (
+    'MUX_CABLE_TABLE', 'HW_MUX_CABLE_TABLE', 'MUX_CABLE_INFO')}
+result = {}
+for port in PORTS_REPLACE:
+    rows = {name: dict(table.get(port)[1]) for name, table in tables.items()}
+    info = rows['MUX_CABLE_INFO']
+    posted = datetime.strptime(info.get('time_post', ''), '%Y-%b-%d %H:%M:%S.%f').replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - posted).total_seconds()
+    # Periodic queries refresh INFO every 60 seconds, not the startup/event
+    # HW peer cache. Require a current hardware response instead.
+    if not 0 <= age <= 120:
+        raise RuntimeError('{}: native MUX hardware query is not current (age={})'.format(port, age))
+    if info.get('self_mux_direction') != rows['HW_MUX_CABLE_TABLE'].get('state'):
+        raise RuntimeError('{}: native MUX query self={} differs from hardware state={}'.format(
+            port, info.get('self_mux_direction'), rows['HW_MUX_CABLE_TABLE'].get('state')))
+    result[port] = {
+        'state': rows['MUX_CABLE_TABLE'].get('state'),
+        'self': rows['HW_MUX_CABLE_TABLE'].get('state'),
+        'peer': info.get('peer_mux_direction'),
+        'grpc': rows['MUX_CABLE_INFO'].get('grpc_connection_status'),
+    }
+print(json.dumps(result))
+""".replace("PORTS_REPLACE", repr(ports))
+    result = dut.shell(
+        "timeout --signal=TERM --kill-after=3s 25s sudo python3 -c " + shlex.quote(source),
+        module_ignore_errors=True,
+    )
+    # Preserve a failed hardware query's cause before parsing its output.
+    if result.get("rc", 1) != 0:
+        raise RuntimeError("Native MUX state query failed (rc={}): {}".format(
+            result.get("rc"), result.get("stderr", "").strip()))
+    try:
+        state = json.loads(result.get("stdout", ""))
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("Native MUX state query returned invalid JSON") from error
+    if (not isinstance(state, dict) or set(state) != set(ports)
+            or any(not isinstance(row, dict) or set(row) != {"state", "self", "peer", "grpc"}
+                   or row["state"] not in ("active", "standby")
+                   or row["self"] != row["state"] or row["peer"] not in ("active", "standby")
+                   or row["grpc"] != "READY" for row in state.values())):
+        raise RuntimeError("Native MUX ports are not operational: {}".format(
+            json.dumps(state, sort_keys=True)))
+    return state
+
+
+def _expected_native_mux_states(snapshots):
+    """Match logical cables and use each ToR's own state for its peer target."""
+    expected = {
+        role: {port: dict(row) for port, row in snapshot["native_mux"].items()}
+        for role, snapshot in snapshots.items()
+    }
+    if not any(expected.values()):
+        return expected
+    if len(snapshots) != 2:
+        raise RuntimeError("Active-active MUX restoration requires two ToRs")
+    by_soc = {}
+    port_soc = {}
+    for role, snapshot in snapshots.items():
+        config = json.loads(snapshot["running"]).get("MUX_CABLE", {})
+        by_soc[role], port_soc[role] = {}, {}
+        for port, row in snapshot["native_mux"].items():
+            address = config.get(port, {}).get("soc_ipv4")
+            if not isinstance(address, str) or not address.split("/", 1)[0]:
+                raise RuntimeError("Active-active MUX cable lacks a logical SoC address")
+            address = address.split("/", 1)[0]
+            if address in by_soc[role]:
+                raise RuntimeError("Active-active MUX cable has duplicate logical SoC addresses")
+            by_soc[role][address] = row["self"]
+            port_soc[role][port] = address
+    for role, ports in expected.items():
+        peer = next(other for other in snapshots if other != role)
+        for port, row in ports.items():
+            address = port_soc[role][port]
+            if address not in by_soc[peer]:
+                raise RuntimeError("Active-active MUX cable is absent from the peer ToR")
+            # Derive each peer target from the other ToR's captured own baseline.
+            row["peer"] = by_soc[peer][address]
+    return expected
+
+
+def _restart_restored_mux_service(dut, service):
+    """Record the DUT clock immediately before one bounded service restart."""
+    if service not in ("pmon", "mux"):
+        raise ValueError("Unexpected restored MUX service")
+    source = r'''
+import json
+import subprocess
+import time
+started = time.time()
+result = subprocess.run(
+    ['timeout', '--signal=TERM', '--kill-after=5s', '90s',
+     'systemctl', 'restart', SERVICE_REPLACE],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+print(json.dumps({'restart_epoch': started, 'rc': result.returncode,
+                  'stderr': result.stderr[-1024:]}))
+'''.replace("SERVICE_REPLACE", repr(service))
+    result = dut.shell("sudo python3 -c " + shlex.quote(source),
+                       module_ignore_errors=True)
+    if result.get("rc", 1) != 0:
+        raise RuntimeError("{} restart command failed".format(service))
+    try:
+        status = json.loads(result.get("stdout", ""))
+        epoch = float(status["restart_epoch"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError("{} restart result is unverified".format(service)) from error
+    if status.get("rc", 1) != 0 or not epoch > 0:
+        raise RuntimeError("{} restart failed: {}".format(service, status))
+    return epoch
+
+
+def _activate_restored_mux_ports(dut, snapshot):
+    """Reload PMON inventory; the pair barrier precedes MUX activation."""
+    if not snapshot["native_mux"]:
+        return
+    if not _checkpoint_restore_ready(dut, snapshot):
+        raise RuntimeError("Original configuration is not restored before MUX activation")
+    return _restart_restored_mux_service(dut, "pmon")
+
+
+def _wait_restored_pmon_inventory(dut, snapshot, restart_epoch):
+    """Require fresh own-port discovery before either MUX consumer restarts."""
+    expected = {port: row["self"] for port, row in snapshot["native_mux"].items()}
+    source = r'''
+from datetime import datetime, timezone
+import json
+from swsscommon import swsscommon as s
+db = s.DBConnector('STATE_DB', 0, False)
+hardware = s.Table(db, 'HW_MUX_CABLE_TABLE')
+information = s.Table(db, 'MUX_CABLE_INFO')
+failures = {}
+for port, target in EXPECTED_REPLACE.items():
+    own = dict(hardware.get(port)[1]).get('state')
+    info = dict(information.get(port)[1])
+    observed = {'hardware_self': own,
+                'query_self': info.get('self_mux_direction'),
+                'grpc': info.get('grpc_connection_status')}
+    try:
+        posted = datetime.strptime(info.get('time_post', ''),
+                                   '%Y-%b-%d %H:%M:%S.%f').replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - posted).total_seconds()
+        fresh = posted.timestamp() >= EPOCH_REPLACE and 0 <= age <= 120
+        observed['age_seconds'] = age
+        observed['after_restart'] = posted.timestamp() >= EPOCH_REPLACE
+    except (TypeError, ValueError):
+        fresh = False
+        observed['time_post'] = 'unavailable_or_invalid'
+    # Grade PMON's fresh native query before restarting the MUX consumer.
+    # Its HW table can still contain the pre-restore state. The complete
+    # cache/native/peer comparison remains in _verify_restored_mux_ports
+    # after both consumers restart.
+    if (observed['query_self'] != target
+            or observed['grpc'] != 'READY' or not fresh):
+        failures[port] = {'expected_self': target, 'actual': observed}
+print(json.dumps({'ready': not failures, 'ports': failures}))
+'''.replace("EXPECTED_REPLACE", repr(expected)).replace("EPOCH_REPLACE", repr(restart_epoch))
+    last_failure = {"predicate": "not_checked"}
+
+    def discovered():
+        try:
+            if not dut.is_critical_processes_running_per_asic_or_host("pmon"):
+                last_failure.clear()
+                last_failure["predicate"] = "pmon_critical_processes"
+                return False
+            result = dut.shell(
+                "timeout --signal=TERM --kill-after=3s 25s sudo python3 -c "
+                + shlex.quote(source), module_ignore_errors=True)
+            if result.get("rc", 1) != 0:
+                last_failure.clear()
+                last_failure.update(predicate="pmon_inventory_query", rc=result.get("rc"))
+                return False
+            state = json.loads(result.get("stdout", ""))
+            if not isinstance(state, dict) or set(state) != {"ready", "ports"}:
+                raise ValueError("Unexpected PMON inventory result")
+            if not isinstance(state["ports"], dict) or state["ready"] is not (not state["ports"]):
+                raise ValueError("Unverified PMON inventory readiness")
+            last_failure.clear()
+            last_failure.update(predicate="pmon_inventory", ports=state["ports"])
+            return state["ready"]
+        except Exception as error:
+            last_failure.clear()
+            last_failure.update(predicate="pmon_inventory_query", error_type=type(error).__name__)
+            return False
+
+    # Container startup and the first complete inventory are asynchronous.
+    # Allow initialization plus the daemon's periodic telemetry cycles; a
+    # running PMON process alone cannot satisfy the native checks above.
+    if not wait_until(300, 3, 0, discovered):
+        raise RuntimeError("Restored PMON inventory is not ready: {}".format(
+            json.dumps(last_failure, sort_keys=True)))
+
+
+def _verify_restored_mux_ports(dut, snapshot, expected):
+    """Require native software, self, real peer and gRPC readiness together."""
+    if not expected:
+        return
+    last_failure = {"stage": "not_checked"}
+
+    def restored():
+        last_failure.clear()
+        last_failure["stage"] = "checkpoint_baseline"
+        try:
+            if not _checkpoint_restore_ready(dut, snapshot, last_failure):
+                return False
+            last_failure["stage"] = "native_mux_query"
+            actual = _native_mux_state(dut, json.loads(snapshot["running"]))
+            if actual != expected:
+                last_failure["stage"] = "native_mux_comparison"
+                last_failure["ports"] = [
+                    {"port": port, "fields": {
+                        field: {"expected": expected.get(port, {}).get(field),
+                                "actual": actual.get(port, {}).get(field)}
+                        for field in sorted(set(expected.get(port, {}))
+                                            | set(actual.get(port, {})))
+                        if expected.get(port, {}).get(field)
+                        != actual.get(port, {}).get(field)}}
+                    for port in sorted(set(actual) | set(expected))
+                    if actual.get(port) != expected.get(port)
+                ]
+                return False
+            return True
+        except RuntimeError as error:
+            last_failure["detail"] = str(error)
+            return False
+
+    if not wait_until(120, 3, 0, restored):
+        raise RuntimeError(
+            "Restored MUX ports did not return to their native baseline: {}".format(
+                json.dumps(last_failure, sort_keys=True)))
+
+
+def _checkpoint_exists(dut, checkpoint_name):
+    """Inspect the native checkpoint path without replacing any artifact."""
+    source = r'''import contextlib, io, json, os, sys
+with contextlib.redirect_stdout(io.StringIO()):
+    from generic_config_updater.generic_updater import Util
+    path = Util().get_checkpoint_full_path(sys.argv[1])
+print(json.dumps({"exists": os.path.lexists(path)}))
+'''
+    result = dut.shell(
+        "sudo python3 -c {} {}".format(shlex.quote(source), shlex.quote(checkpoint_name)),
+        module_ignore_errors=True,
+    )
+    if result.get("rc", 1) != 0:
+        raise RuntimeError("{} checkpoint discovery failed".format(dut.hostname))
+    try:
+        row = json.loads(result.get("stdout", ""))
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("{} checkpoint discovery returned invalid JSON".format(dut.hostname)) from error
+    if not isinstance(row, dict) or set(row) != {"exists"} or type(row["exists"]) is not bool:
+        raise RuntimeError("{} checkpoint discovery is unverified".format(dut.hostname))
+    return row["exists"]
+
+
+def _require_checkpoint_absent(duts, checkpoint_name):
+    """Check every DUT before creation can overwrite retained recovery data."""
+    failures = []
+    for _role, dut in sorted(duts.items()):
+        try:
+            if _checkpoint_exists(dut, checkpoint_name):
+                failures.append("{} already has checkpoint {}; recovery artifact preserved".format(
+                    dut.hostname, checkpoint_name))
+        except RuntimeError as error:
+            failures.append(str(error))
+    if failures:
+        raise RuntimeError("DUT checkpoint creation blocked before mutation: " + "; ".join(failures))
+
 
 @pytest.fixture(scope="module")
 def evpn_mh_config_checkpoint(evpn_mh_duts, evpn_mh_capability_preflight,
@@ -793,6 +1375,40 @@ def evpn_mh_config_checkpoint(evpn_mh_duts, evpn_mh_capability_preflight,
     ``evpn_mh_eos_configured`` depends on this fixture so teardown order is
     EOS exact restore first, then SONiC rollback and stock BGP/SWSS proof.
     """
+    try:
+        _require_checkpoint_absent(evpn_mh_duts, CHECKPOINT_NAME)
+    except RuntimeError as error:
+        pytest.fail(str(error))
+    # A preceding module may reload the DUTs after its native cleanup proof.
+    # Wait for both peers before capturing a baseline for new checkpoints.
+    mux_readiness = {}
+
+    def native_mux_ready():
+        mux_readiness.clear()
+        pair = {}
+        try:
+            for role, dut in sorted(evpn_mh_duts.items()):
+                mux_readiness["role"] = role
+                running = _canonical_config_db(dut)
+                pair[role] = {
+                    "running": running,
+                    "native_mux": _native_mux_state(dut, json.loads(running)),
+                }
+            mux_readiness["role"] = "pair"
+            actual = {role: row["native_mux"] for role, row in pair.items()}
+            expected = _expected_native_mux_states(pair)
+            if actual != expected:
+                mux_readiness.update(actual=actual, expected=expected)
+                return False
+            return True
+        except RuntimeError as error:
+            mux_readiness["detail"] = str(error)
+            return False
+
+    if not wait_until(120, 3, 0, native_mux_ready):
+        pytest.fail("Native MUX baseline did not become ready: {}".format(
+            json.dumps(mux_readiness, sort_keys=True)))
+    # CONFIG_DB alone cannot prove native AF, VRF and process restoration.
     snapshots = {
         role: {
             "running": _canonical_config_db(dut),
@@ -800,9 +1416,23 @@ def evpn_mh_config_checkpoint(evpn_mh_duts, evpn_mh_capability_preflight,
             "bgp_peers": _bgp_peer_states(dut),
             "swss_processes": _swss_process_states(dut),
             "mac_sync_mode": current_mac_sync_mode(dut),
+            "native_af": snapshot_native_af(dut),
+            "native_vrfs": snapshot_native_vrfs(dut, (evpn_mh_topology["vrf"],)),
+            "native_objects": snapshot_native_objects(dut, (
+                evpn_mh_topology["mh_vlan"], evpn_mh_topology["l3vni_vlan"],
+                evpn_mh_topology["remote_vlan"])),
         }
         for role, dut in sorted(evpn_mh_duts.items())
     }
+    for role, dut in sorted(evpn_mh_duts.items()):
+        snapshots[role]["native_mux"] = _native_mux_state(
+            dut, json.loads(snapshots[role]["running"]))
+    try:
+        expected_mux = _expected_native_mux_states(snapshots)
+        if {role: row["native_mux"] for role, row in snapshots.items()} != expected_mux:
+            raise RuntimeError("Native MUX peer state changed while capturing checkpoint baseline")
+    except RuntimeError as error:
+        pytest.fail(str(error))
     mismatched = [
         role for role, snapshot in snapshots.items()
         if snapshot["running"] != snapshot["persistent"]
@@ -867,8 +1497,17 @@ def evpn_mh_config_checkpoint(evpn_mh_duts, evpn_mh_capability_preflight,
     yield
 
     failures = []
+    restored_duts = []
+    try:
+        _detach_feature_segments(evpn_mh_duts, evpn_mh_topology, snapshots)
+    except RuntimeError as error:
+        pytest.fail(
+            "EVPN-MH checkpoint cleanup failed: ES pair detach failed; "
+            "checkpoints preserved: {}".format(error))
     for role, dut in created:
         try:
+            mux_changed = (json.loads(_canonical_config_db(dut)).get("MUX_CABLE", {})
+                           != json.loads(snapshots[role]["running"]).get("MUX_CABLE", {}))
             _quiesce_feature_dependencies(
                 dut, role, evpn_mh_topology, snapshots[role]["running"])
         except RuntimeError as error:
@@ -901,10 +1540,8 @@ def evpn_mh_config_checkpoint(evpn_mh_duts, evpn_mh_capability_preflight,
                 )
                 continue
         try:
-            # Checkpoint rollback restores CONFIG_DB MUX_CABLE rows, but
-            # caclmgrd does not subscribe to those CONFIG_DB changes.  Force
-            # one re-render and prove readiness before accepting the restored
-            # dualtor baseline.
+            # Keep the explicit MUX ACL re-render and readiness check before
+            # accepting the restored dualtor baseline.
             restart_caclmgrd(dut)
         except RuntimeError as error:
             failures.append(
@@ -920,6 +1557,16 @@ def evpn_mh_config_checkpoint(evpn_mh_duts, evpn_mh_capability_preflight,
                 "peer state, SWSS process state, and critical-service health; "
                 "checkpoint preserved".format(dut.hostname)
             )
+            continue
+        # Prove native restoration before saving or deleting recovery checkpoints.
+        try:
+            restore_empty_native_objects(dut, snapshots[role]["native_objects"])
+            verify_native_af_restored(dut, snapshots[role]["native_af"])
+            verify_native_vrfs_restored(dut, snapshots[role]["native_vrfs"])
+        except RuntimeError as error:
+            failures.append(
+                "{} native AF/VRF state differs after restore; checkpoint "
+                "preserved: {}".format(dut.hostname, error))
             continue
         saved = dut.shell("sudo config save -y", module_ignore_errors=True)
         if saved.get("rc", 1) != 0:
@@ -939,6 +1586,53 @@ def evpn_mh_config_checkpoint(evpn_mh_duts, evpn_mh_capability_preflight,
                 "preserved".format(dut.hostname)
             )
             continue
+        restored_duts.append((role, dut, mux_changed))
+    # Restore both peers before restarting consumers or grading peer state.
+    if not failures:
+        # Both peers cache hardware observations at startup. A changed cable
+        # inventory requires both observers to rediscover the restored pair.
+        mux_pair_changed = any(changed and snapshots[role]["native_mux"]
+                               for role, _dut, changed in restored_duts)
+        if mux_pair_changed:
+            pmon_epochs = {}
+            # Complete hardware discovery on both peers before starting either
+            # consumer against the restored cable inventory.
+            for role, dut, _mux_changed in restored_duts:
+                try:
+                    pmon_epochs[role] = _activate_restored_mux_ports(dut, snapshots[role])
+                except RuntimeError as error:
+                    failures.append(
+                        "{} restored MUX activation failed; checkpoint preserved: {}".format(
+                            dut.hostname, error))
+            if not failures:
+                for role, dut, _mux_changed in restored_duts:
+                    try:
+                        _wait_restored_pmon_inventory(dut, snapshots[role], pmon_epochs[role])
+                    except RuntimeError as error:
+                        failures.append(
+                            "{} restored PMON discovery failed; checkpoint preserved: {}".format(
+                                dut.hostname, error))
+            if not failures:
+                for role, dut, _mux_changed in restored_duts:
+                    try:
+                        _restart_restored_mux_service(dut, "mux")
+                    except RuntimeError as error:
+                        failures.append(
+                            "{} restored MUX activation failed; checkpoint preserved: {}".format(
+                                dut.hostname, error))
+        if not failures:
+            for role, dut, _mux_changed in restored_duts:
+                try:
+                    verify_native_af_restored(dut, snapshots[role]["native_af"])
+                    verify_native_vrfs_restored(dut, snapshots[role]["native_vrfs"])
+                    _verify_restored_mux_ports(dut, snapshots[role], expected_mux[role])
+                except RuntimeError as error:
+                    failures.append(
+                        "{} restored MUX state failed; checkpoint preserved: {}".format(
+                            dut.hostname, error))
+    if failures:
+        pytest.fail("EVPN-MH checkpoint cleanup failed: {}".format("; ".join(failures)))
+    for role, dut, _mux_changed in restored_duts:
         deleted = dut.shell(
             "sudo config delete-checkpoint {}".format(CHECKPOINT_NAME),
             module_ignore_errors=True,
@@ -957,9 +1651,10 @@ def evpn_mh_config_checkpoint(evpn_mh_duts, evpn_mh_capability_preflight,
 def evpn_mh_ptf_lags(ptfhost, evpn_mh_ptf_ports, evpn_mh_topology,
                      evpn_mh_duts, evpn_mh_dut_configured,
                      evpn_mh_dualtor_wiring):
-    """Create every declared Linux bond after OVS isolation and DUT LAGs."""
+    """Create addressed hosts after OVS isolation and DUT attachments."""
     segments = ethernet_segments(evpn_mh_topology)
     configured = []
+    single_homed = []
     try:
         bonds = {}
         for name, segment in segments.items():
@@ -969,9 +1664,22 @@ def evpn_mh_ptf_lags(ptfhost, evpn_mh_ptf_ports, evpn_mh_topology,
                 ptfhost, evpn_mh_ptf_ports, segment,
                 evpn_mh_topology["endpoints"], evpn_mh_duts,
             )
+        for name, attachment in evpn_mh_topology["single_homed_endpoints"].items():
+            # Register before mutation so a partial host setup is cleaned.
+            single_homed.append((name, attachment))
+            configure_ptf_single_homed(
+                ptfhost, evpn_mh_ptf_ports, name, attachment,
+                evpn_mh_topology["endpoints"][name])
         yield bonds
     finally:
         failures = []
+        for name, attachment in reversed(single_homed):
+            try:
+                remove_ptf_single_homed(
+                    ptfhost, evpn_mh_ptf_ports, name, attachment,
+                    evpn_mh_topology["endpoints"][name])
+            except Exception as error:
+                failures.append(str(error))
         for segment in reversed(configured):
             try:
                 remove_ptf_segment(ptfhost, evpn_mh_ptf_ports, segment)
@@ -1008,6 +1716,17 @@ def evpn_mh_routed_egress(evpn_mh_control_plane, evpn_mh_remote_eos,
     adds read-only packet expectation facts and never changes a device.
     """
     topology = evpn_mh_topology
+    # Publish routed packet expectations only after both native L3 bindings exist.
+    failures = []
+    for role, dut in evpn_mh_control_plane.items():
+        try:
+            failures.extend("{}: {}".format(role, error)
+                            for error in _l3vni_binding_failures(dut, topology))
+        except CommandUnavailableError as error:
+            failures.append("{}: {}".format(role, error))
+    if failures:
+        pytest.fail("EVPN-MH routed L3VNI readiness failed: {}".format(
+            "; ".join(failures)))
     previous = topology.get("routed_egress_macs")
     present = "routed_egress_macs" in topology
     vlan = int(topology["remote_vlan"])
@@ -1020,6 +1739,31 @@ def evpn_mh_routed_egress(evpn_mh_control_plane, evpn_mh_remote_eos,
             topology["routed_egress_macs"] = previous
         else:
             topology.pop("routed_egress_macs", None)
+
+
+def _l3vni_binding_failures(dut, topology, timeout=90):
+    """Allow native L3VNI convergence and retain the last failure details."""
+    errors = []
+
+    def ready():
+        try:
+            bgp_vrf = command_json(dut, "show bgp vrf {} vni json".format(
+                topology["vrf"]))
+            evpn_vni = command_json(dut, "show evpn vni {} json".format(
+                topology["l3vni"]))
+        except CommandUnavailableError:
+            raise
+        except CommandJsonError as error:
+            errors[:] = [str(error)]
+            return False
+        errors[:] = l3vni_binding_errors(
+            bgp_vrf, evpn_vni, topology["vrf"], topology["l3vni"])
+        return not errors
+
+    if wait_until(timeout, 3, 0, ready):
+        return []
+    return ["L3VNI did not converge within {}s: {}".format(timeout, error)
+            for error in errors]
 
 
 @pytest.fixture(scope="module")
