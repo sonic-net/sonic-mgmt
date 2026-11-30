@@ -5,9 +5,12 @@ the existing IPv6-only management suite. It works on single-ASIC switches
 and multi-ASIC line cards; it does not assume that every ASIC namespace
 hosts a DNS client.
 
-For the failure reported in [issue #18167](https://github.com/sonic-net/sonic-mgmt/issues/18167),
-use this entry on the chassis testbed so that each frontend line card
-resolves the name **inside the affected container**, not on the host:
+`ipv6_dns_probe` is an optional test setting, not a DNS server list or a
+SONiC `CONFIG_DB` field. The test reads it from `tbinfo`: the matching
+`conf-name` entry in the YAML passed to `--testbed_file` (normally
+`ansible/testbed.yaml`). For [issue #18167](https://github.com/sonic-net/sonic-mgmt/issues/18167),
+add this alongside `topo` in the chassis entry to require a lookup
+**inside the affected container** on each frontend line card:
 
 ```yaml
 ipv6_dns_probe:
