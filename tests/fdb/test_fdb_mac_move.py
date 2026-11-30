@@ -210,11 +210,11 @@ def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, enum_rand_one_per_hwsku
         port_index = []
         if ifname in config_portchannels:
             for member in config_portchannels[ifname]['members']:
-                if port_index_map[member] in available_ports_idx:
+                if member in port_index_map and port_index_map[member] in available_ports_idx:
                     port_index.append(port_index_map[member])
             if port_index:
                 interface_table[ifname].add(vlan_id)
-        elif port_index_map[ifname] in available_ports_idx:
+        elif ifname in port_index_map and port_index_map[ifname] in available_ports_idx:
             port_index.append(port_index_map[ifname])
             interface_table[ifname].add(vlan_id)
         if port_index:

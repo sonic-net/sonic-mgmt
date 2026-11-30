@@ -194,30 +194,34 @@ class TestFdbMacExpire:
         asics = get_vlan_asics(duthost)
 
         self.__deleteTmpSwitchConfig(duthost)
-        for asic in asics:
-            swss = asic.get_docker_name("swss")
-            cpDest, tmpSwitchJson = self.__tmpSwitchConfig(asic)
-            duthost.shell(argv=["docker", "cp", "{}:/etc/swss/config.d/switch.json".format(swss), cpDest])
-            duthost.replace(
-                dest=tmpSwitchJson,
-                regexp='"fdb_aging_time": ".*"',
-                replace='"fdb_aging_time": "{0}"'.format(fdbAgingTime),
-                backup=True
-            )
-            duthost.shell(argv=["docker", "cp", tmpSwitchJson, "{}:/etc/swss/config.d/switch.json".format(swss)])
-            self.__loadSwssConfig(duthost, asic)
-
-        yield
-
-        for asic in asics:
-            swss = asic.get_docker_name("swss")
-            _, tmpSwitchJson = self.__tmpSwitchConfig(asic)
-            result = duthost.find(path=["/tmp"], patterns=["{}.*".format(os.path.basename(tmpSwitchJson))])
-            if result["matched"] > 0:
-                duthost.shell(argv=["docker", "cp", result["files"][0]["path"],
-                                    "{}:/etc/swss/config.d/switch.json".format(swss)])
+        # Restore every ASIC whose switch.json was modified, also when setup fails on a later ASIC
+        modified_asics = []
+        try:
+            for asic in asics:
+                swss = asic.get_docker_name("swss")
+                cpDest, tmpSwitchJson = self.__tmpSwitchConfig(asic)
+                duthost.shell(argv=["docker", "cp", "{}:/etc/swss/config.d/switch.json".format(swss), cpDest])
+                duthost.replace(
+                    dest=tmpSwitchJson,
+                    regexp='"fdb_aging_time": ".*"',
+                    replace='"fdb_aging_time": "{0}"'.format(fdbAgingTime),
+                    backup=True
+                )
+                modified_asics.append(asic)
+                duthost.shell(argv=["docker", "cp", tmpSwitchJson, "{}:/etc/swss/config.d/switch.json".format(swss)])
                 self.__loadSwssConfig(duthost, asic)
-        self.__deleteTmpSwitchConfig(duthost)
+
+            yield
+        finally:
+            for asic in modified_asics:
+                swss = asic.get_docker_name("swss")
+                _, tmpSwitchJson = self.__tmpSwitchConfig(asic)
+                result = duthost.find(path=["/tmp"], patterns=["{}.*".format(os.path.basename(tmpSwitchJson))])
+                if result["matched"] > 0:
+                    duthost.shell(argv=["docker", "cp", result["files"][0]["path"],
+                                        "{}:/etc/swss/config.d/switch.json".format(swss)])
+                    self.__loadSwssConfig(duthost, asic)
+            self.__deleteTmpSwitchConfig(duthost)
 
     @pytest.mark.parametrize("refresh_type", [DISABLE_REFRESH, REFRESH_DEST_MAC])
     def testFdbMacExpire(self, request, tbinfo, rand_selected_dut, ptfhost, refresh_type):

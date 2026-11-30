@@ -63,11 +63,14 @@ def get_asic_with_vlan(duthost, source="persistent"):
 
     On single-ASIC DUTs this is the default ASIC instance and the DUT config facts.
     """
+    asic_with_vlan = None
     for asic in get_frontend_asics(duthost):
         cfg_facts = asic.config_facts(source=source)['ansible_facts']
         if not duthost.is_multi_asic or cfg_facts.get('VLAN'):
-            return asic, cfg_facts
-    pytest_assert(False, "No front-end ASIC with a VLAN on {}".format(duthost.hostname))
+            asic_with_vlan = (asic, cfg_facts)
+            break
+    pytest_assert(asic_with_vlan is not None, "No front-end ASIC with a VLAN on {}".format(duthost.hostname))
+    return asic_with_vlan
 
 
 def get_port_ptf_index_map(duthost, cfg_facts, tbinfo):
@@ -98,10 +101,12 @@ def get_crm_resources(duthost, resource, status, namespace=DEFAULT_NAMESPACE):
 def _fdbshow(duthost):
     """
     Return the 'fdbshow' output lines of the host. The FDB of a multi-ASIC DUT is kept per ASIC
-    namespace, so 'fdbshow' is run for every front-end ASIC there.
+    namespace, so 'fdbshow' is run for every front-end ASIC there. Hosts without front-end ASIC
+    instances (e.g. fanouts) run plain 'fdbshow'.
     """
-    if getattr(duthost, "is_multi_asic", False):
-        cmds = ['fdbshow {}'.format(asic.cli_ns_option) for asic in duthost.frontend_asics]
+    asics = getattr(duthost, "frontend_asics", None)
+    if getattr(duthost, "is_multi_asic", False) and asics:
+        cmds = ['fdbshow {}'.format(asic.cli_ns_option) for asic in asics]
     else:
         cmds = ['fdbshow']
     output = []
