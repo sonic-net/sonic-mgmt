@@ -230,6 +230,8 @@ def _restore_certificate_profile(duthost, certs, profile):
     clean = False
     try:
         clean = expected_ready(duthost, expected, metrics)
+        # Preserve the initial miss even if recovery postverification succeeds.
+        metrics["fast_path_reason"] = metrics["reason"]
         if clean:
             restore_local_generation(expected, metrics)
             return

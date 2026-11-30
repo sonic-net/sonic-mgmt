@@ -29,7 +29,7 @@ from tests.redfish.redfish_utils import (
 STAGING_SCRIPT_SHA256 = "69fefdcb115db8caa307ff1ec9a6fdd008f888358346e7adf0b060b9c2fd4306"
 
 # Run inside the container (host-mounted delivery/marker paths). Capture all
-# subprocess output privately. The only output is a fixed boolean.
+# subprocess output privately. Failure output contains only a fixed check code.
 INSPECT = r'''
 import hashlib, json, os, re, stat, subprocess, sys
 from swsscommon import swsscommon
@@ -63,21 +63,26 @@ def row(db, key):
     c.connect(db)
     return c.get_all(db, key) or {}
 
+reason = 'inspection_input'
 try:
     expected = json.loads(sys.argv[1])
+    reason = 'configuration_read'
     config = row('CONFIG_DB', 'REDFISH|config')
     # An unrecognized implementation disables the no-op path, but must not
     # prevent the established recovery from being verified by actual bytes,
     # status equality and live authenticated access.
+    reason = 'staging_script'
     if expected['require_script']:
         if hashlib.sha256(read('/usr/bin/stage-credentials.sh')).hexdigest() != expected['script']:
             raise ValueError("unknown staging implementation")
+    reason = 'configuration'
     certs = row('CONFIG_DB', 'REDFISH|certs')
     if config.get('port') != expected['port']:
         raise ValueError("port drift")
     for key, value in expected['config'].items():
         if certs.get(key) != value:
             raise ValueError("configuration drift")
+    reason = 'delivered_artifacts'
     paths = [certs[k] for k in ('server_crt', 'server_key', 'ca_crt')]
     content = [read(p) for p in paths]
     if [hashlib.sha256(b).hexdigest() for b in content] != expected['files']:
@@ -85,19 +90,24 @@ try:
     fp = hashlib.sha256(b''.join(content)).hexdigest()
     if fp != expected['fingerprint']:
         raise ValueError("source drift")
+    reason = 'certificate_status'
     status = row('STATE_DB', 'REDFISH_CERT_STATUS|global')
     for key, value in {'source_fingerprint': fp, 'applied_fingerprint': fp,
                        'in_sync': 'true', 'mtls_enforced': 'true', 'last_error': ''}.items():
         if key not in status or status[key] != value:
             raise ValueError("status drift")
+    reason = 'staging_stamp'
     if read('/var/lib/bmcweb/.staged-credentials.stamp') != (fp + '\n').encode():
         raise ValueError("stamp drift")
+    reason = 'provisioned_marker'
     marker = read('/var/lib/bmcweb/provisioned')
     if (b'Do not delete' not in marker or
             not re.search(rb'^provisioned_at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$', marker, re.M)):
         raise ValueError("marker drift")
+    reason = 'staged_pair'
     if read('/etc/ssl/certs/https/server.pem') != content[0] + content[1]:
         raise ValueError("staged pair drift")
+    reason = 'trust_store'
     auth = '/etc/ssl/certs/authority/'
     if read(auth + 'CA-cert.pem') != content[2]:
         raise ValueError("trust drift")
@@ -115,6 +125,7 @@ try:
             raise ValueError("unexpected trust anchor")
         if os.readlink(auth + entry) != 'CA-cert.pem':
             raise ValueError("trust link drift")
+    reason = 'supervised_service'
     for program in ('credentials-watcher', 'bmcweb', 'sonic-dbus-bridge'):
         fields = run('supervisorctl', 'status', program).decode().split()
         if len(fields) < 2 or fields[:2] != [program, 'RUNNING']:
@@ -122,16 +133,34 @@ try:
     print('true')
 except Exception:
     # Never emit values, subprocess stderr, tracebacks, or private-key digests.
-    print('false')
+    print(json.dumps({'reason': reason}))
     sys.exit(1)
 '''
 
 
-def _inspect(duthost, expected):
+# Only these locally defined codes may cross the remote-output/log boundary.
+INSPECTION_REASONS = (
+    'inspection_input', 'configuration_read', 'staging_script', 'configuration',
+    'delivered_artifacts', 'certificate_status', 'staging_stamp',
+    'provisioned_marker', 'staged_pair', 'trust_store', 'supervised_service',
+)
+
+
+def _inspect(duthost, expected, metrics=None):
     command = "docker exec redfish python3 -c {} {}".format(
         shlex.quote(INSPECT), shlex.quote(json.dumps(expected)))
     result = duthost.shell(command + " 2>/dev/null", module_ignore_errors=True, verbose=False)
     if result.get("rc") != 0 or result.get("failed") or result.get("stderr"):
+        # Treat remote output as untrusted: never copy arbitrary strings into
+        # metrics, even if they look like an exception or a diagnostic code.
+        if metrics is not None:
+            try:
+                diagnostic = json.loads(result.get("stdout", ""))
+                if (isinstance(diagnostic, dict) and set(diagnostic) == {"reason"} and
+                        diagnostic["reason"] in INSPECTION_REASONS):
+                    metrics["reason"] = diagnostic["reason"]
+            except (TypeError, ValueError):
+                pass  # Malformed output retains the fixed unavailable reason.
         raise ValueError("Redfish cleanup inspection unavailable")
     return json.loads(result["stdout"])
 
@@ -238,15 +267,21 @@ def expected_ready(duthost, expected, metrics, require_script=True):
     started = time.monotonic()
     metrics["checks"] += 1
     try:
+        metrics["reason"] = "local_artifacts"
         if not _local_intact(expected):
             return False
         metrics["inspection_calls"] += 1
+        metrics["reason"] = "inspection_unavailable"
         remote = json.loads(expected["remote"])
         remote["require_script"] = require_script
-        if _inspect(duthost, remote) is not True:
+        if _inspect(duthost, remote, metrics) is not True:
             return False
         metrics["auth_calls"] += 1
-        return privileged_ready(duthost.mgmt_ip, expected)
+        metrics["reason"] = "privileged_endpoint"
+        ready = privileged_ready(duthost.mgmt_ip, expected)
+        if ready:
+            metrics["reason"] = "ready"
+        return ready
     except Exception:
         # UNKNOWN is recovery, not clean. Do not interpolate exceptions: a
         # transport/HTTP failure may carry remote output or credential paths.
