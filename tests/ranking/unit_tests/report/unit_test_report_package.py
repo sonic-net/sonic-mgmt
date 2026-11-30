@@ -109,14 +109,14 @@ def test_renderers_do_not_read_wall_clock():
 
 
 def test_standalone_module_builds_from_controller_output(tmp_path):
-    case = 'sairoute.multipleRoutesTest'
-    module = tmp_path / 'cases/sairoute'
+    case = 'ext_sai_counter_stress_test.CollectPortCountersTest'
+    module = tmp_path / 'cases/ext_sai_counter_stress_test'
     (module / 'results').mkdir(parents=True)
     (module / 'logs').mkdir()
-    (module / 'logs/multipleRoutesTest.log').write_text(
+    (module / 'logs/CollectPortCountersTest.log').write_text(
         '===== PTF console output =====\nOK\n\n'
         '===== PTF internal log =====\n')
-    (module / 'results/multipleRoutesTest.json').write_text(json.dumps({
+    (module / 'results/CollectPortCountersTest.json').write_text(json.dumps({
         'case': case,
         'status': 'passed',
         'rc': 0,

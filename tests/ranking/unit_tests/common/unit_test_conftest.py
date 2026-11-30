@@ -292,10 +292,14 @@ def test_explicit_standard_options_are_rejected_as_a_second_source():
 
 
 @pytest.mark.parametrize('selector,expected_cases', [
-    ('case:sairoute.multipleRoutesTest', ['sairoute.multipleRoutesTest']),
-    ('sairoute.multipleRoutesTest', ['sairoute.multipleRoutesTest']),
-    ('sairoute.multipleRoutesTest,case:sairoute.dropRouteTest',
-     ['sairoute.multipleRoutesTest', 'sairoute.dropRouteTest']),
+    ('case:ext_sai_counter_stress_test.CollectPortCountersTest',
+     ['ext_sai_counter_stress_test.CollectPortCountersTest']),
+    ('ext_sai_counter_stress_test.CollectPortCountersTest',
+     ['ext_sai_counter_stress_test.CollectPortCountersTest']),
+    ('ext_sai_counter_stress_test.CollectPortCountersTest,'
+     'case:ext_sai_counter_stress_test.CollectQueueCountersTest',
+     ['ext_sai_counter_stress_test.CollectPortCountersTest',
+      'ext_sai_counter_stress_test.CollectQueueCountersTest']),
 ])
 def test_ideal_collect_command_injects_adapter_before_standard_consumers(
         pytester, tmp_path, monkeypatch, selector, expected_cases):

@@ -3,10 +3,14 @@
 ## What is Ranking Test?
 
 Ranking Test is a framework for testing the Switch Abstraction Interface (SAI).
-It includes functional and performance test cases and uses their results to
-generate reports on the capabilities and performance of the ASIC under test.
+This public package includes performance and resource-scale test cases and
+uses their results to generate reports on the ASIC under test.
 Running the same SAI test scenarios across ASIC platforms makes the results
 comparable.
+
+The public package contains 48 performance and resource-scale cases in seven
+modules. Functional/capability test cases are not included in this release.
+The capability capture and reporting framework is retained.
 
 ## Minimum Test Topology
 
@@ -37,8 +41,8 @@ tests/ranking/
 └── unit_tests/              Unit tests for Ranking itself
 ```
 
-For example, `sairoute.multipleRoutesTest` refers to the `multipleRoutesTest`
-class in `cases/ptf/sairoute.py`. Run selects cases from `cases/manifest.json`
+For example, `ext_sai_counter_stress_test.CollectPortCountersTest` refers to
+`CollectPortCountersTest` in `cases/ptf/ext_sai_counter_stress_test.py`. Run selects cases from `cases/manifest.json`
 and executes the deployed PTF code inside the PTF container.
 
 ## Test Workflow
@@ -155,7 +159,7 @@ Run from `/work/sonic-mgmt` inside the controller container.
 python3 -m pytest -s -v tests/ranking/run/test_ranking.py \
   --ranking-config tests/ranking/environments/sonic_sonic/environment.yml \
   --ranking-output tests/ranking/output/route-batch-001 \
-  --ranking-select case:sairoute.multipleRoutesTest
+  --ranking-select case:ext_sai_counter_stress_test.CollectPortCountersTest
 ```
 
 | Option | Meaning |
@@ -167,11 +171,15 @@ python3 -m pytest -s -v tests/ranking/run/test_ranking.py \
 | `--collect-only` | Optional. Append to preview the selected pytest cases without running them. |
 | `-s -v` | pytest flags for live output and verbose test names. |
 
-For multiple cases, use one selector such as
-`case:sairoute.multipleRoutesTest,case:sairoute.dropRouteTest`. For performance
-measurements, run a case supported by your lab, such as
-`ext_sai_counter_stress_test.CollectPortCountersTest`, with the same output
-directory.
+The manifest classifies all 37 resource-scale/stress cases as P0. The seven
+counter-timing cases and four ECMP operation/route-flap performance cases are
+P2. With no selector, Run selects the P0 resource-scale set. Use the explicit
+selector above for a single performance case.
+
+For multiple cases, use
+`ext_sai_counter_stress_test.CollectPortCountersTest,ext_sai_counter_stress_test.CollectQueueCountersTest`.
+Select `ext_sai_l3_neighbor_scale_test` to run one module, or `P0`/`P2` to run
+all cases at that priority. See the [published case list](cases/ptf/testplan.md).
 
 ### Report
 
@@ -238,7 +246,7 @@ applicable. The generator also reads the performance definitions in
 ### Verify and Wrap Up the Run
 
 - **First run.** The example should show `1 passed` in pytest. In the report's
-  Test Results tab, check that `sairoute.multipleRoutesTest` shows its status
+  Test Results tab, check that `ext_sai_counter_stress_test.CollectPortCountersTest` shows its status
   and duration, and open its log. Cases outside the selection show
   `NOT TESTED` in a fresh batch.
 - **Reuse a batch.** Use the same `--ranking-output` to collect results for

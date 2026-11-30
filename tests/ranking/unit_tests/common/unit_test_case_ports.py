@@ -19,14 +19,6 @@ def _method(filename, class_name, name, namespace):
     return namespace[name]
 
 
-def _class(filename, class_name, namespace):
-    tree = ast.parse((CASES / filename).read_text(encoding='utf-8'))
-    cls = next(node for node in tree.body
-               if isinstance(node, ast.ClassDef) and node.name == class_name)
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), filename, 'exec'), namespace)
-    return namespace[class_name]
-
-
 @pytest.mark.parametrize('platform', ['brcm', 'common'])
 def test_logical_port_positions_follow_ptf_interface_order(platform):
     case = SimpleNamespace(dev_port_list=[])
@@ -56,90 +48,3 @@ def test_lane_mapping_preserves_configuration_order():
 
     assert [port.oid for port in actual] == [40, 8]
     assert [port.config for port in actual] == configs
-
-
-class _SkipTest(Exception):
-    pass
-
-
-class _SaiHelperBase:
-    def setUp(self):
-        self.base_setup_called = True
-
-    def tearDown(self):
-        self.base_teardown_called = True
-
-
-def _broadcom_autoneg_case():
-    namespace = {
-        'SaiHelperBase': _SaiHelperBase,
-        'SkipTest': _SkipTest,
-        'get_platform': lambda: 'brcm',
-        'group': lambda _name: lambda cls: cls,
-        'time': SimpleNamespace(sleep=lambda _seconds: None),
-    }
-    return _class('saiport.py', 'PortAutoNegAttributeTest', namespace)
-
-
-def test_broadcom_autoneg_skips_without_injected_host_control():
-    case = _broadcom_autoneg_case()()
-    case.port30 = 30
-
-    with pytest.raises(
-            _SkipTest,
-            match='requires an explicitly injected host-control transport'):
-        case.setUp()
-    assert not getattr(case, 'base_setup_called', False)
-
-
-def test_broadcom_autoneg_uses_injected_host_control_for_setup_and_restore():
-    class Transport:
-        def __init__(self):
-            self.commands = []
-
-        def exec_command(self, command):
-            self.commands.append(command)
-            return None, None, None
-
-    transport = Transport()
-    case = _broadcom_autoneg_case()()
-    case.port30 = 30
-    case.ssh = transport
-
-    case.setUp()
-    case._restore_broadcom_host_control()
-
-    assert case.base_setup_called is True
-    assert transport.commands == [
-        'config interface autoneg Ethernet31 enabled',
-        'config interface autoneg Ethernet31 disabled',
-        "docker exec syncd sh -c 'bcmcmd \"bsh -c '\\''lt pc_port update "
-        "LINK_TRAINING=1 PORT_ID=125'\\''\"'",
-    ]
-
-
-def test_broadcom_autoneg_setup_failure_restores_and_tears_down():
-    class Transport:
-        def __init__(self):
-            self.commands = []
-
-        def exec_command(self, command):
-            self.commands.append(command)
-            if command.endswith('enabled'):
-                raise RuntimeError('setup failed')
-            return None, None, None
-
-    case = _broadcom_autoneg_case()()
-    case.port30 = 30
-    case.ssh = Transport()
-
-    with pytest.raises(RuntimeError, match='setup failed'):
-        case.setUp()
-
-    assert case.base_setup_called is True
-    assert case.base_teardown_called is True
-    assert case.ssh.commands[1:] == [
-        'config interface autoneg Ethernet31 disabled',
-        "docker exec syncd sh -c 'bcmcmd \"bsh -c '\\''lt pc_port update "
-        "LINK_TRAINING=1 PORT_ID=125'\\''\"'",
-    ]

@@ -1,4 +1,9 @@
+import json
 from pathlib import Path
+import re
+import shlex
+
+from tests.ranking.common.case_selection import select_ranking_cases
 
 
 RANKING_ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +37,23 @@ def test_readme_documents_current_three_phase_contract_only():
             '--ranking-adopt-existing',
             '--expected-case'):
         assert obsolete not in README
+
+
+def test_readme_case_selectors_resolve_to_shipped_cases():
+    manifest = json.loads(
+        (RANKING_ROOT / 'cases' / 'manifest.json').read_text(encoding='utf-8'))
+    selectors = []
+    for script in re.findall(r'```bash\n(.*?)```', README, re.DOTALL):
+        arguments = shlex.split(script)
+        for index, argument in enumerate(arguments):
+            if argument == '--ranking-select':
+                selectors.append(arguments[index + 1])
+    assert selectors
+    for selector in selectors:
+        selected = select_ranking_cases(manifest, selector)
+        assert selected
+        assert all(case.split('.', 1)[0].startswith('ext_sai_')
+                   for case in selected)
 
 
 def test_readme_keeps_run_independent_and_credentials_local():

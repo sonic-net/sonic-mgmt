@@ -30,20 +30,63 @@ def test_cases_have_one_v110_source_identity():
     assert not (ROOT / 'environments' / 'sonic_sonic' / 'case_manifest.json').exists()
 
 
-def test_full_manifest_has_verified_v110_inventory():
+def _performance_modules():
+    tree = ast.parse((PTF / 'sai_base_test.py').read_text(encoding='utf-8'))
+    assignment = next(
+        node for node in tree.body
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == 'PERF_MODULES'
+            for target in node.targets))
+    return set(ast.literal_eval(assignment.value.args[0]))
+
+
+def test_public_manifest_has_only_performance_and_scale_cases():
     manifest = _load('manifest.json')
 
     assert manifest['schema_version'] == 2
-    assert len(manifest['modules']) == 46
-    assert sum(len(entry['cases']) for entry in manifest['modules'].values()) == 674
-    assert 'multipleRoutesTest' in manifest['modules']['sairoute']['cases']
-    assert 'dropRouteTest' in manifest['modules']['sairoute']['cases']
-    assert '_WredAttributeCheckTest' in manifest['modules']['saiwred']['cases']
+    assert set(manifest['modules']) == _performance_modules()
+    assert len(manifest['modules']) == 7
+    assert sum(len(entry['cases']) for entry in manifest['modules'].values()) == 48
+    assert 'CollectPortCountersTest' in manifest['modules']['ext_sai_counter_stress_test']['cases']
+    assert 'L3VrfScaleTest' in manifest['modules']['ext_sai_l3_scale_base']['cases']
     priorities = Counter(
         metadata['priority']
         for entry in manifest['modules'].values()
         for metadata in entry['cases'].values())
-    assert priorities == {'P0': 11, 'P2': 663}
+    assert priorities == {'P0': 37, 'P2': 11}
+
+
+def test_public_sources_do_not_ship_capability_test_modules():
+    performance_modules = _performance_modules()
+    for path in PTF.glob('*.py'):
+        if path.stem in performance_modules:
+            continue
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        runnable_classes = [
+            node.name for node in tree.body
+            if isinstance(node, ast.ClassDef) and any(
+                isinstance(method, ast.FunctionDef) and method.name == 'runTest'
+                for method in node.body)]
+        assert not runnable_classes, (path.name, runnable_classes)
+
+
+def test_resource_scale_cases_are_p0_and_pure_performance_cases_are_p2():
+    manifest = _load('manifest.json')
+    performance_cases = {
+        'ext_sai_counter_stress_test.' + name
+        for name in manifest['modules']['ext_sai_counter_stress_test']['cases']
+    }
+    performance_cases.update({
+        'ext_sai_l3_ecmp_scale_test.L3IPv4EcmpMemberOperPerformanceTest',
+        'ext_sai_l3_ecmp_scale_test.L3IPv6EcmpMemberOperPerformanceTest',
+        'ext_sai_l3_ecmp_scale_test.L3IPv4EcmpRouteFlapTest',
+        'ext_sai_l3_ecmp_scale_test.L3IPv6EcmpRouteFlapTest',
+    })
+    for module, entry in manifest['modules'].items():
+        for name, metadata in entry['cases'].items():
+            case = '{}.{}'.format(module, name)
+            expected = 'P2' if case in performance_cases else 'P0'
+            assert metadata['priority'] == expected, case
 
 
 def test_case_tree_is_a_nested_source_snapshot():
