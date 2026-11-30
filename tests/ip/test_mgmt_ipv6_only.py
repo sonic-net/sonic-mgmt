@@ -6,6 +6,8 @@ import re
 from tests.common.helpers.constants import DEFAULT_ASIC_ID
 from tests.common.helpers.multi_thread_utils import SafeThreadPoolExecutor
 from tests.common.utilities import (
+    get_host_visible_vars,
+    get_inventory_files,
     get_mgmt_ipv6,
     check_output,
     run_show_features,
@@ -22,6 +24,7 @@ from tests.common.helpers.gnmi_utils import GNMIEnvironment
 from tests.common.fixtures.duthost_utils import duthosts_ipv6_mgmt_only  # noqa: F401
 from tests.common.fixtures.tacacs import tacacs_creds  # noqa: F401
 from tests.conftest import get_hosts_per_hwsku
+from tests.ip.ipv6_dns import lab_declares_ipv6_dns, validate_profile, verify_ipv6_dns
 
 
 pytestmark = [
@@ -132,6 +135,24 @@ def test_show_features_ipv6_only(duthosts_ipv6_mgmt_only):  # noqa: F411, F811
     with SafeThreadPoolExecutor(max_workers=8) as executor:
         for duthost in duthosts_ipv6_mgmt_only:
             executor.submit(run_show_features, duthosts_ipv6_mgmt_only, duthost.hostname)
+
+
+@pytest.mark.device_type("physical")
+def test_dns_ipv6_only(request, enum_frontend_dut_hostname, tbinfo, ipv6_only_mgmt_enabled):
+    """Resolve a known name from the selected workload on IPv6-only management."""
+    host = enum_frontend_dut_hostname
+    profile = tbinfo.get("ipv6_dns_probe")
+    if profile is None:
+        inventory = get_host_visible_vars(get_inventory_files(request), host)
+        pytest_assert(inventory is not None, f"Missing inventory for {host}")
+        if not lab_declares_ipv6_dns(inventory, ipv6_only_mgmt_enabled):
+            pytest.skip("Lab does not declare IPv6 DNS service")
+        profile = {}
+    validate_profile(profile)
+    # A lane deployed IPv6-only needs no conversion. The probe still checks the live interface.
+    hosts_fixture = "duthosts" if ipv6_only_mgmt_enabled else "duthosts_ipv6_mgmt_only"
+    dut = request.getfixturevalue(hosts_fixture)[host]
+    verify_ipv6_dns(dut, profile)
 
 
 def test_image_download_ipv6_only(creds, duthosts_ipv6_mgmt_only):  # noqa: F411, F811
