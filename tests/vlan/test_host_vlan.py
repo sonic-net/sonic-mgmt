@@ -51,10 +51,10 @@ def vlan_asic(duthosts, rand_one_dut_hostname, tbinfo):
     duthost = duthosts[rand_one_dut_hostname]
     if not duthost.is_multi_asic:
         return None
-    for asic in duthost.frontend_asics:
-        if asic.get_extended_minigraph_facts(tbinfo)["minigraph_vlans"]:
-            return asic
-    pytest.fail("No front-end ASIC with a VLAN on %s" % duthost.hostname)
+    vlan_asics = [asic for asic in duthost.frontend_asics
+                  if asic.get_extended_minigraph_facts(tbinfo)["minigraph_vlans"]]
+    pytest_assert(vlan_asics, "No front-end ASIC with a VLAN on %s" % duthost.hostname)
+    return vlan_asics[0]
 
 
 @pytest.fixture(scope="module")
