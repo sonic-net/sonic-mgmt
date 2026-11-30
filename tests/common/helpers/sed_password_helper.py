@@ -260,7 +260,7 @@ class SED_Change_Password_General:
         tpm_auth_arg = f'-p "{tpm_auth_pass}"' if tpm_auth_pass else ""
         logger.info(f"Setting SED password in TPM bank {tpm_bank}")
         tpm_create_cmd = (
-            f'echo "{password}" | tpm2_create -g sha256 -u seal.pub -r seal.priv '
+            f'printf "%s" "{password}" | tpm2_create -g sha256 -u seal.pub -r seal.priv '
             f'-C prim.ctx {tpm_auth_arg} -i - > /dev/null 2>&1'
         )
         commands = [
