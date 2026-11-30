@@ -2,7 +2,7 @@
 
 from pathlib import Path
 import sys
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 _TESTS_DIR = Path(__file__).resolve().parents[2]
@@ -12,6 +12,7 @@ sys.path.insert(0, str(_TESTS_DIR / "bgp"))
 from bgp import test_bgp_stress_link_flap as bgp_stress  # noqa: E402
 from bgp.test_bgp_stress_link_flap import (  # noqa: E402
     add_route_to_dut_lo,
+    configure_bgp_monitor_v6_passive,
     get_bgp_monitor_backplane,
     is_bgp_monitor_session_established,
 )
@@ -173,3 +174,32 @@ def test_monitor_readiness_requires_every_requested_session():
     }'''}
     assert is_bgp_monitor_session_established(
         duthost, ["10.10.246.101", "fc0a::65"])
+
+
+def test_non_internal_monitor_v6_passive_mode_is_reversible():
+    duthost = Mock()
+    with patch.object(bgp_stress, "get_image_type", return_value="community"):
+        assert configure_bgp_monitor_v6_passive(
+            duthost, 65100, "fc0a::65") is True
+        assert configure_bgp_monitor_v6_passive(
+            duthost, 65100, "fc0a::65", enable=False) is True
+
+    assert duthost.run_vtysh.call_args_list == [
+        call(
+            "-c 'configure terminal' -c 'router bgp 65100' -c 'neighbor fc0a::65 passive'",
+            asic_index='all',
+        ),
+        call(
+            "-c 'configure terminal' -c 'router bgp 65100' -c 'no neighbor fc0a::65 passive'",
+            asic_index='all',
+        ),
+    ]
+
+
+def test_internal_monitor_v6_keeps_image_owned_passive_mode():
+    duthost = Mock()
+    with patch.object(bgp_stress, "get_image_type", return_value="internal"):
+        assert configure_bgp_monitor_v6_passive(
+            duthost, 65100, "fc0a::65") is False
+
+    duthost.run_vtysh.assert_not_called()
