@@ -14,7 +14,8 @@ import os
 
 import pytest
 
-from tests.common.gu_utils import apply_patch, delete_tmpfile, expect_op_success, generate_tmpfile
+from tests.common.gu_utils import (apply_patch, delete_tmpfile, expect_op_success, format_json_patch_for_multiasic,
+                                   generate_tmpfile)
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
 
@@ -41,6 +42,15 @@ def db_rows(duthost, db, table):
             output = duthost.shell("sonic-db-cli {} HGETALL '{}'".format(db, key))['stdout']
             rows[key.split('|', 1)[1]] = ast.literal_eval(output)
     return rows
+
+
+def write_rows(duthost, rows):
+    """Replace CONFIG_DB PMON_DAEMON with `rows`."""
+    for name in db_rows(duthost, 'CONFIG_DB', TABLE):
+        duthost.shell("sonic-db-cli CONFIG_DB DEL '{}|{}'".format(TABLE, name))
+    for name, entry in rows.items():
+        fields = ' '.join('{} {}'.format(field, value) for field, value in entry.items())
+        duthost.shell("sonic-db-cli CONFIG_DB HSET '{}|{}' {}".format(TABLE, name, fields))
 
 
 def running(duthost):
@@ -93,29 +103,32 @@ def check_daemon(duthost, daemon, row, implementation, sources):
 
 @pytest.fixture
 def switchable(duthosts, rand_one_dut_hostname):
-    """The DUT and the daemons pmon runs and can switch; restores PMON_DAEMON after the test."""
+    """The DUT and the daemons pmon runs and can switch, each running the platform's choice,
+    without a PMON_DAEMON entry. Restores PMON_DAEMON after the test."""
     duthost = duthosts[rand_one_dut_hostname]
     daemons = sorted(running(duthost))
     if not daemons:
         pytest.skip('pmon reports no daemon it can switch: the image has no PMON_DAEMON support')
+    if duthost.shell('show pmon-daemon --help', module_ignore_errors=True)['rc'] != 0:
+        pytest.skip("no 'show pmon-daemon' in this image")
+    if duthost.shell('test -e {}'.format(YANG_MODEL), module_ignore_errors=True)['rc'] != 0:
+        pytest.skip('no PMON_DAEMON YANG model in this image')
     saved = db_rows(duthost, 'CONFIG_DB', TABLE)
-    yield duthost, daemons
-
-    for name in db_rows(duthost, 'CONFIG_DB', TABLE):
-        duthost.shell("sonic-db-cli CONFIG_DB DEL '{}|{}'".format(TABLE, name))
-    for name, entry in saved.items():
-        fields = ' '.join('{} {}'.format(field, value) for field, value in entry.items())
-        duthost.shell("sonic-db-cli CONFIG_DB HSET '{}|{}' {}".format(TABLE, name, fields))
-    restart_pmon(duthost, daemons)
+    try:
+        # Start with no PMON_DAEMON entry, applied: otherwise a write could leave the table as pmon read it.
+        if saved or PENDING in duthost.shell('show pmon-daemon')['stdout']:
+            write_rows(duthost, {})
+            restart_pmon(duthost, daemons)
+        yield duthost, daemons
+    finally:
+        write_rows(duthost, saved)
+        restart_pmon(duthost, daemons)
 
 
 def test_pmon_daemon_cli(switchable):
     """'config pmon-daemon implementation all' takes effect when pmon restarts, which
     'show pmon-daemon' notes meanwhile."""
     duthost, daemons = switchable
-    if duthost.shell('show pmon-daemon --help', module_ignore_errors=True)['rc'] != 0:
-        pytest.skip("no 'show pmon-daemon' in this image")
-
     for implementation in ('python', 'rust'):
         duthost.shell('sudo config pmon-daemon implementation all {}'.format(implementation))
         pytest_assert(PENDING in duthost.shell('show pmon-daemon')['stdout'],
@@ -139,8 +152,6 @@ def test_pmon_daemon_cli(switchable):
 def test_pmon_daemon_gcu(switchable):
     """A GCU patch to PMON_DAEMON restarts pmon to apply it."""
     duthost, daemons = switchable
-    if duthost.shell('test -e {}'.format(YANG_MODEL), module_ignore_errors=True)['rc'] != 0:
-        pytest.skip('no PMON_DAEMON YANG model in this image')
     # Switch a daemon that runs Rust to Python, else one whose Rust binary is installed to Rust.
     rows = running(duthost)
     daemon = min(daemons, key=lambda name: (rows[name]['implementation'] != 'rust',
@@ -155,6 +166,8 @@ def test_pmon_daemon_gcu(switchable):
     try:
         for patch, implementation, sources in patches:
             started = pmon_started_at(duthost)
+            # PMON_DAEMON is a host table: /localhost on a multi-ASIC DUT.
+            patch = format_json_patch_for_multiasic(duthost=duthost, json_data=patch, is_host_specific=True)
             output = apply_patch(duthost, json_data=patch, dest_file=tmpfile)
             expect_op_success(duthost, output)
             pytest_assert(pmon_started_at(duthost) != started, 'GCU did not restart pmon to apply {}'.format(patch))
