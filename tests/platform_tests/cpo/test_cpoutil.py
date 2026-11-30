@@ -79,7 +79,7 @@ def run_cpoutil(duthost, arguments, expected_rc=0, optional=False):
     try:
         result = json.loads(outer["stdout"])
     except ValueError:
-        pytest.fail("DUT output helper returned invalid JSON; raw output suppressed")
+        raise AssertionError("DUT output helper returned invalid JSON; raw output suppressed") from None
     logger.info("cpoutil %s: rc=%s", arguments, result["rc"])
     if optional and result["rc"] == 1 and "not implemented" in result["stderr"]:
         pytest.skip("Platform explicitly does not implement this operation")
