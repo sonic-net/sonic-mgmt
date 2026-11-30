@@ -143,9 +143,10 @@
 {% endfor %}
 {% endif %}
       </PortChannelInterfaces>
-{% if tunnel_configs | length > 0 %}
+{% set non_vxlan_tunnels = tunnel_configs.items() | rejectattr('1.type', 'equalto', 'Vxlan') | list %}
+{% if non_vxlan_tunnels | length > 0 %}
       <TunnelInterfaces>
-{% for tunnel, tunnel_param in tunnel_configs.items() %}
+{% for tunnel, tunnel_param in non_vxlan_tunnels %}
         <TunnelInterface Name="{{ tunnel }}" Type="{{ tunnel_param['type'] }}" AttachTo="{{ tunnel_param['attach_to'] }}" DifferentiatedServicesCodePointMode="{{ tunnel_param['dscp'] }}" EcnEncapsulationMode="{{ tunnel_param['ecn_encap'] }}" EcnDecapsulationMode="{{ tunnel_param['ecn_decap'] }}" TtlMode="{{ tunnel_param['ttl_mode'] }}" />
 {% endfor %}
       </TunnelInterfaces>
