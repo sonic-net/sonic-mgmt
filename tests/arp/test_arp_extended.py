@@ -35,14 +35,14 @@ def _has_garp_entry(asichost, arp_request_ip, arp_src_mac, vlan_intfs):
             switch_arptable['arptable']['v4'][arp_request_ip]['interface'] in vlan_intfs)
 
 
-def test_arp_accept_value(rand_selected_dut, asic_under_test, garp_enabled, config_facts):
+def test_arp_accept_value(dut_under_test, asic_under_test, garp_enabled, config_facts):
     """
     Verify that arp_accept is set to 2 when grat_arp is enabled.
 
     The garp_enabled fixture enables grat_arp in CONFIG_DB. This test verifies
     that the kernel arp_accept sysctl is programmed to 2 (same-subnet only).
     """
-    duthost = rand_selected_dut
+    duthost = dut_under_test
     asic = asic_under_test
 
     vlan_intfs = list(config_facts['VLAN_INTERFACE'].keys())
@@ -53,7 +53,7 @@ def test_arp_accept_value(rand_selected_dut, asic_under_test, garp_enabled, conf
                       "Expected arp_accept=2 for {}, got {}".format(vlan, arp_accept_res['stdout']))
 
 
-def test_accept_untracked_na_value(rand_selected_dut, asic_under_test, garp_enabled, config_facts):
+def test_accept_untracked_na_value(dut_under_test, asic_under_test, garp_enabled, config_facts):
     """
     Verify that accept_untracked_na is set to 2 when grat_arp is enabled.
 
@@ -61,7 +61,7 @@ def test_accept_untracked_na_value(rand_selected_dut, asic_under_test, garp_enab
     that the kernel accept_untracked_na sysctl (IPv6) is programmed to 2
     (same-subnet only).
     """
-    duthost = rand_selected_dut
+    duthost = dut_under_test
     asic = asic_under_test
 
     vlan_intfs = list(config_facts['VLAN_INTERFACE'].keys())
@@ -74,7 +74,7 @@ def test_accept_untracked_na_value(rand_selected_dut, asic_under_test, garp_enab
                           vlan, accept_untracked_na_res['stdout']))
 
 
-def test_arp_garp_enabled(rand_selected_dut, asic_under_test, garp_enabled, ip_and_intf_info, intfs_for_test,
+def test_arp_garp_enabled(dut_under_test, asic_under_test, garp_enabled, ip_and_intf_info, intfs_for_test,
                           config_facts, ptfadapter):
     """
     Send a gratuitous ARP (GARP) packet from the PTF to the DUT
@@ -82,7 +82,7 @@ def test_arp_garp_enabled(rand_selected_dut, asic_under_test, garp_enabled, ip_a
     The DUT should learn the (previously unseen) ARP info from the packet
     """
     pytest_require(garp_enabled, 'Gratuitous ARP not enabled for this device')
-    duthost = rand_selected_dut
+    duthost = dut_under_test
     asic = asic_under_test
     ptf_intf_ipv4_addr = ip_and_intf_info[0]
 
@@ -112,7 +112,7 @@ def test_arp_garp_enabled(rand_selected_dut, asic_under_test, garp_enabled, ip_a
                   "GARP not learned: IP {} not found with MAC {}".format(arp_request_ip, arp_src_mac))
 
 
-def test_arp_garp_out_of_subnet_not_learned(rand_selected_dut, asic_under_test, garp_enabled, ip_and_intf_info,
+def test_arp_garp_out_of_subnet_not_learned(dut_under_test, asic_under_test, garp_enabled, ip_and_intf_info,
                                             intfs_for_test, config_facts, ptfadapter):
     """
     Send a gratuitous ARP (GARP) packet with a source IP outside the subnet
@@ -121,7 +121,7 @@ def test_arp_garp_out_of_subnet_not_learned(rand_selected_dut, asic_under_test, 
     With arp_accept=2, the DUT should NOT learn a neighbor entry from this
     out-of-subnet GARP.
     """
-    duthost = rand_selected_dut
+    duthost = dut_under_test
     asic = asic_under_test
 
     # Derive an out-of-subnet IP from the VLAN's IPv4 subnet
@@ -167,7 +167,7 @@ def test_arp_garp_out_of_subnet_not_learned(rand_selected_dut, asic_under_test, 
                   "Out-of-subnet GARP source {} should NOT be learned with arp_accept=2".format(out_of_subnet_ip))
 
 
-def test_ipv6_unsolicited_na_link_local_accepted(rand_selected_dut, asic_under_test, garp_enabled,
+def test_ipv6_unsolicited_na_link_local_accepted(dut_under_test, asic_under_test, garp_enabled,
                                                  ip_and_intf_info, intfs_for_test, config_facts, ptfadapter):
     """
     Send an unsolicited IPv6 Neighbor Advertisement (NA) with a link-local
@@ -176,7 +176,7 @@ def test_ipv6_unsolicited_na_link_local_accepted(rand_selected_dut, asic_under_t
     Link-local neighbors should still be accepted regardless of arp_accept
     settings, since link-local is always valid on any interface.
     """
-    duthost = rand_selected_dut
+    duthost = dut_under_test
     asic = asic_under_test
     ptf_intf_ipv6_addr = ip_and_intf_info[2]
     pytest_require(ptf_intf_ipv6_addr is not None, 'No IPv6 VLAN address configured on device')
@@ -201,7 +201,7 @@ def test_ipv6_unsolicited_na_link_local_accepted(rand_selected_dut, asic_under_t
                   "Link-local unsolicited NA source {} should be learned".format(link_local_ip))
 
 
-def test_ipv6_unsolicited_na_in_subnet_learned(rand_selected_dut, asic_under_test, garp_enabled,
+def test_ipv6_unsolicited_na_in_subnet_learned(dut_under_test, asic_under_test, garp_enabled,
                                                ip_and_intf_info, intfs_for_test, config_facts, ptfadapter):
     """
     Send an unsolicited IPv6 Neighbor Advertisement (NA) with a source address
@@ -209,7 +209,7 @@ def test_ipv6_unsolicited_na_in_subnet_learned(rand_selected_dut, asic_under_tes
 
     The DUT should learn a neighbor entry from this in-subnet unsolicited NA.
     """
-    duthost = rand_selected_dut
+    duthost = dut_under_test
     asic = asic_under_test
     ptf_intf_ipv6_addr = ip_and_intf_info[2]
     pytest_require(ptf_intf_ipv6_addr is not None, 'No IPv6 VLAN address configured on device')
@@ -240,7 +240,7 @@ def test_ipv6_unsolicited_na_in_subnet_learned(rand_selected_dut, asic_under_tes
     pytest_assert(switch_arptable['arptable']['v6'][in_subnet_ipv6]['interface'] in vlan_intfs)
 
 
-def test_ipv6_unsolicited_na_out_of_subnet_not_learned(rand_selected_dut, asic_under_test, garp_enabled,
+def test_ipv6_unsolicited_na_out_of_subnet_not_learned(dut_under_test, asic_under_test, garp_enabled,
                                                        ip_and_intf_info, intfs_for_test, config_facts, ptfadapter):
     """
     Send an unsolicited IPv6 Neighbor Advertisement (NA) with a source address
@@ -249,7 +249,7 @@ def test_ipv6_unsolicited_na_out_of_subnet_not_learned(rand_selected_dut, asic_u
     The DUT should NOT learn a neighbor entry from this out-of-subnet
     unsolicited NA.
     """
-    duthost = rand_selected_dut
+    duthost = dut_under_test
     asic = asic_under_test
     ptf_intf_ipv6_addr = ip_and_intf_info[2]
     pytest_require(ptf_intf_ipv6_addr is not None, 'No IPv6 VLAN address configured on device')
@@ -293,7 +293,7 @@ def test_ipv6_unsolicited_na_out_of_subnet_not_learned(rand_selected_dut, asic_u
                   "Out-of-subnet unsolicited NA source {} should NOT be learned".format(out_of_subnet_ipv6))
 
 
-def test_proxy_arp(rand_selected_dut, asic_under_test, proxy_arp_enabled, ip_and_intf_info, ptfadapter,
+def test_proxy_arp(dut_under_test, asic_under_test, proxy_arp_enabled, ip_and_intf_info, ptfadapter,
                    packets_for_test):
     """
     Send an ARP request or neighbor solicitation (NS) to the DUT for an IP address within the subnet of the DUT's VLAN.
@@ -308,7 +308,7 @@ def test_proxy_arp(rand_selected_dut, asic_under_test, proxy_arp_enabled, ip_and
 
     ip_version, outgoing_packet, expected_packet = packets_for_test
 
-    if ip_version == "v6" and rand_selected_dut.facts["asic_type"] == "vs":
+    if ip_version == "v6" and dut_under_test.facts["asic_type"] == "vs":
         pytest.skip("Temporarily skipped to let the sonic-swss submodule be updated.")
 
     if ip_version == 'v4':
@@ -319,30 +319,30 @@ def test_proxy_arp(rand_selected_dut, asic_under_test, proxy_arp_enabled, ip_and
     ptfadapter.dataplane.flush()
 
     if ip_version == 'v6':
-        running_config = rand_selected_dut.get_running_config_facts()
+        running_config = dut_under_test.get_running_config_facts()
         logger.debug("NDP Debug Logs Start")
         for table_name, table in running_config.items():
             if "VLAN" in table_name:
                 logger.debug("{}: {}".format(table_name, table))
-        swss_status = rand_selected_dut.shell('docker exec {} supervisorctl status'.format(swss),
-                                              module_ignore_errors=True)['stdout']
+        swss_status = dut_under_test.shell('docker exec {} supervisorctl status'.format(swss),
+                                           module_ignore_errors=True)['stdout']
         logger.debug(swss_status)
-        ndppd_conf = rand_selected_dut.shell('docker exec {} cat /etc/ndppd.conf'.format(swss),
-                                             module_ignore_errors=True)['stdout']
+        ndppd_conf = dut_under_test.shell('docker exec {} cat /etc/ndppd.conf'.format(swss),
+                                          module_ignore_errors=True)['stdout']
         logger.debug(ndppd_conf)
         # when there are a large number of routes, ndppd will take long time to read /proc/net/ipv6_route.
         # instead of sleep for a specific time, we just log the time taken to read the file to match the delay time.
         # once ndppd performance is improved, this can be removed.
-        ipv6_routes_read_time = rand_selected_dut.shell(
+        ipv6_routes_read_time = dut_under_test.shell(
             "docker exec {} bash -c 'time wc -l /proc/net/ipv6_route'".format(swss))
         logger.debug("Total ipv6 route entries: {} \n Read time:{}".format(ipv6_routes_read_time['stdout'],
                                                                            ipv6_routes_read_time['stderr']))
 
-        neigh_table = rand_selected_dut.shell(asic.ns_arg + 'ip -6 neigh')['stdout']
+        neigh_table = dut_under_test.shell(asic.ns_arg + 'ip -6 neigh')['stdout']
         logger.debug(neigh_table)
 
     testutils.send_packet(ptfadapter, ptf_intf_index, outgoing_packet)
     if ip_version == 'v6':
-        neigh_table = rand_selected_dut.shell(asic.ns_arg + 'ip -6 neigh')['stdout']
+        neigh_table = dut_under_test.shell(asic.ns_arg + 'ip -6 neigh')['stdout']
         logger.debug(neigh_table)
     testutils.verify_packet(ptfadapter, expected_packet, ptf_intf_index, timeout=PTF_TIMEOUT)

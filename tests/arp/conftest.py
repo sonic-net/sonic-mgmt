@@ -66,12 +66,20 @@ def config_facts(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_front
 
 
 @pytest.fixture(scope="module")
-def asic_under_test(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_frontend_asic_index):
+def dut_under_test(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """
-    ASIC under test: the ASIC given by enum_frontend_asic_index on the DUT given by
-    enum_rand_one_per_hwsku_frontend_hostname, the same DUT and ASIC as config_facts and intfs_for_test
+    DUT under test: the DUT given by enum_rand_one_per_hwsku_frontend_hostname, the same DUT as config_facts and
+    intfs_for_test. Setup, traffic, verification and cleanup all use this DUT.
     """
-    return duthosts[enum_rand_one_per_hwsku_frontend_hostname].asic_instance(enum_frontend_asic_index)
+    return duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+
+
+@pytest.fixture(scope="module")
+def asic_under_test(dut_under_test, enum_frontend_asic_index):
+    """
+    ASIC under test: the ASIC given by enum_frontend_asic_index on dut_under_test
+    """
+    return dut_under_test.asic_instance(enum_frontend_asic_index)
 
 
 @pytest.fixture(scope="module")
@@ -200,7 +208,7 @@ def common_setup_teardown(duthosts, ptfhost, enum_rand_one_per_hwsku_frontend_ho
 
 
 @pytest.fixture
-def garp_enabled(rand_selected_dut, asic_under_test, config_facts):
+def garp_enabled(dut_under_test, asic_under_test, config_facts):
     """
     Tries to enable gratuitious ARP for each VLAN on the ToR in CONFIG_DB
 
@@ -218,7 +226,7 @@ def garp_enabled(rand_selected_dut, asic_under_test, config_facts):
                False otherwise
 
     """
-    duthost = rand_selected_dut
+    duthost = dut_under_test
     asic = asic_under_test
     db_cli = get_db_cli(asic)
 
