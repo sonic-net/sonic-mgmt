@@ -456,7 +456,9 @@ class TestThermalctldDaemon:
         # MIN-N is platform-defined (get_major_leak_num_min_sensors), user-overridable via
         # LEAK_CONTROL_POLICY|system_major_leak_num_min_sensors. MIN-N 0 turns off only the
         # count rule; the escalation rule is independent of MIN-N.
-        if expected_system_leak_status == 'MAJOR' and not is_major_leak_supported(self.duthost):
+        # A lingering MINOR leak escalates to MAJOR, so MAJOR actions apply in that case too
+        peak_system_leak_status = 'MAJOR' if escalation is True else expected_system_leak_status
+        if peak_system_leak_status == 'MAJOR' and not is_major_leak_supported(self.duthost):
             pytest.skip("MAJOR_SYSTEM_LEAK is not supported on this image")
         min_n = get_major_leak_min_sensors(self.duthost)
         if expected_system_leak_status == 'MAJOR' and escalation is not True:
@@ -560,8 +562,8 @@ class TestThermalctldDaemon:
             # Only a vendor mocker injecting a real leak can power the switch-host off: CRITICAL,
             # or MAJOR when system_major_leak_action is a power-down action
             if (not isinstance(leak_mocker, LeakTestApiInjector)
-                    and (expected_system_leak_status == 'CRITICAL'
-                         or (expected_system_leak_status == 'MAJOR'
+                    and (peak_system_leak_status == 'CRITICAL'
+                         or (peak_system_leak_status == 'MAJOR'
                              and power_down_action_configured(self.duthost, 'system_major_leak_action')))):
                 recover_switch_host_after_power_off(self.duthost, host)
 
