@@ -652,6 +652,9 @@ def verify_current_routes_announced_to_neighs(dut_host, neigh_hosts, orig_routes
     """
     logger.info(
         "Verifying all the original routes(ipv{}) are announced to bgp neighbors".format(ip_ver))
+    first_host = list(neigh_hosts.items())[0][1]['host']
+    if isinstance(first_host, CsonicHost) and first_host.bgp_vrf:
+        cur_routes_on_all_nbrs.clear()
     cur_routes_on_all_nbrs.update(
         parse_routes_on_neighbors(dut_host, neigh_hosts, ip_ver, exp_community))
     if exp_community:
@@ -691,6 +694,8 @@ def check_and_log_routes_diff(duthost, neigh_hosts, orig_routes_on_all_nbrs,
                 cur_routes_on_all_nbrs[hostname])
             for route in routes_diff:
                 if (unfiltered_routes is not None
+                        and route in orig_routes_on_all_nbrs[hostname]
+                        and route not in cur_routes_on_all_nbrs[hostname]
                         and route in unfiltered_routes.get(hostname, {})):
                     all_diffs_in_host_aspath = False
                     logger.warning(
@@ -706,8 +711,12 @@ def check_and_log_routes_diff(duthost, neigh_hosts, orig_routes_on_all_nbrs,
                 # Filter out routes announced by this neigh
                 skip = False
                 if isinstance(first_host, (EosHost, CsonicHost)):
+                    peer_asn = str(
+                        neigh_hosts[hostname]['conf']['bgp']['asn'])
+                    peer_asn_pattern = re.compile(
+                        r'(?<!\d){}(?!\d)'.format(re.escape(peer_asn)))
                     for aspath in aspaths:
-                        if str(neigh_hosts[hostname]['conf']['bgp']['asn']) in aspath:
+                        if peer_asn_pattern.search(aspath):
                             logger.debug(
                                 "Skipping route {} on host {}".format(route, hostname))
                             skip = True
