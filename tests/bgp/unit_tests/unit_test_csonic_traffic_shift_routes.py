@@ -479,6 +479,53 @@ def test_converged_route_diff_tolerates_peer_originated_route_churn(
     )
 
 
+def test_converged_community_diff_rejects_still_advertised_route(
+        monkeypatch):
+    host = CsonicHost('csonic-prime', bgp_vrf='VrfARISTA01T0')
+    neighbors = _logical_peer('ARISTA01T0', host, ['10.0.0.1'])
+    monkeypatch.setattr(
+        route_checker, 'parse_rib', lambda *args: {
+            '172.16.10.0/24': ['64001'],
+        })
+    monkeypatch.setattr(
+        route_checker, 'parse_routes_on_neighbors', lambda *args: {
+            'ARISTA01T0': {'172.16.10.0/24': ''},
+        })
+    monkeypatch.setattr(route_checker.logger, 'warning', lambda *args: None)
+
+    assert not route_checker.check_and_log_routes_diff(
+        object(),
+        neighbors,
+        {'ARISTA01T0': {'172.16.10.0/24': ''}},
+        {'ARISTA01T0': {}},
+        4,
+        ['no-export'],
+    )
+
+
+def test_converged_community_diff_tolerates_withdrawn_peer_route(
+        monkeypatch):
+    host = CsonicHost('csonic-prime', bgp_vrf='VrfARISTA01T0')
+    neighbors = _logical_peer('ARISTA01T0', host, ['10.0.0.1'])
+    monkeypatch.setattr(
+        route_checker, 'parse_rib', lambda *args: {
+            '172.16.10.0/24': ['64001'],
+        })
+    monkeypatch.setattr(
+        route_checker, 'parse_routes_on_neighbors', lambda *args: {
+            'ARISTA01T0': {},
+        })
+
+    assert route_checker.check_and_log_routes_diff(
+        object(),
+        neighbors,
+        {'ARISTA01T0': {'172.16.10.0/24': ''}},
+        {'ARISTA01T0': {}},
+        4,
+        ['no-export'],
+    )
+
+
 def test_converged_route_diff_rejects_unrelated_route_churn(monkeypatch):
     host = CsonicHost('csonic-prime', bgp_vrf='VrfARISTA01T0')
     neighbors = _logical_peer('ARISTA01T0', host, ['10.0.0.1'])

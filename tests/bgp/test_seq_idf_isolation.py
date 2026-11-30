@@ -118,12 +118,16 @@ def test_idf_isolated_no_export(rand_one_downlink_duthost,
         # Verify that all routes advertised to neighbor at the start of the test
         if not wait_until(300, 3, 0, verify_current_routes_announced_to_neighs,
                           duthost, nbrs, orig_v4_routes, cur_v4_routes, 4, exp_community):
-            if not check_and_log_routes_diff(duthost, nbrs, orig_v4_routes, cur_v4_routes, 4):
+            if not check_and_log_routes_diff(
+                    duthost, nbrs, orig_v4_routes, cur_v4_routes, 4,
+                    exp_community):
                 pytest.fail("Not all ipv4 routes are announced to neighbors")
 
         if not wait_until(300, 3, 0, verify_current_routes_announced_to_neighs,
                           duthost, nbrs, orig_v6_routes, cur_v6_routes, 6, exp_community):
-            if not check_and_log_routes_diff(duthost, nbrs, orig_v6_routes, cur_v6_routes, 6):
+            if not check_and_log_routes_diff(
+                    duthost, nbrs, orig_v6_routes, cur_v6_routes, 6,
+                    exp_community):
                 pytest.fail("Not all ipv6 routes are announced to neighbors")
     finally:
         # Recover to unisolated state
@@ -229,12 +233,16 @@ def test_idf_isolation_no_export_with_config_reload(rand_one_downlink_duthost,
         route_convergence_timeout = scaled_route_convergence_timeout(nbrs, base=600)
         if not wait_until(route_convergence_timeout, 3, 0, verify_current_routes_announced_to_neighs,
                           duthost, nbrs, orig_v4_routes, cur_v4_routes, 4, exp_community):
-            if not check_and_log_routes_diff(duthost, nbrs, orig_v4_routes, cur_v4_routes, 4):
+            if not check_and_log_routes_diff(
+                    duthost, nbrs, orig_v4_routes, cur_v4_routes, 4,
+                    exp_community):
                 pytest.fail("Not all ipv4 routes are announced to neighbors")
 
         if not wait_until(route_convergence_timeout, 3, 0, verify_current_routes_announced_to_neighs,
                           duthost, nbrs, orig_v6_routes, cur_v6_routes, 6, exp_community):
-            if not check_and_log_routes_diff(duthost, nbrs, orig_v6_routes, cur_v6_routes, 6):
+            if not check_and_log_routes_diff(
+                    duthost, nbrs, orig_v6_routes, cur_v6_routes, 6,
+                    exp_community):
                 pytest.fail("Not all ipv6 routes are announced to neighbors")
     finally:
         """
