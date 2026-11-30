@@ -757,7 +757,7 @@ class EosHost(AnsibleHostBase):
                 lines=[
                     'router-id {}'.format(router_id),
                     'redistribute static',
-                ],
+                ] + (['bfd default', 'bfd adjacency state any'] if bfd else []),
                 parents=[process],
                 module_ignore_errors=True,
             )
@@ -770,8 +770,6 @@ class EosHost(AnsibleHostBase):
                 lines = ['ip ospf area {}'.format(area)]
                 if mtu_ignore:
                     lines.append('ip ospf mtu-ignore')
-                if bfd and not name.startswith('Loopback'):
-                    lines.append('ip ospf bfd')
                 result = self.eos_config(
                     lines=lines,
                     parents=['interface {}'.format(name)],
@@ -798,8 +796,6 @@ class EosHost(AnsibleHostBase):
             lines = ['no ip ospf area {}'.format(area)]
             if mtu_ignore:
                 lines.append('no ip ospf mtu-ignore')
-            if bfd and not name.startswith('Loopback'):
-                lines.append('no ip ospf bfd')
             try:
                 result = self.eos_config(
                     lines=lines,

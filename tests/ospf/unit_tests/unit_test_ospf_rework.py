@@ -129,7 +129,7 @@ def test_host_api_parity():
     assert required.issubset(_class_methods(_CSONIC_PATH, "CsonicHost"))
 
 
-def test_eos_ospf_command_generation_uses_interface_bfd():
+def test_eos_ospf_command_generation_uses_process_bfd():
     host_class = _extract_class(
         _EOS_PATH,
         "EosHost",
@@ -146,9 +146,11 @@ def test_eos_ospf_command_generation_uses_interface_bfd():
     assert not result["failed"]
     assert calls[0]["parents"] == ["router ospf 1"]
     assert "redistribute static" in calls[0]["lines"]
+    assert "bfd default" in calls[0]["lines"]
+    assert "bfd adjacency state any" in calls[0]["lines"]
     assert calls[1]["parents"] == ["interface Port-Channel1"]
     assert "ip ospf mtu-ignore" in calls[1]["lines"]
-    assert "ip ospf bfd" in calls[1]["lines"]
+    assert "ip ospf bfd" not in calls[1]["lines"]
     assert not any("peer " in line for call in calls for line in call["lines"])
 
 
@@ -324,3 +326,13 @@ def test_source_has_no_direct_vpp_multicast_mutation():
     source = _source(_HELPERS_PATH)
     assert "vppctl" not in source
     assert "ip mroute" not in source
+
+
+def test_both_ospf_fixtures_activate_the_sai_trap():
+    fixtures = {
+        node.name: {argument.arg for argument in node.args.args}
+        for node in _tree(_CONFTEST_PATH).body
+        if isinstance(node, ast.FunctionDef) and node.name in ("ospf_setup", "ospf_Bfd_setup")
+    }
+    assert "trap_copp_ospf" in fixtures["ospf_setup"]
+    assert "trap_copp_ospf" in fixtures["ospf_Bfd_setup"]

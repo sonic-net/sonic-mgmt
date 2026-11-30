@@ -105,7 +105,8 @@ def ospf_Bfd_setup(duthosts, rand_one_dut_hostname, nbrhosts, trap_copp_ospf,
 
 
 @pytest.fixture(scope='module')
-def ospf_setup(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo, request):
+def ospf_setup(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo, request,
+               trap_copp_ospf):
     duthost = duthosts[rand_one_dut_hostname]
     _validate_selection(duthost, request, tbinfo)
     _, peer_addresses = ospf_helpers.collect_ospf_peers(duthost, nbrhosts, tbinfo)
