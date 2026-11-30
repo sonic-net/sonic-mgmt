@@ -53,6 +53,7 @@ BGP_SENTINEL_V6_ONLY_TMPL = '''\
 
 
 logger = logging.getLogger(__name__)
+BGP_SENTINEL_ROUTE_METRIC = 50
 
 
 def is_bgp_sentinel_supported(duthost):
@@ -146,30 +147,40 @@ def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr, is_i
         # Add ptf route to dut lo address
         if not is_ipv6_only and ipv4_nh is None:
             source = " src {}".format(ptf_bp_v4) if use_converged_backplane else ""
-            ptfhost.shell("ip route add {} via {}{}".format(lo_ipv4_addr, v['ipv4'], source),
-                          module_ignore_errors=True)
-            time.sleep(5)
-            ipv4_res = ptfhost.shell("ping {} -c 3 -I {}".format(
-                lo_ipv4_addr, ptf_bp_v4 if use_converged_backplane else "backplane"), module_ignore_errors=True)
-            if ipv4_res['rc'] != 0:
-                ptfhost.shell("ip route del {} via {}".format(lo_ipv4_addr, v['ipv4']), module_ignore_errors=True)
-            else:
-                ipv4_nh = v['ipv4']
+            metric = " metric {}".format(BGP_SENTINEL_ROUTE_METRIC) if use_converged_backplane else ""
+            route_res = ptfhost.shell(
+                "ip route add {} via {}{}{}".format(lo_ipv4_addr, v['ipv4'], source, metric),
+                module_ignore_errors=True,
+            )
+            if route_res['rc'] == 0:
+                time.sleep(5)
+                ipv4_res = ptfhost.shell("ping {} -c 3 -I {}".format(
+                    lo_ipv4_addr, ptf_bp_v4 if use_converged_backplane else "backplane"), module_ignore_errors=True)
+                if ipv4_res['rc'] != 0:
+                    ptfhost.shell(
+                        "ip route del {} via {}{}".format(lo_ipv4_addr, v['ipv4'], metric),
+                        module_ignore_errors=True,
+                    )
+                else:
+                    ipv4_nh = v['ipv4']
 
         if ipv6_nh is None:
             if is_ipv6_only or use_converged_backplane:
                 gateway = v['ipv6']
                 source = " src {}".format(ptf_bp_v6) if use_converged_backplane else ""
-                ptfhost.shell(
-                    "ip -6 route add {}/128 via {}{}".format(lo_ipv6_addr, gateway, source),
+                metric = " metric {}".format(BGP_SENTINEL_ROUTE_METRIC) if use_converged_backplane else ""
+                route_res = ptfhost.shell(
+                    "ip -6 route add {}/128 via {}{}{}".format(lo_ipv6_addr, gateway, source, metric),
                     module_ignore_errors=True,
                 )
+                if route_res['rc'] != 0:
+                    continue
                 time.sleep(5)
                 ipv6_res = ptfhost.shell("ping {} -c 3 -I {}".format(
                     lo_ipv6_addr, ptf_bp_v6 if use_converged_backplane else "backplane"), module_ignore_errors=True)
                 if ipv6_res['rc'] != 0:
                     ptfhost.shell(
-                        "ip -6 route del {}/128 via {}".format(lo_ipv6_addr, gateway),
+                        "ip -6 route del {}/128 via {}{}".format(lo_ipv6_addr, gateway, metric),
                         module_ignore_errors=True,
                     )
                 else:
@@ -335,10 +346,18 @@ def ptf_setup_teardown(dut_setup_teardown, rand_selected_dut, ptfhost, tbinfo):
 
     # Remove ptf route to dut lo address
     if ipv4_nh is not None:
-        ptfhost.shell("ip route del {} via {}".format(lo_ipv4_addr, ipv4_nh), module_ignore_errors=True)
+        metric = " metric {}".format(BGP_SENTINEL_ROUTE_METRIC) if use_converged_backplane else ""
+        ptfhost.shell(
+            "ip route del {} via {}{}".format(lo_ipv4_addr, ipv4_nh, metric),
+            module_ignore_errors=True,
+        )
     if ipv6_nh is not None:
         if is_ipv6_only or use_converged_backplane:
-            ptfhost.shell("ip -6 route del {}/128".format(lo_ipv6_addr), module_ignore_errors=True)
+            metric = " metric {}".format(BGP_SENTINEL_ROUTE_METRIC) if use_converged_backplane else ""
+            ptfhost.shell(
+                "ip -6 route del {}/128 via {}{}".format(lo_ipv6_addr, ipv6_nh, metric),
+                module_ignore_errors=True,
+            )
         else:
             ptfhost.shell("ip route del {} via {}".format(lo_ipv6_addr, ipv6_nh), module_ignore_errors=True)
 
