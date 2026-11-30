@@ -128,14 +128,14 @@ function read_csv
   if [ $? -ne 0 ]
   then
    echo "Couldn't find testbed name '$1'"
-   exit
+   return 1
   fi
 
   NL='
 '
   case $line in
     *"$NL"*) echo "Find more than one testbed names in $tbfile"
-             exit
+             return 1
              ;;
           *) echo "Found testbed $1"
              ;;

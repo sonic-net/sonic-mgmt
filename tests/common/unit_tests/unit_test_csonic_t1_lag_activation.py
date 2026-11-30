@@ -265,7 +265,9 @@ def test_pytest_accepts_true_equivalents_and_dispatches_csonic(
     assert topo_file.read_text() == "csonic"
 
 
-@pytest.mark.parametrize("flag", [None, "", "yes", 0, 1, [], {}])
+@pytest.mark.parametrize("flag", [
+    None, "", "yes", " true ", "false ", 0, 1, [], {},
+])
 def test_pytest_rejects_invalid_convergence_flags(flag):
     with pytest.raises(pytest.UsageError, match="use_converged_peers must"):
         normalize_pytest_flag(flag)
@@ -343,6 +345,21 @@ def test_cli_propagates_yaml_parse_failure_before_any_playbook(tmp_path):
 
     assert result.returncode != 0
     assert "ParserError" in result.stderr
+    assert command_log == ""
+
+
+def test_cli_missing_csv_testbed_returns_failure_before_any_playbook(tmp_path):
+    testbed_file = tmp_path / "testbed.csv"
+    testbed_file.write_text(
+        "another-testbed,vms6-2,t0,docker-ptf,ptf-01,10.0.0.1/24,"
+        "fc00::1/64,server_1,VM0100,vlab-01,veos_vtb\n"
+    )
+
+    result, command_log = _run_cli(
+        tmp_path, "remove-topo", file_format="csv", testbed_file=testbed_file)
+
+    assert result.returncode != 0
+    assert "Couldn't find testbed name 'unit-testbed'" in result.stdout
     assert command_log == ""
 
 

@@ -501,7 +501,7 @@ def _normalize_use_converged_peers(value):
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
-        normalized = value.strip().lower()
+        normalized = value.lower()
         if normalized == "true":
             return True
         if normalized == "false":
