@@ -1,19 +1,21 @@
 """
 Check performance monitoring (PM) of coherent C-CMIS transceivers (400ZR/ZR+).
 
-xcvrd fills STATE_DB TRANSCEIVER_PM from the module's C-CMIS PM pages (34h/35h).
-A module only latches those pages when the host freezes its VDM statistics, so
-if xcvrd never freezes, the entry is still published but with placeholders:
-pre-FEC BER 1.0 and every other value 0. Checking that the table exists is not
-enough; these tests check that the values are real, that they refresh, and that
-the CLI shows them.
+xcvrd fills STATE_DB TRANSCEIVER_PM from the module's C-CMIS PM pages (34h/35h),
+which a module only latches when the host freezes its VDM statistics. Before
+202505, xcvrd reads PM without a freeze, so the entry holds the values of an
+empty window: pre-FEC BER 1.0 and every other value 0. From 202505, xcvrd writes
+PM only inside a successful freeze, so a failed freeze leaves the entry missing
+or stale. Checking that the table exists is not enough; these tests check that
+the values are real, that they refresh, and that the CLI shows them.
 
-Coherent ports are discovered from TRANSCEIVER_INFO application advertisement,
-so every ZR module plugged into the DUT is covered without per-optic inventory.
-Only ports whose module is ModuleReady and whose link is oper up are checked.
+Coherent ports are the ones xcvrd drives with the C-CMIS API (TRANSCEIVER_INFO
+has a numeric supported_max_laser_freq) and any port that advertises a ZR media
+interface, so no per-optic inventory is needed. xcvrd publishes PM only on the first subport
+of a breakout group, and only those ports are checked, when the module is
+ModuleReady and the link is oper up.
 """
 
-import json
 import logging
 import math
 import re
@@ -21,6 +23,7 @@ import re
 import pytest
 from natsort import natsorted
 
+from tests.common.helpers.sonic_db import SonicDbCli
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
@@ -31,9 +34,11 @@ pytestmark = [
 ]
 
 COHERENT_MEDIA_PATTERN = re.compile(r"ZR", re.IGNORECASE)
+# Numeric only for modules that use CCmisApi; xcvrd before 202505 writes N/A for every other module.
+CCMIS_INFO_FIELD = "supported_max_laser_freq"
 
-# get_pm_all() reports exactly this when the module's PM counters are zero.
-PM_PLACEHOLDER_BER = 1.0
+# C-CMIS pre-FEC BER of a PM window that counted no Rx bits.
+EMPTY_WINDOW_BER = 1.0
 # Highest pre-FEC BER threshold of the ZR/ZR+ FEC modes (400ZR cFEC ~1.25e-2,
 # OpenZR+ oFEC ~2e-2); above it the link could not be up in any mode.
 PREFEC_BER_LIMIT = 2.0e-2
@@ -65,15 +70,9 @@ def _parse_numeric(value):
 
 def _read_table(duthost, db, table, namespace, sep="|"):
     """Return ``{key: {field: value}}`` for every ``<table><sep>*`` entry in ``db``."""
-    ns_prefix = "sudo ip netns exec {} ".format(namespace) if namespace else ""
-    cmd = "{}sonic-db-dump -n {} -y -k '{}{}*'".format(ns_prefix, db, table, sep)
-    result = duthost.shell(cmd, module_ignore_errors=True)
-    if result["rc"] != 0:
-        pytest.fail("Failed to read {} {} in namespace {}: {}".format(
-            db, table, namespace or "default", (result.get("stderr") or "").strip()))
-    raw = json.loads(result["stdout"] or "{}")
+    dump = SonicDbCli(duthost.asic_instance_from_namespace(namespace), db).dump(table)
     prefix = table + sep
-    return {key[len(prefix):]: entry.get("value", {}) for key, entry in raw.items()}
+    return {key[len(prefix):]: entry.get("value", {}) for key, entry in dump.items() if key.startswith(prefix)}
 
 
 def _numeric_pm(pm_entry):
@@ -83,6 +82,17 @@ def _numeric_pm(pm_entry):
         if value is not None and math.isfinite(value):
             values[field] = value
     return values
+
+
+def _first_subports(config_port_table):
+    """Return the ports that xcvrd treats as the first subport of their breakout group.
+
+    Subports share the CONFIG_DB PORT ``index``; xcvrd picks the first in natural order.
+    """
+    groups = {}
+    for port, entry in config_port_table.items():
+        groups.setdefault(entry.get("index", port), []).append(port)
+    return {natsorted(ports, key=str.lower)[0] for ports in groups.values()}
 
 
 def _discover_coherent_ports(duthost, skip_ports):
@@ -99,11 +109,17 @@ def _discover_coherent_ports(duthost, skip_ports):
         info_table = _read_table(duthost, "STATE_DB", "TRANSCEIVER_INFO", namespace)
         status_table = _read_table(duthost, "STATE_DB", "TRANSCEIVER_STATUS", namespace)
         port_table = _read_table(duthost, "APPL_DB", "PORT_TABLE", namespace, sep=":")
+        first_subports = _first_subports(_read_table(duthost, "CONFIG_DB", "PORT", namespace))
 
         for port, info in info_table.items():
             if port in skip_ports:
                 continue
-            if not COHERENT_MEDIA_PATTERN.search(info.get("application_advertisement", "")):
+            if not (COHERENT_MEDIA_PATTERN.search(info.get("application_advertisement", ""))
+                    or _parse_numeric(info.get(CCMIS_INFO_FIELD)) is not None):
+                continue
+            if port not in first_subports:
+                logger.info("Coherent port %s not checked: not the first subport of its breakout group, "
+                            "and xcvrd publishes PM only on the first subport", port)
                 continue
 
             module_state = status_table.get(port, {}).get("module_state")
@@ -132,9 +148,15 @@ def coherent_pm_ports(duthosts, enum_frontend_dut_hostname, xcvr_skip_list):
     for port, reason in natsorted(not_ready.items()):
         logger.warning("Coherent port %s not checked for PM: %s", port, reason)
     if not ready_ports:
-        pytest.skip("No coherent (ZR) transceiver that is ModuleReady and oper up on {}".format(duthost.hostname))
+        pytest.skip("No coherent transceiver that is ModuleReady and oper up on {}".format(duthost.hostname))
 
     logger.info("Coherent ports under PM test on %s: %s", duthost.hostname, natsorted(ready_ports))
+
+    # STATE_DB can still hold the PM of a window that ended before the link came up.
+    # Wait (bounded) for a valid window; a persistent fault still fails the tests.
+    if not wait_until(PM_REFRESH_TIMEOUT_SEC, PM_REFRESH_INTERVAL_SEC, 0,
+                      lambda: not _pm_failures_by_port(duthost, ready_ports)[1]):
+        logger.warning("PM did not settle in %ss; the tests below report the faults", PM_REFRESH_TIMEOUT_SEC)
     return duthost, ready_ports
 
 
@@ -156,9 +178,10 @@ def _check_prefec_ber(pm_entry):
         value = pm.get(field)
         if value is None:
             failures.append("{} missing or not numeric ({!r})".format(field, pm_entry.get(field)))
-        elif value == PM_PLACEHOLDER_BER:
-            failures.append("{} is the placeholder {} (module PM counters never latched)".format(
-                field, PM_PLACEHOLDER_BER))
+        elif value == EMPTY_WINDOW_BER:
+            failures.append("{} is {}, the value of a PM window that counted no Rx bits "
+                            "(PM not latched by a VDM freeze, or link down in the window)".format(
+                                field, EMPTY_WINDOW_BER))
         elif not 0 <= value <= PREFEC_BER_LIMIT:
             failures.append("{}={} outside [0, {}]".format(field, value, PREFEC_BER_LIMIT))
 
@@ -196,22 +219,32 @@ def _check_pm_values(pm_entry, dom_entry):
     return failures
 
 
-def test_coherent_pm_values(coherent_pm_ports):
-    """PM of every ready coherent port holds real values, not placeholders."""
-    duthost, ports = coherent_pm_ports
+def _pm_failures_by_port(duthost, ports):
+    """Return ``(pm_by_port, failures_by_port)``; ports whose PM passes have no failures entry."""
     pm_by_port = _read_pm_by_port(duthost, ports)
-
-    all_failures = []
+    failures_by_port = {}
     for namespace in set(ports.values()):
         dom_table = _read_table(duthost, "STATE_DB", "TRANSCEIVER_DOM_SENSOR", namespace)
-        for port in natsorted(p for p, ns in ports.items() if ns == namespace):
+        for port in (p for p, ns in ports.items() if ns == namespace):
             failures = _check_pm_values(pm_by_port[port], dom_table.get(port, {}))
             if failures:
-                all_failures.append("{}:\n  {}".format(port, "\n  ".join(failures)))
-            else:
-                logger.info("PM values PASS %s: prefec_ber_avg=%s osnr_avg=%s tx_power_avg=%s",
-                            port, pm_by_port[port].get("prefec_ber_avg"),
-                            pm_by_port[port].get("osnr_avg"), pm_by_port[port].get("tx_power_avg"))
+                failures_by_port[port] = failures
+    return pm_by_port, failures_by_port
+
+
+def test_coherent_pm_values(coherent_pm_ports):
+    """PM of every ready coherent port holds real values, not the values of an empty window."""
+    duthost, ports = coherent_pm_ports
+    pm_by_port, failures_by_port = _pm_failures_by_port(duthost, ports)
+
+    all_failures = []
+    for port in natsorted(ports):
+        if port in failures_by_port:
+            all_failures.append("{}:\n  {}".format(port, "\n  ".join(failures_by_port[port])))
+        else:
+            logger.info("PM values PASS %s: prefec_ber_avg=%s osnr_avg=%s tx_power_avg=%s",
+                        port, pm_by_port[port].get("prefec_ber_avg"),
+                        pm_by_port[port].get("osnr_avg"), pm_by_port[port].get("tx_power_avg"))
 
     _fail_if_any(all_failures, "TRANSCEIVER_PM value check failed on {}".format(duthost.hostname))
 
@@ -276,7 +309,7 @@ def test_coherent_pm_cli(coherent_pm_ports):
                 all_failures.append("{}: no Pre-FEC BER row in output".format(cmd))
                 continue
             ber_avg = _parse_numeric(match.group(2))
-            if ber_avg is None or ber_avg == PM_PLACEHOLDER_BER:
+            if ber_avg is None or ber_avg == EMPTY_WINDOW_BER:
                 all_failures.append("{}: Pre-FEC BER avg is {}".format(cmd, match.group(2)))
                 continue
             logger.info("PM CLI PASS '%s': Pre-FEC BER min/avg/max %s", cmd, match.groups())
