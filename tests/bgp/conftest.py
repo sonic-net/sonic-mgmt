@@ -43,6 +43,11 @@ def check_results(results):
     """
     failed_results = {}
     for node_name, node_results in list(results.items()):
+        # parallel_run uses a single failure mapping for a timed-out worker,
+        # while successful targets store their normal list of command results.
+        # Normalize that sentinel so setup failure follows the rollback path.
+        if isinstance(node_results, Mapping):
+            node_results = [node_results]
         failed_node_results = [res for res in node_results if res.get('failed', False)]
         if len(failed_node_results) > 0:
             failed_results[node_name] = failed_node_results

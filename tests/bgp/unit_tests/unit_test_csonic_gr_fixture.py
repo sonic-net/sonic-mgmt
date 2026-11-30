@@ -324,6 +324,42 @@ def test_shared_setup_failure_rolls_back_every_partially_configured_peer():
         )
 
 
+def test_shared_worker_timeout_sentinel_still_rolls_back():
+    helpers = _load(include_fixture=True)
+    first = FakeCsonicHost("prime", "VrfARISTA01T2")
+    second = FakeCsonicHost("prime", "VrfARISTA03T2")
+    original_parallel_run = helpers["parallel_run"]
+
+    def timeout_configure_parallel_run(function, *args, **kwargs):
+        if function.__name__ == "configure_nbr_gr":
+            # Match parallel_run's timeout contract after one worker has
+            # already changed the shared container.
+            function(node=args[2][0], results={})
+            return {"Process-1": {"failed": True}}
+        return original_parallel_run(function, *args, **kwargs)
+
+    helpers["parallel_run"] = timeout_configure_parallel_run
+    generator = helpers["setup_bgp_graceful_restart"](
+        {"dut": FakeDut()}, "dut",
+        {
+            "ARISTA01T2": _peer(first, "ARISTA01T2"),
+            "ARISTA03T2": _peer(second, "ARISTA03T2"),
+        },
+        T1_LAG,
+    )
+
+    with pytest.raises(pytest.fail.Exception, match="updating nbr hosts"):
+        next(generator)
+
+    assert first.start_count == 1
+    assert second.start_count == 0
+    for host in (first, second):
+        assert any(
+            "no bgp graceful-restart" in call["lines"]
+            for call in host.config_calls
+        )
+
+
 def test_shared_worker_exception_before_results_still_rolls_back():
     helpers = _load(include_fixture=True)
     first = FakeCsonicHost("prime", "VrfARISTA01T2")
