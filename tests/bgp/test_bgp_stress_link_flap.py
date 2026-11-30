@@ -25,6 +25,12 @@ stop_tasks = False
 SLEEP_DURATION = 0.005
 TEST_RUN_DURATION = 300
 MEMORY_EXHAUST_THRESHOLD = 300
+# A preceding stress/Sentinel case can leave a converged cSONiC backplane
+# recovering after its test body has finished.  Wave 8 needed longer than the
+# former 60-second probe window, while post-test BGP recovery subsequently
+# completed.  Keep the probe bounded, but align it with the suite's established
+# multi-minute BGP convergence budget.
+BGP_MONITOR_TRANSPORT_TIMEOUT = 300
 dut_flap_count = 0
 fanout_flap_count = 0
 neighbor_flap_count = 0
@@ -215,7 +221,7 @@ def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
             time.sleep(5)
             if use_converged_backplane:
                 ipv4_reachable = wait_until(
-                    60, 5, 0,
+                    BGP_MONITOR_TRANSPORT_TIMEOUT, 5, 0,
                     lambda: ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0)
             else:
                 ipv4_reachable = ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0
@@ -238,7 +244,7 @@ def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
             time.sleep(5)
             if use_converged_backplane:
                 ipv6_reachable = wait_until(
-                    60, 5, 0,
+                    BGP_MONITOR_TRANSPORT_TIMEOUT, 5, 0,
                     lambda: ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0)
             else:
                 ipv6_reachable = ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0

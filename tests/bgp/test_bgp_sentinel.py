@@ -307,7 +307,17 @@ def ptf_setup_teardown(dut_setup_teardown, rand_selected_dut, ptfhost, tbinfo):
 
     cleanup_leftovers_exbgp_instances(ptfhost, is_ipv6_only)
 
-    # Start exabgp process to simulate bgp sentinel
+    # Install and prove the transport routes before starting ExaBGP.  On a
+    # converged point-to-point backplane, starting ExaBGP first can consume its
+    # initial connect attempts while the route is still absent.  The IPv4
+    # process happened to recover in wave 8, but the IPv6 process never created
+    # its dynamic Sentinel neighbor even though both later probes were green.
+    ipv4_nh, ipv6_nh = add_route_to_dut_lo(
+        ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr, is_ipv6_only, ptf_bp_v6,
+        ptf_bp_v4=ptf_bp_v4, use_converged_backplane=use_converged_backplane
+    )
+
+    # Start exabgp process to simulate bgp sentinel only after its transport is ready.
     if not is_ipv6_only:
         ptfhost.exabgp(
             name=BGP_SENTINEL_NAME_V4,
@@ -336,11 +346,6 @@ def ptf_setup_teardown(dut_setup_teardown, rand_selected_dut, ptfhost, tbinfo):
 
     if not wait_tcp_connection(ptfhost, ptfhost.mgmt_ip, BGP_SENTINEL_PORT_V6, timeout_s=60):
         raise RuntimeError("Failed to start BGPSentinelV6 neighbor %s" % lo_ipv6_addr)
-
-    ipv4_nh, ipv6_nh = add_route_to_dut_lo(
-        ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr, is_ipv6_only, ptf_bp_v6,
-        ptf_bp_v4=ptf_bp_v4, use_converged_backplane=use_converged_backplane
-    )
 
     yield lo_ipv4_addr, lo_ipv6_addr, ipv4_nh, ipv6_nh, ptf_bp_v4, ptf_bp_v6
 

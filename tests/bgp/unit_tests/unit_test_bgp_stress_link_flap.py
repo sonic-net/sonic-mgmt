@@ -144,7 +144,8 @@ def test_converged_route_probe_retries_until_backplane_is_ready():
     ])
     ptfhost.shell.side_effect = lambda *args, **kwargs: next(responses)
 
-    def retry(_timeout, _interval, _delay, probe):
+    def retry(timeout, _interval, _delay, probe):
+        assert timeout == bgp_stress.BGP_MONITOR_TRANSPORT_TIMEOUT == 300
         return probe() or probe()
 
     with patch.object(bgp_stress.time, "sleep"), patch.object(bgp_stress, "wait_until", retry):

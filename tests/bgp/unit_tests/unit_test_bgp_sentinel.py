@@ -53,6 +53,46 @@ def test_failed_route_install_is_not_reported_as_ready():
     )
 
 
+def test_converged_fixture_proves_routes_before_starting_exabgp():
+    duthost = Mock()
+    ptfhost = Mock(mgmt_ip="10.250.0.1")
+    events = []
+    ptfhost.exabgp.side_effect = lambda **_kwargs: events.append("exabgp")
+    tbinfo = {
+        "topo": {
+            "properties": {
+                "topo_is_multi_vrf": True,
+                "configuration_properties": {"common": {"dut_asn": 65100}},
+            }
+        }
+    }
+    setup = (
+        "10.1.0.32", "fc00:1::32",
+        {"upstream": {"ipv4": "10.10.247.32", "ipv6": "fc0a::120"}},
+        "10.10.247.33", "fc0a::121", "BGPSentinel",
+    )
+
+    def add_routes(*_args, **_kwargs):
+        events.append("routes")
+        return "10.10.247.32", "fc0a::120"
+
+    with patch.object(sentinel, "is_ipv6_only_topology", return_value=False), \
+            patch.object(sentinel, "is_bgp_sentinel_supported", return_value=True), \
+            patch.object(sentinel, "cleanup_leftovers_exbgp_instances"), \
+            patch.object(sentinel, "add_route_to_dut_lo", side_effect=add_routes), \
+            patch.object(sentinel, "wait_tcp_connection", return_value=True):
+        fixture = sentinel.ptf_setup_teardown.__wrapped__(setup, duthost, ptfhost, tbinfo)
+        assert next(fixture)[:4] == (
+            "10.1.0.32", "fc00:1::32", "10.10.247.32", "fc0a::120")
+        try:
+            next(fixture)
+        except StopIteration:
+            pass
+
+    assert events[0] == "routes"
+    assert events[1:] == ["exabgp", "exabgp"]
+
+
 def test_failed_converged_probe_removes_only_the_test_route():
     ptfhost = Mock()
     ptfhost.shell.side_effect = [
