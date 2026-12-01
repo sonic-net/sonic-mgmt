@@ -1,6 +1,6 @@
 import json
 import struct
-from ipaddress import IPv4Address, ip_address
+from ipaddress import IPv4Address
 from pathlib import Path
 from secrets import randbelow
 
@@ -11,14 +11,6 @@ PROBE = Path(__file__).with_name("files") / "ipv6_dns_query.py"
 # RFC 7050: the record type is A; the resolver transport must be IPv6.
 DEFAULT_NAME = "ipv4only.arpa."
 DEFAULT_ANSWERS = ("192.0.0.170", "192.0.0.171")
-
-
-def lab_declares_ipv6_dns(inventory, native_ipv6):
-    servers = inventory.get("dns_servers", [])
-    if native_ipv6:
-        # Match deploy-mg's dns_servers_ipv6 | default(dns_servers).
-        servers = inventory.get("dns_servers_ipv6", servers)
-    return any(ip_address(addr).version == 6 for addr in servers)
 
 
 def reply_error(wire, query, expected):

@@ -1,12 +1,14 @@
 # IPv6 management DNS
 
 `ip/test_mgmt_ipv6_only.py::test_dns_ipv6_only` runs on frontend DUTs in
-the existing IPv6-only management suite with `--device_type=physical`.
-It works on single-ASIC switches and multi-ASIC line cards; it does not
-assume that every ASIC namespace hosts a DNS client.
+the existing IPv6-only management suite with `--device_type=physical`
+and `--ipv6_only_mgmt`. Provision IPv6-only management and ensure the
+runner can reach it before running the case. The DNS case does not use
+the shared conversion fixture. It works on single-ASIC switches and
+multi-ASIC line cards and skips supervisors.
 
-`ipv6_dns_probe` is an optional test setting, not a DNS server list or a
-SONiC `CONFIG_DB` field. The test reads it from `tbinfo`: the matching
+Opt in with `ipv6_dns_probe`, a test setting rather than a DNS server
+list or a SONiC `CONFIG_DB` field. The test reads it from the matching
 `conf-name` entry in the YAML passed to `--testbed_file` (normally
 `ansible/testbed.yaml`). For [issue #18167](https://github.com/sonic-net/sonic-mgmt/issues/18167),
 add this alongside `topo` in the chassis entry to require a lookup
@@ -17,21 +19,17 @@ ipv6_dns_probe:
   container: acms
 ```
 
-The host is used only when no workload is specified. A missing or stopped
-required container fails the test; there is no fallback to the host. The
-workload must share the DUT management network namespace and expose its
-upstream unicast IPv6 nameservers. A private container interface named
+Use `ipv6_dns_probe: {}` to opt into host-only coverage. It does not
+cover the ACMS scenario. A missing or stopped required container fails
+the test without falling back to the host. The workload must share the
+DUT management network namespace and expose its upstream unicast IPv6
+nameservers. A private container interface named
 `eth0` is not proof of line-card management connectivity. A stub-only or
 translated path requires a different first-hop observation.
 
-The case is eligible when the lab inventory's `dns_servers` declares an
-IPv6 server, or when the testbed provides an `ipv6_dns_probe` mapping.
-On a pre-provisioned `--ipv6_only_mgmt` lane, the case uses the deployment's
-`dns_servers_ipv6` override, falling back to `dns_servers` only when the
-override is absent. It uses the DUT as-is and fails if IPv4 management is
-still present; the connection flag alone is not proof of IPv6-only operation.
-Eligibility does not depend on what the DUT currently reports: losing
-the IPv6 nameserver on a designated lane must **fail**, not skip.
+Eligibility does not depend on inventory DNS variables or on what the DUT
+currently reports: IPv4 management or a missing IPv6 nameserver on a
+designated lane must **fail**, not skip.
 The default query is the standard RFC 7050 `ipv4only.arpa.` A record.
 Isolated labs can instead declare their own directly served A RRset:
 
@@ -43,16 +41,17 @@ ipv6_dns_probe:
 
 In the selected context, the case checks that management `eth0` has IPv6
 and no IPv4. It requires **both** a correct native application lookup and a
-matching DNS answer from at least one configured IPv6 resolver on the
-management route. The directed query binds its IPv6 management source;
-the code checks transaction ID, question, response code and A RRset, and
-retries a truncated UDP answer over TCP. An A record specifies the data
-being looked up, not the transport used. The native lookup by itself
-does not identify the upstream server and may be cached.
+matching DNS answer from at least one configured IPv6 resolver. The
+directed query binds its UDP and TCP sockets to `eth0` and verifies the
+selected source. The code checks transaction ID, question, response code
+and A RRset. It uses TCP directly for `use-vc` in `resolv.conf` or
+`RES_OPTIONS`, or retries a truncated UDP answer over TCP. An A record
+specifies the data being looked up, not the transport used. The native
+lookup by itself does not identify the upstream server and may be cached.
 
-The DNS probe never changes resolver settings or restarts services. The
-suite's shared IPv6-only fixture can change management addresses and
-reload **all DUTs on the selected bed**. For focused verification, hold
-the whole bed, verify recovery access, and check baseline health after
-teardown. A dual-stack transport diagnostic is useful but is not a pass
-of this IPv6-only case.
+The DNS probe itself does not change addresses or resolver settings,
+reload the DUT, or restart services. Shared runner setup and sanity
+checks still apply. For a focused run, pass `-a False` to `run_tests.sh`
+(or omit `--allow_recover` when invoking pytest directly) to disable
+automatic sanity recovery. A dual-stack transport diagnostic is not a
+pass of this IPv6-only case.
