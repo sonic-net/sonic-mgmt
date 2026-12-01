@@ -1218,8 +1218,9 @@ def _activate_restored_mux_ports(dut, snapshot):
     return _restart_restored_mux_service(dut, "pmon")
 
 
-def _wait_restored_pmon_inventory(dut, snapshot, restart_epoch):
-    """Require fresh own-port discovery before either MUX consumer restarts."""
+def _wait_restored_pmon_inventory(dut, snapshot, restart_epoch,
+                                  require_baseline=True):
+    """Prove fresh discovery, then the target after MUX consumers restart."""
     expected = {port: row["self"] for port, row in snapshot["native_mux"].items()}
     source = r'''
 from datetime import datetime, timezone
@@ -1245,15 +1246,18 @@ for port, target in EXPECTED_REPLACE.items():
     except (TypeError, ValueError):
         fresh = False
         observed['time_post'] = 'unavailable_or_invalid'
-    # Grade PMON's fresh native query before restarting the MUX consumer.
-    # Its HW table can still contain the pre-restore state. The complete
-    # cache/native/peer comparison remains in _verify_restored_mux_ports
-    # after both consumers restart.
-    if (observed['query_self'] != target
+    # Discovery proves a fresh, valid hardware response. The MUX consumer
+    # may still need to reconcile the direction with the restored config.
+    # Require the original target in the second phase after both consumers
+    # restart; retain full cache/self/peer verification before checkpoint deletion.
+    if (observed['query_self'] not in ('active', 'standby')
+            or (REQUIRE_BASELINE_REPLACE and observed['query_self'] != target)
             or observed['grpc'] != 'READY' or not fresh):
         failures[port] = {'expected_self': target, 'actual': observed}
 print(json.dumps({'ready': not failures, 'ports': failures}))
-'''.replace("EXPECTED_REPLACE", repr(expected)).replace("EPOCH_REPLACE", repr(restart_epoch))
+'''.replace("EXPECTED_REPLACE", repr(expected)).replace(
+        "EPOCH_REPLACE", repr(restart_epoch)).replace(
+        "REQUIRE_BASELINE_REPLACE", repr(require_baseline))
     last_failure = {"predicate": "not_checked"}
 
     def discovered():
@@ -1607,18 +1611,33 @@ def evpn_mh_config_checkpoint(evpn_mh_duts, evpn_mh_capability_preflight,
             if not failures:
                 for role, dut, _mux_changed in restored_duts:
                     try:
-                        _wait_restored_pmon_inventory(dut, snapshots[role], pmon_epochs[role])
+                        _wait_restored_pmon_inventory(
+                            dut, snapshots[role], pmon_epochs[role],
+                            require_baseline=False)
                     except RuntimeError as error:
                         failures.append(
                             "{} restored PMON discovery failed; checkpoint preserved: {}".format(
                                 dut.hostname, error))
+            mux_epochs = {}
             if not failures:
                 for role, dut, _mux_changed in restored_duts:
                     try:
-                        _restart_restored_mux_service(dut, "mux")
+                        mux_epochs[role] = _restart_restored_mux_service(dut, "mux")
                     except RuntimeError as error:
                         failures.append(
                             "{} restored MUX activation failed; checkpoint preserved: {}".format(
+                                dut.hostname, error))
+            if not failures:
+                for role, dut, _mux_changed in restored_duts:
+                    try:
+                        # Keep the original target/freshness check after the
+                        # owning consumer can restore it; require a new query.
+                        _wait_restored_pmon_inventory(
+                            dut, snapshots[role],
+                            max(pmon_epochs[role], mux_epochs[role]))
+                    except RuntimeError as error:
+                        failures.append(
+                            "{} restored PMON target failed; checkpoint preserved: {}".format(
                                 dut.hostname, error))
         if not failures:
             for role, dut, _mux_changed in restored_duts:
