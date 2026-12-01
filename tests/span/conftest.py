@@ -423,6 +423,13 @@ def sampling_direction(request, erspan_capabilities):
 def _restart_sampling_runtime(duthost, up_ports, bgp_neighbors):
     '''The sampling mode is owned by orchagent for the lifetime of the process.'''
     before = get_docker_started_at(duthost, 'swss')
+    # Cold swss restarts count against each dependent unit's own systemd start limit.
+    for service in ('bgp', 'syncd'):
+        duthost.reset_service(service)
+    for service in ('teamd', 'radv'):
+        enabled = duthost.command(f'systemctl is-enabled {service}.service', module_ignore_errors=True)
+        if enabled['rc'] == 0:
+            duthost.reset_service(service)
     restart_service_with_startlimit_guard(duthost, 'swss')
     wait_critical_processes(duthost)
     after = get_docker_started_at(duthost, 'swss')
