@@ -14,7 +14,8 @@ try:
 except ImportError:
     from netmiko.exceptions import NetMikoAuthenticationException
 from netmiko.exceptions import ReadTimeout
-from paramiko.ssh_exception import SSHException
+# PortInUseException is defined in line_watch; it is still importable from here.
+from .line_watch import PortInUseException  # noqa: F401
 
 
 # Bootloader / autoboot prompts seen on the serial console across SONiC platforms.
@@ -202,14 +203,6 @@ class SSHConsoleConn(BaseConsoleConn):
         # 'hit any key to stop autoboot' window. Kept as an instance flag so a future caller
         # (e.g. the reboot collector) could detect a deferred boot-stage login if needed.
         self._bootloader_deferred = False
-
-        if re.search(
-            r"(Port is in use. Closing connection...|Cannot connect: line \[\d{2}\] is busy|Sorry, port is busy!)",
-            session_init_msg,
-            flags=re.M
-        ):
-            console_port = self.username.split(':')[-1]
-            raise PortInUseException(f"Host closed connection, as console port '{console_port}' is currently occupied.")
 
         if self.console_type.endswith("config"):
             # We can skip stage 2 login for config menu connections
@@ -687,8 +680,3 @@ class SSHConsoleConn(BaseConsoleConn):
         # and any other login is prevented
         self.remote_conn.close()
         del self.remote_conn
-
-
-class PortInUseException(SSHException):
-    '''Exception to denote a console port is in use.'''
-    pass
