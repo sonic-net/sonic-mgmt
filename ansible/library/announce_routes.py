@@ -1971,8 +1971,21 @@ def main():
         topo['topology']['VMs'] = MultiServersUtils.get_vms_by_dut_interfaces(topo['topology']['VMs'], dut_interfaces)
         for vm_name in topo['topology']['VMs']:
             topo['topology']['VMs'][vm_name]['vm_offset'] = original_vm_offsets[vm_name]
+        selected_configuration_vms = topo['topology']['VMs']
+        convergence_data = topo.get('convergence_data', {})
+        if (topo_name == 't1-lag'
+                and topo.get('topo_is_multi_vrf', False)
+                and convergence_data.get('vrf_name_mapping')):
+            # Multi-server selection identifies physical primes by their DUT
+            # interfaces. Expand only converged cSONiC T1-LAG primes back to
+            # their logical peers before filtering route configuration.
+            selected_configuration_vms = {
+                logical_vm
+                for prime_vm in topo['topology']['VMs']
+                for logical_vm in convergence_data['convergence_mapping'].get(prime_vm, [])
+            }
         for vm_name in list(topo['configuration'].keys()):
-            if vm_name not in topo['topology']['VMs']:
+            if vm_name not in selected_configuration_vms:
                 topo['configuration'].pop(vm_name)
 
     is_storage_backend = "backend" in topo_name
