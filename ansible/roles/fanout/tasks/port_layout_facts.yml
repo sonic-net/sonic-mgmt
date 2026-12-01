@@ -1,0 +1,30 @@
+- name: Read complete physical wiring for the DUT and its peers
+  conn_graph_facts:
+    anchor: ["{{ port_layout_dut }}"]
+    group: "{{ conn_graph_group | default(omit) }}"
+  delegate_to: localhost
+  register: fanout_layout_graph
+
+- name: Select declared physical fanouts
+  set_fact:
+    fanout_layout_peers: >-
+      {{ fanout_layout_graph.ansible_facts.device_conn[port_layout_dut].values() |
+         map(attribute='peerdevice') | unique | sort | list }}
+    fanout_port_config_facts: {}
+
+- name: Require native SONiC fanouts in the existing inventory
+  assert:
+    that:
+      - item in hostvars
+      - fanout_layout_graph.ansible_facts.device_info[item].Os == 'sonic'
+      - "'Fanout' in fanout_layout_graph.ansible_facts.device_info[item].Type"
+    fail_msg: "Generic paired breakout requires native SONiC fanout capabilities: {{ item }}"
+  loop: "{{ fanout_layout_peers }}"
+
+- name: Collect actual native fanout port capabilities
+  include_tasks: port_layout_peer.yml
+  vars:
+    fanout_layout_operation: collect
+  loop: "{{ fanout_layout_peers }}"
+  loop_control:
+    loop_var: fanout_layout_peer

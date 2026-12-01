@@ -61,15 +61,274 @@ def _matches_ports(choice, reference):
         for name, row in choice["ports"].items())
 
 
+def _physical_port(name, row, connections, base_ports):
+    reference = connections.get(name, {})
+    lanes = reference.get("lanes", base_ports.get(name, {}).get("lanes"))
+    return (bool(lanes) and name in connections
+            and row["lanes"].split(",") == lanes.split(",")
+            and str(reference["speed"]) == str(row["speed"]))
+
+
 def _connected(name, row, connections, base_ports, base_indices, vlans):
-    return (name in base_indices and base_indices[name] in vlans and name in connections
-            and bool(base_ports[name].get("lanes"))
-            and row["lanes"].split(",") == base_ports[name]["lanes"].split(",")
-            and str(connections[name]["speed"]) == str(row["speed"]))
+    return (name in base_indices and base_indices[name] in vlans
+            and _physical_port(name, row, connections, base_ports))
+
+
+def _port_signature(ports):
+    return tuple((name, row["lanes"], str(row["speed"]))
+                 for name, row in sorted(ports.items(), key=lambda item: natural_key(item[0])))
+
+
+def _cage_lanes(choices):
+    return set().union(*(_lanes(row) for row in choices[0]["ports"].values()))
+
+
+def _baseline_fanout_choice(name, cage, choices, connections, base_ports):
+    port_names = set().union(*(set(choice["ports"]) for choice in choices))
+    declared = {port: link for port, link in connections.items() if port in port_names}
+    matches = [
+        choice for choice in choices
+        if declared and all(port in choice["ports"]
+                            and str(choice["ports"][port]["speed"]) == str(link["speed"])
+                            for port, link in declared.items())
+    ]
+    unique = {_port_signature(choice["ports"]): choice for choice in matches}
+    if len(unique) > 1:
+        defaults = [choice for choice in unique.values() if _matches_ports(choice, base_ports)]
+        if len(defaults) == 1:
+            return defaults[0]
+    if len(unique) != 1:
+        raise ValueError("Cannot resolve original fanout lane geometry for {}:{}".format(name, cage))
+    return next(iter(unique.values()))
+
+
+def _fanout_wiring(cage, choices, base_ports, connections, fanouts, dut_name):
+    lanes = _cage_lanes(choices)
+    original = _baseline_fanout_choice(dut_name, cage, choices, connections, base_ports)["ports"]
+    if not original or set().union(*(_lanes(row) for row in original.values())) != lanes:
+        raise ValueError("Incomplete original DUT lane reference for " + cage)
+    links = {}
+    for name in original:
+        link = connections.get(name, {})
+        if not link.get("peerdevice") or not link.get("peerport"):
+            raise ValueError("Missing physical fanout connection for " + name)
+        links[name] = link
+    peer_names = {link["peerdevice"] for link in links.values()}
+    if len(peer_names) != 1:
+        raise ValueError("Generic cage {} must have a complete, exclusive peer cage".format(cage))
+    peer_name = next(iter(peer_names))
+    if peer_name not in fanouts:
+        raise ValueError("Missing native fanout capabilities for " + peer_name)
+    peer = fanouts[peer_name]
+    peer_ports = {link["peerport"] for link in links.values()}
+    peer_cages = [
+        (name, candidates) for name, candidates in peer["cages"].items()
+        if peer_ports <= set().union(*(set(choice["ports"]) for choice in candidates))
+    ]
+    if len(peer_cages) != 1:
+        raise ValueError("Cannot resolve fanout cage for {}:{}".format(peer_name, sorted(peer_ports)))
+    peer_cage, candidates = peer_cages[0]
+    baseline = _baseline_fanout_choice(
+        peer_name, peer_cage, candidates, peer["connections"], peer["base_ports"])
+    connected = {name: link for name, link in peer["connections"].items() if name in baseline["ports"]}
+    if (set(connected) != peer_ports
+            or any(link.get("peerdevice") != dut_name or link.get("peerport") not in original
+                   for link in connected.values())
+            or any(len(peer.get("linked_ports", {}).get(port, [connected[port]])) != 1 for port in connected)):
+        raise ValueError("Fanout cage {}:{} contains shared or unrelated connections".format(peer_name, peer_cage))
+    lane_map = {}
+    for name, row in original.items():
+        peer_port = links[name]["peerport"]
+        peer_row = baseline["ports"][peer_port]
+        dut_lanes, peer_lanes = row["lanes"].split(","), peer_row["lanes"].split(",")
+        if len(dut_lanes) != len(peer_lanes):
+            raise ValueError("Unproven physical lane mapping for {} -> {}:{}".format(name, peer_name, peer_port))
+        for dut_lane, peer_lane in zip(dut_lanes, peer_lanes):
+            if dut_lane in lane_map:
+                raise ValueError("Overlapping original DUT lanes in " + cage)
+            lane_map[dut_lane] = peer_lane
+    if set(lane_map.values()) != _cage_lanes(candidates):
+        raise ValueError("Incomplete physical fanout lane mapping for {}:{}".format(peer_name, peer_cage))
+    return peer_name, peer_cage, candidates, baseline, lane_map, original
+
+
+def _pair_fanout_choice(choice, wiring, connections, fanouts):
+    peer_name, peer_cage, candidates, baseline, lane_map, original = wiring
+    expected = {
+        name: (tuple(lane_map[lane] for lane in row["lanes"].split(",")), str(row["speed"]))
+        for name, row in choice["ports"].items()
+    }
+    for candidate in candidates:
+        available = {(tuple(row["lanes"].split(",")), str(row["speed"])): name
+                     for name, row in candidate["ports"].items()}
+        if len(available) != len(expected) or set(available) != set(expected.values()):
+            continue
+        links = {}
+        peer_rows = copy.deepcopy(candidate["ports"])
+        for name, row in choice["ports"].items():
+            source_names = [port for port, source in original.items() if _lanes(source) & _lanes(row)]
+            source_links = [connections[port] for port in source_names]
+            for key in ("autoneg", "fec_disable", "linktraining"):
+                if len({str(link.get(key)) for link in source_links}) > 1:
+                    return None
+            link = copy.deepcopy(source_links[0])
+            if choice.get("retained"):
+                for field, key in (("autoneg", "autoneg"), ("link_training", "linktraining")):
+                    if field in row:
+                        link[key] = row[field]
+                if row.get("fec") == "none":
+                    link["fec_disable"] = True
+            peer_port = available[expected[name]]
+            link.update(peerdevice=peer_name, peerport=peer_port, speed=str(row["speed"]), lanes=row["lanes"])
+            links[name] = link
+            peer_rows[peer_port]["admin_status"] = row.get("admin_status", "up") if choice.get("retained") else "up"
+            if link.get("autoneg"):
+                peer_rows[peer_port]["autoneg"] = link["autoneg"]
+            if link.get("linktraining"):
+                peer_rows[peer_port]["link_training"] = link["linktraining"]
+            current = fanouts[peer_name].get("current_ports", {}).get(peer_port, {})
+            if choice.get("retained"):
+                if "adv_speeds" in current:
+                    peer_rows[peer_port]["adv_speeds"] = copy.deepcopy(current["adv_speeds"])
+            elif peer_rows[peer_port].get("autoneg") == "on":
+                peer_rows[peer_port]["adv_speeds"] = str(row["speed"])
+            references = [
+                value for value in fanouts[peer_name].get("current_ports", {}).values()
+                if _lanes(value) & _lanes(peer_rows[peer_port])]
+            for key in ("mtu", "tpid", "pfc_asym"):
+                values = {str(value[key]) for value in references if key in value}
+                if len(values) > 1:
+                    return None
+                if values:
+                    peer_rows[peer_port][key] = next(iter(values))
+            if link.get("fec_disable") in (True, "true", "True"):
+                peer_rows[peer_port]["fec"] = "none"
+            elif choice.get("retained") and row.get("fec"):
+                peer_rows[peer_port]["fec"] = row["fec"]
+            elif current.get("fec"):
+                peer_rows[peer_port]["fec"] = current["fec"]
+        return {
+            "name": peer_name, "cage": peer_cage, "mode": candidate["mode"],
+            "ports": peer_rows, "baseline": copy.deepcopy(baseline), "device_conn": links,
+        }
+    return None
+
+
+def _fanout_baseline_ports(fanout, baseline, manage_adv_speeds=False):
+    ports = copy.deepcopy(baseline["ports"])
+    for name, row in ports.items():
+        for reference in (fanout["base_ports"], fanout.get("current_ports", {})):
+            defaults = reference.get(name, {})
+            if all(str(defaults.get(key)) == str(row[key]) for key in ("lanes", "speed")):
+                for key in ("mtu", "tpid", "fec", "autoneg", "adv_speeds", "link_training", "pfc_asym", "admin_status"):
+                    if key in defaults:
+                        row[key] = copy.deepcopy(defaults[key])
+        link = fanout["connections"][name]
+        if link.get("autoneg"):
+            row["autoneg"] = link["autoneg"]
+        if link.get("linktraining"):
+            row["link_training"] = link["linktraining"]
+        if link.get("fec_disable") in (True, "true", "True"):
+            row["fec"] = "none"
+        if manage_adv_speeds and row.get("autoneg") == "on":
+            # Explicitly restore unrestricted AN when the original had no speed restriction.
+            row.setdefault("adv_speeds", "all")
+        policy = fanout.get("port_vlans", {}).get(name, {})
+        row.setdefault("admin_status", "up" if policy.get("vlanids") else "down")
+    return ports
+
+
+def _fanout_baseline_neighbors(fanout, ports, dut_name):
+    source = fanout.get("baseline_device_neighbors", fanout.get("device_neighbors", {}))
+    if not isinstance(source, dict):
+        raise ValueError("Invalid native fanout neighbor metadata")
+    result = {}
+    for name, row in source.items():
+        if name not in ports:
+            continue
+        link = fanout["connections"].get(name, {})
+        if (not isinstance(row, dict) or row.get("name") != dut_name
+                or row.get("port") != link.get("peerport") or link.get("peerdevice") != dut_name):
+            raise ValueError("Configured fanout neighbor differs from owned physical wiring: " + name)
+        result[name] = copy.deepcopy(row)
+    return result
+
+
+def remap_cable_lengths(current, expected, cables):
+    """Keep lane-local cable annotations; merged lanes use their longest existing cable."""
+    result = {}
+    for group, lengths in cables.items():
+        mapped = {}
+        for name, row in expected.items():
+            parents = {port for port, current_row in current.items() if _lanes(row) & _lanes(current_row)}
+            values = [lengths[port] for port in parents if port in lengths]
+            if not values:
+                continue
+            if len(values) != len(parents) or any(
+                    not isinstance(value, str) or not value.endswith("m") or not value[:-1].isdigit()
+                    for value in values):
+                raise ValueError("Incomplete or invalid native fanout cable annotations in " + group)
+            mapped[name] = max(values, key=lambda value: (int(value[:-1]), value))
+        if mapped:
+            result[group] = mapped
+    return result
+
+
+def preserve_fanout_baseline(peers, previous):
+    """Retain original native PHY defaults only within a freshly validated graph scope."""
+    if not previous:
+        return peers
+    if set(previous) != set(peers):
+        raise ValueError("Previous Generic fanouts no longer match the current connection graph")
+    for name, peer in peers.items():
+        baseline = peer.get("baseline", peer)
+        old = previous[name].get("baseline", {})
+        if (previous[name].get("hwsku") != peer["hwsku"] or old.get("cages") != baseline["cages"]
+                or _port_signature(old.get("ports", {})) != _port_signature(baseline["ports"])):
+            raise ValueError("Previous Generic fanout baseline no longer matches native wiring for " + name)
+        for port, row in baseline["ports"].items():
+            for key in ("mtu", "tpid", "fec", "autoneg", "adv_speeds", "link_training", "pfc_asym", "admin_status"):
+                if key in old["ports"][port]:
+                    if key in ("autoneg", "link_training") and key in row:
+                        continue
+                    row[key] = copy.deepcopy(old["ports"][port][key])
+        if "cable_lengths" in old:
+            baseline["cable_lengths"] = copy.deepcopy(old["cable_lengths"])
+    return peers
+
+
+def generate_fanout_baseline(cages, base_ports, connections, fanouts, dut_name):
+    """Resolve original peer layouts from the unmodified physical connection graph."""
+    if not dut_name:
+        raise ValueError("DUT name is required for physical fanout ownership")
+    data_cages = _data_cages(cages)
+    peers = {}
+    for cage, choices in cages.items():
+        name, peer_cage, _, baseline, _, _ = _fanout_wiring(
+            cage, choices, base_ports, connections, fanouts, dut_name)
+        peer = peers.setdefault(name, {
+            "hwsku": fanouts[name]["hwsku"], "dut_name": dut_name, "cages": {}, "ports": {},
+            "port_vlans": {}, "device_neighbors": {},
+        })
+        if peer_cage in peer["cages"]:
+            raise ValueError("Multiple DUT cages share fanout cage " + peer_cage)
+        peer["cages"][peer_cage] = baseline["mode"]
+        peer["ports"].update(_fanout_baseline_ports(fanouts[name], baseline, cage in data_cages))
+        peer["port_vlans"].update({
+            port: copy.deepcopy(fanouts[name].get("port_vlans", {}).get(port, {}))
+            for port in baseline["ports"]
+        })
+        peer["device_neighbors"].update(_fanout_baseline_neighbors(fanouts[name], baseline["ports"], dut_name))
+    for name, peer in peers.items():
+        if "cable_lengths" in fanouts[name]:
+            peer["cable_lengths"] = remap_cable_lengths(
+                fanouts[name].get("current_ports", fanouts[name]["base_ports"]),
+                peer["ports"], fanouts[name]["cable_lengths"])
+    return peers
 
 
 def select_modes(cages, cables, connections, base_ports, vlans, min_subports=0, max_nodes=100000,
-                 current_ports=None):
+                 current_ports=None, fanouts=None, dut_name=None):
     """Cover configured data-port modes independently of compatible PTF links.
 
     Single-lane auxiliary cages retain their current mode. On an entirely
@@ -77,16 +336,22 @@ def select_modes(cages, cables, connections, base_ports, vlans, min_subports=0, 
     """
     if min_subports < 0:
         raise ValueError("min_subports must not be negative")
+    if fanouts is not None and not dut_name:
+        raise ValueError("DUT name is required for physical fanout ownership")
     base_indices = {name: index for index, name in enumerate(sorted(base_ports, key=natural_key))}
     data_cages = _data_cages(cages)
     retained_ports = base_ports if current_ports is None else current_ports
     required = Counter()
     options = {}
     for cage, choices in cages.items():
+        wiring = (_fanout_wiring(cage, choices, base_ports, connections, fanouts, dut_name)
+                  if fanouts is not None else None)
         if cage not in data_cages:
             choices = [choice for choice in choices if _matches_ports(choice, retained_ports)]
             if not choices:
                 raise ValueError("Cannot preserve the running port configuration for auxiliary cage " + cage)
+            choices = [dict(choice, retained=True, ports={
+                name: copy.deepcopy(retained_ports[name]) for name in choice["ports"]}) for choice in choices]
         options[cage] = []
         for choice in choices:
             counts = Counter(int(row["speed"]) for row in choice["ports"].values())
@@ -96,8 +361,15 @@ def select_modes(cages, cables, connections, base_ports, vlans, min_subports=0, 
                         raise ValueError("No buffer lookup for advertised speed {}".format(speed))
                     demand = (choice["mode"], speed)
                     required[demand] = max(required[demand], count, len(cables[speed]), min_subports)
+            if wiring:
+                paired = _pair_fanout_choice(choice, wiring, connections, fanouts)
+                if paired is None:
+                    continue
+                choice = dict(choice, fanout=paired)
             contribution = Counter((choice["mode"], int(row["speed"])) for row in choice["ports"].values())
             options[cage].append((choice, contribution))
+        if not options[cage]:
+            raise ValueError("No compatible fanout breakout for DUT cage " + cage)
 
     def preference(choice):
         connected = sum(_connected(name, row, connections, base_ports, base_indices, vlans)
@@ -143,9 +415,8 @@ def select_modes(cages, cables, connections, base_ports, vlans, min_subports=0, 
 
         selected[cage] = min(choices, key=lambda option: preference(option[0]))[0]
         if cage not in data_cages:
-            selected[cage] = {"mode": selected[cage]["mode"],
-                              "ports": {name: copy.deepcopy(retained_ports[name])
-                                        for name in selected[cage]["ports"]}}
+            selected[cage] = dict(
+                selected[cage], ports={name: copy.deepcopy(retained_ports[name]) for name in selected[cage]["ports"]})
     return selected
 
 
@@ -162,12 +433,18 @@ def render_port_config(ports):
     return "\n".join(lines) + "\n"
 
 
-def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_subports=0, current_ports=None):
+def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_subports=0, current_ports=None,
+                         fanouts=None, dut_name=None):
     """Return ordinary PORT/CABLE_LENGTH/BREAKOUT_CFG data and PTF VLAN indices."""
     cables = read_lookup(lookup)
     vlans = {int(index): vlan for index, vlan in vlan_map.items()}
     base_indices = {name: index for index, name in enumerate(sorted(base_ports, key=natural_key))}
-    selected = select_modes(cages, cables, connections, base_ports, vlans, min_subports, current_ports=current_ports)
+    selected = select_modes(cages, cables, connections, base_ports, vlans, min_subports,
+                            current_ports=current_ports, fanouts=fanouts, dut_name=dut_name)
+    effective_connections = {
+        name: link for choice in selected.values()
+        for name, link in choice.get("fanout", {}).get("device_conn", {}).items()
+    } if fanouts is not None else connections
     data_cages = _data_cages(cages)
     service_ports = {name for cage, choice in selected.items() if cage not in data_cages for name in choice["ports"]}
     ports = {}
@@ -181,11 +458,20 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
 
     port_vlans = {}
     by_mode_speed = defaultdict(list)
-    for index, name in enumerate(sorted(ports, key=natural_key)):
+    port_names = sorted(ports, key=natural_key)
+    for index, name in enumerate(port_names):
         row = ports[name]
-        connected = _connected(name, row, connections, base_ports, base_indices, vlans)
+        connected = _connected(name, row, effective_connections, base_ports, base_indices, vlans)
+        if fanouts is not None:
+            link = effective_connections[name]
+            if link.get("autoneg") and name not in service_ports:
+                row["autoneg"] = link["autoneg"]
+            if link.get("linktraining") and name not in service_ports:
+                row["link_training"] = link["linktraining"]
         if name not in service_ports:
-            row["admin_status"] = "up" if connected else "down"
+            row["admin_status"] = "up"
+            if row.get("autoneg") == "on":
+                row["adv_speeds"] = str(row["speed"])
         if connected:
             port_vlans[index] = vlans[base_indices[name]]
         by_mode_speed[(port_modes[name], int(row["speed"]))].append((not connected, name))
@@ -196,13 +482,69 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
         for index, (_, name) in enumerate(sorted(names, key=lambda item: (item[0], natural_key(item[1])))):
             lengths[name] = cables[speed][index % len(cables[speed])]
 
-    return {
+    mapped_data = [index for index in port_vlans if port_names[index] not in service_ports]
+    routed_indices = mapped_data[-min(2, len(mapped_data) - 1):] if len(mapped_data) > 1 else []
+    interfaces = {}
+    for index, port_index in enumerate(routed_indices):
+        name = port_names[port_index]
+        interfaces[name] = {}
+        interfaces[name + "|198.18.0.{}/31".format(index * 2)] = {}
+        interfaces[name + "|fc00:0:1::{:x}/126".format(index * 4 + 1)] = {}
+
+    result = {
         "config": {
             "PORT": ports,
             "CABLE_LENGTH": {"AZURE": lengths},
             "BREAKOUT_CFG": {cage: {"brkout_mode": choice["mode"]} for cage, choice in selected.items()},
+            "INTERFACE": interfaces,
         },
         "port_config_ini": render_port_config(ports),
         "port_vlan_map": port_vlans,
+        "physical_ports": [
+            name for name in port_names if _physical_port(name, ports[name], effective_connections, base_ports)],
         "service_ports": sorted(service_ports, key=natural_key),
+        "routed_port_indices": routed_indices,
     }
+    if fanouts is not None:
+        peers = {}
+        for choice in selected.values():
+            pair = choice["fanout"]
+            peer = peers.setdefault(pair["name"], {
+                "hwsku": fanouts[pair["name"]]["hwsku"], "dut_name": dut_name,
+                "cages": {}, "ports": {}, "port_vlans": {}, "device_neighbors": {},
+                "baseline": {"cages": {}, "ports": {}, "port_vlans": {}, "device_neighbors": {}},
+            })
+            if pair["cage"] in peer["cages"]:
+                raise ValueError("Multiple DUT cages share fanout cage " + pair["cage"])
+            peer["cages"][pair["cage"]] = pair["mode"]
+            peer["ports"].update(pair["ports"])
+            baseline = peer["baseline"]
+            baseline["cages"][pair["cage"]] = pair["baseline"]["mode"]
+            baseline["ports"].update(_fanout_baseline_ports(
+                fanouts[pair["name"]], pair["baseline"], not choice.get("retained")))
+            neighbors = _fanout_baseline_neighbors(fanouts[pair["name"]], pair["baseline"]["ports"], dut_name)
+            baseline["device_neighbors"].update(neighbors)
+            if neighbors:
+                samples = [{key: value for key, value in row.items() if key not in ("name", "port")}
+                           for row in neighbors.values()]
+                if any(sample != samples[0] for sample in samples[1:]):
+                    raise ValueError("Cannot safely expand nonuniform native fanout neighbor metadata")
+                for name, link in pair["device_conn"].items():
+                    peer["device_neighbors"][link["peerport"]] = dict(samples[0], name=dut_name, port=name)
+            for name, row in pair["baseline"]["ports"].items():
+                policy = fanouts[pair["name"]].get("port_vlans", {}).get(name, {})
+                baseline["port_vlans"][name] = copy.deepcopy(policy)
+            for name, link in pair["device_conn"].items():
+                index = port_names.index(name)
+                peer["port_vlans"][link["peerport"]] = {
+                    "mode": "Access", "vlanids": str(port_vlans[index]) if index in port_vlans else "",
+                }
+        for name, peer in peers.items():
+            if "cable_lengths" not in fanouts[name]:
+                continue
+            current = fanouts[name].get("current_ports", fanouts[name]["base_ports"])
+            cables = fanouts[name]["cable_lengths"]
+            peer["cable_lengths"] = remap_cable_lengths(current, peer["ports"], cables)
+            peer["baseline"]["cable_lengths"] = remap_cable_lengths(current, peer["baseline"]["ports"], cables)
+        result.update(dut_name=dut_name, device_conn=effective_connections, fanout_config=peers)
+    return result

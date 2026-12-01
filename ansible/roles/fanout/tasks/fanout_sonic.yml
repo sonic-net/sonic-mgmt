@@ -5,17 +5,8 @@
   delegate_to: localhost
   ignore_errors: true
 
-- name: set login to tacacs if tacacs is defined
-  set_fact: ansible_ssh_user={{ fanout_tacacs_sonic_user }} ansible_ssh_pass={{ fanout_tacacs_sonic_password }}
-  when: >
-    fanout_tacacs_user is not defined and fanout_tacacs_user is not defined and
-    fanout_tacacs_sonic_user is defined and fanout_tacacs_sonic_password is defined
-
-- name: prepare fanout switch admin login info
-  set_fact: ansible_ssh_user={{ fanout_sonic_user }} ansible_ssh_pass={{ fanout_sonic_password }}
-  when: >
-    fanout_tacacs_user is not defined and fanout_tacacs_user is not defined and
-    fanout_tacacs_sonic_user is not defined and fanout_tacacs_sonic_password is not defined
+- name: Prepare native SONiC fanout login
+  include_tasks: sonic/login.yml
 
 - name: retrieve SONiC version
   shell: cat /etc/sonic/sonic_version.yml | grep ":"
@@ -113,14 +104,14 @@
       when: "dry_run is not defined"
   when: is_cisco_env
 
-- name: deploy SONiC fanout with image version 202511
+- name: deploy SONiC fanout with image version 202511 or 202605
   block:
-    - name: deploy SONiC fanout not incremental and not dry_run with 202511 images
+    - name: deploy SONiC fanout not incremental and not dry_run with 202511 or 202605 images
       include_tasks:
         sonic/fanout_sonic_202511.yml
       when: dry_run is not defined and incremental is not defined
   when: >
-    '202511' in fanout_sonic_version['build_version']  and
+    ('202511' in fanout_sonic_version['build_version'] or '202605' in fanout_sonic_version['build_version']) and
     not is_cisco_env
 
 - name: provision console switch on SONiC console fanout (from serial links)

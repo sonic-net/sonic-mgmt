@@ -731,9 +731,21 @@ def get_tbinfo(request):
         raise ValueError("testbed and testbed_file are required!")
 
     testbedinfo = cache.read(tbname, 'tbinfo')
-    if testbedinfo is cache.NOTEXIST:
+    cached_generic = testbedinfo is not cache.NOTEXIST and \
+        testbedinfo.testbed_topo.get(tbname, {}).get("topo", {}).get("type") == "generic"
+    if testbedinfo is cache.NOTEXIST or cached_generic:
         testbedinfo = TestbedInfo(tbfile)
-        cache.write(tbname, 'tbinfo', testbedinfo)
+        selected = testbedinfo.testbed_topo.get(tbname, {})
+        if selected.get("topo", {}).get("type") == "generic":
+            generated = os.path.join(os.path.dirname(testbedinfo.testbed_filename),
+                                     testbedinfo.TOPOLOGY_FILEPATH, "topo_generic_{}.yml".format(tbname))
+            properties = selected["topo"]["properties"]["topology"]
+            if not os.path.isfile(generated) or not properties.get("host_interfaces") \
+                    or not properties.get("DUT", {}).get("port_config", {}).get("config", {}).get("PORT"):
+                raise ValueError("Generic topology {} is not prepared; run add-topo first ({})".format(
+                    tbname, generated))
+        else:
+            cache.write(tbname, 'tbinfo', testbedinfo)
 
     return tbname, testbedinfo.testbed_topo.get(tbname, {})
 

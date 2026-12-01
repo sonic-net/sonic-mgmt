@@ -394,6 +394,10 @@
     include_tasks: ptf_change_mac.yml
     when: topo != 'fullmesh' and not (ptf_use_docker_network | default(false))
 
+  - name: Initialize Generic PTF packet agent for mapped interfaces
+    include_tasks: configure_generic_ptf_agent.yml
+    when: topo == 'generic'
+
   # ptf container may reuse the same ip address with a new random mac address
   # for ptf container's mgmt network interface, so we need to send gratuitous
   # ARP to announce PTF container MAC to network

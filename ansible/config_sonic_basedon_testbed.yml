@@ -280,6 +280,85 @@
       neighbor_eosvm_mgmt: {}
     when: topo == 'generic' and init_cfg_profile is not defined
 
+  - name: Inspect native Generic state before standard deployment
+    port_alias:
+      hwsku: "{{ hwsku }}"
+      inspect_config: true
+      dut_name: "{{ inventory_hostname }}"
+    become: true
+    when:
+      - deploy | default(false) | bool
+      - init_cfg_profile is not defined
+      - num_asics | int == 1
+      - not (is_bmc_topo | bool)
+
+  - name: Synchronize Generic or previously Generic fanouts in standard deploy-mg
+    block:
+      - name: Collect current native peer capabilities and complete wiring
+        include_role:
+          name: fanout
+          tasks_from: port_layout_facts
+        vars:
+          port_layout_dut: "{{ inventory_hostname }}"
+
+      - name: Revalidate the Generic layout against actual fanout capabilities
+        port_alias:
+          hwsku: "{{ hwsku }}"
+          generate_config: true
+          device_conn: "{{ fanout_layout_graph.ansible_facts.device_conn[inventory_hostname] }}"
+          vlan_map: "{{ device_vlan_map_list[inventory_hostname] }}"
+          min_subports: "{{ generic_min_subports | default(0) }}"
+          fanout_facts: "{{ fanout_port_config_facts }}"
+          fanout_baseline: >-
+            {{ generic_port_config_state.config.fanout_config |
+               default(vm_topo_config.DUT.port_config.fanout_config | default(omit, true), true) }}
+          dut_name: "{{ inventory_hostname }}"
+        become: true
+        when: topo == 'generic'
+
+      - name: Require the standard PTF binding to match the paired Generic layout
+        assert:
+          that:
+            - port_config.port_config_ini == vm_topo_config.DUT.port_config.port_config_ini
+            - port_config.port_vlan_map == vm_topo_config.DUT.port_config.port_vlan_map
+          fail_msg: "Generic layout/PTF mapping changed; run add-topo with this source before deploy-mg"
+        when: topo == 'generic'
+
+      - name: Keep the standard Generic port configuration path
+        set_fact:
+          port_config_file: /etc/sonic/port_config_generic.ini
+        when: topo == 'generic'
+
+      - name: Record the validated paired layout before fanout application
+        copy:
+          content: "{{ port_config | combine({'deployment': 'pending'}) | to_nice_json }}"
+          dest: /etc/sonic/port_config_generic.json
+          mode: "0600"
+        become: true
+        when: topo == 'generic'
+
+      - name: Calculate original native peer layouts for ordinary restoration
+        port_alias:
+          hwsku: "{{ hwsku }}"
+          restore_fanout: true
+          device_conn: "{{ fanout_layout_graph.ansible_facts.device_conn[inventory_hostname] }}"
+          fanout_facts: "{{ fanout_port_config_facts }}"
+          fanout_baseline: "{{ generic_port_config_state.config.fanout_config | default(omit, true) }}"
+          dut_name: "{{ inventory_hostname }}"
+        become: true
+        when: topo != 'generic'
+
+      - name: Apply Generic targets or restore original peer layouts without a switch reload
+        include_role:
+          name: fanout
+          tasks_from: port_layout_apply
+        vars:
+          fanout_layout: "{{ port_config.fanout_config if topo == 'generic' else fanout_restore_config }}"
+    when:
+      - deploy | default(false) | bool
+      - init_cfg_profile is not defined
+      - topo == 'generic' or generic_port_config_state.needs_restore | default(false)
+
   - name: Install generated Generic port configuration
     copy:
       content: "{{ port_config.port_config_ini }}"
@@ -316,9 +395,8 @@
     set_fact:
       generic_minigraph_device_conn: >-
         {{ device_conn | combine({inventory_hostname:
-          device_conn[inventory_hostname] | dict2items |
-          selectattr('key', 'in', port_config.port_vlan_map | map('int') |
-            map('extract', port_alias) | map('extract', port_alias_map) | list) |
+          (port_config.device_conn | default(device_conn[inventory_hostname])) | dict2items |
+          selectattr('key', 'in', port_config.physical_ports) |
           items2dict}) }}
     when: topo == 'generic' and init_cfg_profile is not defined
 
@@ -649,12 +727,12 @@
           state: restarted
           daemon_reload: yes
           name: docker
-        when: docker_proxy_config.changed
+        when: topo != 'generic' or docker_proxy_config.changed
 
       - name: Wait 60s for docker containers to restart
         pause:
           seconds: 60
-        when: docker_proxy_config.changed
+        when: topo != 'generic' or docker_proxy_config.changed
     become: true
     when: proxy_env is defined and deploy is defined and deploy|bool == true
 
@@ -731,11 +809,17 @@
 
       - debug: msg="tacacs_servers {{ tacacs_servers }}"
 
+      - name: saved original minigraph file in SONiC DUT(ignore errors when file does not exist)
+        command: mv /etc/sonic/minigraph.xml /etc/sonic/minigraph.xml.orig
+        become: true
+        ignore_errors: true
+        when: init_cfg_profile is not defined and topo != 'generic'
+
       - name: create new minigraph file for SONiC device
         template:
           src: templates/minigraph_template.j2
           dest: /etc/sonic/minigraph.xml
-          backup: true
+          backup: "{{ topo == 'generic' }}"
         register: minigraph_render
         become: true
         when: init_cfg_profile is not defined
@@ -747,7 +831,14 @@
           dest: /etc/sonic/minigraph.xml.orig
           mode: preserve
         become: true
-        when: init_cfg_profile is not defined and minigraph_render.backup_file is defined
+        when: topo == 'generic' and init_cfg_profile is not defined and minigraph_render.backup_file is defined
+
+      - name: Remove the preserved Generic minigraph timestamped backup
+        file:
+          path: "{{ minigraph_render.backup_file }}"
+          state: absent
+        become: true
+        when: topo == 'generic' and init_cfg_profile is not defined and minigraph_render.backup_file is defined
 
       - block:
         - name: Load variables from vars/init_cfg_profiles.yml
@@ -1138,6 +1229,21 @@
         delay: 10
         become: true
         when: topo == 'generic' and init_cfg_profile is not defined and use_ipv6_mgmt | default(false) | bool
+
+      - name: Finalize Generic PG allocation using native port headroom limits
+        generate_golden_config_db:
+          topo_name: "{{ topo }}"
+          hwsku: "{{ hwsku }}"
+          port_config: "{{ port_config.config }}"
+          port_config_file: /etc/sonic/port_config_generic.ini
+          service_ports: "{{ port_config.service_ports }}"
+          finalize_generic_buffers: true
+        become: true
+        register: generic_lossless_finalization
+        until: generic_lossless_finalization is succeeded
+        retries: 20
+        delay: 3
+        when: topo == 'generic' and init_cfg_profile is not defined
 
       - name: Read loaded Generic default PFC watchdog policy
         command:
@@ -1536,6 +1642,31 @@
         become: true
         shell: config save -y
         when: save is defined and save|bool == true
+
+      - name: Publish active Generic layout after the native reload and save
+        copy:
+          content: "{{ port_config | combine({'deployment': 'active'}) | to_nice_json }}"
+          dest: /etc/sonic/port_config_generic.json
+          mode: "0600"
+        become: true
+        when:
+          - topo == 'generic'
+          - init_cfg_profile is not defined
+          - save | default(false) | bool
+
+      - name: Remove Generic layout inputs only after successful ordinary restoration
+        file:
+          path: "{{ item }}"
+          state: absent
+        loop:
+          - /etc/sonic/port_config_generic.json
+          - /etc/sonic/port_config_generic.ini
+        become: true
+        when:
+          - topo != 'generic'
+          - init_cfg_profile is not defined
+          - generic_port_config_state.needs_restore | default(false)
+          - save | default(false) | bool
 
       - name: remove running golden config file if exists
         become: True

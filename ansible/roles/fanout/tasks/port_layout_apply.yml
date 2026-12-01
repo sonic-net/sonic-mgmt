@@ -1,0 +1,7 @@
+- name: Apply paired native fanout layouts
+  include_tasks: port_layout_peer.yml
+  vars:
+    fanout_layout_operation: apply
+  loop: "{{ fanout_layout.keys() | sort | list }}"
+  loop_control:
+    loop_var: fanout_layout_peer

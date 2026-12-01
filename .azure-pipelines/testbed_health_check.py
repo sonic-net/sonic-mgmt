@@ -98,6 +98,8 @@ class TestbedHealthChecker:
         self.duts_basic_facts = None
         self.is_multi_asic = False
         self.is_chassis = False
+        self.generic_layouts = {}
+        self.fanout_hosts = {}
 
         self.inventory = inventory
         self.testbed_name = testbed_name
@@ -315,6 +317,22 @@ class TestbedHealthChecker:
             peer_devices = [dut_device_conn[port]["peerdevice"] for port in dut_device_conn]
             peer_devices = list(set(peer_devices))
 
+            is_supervisor = (self.is_chassis and self.duts_basic_facts[
+                sonichost.hostname]["ansible_facts"]["dut_basic_facts"]["is_supervisor"])
+            if (is_reachable and not self.is_multi_asic and not is_supervisor
+                    and not (self.is_snappi_testbed or self.is_bmc_testbed or self.is_ocs_testbed)):
+                hwsku = self.duts_basic_facts[sonichost.hostname]["ansible_facts"]["dut_basic_facts"]["hwsku"]
+                layout_state = sonichost.port_alias(
+                    hwsku=hwsku, inspect_config=True, dut_name=sonichost.hostname,
+                    module_attrs={"become": True, "async": DUT_BASIC_FACTS_TIMEOUT_SECONDS,
+                                  "poll": ANSIBLE_POLL_INTERVAL_SECONDS},
+                )["ansible_facts"]["generic_port_config_state"]
+                if layout_state["config"] or layout_state["legacy"]:
+                    self.generic_layouts[sonichost.hostname] = layout_state
+                    if (layout_state["config"]
+                            and set(layout_state["config"].get("fanout_config", {})) != set(peer_devices)):
+                        raise HostInitFailed("Generic fanout expectations differ from current physical wiring")
+
             for fanout_hostname in peer_devices:
                 # Check fanouthost reachability
 
@@ -330,17 +348,23 @@ class TestbedHealthChecker:
                 is_sonic = self.localhost.get_host_vars(fanout_hostname).get("os", "eos") == "sonic"
 
                 if is_sonic:
-                    # Use fanouthost to read the variables.
-                    fanout_sonic_user = fanouthost.get_host_visible_var(fanouthost.hostname, "fanout_sonic_user")
-                    fanout_sonic_password = fanouthost.get_host_visible_var(fanouthost.hostname,
-                                                                            "fanout_sonic_password")
-                    fanouthost.vm.extra_vars.update(
-                        {"ansible_ssh_user": fanout_sonic_user, "ansible_ssh_password": fanout_sonic_password})
+                    for prefix in ("fanout_tacacs", "fanout_tacacs_sonic", "fanout_sonic"):
+                        user = fanouthost.get_host_visible_var(fanouthost.hostname, prefix + "_user")
+                        if user is not None:
+                            password = fanouthost.get_host_visible_var(fanouthost.hostname, prefix + "_password")
+                            if password is None:
+                                raise HostInitFailed("Incomplete native fanout credentials for " + fanout_hostname)
+                            fanouthost.vm.extra_vars.update(
+                                {"ansible_ssh_user": user, "ansible_ssh_password": password})
+                            break
+                    else:
+                        raise HostInitFailed("Missing native fanout credentials for " + fanout_hostname)
                 else:
                     fanouthost.vm.extra_vars.pop("ansible_ssh_user", None)
                     fanouthost.vm.extra_vars.pop("ansible_ssh_password", None)
 
                 is_reachable, result = fanouthost.reachable()
+                self.fanout_hosts[fanout_hostname] = fanouthost
 
                 logger.info(result)
 
@@ -545,6 +569,8 @@ class TestbedHealthChecker:
 
             # Check BGP session state for each neighbor
             neigh_not_ok = []
+            if hostname in self.generic_layouts and not self.is_multi_asic and bgp_facts.get("bgp_neighbors"):
+                neigh_not_ok.append("Generic has undeclared BGP neighbors")
             if self.is_multi_asic:
                 for instance_id, facts in bgp_facts.items():
                     find_unexpected_bgp_neighbors(facts, state, neigh_not_ok)
@@ -568,6 +594,36 @@ class TestbedHealthChecker:
 
         if failed:
             raise TestbedUnhealthy(self.check_result.errmsg)
+
+    def check_generic_port_layout(self, sonichost):
+        """Check declared Generic ports and paired fanouts, including missing/admin-down ports."""
+        state = self.generic_layouts[sonichost.hostname]
+        if state["legacy"]:
+            return {"health_errors": ["Legacy Generic lacks paired expectations; run add-topo and deploy-mg"]}
+        layout = state["config"]
+        errors = []
+        if layout.get("deployment") != "active":
+            errors.append("Generic paired deployment has not completed")
+        dut_layout = {
+            "hwsku": layout["hwsku"],
+            "cages": {cage: value["brkout_mode"] for cage, value in layout["config"]["BREAKOUT_CFG"].items()},
+            "ports": layout["config"]["PORT"],
+            "interfaces": layout["config"].get("INTERFACE", {}),
+        }
+        attributes = {"become": True, "async": DUT_BASIC_FACTS_TIMEOUT_SECONDS,
+                      "poll": ANSIBLE_POLL_INTERVAL_SECONDS}
+        result = sonichost.fanout_port_config(layout=dut_layout, action="check", module_attrs=attributes)
+        errors.extend("DUT: " + error for error in result["health_errors"])
+        peers = {}
+        for name, expected in layout["fanout_config"].items():
+            if name not in self.fanout_hosts:
+                errors.append("Missing declared fanout " + name)
+                continue
+            checked = self.fanout_hosts[name].fanout_port_config(
+                layout=expected, action="check", module_attrs=attributes)
+            peers[name] = checked
+            errors.extend(name + ": " + error for error in checked["health_errors"])
+        return {"dut": result, "fanouts": peers, "health_errors": errors}
 
     def check_interface_status_of_up_ports(self):
         """
@@ -651,7 +707,17 @@ class TestbedHealthChecker:
                 cfg_facts = sonichost.config_facts(host=hostname, source='running')['ansible_facts']
                 ports = list(cfg_facts.get('PORT', {}).items())
 
-                up_ports = [p for p, v in ports if v.get('admin_status', None) == 'up']
+                if hostname in self.generic_layouts:
+                    checked = self.check_generic_port_layout(sonichost)
+                    self.check_result.data.setdefault("generic_port_layouts", {})[hostname] = checked
+                    if checked["health_errors"]:
+                        failed = True
+                        self.check_result.errmsg.extend(checked["health_errors"])
+                    expected = self.generic_layouts[hostname]["config"]
+                    expected_ports = expected["config"]["PORT"] if expected else dict(ports)
+                    up_ports = [p for p, value in expected_ports.items() if value.get("admin_status") == "up"]
+                else:
+                    up_ports = [p for p, v in ports if v.get('admin_status', None) == 'up']
                 logger.info('up_ports: {}'.format(up_ports))
                 interface_facts = sonichost.interface_facts(up_ports=up_ports)['ansible_facts']
                 interface_facts_on_hosts[hostname] = interface_facts

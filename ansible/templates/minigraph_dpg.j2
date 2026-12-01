@@ -203,6 +203,18 @@
       </VlanInterfaces>
       <IPInterfaces>
 {% if (card_type is not defined or card_type != 'supervisor') and (vm_topo_config['topo_type'] != 'wan') %}
+{% if topo == 'generic' %}
+{% for interface in port_config.config.INTERFACE %}
+{% if '|' in interface %}
+{% set name, prefix = interface.split('|', 1) %}
+        <IPInterface>
+          <Name i:nil="true"/>
+          <AttachTo>{{ port_name_map[name] if hwsku_has_alias_name_collision else name }}</AttachTo>
+          <Prefix>{{ prefix }}</Prefix>
+        </IPInterface>
+{% endif %}
+{% endfor %}
+{% endif %}
 {% for index in range(vms_number) %}
 {% if vm_topo_config['vm'][vms[index]]['ip_intf'][dut_index|int] is not none %}
 {% for intf_index in range(vm_topo_config['vm'][vms[index]]['ip_intf'][dut_index|int]|length) %}

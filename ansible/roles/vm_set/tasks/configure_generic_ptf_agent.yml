@@ -1,0 +1,53 @@
+---
+- name: Require mapped interfaces for the Generic PTF packet agent
+  assert:
+    that:
+      - topology.host_interfaces | length > 0
+    fail_msg: "Generic PTF packet agent requires mapped data interfaces"
+
+- name: Add the Generic PTF management host
+  add_host:
+    name: "{{ ptf_ip.split('/')[0] }}"
+    groups:
+      - ptf
+
+- name: Configure the Generic PTF packet agent using the native pytest template
+  template:
+    src: "{{ playbook_dir }}/../tests/common/plugins/ptfadapter/templates/ptf_nn_agent.conf.ptf.j2"
+    dest: /etc/supervisor/conf.d/ptf_nn_agent.conf
+    mode: "0644"
+  vars:
+    device_num: 0
+    ptf_nn_port: 10900
+    ifaces_map: >-
+      {{ dict(topology.host_interfaces | map('int') |
+              zip(topology.host_interfaces | map('string') | map('regex_replace', '^', 'eth'))) }}
+  delegate_to: "{{ ptf_ip.split('/')[0] }}"
+  register: generic_ptf_agent_config
+
+- name: Reread Generic PTF packet agent configuration
+  command:
+    argv:
+      - supervisorctl
+      - reread
+  delegate_to: "{{ ptf_ip.split('/')[0] }}"
+  changed_when: false
+  when: generic_ptf_agent_config.changed
+
+- name: Update only the Generic PTF packet agent
+  command:
+    argv:
+      - supervisorctl
+      - update
+      - ptf_nn_agent
+  delegate_to: "{{ ptf_ip.split('/')[0] }}"
+  when: generic_ptf_agent_config.changed
+
+- name: Wait for the mapped Generic PTF packet agent to listen
+  wait_for:
+    host: "{{ ptf_ip.split('/')[0] }}"
+    port: 10900
+    state: started
+    timeout: 60
+  delegate_to: localhost
+  become: false

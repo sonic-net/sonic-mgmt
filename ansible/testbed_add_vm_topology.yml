@@ -131,6 +131,27 @@
 
   - name: Generate DUT ports and PTF mapping for Generic topology
     block:
+    - name: Require one DUT for paired Generic configuration
+      assert:
+        that: duts_name.split(',') | length == 1
+        fail_msg: "Generic paired breakout currently requires a single DUT"
+
+    - name: Collect native fanout capabilities through the existing fanout role
+      include_role:
+        name: fanout
+        tasks_from: port_layout_facts
+      vars:
+        port_layout_dut: "{{ duts_name }}"
+
+    - name: Read previous paired layout for native baseline preservation
+      port_alias:
+        hwsku: "{{ hostvars[duts_name].hwsku }}"
+        inspect_config: true
+        dut_name: "{{ duts_name }}"
+      delegate_to: "{{ duts_name }}"
+      become: true
+      register: previous_generic_layout
+
     - name: Calculate canonical port configuration using existing lab connections
       port_alias:
         hwsku: "{{ hostvars[duts_name].hwsku }}"
@@ -138,7 +159,17 @@
         device_conn: "{{ device_conn[duts_name] }}"
         vlan_map: "{{ device_vlan_map_list[duts_name] }}"
         min_subports: "{{ generic_min_subports | default(0) }}"
+        fanout_facts: "{{ fanout_port_config_facts }}"
+        fanout_baseline: >-
+          {{ previous_generic_layout.ansible_facts.generic_port_config_state.config.fanout_config |
+             default(omit, true) }}
+        dut_name: "{{ duts_name }}"
       delegate_to: "{{ duts_name }}"
+
+    - name: Require mapped data ports for Generic routed and VLAN interfaces
+      assert:
+        that: port_config.routed_port_indices | length > 0
+        fail_msg: "Generic needs at least two compatible PTF data ports for routed upstream and VLAN downlink"
 
     - name: Use calculated PTF interfaces in the standard vm_set role
       vars:
@@ -149,17 +180,34 @@
             'host_interfaces': port_indices,
             'DUT': {
               'port_config': port_config,
-              'vlan_configs': {'one_vlan_a': {'Vlan1000': {'intfs': port_indices}}}
+              'vlan_configs': {'one_vlan_a': {'Vlan1000': {
+                'intfs': port_indices | difference(port_config.routed_port_indices)}}}
             }}, recursive=True) }}
         device_vlan_map_list: "{{ device_vlan_map_list | combine({duts_name: port_config.port_vlan_map}) }}"
 
     - name: Save generated topology for deploy-mg and pytest
       copy:
-        content: "{{ {'topology': topology, 'configuration_properties': configuration_properties} | to_nice_yaml }}"
+        # JSON is valid YAML and preserves strings wrapped as unsafe Ansible facts.
+        content: "{{ {'topology': topology, 'configuration_properties': configuration_properties} | to_nice_json }}"
         dest: "{{ playbook_dir }}/vars/topo_generic_{{ testbed_name }}.yml"
         mode: "0600"
       delegate_to: localhost
       become: false
+
+    - name: Record paired layout before modifying fanout cages
+      copy:
+        content: "{{ port_config | combine({'deployment': 'pending'}) | to_nice_json }}"
+        dest: /etc/sonic/port_config_generic.json
+        mode: "0600"
+      delegate_to: "{{ duts_name }}"
+      become: true
+
+    - name: Align leaf fanout breakout before standard PTF binding
+      include_role:
+        name: fanout
+        tasks_from: port_layout_apply
+      vars:
+        fanout_layout: "{{ port_config.fanout_config }}"
     when: topo == 'generic'
 
   - name: Determine if the testbed is a VS testbed

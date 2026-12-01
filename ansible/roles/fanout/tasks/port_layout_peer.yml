@@ -1,0 +1,69 @@
+- name: Use the existing SONiC fanout authentication
+  include_tasks: sonic/login.yml
+  vars:
+    fanout_login_host: "{{ fanout_layout_peer }}"
+
+- name: Read canonical capabilities from the real installed fanout HWSKU
+  port_alias:
+    hwsku: "{{ fanout_layout_graph.ansible_facts.device_info[fanout_layout_peer].HwSku }}"
+    collect_config: true
+  delegate_to: "{{ fanout_layout_peer }}"
+  delegate_facts: true
+  become: true
+  vars:
+    ansible_python_interpreter: "{{ hostvars[fanout_layout_peer].ansible_python_interpreter | default('/usr/bin/python3') }}"
+  register: fanout_native_config
+  when: fanout_layout_operation == 'collect'
+
+- name: Combine native capabilities with unmodified physical wiring
+  set_fact:
+    fanout_port_config_facts: >-
+      {{ fanout_port_config_facts | combine({fanout_layout_peer:
+         fanout_native_config.ansible_facts.port_config_facts | combine({
+           'connections': fanout_layout_graph.ansible_facts.device_conn[fanout_layout_peer],
+           'port_vlans': fanout_layout_graph.ansible_facts.device_port_vlans[fanout_layout_peer],
+           'linked_ports': fanout_layout_graph.ansible_facts.device_linked_ports[fanout_layout_peer]
+         })}) }}
+  when: fanout_layout_operation == 'collect'
+
+- name: Apply only validated native peer cages and transport VLAN members
+  fanout_port_config:
+    layout: "{{ fanout_layout[fanout_layout_peer] }}"
+  delegate_to: "{{ fanout_layout_peer }}"
+  delegate_facts: true
+  become: true
+  vars:
+    ansible_python_interpreter: "{{ hostvars[fanout_layout_peer].ansible_python_interpreter | default('/usr/bin/python3') }}"
+  async: "{{ 0 if ansible_check_mode else 900 }}"
+  poll: 0
+  register: fanout_native_apply_job
+  changed_when: ansible_check_mode and (fanout_native_apply_job.changed | default(false))
+  when: fanout_layout_operation == 'apply'
+
+- name: Wait for the native peer apply on the same fanout
+  async_status:
+    jid: "{{ fanout_native_apply_job.ansible_job_id }}"
+  delegate_to: "{{ fanout_layout_peer }}"
+  delegate_facts: true
+  become: true
+  vars:
+    ansible_python_interpreter: "{{ hostvars[fanout_layout_peer].ansible_python_interpreter | default('/usr/bin/python3') }}"
+  register: fanout_native_apply_result
+  retries: 180
+  delay: 5
+  until: >-
+    (fanout_native_apply_result.finished | default(false) | bool) or
+    (fanout_native_apply_result.failed | default(false) | bool)
+  when: fanout_layout_operation == 'apply' and not ansible_check_mode
+
+- name: Remove the completed native peer async result
+  async_status:
+    jid: "{{ fanout_native_apply_job.ansible_job_id }}"
+    mode: cleanup
+  delegate_to: "{{ fanout_layout_peer }}"
+  delegate_facts: true
+  become: true
+  vars:
+    ansible_python_interpreter: "{{ hostvars[fanout_layout_peer].ansible_python_interpreter | default('/usr/bin/python3') }}"
+  changed_when: false
+  when: fanout_layout_operation == 'apply' and not ansible_check_mode
