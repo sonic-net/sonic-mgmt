@@ -6,7 +6,7 @@ import json
 _self_dir = os.path.dirname(os.path.abspath(__file__))
 base_path = os.path.realpath(os.path.join(_self_dir, ".."))
 if base_path not in sys.path:
-    sys.path.append(base_path)
+    sys.path.insert(0, base_path)
 ansible_path = os.path.realpath(os.path.join(_self_dir, "../ansible"))
 if ansible_path not in sys.path:
     sys.path.append(ansible_path)
@@ -24,14 +24,14 @@ def get_pdu_managers(sonichosts, conn_graph_facts):
         conn_graph_facts (dict): Connection graph dict.
 
     Returns:
-        dict: A dict of PDU managers. Key is device hostname. Value is the PDU manager object for the device.
+        dict: A dict keyed by device hostname, with a PDU manager or None when no manager can be built.
     """
     pdu_managers = {}
-    device_pdu_links = conn_graph_facts['device_pdu_links']
-    device_pdu_info = conn_graph_facts['device_pdu_info']
+    device_pdu_links = conn_graph_facts.get('device_pdu_links', {})
+    device_pdu_info = conn_graph_facts.get('device_pdu_info', {})
     for hostname in sonichosts.hostnames:
-        pdu_links = device_pdu_links[hostname]
-        pdu_info = device_pdu_info[hostname]
+        pdu_links = device_pdu_links.get(hostname, {})
+        pdu_info = device_pdu_info.get(hostname, {})
         pdu_vars = {}
         for pdu_name in pdu_info.keys():
             pdu_vars[pdu_name] = sonichosts.get_host_visible_vars(pdu_name)
