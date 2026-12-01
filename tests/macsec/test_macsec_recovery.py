@@ -29,6 +29,8 @@ def macsec_loganalyzer_ignore(loganalyzer, macsec_duthost):
       deletes a stale SA; the DNX platform logs this transiently.
     - 'KaY: The key server is not in my live peers list': wpa_supplicant logs
       this while MKA re-negotiates after the macsec container is killed.
+    - 'KaY: Reject distributed SAK since I'm a key server': the forced DUT key
+      server rejects a peer's transient SAK distribution during re-election.
     - 'e1000 ... Reset adapter': KVM virtual NIC resets when the macsec
       container is SIGKILL'd; this is a VTB environment artifact.
     """
@@ -36,6 +38,8 @@ def macsec_loganalyzer_ignore(loganalyzer, macsec_duthost):
         loganalyzer[macsec_duthost.hostname].ignore_regex.extend([
             r".*SAI_API_MACSEC:brcm_sai_dnx_get_macsec_sa_attribute.*Invalid object ID.*",
             r".*macsec\d*#wpa_supplicant.*KaY: The key server is not in my live peers list.*",
+            r".*macsec\d*#wpa_supplicant.*KaY: "
+            r"Reject distributed SAK since I'm a key server.*",
             r".*kernel:.*e1000.*Reset adapter.*",
         ])
 
@@ -173,6 +177,7 @@ def test_dirty_container_kill_preserves_sak_consistency(
 
 
 @pytest.mark.backstop
+@pytest.mark.macsec_profiles("128_XPN", "256_XPN")
 def test_dirty_container_kill_recovers_encoding_an(
         macsec_duthost, profile_name, ctrl_links, policy, cipher_suite,
         send_sci, force_dut_key_server):
@@ -203,11 +208,6 @@ def test_dirty_container_kill_recovers_encoding_an(
     cipher-suite-independent; running every profile only multiplied runtime
     and exposed cumulative testbed degradation across the long sweep.
     """
-    if profile_name not in ("128_XPN", "256_XPN"):
-        pytest.skip(
-            "stale-AN test runs only on 128_XPN/256_XPN (most common in "
-            "production); the bug is cipher-suite-independent")
-
     duthost = macsec_duthost
 
     logger.info("Step 1: verifying initial MKA convergence on %s",
