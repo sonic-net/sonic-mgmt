@@ -18,7 +18,7 @@ from dhcp_server_match_common import TEST_MAC_PREFIX, DHCP_SERVER_CONTAINER, KEA
 logger = logging.getLogger(__name__)
 
 pytestmark = [
-    pytest.mark.topology('mx'),
+    pytest.mark.topology('mx', 't0'),
 ]
 
 LEASE_SYNC_KEY = "DHCP_SERVER_IPV4_LEASE_SYNC|GLOBAL"
@@ -184,8 +184,12 @@ def test_dhcp_server_lease_clear_all(duthost, tbinfo, ptfadapter, match_env, mod
         cleanup_test_leases(duthost)
 
 
-@pytest.mark.disable_loganalyzer
-@pytest.mark.parametrize("action", ["kea_restart", "service_restart", "cold_reboot"])
+# A cold reboot emits generic platform boot errors (kernel PCI hotplug, rsyslog RELP bind,
+# system-health start) unrelated to DHCP, so only that case skips the log analyzer, as other reboot tests do.
+COLD_REBOOT = pytest.param("cold_reboot", marks=pytest.mark.disable_loganalyzer)
+
+
+@pytest.mark.parametrize("action", ["kea_restart", "service_restart", COLD_REBOOT])
 @pytest.mark.parametrize("mode", ["PORT", "MATCH"])
 def test_dhcp_server_lease_clear_persistence(duthost, localhost, ptfadapter, match_env, mode, action):  # noqa: F811
     """L03: a deletion is persisted in the Kea lease file and survives restart and reboot."""

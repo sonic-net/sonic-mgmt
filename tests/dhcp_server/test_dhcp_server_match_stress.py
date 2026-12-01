@@ -17,7 +17,7 @@ from dhcp_server_match_common import VENDOR_A, VENDOR_B, DHCP_SERVER_CONTAINER, 
 logger = logging.getLogger(__name__)
 
 pytestmark = [
-    pytest.mark.topology('mx'),
+    pytest.mark.topology('mx', 't0'),
     pytest.mark.parametrize("relay_agent", ["isc-relay-agent", "sonic-relay-agent"]),
 ]
 

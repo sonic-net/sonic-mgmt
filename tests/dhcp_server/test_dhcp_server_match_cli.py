@@ -21,7 +21,7 @@ from dhcp_server_test_common import DHCP_SERVER_CONFIG_TOOL_CLI, DHCP_SERVER_CON
 logger = logging.getLogger(__name__)
 
 pytestmark = [
-    pytest.mark.topology('mx'),
+    pytest.mark.topology('mx', 't0'),
 ]
 
 RELAY_AGENTS = pytest.mark.parametrize("relay_agent", ["isc-relay-agent", "sonic-relay-agent"])

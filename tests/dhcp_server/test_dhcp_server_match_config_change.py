@@ -22,7 +22,7 @@ from dhcp_server_test_common import DHCP_MESSAGE_TYPE_NAK_NUM
 logger = logging.getLogger(__name__)
 
 pytestmark = [
-    pytest.mark.topology('mx'),
+    pytest.mark.topology('mx', 't0'),
     pytest.mark.parametrize("relay_agent", ["isc-relay-agent", "sonic-relay-agent"]),
 ]
 
@@ -405,11 +405,19 @@ def _show(duthost, what):
     return duthost.shell("show dhcp_server ipv4 {}".format(what))["stdout"]
 
 
-@pytest.mark.disable_loganalyzer
-@pytest.mark.parametrize("action", ["config_reload", "service_restart", "cold_reboot"])
-def test_match_persistence(duthost, localhost, ptfadapter, match_env, action, relay_agent):  # noqa: F811
+# A cold reboot emits generic platform boot errors (kernel PCI hotplug, rsyslog RELP bind,
+# system-health start) unrelated to DHCP, so only that case skips the log analyzer, as other reboot tests do.
+COLD_REBOOT = pytest.param("cold_reboot", marks=pytest.mark.disable_loganalyzer)
+
+
+@pytest.mark.parametrize("action", ["config_reload", "service_restart", COLD_REBOOT])
+def test_match_persistence(duthost, localhost, ptfadapter, match_env, action, relay_agent,  # noqa: F811
+                           ignore_expected_errors):  # noqa: F811
     """C11: MATCH configuration and unexpired leases persist across reload, restart and reboot."""
     env = match_env
+    if action == "config_reload":
+        # config reload restarts chrony and monit can report it in the gap, as in tests/bgp/test_bgp_suppress_fib.py.
+        ignore_expected_errors(r".* ERR monit.*'chrony' process is not running.*")
     budget = PERSISTENCE_BUDGET[action] + LEASE_MARGIN
     pytest_assert(PERSISTENCE_LEASE_TIME > budget, "Lease time does not cover the {} budget".format(action))
     cfg = baseline_config(env, lease_time=PERSISTENCE_LEASE_TIME)
@@ -478,9 +486,7 @@ def test_match_critical_process(duthost, ptfadapter, match_env, program, ignore_
         DHCP_SERVER_CONTAINER))["stdout"]
     pytest_assert("dhcp-server-ipv4" in critical, "Unexpected critical process list: {}".format(critical))
     ignore_expected_errors(r".*Process '{}' is not running.*".format(program),
-                           r".*{}.*exited unexpectedly.*".format(program),
-                           r".*dhcp_server.*(exited|terminated|Stopped|failed).*",
-                           r".*Failed to (get|connect|send).*kea.*")
+                           r".*{}.*exited unexpectedly.*".format(program))
     cfg = baseline_config(env)
     cfg.apply(duthost)
     kea_state = get_kea_match_state(duthost)
