@@ -90,19 +90,28 @@ def configure_phy_counterpoll(asic, status=None, interval=None):
 @pytest.fixture(scope="module", autouse=True)
 def backup_and_restore_config_db_and_live_phy_state(
         duthosts, enum_rand_one_per_hwsku_frontend_hostname, skip_non_th5_asics):
-    """Restore the persistent config DB and original live PHY counterpoll state."""
+    """Restore all persistent config DB files and original live PHY counterpoll state."""
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-    config_db = '/etc/sonic/config_db.json'
-    backup_path = duthost.shell(
-        'mktemp /host/config_db.json.before_counterpoll_phy_serdes_attr.XXXXXX')['stdout'].strip()
+    config_db_paths = ['/etc/sonic/config_db.json']
+    if duthost.is_multi_asic:
+        # config save also writes the persistent configuration of each ASIC.
+        config_db_paths.extend(
+            '/etc/sonic/config_db{}.json'.format(asic.asic_index) for asic in duthost.asics)
 
     original_phy_states = [(asic, get_phy_counterpoll_state(asic)) for asic in duthost.asics]
-    duthost.shell('cp -p {} {}'.format(config_db, backup_path))
+    config_db_backups = []
+    for config_db in config_db_paths:
+        backup_path = duthost.shell(
+            'mktemp /host/{}.before_counterpoll_phy_serdes_attr.XXXXXX'.format(
+                config_db.rsplit('/', 1)[-1]))['stdout'].strip()
+        duthost.shell('cp -p {} {}'.format(config_db, backup_path))
+        config_db_backups.append((config_db, backup_path))
 
     try:
         yield
     finally:
-        duthost.shell('mv {} {}'.format(backup_path, config_db))
+        for config_db, backup_path in config_db_backups:
+            duthost.shell('mv {} {}'.format(backup_path, config_db))
         try:
             config_reload(duthost, config_source='config_db', safe_reload=True, yang_validate=False)
         finally:
@@ -126,27 +135,21 @@ def backup_and_restore_config_db_and_live_phy_state(
                         asic, status=status_to_restore, interval=interval_to_restore)
 
 
-def verify_phy_attr_in_cli(duthost, expected_status):
+def verify_phy_attr_in_cli(asic, expected_status):
     """
-    Verify counterpoll show output for PHY counters
+    Verify counterpoll show output for PHY counters on one ASIC.
 
     Args:
-        duthost: DUT host object
+        asic: ASIC object whose namespace should be checked
         expected_status: Expected status ('enable' or 'disable')
     """
     with allure.step("Verifying 'counterpoll show' output for PHY counters"):
-        counterpoll_output = ConterpollHelper.get_counterpoll_show_output(duthost)
-        pytest_assert(len(counterpoll_output) > 0, "counterpoll show returns no output")
-
-        for entry in counterpoll_output:
-            if PORT_PHY_ATTR_TYPE == entry.get(CounterpollConstants.TYPE, ''):
-                actual_status = entry[CounterpollConstants.STATUS]
-                pytest_assert(expected_status == actual_status,
-                              "PHY counter status is '{}', expected '{}'".format(actual_status, expected_status))
-                logging.info("PHY counter status verified: {}".format(actual_status))
-                return
-
-        pytest.fail("PHY counters not found in counterpoll show output")
+        phy_state = get_phy_counterpoll_state(asic)
+        actual_status = phy_state[CounterpollConstants.STATUS]
+        pytest_assert(expected_status == actual_status,
+                      "PHY counter status on asic{} is '{}', expected '{}'".format(
+                          asic.asic_index, actual_status, expected_status))
+        logging.info("PHY counter status verified on asic{}: {}".format(asic.asic_index, actual_status))
 
 
 def verify_phy_attr_in_config_db(duthost, expected_status, expected_interval=None):
@@ -477,7 +480,8 @@ def test_phy_enable_and_validate(duthosts, enum_rand_one_per_hwsku_frontend_host
         for asic in duthost.asics:
             configure_phy_counterpoll(asic, status=ENABLE, interval=10000)
 
-    verify_phy_attr_in_cli(duthost, ENABLE)
+    for asic in duthost.asics:
+        verify_phy_attr_in_cli(asic, ENABLE)
     # Leave time for modules to react to config change.
     time.sleep(5)
 
@@ -521,7 +525,8 @@ def test_phy_interval_change(duthosts, enum_rand_one_per_hwsku_frontend_hostname
     # Leave time for modules to react to config change.
     time.sleep(5)
 
-    verify_phy_attr_in_cli(duthost, ENABLE)
+    for asic in duthost.asics:
+        verify_phy_attr_in_cli(asic, ENABLE)
     verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=5000)
     verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=5000)
 
@@ -532,7 +537,8 @@ def test_phy_interval_change(duthosts, enum_rand_one_per_hwsku_frontend_hostname
     # Leave time for modules to react to config change.
     time.sleep(5)
 
-    verify_phy_attr_in_cli(duthost, ENABLE)
+    for asic in duthost.asics:
+        verify_phy_attr_in_cli(asic, ENABLE)
     verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=10000)
     verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=10000)
 
@@ -567,14 +573,16 @@ def test_phy_config_reload_persistence(duthosts, enum_rand_one_per_hwsku_fronten
     # Leave time for modules to react to config change.
     time.sleep(5)
 
-    verify_phy_attr_in_cli(duthost, DISABLE)
+    for asic in duthost.asics:
+        verify_phy_attr_in_cli(asic, DISABLE)
 
     with allure.step("Performing config reload"):
         config_reload(duthost, config_source='config_db', safe_reload=True, yang_validate=False)
 
     time.sleep(60)
 
-    verify_phy_attr_in_cli(duthost, ENABLE)
+    for asic in duthost.asics:
+        verify_phy_attr_in_cli(asic, ENABLE)
 
     verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=10000)
 
@@ -617,12 +625,14 @@ def test_phy_reboot_persistence(duthosts, enum_rand_one_per_hwsku_frontend_hostn
     # Leave time for modules to react to config change.
     time.sleep(5)
 
-    verify_phy_attr_in_cli(duthost, DISABLE)
+    for asic in duthost.asics:
+        verify_phy_attr_in_cli(asic, DISABLE)
 
     with allure.step("Performing reboot"):
         reboot(duthost, localhost)
 
-    verify_phy_attr_in_cli(duthost, ENABLE)
+    for asic in duthost.asics:
+        verify_phy_attr_in_cli(asic, ENABLE)
 
     verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=10000)
 
