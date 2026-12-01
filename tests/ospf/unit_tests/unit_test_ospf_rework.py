@@ -1,6 +1,7 @@
 """Focused regressions for the shared OSPF host APIs and cEOS setup."""
 
 import ast
+from collections import UserDict
 from pathlib import Path
 import re
 import shlex
@@ -129,6 +130,13 @@ def _load_helpers():
 
 def _request(neighbor_type):
     return SimpleNamespace(config=SimpleNamespace(getoption=lambda name: neighbor_type))
+
+
+def test_command_success_accepts_non_dict_ansible_mapping():
+    helpers = _load_helpers()
+    result = UserDict({"changed": True, "failed": False})
+
+    assert helpers.assert_command_succeeded(result, "successful EOS command") is result
 
 
 def test_host_api_parity():

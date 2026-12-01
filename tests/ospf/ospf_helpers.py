@@ -1,5 +1,6 @@
 """Shared OSPF setup and verification helpers for SONiC and cEOS peers."""
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 import ipaddress
 import json
@@ -62,8 +63,9 @@ def is_eos_setup(setup_info):
 
 
 def assert_command_succeeded(result, description):
-    failed = not isinstance(result, dict) or result.get("failed", False)
-    if isinstance(result, dict) and result.get("rc", 0) != 0:
+    # Ansible can return Mapping implementations that are not literal dicts.
+    failed = not isinstance(result, Mapping) or result.get("failed", False)
+    if isinstance(result, Mapping) and result.get("rc", 0) != 0:
         failed = True
     if failed:
         raise AssertionError("{} failed: {}".format(description, result))
