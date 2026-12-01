@@ -1,6 +1,7 @@
 """Fail-closed activation tests for converged cSONiC T1-LAG."""
 
 import ast
+from copy import deepcopy
 import importlib
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
 
+from jinja2 import Environment, StrictUndefined
 import pytest
 import yaml
 
@@ -16,6 +18,7 @@ import yaml
 pytestmark = [pytest.mark.topology("any")]
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+ANSIBLE_DIR = REPO_ROOT / "ansible"
 CONFTEST_PATH = REPO_ROOT / "tests" / "conftest.py"
 TESTBED_CLI_PATH = REPO_ROOT / "ansible" / "testbed-cli.sh"
 ADD_TOPO_PLAYBOOK_PATH = REPO_ROOT / "ansible" / "testbed_add_vm_topology.yml"
@@ -123,6 +126,43 @@ def _prepare_fake_convergers(tmp_path, monkeypatch, topo):
         PYTEST_CONVERGENCE_HELPERS.os, "chown",
         lambda *args, **kwargs: None)
     return topo_file
+
+
+def _render_stock_topology(tmp_path, backend, topo_name):
+    stock_path = ANSIBLE_DIR / "vars" / "topo_{}.yml".format(topo_name)
+    backup_path = Path(str(stock_path) + ".bak")
+    if backup_path.exists():
+        stock_path = backup_path
+    output_path = tmp_path / "{}_{}.yml".format(backend, topo_name)
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "{}_topo_converger".format(backend),
+            str(stock_path),
+            str(output_path),
+        ],
+        cwd=str(ANSIBLE_DIR),
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    return yaml.safe_load(output_path.read_text())
+
+
+def _ansible_bool(value):
+    if isinstance(value, str):
+        return value.lower() in ("true", "yes", "on", "1")
+    return bool(value)
+
+
+def _task_when_matches(task, variables):
+    environment = Environment(undefined=StrictUndefined)
+    environment.filters["bool"] = _ansible_bool
+    return all(
+        bool(environment.compile_expression(condition)(**variables))
+        for condition in task["when"]
+    )
 
 
 def _shell_function(name):
@@ -233,12 +273,55 @@ def test_direct_add_playbook_has_target_only_fail_closed_guards():
         "vm_type | default('ceos') == 'csonic'",
         "topo == 't1-lag'",
         "use_converged_peers | default(false) | bool",
-        "not (topo_is_multi_vrf | default(false) | bool)",
+        "not (topo_is_multi_vrf | default(false) | bool) "
+        "or convergence_data is not defined "
+        "or convergence_data.vrf_name_mapping is not defined "
+        "or not (convergence_data.vrf_name_mapping | length)",
     ]
     assert "requires a converged topology definition" in topology_guard["fail"]["msg"]
+    assert "nonempty convergence_data.vrf_name_mapping" in topology_guard["fail"]["msg"]
     assert tasks.index(topology_guard) > next(
         index for index, task in enumerate(tasks)
         if task.get("name") == "Load topo variables"
+    )
+
+
+def test_direct_add_guard_rejects_ceos_render_and_preserves_valid_modes(
+        tmp_path):
+    plays = yaml.safe_load(ADD_TOPO_PLAYBOOK_PATH.read_text())
+    topology_guard = next(
+        task for task in plays[0]["pre_tasks"]
+        if task.get("name") == "Verify converged topology data for cSONiC T1-LAG"
+    )
+    ceos_t1_lag = _render_stock_topology(tmp_path, "ceos", "t1-lag")
+    csonic_t1_lag = _render_stock_topology(
+        tmp_path, "csonic", "t1-lag")
+    csonic_t0 = _render_stock_topology(tmp_path, "csonic", "t0")
+    target = {
+        "vm_type": "csonic",
+        "topo": "t1-lag",
+        "use_converged_peers": True,
+    }
+
+    assert ceos_t1_lag["topo_is_multi_vrf"] is True
+    assert "vrf_name_mapping" not in ceos_t1_lag["convergence_data"]
+    assert _task_when_matches(topology_guard, {**target, **ceos_t1_lag})
+
+    assert csonic_t1_lag["convergence_data"]["vrf_name_mapping"]
+    assert not _task_when_matches(
+        topology_guard, {**target, **csonic_t1_lag})
+
+    empty_mapping = deepcopy(csonic_t1_lag)
+    empty_mapping["convergence_data"]["vrf_name_mapping"] = {}
+    assert _task_when_matches(topology_guard, {**target, **empty_mapping})
+
+    assert not _task_when_matches(
+        topology_guard,
+        {**target, **ceos_t1_lag, "vm_type": "ceos"},
+    )
+    assert not _task_when_matches(
+        topology_guard,
+        {**target, **csonic_t0, "topo": "t0"},
     )
 
 
