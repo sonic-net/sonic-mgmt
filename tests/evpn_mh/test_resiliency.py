@@ -22,8 +22,10 @@ from .lag import ptf_bond_member_operational
 from .mac_sync import FPM_MODE, mac_sync_mode_ready
 from .operations import (bounce_ptf_member, interface_down, portchannel_members,
                          portchannel_config_snapshot,
+                         port_recovery_snapshot,
                          restore_interfaces, restore_portchannel_config,
-                         set_interface_admin, wait_interface, wait_until)
+                         set_interface_admin, wait_interface,
+                         wait_port_recovery, wait_until)
 from .provision import (configure_temporary_l3_orphan,
                         remove_temporary_l3_orphan, uses_frrcfgd,
                         wait_evpn_mh_overlay)
@@ -496,10 +498,29 @@ def _persistence_underlay_ready(duts, topology):
     return True
 
 
+def _persistence_port_snapshot(dut, role, interfaces, topology):
+    # Direct EOS links stay intentionally down; only transit and attachment
+    # links belong to this persistence test's forwarding path.
+    ports = set()
+    for name, attachment in interfaces.items():
+        if attachment["dut_role"] != role or name.endswith("_remote_direct"):
+            continue
+        ports.update(attachment.get("interfaces", ()))
+        if "interface" in attachment:
+            ports.add(attachment["interface"])
+    ports.update(definition["portchannel"]
+                 for definition in topology["ethernet_segments"].values()
+                 if role in definition["leaf_roles"])
+    return port_recovery_snapshot(dut, ports)
+
+
 def _persistence_recovery_actions(duts, topology, segment, dut, timeout,
-                                  expected_mac_sync_mode):
+                                  expected_mac_sync_mode, port_baseline):
     """Check the returning DUT even when reload/reboot raises or times out."""
     actions = [
+        ("verify port initialization and stable links", lambda: _require_cleanup(
+            wait_port_recovery(dut, port_baseline, timeout),
+            "required ports did not finish initialization and stable recovery")),
         ("verify overlay recovery", lambda: _require_cleanup(
             wait_evpn_mh_overlay(duts, topology, timeout),
             "overlay did not recover")),
@@ -1031,6 +1052,8 @@ def test_config_reload(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
     assert _df_role(
         evpn_mh_control_plane, evpn_mh_topology, segment) == df, (
         "DF changed while binding the config-reload target")
+    port_baseline = _persistence_port_snapshot(
+        evpn_mh_control_plane[df], df, evpn_mh_interfaces, evpn_mh_topology)
     # Direct EOS peers stay intentionally down; the owned recovery checks
     # below still verify every required transit and EVPN peer.
     try:
@@ -1039,7 +1062,8 @@ def test_config_reload(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
     finally:
         actions = _persistence_recovery_actions(
             evpn_mh_control_plane, evpn_mh_topology, segment,
-            evpn_mh_control_plane[df], 300, evpn_mh_mac_sync_mode)
+            evpn_mh_control_plane[df], 300, evpn_mh_mac_sync_mode,
+            port_baseline)
         for prefix in (
                 evpn_mh_topology["mh_ipv4_prefix"],
                 evpn_mh_topology["remote_ipv4_prefix"],
@@ -1078,6 +1102,11 @@ def test_continuous_traffic_reboot_df(
             pytest.fail(
                 "cold-reboot persistence requires model-driven frrcfgd on {}"
                 .format(role))
+    port_baselines = {
+        role: _persistence_port_snapshot(
+            candidate, role, evpn_mh_interfaces, evpn_mh_topology)
+        for role, candidate in evpn_mh_control_plane.items()
+    }
     df = None
     dut = None
     peer = None
@@ -1142,7 +1171,8 @@ def test_continuous_traffic_reboot_df(
             # window and DF observation, even when the reboot helper raises.
             cleanup_actions.extend(_persistence_recovery_actions(
                 evpn_mh_control_plane, evpn_mh_topology,
-                segment_definition, dut, 360, evpn_mh_mac_sync_mode))
+                segment_definition, dut, 360, evpn_mh_mac_sync_mode,
+                port_baselines[df]))
         if observer is not None:
             def join_observer():
                 stop_observer.set()

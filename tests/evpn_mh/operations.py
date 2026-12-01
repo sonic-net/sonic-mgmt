@@ -3,6 +3,9 @@
 from copy import deepcopy
 from contextlib import contextmanager
 import json
+import logging
+import re
+import shlex
 import sys
 import time
 
@@ -56,6 +59,99 @@ def interface_oper_up(duthost, interface):
 
 def wait_interface(duthost, interface, up, timeout=90):
     return wait_until(timeout, 5, 0, lambda: interface_oper_up(duthost, interface) is up)
+
+
+def port_recovery_snapshot(duthost, interfaces):
+    """Read link-change counters and the platform's advertised port readiness."""
+    ports = sorted(set(interfaces))
+    if not ports or any(not re.fullmatch(r"(?:Ethernet|PortChannel)[0-9]+", port)
+                        for port in ports):
+        raise ValueError("Port recovery requires resolved DUT interfaces")
+    source = r"""
+import json
+from pathlib import Path
+import sys
+from swsscommon import swsscommon
+
+state_db = swsscommon.DBConnector("STATE_DB", 0, True)
+port_table = swsscommon.Table(state_db, "PORT_TABLE")
+xcvr_table = swsscommon.Table(state_db, "TRANSCEIVER_STATUS_SW")
+info_table = swsscommon.Table(state_db, "TRANSCEIVER_INFO")
+snapshot = {}
+for port in sys.argv[1:]:
+    netdev = Path("/sys/class/net") / port
+    _, fields = port_table.get(port)
+    _, xcvr = xcvr_table.get(port)
+    info_present, _ = info_table.get(port)
+    snapshot[port] = {
+        "operstate": (netdev / "operstate").read_text().strip(),
+        "carrier_changes": int((netdev / "carrier_changes").read_text()),
+        "host_tx_ready": dict(fields).get("host_tx_ready"),
+        "cmis_state": dict(xcvr).get("cmis_state"),
+        "transceiver_present": info_present,
+    }
+print(json.dumps(snapshot, sort_keys=True))
+"""
+    result = duthost.shell(
+        "timeout 20s python3 -c {} {}".format(
+            shlex.quote(source), " ".join(map(shlex.quote, ports))),
+        module_ignore_errors=True)
+    if result.get("rc", 1) != 0:
+        raise RuntimeError("Port recovery query failed on {}: {}".format(
+            duthost.hostname, result.get("stderr", result.get("stdout", ""))))
+    snapshot = json.loads(result.get("stdout", ""))
+    if not isinstance(snapshot, dict) or set(snapshot) != set(ports):
+        raise RuntimeError("Port recovery query returned incomplete interfaces")
+    return snapshot
+
+
+def wait_port_recovery(duthost, baseline, timeout=300, stable_for=30):
+    """Require initialized, up ports with no observed changes for a full window.
+
+    Virtual ports need no optics fields. Once the platform advertises a field,
+    its absence after reload cannot count as initialization being complete.
+    Carrier counters also detect a down/up event between two polling samples.
+    """
+    if not baseline or not 0 < stable_for <= timeout:
+        raise ValueError("Port recovery requires ports and a bounded stability window")
+    previous = None
+    stable_since = None
+    last_state = None
+
+    def ready():
+        nonlocal previous, stable_since, last_state
+        try:
+            current = port_recovery_snapshot(duthost, baseline)
+        except (RuntimeError, TypeError, ValueError) as error:
+            previous, stable_since, last_state = None, None, str(error)
+            return False
+        last_state = current
+        for port, state in current.items():
+            old = baseline[port]
+            if (state["operstate"] != "up"
+                    or ((old["host_tx_ready"] is not None
+                         or state["host_tx_ready"] is not None)
+                        and state["host_tx_ready"] != "true")
+                    or ((old["cmis_state"] is not None
+                         or state["cmis_state"] is not None)
+                        and state["cmis_state"] != "READY")
+                    or (old["transceiver_present"]
+                        and not state["transceiver_present"])):
+                previous, stable_since = None, None
+                return False
+        now = time.monotonic()
+        if current != previous:
+            previous, stable_since = current, now
+        return now - stable_since >= stable_for
+
+    recovered = wait_until(timeout, 5, 0, ready)
+    if not recovered:
+        logging.error("Ports did not finish stable recovery on %s: %s",
+                      duthost.hostname, last_state)
+    else:
+        logging.info("Ports finished %ss of stable recovery on %s: %s",
+                     stable_for, duthost.hostname, last_state)
+    return recovered
 
 
 def bounce_ptf_member(ptfhost, member):
