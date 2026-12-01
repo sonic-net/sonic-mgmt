@@ -46,9 +46,8 @@ from tests.common.connections.ssh_console_conn import (  # noqa: E402
     BOOTLOADER_BANNER_RE,
     SSHConsoleConn,
     ConsoleRebootStartedError,
-    PortInUseException,
 )
-from tests.common.connections.line_watch import LineWatch  # noqa: E402
+from tests.common.connections.line_watch import LineWatch, PortInUseException  # noqa: E402
 
 
 # Real bootloader / boot-in-progress banners -- Ctrl-C MUST be suppressed here.

@@ -14,8 +14,6 @@ try:
 except ImportError:
     from netmiko.exceptions import NetMikoAuthenticationException
 from netmiko.exceptions import ReadException, ReadTimeout, WriteException
-# PortInUseException is defined in line_watch; it is still importable from here.
-from .line_watch import PortInUseException  # noqa: F401
 
 
 # Bootloader / autoboot prompts seen on the serial console across SONiC platforms.
