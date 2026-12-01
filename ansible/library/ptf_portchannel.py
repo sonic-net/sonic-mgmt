@@ -273,7 +273,7 @@ def remove_teamd_lag(module, host):
     try:
         os.remove(os.path.join(portchannel_conf_path, "{}.conf".format(lag)))
     except OSError:
-        pass
+        pass  # config file already gone
 
 
 def create_ptf_emulated_lacp_hosts(module, hosts):
@@ -285,7 +285,8 @@ def create_ptf_emulated_lacp_hosts(module, hosts):
             create_bond_lag(module, host)
 
         if not host.get("ip"):
-            if host.get("mac"):
+            # lag_mac is the LACP system ID and takes precedence over mac
+            if host.get("mac") and not host.get("lag_mac"):
                 exec_command(module, "ip link set dev {} address {}".format(lag, host["mac"]))
             continue
 
@@ -322,7 +323,7 @@ def setup_portchannel_conf():
     try:
         os.mkdir(portchannel_conf_path, 0o755)
     except OSError:
-        pass
+        pass  # directory already exists
 
 
 def main():
