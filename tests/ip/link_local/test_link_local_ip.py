@@ -30,6 +30,8 @@ IPV6_LINK_LOCAL_ADDRESS = "fe80::7efe:90ff:fe12:2024"
 VLAN_ID = 10
 PKT_NUM = 500
 PKT_NUM_ZERO = 0
+PKT_BATCH_SIZE = 50
+PKT_BATCH_INTERVAL = 0.1
 PACKET_SAVE_PATH = "/tmp/link_local.pcap"
 TCPDUMP_WAIT_TIME = 50
 
@@ -277,7 +279,7 @@ class TestLinkLocalIPacket:
             self.clear_counters(duthost, rif_support)
             ptfadapter.dataplane.flush()
 
-            testutils.send(ptfadapter, ptf_idx, pkt, PKT_NUM)
+            self.send_packets(duthost, ptfadapter, ptf_idx, pkt)
             self.validate_counters(duthost, ptfadapter, exp_pkt, dut_rx_iface, rif_rx_iface,
                                    out_ptf_indices, out_ifaces, out_rif_ifaces, rif_support)
 
@@ -299,7 +301,7 @@ class TestLinkLocalIPacket:
 
             self.clear_counters(duthost, rif_support)
             ptfadapter.dataplane.flush()
-            testutils.send(ptfadapter, ptf_idx, pkt, PKT_NUM)
+            self.send_packets(duthost, ptfadapter, ptf_idx, pkt)
             self.validate_counters(duthost, ptfadapter, exp_pkt, dut_rx_iface, rif_rx_iface,
                                    out_ptf_indices, out_ifaces, out_rif_ifaces, rif_support)
 
@@ -325,10 +327,10 @@ class TestLinkLocalIPacket:
         duthost.shell(start_pcap, module_async=True)
         self.clear_counters(duthost, rif_support)
         ptfadapter.dataplane.flush()
-        testutils.send(ptfadapter, ptf_rx_idx, pkt, PKT_NUM)
+        self.send_packets(duthost, ptfadapter, ptf_rx_idx, pkt)
         # Wait for portstat rx_ok counter to converge before checking
-        pytest_assert(wait_until(3, 1, 1, self.check_portstat_rx_ok, duthost, rx_iface),
-                      f"portstat rx_ok on {rx_iface} did not converge to >= {PKT_NUM} within 3s timeout")
+        pytest_assert(wait_until(5, 1, 1, self.check_portstat_rx_ok, duthost, rx_iface),
+                      f"portstat rx_ok on {rx_iface} did not converge to >= {PKT_NUM} within 5s timeout")
         # Sleep to ensure all packets will be captured
         time.sleep(TCPDUMP_WAIT_TIME)
         duthost.shell(stop_pcap, module_ignore_errors=True)
@@ -366,7 +368,7 @@ class TestLinkLocalIPacket:
         self.clear_counters(duthost, rif_support)
         ptfadapter.dataplane.flush()
 
-        testutils.send(ptfadapter, ptf_rx_idx, pkt, PKT_NUM)
+        self.send_packets(duthost, ptfadapter, ptf_rx_idx, pkt)
         self.validate_counters(duthost, ptfadapter, exp_pkt, rx_iface, None,
                                out_ptf_indices, out_ifaces, out_rif_ifaces, rif_support)
 
@@ -389,7 +391,7 @@ class TestLinkLocalIPacket:
         out_rif_ifaces, out_ifaces, out_ptf_indices = None, [tx_iface], [ptf_tx_idx]
         self.clear_counters(duthost, rif_support)
         ptfadapter.dataplane.flush()
-        testutils.send(ptfadapter, ptf_rx_idx, pkt, PKT_NUM)
+        self.send_packets(duthost, ptfadapter, ptf_rx_idx, pkt)
         self.validate_counters(duthost, ptfadapter, exp_pkt, rx_iface, None,
                                out_ptf_indices, out_ifaces, out_rif_ifaces, rif_support)
 
@@ -471,12 +473,23 @@ class TestLinkLocalIPacket:
         return rx_ok >= PKT_NUM
 
     @staticmethod
+    def send_packets(duthost, ptfadapter, ptf_idx, pkt):
+        if not (duthost.facts["asic_type"] == "vpp" and "kvm" in duthost.facts["platform"]):
+            testutils.send(ptfadapter, ptf_idx, pkt, PKT_NUM)
+            return
+        # On KVM VPP, sending all packets in one burst can overrun ptf_nn_agent on a loaded
+        # PTF host, which then loses some of the forwarded copies before they reach ptfadapter.
+        for sent in range(0, PKT_NUM, PKT_BATCH_SIZE):
+            testutils.send(ptfadapter, ptf_idx, pkt, min(PKT_BATCH_SIZE, PKT_NUM - sent))
+            time.sleep(PKT_BATCH_INTERVAL)
+
+    @staticmethod
     def validate_counters(duthost, ptfadapter, exp_pkt, dut_rx_iface, rif_rx_ifaces, out_ptf_indices,
                           out_ifaces, out_rif_ifaces, rif_support):
         # Wait for portstat rx_ok counter to converge. On shared servers with slow PTF,
         # PORT_STAT flex counters may need multiple polling cycles to reflect all packets.
-        pytest_assert(wait_until(3, 1, 1, TestLinkLocalIPacket.check_portstat_rx_ok, duthost, dut_rx_iface),
-                      f"portstat rx_ok on {dut_rx_iface} did not converge to >= {PKT_NUM} within 3s timeout")
+        pytest_assert(wait_until(5, 1, 1, TestLinkLocalIPacket.check_portstat_rx_ok, duthost, dut_rx_iface),
+                      f"portstat rx_ok on {dut_rx_iface} did not converge to >= {PKT_NUM} within 5s timeout")
 
         portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
         if rif_support:
