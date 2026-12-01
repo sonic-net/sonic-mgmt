@@ -520,5 +520,4 @@ The switch should only react encrypted PFC frames, send encrypted PFC frames.
    - The MACsec sessions of all the ASICs (namespaces) of the line card are re-established.
    - The APPL_DB MACsec tables on the DUT are consistent with the ones on the neighbors on every controlled link.
    - MACsec is enabled on both ends of every controlled link.
-   - The SAKs are renegotiated, a new MKA session is created with a new SAK.
    - The data plane works over the MACsec links, the upstream neighbors can be reached from the DUT.

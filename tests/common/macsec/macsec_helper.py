@@ -705,6 +705,7 @@ def get_macsec_sessions_for_ns(duthost, namespace):
     """
     Return the sorted list of ports that have an enabled MACsec session
     (i.e. an egress SA is present) in one namespace, parsed from ``show macsec``.
+    Each port is listed once, even if several egress SAs exist (e.g. during a rekey).
     """
     out = duthost.shell("show macsec{}".format(get_macsec_cli_ns_option(namespace)))['stdout']
     ns_key = namespace or DEFAULT_NS_KEY
@@ -722,7 +723,7 @@ def get_macsec_sessions_for_ns(duthost, namespace):
         elif enabled and current_port and "MACsec Egress SA" in line:
             sess_list.append(current_port)
     logger.debug("macsec sessions (%s): %s", ns_key, sess_list)
-    return sorted(sess_list)
+    return sorted(set(sess_list))
 
 
 def get_macsec_sessions(duthost):
