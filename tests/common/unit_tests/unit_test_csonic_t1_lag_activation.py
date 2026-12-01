@@ -441,6 +441,30 @@ def test_cli_cleanup_allows_false_or_missing_without_convergence(
     assert "testbed_remove_vm_topology.yml" in command_log
 
 
+def test_remove_topo_scopes_nested_calls_as_cleanup():
+    script = """{function}
+subcmd=deploy-topo-with-cache
+read_file() {{
+    if [[ "$subcmd" == "remove-topo" ]]; then
+        printf 'cleanup\n'
+        exit 0
+    fi
+    printf 'wrong-action:%s\n' "$subcmd"
+    exit 42
+}}
+remove_topo old-testbed vault
+""".format(function=_shell_function("remove_topo"))
+
+    result = subprocess.run(
+        ["bash", "-c", script],
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "cleanup"
+
+
 def test_cli_redeploy_validation_does_not_add_an_extra_convergence(tmp_path):
     result, command_log = _run_cli(
         tmp_path, "redeploy-topo", use_converged_peers="true")
