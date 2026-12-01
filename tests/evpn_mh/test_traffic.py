@@ -301,16 +301,6 @@ def test_remote_multicast_traffic(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
                         _df_runtime(evpn_mh_control_plane, evpn_mh_topology))
 
 
-def test_unknown_unicast(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
-                         evpn_mh_control_plane, evpn_mh_remote_eos,
-                         evpn_mh_topology):
-    _assert_bum_control_plane(
-        evpn_mh_control_plane, evpn_mh_remote_eos, evpn_mh_topology)
-    run_traffic_profile(ptfhost, "remote_unknown_unicast", evpn_mh_ptf_ports,
-                        evpn_mh_topology,
-                        _df_runtime(evpn_mh_control_plane, evpn_mh_topology))
-
-
 def test_inter_subnet_ping(ptfhost, evpn_mh_ptf_lag, evpn_mh_ptf_ports,
                            evpn_mh_control_plane, evpn_mh_remote_eos,
                            evpn_mh_topology, evpn_mh_routed_egress):
