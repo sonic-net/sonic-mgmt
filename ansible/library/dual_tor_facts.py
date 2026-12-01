@@ -13,7 +13,7 @@ except ImportError:
     sys.path.append('..')
     from ansible.module_utils.dualtor_utils import generate_mux_cable_facts
 
-# DUT subtype (topo configuration_properties.common.dut_subtype), also the config_db DEVICE_METADATA subtype
+# DUT subtype (topo topology.DUT.device_subtype), also the config_db DEVICE_METADATA subtype
 EVPN_MH_SUBTYPE = 'L3EvpnMH'
 
 
@@ -70,9 +70,12 @@ class DualTorParser:
         self.dual_tor_facts['positions'] = {
             'upper': self.testbed_facts['duts'][0], 'lower': self.testbed_facts['duts'][1]}
 
-    def parse_loopback_ips(self):
+    def parse_loopback_ips(self, require_addl_loopbacks=True):
         '''
         Parses the IPv4 and IPv6 loopback IPs for the DUTs
+
+        Loopback1-3 are required unless require_addl_loopbacks is False (L3EvpnMH), in which case only
+        the ones defined by the topology are read.
 
         Similar to `parse_tor_position`, the ToR which comes first in the testbed file is always assigned the first IP
         '''
@@ -87,6 +90,8 @@ class DualTorParser:
             # Generate two additional loopback IPs, Loopback1, Loopback2, and Loopback3
             for loopback_num in range(1, 4):
                 loopback_key = 'loopback{}'.format(loopback_num)
+                if not require_addl_loopbacks and loopback_key not in self.vm_config['DUT']:
+                    continue
                 loopback_dict = {}
                 loopback_dict['ipv4'] = self.vm_config['DUT'][loopback_key]['ipv4'][dut_num]
                 loopback_dict['ipv6'] = self.vm_config['DUT'][loopback_key]['ipv6'][dut_num]
@@ -117,11 +122,11 @@ class DualTorParser:
         '''
         Gathers facts related to a dual ToR configuration
         '''
-        evpn_mh = self.vm_config.get('dut_subtype') == EVPN_MH_SUBTYPE
+        evpn_mh = self.vm_config['DUT'].get('device_subtype') == EVPN_MH_SUBTYPE
         if 'dualtor' in self.testbed_facts['topo'] or evpn_mh:
             self.parse_neighbor_tor()
             self.parse_tor_position()
-            self.parse_loopback_ips()
+            self.parse_loopback_ips(require_addl_loopbacks=not evpn_mh)
             if evpn_mh:
                 # L3EvpnMH: no linkmgrd/MuxCable feature on the DUT,
                 # so skip MUX_CABLE-table fact generation entirely (it

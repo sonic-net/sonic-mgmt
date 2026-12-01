@@ -1195,7 +1195,9 @@ class GenerateGoldenConfigDBModule(object):
         """Set SYSTEM_DEFAULTS|ip_decap to mirror the IP-in-IP decap default that
         sonic-buildimage PR #28693 generates in minigraph.py.
 
-        IP-in-IP decap is disabled for DPU switches, the lossy
+        IP-in-IP decap is disabled for DPU switches, L3EvpnMH devices (EVPN L3
+        multihoming dT0s, which do not use the decap tunnels; on Cisco 8000 they
+        conflict with VXLAN's decap TTL mode), the lossy
         Arista-7060X6-64PE-B-C512S2 / -C448O16 hwskus, and NVIDIA/Mellanox
         non-storage backend devices; it is enabled everywhere else. The knob is
         consumed by ipinip.json.j2 in swss, which runs per ASIC, so on multi-ASIC
@@ -1216,6 +1218,8 @@ class GenerateGoldenConfigDBModule(object):
 
         enable_ip_decap = True
         if switch_type == "dpu":
+            enable_ip_decap = False
+        elif metadata.get("subtype") == "L3EvpnMH":
             enable_ip_decap = False
         elif hwsku in ("Arista-7060X6-64PE-B-C512S2", "Arista-7060X6-64PE-B-C448O16"):
             enable_ip_decap = False
@@ -1333,6 +1337,12 @@ class GenerateGoldenConfigDBModule(object):
             golden_config_db["PORT"] = port_config
 
         return json.dumps(golden_config_db, indent=4)
+
+    def is_l3_evpn_mh(self):
+        """True when the minigraph device SubType is L3EvpnMH, whatever the topology is called."""
+        minigraph_config = json.loads(self.get_config_from_minigraph())
+        metadata = minigraph_config.get("DEVICE_METADATA", {}).get("localhost", {})
+        return metadata.get("subtype") == "L3EvpnMH"
 
     def generate_evpn_mh_golden_config_db(self):
         """
@@ -1511,7 +1521,7 @@ class GenerateGoldenConfigDBModule(object):
     def generate(self):
         module_msg = "Success to generate golden_config_db.json"
         # topo check
-        if "evpn-mh" in self.topo_name:
+        if self.is_l3_evpn_mh():
             config = self.generate_evpn_mh_golden_config_db()
             module_msg = module_msg + " for L3EvpnMH"
         elif self.topo_name == "mx" or "m0" in self.topo_name:
