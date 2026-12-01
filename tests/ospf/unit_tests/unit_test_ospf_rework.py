@@ -167,6 +167,8 @@ def test_eos_ospf_command_generation_uses_process_bfd():
 
     assert not result["failed"]
     assert calls[0]["parents"] == ["router ospf 1"]
+    assert "redistribute bgp" in calls[0]["lines"]
+    assert "default-information originate" in calls[0]["lines"]
     assert "redistribute static" in calls[0]["lines"]
     assert "bfd default" in calls[0]["lines"]
     assert "bfd adjacency state any" in calls[0]["lines"]
@@ -174,6 +176,27 @@ def test_eos_ospf_command_generation_uses_process_bfd():
     assert "ip ospf mtu-ignore" in calls[1]["lines"]
     assert "ip ospf bfd" not in calls[1]["lines"]
     assert not any("peer " in line for call in calls for line in call["lines"])
+
+
+def test_eos_vrf_ospf_preserves_bgp_redistribution_contract():
+    host_class = _extract_class(
+        _EOS_PATH,
+        "EosHost",
+        ["configure_ospf"],
+        ["_ospf_process_parent", "_ospf_interface_options"],
+    )
+    host = host_class()
+    host.bgp_vrf = "ARISTA01T1"
+    calls = []
+    host.eos_config = lambda **kwargs: calls.append(kwargs) or {"failed": False}
+
+    result = host.configure_ospf(INTERFACES, router_id="10.1.0.1")
+
+    assert not result["failed"]
+    assert calls[0]["parents"] == ["router ospf 1 vrf ARISTA01T1"]
+    assert "redistribute bgp" in calls[0]["lines"]
+    assert "default-information originate" in calls[0]["lines"]
+    assert "redistribute static" in calls[0]["lines"]
 
 
 def test_sonic_ospf_command_generation_preserves_redistribution():
@@ -251,19 +274,11 @@ def test_route_comparisons_are_nonempty_and_real():
     assert actual == expected
 
 
-def test_ceos_expected_routes_use_configured_loopbacks():
+def test_all_backends_expect_preexisting_bgp_prefixes():
     expected_routes = _extract_function(_CONFTEST_PATH, "_expected_ospf_routes")
-    configured = [
-        {"loopback": "10.1.0.2/32"},
-        {"loopback": "10.1.0.1/32"},
-    ]
-    assert expected_routes(True, ["203.0.113.0/24"], configured) == [
-        "10.1.0.1/32",
-        "10.1.0.2/32",
-    ]
-    assert expected_routes(False, ["203.0.113.0/24"], configured) == [
-        "203.0.113.0/24"
-    ]
+    bgp_routes = ["0.0.0.0/0", "203.0.113.0/24"]
+
+    assert expected_routes(bgp_routes) == bgp_routes
 
 
 def test_bfd_generation_has_no_explicit_peer():
