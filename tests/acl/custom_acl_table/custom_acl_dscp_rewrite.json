@@ -29,6 +29,16 @@
             "PRIORITY": "1002",
             "DSCP": "8",
             "DSCP_ACTION": "63"
+        },
+        "DSCP_REWRITE_TEST|RULE_3_TO_0": {
+            "PRIORITY": "1003",
+            "DSCP": "3",
+            "DSCP_ACTION": "0"
+        },
+        "DSCP_REWRITE_TEST|RULE_4_TO_0": {
+            "PRIORITY": "1004",
+            "DSCP": "4",
+            "DSCP_ACTION": "0"
         }
     }
 }

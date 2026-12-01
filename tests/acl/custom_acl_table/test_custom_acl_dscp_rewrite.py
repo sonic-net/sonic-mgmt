@@ -107,7 +107,8 @@ def dscp_context(supported_dscp_stage, duthosts, enum_dut_hostname, tbinfo,
         str(interface["peer_addr"]) for interface in facts["minigraph_portchannel_interfaces"]
         if ipaddress.ip_address(str(interface["peer_addr"])).version == version
     ))
-    if not vlan_interfaces or len(destinations) < len(rules) + 1:
+    rewritten_dscps = list(dict.fromkeys(rule["DSCP_ACTION"] for rule in rules.values()))
+    if not vlan_interfaces or len(destinations) < len(rewritten_dscps) + 1:
         pytest.skip("This test requires a VLAN address and four upstream peer addresses for {}".format(family))
     vlan_interface = ipaddress.ip_interface(
         "{}/{}".format(vlan_interfaces[0]["addr"], vlan_interfaces[0]["prefixlen"])
@@ -125,7 +126,8 @@ def dscp_context(supported_dscp_stage, duthosts, enum_dut_hostname, tbinfo,
         table_type["MATCHES"] = [match_fields.get(field, field) for field in table_type["MATCHES"]]
     table["stage"] = stage
     table["ports"] = [source_port] if stage == "ingress" else list(facts["minigraph_portchannels"])
-    for index, rule in enumerate(rules.values()):
+    for rule in rules.values():
+        index = rewritten_dscps.index(rule["DSCP_ACTION"])
         rule[source_match] = "{}/{}".format(sources[0], prefix_length)
         rule[destination_match] = "{}/{}".format(destinations[index], prefix_length)
 
@@ -153,7 +155,10 @@ def dscp_context(supported_dscp_stage, duthosts, enum_dut_hostname, tbinfo,
             "family": family,
             "rules": rules,
             "sources": [str(address) for address in sources],
-            "destinations": destinations,
+            "destinations": {
+                name: rule[destination_match].split("/")[0] for name, rule in rules.items()
+            },
+            "unmatched_destination": destinations[len(rewritten_dscps)],
             "source_port": facts["minigraph_ptf_indices"][source_port],
             "uplinks": [facts["minigraph_ptf_indices"][port] for port in uplinks],
             "uplink_names": {
@@ -183,11 +188,10 @@ def test_custom_acl_dscp_rewrite(dscp_context, ptfadapter, rule_name):
     rule = context["rules"][rule_name]
     original_dscp = int(rule["DSCP"])
     rewritten_dscp = int(rule["DSCP_ACTION"])
-    matching_destination = list(context["rules"]).index(rule_name)
     for mismatch in ["source", "destination", "dscp", None]:
         source = context["sources"][1 if mismatch == "source" else 0]
-        destination_index = len(context["rules"]) if mismatch == "destination" else matching_destination
-        destination = context["destinations"][destination_index]
+        destination = context["unmatched_destination"] if mismatch == "destination" \
+            else context["destinations"][rule_name]
         input_dscp = original_dscp ^ 1 if mismatch == "dscp" else original_dscp
         for ecn in [0, 3]:
             input_tos = (input_dscp << 2) | ecn
