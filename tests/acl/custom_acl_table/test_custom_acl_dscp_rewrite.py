@@ -1,6 +1,7 @@
 import copy
 import ipaddress
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,7 @@ from ptf.mask import Mask
 
 from tests.common.config_reload import config_reload
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.utilities import wait_until
+from tests.common.utilities import get_egress_queue_pkt_count_all_prio, wait_until
 
 
 pytestmark = [
@@ -20,15 +21,22 @@ pytestmark = [
 ]
 
 BACKUP_PATH = "/tmp/custom_acl_dscp_original.json"
+QUEUE_PACKET_COUNT = 500
+logger = logging.getLogger(__name__)
 with Path(__file__).with_name("custom_acl_dscp_rewrite.json").open() as config_file:
     ACL_CONFIG = json.load(config_file)
+
+
+@pytest.fixture(scope="module", params=[False, True], ids=["dscp_only", "dscp_and_tc"])
+def set_tc(request):
+    return request.param
 
 
 @pytest.fixture(scope="module", params=[
     ("ingress", "ipv4"), ("ingress", "ipv6"),
     ("egress", "ipv4"), ("egress", "ipv6"),
 ])
-def supported_dscp_stage(request, duthosts, enum_dut_hostname):
+def supported_dscp_stage(request, duthosts, enum_dut_hostname, set_tc):
     """Skip unsupported DSCP rewrite stages before configuring the test ACL."""
     dut = duthosts[enum_dut_hostname]
     if dut.is_multi_asic:
@@ -39,13 +47,25 @@ def supported_dscp_stage(request, duthosts, enum_dut_hostname):
     )["stdout"].strip().split(",")
     if "DSCP_ACTION" not in actions:
         pytest.skip("{} does not support SET_DSCP at {}".format(dut.hostname, stage))
-    return stage, family
+    if set_tc and "TC_ACTION" not in actions:
+        pytest.skip("{} does not support TC_ACTION at {}".format(dut.hostname, stage))
+    return stage, family, set_tc
+
+
+def _port_qos_map(config, port, field, table):
+    bindings = dict(config["PORT_QOS_MAP"].get("global", {}))
+    for ports, values in config["PORT_QOS_MAP"].items():
+        if port in ports.split(","):
+            bindings.update(values)
+    name = bindings.get(field, "").strip("[]").split("|")[-1]
+    return config[table].get(name, {})
 
 
 @pytest.fixture(scope="module")
-def dscp_context(supported_dscp_stage, duthosts, enum_dut_hostname, tbinfo):
+def dscp_context(supported_dscp_stage, duthosts, enum_dut_hostname, tbinfo,
+                 config_active_active_dualtor_active_standby_module):
     dut = duthosts[enum_dut_hostname]
-    stage, family = supported_dscp_stage
+    stage, family, set_tc = supported_dscp_stage
     config = copy.deepcopy(ACL_CONFIG)
     table = next(iter(config["ACL_TABLE"].values()))
     rules = config["ACL_RULE"]
@@ -61,6 +81,22 @@ def dscp_context(supported_dscp_stage, duthosts, enum_dut_hostname, tbinfo):
     ]
     if not uplinks or source_port not in facts["minigraph_ptf_indices"]:
         pytest.skip("This test requires a downstream physical port and routed uplink portchannels")
+    qos_config = {}
+    if set_tc:
+        for name in ("PORT_QOS_MAP", "DSCP_TO_TC_MAP", "TC_TO_QUEUE_MAP"):
+            qos_config[name] = json.loads(dut.shell("sonic-cfggen -d --var-json {}".format(name))["stdout"])
+        dscp_to_tc = _port_qos_map(qos_config, source_port, "dscp_to_tc_map", "DSCP_TO_TC_MAP")
+        for rule in rules.values():
+            if rule["DSCP_ACTION"] not in dscp_to_tc:
+                pytest.skip("No ingress DSCP-to-TC mapping for rewritten DSCP")
+            rule["TC_ACTION"] = dscp_to_tc[rule["DSCP_ACTION"]]
+        for port in uplinks:
+            tc_to_queue = _port_qos_map(qos_config, port, "tc_to_queue_map", "TC_TO_QUEUE_MAP")
+            if any(rule["TC_ACTION"] not in tc_to_queue
+                   or dscp_to_tc.get(rule["DSCP"]) not in tc_to_queue for rule in rules.values()):
+                pytest.skip("No egress TC-to-queue mapping for test traffic")
+    else:
+        next(iter(config["ACL_TABLE_TYPE"].values()))["ACTIONS"].remove("TC_ACTION")
     version = 4 if family == "ipv4" else 6
     vlan_interfaces = [
         interface for interface in facts["minigraph_vlan_interfaces"]
@@ -110,6 +146,9 @@ def dscp_context(supported_dscp_stage, duthosts, enum_dut_hostname, tbinfo):
             )),
             "DSCP rewrite rules did not become active",
         )
+        if config_active_active_dualtor_active_standby_module:
+            peer = next(host for host in duthosts if host.hostname != dut.hostname)
+            config_active_active_dualtor_active_standby_module(dut, peer, [source_port], unconditionally=True)
         yield {
             "family": family,
             "rules": rules,
@@ -117,18 +156,28 @@ def dscp_context(supported_dscp_stage, duthosts, enum_dut_hostname, tbinfo):
             "destinations": destinations,
             "source_port": facts["minigraph_ptf_indices"][source_port],
             "uplinks": [facts["minigraph_ptf_indices"][port] for port in uplinks],
+            "uplink_names": {
+                facts["minigraph_ptf_indices"][port]: port for port in uplinks
+            },
+            "dut": dut,
+            "qos_config": qos_config,
+            "set_tc": set_tc,
+            "ingress_port": source_port,
             "router_mac": dut.get_dut_iface_mac(vlan_name)
             if "dualtor" in tbinfo["topo"]["name"] else dut.facts["router_mac"],
         }
     finally:
         dut.shell("cp {} /etc/sonic/config_db.json".format(BACKUP_PATH))
         config_reload(dut, wait_for_bgp=True, yang_validate=False)
+        if config_active_active_dualtor_active_standby_module:
+            for host in duthosts:
+                host.shell("config mux mode auto {}".format(source_port))
         dut.file(path=BACKUP_PATH, state="absent")
 
 
 @pytest.mark.parametrize("rule_name", list(ACL_CONFIG["ACL_RULE"]), ids=lambda name: name.split("|")[1])
 def test_custom_acl_dscp_rewrite(dscp_context, ptfadapter, rule_name):
-    """Verify three-field ACL matches rewrite DSCP, while misses and ECN remain unchanged."""
+    """Verify DSCP rewrite, optional TC queue selection, independent misses, and ECN preservation."""
     context = dscp_context
     family = context["family"]
     rule = context["rules"][rule_name]
@@ -165,4 +214,52 @@ def test_custom_acl_dscp_rewrite(dscp_context, ptfadapter, rule_name):
             masked.set_do_not_care_scapy(scapy.Ether, "dst")
             ptfadapter.dataplane.flush()
             testutils.send(ptfadapter, context["source_port"], packet)
-            testutils.verify_packet_any_port(ptfadapter, masked, context["uplinks"], timeout=5)
+            egress_index, _ = testutils.verify_packet_any_port(
+                ptfadapter, masked, context["uplinks"], timeout=5
+            )
+
+    if context["set_tc"]:
+        dut = context["dut"]
+        port = context["uplink_names"][context["uplinks"][egress_index]]
+        tc_to_queue = _port_qos_map(context["qos_config"], port, "tc_to_queue_map", "TC_TO_QUEUE_MAP")
+        dscp_to_tc = _port_qos_map(
+            context["qos_config"], context["ingress_port"], "dscp_to_tc_map", "DSCP_TO_TC_MAP"
+        )
+        expected_queue = int(tc_to_queue[rule["TC_ACTION"]])
+        original_queue = int(tc_to_queue[dscp_to_tc[rule["DSCP"]]])
+
+        def queue_counters_ready():
+            stats = json.loads(dut.shell("queuestat -jp {}".format(port))["stdout"]).get(port, {})
+            return all(stats.get("UC{}".format(queue), {}).get("totalpacket") not in (None, "N/A")
+                       for queue in {expected_queue, original_queue})
+
+        pytest_assert(wait_until(30, 2, 0, queue_counters_ready), "Queue packet counters are unavailable")
+        before = get_egress_queue_pkt_count_all_prio(dut, port)
+        ptfadapter.dataplane.flush()
+        testutils.send(ptfadapter, context["source_port"], packet, count=QUEUE_PACKET_COUNT)
+        received = testutils.dp_poll(ptfadapter, exp_pkt=masked, timeout=5)
+        pytest_assert(isinstance(received, ptfadapter.dataplane.PollSuccess)
+                      and received.port == context["uplinks"][egress_index],
+                      "Queue test burst did not use the expected egress port")
+
+        def queue_updated():
+            return get_egress_queue_pkt_count_all_prio(dut, port)[expected_queue] - before[expected_queue] \
+                >= QUEUE_PACKET_COUNT
+
+        pytest_assert(wait_until(30, 2, 0, queue_updated), "Rewritten DSCP queue did not count the test burst")
+        after = get_egress_queue_pkt_count_all_prio(dut, port)
+        deltas = [current - previous for current, previous in zip(after, before)]
+        logger.info(
+            "%s %s DSCP %s->%s TC %s expected queue %s original queue %s sent %s deltas %s",
+            dut.hostname, port, original_dscp, rewritten_dscp, rule["TC_ACTION"],
+            expected_queue, original_queue, QUEUE_PACKET_COUNT, deltas,
+        )
+        pytest_assert(
+            QUEUE_PACKET_COUNT <= deltas[expected_queue] <= QUEUE_PACKET_COUNT * 1.05,
+            "Unexpected rewritten DSCP queue count: {}".format(deltas),
+        )
+        if original_queue != expected_queue:
+            pytest_assert(
+                deltas[original_queue] < QUEUE_PACKET_COUNT * 0.05,
+                "Test burst remained in the original DSCP queue: {}".format(deltas),
+            )

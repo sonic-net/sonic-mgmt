@@ -2,7 +2,7 @@
     "ACL_TABLE_TYPE": {
         "DSCP_REWRITE_TEST": {
             "MATCHES": ["SRC_IP", "DST_IP", "DSCP"],
-            "ACTIONS": ["DSCP_ACTION", "PACKET_ACTION", "COUNTER"],
+            "ACTIONS": ["DSCP_ACTION", "TC_ACTION", "PACKET_ACTION", "COUNTER"],
             "BIND_POINTS": ["PORT", "PORTCHANNEL"]
         }
     },
