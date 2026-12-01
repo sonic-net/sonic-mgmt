@@ -494,7 +494,8 @@ def run_icmp_responder(duthosts, rand_one_dut_hostname, ptfhost, tbinfo, request
     ptfhost.copy(src=os.path.join(SCRIPTS_SRC_DIR, ICMP_RESPONDER_PY), dest=OPT_DIR)
 
     logger.info("Start running icmp_responder")
-    templ = Template(open(os.path.join(TEMPLATES_DIR, ICMP_RESPONDER_CONF_TEMPL)).read())
+    with open(os.path.join(TEMPLATES_DIR, ICMP_RESPONDER_CONF_TEMPL)) as templ_file:
+        templ = Template(templ_file.read(), autoescape=True)
     ptf_indices = duthost.get_extended_minigraph_facts(tbinfo)["minigraph_ptf_indices"]
     if duthost.is_multi_asic:
         # The VLANs are in the namespaces of the front-end ASICs, each ASIC may have its own VLAN MAC
