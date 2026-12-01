@@ -376,9 +376,13 @@ def common_setup_teardown(rand_selected_dut, ptf_setup_teardown, ptfhost, tbinfo
     if is_ipv6_only:
         if ipv6_nh is None:
             pytest.skip("Failed to add IPv6 route to dut lo address")
-    else:
-        if ipv4_nh is None and ipv6_nh is None:
-            pytest.skip("Failed to add route to dut lo address")
+    elif tbinfo['topo']['properties'].get('topo_is_multi_vrf', False):
+        pytest_assert(
+            ipv4_nh is not None and ipv6_nh is not None,
+            "Both converged BGP Sentinel transport paths must be reachable",
+        )
+    elif ipv4_nh is None and ipv6_nh is None:
+        pytest.skip("Failed to add route to dut lo address")
 
     ibgp_sessions = []
     if ipv4_nh is not None:

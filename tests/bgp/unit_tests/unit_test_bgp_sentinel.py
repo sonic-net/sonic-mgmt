@@ -4,6 +4,8 @@ from pathlib import Path
 import sys
 from unittest.mock import Mock, patch
 
+import pytest
+
 
 _TESTS_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_TESTS_DIR))
@@ -75,3 +77,58 @@ def test_failed_converged_probe_removes_only_the_test_route():
     commands = [call.args[0] for call in ptfhost.shell.call_args_list]
     assert commands[-1] == "ip -6 route del fc00:1::32/128 via fc0a::120 metric 50"
     assert "ip -6 route del fc00:1::32/128" not in commands
+
+
+@pytest.mark.parametrize(
+    "ipv4_nh, ipv6_nh",
+    [
+        ("10.10.247.32", None),
+        (None, "fc0a::120"),
+    ],
+)
+def test_converged_dual_stack_setup_requires_both_transport_families(ipv4_nh, ipv6_nh):
+    duthost = Mock()
+    ptfhost = Mock(mgmt_ip="10.0.0.1")
+    ptf_setup = (
+        "10.1.0.32",
+        "fc00:1::32",
+        ipv4_nh,
+        ipv6_nh,
+        "10.10.247.33",
+        "fc0a::121",
+    )
+    tbinfo = {"topo": {"properties": {"topo_is_multi_vrf": True}}}
+
+    with patch.object(sentinel, "is_ipv6_only_topology", return_value=False), \
+            patch.object(sentinel, "wait_until") as wait:
+        fixture = sentinel.common_setup_teardown.__wrapped__(duthost, ptf_setup, ptfhost, tbinfo)
+        with pytest.raises(
+            pytest.fail.Exception,
+            match="Both converged BGP Sentinel transport paths must be reachable",
+        ):
+            next(fixture)
+
+    wait.assert_not_called()
+
+
+def test_converged_ipv6_only_setup_preserves_ipv6_session():
+    duthost = Mock()
+    ptfhost = Mock(mgmt_ip="10.0.0.1")
+    ptf_setup = (
+        "10.1.0.32",
+        "fc00:1::32",
+        None,
+        "fc0a::120",
+        "10.10.247.33",
+        "fc0a::121",
+    )
+    tbinfo = {"topo": {"properties": {"topo_is_multi_vrf": True}}}
+
+    with patch.object(sentinel, "is_ipv6_only_topology", return_value=True), \
+            patch.object(sentinel, "wait_until", return_value=True):
+        fixture = sentinel.common_setup_teardown.__wrapped__(duthost, ptf_setup, ptfhost, tbinfo)
+        setup = next(fixture)
+
+    assert setup[5] == ["fc0a::121"]
+    with pytest.raises(StopIteration):
+        next(fixture)
