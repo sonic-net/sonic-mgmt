@@ -587,9 +587,9 @@ class CsonicHost(NeighborDevice):
     def configure_ospf(self, interfaces, router_id, area='0.0.0.0', bfd=False):
         """Configure FRR OSPF using the same intent accepted by EosHost.
 
-        cSONiC advertises the fixture's preexisting BGP RIB and originates its
-        default; cEOS instead advertises configured loopbacks as native OSPF
-        networks. Both contracts redistribute fixture-owned static routes.
+        All supported neighbor backends redistribute their preexisting BGP
+        RIB, originate its default route, and redistribute fixture-owned
+        static routes.
         """
         daemons = ['ospfd']
         if bfd:

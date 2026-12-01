@@ -739,10 +739,9 @@ class EosHost(AnsibleHostBase):
 
         An interface may be a name or a mapping containing ``name`` and an
         optional ``mtu_ignore`` flag. Each device class translates this common
-        intent into its native commands. EOS advertises configured loopbacks
-        as native OSPF interface networks, unlike SONiC/cSONiC which
-        redistribute their preexisting BGP RIB and originate default. Both
-        contracts redistribute fixture-owned static routes.
+        intent into its native commands. All supported neighbor backends
+        redistribute their preexisting BGP RIB, originate its default route,
+        and redistribute fixture-owned static routes.
         """
         results = []
         process = _ospf_process_parent(self.bgp_vrf)
@@ -750,6 +749,8 @@ class EosHost(AnsibleHostBase):
             process_result = self.eos_config(
                 lines=[
                     'router-id {}'.format(router_id),
+                    'redistribute bgp',
+                    'default-information originate',
                     'redistribute static',
                 ] + (['bfd default', 'bfd adjacency state any'] if bfd else []),
                 parents=[process],
