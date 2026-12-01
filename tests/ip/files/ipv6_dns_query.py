@@ -10,6 +10,29 @@ import subprocess
 import sys
 
 
+NATIVE_LOOKUP = """
+import json
+import socket
+import sys
+
+try:
+    rows = socket.getaddrinfo(sys.argv[1], None, socket.AF_INET, socket.SOCK_STREAM)
+except socket.gaierror as err:
+    result = {"native_error": str(err)}
+else:
+    result = {"native": sorted({r[4][0] for r in rows})}
+print(json.dumps(result))
+"""
+
+
+def native_lookup(fqdn):
+    # Bound libc's lookup separately so its failure cannot interrupt the directed query.
+    try:
+        return json.loads(subprocess.check_output([sys.executable, "-c", NATIVE_LOOKUP, fqdn], timeout=10))
+    except subprocess.TimeoutExpired:
+        return {"native_error": "DNS lookup timed out"}
+
+
 def ip_json(*args):
     return json.loads(subprocess.check_output(["ip", "-j"] + list(args)))
 
@@ -63,7 +86,15 @@ def exchange(server, iface, sources, wire):
 
 
 def timed_out(signum, frame):
-    raise TimeoutError("DNS lookup timed out")
+    raise TimeoutError("DNS exchange timed out")
+
+
+def timed_exchange(server, iface, sources, wire):
+    try:
+        signal.alarm(10)
+        return exchange(server, iface, sources, wire)
+    finally:
+        signal.alarm(0)
 
 
 def probe(fqdn, wire, iface, dut_netns=None):
@@ -80,24 +111,14 @@ def probe(fqdn, wire, iface, dut_netns=None):
     if not servers:
         raise ValueError("no non-loopback IPv6 nameserver in this context's resolv.conf")
 
+    result = native_lookup(fqdn)
+    result["replies"] = []
     signal.signal(signal.SIGALRM, timed_out)
-    result = {"replies": []}
-    try:
-        signal.alarm(10)
-        rows = socket.getaddrinfo(fqdn, None, socket.AF_INET, socket.SOCK_STREAM)
-        result["native"] = sorted({r[4][0] for r in rows})
-    except (socket.gaierror, TimeoutError) as err:
-        result["native_error"] = str(err)
-    finally:
-        signal.alarm(0)
     for server in servers:
         try:
-            signal.alarm(10)
-            result["replies"].append({"wire": exchange(server, iface, sources, wire)})
+            result["replies"].append({"wire": timed_exchange(server, iface, sources, wire)})
         except (OSError, ValueError, subprocess.CalledProcessError) as err:
             result["replies"].append({"error": str(err)})
-        finally:
-            signal.alarm(0)
     return result
 
 
