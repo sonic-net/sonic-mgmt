@@ -2,7 +2,6 @@ import logging
 import re
 import shlex
 import sys
-import time
 
 import pytest
 
@@ -35,10 +34,6 @@ def _ospf_route_prefixes(output):
 
 
 def _configure_dut_ospf(duthost, setup_info):
-    output = duthost.shell('vtysh -c "show ip ospf neighbor"')['stdout']
-    if _ospf_neighbor_rows(output):
-        return
-
     start = (
         "docker exec bgp bash -lc "
         "'pgrep -x ospfd >/dev/null || /usr/lib/frr/ospfd -d'"
@@ -70,7 +65,6 @@ def _configure_dut_ospf(duthost, setup_info):
         duthost.shell(_vtysh(commands), module_ignore_errors=True),
         "configuring DUT OSPF",
     )
-    time.sleep(5)
 
 
 def test_ospf_neighborship(ospf_setup, duthosts, rand_one_dut_hostname):
@@ -79,6 +73,11 @@ def test_ospf_neighborship(ospf_setup, duthosts, rand_one_dut_hostname):
     assert expected_prefixes, "OSPF route comparison requires nonempty expected prefixes"
 
     _configure_dut_ospf(duthost, ospf_setup)
+
+    # Always wait for complete peer and route convergence before taking the
+    # assertion snapshots, even when stale/existing rows were already visible.
+    ospf_helpers.wait_for_ospf_peers(duthost, ospf_setup['nbr_addr'].values())
+    ospf_helpers.wait_for_ospf_routes(duthost, expected_prefixes)
 
     neighbor_output = duthost.shell('vtysh -c "show ip ospf neighbor"')['stdout']
     neighbors = _ospf_neighbor_rows(neighbor_output)

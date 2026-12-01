@@ -25,6 +25,18 @@ def _sonic_intf_name(name):
     return name.replace('Port-Channel', 'PortChannel')
 
 
+def _ospf_vtysh_failed(result):
+    """Recognize command failure without rejecting benign prose in FRR output."""
+    if result.get('rc', 0) != 0:
+        return True
+    output = '{}\n{}'.format(result.get('stdout', ''), result.get('stderr', ''))
+    return bool(re.search(
+        r'^\s*%\s+(?:Unknown command|Invalid input|Command incomplete|Ambiguous command)\b',
+        output,
+        flags=re.IGNORECASE | re.MULTILINE,
+    ))
+
+
 def _apply_intf_map(value, intf_map):
     """Translate logical interface tokens to this converged prime's names."""
     if not intf_map or value is None:
@@ -527,12 +539,7 @@ class CsonicHost(NeighborDevice):
     def _ospf_process(self):
         if not self.bgp_vrf:
             return 'router ospf'
-        match = re.search(r'(\d+)', self.bgp_vrf)
-        if not match:
-            raise ValueError(
-                'Unable to derive OSPF process ID from VRF {}'.format(self.bgp_vrf)
-            )
-        return 'router ospf {} vrf {}'.format(int(match.group(1)), self.bgp_vrf)
+        return 'router ospf vrf {}'.format(self.bgp_vrf)
 
     def _ospf_interface_options(self, interface):
         if isinstance(interface, dict):
@@ -546,8 +553,7 @@ class CsonicHost(NeighborDevice):
             ' '.join('-c {}'.format(shlex.quote(item)) for item in commands)
         )
         result = self._docker_exec(command, module_ignore_errors=True)
-        output = '{}\n{}'.format(result.get('stdout', ''), result.get('stderr', '')).lower()
-        if any(marker in output for marker in ('% unknown command', 'error', 'invalid')):
+        if _ospf_vtysh_failed(result):
             result = dict(result)
             result['failed'] = True
         return result
@@ -579,7 +585,12 @@ class CsonicHost(NeighborDevice):
         ])
 
     def configure_ospf(self, interfaces, router_id, area='0.0.0.0', bfd=False):
-        """Configure FRR OSPF using the same intent accepted by EosHost."""
+        """Configure FRR OSPF using the same intent accepted by EosHost.
+
+        cSONiC advertises the fixture's preexisting BGP RIB and originates its
+        default; cEOS instead advertises configured loopbacks as native OSPF
+        networks. Both contracts redistribute fixture-owned static routes.
+        """
         daemons = ['ospfd']
         if bfd:
             daemons.append('bfdd')
@@ -595,7 +606,7 @@ class CsonicHost(NeighborDevice):
         commands = [
             'configure terminal',
             self._ospf_process(),
-            'router-id {}'.format(router_id),
+            'ospf router-id {}'.format(router_id),
         ]
         commands.extend(
             'network {} area {}'.format(network, area)

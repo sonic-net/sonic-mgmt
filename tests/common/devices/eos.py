@@ -739,7 +739,10 @@ class EosHost(AnsibleHostBase):
 
         An interface may be a name or a mapping containing ``name`` and an
         optional ``mtu_ignore`` flag. Each device class translates this common
-        intent into its native commands.
+        intent into its native commands. EOS advertises configured loopbacks
+        as native OSPF interface networks, unlike SONiC/cSONiC which
+        redistribute their preexisting BGP RIB and originate default. Both
+        contracts redistribute fixture-owned static routes.
         """
         results = []
         process = _ospf_process_parent(self.bgp_vrf)
