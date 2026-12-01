@@ -4,7 +4,10 @@ Helper functions for ERSPAN sampled port mirroring with truncation tests.
 
 import time
 import logging
+from contextlib import contextmanager
 from socket import IPPROTO_GRE, IPPROTO_TCP
+
+import pytest
 
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.sonic_db import AsicDbCli, SonicDbCli
@@ -171,14 +174,54 @@ ERSPAN_QUEUE = "0"
 ERSPAN_DEFAULT_DIRECTION = "rx"
 
 
-def remove_mirror_session(duthost, session_name):
-    '''Wait for this session's source bindings to detach in ASIC_DB before deleting the export.'''
-    for (port, direction), entry in sample_bindings(duthost).items():
-        if entry['mirror_session'] == session_name:
-            duthost.command('config mirror_session sample remove {} {} {}'.format(session_name, port, direction))
+@contextmanager
+def collect_cleanup_error(errors, action):
+    try:
+        yield
+    except (Exception, pytest.fail.Exception) as exc:
+        errors.append(f'{action}: {exc}')
+
+
+def remove_mirror_session(duthost, session_name, *, on_binding=None, pending_cleanup=None):
+    '''Remove owned bindings and export. Per-test finalizers pass pending_cleanup for one retry.'''
+    errors = []
+    to_detach = set()
+    attempts = 2 if pending_cleanup is not None else 1
+    if pending_cleanup is not None:
+        pending_cleanup.discard(session_name)
+
+    def remove_config(action, remove):
+        for _ in range(attempts):
+            previous = len(errors)
+            with collect_cleanup_error(errors, action):
+                remove()
+            if len(errors) == previous:
+                return
+        if pending_cleanup is not None:
+            pending_cleanup.add(session_name)
+
+    def remove_bindings():
+        bindings = [key for key, entry in sample_bindings(duthost).items()
+                    if entry.get('mirror_session') == session_name]
+        to_detach.update(bindings)
+        # A failed add can still leave a binding.
+        if bindings and on_binding is not None:
+            on_binding(session_name)
+        for port, direction in bindings:
+            with collect_cleanup_error(errors, f'remove {port}|{direction}'):
+                duthost.command('config mirror_session sample remove {} {} {}'.format(session_name, port, direction))
+
+    def remove_export():
+        if config_db_key_exists(duthost, 'MIRROR_SESSION|' + session_name):
+            duthost.command('config mirror_session remove {}'.format(session_name))
+
+    remove_config('read sampled bindings', remove_bindings)
+    for port, direction in sorted(to_detach):
+        with collect_cleanup_error(errors, f'wait for {port}|{direction} to detach'):
             wait_for_sample_binding(duthost, port, direction, enabled=False)
-    if config_db_key_exists(duthost, 'MIRROR_SESSION|' + session_name):
-        duthost.command('config mirror_session remove {}'.format(session_name))
+    remove_config('remove export', remove_export)
+    if errors:
+        pytest.fail('Cleanup of {} failed:\n{}'.format(session_name, '\n'.join(errors)))
 
 
 def sample_bindings(duthost):

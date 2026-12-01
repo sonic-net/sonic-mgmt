@@ -28,7 +28,7 @@
 |:---:|:-----------:|:------------------------|:--------------------------------------------------------|
 | 0.1 |  05/21/2026 | Janet Cui               | Initial version                                         |
 | 0.2 |  10/24/2026 | Janet Cui               | Unified routed testing across topologies                 |
-| 0.3 |  11/18/2026 |                         | Per-port ERSPAN sampling and truncation                 |
+| 0.3 |  11/18/2026 | Janet Cui               | Per-port ERSPAN sampling and truncation                 |
 
 ## 2 Definition/Abbreviation
 

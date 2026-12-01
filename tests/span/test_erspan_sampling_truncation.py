@@ -168,9 +168,9 @@ def test_create_erspan_session_config_fields(
 
     duthost = duthosts[rand_one_dut_hostname]
     session_name = mirror_session_cleanup("test_create_config")
-
-    create_erspan_session_config(
-        duthost, session_name,
+    create_session = request.getfixturevalue('create_sampled_session')
+    create_session(
+        session_name,
         source_port=erspan_config_source,
         direction=sampling_direction,
         **create_kwargs)
@@ -183,6 +183,7 @@ def test_create_erspan_session_config_fields(
 
 @pytest.mark.parametrize('sampling_direction', ['rx', 'tx', 'both'], indirect=True)
 def test_remove_erspan_session_with_sampling(
+        request,
         duthosts,
         rand_one_dut_hostname,
         erspan_config_source,
@@ -193,8 +194,9 @@ def test_remove_erspan_session_with_sampling(
     '''
     duthost = duthosts[rand_one_dut_hostname]
     session_name = mirror_session_cleanup("test_remove_session")
-    create_erspan_session_config(
-        duthost, session_name, sample_rate=256,
+    create_session = request.getfixturevalue('create_sampled_session')
+    create_session(
+        session_name, sample_rate=256,
         source_port=erspan_config_source,
         direction=sampling_direction)
     assert sample_bindings(duthost) == _expected_bindings(session_name, erspan_config_source, sampling_direction, 256)
@@ -250,6 +252,7 @@ def test_invalid_truncate_size_rejected(duthosts, rand_one_dut_hostname, mirror_
 
 @pytest.mark.parametrize('sampling_direction', ['rx', 'tx', 'both'], indirect=True)
 def test_show_mirror_session_displays_new_columns(
+        request,
         duthosts,
         rand_one_dut_hostname,
         erspan_config_source,
@@ -261,8 +264,9 @@ def test_show_mirror_session_displays_new_columns(
     '''
     duthost = duthosts[rand_one_dut_hostname]
     session_name = mirror_session_cleanup("test_show_cols")
-    create_erspan_session_config(
-        duthost, session_name, sample_rate=512, truncate_size=128,
+    create_session = request.getfixturevalue('create_sampled_session')
+    create_session(
+        session_name, sample_rate=512, truncate_size=128,
         source_port=erspan_config_source,
         direction=sampling_direction)
     rows = duthost.show_and_parse('show mirror_session sample')
@@ -274,6 +278,7 @@ def test_show_mirror_session_displays_new_columns(
 
 @pytest.mark.parametrize('sampling_direction', ['rx', 'tx', 'both'], indirect=True)
 def test_erspan_sampling_config_high_rate(
+        request,
         duthosts,
         rand_one_dut_hostname,
         erspan_config_source,
@@ -287,8 +292,9 @@ def test_erspan_sampling_config_high_rate(
     '''
     duthost = duthosts[rand_one_dut_hostname]
     session_name = mirror_session_cleanup("test_high_rate")
-    create_erspan_session_config(
-        duthost, session_name, sample_rate=DEFAULT_SAMPLE_RATE,
+    create_session = request.getfixturevalue('create_sampled_session')
+    create_session(
+        session_name, sample_rate=DEFAULT_SAMPLE_RATE,
         source_port=erspan_config_source,
         direction=sampling_direction)
     assert sample_bindings(duthost) == _expected_bindings(
