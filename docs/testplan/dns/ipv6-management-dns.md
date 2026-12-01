@@ -1,9 +1,9 @@
 # IPv6 management DNS
 
 `ip/test_mgmt_ipv6_only.py::test_dns_ipv6_only` runs on frontend DUTs in
-the existing IPv6-only management suite. It works on single-ASIC switches
-and multi-ASIC line cards; it does not assume that every ASIC namespace
-hosts a DNS client.
+the existing IPv6-only management suite with `--device_type=physical`.
+It works on single-ASIC switches and multi-ASIC line cards; it does not
+assume that every ASIC namespace hosts a DNS client.
 
 `ipv6_dns_probe` is an optional test setting, not a DNS server list or a
 SONiC `CONFIG_DB` field. The test reads it from `tbinfo`: the matching
@@ -39,11 +39,10 @@ Isolated labs can instead declare their own directly served A RRset:
 ipv6_dns_probe:
   name: dns-probe.example.test.
   answers: [192.0.2.42]
-  # Optional: container (the required workload) and interface (default: eth0)
 ```
 
-In the selected context, the case checks that management has IPv6 and no
-IPv4, then requires **both** a correct native application lookup and a
+In the selected context, the case checks that management `eth0` has IPv6
+and no IPv4. It requires **both** a correct native application lookup and a
 matching DNS answer from at least one configured IPv6 resolver on the
 management route. The directed query binds its IPv6 management source;
 the code checks transaction ID, question, response code and A RRset, and

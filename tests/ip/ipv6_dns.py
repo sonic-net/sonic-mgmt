@@ -42,8 +42,8 @@ def reply_error(wire, query, expected):
 
 def validate_profile(profile):
     assert isinstance(profile, dict), "ipv6_dns_probe must be a mapping"
-    assert set(profile) <= {"name", "answers", "container", "interface"}, "unknown ipv6_dns_probe field"
-    for key in ("name", "container", "interface"):
+    assert set(profile) <= {"name", "answers", "container"}, "unknown ipv6_dns_probe field"
+    for key in ("name", "container"):
         if key in profile:
             assert isinstance(profile[key], str) and profile[key].strip("."), f"invalid {key} in ipv6_dns_probe"
     assert ("name" in profile) == ("answers" in profile), "supply both name and answers for a custom record"
@@ -60,7 +60,7 @@ def verify_ipv6_dns(dut, profile):
     container = profile.get("container")
     context = f"{dut.hostname}/{container or 'host'}"
     query = DNS(id=randbelow(65536), rd=1, qd=DNSQR(qname=name, qtype="A"))
-    argv = ["python3", "-c", PROBE.read_text(), name, bytes(query).hex(), profile.get("interface", "eth0")]
+    argv = ["python3", "-c", PROBE.read_text(), name, bytes(query).hex(), "eth0"]
     if container:
         dut_netns = dut.command(argv=["readlink", "/proc/self/ns/net"])["stdout"].strip()
         argv = ["docker", "exec", container, *argv, dut_netns]

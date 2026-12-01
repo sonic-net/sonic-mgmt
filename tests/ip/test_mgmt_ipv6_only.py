@@ -140,6 +140,9 @@ def test_show_features_ipv6_only(duthosts_ipv6_mgmt_only):  # noqa: F411, F811
 @pytest.mark.device_type("physical")
 def test_dns_ipv6_only(request, enum_frontend_dut_hostname, tbinfo, ipv6_only_mgmt_enabled):
     """Resolve a known name from the selected workload on IPv6-only management."""
+    # The device type filter also inherits the module's VS marker.
+    if request.config.getoption("--device_type") != "physical":
+        pytest.skip("IPv6 management DNS requires --device_type=physical")
     host = enum_frontend_dut_hostname
     profile = tbinfo.get("ipv6_dns_probe")
     if profile is None:
