@@ -3653,7 +3653,7 @@ ip/link_local/test_link_local_ip.py:
   xfail:
     reason: "Test crashes with ValueError on topologies without PortChannels"
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/26581 and 't1-d96u4' in topo_name and asic_type in ['mellanox']"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/26581 and ('t1-d96u4' in topo_name or 't1-d22u8s2' in topo_name)"
 
 ip/test_ip_packet.py:
   skip:
