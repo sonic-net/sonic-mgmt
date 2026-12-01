@@ -91,19 +91,33 @@ class EosHostStub:
     pass
 
 
+class SonicHostStub:
+    pass
+
+
+class CsonicHostStub:
+    pass
+
+
 def _load_helpers():
     tests_package = ModuleType("tests")
     common_package = ModuleType("tests.common")
     devices_package = ModuleType("tests.common.devices")
     eos_module = ModuleType("tests.common.devices.eos")
+    sonic_module = ModuleType("tests.common.devices.sonic")
+    csonic_module = ModuleType("tests.common.devices.csonic")
     utilities_module = ModuleType("tests.common.utilities")
     eos_module.EosHost = EosHostStub
+    sonic_module.SonicHost = SonicHostStub
+    csonic_module.CsonicHost = CsonicHostStub
     utilities_module.wait_until = lambda timeout, interval, delay, function, *args: function(*args)
     stubs = {
         "tests": tests_package,
         "tests.common": common_package,
         "tests.common.devices": devices_package,
         "tests.common.devices.eos": eos_module,
+        "tests.common.devices.sonic": sonic_module,
+        "tests.common.devices.csonic": csonic_module,
         "tests.common.utilities": utilities_module,
     }
     module = ModuleType("ospf_helpers_under_test")
@@ -159,7 +173,7 @@ def test_sonic_ospf_command_generation_preserves_redistribution():
         _SONIC_PATH,
         "SonicHost",
         ["_run_ospf_vtysh", "configure_ospf"],
-        ["_ospf_interface_options"],
+        ["_ospf_interface_options", "_ospf_vtysh_failed"],
     )
     host = host_class()
     commands = []
@@ -177,6 +191,8 @@ def test_sonic_ospf_command_generation_preserves_redistribution():
     assert "redistribute bgp" in vtysh
     assert "default-information originate" in vtysh
     assert "redistribute static" in vtysh
+    assert "ospf router-id 10.1.0.1" in vtysh
+    assert " -c router-id " not in vtysh
     assert "interface PortChannel1" in vtysh
     assert "ip ospf mtu-ignore" in vtysh
     assert "ip ospf bfd" in vtysh
@@ -202,6 +218,7 @@ def test_static_route_command_generation_matches_host_apis():
         _SONIC_PATH,
         "SonicHost",
         ["_run_ospf_vtysh", "add_static_route", "remove_static_route"],
+        ["_ospf_vtysh_failed"],
     )
     sonic = sonic_class()
     sonic_commands = []
@@ -248,20 +265,45 @@ def test_bfd_generation_has_no_explicit_peer():
     assert not any(command.startswith("peer ") for command in commands)
 
 
-def test_vpp_eos_selection_guard_is_narrow():
+@pytest.mark.parametrize("host_type,asic_type,topology,qualified", [
+    (EosHostStub, "vpp", "t0", True),
+    (EosHostStub, "vpp", "t0-64", False),
+    (EosHostStub, "vpp", "t1", False),
+    (EosHostStub, "broadcom", "t0", False),
+    (SonicHostStub, "vpp", "t0", False),
+    (CsonicHostStub, "vpp", "t0", False),
+])
+def test_actual_eos_backend_qualification_is_exact(host_type, asic_type, topology, qualified):
     helpers = _load_helpers()
-    vpp = SimpleNamespace(facts={"asic_type": "vpp"})
-    hw = SimpleNamespace(facts={"asic_type": "broadcom"})
-    t0 = {"topo": {"name": "t0"}}
-    t1 = {"topo": {"name": "t1"}}
+    host = host_type()
+    neighbors = {"neighbor": {"host": host}}
+    dut = SimpleNamespace(facts={"asic_type": asic_type})
+    tbinfo = {"topo": {"name": topology}}
 
-    assert not helpers.is_unsupported_vpp_eos_topology(vpp, _request("eos"), t0)
-    assert helpers.is_unsupported_vpp_eos_topology(vpp, _request("eos"), t1)
-    assert not helpers.is_unsupported_vpp_eos_topology(vpp, _request("sonic"), t1)
-    assert not helpers.is_unsupported_vpp_eos_topology(hw, _request("eos"), t1)
+    assert helpers.is_qualified_eos_backend(dut, neighbors, tbinfo) is qualified
 
 
-class FakeNeighbor:
+def test_actual_csonic_backend_wins_over_default_eos_request():
+    helpers = _load_helpers()
+    request = _request("eos")
+    neighbors = {"neighbor": {"host": CsonicHostStub()}}
+
+    assert request.config.getoption("neighbor_type") == "eos"
+    assert helpers.neighbor_backend(neighbors) == "csonic"
+
+
+def test_mixed_actual_neighbor_backends_are_rejected():
+    helpers = _load_helpers()
+    neighbors = {
+        "eos": {"host": EosHostStub()},
+        "csonic": {"host": CsonicHostStub()},
+    }
+
+    with pytest.raises(AssertionError, match="Mixed OSPF neighbor backends"):
+        helpers.neighbor_backend(neighbors)
+
+
+class FakeNeighbor(SonicHostStub):
     hostname = "neighbor"
 
     def __init__(self, configure_result=None):
@@ -279,6 +321,20 @@ class FakeNeighbor:
 
     def remove_ospf(self, interfaces=None, area="0.0.0.0", bfd=False):
         self.removed.append((interfaces, bfd))
+        return {"rc": 0, "failed": False}
+
+
+class FakeCsonicNeighbor(FakeNeighbor, CsonicHostStub):
+    pass
+
+
+class FakeEosNeighbor(FakeNeighbor, EosHostStub):
+    bgp_vrf = None
+
+    def run_command(self, command):
+        return {"rc": 0, "failed": False, "stdout": ""}
+
+    def eos_config(self, **kwargs):
         return {"rc": 0, "failed": False}
 
 
@@ -308,7 +364,7 @@ def test_neighbor_setup_cleans_owned_ospf_state(configure_result, raises):
         dut,
         {"neighbor": _neighbor_info(neighbor)},
         {"neighbor": "10.0.0.1"},
-        _request("sonic"),
+        {"topo": {"name": "t1"}},
         enable_bfd=True,
     )
     if raises:
@@ -320,6 +376,216 @@ def test_neighbor_setup_cleans_owned_ospf_state(configure_result, raises):
             pass
     assert len(neighbor.removed) == 1
     assert neighbor.removed[0][1] is True
+
+
+def test_eos_dut_interface_is_scoped_to_exact_qualified_backend():
+    helpers = _load_helpers()
+    eos = FakeEosNeighbor()
+    dut_commands = []
+
+    def shell(command, **kwargs):
+        dut_commands.append(command)
+        return {"rc": 0, "stdout": '[{"dev": "Ethernet12"}]'}
+
+    dut = SimpleNamespace(facts={"asic_type": "vpp"}, shell=shell)
+    with helpers.neighbor_ospf_setup(
+        dut,
+        {"neighbor": _neighbor_info(eos)},
+        {"neighbor": "10.0.0.1"},
+        {"topo": {"name": "t0"}},
+    ) as configured:
+        assert configured[0]["dut_interface"] == "Ethernet12"
+
+    assert dut_commands == ["ip -j route get 10.0.0.1"]
+
+
+@pytest.mark.parametrize("neighbor", [FakeNeighbor(), FakeCsonicNeighbor()])
+def test_legacy_backends_do_not_use_eos_dut_interface_scope(neighbor):
+    helpers = _load_helpers()
+    dut = SimpleNamespace(
+        facts={"asic_type": "broadcom"},
+        shell=lambda *args, **kwargs: pytest.fail("legacy backend used EOS route lookup"),
+    )
+
+    with helpers.neighbor_ospf_setup(
+        dut,
+        {"neighbor": _neighbor_info(neighbor)},
+        {"neighbor": "10.0.0.1"},
+        {"topo": {"name": "t1"}},
+    ) as configured:
+        assert configured[0]["dut_interface"] is None
+
+
+def test_csonic_vrf_ospf_uses_named_vrf_process_for_configure_and_remove():
+    host_class = _extract_class(
+        _CSONIC_PATH,
+        "CsonicHost",
+        [
+            "_interface_name",
+            "_ospf_process",
+            "_ospf_interface_options",
+            "_run_ospf_vtysh",
+            "configure_ospf",
+            "remove_ospf",
+        ],
+        ["_sonic_intf_name", "_ospf_vtysh_failed"],
+    )
+    host = host_class()
+    host.bgp_vrf = "VrfBlue"
+    host.intf_map = None
+    commands = []
+    host._docker_exec = lambda command, **kwargs: commands.append(command) or {
+        "rc": 0,
+        "failed": False,
+        "stdout": "",
+        "stderr": "",
+    }
+
+    host.configure_ospf(INTERFACES, router_id="10.1.0.1")
+    host.remove_ospf(INTERFACES)
+
+    assert "router ospf vrf VrfBlue" in commands[1]
+    assert "ospf router-id 10.1.0.1" in commands[1]
+    assert "router ospf 1 vrf" not in commands[1]
+    assert "no router ospf vrf VrfBlue" in commands[2]
+
+
+@pytest.mark.parametrize("path,class_name,executor", [
+    (_SONIC_PATH, "SonicHost", "shell"),
+    (_CSONIC_PATH, "CsonicHost", "_docker_exec"),
+])
+def test_ospf_vtysh_allows_benign_error_and_invalid_text(path, class_name, executor):
+    host_class = _extract_class(
+        path,
+        class_name,
+        ["_run_ospf_vtysh"],
+        ["_ospf_vtysh_failed"],
+    )
+    host = host_class()
+    result = {
+        "rc": 0,
+        "failed": False,
+        "stdout": "No error counters; invalid routes: 0",
+        "stderr": "",
+    }
+    setattr(host, executor, lambda command, **kwargs: result)
+
+    assert host._run_ospf_vtysh(["show running-config"])["failed"] is False
+
+
+@pytest.mark.parametrize("path,class_name,executor", [
+    (_SONIC_PATH, "SonicHost", "shell"),
+    (_CSONIC_PATH, "CsonicHost", "_docker_exec"),
+])
+def test_ospf_vtysh_rejects_nonzero_rc(path, class_name, executor):
+    host_class = _extract_class(
+        path,
+        class_name,
+        ["_run_ospf_vtysh"],
+        ["_ospf_vtysh_failed"],
+    )
+    host = host_class()
+    setattr(host, executor, lambda command, **kwargs: {
+        "rc": 1,
+        "failed": False,
+        "stdout": "",
+        "stderr": "transport failure",
+    })
+
+    assert host._run_ospf_vtysh(["show running-config"])["failed"] is True
+
+
+@pytest.mark.parametrize("diagnostic", [
+    "% Unknown command: bad",
+    "% Invalid input detected at '^' marker.",
+    "% Command incomplete",
+    "% Ambiguous command: show ip",
+])
+@pytest.mark.parametrize("path,class_name,executor", [
+    (_SONIC_PATH, "SonicHost", "shell"),
+    (_CSONIC_PATH, "CsonicHost", "_docker_exec"),
+])
+def test_ospf_vtysh_rejects_anchored_frr_diagnostics(
+    path, class_name, executor, diagnostic
+):
+    host_class = _extract_class(
+        path,
+        class_name,
+        ["_run_ospf_vtysh"],
+        ["_ospf_vtysh_failed"],
+    )
+    host = host_class()
+    setattr(host, executor, lambda command, **kwargs: {
+        "rc": 0,
+        "failed": False,
+        "stdout": diagnostic,
+        "stderr": "",
+    })
+
+    assert host._run_ospf_vtysh(["bad"])["failed"] is True
+
+
+@pytest.mark.parametrize("link_status,expected", [
+    ("connected", True),
+    ("notconnect", False),
+])
+def test_ceos_interface_status_uses_link_status_json(link_status, expected):
+    helpers = _load_helpers()
+    host = SimpleNamespace(run_command_json=lambda command: {
+        "interfaceStatuses": {
+            "Ethernet1": {
+                "linkStatus": link_status,
+                "lineProtocolStatus": "down",
+            }
+        }
+    })
+
+    assert helpers._ceos_interface_connected(host, "Ethernet1") is expected
+
+
+def test_non_bfd_test_waits_before_snapshots_even_with_existing_rows():
+    calls = []
+    helper_stub = SimpleNamespace(
+        wait_for_ospf_peers=lambda dut, peers: calls.append(("peers", list(peers))),
+        wait_for_ospf_routes=lambda dut, routes: calls.append(("routes", list(routes))),
+    )
+    neighbor_rows = _extract_function(_TEST_OSPF_PATH, "_ospf_neighbor_rows")
+    route_prefixes = _extract_function(
+        _TEST_OSPF_PATH, "_ospf_route_prefixes", {"re": re}
+    )
+    test_neighborship = _extract_function(
+        _TEST_OSPF_PATH,
+        "test_ospf_neighborship",
+        {
+            "ospf_helpers": helper_stub,
+            "_configure_dut_ospf": lambda dut, setup: calls.append(("configure", None)),
+            "_ospf_neighbor_rows": neighbor_rows,
+            "_ospf_route_prefixes": route_prefixes,
+        },
+    )
+
+    class Dut:
+        def shell(self, command):
+            if "neighbor" in command:
+                return {
+                    "stdout": (
+                        "1.1.1.1 1 Full/DR 00:00:30 10.0.0.1 "
+                        "PortChannel1:10.0.0.0 0 0 0"
+                    )
+                }
+            return {"stdout": "O>* 10.1.0.1/32 via 10.0.0.1"}
+
+    setup = {
+        "bgp_routes": ["10.1.0.1/32"],
+        "nbr_addr": {"neighbor": "10.0.0.1"},
+    }
+    test_neighborship(setup, {"dut": Dut()}, "dut")
+
+    assert calls == [
+        ("configure", None),
+        ("peers", ["10.0.0.1"]),
+        ("routes", ["10.1.0.1/32"]),
+    ]
 
 
 def test_source_has_no_direct_vpp_multicast_mutation():

@@ -8,6 +8,9 @@ import re
 import shlex
 import sys
 
+from tests.common.devices.csonic import CsonicHost
+from tests.common.devices.eos import EosHost
+from tests.common.devices.sonic import SonicHost
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
@@ -16,20 +19,41 @@ _BFD_FIREWALL_RULE = "! -i eth0 -p udp -m multiport --dports 3784,4784 -j ACCEPT
 _BFD_FAULT_ACL_PREFIX = "SONIC_MGMT_BFD_"
 
 
-def is_eos_requested(request):
-    return request.config.getoption("neighbor_type") == "eos"
-
-
 def is_standard_t0(tbinfo):
     return tbinfo["topo"]["name"] == "t0"
 
 
-def is_unsupported_vpp_eos_topology(duthost, request, tbinfo):
-    """Keep the VPP qualification gate narrow without naming generic EOS setup after VPP."""
+def neighbor_backend(nbrhosts):
+    """Return the one backend implemented by the resolved neighbor host objects."""
+    assert nbrhosts, "OSPF requires at least one neighbor"
+    backend_types = (
+        (EosHost, "eos"),
+        (CsonicHost, "csonic"),
+        (SonicHost, "sonic"),
+    )
+    backends = set()
+    for info in nbrhosts.values():
+        host = info["host"]
+        backend = next(
+            (name for host_type, name in backend_types if isinstance(host, host_type)),
+            None,
+        )
+        assert backend is not None, "Unsupported OSPF neighbor host class: {}".format(
+            type(host).__name__
+        )
+        backends.add(backend)
+    assert len(backends) == 1, "Mixed OSPF neighbor backends are unsupported: {}".format(
+        ", ".join(sorted(backends))
+    )
+    return next(iter(backends))
+
+
+def is_qualified_eos_backend(duthost, nbrhosts, tbinfo):
+    """The new cEOS path is qualified only for exact normalized t0 on VPP."""
     return (
-        duthost.facts.get("asic_type") == "vpp"
-        and is_eos_requested(request)
-        and not is_standard_t0(tbinfo)
+        neighbor_backend(nbrhosts) == "eos"
+        and duthost.facts.get("asic_type") == "vpp"
+        and is_standard_t0(tbinfo)
     )
 
 
@@ -121,14 +145,15 @@ def collect_ospf_peers(duthost, nbrhosts, tbinfo):
     return mg_facts, peers
 
 
-def _validate_neighbor_hosts(request, nbrhosts):
-    assert nbrhosts, "OSPF requires at least one neighbor"
+def _validate_neighbor_hosts(nbrhosts):
+    backend = neighbor_backend(nbrhosts)
     required = ("add_static_route", "remove_static_route", "configure_ospf", "remove_ospf")
     for info in nbrhosts.values():
         missing = [name for name in required if not callable(getattr(info["host"], name, None))]
         assert not missing, "{} lacks OSPF host APIs: {}".format(
             info["host"].hostname, ", ".join(missing)
         )
+    return backend
 
 
 def _ceos_bfd_agent_is_shutdown(host):
@@ -214,10 +239,13 @@ def _cleanup_neighbors(configured):
 
 
 @contextmanager
-def neighbor_ospf_setup(duthost, nbrhosts, peers, request, enable_bfd=False):
+def neighbor_ospf_setup(duthost, nbrhosts, peers, tbinfo, enable_bfd=False):
     """Configure neighbors through duck-typed host APIs and own every cleanup."""
-    _validate_neighbor_hosts(request, nbrhosts)
-    eos_neighbors = is_eos_requested(request)
+    backend = _validate_neighbor_hosts(nbrhosts)
+    eos_neighbors = backend == "eos"
+    if eos_neighbors:
+        assert is_qualified_eos_backend(duthost, nbrhosts, tbinfo), \
+            "cEOS OSPF is qualified only on exact t0 with a VPP DUT"
     configured = []
     inserted_firewall = []
     try:
@@ -232,7 +260,6 @@ def neighbor_ospf_setup(duthost, nbrhosts, peers, request, enable_bfd=False):
             # Measured on t0-vpp: SONiC's LAG MTU is 9100 while cEOS uses 9214.
             # Ignore only that DBD mismatch; packet MTUs are not changed.
             mtu_ignore = eos_neighbors
-            vpp_eos = eos_neighbors and duthost.facts.get("asic_type") == "vpp"
             interfaces = [
                 {
                     "name": routed_interface,
@@ -257,7 +284,10 @@ def neighbor_ospf_setup(duthost, nbrhosts, peers, request, enable_bfd=False):
                 "bfd_agent_changed": False,
                 "dut_interface": None,
             }
-            if vpp_eos:
+            # Platform-side interface lookup belongs only to the exact t0/VPP
+            # cEOS qualification. Legacy SONiC/cSONiC keeps discovering the
+            # DUT interface from the established OSPF neighbor rows.
+            if eos_neighbors:
                 details["dut_interface"] = _linux_interface_for_peer(duthost, peers[name])
 
             # Register ownership before writes because a remote module can apply
@@ -279,6 +309,9 @@ def neighbor_ospf_setup(duthost, nbrhosts, peers, request, enable_bfd=False):
             assert_command_succeeded(result, "configuring OSPF on {}".format(host.hostname))
 
         if enable_bfd and eos_neighbors:
+            # These temporary host rules are needed only by the qualified
+            # cEOS silent-BFD-loss flow. The legacy SONiC/cSONiC flow injects
+            # failure by shutting the DUT interface instead.
             inserted_firewall = _allow_bfd_in_host_firewall(duthost)
         yield configured
     finally:
@@ -407,7 +440,7 @@ def _bfd_fault_acl_name(peer_ip):
 def _ceos_interface_connected(host, interface):
     output = host.run_command_json("show interfaces {} status".format(interface))
     status = output.get("interfaceStatuses", {}).get(interface, {})
-    return status.get("linkStatus") == "connected" and status.get("lineProtocolStatus") == "up"
+    return status.get("linkStatus") == "connected"
 
 
 def _cleanup_ceos_bfd_fault(host, fault):

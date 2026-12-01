@@ -119,6 +119,9 @@ def test_ospf_with_bfd(ospf_Bfd_setup, duthosts, rand_one_dut_hostname,
         )
 
     if ospf_helpers.is_eos_setup(ospf_Bfd_setup):
+        # Qualified cEOS uses an ACL to create silent BFD loss while keeping
+        # carrier up. Legacy SONiC/cSONiC continues below and shuts the DUT
+        # interface, preserving its established failure-injection contract.
         ospf_helpers.wait_for_ospf_peers(duthost, neighbor_ip_addrs)
         ospf_helpers.wait_for_ospf_routes(
             duthost,
