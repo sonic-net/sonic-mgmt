@@ -319,10 +319,6 @@ class ParseTestbedTopoinfo():
             vm_topo_config['dut_type'] = topo_definition['configuration_properties']['common']['dut_type']
             if 'dut_cluster' in topo_definition['configuration_properties']['common']:
                 vm_topo_config['dut_cluster'] = topo_definition['configuration_properties']['common']['dut_cluster']
-            if 'dut_subtype' in topo_definition['configuration_properties']['common']:
-                vm_topo_config['dut_subtype'] = topo_definition['configuration_properties']['common']['dut_subtype']
-            if 'evpn_mh_vni' in topo_definition['configuration_properties']['common']:
-                vm_topo_config['evpn_mh_vni'] = topo_definition['configuration_properties']['common']['evpn_mh_vni']
             vm_topo_config['vm'] = self.parse_topo_defintion(
                 topo_definition, po_map, dut_num, 'VMs')
 
