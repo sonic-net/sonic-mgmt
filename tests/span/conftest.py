@@ -14,6 +14,7 @@ from tests.common.helpers.assertions import pytest_assert as _pytest_assert
 from tests.common.helpers.dut_utils import restart_service_with_startlimit_guard
 from tests.common.platform.interface_utils import get_dut_interfaces_status, wait_ports_oper_status
 from tests.common.platform.processes_utils import get_docker_started_at, wait_critical_processes
+from tests.common.plugins.loganalyzer.utils import support_ignore_loganalyzer
 from erspan_helpers import (   # noqa F401
     ERSPAN_SESSION_NAME,
     ERSPAN_SRC_IP,
@@ -418,6 +419,7 @@ def sampling_direction(request, erspan_capabilities):
     return direction
 
 
+@support_ignore_loganalyzer
 def _restart_sampling_runtime(duthost, up_ports, bgp_neighbors):
     '''The sampling mode is owned by orchagent for the lifetime of the process.'''
     before = get_docker_started_at(duthost, 'swss')
@@ -453,14 +455,23 @@ def _skip_existing_sampling_config(duthost):
 @pytest.fixture(scope='module')
 def restart_sampling_runtime(rand_selected_dut, sampled_mirror_cli):
     baseline = None
+    entry_ready = None
 
-    def restart():
-        nonlocal baseline
+    def restart(*, entry=False, ignore_loganalyzer=None):
+        nonlocal baseline, entry_ready
+        if entry:
+            if entry_ready is not None:
+                _pytest_assert(entry_ready, 'The initial swss restart failed earlier in this module')
+                return
+            _skip_existing_sampling_config(rand_selected_dut)
+            entry_ready = False
         if baseline is None:
             ports = get_dut_interfaces_status(rand_selected_dut)
             up_ports = [port for port, status in ports.items() if status['oper'] == 'up']
             baseline = up_ports, rand_selected_dut.get_bgp_neighbors_per_asic(state='established')
-        _restart_sampling_runtime(rand_selected_dut, *baseline)
+        _restart_sampling_runtime(rand_selected_dut, *baseline, ignore_loganalyzer=ignore_loganalyzer)
+        if entry:
+            entry_ready = True
 
     return restart
 
@@ -489,12 +500,13 @@ def sampled_session_state(rand_selected_dut, restart_sampling_runtime):
         pytest.fail('Sampled ERSPAN module cleanup failed:\n' + '\n'.join(errors))
 
 
-@pytest.fixture(scope='module')
-def create_sampled_session(rand_selected_dut, restart_sampling_runtime, sampled_session_state):
-    '''Request after eligibility checks: fixture setup restarts swss.'''
+@pytest.fixture
+def create_sampled_session(rand_selected_dut, restart_sampling_runtime, sampled_session_state, loganalyzer):
+    '''Request after eligibility checks: the first use restarts swss.'''
     used, _ = sampled_session_state
-    _skip_existing_sampling_config(rand_selected_dut)
-    restart_sampling_runtime()
+    hostname = rand_selected_dut.hostname
+    active = {hostname: loganalyzer[hostname]} if loganalyzer and hostname in loganalyzer else {}
+    restart_sampling_runtime(entry=True, ignore_loganalyzer=active)
 
     def create(session_name, source_port, direction, sample_rate, truncate_size=None):
         result = create_erspan_session_config(rand_selected_dut, session_name, source_port, direction,
