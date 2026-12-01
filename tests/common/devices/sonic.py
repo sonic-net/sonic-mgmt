@@ -66,6 +66,18 @@ def _ospf_interface_options(interface):
     return name, name, False
 
 
+def _ospf_vtysh_failed(result):
+    """Recognize command failure without rejecting benign prose in FRR output."""
+    if result.get('rc', 0) != 0:
+        return True
+    output = '{}\n{}'.format(result.get('stdout', ''), result.get('stderr', ''))
+    return bool(re.search(
+        r'^\s*%\s+(?:Unknown command|Invalid input|Command incomplete|Ambiguous command)\b',
+        output,
+        flags=re.IGNORECASE | re.MULTILINE,
+    ))
+
+
 COUNTER_TYPE_CLI_MAP = {
     'QUEUE_STAT': 'queue',
     'PORT_STAT': 'port',
@@ -2862,8 +2874,7 @@ Totals               6450                 6449
             ' '.join('-c {}'.format(shlex.quote(item)) for item in commands)
         )
         result = self.shell(command, module_ignore_errors=True)
-        output = '{}\n{}'.format(result.get('stdout', ''), result.get('stderr', '')).lower()
-        if any(marker in output for marker in ('% unknown command', 'error', 'invalid')):
+        if _ospf_vtysh_failed(result):
             result = dict(result)
             result['failed'] = True
         return result
@@ -2893,7 +2904,12 @@ Totals               6450                 6449
         ])
 
     def configure_ospf(self, interfaces, router_id, area='0.0.0.0', bfd=False):
-        """Configure FRR OSPF using the same intent accepted by EosHost."""
+        """Configure FRR OSPF using the same intent accepted by EosHost.
+
+        SONiC advertises the fixture's preexisting BGP RIB and originates its
+        default; cEOS instead advertises configured loopbacks as native OSPF
+        networks. Both contracts redistribute fixture-owned static routes.
+        """
         daemons = ['ospfd']
         if bfd:
             daemons.append('bfdd')
@@ -2912,7 +2928,7 @@ Totals               6450                 6449
         commands = [
             'configure terminal',
             'router ospf',
-            'router-id {}'.format(router_id),
+            'ospf router-id {}'.format(router_id),
         ]
         commands.extend(
             'network {} area {}'.format(network, area)

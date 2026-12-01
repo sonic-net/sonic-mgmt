@@ -44,12 +44,13 @@ EOF
     return duthost
 
 
-def _validate_selection(duthost, request, tbinfo):
-    neighbor_type = request.config.getoption("neighbor_type")
-    if neighbor_type not in ("eos", "sonic", "csonic"):
-        pytest.skip("Neighbor type must support OSPF configuration")
-    if ospf_helpers.is_unsupported_vpp_eos_topology(duthost, request, tbinfo):
-        pytest.skip("VPP with cEOS neighbors is qualified only on the standard t0 topology")
+def _validate_selection(duthost, nbrhosts, tbinfo):
+    backend = ospf_helpers.neighbor_backend(nbrhosts)
+    if backend == "eos" and not ospf_helpers.is_qualified_eos_backend(
+        duthost, nbrhosts, tbinfo
+    ):
+        pytest.skip("cEOS neighbors are qualified only on exact t0 with a VPP DUT")
+    return backend
 
 
 def _route_prefixes(output, protocol):
@@ -61,6 +62,13 @@ def _route_prefixes(output, protocol):
 
 
 def _expected_ospf_routes(eos_neighbors, bgp_routes, configured):
+    """Select the route contract implemented by the resolved neighbor backend.
+
+    SONiC/cSONiC redistribute the preexisting BGP RIB (and originate default),
+    so their expected prefixes are snapshotted before OSPF setup. cEOS instead
+    advertises the configured loopbacks as native OSPF interface networks.
+    Both backends redistribute static routes for the dynamic-route test.
+    """
     if eos_neighbors:
         return sorted({details["loopback"] for details in configured})
     return bgp_routes
@@ -68,9 +76,9 @@ def _expected_ospf_routes(eos_neighbors, bgp_routes, configured):
 
 @pytest.fixture(scope="module")
 def ospf_Bfd_setup(duthosts, rand_one_dut_hostname, nbrhosts, trap_copp_ospf,
-                   request, tbinfo):
+                   tbinfo):
     duthost = duthosts[rand_one_dut_hostname]
-    _validate_selection(duthost, request, tbinfo)
+    backend = _validate_selection(duthost, nbrhosts, tbinfo)
     _, peer_addresses = ospf_helpers.collect_ospf_peers(duthost, nbrhosts, tbinfo)
 
     peers = {}
@@ -89,14 +97,14 @@ def ospf_Bfd_setup(duthosts, rand_one_dut_hostname, nbrhosts, trap_copp_ospf,
             duthost,
             nbrhosts,
             peer_addresses,
-            request,
+            tbinfo,
             enable_bfd=True,
         ) as configured:
             by_name = {details["neighbor_name"]: details for details in configured}
             for details in peers.values():
                 details.update(by_name[details["neighbor_name"]])
             yield {
-                "eos_neighbors": ospf_helpers.is_eos_requested(request),
+                "eos_neighbors": backend == "eos",
                 "peers": peers,
             }
     finally:
@@ -105,10 +113,10 @@ def ospf_Bfd_setup(duthosts, rand_one_dut_hostname, nbrhosts, trap_copp_ospf,
 
 
 @pytest.fixture(scope='module')
-def ospf_setup(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo, request,
+def ospf_setup(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo,
                trap_copp_ospf):
     duthost = duthosts[rand_one_dut_hostname]
-    _validate_selection(duthost, request, tbinfo)
+    backend = _validate_selection(duthost, nbrhosts, tbinfo)
     _, peer_addresses = ospf_helpers.collect_ospf_peers(duthost, nbrhosts, tbinfo)
 
     bgp_routes = _route_prefixes(duthost.shell("show ip route bgp")['stdout'], "B")
@@ -117,7 +125,7 @@ def ospf_setup(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo, request,
             duthost,
             nbrhosts,
             peer_addresses,
-            request,
+            tbinfo,
             enable_bfd=False,
         ) as configured:
             neighbors = {
@@ -125,14 +133,14 @@ def ospf_setup(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo, request,
                 for details in configured
             }
             expected_routes = _expected_ospf_routes(
-                ospf_helpers.is_eos_requested(request),
+                backend == "eos",
                 bgp_routes,
                 configured,
             )
             assert expected_routes, "OSPF route comparison requires nonempty expected prefixes"
 
             yield {
-                "eos_neighbors": ospf_helpers.is_eos_requested(request),
+                "eos_neighbors": backend == "eos",
                 "nbr_addr": peer_addresses,
                 "bgp_routes": expected_routes,
                 "neighbors": neighbors,
