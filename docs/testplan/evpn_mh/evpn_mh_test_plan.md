@@ -3,7 +3,9 @@
 ## Scope
 
 This plan adds 13 baseline EVPN multihoming tests to `sonic-mgmt`.
-Hardware validation is scoped to Cisco Tornado/Q200.
+Execution retains the Cisco ASIC markers without restricting switch models.
+Both ToRs must pass the required feature and operational checks before setup.
+The hardware results recorded here are from Cisco Tornado/Q200.
 All 13 documented tests passed on the deployed UCS virtual SONiC topology.
 All 13 testcase bodies passed on Cisco Tornado/Q200 hardware.
 The baseline can be extended with additional scenarios. The tests translate

@@ -86,10 +86,6 @@ collect_ignore_glob = ["unit_tests/test_*.py"]
 
 
 CHECKPOINT_NAME = "evpn_mh_baseline_before_suite"
-Q200_PLATFORMS = frozenset((
-    "x86_64-8101_32fh_o-r0",
-    "x86_64-8101_32fh_o2-r0",
-))
 
 
 @pytest.fixture(scope="session")
@@ -112,20 +108,17 @@ def evpn_mh_topology_contract(tbinfo):
 @pytest.fixture(scope="session")
 def evpn_mh_duts(upper_tor_host, lower_tor_host, tbinfo,
                  evpn_mh_topology_contract):
-    """Require the supported Cisco Q200 pair before EVPN-MH setup."""
+    """Resolve both ToRs within the suite's Cisco ASIC scope."""
     duts = resolve_dut_roles((upper_tor_host, lower_tor_host), tbinfo)
     unsupported = []
     for role, dut in sorted(duts.items()):
         asic_type = dut.facts.get("asic_type")
         if not isinstance(asic_type, str) or not asic_type:
             pytest.fail("{} ASIC identity is unavailable before EVPN-MH setup".format(role))
-        platform = dut.facts.get("platform")
-        if not isinstance(platform, str) or not platform:
-            pytest.fail("{} platform identity is unavailable before EVPN-MH setup".format(role))
-        if asic_type != "cisco-8000" or platform not in Q200_PLATFORMS:
+        if asic_type != "cisco-8000":
             unsupported.append(role)
     if unsupported:
-        pytest.skip("EVPN-MH baseline tests currently require supported Cisco Q200 platforms on both ToRs: {}".format(
+        pytest.skip("EVPN-MH baseline tests currently require the Cisco ASIC on both ToRs: {}".format(
             ", ".join(unsupported)))
     return duts
 
