@@ -676,7 +676,8 @@ def cleanup_test_leases(duthost):
         lease_dir, lease_file = os.path.dirname(KEA_LEASE_FILE), os.path.basename(KEA_LEASE_FILE)
         script = ("supervisorctl stop {prog} > /dev/null && cd {dir} && "
                   "for f in {file} {file}.1 {file}.2 {file}.completed; do "
-                  "[ -f $f ] && grep -v ',{mac}' $f > $f.tmp; [ -f $f.tmp ] && cat $f.tmp > $f && rm -f $f.tmp; "
+                  "[ -f $f ] && awk -F, '$2 !~ /^{mac}:/' $f > $f.tmp; "
+                  "[ -f $f.tmp ] && cat $f.tmp > $f && rm -f $f.tmp; "
                   "done; supervisorctl start {prog} > /dev/null").format(
                       prog=KEA_PROGRAM, dir=lease_dir, file=lease_file, mac=TEST_MAC_PREFIX)
         duthost.shell("docker exec {} bash -c {}".format(DHCP_SERVER_CONTAINER, shlex.quote(script)))

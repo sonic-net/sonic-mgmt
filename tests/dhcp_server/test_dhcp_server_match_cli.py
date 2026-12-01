@@ -120,8 +120,10 @@ def test_dhcp_server_match_cli_rejection(duthost, match_env):  # noqa: F811
     """V02-V04: invalid commands fail with an actionable error and change neither Config DB nor Kea."""
     env = match_env
     cfg = baseline_config(env)
+    # A port outside the VLAN exists only when the topology leaves some ports unassigned.
     px = env.px or env.non_member
-    cfg.add_match("port_px", "circuit_id", px.alias)
+    if px is not None:
+        cfg.add_match("port_px", "circuit_id", px.alias)
     cfg.add_range("partial_range", env.ip(102), env.ip(106))
     cfg.apply(duthost)
     vlan = env.vlan
@@ -131,8 +133,6 @@ def test_dhcp_server_match_cli_rejection(duthost, match_env):  # noqa: F811
          "Circuit ID alias NoSuchAlias99 does not exist"),
         ("config dhcp_server ipv4 match add m1 --type mac --value x",
          "Only match types circuit_id, option60 are supported"),
-        ("{} --match port_px {}".format(base, env.ip(70)),
-         "Circuit ID alias {} is not a member of vlan {}".format(px.alias, vlan)),
         ("{} --match port_p1,port_p2 {}".format(base, env.ip(70)),
          "Binding x cannot reference multiple matches of type circuit_id"),
         ("{} --match vendor_a,vendor_b {}".format(base, env.ip(70)),
@@ -151,14 +151,18 @@ def test_dhcp_server_match_cli_rejection(duthost, match_env):  # noqa: F811
         ("config dhcp_server ipv4 match del vendor_a", "Match vendor_a is referenced in"),
         ("config dhcp_server ipv4 match update vendor_b --type circuit_id --value {}".format(env.p2.alias),
          "Binding b_on_p1 cannot reference multiple matches of type circuit_id"),
-        ("config dhcp_server ipv4 match update port_p1 --value {}".format(px.alias),
-         "Circuit ID alias {} is not a member of vlan {}".format(px.alias, vlan)),
         ("config dhcp_server ipv4 range update any_p1_range 10.240.0.1 10.240.0.5",
          "Range any_p1_range is not in any subnet of vlan {}".format(vlan)),
         ("config dhcp_server ipv4 range del any_p1_range", "Range any_p1_range is referenced in"),
         ("config dhcp_server ipv4 del {}".format(vlan),
          "Dhcp interface {} has match bindings and cannot be deleted".format(vlan)),
     ]
+    if px is not None:
+        not_member = "Circuit ID alias {} is not a member of vlan {}".format(px.alias, vlan)
+        cases += [("{} --match port_px {}".format(base, env.ip(70)), not_member),
+                  ("config dhcp_server ipv4 match update port_p1 --value {}".format(px.alias), not_member)]
+    else:
+        logger.info("No port outside %s; skipping the non-member circuit_id rejections", vlan)
     before = _snapshot(duthost)
     errors = []
     for cmd, expected_error in cases:
