@@ -13,7 +13,7 @@ try:
     from netmiko.ssh_exception import NetMikoAuthenticationException
 except ImportError:
     from netmiko.exceptions import NetMikoAuthenticationException
-from netmiko.exceptions import ReadTimeout
+from netmiko.exceptions import ReadException, ReadTimeout, WriteException
 # PortInUseException is defined in line_watch; it is still importable from here.
 from .line_watch import PortInUseException  # noqa: F401
 
@@ -386,7 +386,8 @@ class SSHConsoleConn(BaseConsoleConn):
                     for _ in range(4):
                         time.sleep(0.5 * delay_factor)
                         output += self.read_channel()
-            except Exception as e:
+            except (OSError, EOFError, ReadException, WriteException) as e:
+                # Only a dropped channel ends the probe; a busy line or the reboot guard goes to the caller.
                 self.logger.warning(f"Error probing console state: {e}")
                 return False
             # Never send Ctrl-C / keys while the DUT is in a bootloader or boot

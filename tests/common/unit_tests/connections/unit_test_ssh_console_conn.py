@@ -40,6 +40,7 @@ if _REPO_ROOT not in sys.path:
 
 from netmiko.base_connection import BaseConnection  # noqa: E402
 from netmiko.cisco_base_connection import CiscoBaseConnection  # noqa: E402
+from netmiko.exceptions import ReadException  # noqa: E402
 
 from tests.common.connections.ssh_console_conn import (  # noqa: E402
     BOOTLOADER_BANNER_RE,
@@ -47,6 +48,7 @@ from tests.common.connections.ssh_console_conn import (  # noqa: E402
     ConsoleRebootStartedError,
     PortInUseException,
 )
+from tests.common.connections.line_watch import LineWatch  # noqa: E402
 
 
 # Real bootloader / boot-in-progress banners -- Ctrl-C MUST be suppressed here.
@@ -602,12 +604,11 @@ def test_worker_stops_nudging_silent_console_when_reboot_starts():
     with mock.patch("netmiko.base_connection.BaseConnection.write_channel",
                     side_effect=record_and_start_reboot):
         with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
-            result = SSHConsoleConn._recover_to_login_prompt(conn, max_attempts=4, delay_factor=1)
+            with pytest.raises(ConsoleRebootStartedError):
+                SSHConsoleConn._recover_to_login_prompt(conn, max_attempts=4, delay_factor=1)
 
-    # _recover_to_login_prompt swallows the abort (its I/O is wrapped in
-    # try/except -> return False); the guarantee we assert is that exactly ONE CR
-    # ever reached the DUT and it was a bare RETURN (never Ctrl-C).
-    assert result is False
+    # The abort reaches the caller; exactly ONE CR ever reached the DUT and it was
+    # a bare RETURN (never Ctrl-C).
     assert writes == [RETURN], (
         f"exactly one bare-CR nudge may reach the DUT before the reboot starts, "
         f"got {writes!r} -- a second write would risk aborting bootloader autoboot")
@@ -650,6 +651,37 @@ def test_connect_reports_busy_notice_in_the_first_read():
 def test_connect_reports_busy_notice_after_banner(line):
     with pytest.raises(PortInUseException):
         _connect_with_reads([BANNER, "", "Cannot connect: line [{}] is busy\r\n".format(line)])
+
+
+def _recovering_console(reads):
+    """A bare SSHConsoleConn, still connecting, whose transport returns ``reads`` in turn."""
+    conn = _make_gate_console(None)
+    conn._read_buffer = ""
+    conn.line_watch = LineWatch()
+    chunks = collections.deque(reads)
+
+    def read():
+        chunk = chunks.popleft() if chunks else ""
+        if isinstance(chunk, Exception):
+            raise chunk
+        return chunk
+    return conn, read
+
+
+def test_recovery_reports_busy_notice():
+    conn, read = _recovering_console(["", "", "Cannot connect: line [5] is busy\r\n"])
+    with mock.patch.object(BaseConnection, "read_channel", side_effect=read), \
+            mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
+        with pytest.raises(PortInUseException, match=r"line \[5\] is busy"):
+            SSHConsoleConn._recover_to_login_prompt(conn)
+
+
+@pytest.mark.parametrize("error", [OSError("Socket is closed"), EOFError(), ReadException("no channel")])
+def test_recovery_tolerates_a_dropped_channel(error):
+    conn, read = _recovering_console(["", error])
+    with mock.patch.object(BaseConnection, "read_channel", side_effect=read), \
+            mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
+        assert SSHConsoleConn._recover_to_login_prompt(conn) is False
 
 
 def test_connect_failure_without_busy_notice_is_not_busy():
