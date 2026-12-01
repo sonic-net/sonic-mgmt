@@ -235,8 +235,8 @@ def copy_arp_responder_py(ptfhost):
 @pytest.fixture(scope="module", autouse=True)
 def setup_vlan_arp_responder(ptfhost, rand_selected_dut, tbinfo):
     arp_responder_cfg = {}
-    if is_ipv6_only_topology(tbinfo):
-        ipv4_base = None
+    ipv4_base = None
+    ipv6_base = None
     config_facts = rand_selected_dut.config_facts(
         host=rand_selected_dut.hostname, source="running"
     )['ansible_facts']
