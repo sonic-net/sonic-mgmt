@@ -637,6 +637,9 @@ function add_topo
 
 function remove_topo
 {
+  # Nested callers such as deploy-topo-with-cache must validate the topology
+  # being removed as cleanup, not as the outer deployment action.
+  local subcmd=remove-topo
   testbed_name=$1
   passwd=$2
   shift
