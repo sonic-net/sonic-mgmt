@@ -3632,12 +3632,8 @@ def core_dump_and_config_check(duthosts, tbinfo, parallel_run_context, request,
                     cur_only_config[duthost.hostname][cfg_context] = {}
                     inconsistent_config[duthost.hostname][cfg_context] = {}
 
-                    # Apply comparison exclusions to copies so recovery retains
-                    # the complete original configuration snapshot.
-                    pre_running_config = copy.deepcopy(
-                        duts_data[duthost.hostname]["pre_running_config"][cfg_context])
-                    cur_running_config = copy.deepcopy(
-                        duts_data[duthost.hostname]["cur_running_config"][cfg_context])
+                    pre_running_config = duts_data[duthost.hostname]["pre_running_config"][cfg_context]
+                    cur_running_config = duts_data[duthost.hostname]["cur_running_config"][cfg_context]
 
                     # Remove ignored keys from base config
                     for exclude_key in exclude_config_key_names:

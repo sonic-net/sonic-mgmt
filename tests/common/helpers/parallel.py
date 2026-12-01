@@ -5,14 +5,12 @@ import math
 import os
 import shutil
 import signal
-import struct
 import tempfile
 import threading
 import time
 import traceback
 from multiprocessing import Process, Manager, Pipe, TimeoutError
 from multiprocessing.pool import ThreadPool
-from multiprocessing.reduction import ForkingPickler
 from ansible.executor.process.worker import WorkerProcess
 
 from psutil import wait_procs
@@ -82,23 +80,20 @@ def fix_logging_handler_fork_lock():
 
 
 class SonicProcess(Process):
-    """Capture the complete child exception without blocking on a full pipe."""
+    """
+    Wrapper class around multiprocessing.Process that would capture the exception thrown if the Process throws
+    an exception when run.
+
+    This exception (including backtrace) can be logged in test log
+    to provide better info of why a particular Process failed.
+    """
     def __init__(self, *args, **kwargs):
         Process.__init__(self, *args, **kwargs)
-        self._pconn, self._cconn = Pipe(duplex=False)
+        self._pconn, self._cconn = Pipe(duplex=False)  # unidirectional: child_conn can send, parent_conn can recv
         self._exception = None
-        self._exception_read = False
-        self._exception_buffer = bytearray()
-        self._exception_size = None
-
-    def start(self):
-        Process.start(self)
-        # Only the child writes. Later forks must not retain this writer.
-        self._cconn.close()
-        os.set_blocking(self._pconn.fileno(), False)
+        self._exception_read = False  # Flag to track read status
 
     def run(self):
-        self._pconn.close()
         try:
             Process.run(self)
             self._cconn.send(None)
@@ -107,69 +102,11 @@ class SonicProcess(Process):
             self._cconn.send((e, tb))
             raise e
         finally:
-            self._cconn.close()
+            self._cconn.close()  # Close the child-side pipe
 
-    # Keep the full decoded failure available until all worker results are read.
-    def _finish_exception(self, value):
-        self._exception = value
-        self._exception_read = True
-        self._exception_buffer.clear()
-        self._pconn.close()
-
-    # Drain partial exception frames without extending the caller's wait budget.
-    def _read_exception(self, timeout=0):
-        deadline = None if timeout is None else time.monotonic() + max(0, timeout)
-        while not self._exception_read:
-            try:
-                if self._exception_size is None and len(self._exception_buffer) >= 4:
-                    size, = struct.unpack("!i", self._exception_buffer[:4])
-                    header_size = 4
-                    if size == -1:
-                        if len(self._exception_buffer) >= 12:
-                            size, = struct.unpack("!Q", self._exception_buffer[4:12])
-                            header_size = 12
-                        else:
-                            size = None
-                    elif size < 0:
-                        raise ValueError("Invalid child exception frame length")
-                    if size is not None:
-                        self._exception_size = size
-                        del self._exception_buffer[:header_size]
-                if (self._exception_size is not None and
-                        len(self._exception_buffer) >= self._exception_size):
-                    value = ForkingPickler.loads(self._exception_buffer)
-                    self._finish_exception(value)
-                    return
-
-                remaining = None if deadline is None else max(0, deadline - time.monotonic())
-                if not self._pconn.poll(remaining):
-                    return
-                try:
-                    chunk = os.read(self._pconn.fileno(), 65536)
-                except BlockingIOError:
-                    chunk = None
-                if chunk == b"":
-                    if self._exception_buffer or self._exception_size is not None:
-                        raise EOFError("Child exited before completing its exception frame")
-                    self._finish_exception(None)
-                    return
-                if chunk:
-                    self._exception_buffer.extend(chunk)
-                # A readable header does not imply a complete message. In
-                # particular, a stopped child must not extend the wait budget.
-                if deadline is not None and time.monotonic() >= deadline:
-                    return
-            except Exception as error:
-                self._finish_exception((error, traceback.format_exc()))
-                return
-
-    # Drain the traceback before joining; a full pipe can prevent child exit.
     # for wait_procs
     def wait(self, timeout):
-        deadline = None if timeout is None else time.monotonic() + max(0, timeout)
-        self._read_exception(timeout)
-        remaining = None if deadline is None else max(0, deadline - time.monotonic())
-        return self.join(timeout=remaining)
+        return self.join(timeout=timeout)
 
     # for wait_procs
     def is_running(self):
@@ -177,7 +114,16 @@ class SonicProcess(Process):
 
     @property
     def exception(self):
-        self._read_exception()
+        """Read exception data once and close parent-side pipe."""
+        if not self._exception_read:
+            try:
+                if self._pconn.poll():
+                    self._exception = self._pconn.recv()
+            except (EOFError, OSError):
+                pass
+            finally:
+                self._pconn.close()
+                self._exception_read = True
         return self._exception
 
 
@@ -340,8 +286,6 @@ def parallel_run(
     # if we have failed processes, we should log the exception and exit code
     # of each Process and fail
     if len(list(failed_processes.keys())):
-        # Collect every worker failure before raising so parallel errors remain visible.
-        failure_messages = []
         for process_name, process in list(failed_processes.items()):
             p_exitcode = ""
             p_exception = ""
@@ -358,8 +302,7 @@ def parallel_run(
             else:
                 failure_message = 'Processes "{}" failed with exit code "{}"\nException:\n{}\nTraceback:\n{}'.format(
                     list(failed_processes.keys()), p_exitcode, p_exception, p_traceback)
-            failure_messages.append(failure_message)
-        pt_assert(False, "\n\n".join(failure_messages))
+            pt_assert(False, failure_message)
 
     logger.info(
         'Completed running processes for target "{}" in {} seconds'.format(
