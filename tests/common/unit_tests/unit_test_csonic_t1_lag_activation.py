@@ -157,7 +157,7 @@ def _ansible_bool(value):
 
 
 def _task_when_matches(task, variables):
-    environment = Environment(undefined=StrictUndefined)
+    environment = Environment(autoescape=True, undefined=StrictUndefined)
     environment.filters["bool"] = _ansible_bool
     return all(
         bool(environment.compile_expression(condition)(**variables))
@@ -273,10 +273,12 @@ def test_direct_add_playbook_has_target_only_fail_closed_guards():
         "vm_type | default('ceos') == 'csonic'",
         "topo == 't1-lag'",
         "use_converged_peers | default(false) | bool",
-        "not (topo_is_multi_vrf | default(false) | bool) "
-        "or convergence_data is not defined "
-        "or convergence_data.vrf_name_mapping is not defined "
-        "or not (convergence_data.vrf_name_mapping | length)",
+        " ".join([
+            "not (topo_is_multi_vrf | default(false) | bool)",
+            "or convergence_data is not defined",
+            "or convergence_data.vrf_name_mapping is not defined",
+            "or not (convergence_data.vrf_name_mapping | length)",
+        ]),
     ]
     assert "requires a converged topology definition" in topology_guard["fail"]["msg"]
     assert "nonempty convergence_data.vrf_name_mapping" in topology_guard["fail"]["msg"]
