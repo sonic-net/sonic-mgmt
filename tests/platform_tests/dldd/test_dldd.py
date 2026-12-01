@@ -27,6 +27,7 @@ HEARTBEAT_REFRESH_SECONDS = 30
 # timeout.  Leave a small margin so a valid delayed start is not reported as a
 # DLDD lifecycle failure by platform qualification.
 DELAYED_FEATURE_START_TIMEOUT_SECONDS = 240
+NO_RULES_EXIT_STATUS = "3"
 
 ENABLED_FEATURE_STATES = ("enabled",)
 DISABLED_FEATURE_STATES = ("disabled",)
@@ -251,29 +252,35 @@ def _rule_source_events(document):
     return sources
 
 
-def _require_running(duthost, capabilities):
+def _require_running(duthost, capabilities, *, allow_no_rules=False):
     _require_enabled(capabilities)
-    if (
-        not _service_is_active(duthost)
-        and _validation_rules_path(
-            duthost, capabilities, required=False, allow_candidates=True
-        ) is None
-    ):
-        pytest.skip("DLDD is enabled but no rules candidate is installed")
+    no_rules = False
+
+    def startup_finished():
+        nonlocal no_rules
+        state = _systemd_property(duthost, "dldd.service", "ActiveState")
+        if state == "active":
+            return _status_is_published(duthost)
+        no_rules = (
+            state == "inactive"
+            and _systemd_property(duthost, "dldd.service", "ExecMainStatus") == NO_RULES_EXIT_STATUS
+            and _validation_rules_path(
+                duthost, capabilities, required=False, allow_candidates=True
+            ) is None
+        )
+        return no_rules
+
     pytest_assert(
         wait_until(
-            DELAYED_FEATURE_START_TIMEOUT_SECONDS,
+            DELAYED_FEATURE_START_TIMEOUT_SECONDS + 60,
             2,
             0,
-            _service_is_active,
-            duthost,
+            startup_finished,
         ),
-        "DLDD FEATURE is enabled but dldd.service is not active",
+        "Enabled dldd.service did not publish {} or exit cleanly without rules".format(STATUS_KEY),
     )
-    pytest_assert(
-        wait_until(60, 2, 0, _status_is_published, duthost),
-        "DLDD did not publish {}".format(STATUS_KEY),
-    )
+    if no_rules and not allow_no_rules:
+        pytest.skip("DLDD is enabled but no rules candidate is installed")
 
 
 @pytest.fixture(scope="module")
@@ -350,22 +357,7 @@ def test_feature_and_service_state(
     )
 
     if dldd_capabilities["feature_state"] in ENABLED_FEATURE_STATES:
-        if _validation_rules_path(
-            duthost,
-            dldd_capabilities,
-            required=False,
-            allow_candidates=True,
-        ) is None:
-            pytest_assert(
-                not _service_is_active(duthost),
-                "DLDD has no rules candidate but dldd.service is active",
-            )
-            pytest_assert(
-                _systemd_property(duthost, "dldd.service", "ExecMainStatus") == "0",
-                "DLDD without rules did not exit successfully",
-            )
-        else:
-            _require_running(duthost, dldd_capabilities)
+        _require_running(duthost, dldd_capabilities, allow_no_rules=True)
     else:
         pytest_assert(
             not _service_is_active(duthost),
@@ -405,6 +397,12 @@ def test_operator_commands_smoke(
             "show dldd rules",
             ("Loaded rules",),
             ("Work items", "Correlation key", "DLDD_RULE_DETAIL"),
+            None,
+        ),
+        (
+            "show dldd rules --verbose",
+            ("Loaded rules", "Active rules ("),
+            (),
             None,
         ),
         (
@@ -702,29 +700,30 @@ def test_rules_e2e_execution(
         if not source["dse"]:
             continue
         expansion = expansion_by_event.get(identity)
-        components = {item.get("component") for item in executions}
         if expansion is None:
             # A vendor may resolve a DSE reference to one or more direct typed
             # sources.  Those have no runtime template to expand but must still
             # complete the same live event/rule qualification.
             pytest_assert(
-                executions and None not in components,
+                all(item.get("component") for item in executions),
                 "Directly resolved DSE event {}:{} was not executed: {}".format(
                     source["rule"], source["event_id"], executions
                 ),
             )
         else:
+            binding_keys = expansion.get("binding_keys")
             pytest_assert(
                 expansion.get("state") == "EXPANDED"
-                and expansion.get("instance_count", 0) > 0,
+                and isinstance(binding_keys, list) and binding_keys
+                and all(isinstance(key, str) and key for key in binding_keys)
+                and len(set(binding_keys)) == len(binding_keys) == expansion.get("instance_count"),
                 "DSE event {}:{} did not discover usable instances: {}".format(
                     source["rule"], source["event_id"], expansion
                 ),
             )
             pytest_assert(
-                None not in components
-                and len(components) == expansion["instance_count"],
-                "DSE event {}:{} did not execute every discovered component: {}".format(
-                    source["rule"], source["event_id"], executions
+                {item["correlation_key"] for item in executions} == set(binding_keys),
+                "DSE event {}:{} did not execute exactly the discovered bindings: expected {}, got {}".format(
+                    source["rule"], source["event_id"], binding_keys, executions
                 ),
             )
