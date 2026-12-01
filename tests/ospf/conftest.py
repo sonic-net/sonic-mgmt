@@ -61,16 +61,8 @@ def _route_prefixes(output, protocol):
     return sorted(set(pattern.findall(output)))
 
 
-def _expected_ospf_routes(eos_neighbors, bgp_routes, configured):
-    """Select the route contract implemented by the resolved neighbor backend.
-
-    SONiC/cSONiC redistribute the preexisting BGP RIB (and originate default),
-    so their expected prefixes are snapshotted before OSPF setup. cEOS instead
-    advertises the configured loopbacks as native OSPF interface networks.
-    Both backends redistribute static routes for the dynamic-route test.
-    """
-    if eos_neighbors:
-        return sorted({details["loopback"] for details in configured})
+def _expected_ospf_routes(bgp_routes):
+    """Use the same preexisting BGP-to-OSPF route contract for every backend."""
     return bgp_routes
 
 
@@ -132,11 +124,7 @@ def ospf_setup(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo,
                 details["neighbor_name"]: details
                 for details in configured
             }
-            expected_routes = _expected_ospf_routes(
-                backend == "eos",
-                bgp_routes,
-                configured,
-            )
+            expected_routes = _expected_ospf_routes(bgp_routes)
             assert expected_routes, "OSPF route comparison requires nonempty expected prefixes"
 
             yield {
