@@ -79,9 +79,15 @@ steps:
 - script: |
     set -x
 
-    sudo uv pip install --system azure-kusto-data azure-identity
+    sudo uv pip install --system azure-kusto-data azure-identity PyYAML
 
-    INSTANCE_NUMBER=$(python3 ./.azure-pipelines/impacted_area_testing/calculate_instance_number.py --scripts $(SCRIPTS) --topology ${{ parameters.TOPOLOGY }} --branch ${{ parameters.BUILD_BRANCH }} --prepare_time ${{ parameters.PREPARE_TIME }} --target_pr_test_time $(TARGET_PR_TEST_TIME))
+    # An empty selection tells the scheduler to run the default topology suite.
+    scripts="$SCRIPTS"
+    if [[ -z "$scripts" ]]; then
+      scripts=$(python3 -c 'import sys, yaml; print(",".join(yaml.safe_load(sys.stdin)[sys.argv[1]]))' \
+        "${{ parameters.TOPOLOGY }}" < .azure-pipelines/pr_test_scripts.yaml)
+    fi
+    INSTANCE_NUMBER=$(python3 ./.azure-pipelines/impacted_area_testing/calculate_instance_number.py --scripts "$scripts" --topology ${{ parameters.TOPOLOGY }} --branch ${{ parameters.BUILD_BRANCH }} --prepare_time ${{ parameters.PREPARE_TIME }} --target_pr_test_time $(TARGET_PR_TEST_TIME))
 
     if [[ $? -ne 0 ]]; then
       echo "##vso[task.complete result=Failed;]Get instances number fails."

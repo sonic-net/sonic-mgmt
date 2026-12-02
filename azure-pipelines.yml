@@ -47,6 +47,11 @@ parameters:
   type: string
   default: ''
 
+# The image PR already runs the topology matrix. Enable this to repeat it here.
+- name: RUN_INTEGRATION_TOPOLOGY_MATRIX
+  type: boolean
+  default: false
+
 stages:
 - template: /.azure-pipelines/common2/stages/analyze-code.yml
 - template: /.azure-pipelines/probe-tests/stages/probe-tests.yml
@@ -233,7 +238,7 @@ stages:
 
 - stage: Test
   dependsOn: Pre_test
-  condition: and(ne('${{ parameters.INTEGRATION_IMAGE_BUILD_ID }}', ''), succeeded(), not(canceled()), in(dependencies.Pre_test.result, 'Succeeded'), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
+  condition: and(${{ parameters.RUN_INTEGRATION_TOPOLOGY_MATRIX }}, ne('${{ parameters.INTEGRATION_IMAGE_BUILD_ID }}', ''), succeeded(), not(canceled()), in(dependencies.Pre_test.result, 'Succeeded'), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
   variables:
   - group: SONiC-Elastictest
   - name: BUILD_BRANCH
@@ -254,10 +259,10 @@ stages:
 - ${{ each redis_mode in split('legacy,enforce', ',') }}:
   - stage: Test_Redis_${{ redis_mode }}
     ${{ if eq(redis_mode, 'legacy') }}:
-      dependsOn: Test
+      dependsOn: Pre_test
     ${{ else }}:
       dependsOn: Test_Redis_legacy
-    condition: and(ne('${{ parameters.INTEGRATION_IMAGE_BUILD_ID }}', ''), succeededOrFailed(), not(canceled()), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
+    condition: and(ne('${{ parameters.INTEGRATION_IMAGE_BUILD_ID }}', ''), not(canceled()), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
     variables:
     - group: SONiC-Elastictest
     - name: BUILD_BRANCH

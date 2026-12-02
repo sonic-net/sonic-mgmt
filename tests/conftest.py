@@ -3436,11 +3436,14 @@ def core_dump_and_config_check(duthosts, tbinfo, parallel_run_context, request,
                 duts_data[dut.hostname]["pre_running_config"] = {}
                 if use_running_config_baseline:
                     duts_data[dut.hostname]["pre_running_config"][None] = \
-                        json.loads(dut.shell("sonic-cfggen -d --redis-unix-socket --print-data", verbose=False)['stdout'])
+                        json.loads(dut.shell(
+                            "sonic-cfggen -d --redis-unix-socket --print-data", verbose=False
+                        )['stdout'])
                 else:
                     if not dut.stat(path="/etc/sonic/running_golden_config.json")['stat']['exists']:
                         logger.info("Collecting running golden config before test on {}".format(dut.hostname))
-                        dut.shell("sonic-cfggen -d --redis-unix-socket --print-data > /etc/sonic/running_golden_config.json")
+                        dut.shell("sonic-cfggen -d --redis-unix-socket --print-data > "
+                                  "/etc/sonic/running_golden_config.json")
                     duts_data[dut.hostname]["pre_running_config"][None] = \
                         json.loads(dut.shell("cat /etc/sonic/running_golden_config.json", verbose=False)['stdout'])
 
@@ -3449,8 +3452,10 @@ def core_dump_and_config_check(duthosts, tbinfo, parallel_run_context, request,
                         asic_ns = "asic{}".format(asic_index)
                         if use_running_config_baseline:
                             duts_data[dut.hostname]['pre_running_config'][asic_ns] = \
-                                json.loads(dut.shell("sonic-cfggen -n {} -d --redis-unix-socket --print-data".format(asic_ns),
-                                                     verbose=False)['stdout'])
+                                json.loads(dut.shell(
+                                    "sonic-cfggen -n {} -d --redis-unix-socket --print-data".format(asic_ns),
+                                    verbose=False
+                                )['stdout'])
                         else:
                             if not dut.stat(
                                     path="/etc/sonic/running_golden_config{}.json".format(asic_index)
