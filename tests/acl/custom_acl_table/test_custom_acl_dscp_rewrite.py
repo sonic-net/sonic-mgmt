@@ -61,6 +61,41 @@ def _port_qos_map(config, port, field, table):
     return config[table].get(name, {})
 
 
+def _probe_direct_dscp_support(dut, config):
+    """Distinguish direct rewriting from the legacy underlay capability."""
+    table_name = next(iter(config["ACL_TABLE"])) + "_PROBE"
+    table = copy.deepcopy(next(iter(config["ACL_TABLE"].values())))
+    table_type = copy.deepcopy(config["ACL_TABLE_TYPE"][table["type"]])
+    table_type["ACTIONS"] = [action for action in table_type["ACTIONS"] if action != "TC_ACTION"]
+    table["type"] = table_name
+    rule_name = table_name + "|PROBE"
+    rule = copy.deepcopy(next(iter(config["ACL_RULE"].values())))
+    rule.pop("TC_ACTION", None)
+    rule.pop("PACKET_ACTION", None)
+    probe = {
+        "ACL_TABLE_TYPE": {table_name: table_type},
+        "ACL_TABLE": {table_name: table},
+        "ACL_RULE": {rule_name: rule},
+    }
+    keys = ["ACL_RULE|" + rule_name, "ACL_TABLE|" + table_name, "ACL_TABLE_TYPE|" + table_name]
+    pytest_assert(
+        dut.shell('sonic-db-cli CONFIG_DB exists {}'.format(
+            " ".join('"{}"'.format(key) for key in keys)
+        ))["stdout"].strip() == "0",
+        "Direct DSCP probe ACL keys already exist",
+    )
+    try:
+        dut.shell("sonic-cfggen -a '{}' -w".format(json.dumps(probe)))
+        if not wait_until(90, 5, 0, lambda: dut.shell(
+            'sonic-db-cli STATE_DB hget "ACL_RULE_TABLE|{}" status'.format(rule_name)
+        )["stdout"].strip() == "Active"):
+            pytest.skip("{} does not activate a direct DSCP rewrite probe at {}".format(dut.hostname, table["stage"]))
+        logger.info("%s direct DSCP rewrite probe active at %s", dut.hostname, table["stage"])
+    finally:
+        for key in keys:
+            dut.shell('sonic-db-cli CONFIG_DB del "{}"'.format(key))
+
+
 @pytest.fixture(scope="module")
 def dscp_context(supported_dscp_stage, duthosts, enum_dut_hostname, tbinfo,
                  config_active_active_dualtor_active_standby_module):
@@ -135,6 +170,7 @@ def dscp_context(supported_dscp_stage, duthosts, enum_dut_hostname, tbinfo,
     try:
         if dut.shell('sonic-db-cli CONFIG_DB exists "ACL_TABLE|DATAACL"')["stdout"].strip() == "1":
             dut.shell("config acl remove table DATAACL")
+        _probe_direct_dscp_support(dut, config)
         dut.shell("sonic-cfggen -a '{}' -w".format(json.dumps(config)))
         dut.shell("config save -y")
         # Exercise SWSS action handling independently of the companion YANG schema update.
