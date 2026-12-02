@@ -60,18 +60,29 @@ def withdraw_route(ptfip, route, nexthop, port, aspath):
 
 def check_route(duthost, route, operation):
     cmd = 'vtysh -c "show ip route {} json"'.format(route)
-    logger.info("Run cmd: %s" % cmd)
-    out = json.loads(duthost.shell(cmd, verbose=False)['stdout'])
+    cmds = [cmd]
+    if duthost.is_multi_asic:
+        # Each front-end ASIC runs its own bgpd, check the route in every ASIC namespace
+        cmds = [duthost.get_vtysh_cmd_for_namespace(cmd, asic.namespace) for asic in duthost.frontend_asics]
+    outputs = []
+    for asic_cmd in cmds:
+        logger.info("Run cmd: %s" % asic_cmd)
+        outputs.append(json.loads(duthost.shell(asic_cmd, verbose=False)['stdout']))
     if (operation == ANNOUNCE):
+        # When ASICs are not connected to each other, only the ASIC(s) peering with the
+        # announcing neighbors learn the route
+        announced = [out for out in outputs if route in out] or outputs
+        out = max(announced, key=lambda output: output[route][0]['internalNextHopActiveNum'])
         internalNextHopActiveNum = out[route][0]['internalNextHopActiveNum']
         logger.info("internalNextHopActiveNum = %d" % internalNextHopActiveNum)
         if (internalNextHopActiveNum < 2):
             logger.info("Cli output: %s" % out)
             pytest.fail("Active next hop number is less than 2")
     elif (operation == WITHDRAW):
-        if (out != {}):
-            logger.info("Cli output is NOT empty unexpectedly: %s" % out)
-            pytest.fail("Route is not withdrawn")
+        for out in outputs:
+            if (out != {}):
+                logger.info("Cli output is NOT empty unexpectedly: %s" % out)
+                pytest.fail("Route is not withdrawn")
 
 
 def get_exabgp_endpoints(tbinfo, default_nexthop):
