@@ -34,6 +34,10 @@ PKT_BATCH_SIZE = 50
 PKT_BATCH_INTERVAL = 0.1
 PACKET_SAVE_PATH = "/tmp/link_local.pcap"
 TCPDUMP_WAIT_TIME = 50
+TCPDUMP_LOG_PATH = "/tmp/link_local_tcpdump.log"
+TCPDUMP_BUFFER_SIZE_KB = 8192
+TCPDUMP_START_TIMEOUT = 15
+TCPDUMP_STOP_TIMEOUT = 10
 
 
 def cleanup(cleanup_list):
@@ -318,22 +322,34 @@ class TestLinkLocalIPacket:
                                              eth_src=ptf_rx_mac,
                                              ipv6_src=link_local_src,
                                              ipv6_dst=dut_link_local_dst)
-        start_pcap = "tcpdump -i {} -w {} -vv ip6 'src host {} and dst host {}'".format(rx_iface,
-                                                                                        PACKET_SAVE_PATH,
-                                                                                        link_local_src,
-                                                                                        dut_link_local_dst)
-        start_pcap = "nohup %s" % start_pcap
-        stop_pcap = 'pkill tcpdump'
-        duthost.shell(start_pcap, module_async=True)
-        self.clear_counters(duthost, rif_support)
-        ptfadapter.dataplane.flush()
-        self.send_packets(duthost, ptfadapter, ptf_rx_idx, pkt)
-        # Wait for portstat rx_ok counter to converge before checking
-        pytest_assert(wait_until(5, 1, 1, self.check_portstat_rx_ok, duthost, rx_iface),
-                      f"portstat rx_ok on {rx_iface} did not converge to >= {PKT_NUM} within 5s timeout")
-        # Sleep to ensure all packets will be captured
-        time.sleep(TCPDUMP_WAIT_TIME)
-        duthost.shell(stop_pcap, module_ignore_errors=True)
+        start_pcap = ("nohup tcpdump --immediate-mode -U --buffer-size={} -i {} -w {} "
+                      "ip6 'src host {} and dst host {}' >/dev/null 2>{} & echo $!"
+                      .format(TCPDUMP_BUFFER_SIZE_KB, rx_iface, PACKET_SAVE_PATH, link_local_src,
+                              dut_link_local_dst, TCPDUMP_LOG_PATH))
+        duthost.shell("rm -f {} {}".format(PACKET_SAVE_PATH, TCPDUMP_LOG_PATH))
+        tcpdump_pid = duthost.shell(start_pcap)["stdout"].strip()
+        # The pcap header is written once the capture filter is installed
+        pytest_assert(wait_until(TCPDUMP_START_TIMEOUT, 0.5, 0,
+                                 lambda: duthost.shell("test -s {}".format(PACKET_SAVE_PATH),
+                                                       module_ignore_errors=True)["rc"] == 0),
+                      "tcpdump did not start capturing within {}s".format(TCPDUMP_START_TIMEOUT))
+        try:
+            self.clear_counters(duthost, rif_support)
+            ptfadapter.dataplane.flush()
+            self.send_packets(duthost, ptfadapter, ptf_rx_idx, pkt)
+            # Wait for portstat rx_ok counter to converge before checking
+            pytest_assert(wait_until(5, 1, 1, self.check_portstat_rx_ok, duthost, rx_iface),
+                          f"portstat rx_ok on {rx_iface} did not converge to >= {PKT_NUM} within 5s timeout")
+            # Sleep to ensure all packets will be captured
+            time.sleep(TCPDUMP_WAIT_TIME)
+        finally:
+            duthost.shell("kill -INT {}".format(tcpdump_pid), module_ignore_errors=True)
+            if not wait_until(TCPDUMP_STOP_TIMEOUT, 0.5, 0,
+                              lambda: duthost.shell("kill -0 {}".format(tcpdump_pid),
+                                                    module_ignore_errors=True)["rc"] != 0):
+                duthost.shell("kill -9 {}".format(tcpdump_pid), module_ignore_errors=True)
+            logger.info("tcpdump summary: {}".format(
+                duthost.shell("cat {}".format(TCPDUMP_LOG_PATH), module_ignore_errors=True)["stdout"]))
 
         tmp_pcap = tempfile.NamedTemporaryFile()
         duthost.fetch(src=PACKET_SAVE_PATH, dest=tmp_pcap.name, flat=True)
