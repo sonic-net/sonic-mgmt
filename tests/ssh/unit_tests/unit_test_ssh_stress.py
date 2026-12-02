@@ -1379,11 +1379,22 @@ def test_system_stats_rejects_missing_or_invalid_memory(ssh_stress, sample):
         ssh_stress._parse_system_stats(sample)
 
 
-def test_system_stats_requires_live_interval_sample(ssh_stress):
+def test_system_stats_reads_one_live_interval(ssh_stress):
+    """Collect a single interval without accepting a boot-average row."""
+    def shell(command):
+        assert "vmstat -n -y 1 1" in command
+        return {"stdout_lines": ["8388608 7340032 10 0 90"]}
+
+    assert ssh_stress.get_system_stats(types.SimpleNamespace(shell=shell)) == (0.125, 0.10)
+
+
+@pytest.mark.parametrize("sample_count", [0, 2])
+def test_system_stats_rejects_unexpected_interval_count(ssh_stress, sample_count):
+    """Reject missing or ambiguous measurements rather than report recovery."""
     duthost = types.SimpleNamespace(
-        shell=lambda _command: {"stdout_lines": ["8388608 7340032 90 0 10"]}
+        shell=lambda _command: {"stdout_lines": ["8388608 7340032 10 0 90"] * sample_count}
     )
-    with pytest.raises(ValueError, match="boot and interval"):
+    with pytest.raises(ValueError, match="Expected one interval usage sample"):
         ssh_stress.get_system_stats(duthost)
 
 
@@ -1403,10 +1414,7 @@ def test_recovery_distinguishes_reclaimable_and_shared_memory(
             # In this model, 3 GiB of file cache remains reclaimable
             # while 3 GiB of retained tmpfs reduces available memory.
             available = (4 if self.after_stress and retained_shared_memory else 7) * gib
-            return {"stdout_lines": [
-                f"{total_memory} {available} 90 0 10",
-                f"{total_memory} {available} 10 0 90",
-            ]}
+            return {"stdout_lines": [f"{total_memory} {available} 10 0 90"]}
 
     duthost = FakeDut()
     init_mem, init_cpu = ssh_stress._get_usage_baseline(duthost)
@@ -1449,12 +1457,10 @@ def test_monitor_rejects_sample_read_across_phase_reset(ssh_stress):
         def readline(self):
             self.read_count += 1
             if self.read_count == 1:
-                return high_sample  # vmstat's since-boot sample is discarded
-            if self.read_count == 2:
                 read_blocked.set()
                 assert release_read.wait(1)
                 return high_sample
-            if self.read_count == 3:
+            if self.read_count == 2:
                 return "20 10 30 10 60\n"
             stop_event.set()
             return ""
