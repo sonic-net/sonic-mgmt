@@ -1,6 +1,7 @@
 """Plain eBGP verification: unnumbered peer A -- SONiC -- numbered peer B.
 
-The topology is preconfigured. Tests do not change device configuration.
+Read-only by default. Explicit setup flags convert peer A's numbered link
+temporarily and restore full running configurations after the tests.
 """
 import pytest
 

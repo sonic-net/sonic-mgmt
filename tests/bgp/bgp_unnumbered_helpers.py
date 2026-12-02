@@ -259,12 +259,19 @@ def unnumbered_transit(request, duthost, nbrhosts, bgp_scenario):
         request.config.getoption("--bgp-unnumbered-neighbor"),
         request.config.getoption("--bgp-unnumbered-transit-neighbor"),
     ]
+    configure = request.config.getoption("--bgp-unnumbered-configure")
+    if configure:
+        pytest_assert(all(names), "Automatic conversion requires both neighbor-selection options")
     pytest_require(
         any(names),
         "Requires a preconfigured three-node topology; select both --bgp-unnumbered-*neighbor options",
     )
     pytest_assert(all(names), "Specify both neighbor-selection options")
     pytest_assert(names[0] != names[1], "Select two distinct neighbor devices")
+    if configure:
+        pytest_assert(bgp_scenario == "plain", "Automatic conversion currently supports the ordinary scenario only")
+        from tests.bgp.bgp_unnumbered_setup import configure_numbered_link
+        configure_numbered_link(request, duthost, nbrhosts, names)
     pytest_require(not duthost.is_multi_asic, "This test currently supports single-ASIC DUTs only")
     facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
     peers = []

@@ -16,9 +16,11 @@ Validate a preconfigured interface-based BGP session, IPv4/IPv6 route exchange,
 and bidirectional Loopback reachability through a SONiC transit DUT. The separate
 confederation module also validates standard AS presentation and exported AS paths.
 
-The test module does not change configuration, save configuration, clear BGP,
-flap links, or restart services. Configure and approve the lab before execution.
-Normal sonic-mgmt harness setup and health checks still apply.
+By default the tests do not change configuration, save configuration, clear
+BGP, flap links, or restart services. The ordinary scenario additionally offers
+explicitly opted-in numbered-to-unnumbered conversion and full running-config
+restoration. This disruptive mode requires exclusive lab use and both safety
+flags described below. Normal sonic-mgmt harness health checks still apply.
 
 ## Generic topology
 
@@ -262,6 +264,92 @@ message; if supplied but incorrect or unhealthy, setup fails.
 
 No IP addresses, credentials or fixed lab hostnames are required in test code.
 
+## Opt-in automatic numbered-to-unnumbered conversion
+
+The first implementation supports the ordinary `m1` scenario only.
+[bgp_unnumbered_setup.py](../../../tests/bgp/bgp_unnumbered_setup.py)
+prepares peer A's link before the shared verification fixture runs and
+registers restoration before any live configuration mutation.
+
+Use the ordinary test module and add both flags to the existing runner's
+`-e` argument:
+
+```text
+--bgp-unnumbered-configure --bgp-unnumbered-allow-disruptive-restore
+```
+
+For example:
+
+```bash
+./run_tests.sh -n <testbed> -d <dut> \
+  -c bgp/test_bgp_unnumbered_route_propagation.py \
+  -f <testbed-file> -i <inventory> \
+  -e "--neighbor_type=ceos --bgp-unnumbered-neighbor=<peer-A> --bgp-unnumbered-transit-neighbor=<peer-B> --bgp-unnumbered-configure --bgp-unnumbered-allow-disruptive-restore -n 0"
+```
+
+Run serially (for example with pytest-xdist `-n 0`). Do not run other tests or
+modify either device during this module. The DUT is reserved with an atomic
+test-specific lock, but that lock cannot stop unrelated administrators/jobs.
+
+### Required numbered baseline
+
+- Both selected peers initially have one established numbered session per AF.
+  An already-unnumbered peer A is rejected, not silently counted as conversion.
+- Peer A uses one physical routed Ethernet interface on each device.
+  PortChannels, VLANs, subinterfaces, multi-ASIC and multi-VRF are not supported
+  by automatic conversion in this first version.
+- Both link addresses and DUT `local_addr` values agree with the peer inventory
+  and EOS running interface configuration. The DUT interface has only the two
+  test link prefixes.
+- The two original session entries have compatible attributes so they can be
+  merged into one interface neighbor.
+- EOS neighbor policy/authentication/peer-group inheritance is not migrated.
+  Such a baseline is rejected instead of silently dropping restrictions.
+- The numbered topology already propagates both endpoint Loopbacks through the
+  selected DUT peers in both directions.
+- All three devices are ordinary BGP ASes; this mode does not change ASNs or
+  create confederations. Other scenario modules reject the configure flag.
+
+If a lab was manually converted earlier, restore and verify its original
+numbered baseline before using this mode. The script does not reconstruct
+missing configuration by guessing from an old topology file.
+
+### Setup and verification
+
+1. Validate the numbered baseline and acquire the DUT reservation.
+2. Save the current running SONiC configuration to a unique protected temporary
+   JSON file and EOS running configuration to a unique flash file. Do not
+   overwrite startup configurations.
+3. Delete only peer A's two numbered CONFIG_DB neighbor entries and wait for
+   bgpcfgd to remove them from FRR.
+4. Enable SONiC link-local-only mode **before** removing the final global link
+   address, preserving the routed interface needed by unnumbered peering.
+5. Remove the selected EOS numbered neighbors and link addresses. Enable
+   IPv6/RA and configure a uniquely named interface peer group, dual AF
+   activation and IPv4 IPv6-next-hop origination. Leave peer B unchanged.
+6. Create the SONiC interface neighbor through CONFIG_DB with both AFs enabled.
+   Do not stop bgpcfgd or manually repair its FRR session configuration.
+7. Execute the ordinary session, route, next-hop and source-specific ping tests.
+
+### Restoration, including setup/test failure
+
+- Restore EOS running configuration with `configure replace`.
+- Attempt SONiC `config reload` from the saved **running** snapshot even if EOS
+  restoration fails. This interrupts unrelated DUT sessions as well.
+- Wait for original CONFIG_DB neighbor/interface contents and all originally
+  established DUT BGP peers. Verify EOS BGP/interface configuration and the
+  numbered forward/return routes and Loopback ping.
+- Remove temporary backups and release the owned lock only after successful
+  restoration/cleanup. Do not execute a normal `config save` to startup.
+- On recovery failure, fail teardown, log backup/lock locations, and retain
+  recovery material rather than claiming success. Forced process termination
+  can prevent finalizers from running; an operator must inspect/recover before
+  removing a stale lock.
+
+Conversion and restoration are opt-in, disruptive operations. Native lab
+calibration is required before enabling them in scheduled CI. Configuration
+automation for the three confederation scenarios is a separate follow-up.
+
 ## Convergence and reporting
 
 - Session and route readiness timeout: 180 seconds; poll every 10 seconds.
@@ -306,3 +394,23 @@ BGP establishment, bidirectional route exchange, and IPv4/IPv6 endpoint
 Loopback ping passed. This is not a recorded execution of the new pytest
 module. The other three deployment scenarios have not been validated on
 physical/virtual lab devices.
+
+The opt-in setup module has separate host-independent regressions in
+[unit_test_bgp_unnumbered_setup.py](../../../tests/bgp/unit_tests/unit_test_bgp_unnumbered_setup.py).
+They exercise the source functions through AST loading, following the existing
+BGP unit-test pattern, without importing the Linux/Ansible lab harness.
+Coverage includes conversion ordering, real numbered preconditions, unsupported
+policy rejection, partial setup failure, both-device restoration attempts,
+backup/lock retention on failure, restored service/peer readiness, and rejecting
+automatic configuration for the unimplemented confederation scenarios.
+All 24 setup/recovery unit cases passed locally.
+
+An isolated Linux invocation is:
+
+```bash
+python3 -m pytest -c /dev/null --noconftest \
+  tests/bgp/unit_tests/unit_test_bgp_unnumbered_setup.py -q
+```
+
+These are mocked setup/recovery tests, not evidence that conversion or reload
+has succeeded on a physical DUT. Native M1 conversion is the next required run.

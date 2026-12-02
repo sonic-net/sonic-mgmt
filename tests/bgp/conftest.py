@@ -852,12 +852,24 @@ def pytest_addoption(parser):
     parser.addoption(
         "--bgp-unnumbered-neighbor",
         default=None,
-        help="Inventory neighbor on the preconfigured interface-based BGP link",
+        help="Inventory peer on link A: preconfigured unnumbered or explicitly opted-in numbered conversion",
     )
     parser.addoption(
         "--bgp-unnumbered-transit-neighbor",
         default=None,
         help="Second inventory neighbor; numbered or unnumbered according to the selected test scenario",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-configure",
+        action="store_true",
+        default=False,
+        help="Convert the ordinary scenario's peer A link from numbered to unnumbered, then restore it",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-allow-disruptive-restore",
+        action="store_true",
+        default=False,
+        help="Acknowledge exclusive lab use and full EOS/SONiC configuration restoration with config reload",
     )
     parser.addoption(
         "--bgp_suppress_fib_pending",
