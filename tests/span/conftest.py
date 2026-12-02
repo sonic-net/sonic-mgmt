@@ -426,10 +426,20 @@ def _restart_sampling_runtime(duthost, up_ports, bgp_neighbors):
     # Cold swss restarts count against each dependent unit's own systemd start limit.
     for service in ('bgp', 'syncd'):
         duthost.reset_service(service)
-    for service in ('teamd', 'radv'):
-        enabled = duthost.command(f'systemctl is-enabled {service}.service', module_ignore_errors=True)
-        if enabled['rc'] == 0:
+
+    units = ' '.join(f'{s}.service' for s in ('teamd', 'radv', 'dhcp_relay', 'snmp', 'mux', 'dhcp_server', 'macsec'))
+    loaded = duthost.command(f'systemctl list-units --all --state=loaded --plain --no-legend {units}')
+    for line in loaded['stdout_lines']:
+        unit, _, active, *_ = line.split()
+        service = unit.partition('.')[0]
+        running = active in ('active', 'activating', 'reloading', 'refreshing')
+        if service in ('dhcp_relay', 'macsec'):
+            state = duthost.command(f'sonic-db-cli CONFIG_DB HGET "FEATURE|{service}" state')['stdout'].strip()
+        else:
+            state = duthost.command(f'systemctl is-enabled {unit}', module_ignore_errors=True)['stdout'].strip()
+        if state.startswith('enabled') or (running and (state == 'static' or service == 'macsec')):
             duthost.reset_service(service)
+
     restart_service_with_startlimit_guard(duthost, 'swss')
     wait_critical_processes(duthost)
     after = get_docker_started_at(duthost, 'swss')
