@@ -253,6 +253,13 @@ r, ".* ERR syncd#SDK: \[[^\]]*SAI_UTILS.ERR\].*.\/src\/mlnx_sai_utils.c.*- get_d
 r, ".* ERR syncd#SDK: \[[^\]]*SAI_UTILS.ERR\].*.\/src\/mlnx_sai_utils.c.*- get_dispatch_attribs_handler: Failed Get #\d+, UNKNOWN_MULTICAST_FLOOD_GROUP, key:BRIDGE \[OID:.*Type:.*sx_bridge_id.*"
 r, ".* ERR syncd#SDK: \[[^\]]*SAI_UTILS.ERR\].*.\/src\/mlnx_sai_utils.c.*- get_dispatch_attribs_handler: Failed Get #\d+, BROADCAST_FLOOD_GROUP, key:BRIDGE \[OID:.*Type:.*sx_bridge_id.*"
 r, ".* ERR syncd#SDK: \[[^\]]*SAI_UTILS.ERR\].*get_dispatch_attribs_handler:.*(INGRESS_SAMPLE_MIRROR_SESSION|EGRESS_SAMPLE_MIRROR_SESSION).*"
+# TEMPORARY WORKAROUND - revert once sonic-buildimage#7895 (SaiDiscovery capability/flag check)
+# and mlnx-sai SAI_LOG_LEVEL_CRITICAL -> ERROR mapping are fixed.
+# During syncd switch-init discovery (SaiSwitch::helperDiscover), CPU port GET of
+# SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE logs ERR on SPC6 (port-level egress mirroring/sampling unsupported).
+# Scoped strictly to GET discovery errors; SET/config errors remain unignored.
+r, ".* ERR syncd#SDK: \[[^\]]*SAI_PORT\.ERR\].*mlnx_sai_port\.c\[\d+\]- mlnx_port_samplepacket_session_get: Port attributes for egress mirroring are not supported on SPC6.*"
+r, ".* ERR syncd#SDK: \[[^\]]*SAI_UTILS\.ERR\].*\.\/src\/mlnx_sai_utils\.c\[\d+\]- get_dispatch_attribs_handler: Failed Get #\d+, EGRESS_SAMPLEPACKET_ENABLE, key:PORT \[OID:.*"
 
 # https://github.com/sonic-net/sonic-buildimage/issues/27327
 # Mellanox SDK new log format (with client_pid prefix) - FEC_ALIGNMENT_LOCK polling on ports without FEC support
