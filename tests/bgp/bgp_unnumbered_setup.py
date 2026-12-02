@@ -271,7 +271,7 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
 
     request.addfinalizer(restore)
     state["plan"] = plan = _conversion_plan(duthost, nbrhosts, names)
-    _dut(duthost, ["sudo", "config", "save", "-y", backup])
+    _dut(duthost, ["sudo", "sh", "-c", "umask 077; config save -y " + shlex.quote(backup)])
     state["dut_backup"] = True
     _dut(duthost, ["sudo", "chmod", "600", backup])
     _dut(duthost, ["sudo", "python3", "-c", "import json,sys; json.load(open(sys.argv[1]))", backup])

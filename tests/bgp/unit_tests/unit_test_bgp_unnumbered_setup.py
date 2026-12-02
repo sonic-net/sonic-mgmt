@@ -137,6 +137,7 @@ def test_conversion_order_and_numbered_restoration(lab):
     assert enable < min(removals) <= max(removals) < create
     assert all("/etc/sonic/config_db.json" not in command for command in commands)
     assert any("config save -y /tmp/sonic-mgmt-bgp-unnumbered-" in command for command in commands)
+    assert any("umask 077; config save -y" in command for command in commands)
     assert not any("-m json.tool" in command for command in commands)
 
     lab.finalizers[0]()
