@@ -54,45 +54,56 @@ def test_ecn_native_lua_reader_keeps_endpoint_file_and_argument(port):
         '-n', '71', '--eval', '/tmp/redis task/get_red_min.lua', ',', '491520', '|', 'grep', '491520']
 
 
-@pytest.mark.parametrize('exists', ['True', '1', 'False', '0'])
-def test_parallel_bgp_updates_keep_numeric_database_and_presence_formats(tmp_path, exists):
+@pytest.mark.parametrize('exists,failed_operation', [
+    ('True', ''), ('1', ''), ('False', ''), ('0', ''), ('1', 'EXISTS'), ('1', 'HSET'),
+])
+def test_parallel_bgp_updates_check_presence_and_propagate_errors(tmp_path, exists, failed_operation):
     source = ROOT / 'ansible/library/check_bgp_ipv6_routes_converged.py'
     tree = ast.parse(source.read_text())
-    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
-                    and node.name == 'toggle_bgp_neighbors_in_parallel')
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name in ('toggle_bgp_neighbors_in_parallel', '_execute_command_on_dut')]
     metadata = {'DATABASES': {'CONFIG_DB': {'id': 4, 'instance': 'primary'},
                               'BMP_DB': {'id': 4, 'instance': 'secondary'}}}
     calls = []
     cli = tmp_path / 'sonic-db-cli'
     cli.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n'
                    'if [ "$1" != -s ]; then exit 90; fi\n'
-                   'shift\nif [ "$2" = EXISTS ]; then printf "%s\\n" "$EXISTS"; else echo OK; fi\n')
+                   'shift\n'
+                   'if [ "$1" = --authenticate ]; then shift; fi\n'
+                   'if [ "$2" = "$FAIL_OPERATION" ]; then echo "Redis $2 denied" >&2; exit 1; fi\n'
+                   'if [ "$2" = EXISTS ]; then printf "%s\\n" "$EXISTS"; else echo OK; fi\n')
     cli.chmod(0o755)
     environment = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ['PATH'],
-                       CALLS=str(tmp_path / 'calls'), EXISTS=exists)
+                       CALLS=str(tmp_path / 'calls'), EXISTS=exists, FAIL_OPERATION=failed_operation)
 
-    def execute(module, command):
-        calls.append(command)
-        result = subprocess.run(['bash', '-c', command], env=environment,
-                                capture_output=True, text=True, check=True)
-        return result.stdout
+    def run_command(command, executable, use_unsafe_shell):
+        assert use_unsafe_shell
+        result = subprocess.run([executable, '-c', command], env=environment, capture_output=True, text=True)
+        calls.append(result)
+        return result.returncode, result.stdout, result.stderr
 
     def fail(**kwargs):
         raise ValueError(kwargs['msg'])
 
     namespace = {'json': json, 'shlex': shlex, 'logging': logging,
-                 'open': lambda path: io.StringIO(json.dumps(metadata)), '_execute_command_on_dut': execute}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), 'exec'), namespace)
-    function = namespace[function.name]
-    if exists in ('True', '1'):
-        function(SimpleNamespace(fail_json=fail), ['2001:db8::1'], 'down', parallelism=1, redis_db=4)
+                 'open': lambda path: io.StringIO(json.dumps(metadata))}
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), 'exec'), namespace)
+    function = namespace['toggle_bgp_neighbors_in_parallel']
+    module = SimpleNamespace(fail_json=fail, run_command=run_command)
+    if failed_operation:
+        with pytest.raises(ValueError, match=f'Command failed: Redis {failed_operation} denied'):
+            function(module, ['2001:db8::1'], 'down', parallelism=1, redis_db=4)
+        assert calls[0].stdout == ''
+    elif exists in ('True', '1'):
+        function(module, ['2001:db8::1'], 'down', parallelism=1, redis_db=4)
     else:
         with pytest.raises(ValueError, match='No BGP neighbor keys were toggled'):
-            function(SimpleNamespace(fail_json=fail), ['2001:db8::1'], 'down', parallelism=1, redis_db=4)
+            function(module, ['2001:db8::1'], 'down', parallelism=1, redis_db=4)
     command_calls = (tmp_path / 'calls').read_text().splitlines()
     assert command_calls[0] == '-s CONFIG_DB EXISTS BGP_NEIGHBOR|2001:db8::1'
-    expected_updates = [
-        '-s CONFIG_DB HSET BGP_NEIGHBOR|2001:db8::1 admin_status down'] if exists in ('True', '1') else []
+    expected_updates = []
+    if exists in ('True', '1') and failed_operation != 'EXISTS':
+        expected_updates.append('-s --authenticate CONFIG_DB HSET BGP_NEIGHBOR|2001:db8::1 admin_status down')
     assert command_calls[1:] == expected_updates
     assert len(calls) == 1
 

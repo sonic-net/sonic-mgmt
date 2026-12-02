@@ -53,12 +53,12 @@ def toggle_bgp_neighbors_in_parallel(module, ip_addrs, state, parallelism=100, r
 
     cmd = (
         "set -euo pipefail\n"
-        "cat <<'EOF_NEIGHBORS' | xargs -r -n 1 -P {p} sh -c '\n"
+        "cat <<'EOF_NEIGHBORS' | xargs -r -n 1 -P {p} sh -ec '\n"
         "ip=\"$1\"\n"
         "key=\"BGP_NEIGHBOR|$ip\"\n"
         "exists=$(sonic-db-cli -s {db} EXISTS \"$key\")\n"
         "if [ \"$exists\" = True ] || [ \"$exists\" = 1 ]; then\n"
-        "sonic-db-cli -s {db} HSET \"$key\" admin_status {state} >/dev/null\n"
+        "sonic-db-cli -s --authenticate {db} HSET \"$key\" admin_status {state} >/dev/null\n"
         "echo \"{state} $key\"\n"
         "else\n"
         "echo \"SKIP missing $key\" 1>&2\n"
