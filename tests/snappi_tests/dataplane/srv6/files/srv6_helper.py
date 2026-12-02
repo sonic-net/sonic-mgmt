@@ -903,7 +903,6 @@ def construct_static_route_dut_to_tgen(conn_graph_facts, Common_vars):
 
             logger.info(f'Static route from T0 to tgen: {static_route}')
             Common_vars.config_data[dut]['static_routes'].append(static_route)
-            Common_vars.static_route_subnet_start = increment_hex(str(Common_vars.static_route_subnet_start))
 
 
 def construct_dut_peer_connections(dut_connection_parings, Common_vars):
@@ -2264,6 +2263,7 @@ def remove_srv6_config(Common_vars):
         for port in Common_vars.config_data[dut.hostname]['tgen_ports']:
             cli_command = f'sudo config int ip remove {port["peer_port"]} {port["ipGateway"]}/{port["prefix"]}'
             logger.info(f'Removing IPv6 int on DUT {dut.hostname}: {cli_command}')
+            cli_commands.append(cli_command)
 
         logger.info(f'Batch removing IPv6 interfaces on DUT {dut.hostname}')
         dut.shell('\n'.join(cli_commands))
@@ -2323,5 +2323,5 @@ def remove_srv6_config(Common_vars):
                 logger.info(f'DUT:{dut.hostname}: sudo config int ip remove {port} {ip_address}')  # E231
                 cli_commands.append(f'sudo config int ip remove {port} {ip_address}')
 
-            logger.info(f'Batch removing configured DUT links on DUT {dut.hostname}')
+            logger.info(f'Batch removing configured IP DUT links on DUT {dut.hostname}')
             dut.shell('\n'.join(cli_commands))

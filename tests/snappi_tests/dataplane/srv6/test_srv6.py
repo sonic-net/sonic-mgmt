@@ -270,11 +270,12 @@ def test_srv6_nut_topology(snappi_api,                 # noqa F811
         frames_rx = flow_stat.frames_rx
         delta = int(frames_tx) - int(frames_rx)
 
-        logger.info(f"{flow_name}: Frames Tx: {frames_tx}  Frames Rx: {frames_rx}  Delta: {delta}")
-
         if delta != 0 and test_failed is False:
             # Come in here just one time only
+            logger.warning(f"FAILED: {flow_name}: Frames Tx: {frames_tx}  Frames Rx: {frames_rx}  Delta: {delta}")
             test_failed = True
+        else:
+            logger.info(f"{flow_name}: Frames Tx: {frames_tx}  Frames Rx: {frames_rx}  Delta: {delta}")
 
     if test_failed:
         pytest_assert(False, "SRv6 NUT-test failed")
