@@ -9,7 +9,8 @@ Review draft. This plan accompanies four independent test modules:
 - [Confederation boundary](../../../tests/bgp/test_bgp_unnumbered_confed_boundary.py).
 - [Confederation internal, both links unnumbered](../../../tests/bgp/test_bgp_unnumbered_confed_dual_link.py).
 
-It does not claim a successful hardware execution.
+Automated hardware execution is pending. Manual functional validation of the
+ordinary `m1` scenario has been reported; see the validation section.
 
 Validate a preconfigured interface-based BGP session, IPv4/IPv6 route exchange,
 and bidirectional Loopback reachability through a SONiC transit DUT. The separate
@@ -297,5 +298,11 @@ addresses, member-AS leakage, and ping loss.
 
 Flake8, Python syntax, patch whitespace and document links were checked.
 Native sonic-mgmt collection on Windows is blocked by the framework's Linux
-`fcntl` dependency. These results do not prove compatibility with the actual
-EOS/FRR JSON output or success on a lab image; native lab execution is pending.
+`fcntl` dependency. These simulated results do not prove compatibility with the actual EOS/FRR JSON
+output. Native automated lab execution is pending.
+
+The contributor reports manual verification of the ordinary `m1` scenario:
+BGP establishment, bidirectional route exchange, and IPv4/IPv6 endpoint
+Loopback ping passed. This is not a recorded execution of the new pytest
+module. The other three deployment scenarios have not been validated on
+physical/virtual lab devices.
