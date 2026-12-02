@@ -218,12 +218,12 @@ class MultiAsicSonicHost(object):
         """
         try:
             if self.sonichost.facts['num_asic'] == 1:
-                cmd_prefix = " "
+                cmd_prefix = "-s"
             else:
                 asic = self.get_port_asic_instance(interface_name)
                 cmd_prefix = "-n {}".format(asic.namespace)
 
-            cmd = 'sonic-db-cli -s {} STATE_DB HGET \"MACSEC_PORT_TABLE|{}\" state'.format(cmd_prefix, interface_name)
+            cmd = 'sonic-db-cli {} STATE_DB HGET \"MACSEC_PORT_TABLE|{}\" state'.format(cmd_prefix, interface_name)
             state = self.shell(cmd)['stdout'].strip()
             return state == 'ok'
         except Exception as e:

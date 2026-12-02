@@ -3256,7 +3256,7 @@ def collect_db_dump_on_duts(request, duthosts):
         db_names_by_id = {}
         for db_name in db_names:
             # Skip STATE_DB dump on release 201911.
-            # JINJA2_CACHE can't be dumped by "sonic-db-dump", and it is stored in STATE_DB on 201911 release.
+            # JINJA2_CACHE can't be dumped by "redis-dump", and it is stored in STATE_DB on 201911 release.
             # Please refer to issue: https://github.com/sonic-net/sonic-buildimage/issues/5587.
             # The issue has been fixed in https://github.com/sonic-net/sonic-buildimage/pull/5646.
             # However, the fix is not included in 201911 release. So we have to skip STATE_DB on release 201911

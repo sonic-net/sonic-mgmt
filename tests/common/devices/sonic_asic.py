@@ -47,7 +47,7 @@ class SonicAsic(object):
         self.ports = None
         self.queue_oid = set()
 
-        self.sonic_db_cli = "sonic-db-cli -s {}".format(self.cli_ns_option)
+        self.sonic_db_cli = "sonic-db-cli {}".format(self.cli_ns_option or "-s")
         self.ip_cmd = "sudo ip {}".format(self.cli_ns_option)
 
     def __str__(self):
@@ -181,10 +181,9 @@ class SonicAsic(object):
         complex_args['namespace'] = self.namespace
         return self.sonichost.show_ipv6_interface(*module_args, **complex_args)
 
-    def run_sonic_db_cli_cmd(self, sonic_db_cmd, use_tcp=False, authenticate=False):
-        cli = "sonic-db-cli {}".format(self.cli_ns_option) if use_tcp else self.sonic_db_cli
+    def run_sonic_db_cli_cmd(self, sonic_db_cmd, authenticate=False):
         auth_option = " --authenticate" if authenticate else ""
-        cmd = "{}{} {}".format(cli, auth_option, sonic_db_cmd)
+        cmd = "{}{} {}".format(self.sonic_db_cli, auth_option, sonic_db_cmd)
         return self.sonichost.command(cmd, verbose=False)
 
     def run_redis_cli_cmd(self, redis_cmd):
@@ -759,20 +758,14 @@ class SonicAsic(object):
         return mapping.get(resource_type).get(route_tag, {}).get(count_type)
 
     def count_routes(self, ROUTE_TABLE_NAME):
-        ns_prefix = ""
-        if self.sonichost.is_multi_asic:
-            ns_prefix = '-n ' + str(self.namespace)
         return int(self.shell(
-            'sonic-db-cli -s {} ASIC_DB eval "return #redis.call(\'keys\', \'{}*\')" 0'
-            .format(ns_prefix, ROUTE_TABLE_NAME),
+            '{} ASIC_DB eval "return #redis.call(\'keys\', \'{}*\')" 0'
+            .format(self.sonic_db_cli, ROUTE_TABLE_NAME),
             module_ignore_errors=True, verbose=True)['stdout'])
 
     def get_route_key(self, ROUTE_TABLE_NAME):
-        ns_prefix = ""
-        if self.sonichost.is_multi_asic:
-            ns_prefix = '-n ' + str(self.namespace)
-        return self.shell('sonic-db-cli -s {} ASIC_DB eval "return redis.call(\'keys\', \'{}*\')" 0'
-                          .format(ns_prefix, ROUTE_TABLE_NAME), verbose=False)['stdout_lines']
+        return self.shell('{} ASIC_DB eval "return redis.call(\'keys\', \'{}*\')" 0'
+                          .format(self.sonic_db_cli, ROUTE_TABLE_NAME), verbose=False)['stdout_lines']
 
     def show_and_parse(self, show_cmd, **kwargs):
         return self.sonichost.show_and_parse("{}{}".format(self.ns_arg, show_cmd), **kwargs)

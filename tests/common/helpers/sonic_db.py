@@ -72,6 +72,11 @@ class SonicDbCli(object):
         """Builds opening of sonic-db-cli command for other methods."""
         return " {db} ".format(db=self.database)
 
+    def _run_cli(self, cmd):
+        if self.USE_TCP:
+            return self.host.run_sonic_db_cli_cmd(cmd, use_tcp=True)
+        return self.host.run_sonic_db_cli_cmd(cmd)
+
     def _run_and_check(self, cmd):
         """
         Executes a sonic-db CLI command and checks the output for empty string.
@@ -85,7 +90,7 @@ class SonicDbCli(object):
 
         """
         logger.debug("SONIC-DB-CLI: %s", cmd)
-        result = self.host.run_sonic_db_cli_cmd(cmd, use_tcp=self.USE_TCP)
+        result = self._run_cli(cmd)
 
         if len(result["stdout_lines"]) == 0:
             logger.error("No command response: %s" % cmd)
@@ -108,7 +113,7 @@ class SonicDbCli(object):
 
         """
         logger.debug("SONIC-DB-CLI: %s", cmd)
-        result = self.host.run_sonic_db_cli_cmd(cmd, use_tcp=self.USE_TCP)
+        result = self._run_cli(cmd)
 
         if len(result["stdout_lines"]) == 0:
             logger.warning("No command response: %s" % cmd)

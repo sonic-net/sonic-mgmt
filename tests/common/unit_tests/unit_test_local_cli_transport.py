@@ -31,14 +31,14 @@ def test_host_command_preserves_explicit_transport(use_tcp):
     host.command.assert_called_once_with(expected, verbose=False)
 
 
-@pytest.mark.parametrize('use_tcp', [False, True])
-def test_asic_command_preserves_namespace_and_transport(use_tcp):
+@pytest.mark.parametrize('authenticate', [False, True])
+def test_asic_command_preserves_namespace_and_writer_opt_in(authenticate):
     method = load_method('common/devices/sonic_asic.py', 'SonicAsic', 'run_sonic_db_cli_cmd')
-    host = SimpleNamespace(sonichost=SimpleNamespace(command=Mock()),
-                           sonic_db_cli='sonic-db-cli -s -n asic3', cli_ns_option='-n asic3')
-    method(host, 'STATE_DB PING', use_tcp=use_tcp)
-    prefix = 'sonic-db-cli -n asic3' if use_tcp else 'sonic-db-cli -s -n asic3'
-    host.sonichost.command.assert_called_once_with(prefix + ' STATE_DB PING', verbose=False)
+    host = SimpleNamespace(sonichost=SimpleNamespace(command=Mock()), sonic_db_cli='sonic-db-cli -n asic3')
+    command = 'STATE_DB HSET key field value' if authenticate else 'STATE_DB PING'
+    method(host, command, authenticate=authenticate)
+    prefix = 'sonic-db-cli -n asic3 --authenticate' if authenticate else 'sonic-db-cli -n asic3'
+    host.sonichost.command.assert_called_once_with(prefix + ' ' + command, verbose=False)
 
 
 @pytest.mark.parametrize('class_name,database,use_tcp', [('SonicDbCli', 'APPL_DB', False),

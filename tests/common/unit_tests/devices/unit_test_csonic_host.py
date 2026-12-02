@@ -68,7 +68,7 @@ class TestDockerExec:
         host = CsonicHost("csonic_test_VM0100", vm_host_ip="192.0.2.10",
                           vm_host_user="admin")
         command = (
-            "sonic-db-cli -s CONFIG_DB keys "
+            "sonic-db-cli CONFIG_DB keys "
             "'PORTCHANNEL_MEMBER|*|Ethernet1'"
         )
         completed = type("Completed", (), {

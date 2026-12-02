@@ -106,8 +106,8 @@ def is_macsec_configured(host, mac_profile, ctrl_links):
     # Check macsec profile is configured in all namespaces
     if host.is_multi_asic:
         for ns in host.get_asic_namespace_list():
-            CMD_PREFIX = "-n {}".format(ns) if ns is not None else " "
-            cmd = "sonic-db-cli -s {} CONFIG_DB KEYS 'MACSEC_PROFILE|{}'".format(CMD_PREFIX, profile_name)
+            CMD_PREFIX = "-n {}".format(ns) if ns is not None else "-s"
+            cmd = "sonic-db-cli {} CONFIG_DB KEYS 'MACSEC_PROFILE|{}'".format(CMD_PREFIX, profile_name)
             output = host.command(cmd)['stdout'].strip()
             profile = output.split('|')[1] if output else None
             is_profile_present = (profile == profile_name)
