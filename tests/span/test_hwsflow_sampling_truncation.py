@@ -92,7 +92,8 @@ def skip_if_no_sflowtool(ptfhost):
 
 @pytest.fixture
 def hwsflow(request, duthosts, rand_one_dut_hostname, skip_if_vs_platform, skip_if_hwsflow_unsupported,
-            skip_if_no_sflowtool, erspan_ports, mirror_session_cleanup):
+            skip_if_no_sflowtool, erspan_ports, mirror_session_cleanup, restart_sampling_runtime,
+            sampled_session_state, loganalyzer):
     '''
     Provide the collector path, two source ports and a factory for HWSFLOW sessions.
 
@@ -102,6 +103,10 @@ def hwsflow(request, duthosts, rand_one_dut_hostname, skip_if_vs_platform, skip_
     '''
     duthost = duthosts[rand_one_dut_hostname]
     mirror_session_cleanup(HWSFLOW_SESSION_NAME)
+    hostname = duthost.hostname
+    active = {hostname: loganalyzer[hostname]} if loganalyzer and hostname in loganalyzer else {}
+    restart_sampling_runtime(entry=True, ignore_loganalyzer=active)
+    used, _ = sampled_session_state
     request.getfixturevalue('setup_erspan_route')
 
     baseline = {object_type: asic_db_object_count(duthost, object_type)
@@ -111,6 +116,8 @@ def hwsflow(request, duthosts, rand_one_dut_hostname, skip_if_vs_platform, skip_
         if session_name != HWSFLOW_SESSION_NAME:
             mirror_session_cleanup(session_name)
         create_hwsflow_session(duthost, session_name, sample_rate, **options)
+        # Module teardown restarts swss to leave sampled mode only for sessions in this set.
+        used.add(session_name)
         state_key = 'MIRROR_SESSION_TABLE|{}'.format(session_name)
 
         def _session_active():
