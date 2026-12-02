@@ -20,11 +20,14 @@ Follows the repo unit-test convention (unit_test_*.py, run with --noconftest).
 """
 
 import collections
+import contextlib
 import os
+import socket
 import sys
 import threading
 from unittest import mock
 
+import paramiko
 import pytest
 
 # Make the repo root importable so ``tests.common.connections.ssh_console_conn``
@@ -40,7 +43,7 @@ if _REPO_ROOT not in sys.path:
 
 from netmiko.base_connection import BaseConnection  # noqa: E402
 from netmiko.cisco_base_connection import CiscoBaseConnection  # noqa: E402
-from netmiko.exceptions import ReadException  # noqa: E402
+from netmiko.exceptions import NetMikoAuthenticationException, ReadException  # noqa: E402
 
 from tests.common.connections.ssh_console_conn import (  # noqa: E402
     BOOTLOADER_BANNER_RE,
@@ -702,3 +705,91 @@ def test_line_watch_is_fed_only_new_text():
     with mock.patch.object(BaseConnection, "read_channel", return_value="kept by read_until_pattern and new"):
         assert conn.read_channel() == "kept by read_until_pattern and new"
     conn.line_watch.feed.assert_called_once_with("and new")
+
+
+# ---------------------------------------------------------------------------
+# A busy line on a Cisco IOS console server: the server refuses the login
+# itself, disconnecting with its reason when it checks the password.
+# ---------------------------------------------------------------------------
+
+class _ConsoleServer(paramiko.ServerInterface):
+    """Refuses every password: disconnects with ``reason`` first, if given."""
+
+    def __init__(self, transport, reason, passwords):
+        self.transport = transport
+        self.reason = reason
+        self.passwords = passwords
+
+    def get_allowed_auths(self, username):
+        return "password"
+
+    def check_auth_password(self, username, password):
+        self.passwords.append(password)
+        if self.reason is not None:
+            m = paramiko.Message()
+            m.add_byte(paramiko.common.cMSG_DISCONNECT)
+            m.add_int(2)
+            m.add_string(self.reason)
+            m.add_string("")
+            self.transport._send_message(m)
+        return paramiko.AUTH_FAILED
+
+
+@contextlib.contextmanager
+def _console_server(reason):
+    """An SSH server on localhost; yields its port and the passwords it was sent."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    listener.settimeout(0.1)
+    key = paramiko.ECDSAKey.generate()
+    passwords = []
+    transports = []
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                sock, _ = listener.accept()
+            except socket.timeout:
+                continue
+            sock.settimeout(None)
+            transport = paramiko.Transport(sock)
+            transport.add_server_key(key)
+            transports.append(transport)
+            transport.start_server(event=threading.Event(), server=_ConsoleServer(transport, reason, passwords))
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield listener.getsockname()[1], passwords
+    finally:
+        stop.set()
+        thread.join(5)
+        listener.close()
+        for transport in transports:
+            transport.close()
+
+
+def _connect_to(port, passwords):
+    return SSHConsoleConn(console_type="console_ssh_cisco_config", console_host="127.0.0.1", console_port="27",
+                          port=port, console_username="u", console_password=passwords,
+                          sonic_username="admin", sonic_password=["pw"])
+
+
+def test_connect_reports_busy_line_refused_at_login():
+    with _console_server("Requested line is busy!") as (port, passwords):
+        with pytest.raises(PortInUseException, match="Requested line is busy"):
+            _connect_to(port, ["p1", "p2"])
+    assert passwords == ["p1"]    # busy is not a wrong password: no other password is tried
+
+
+@pytest.mark.parametrize("reason, error", [
+    (None, r"Authentication failed\."),
+    ("Too many authentication failures", r"Server disconnected \(code 2\): Too many authentication failures"),
+])
+def test_connect_refused_login_is_not_busy(reason, error):
+    with _console_server(reason) as (port, passwords):
+        with pytest.raises(NetMikoAuthenticationException, match=error):
+            _connect_to(port, ["p1", "p2"])
+    assert passwords == ["p1", "p2"]
