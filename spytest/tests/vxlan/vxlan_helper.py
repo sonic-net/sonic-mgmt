@@ -16,11 +16,15 @@ config_dict = {}
 
 def get_cfg_file():
     pattern = r'/([^/.]+)\.py'
+    result = None
     for item in sys.argv:
         match = re.search(pattern, item)
         if match:
             result = match.group(1)
             break
+    if result is None:
+        st.error("Could not determine the test module from {}".format(sys.argv))
+        st.report_fail('no_data_found')
     my_lib = importlib.import_module(result)
     return my_lib.CONFIGS_FILE
 
@@ -910,7 +914,6 @@ def generate_svi_ip_sag(config,version,**kwargs):
             else:
                 new_ip = generate_new_v6_ip(ip_start,vlan_id)
             svi_dict[vlan_id] = new_ip
-        new_ip = ip_start
 
     return svi_dict
 
@@ -1375,15 +1378,11 @@ def create_traffic_item(device_handles, endpoints, topo_handles, transmit_mode="
                     dst_int.append(str(endpoints[sim_traffic_item]['dst_int']))
                     dst_node.append(str(endpoints[sim_traffic_item]['dst_node']))
 
-            dst_node = '_'.join(dst_node)
-            dst_vlan = '_'.join(dst_vlan)
             dst_int = '_'.join(dst_int)
-            #name += '{}_'.format(dst_node)
             name += '{}'.format(dst_int)
             if dst_vrf:
                 dst_vrf = '_'.join(dst_vrf)
                 name += '_vrf{}'.format(dst_vrf)
-            # name += '_vlan{}'.format(dst_vlan)
         else:
             if circuit_type == 'raw':
                 emulation_dst_handle = topo_handles[endpoints[traffic_item]['dst_node']][endpoints[traffic_item]['dst_int']]['port_handle']
@@ -1506,6 +1505,7 @@ def check_traffic(streams_info, regenerate_traffic_items=False, mode='traffic_it
 
     ###stop/start all protocols###
     if 'start' in action  or action == 'default':
+        start_proto = stop_proto = False
         if type(stop_start_protocols) == bool:
             start_proto = stop_proto = stop_start_protocols
         elif type(stop_start_protocols) == str and stop_start_protocols.lower() == 'start_only':
@@ -1675,7 +1675,7 @@ def check_hw_or_sim(node):
             dut_type = "sim"
         else:
             dut_type = "hw"
-    except:
+    except Exception:
         dut_type = "hw"
     return dut_type
 
@@ -1737,7 +1737,7 @@ def delete_vrf(node, vrf_id, only_vtysh=False):
 
     if only_vtysh:
         st.log("Only done in vtysh config")
-        return
+        return None
 
     ##sonic
     #find interface mapping for vrf and unbind
@@ -2056,6 +2056,7 @@ def config_dut(node, config_domain, config, add=True):
 def config_feature(nodes, feature, vars=None):
     if not vars:
         vars = st.get_testbed_vars()
+    loopback_ip = bgp_info = overlay_info = None
     if feature in ['loopback', 'nvo', 'delete_loopback']:
         loopback_ip = generate_loopback_ip(version=st.getenv("vtep"))
     if feature in ['bgp_underlay', 'delete_bgp_config', 'bgp_l3vni_config', 'delete_bgp_l3vni_config']:

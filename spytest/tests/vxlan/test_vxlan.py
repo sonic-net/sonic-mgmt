@@ -16,7 +16,7 @@ from spytest.utils import poll_wait
 
 @pytest.fixture(scope="module", autouse=True)
 def initialize_variables():
-    global vars, nodes, pf
+    global vars, pf
     global CONFIGS_FILE
     if st.getenv("topo", "4s4l") == "4s4l":
         CONFIGS_FILE = 'vxlan_input_4S4L.yaml'
@@ -28,7 +28,6 @@ def initialize_variables():
         st.report_fail('no_data_found')
 
     vars = st.get_testbed_vars()
-    nodes = st.get_dut_names()
     leaf_nodes = [dut for dut in st.get_dut_names() if "leaf" in dut]
     spine_nodes = [dut for dut in st.get_dut_names() if "spine" in dut]
     pf = profile.VxlanProfile(input_file=CONFIGS_FILE, vars=vars, topo_type=st.getenv("topo", "4s4l"),
