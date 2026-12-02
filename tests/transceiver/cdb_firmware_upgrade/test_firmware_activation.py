@@ -30,9 +30,9 @@ def test_firmware_activation(
 def test_firmware_activation_stress(
     duthost, port_attributes_dict, cdb_firmware_qualifying_ports, get_lport_to_pport_mapping,
     required_firmware_metadata_for_all_transceivers, lport_to_first_subport_mapping,
-    dom_polling_disabled,
+    port_peers,
 ):
-    """Repeat firmware activation and verify every iteration."""
+    """Repeat firmware activation, then verify all TC4 expectations after the last iteration."""
     all_failures, num_ports = firmware_operations.execute_on_ports(
         duthost, port_attributes_dict, cdb_firmware_qualifying_ports,
         get_lport_to_pport_mapping,
@@ -40,6 +40,7 @@ def test_firmware_activation_stress(
         firmware_operations.activation_stress_op,
         lport_to_first_subport_mapping,
         verify_post_operation=True,
+        port_peers=port_peers,
     )
     logger.info("Firmware activation stress exercised %d port(s)", num_ports)
     if all_failures:
