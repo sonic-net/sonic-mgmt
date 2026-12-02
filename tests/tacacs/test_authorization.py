@@ -305,6 +305,12 @@ def test_authorization_tacacs_only(
                                     tacacs_creds,
                                     remote_user_client)
 
+    # TACACS users outside the redis group use TCP in legacy mode. The
+    # protected local instance exposes a Unix socket for ordinary readers.
+    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    protected_local_redis = duthost.stat(path='/run/redis-auth/local.json')['stat']['exists']
+    redis_cli = 'sonic-db-cli -s' if protected_local_redis else 'sonic-db-cli'
+
     # check commands used by scripts
     commands = [
         "show interfaces counters -a -p 3",
@@ -324,7 +330,7 @@ def test_authorization_tacacs_only(
         "show lldp table",
         "show reboot-cause",
         "configlet --help",
-        "sonic-db-cli -s  CONFIG_DB HGET \"FEATURE|macsec\" state"
+        f'{redis_cli} CONFIG_DB HGET "FEATURE|macsec" state'
     ]
 
     frontend_commands = [
@@ -336,7 +342,6 @@ def test_authorization_tacacs_only(
         "show interfaces status"
     ]
 
-    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     if duthost.sonichost.is_frontend_node():
         commands.extend(frontend_commands)
     commands.append("show feature status gnmi")
@@ -350,7 +355,7 @@ def test_authorization_tacacs_only(
         "sudo dmesg -D",
         "sudo sonic-cfggen --print-data",
         "sudo config list-checkpoints",
-        "sonic-db-cli -s CONFIG_DB keys \\*"
+        f"{redis_cli} CONFIG_DB keys \\*"
     ]
 
     for subcommand in rw_commands:
