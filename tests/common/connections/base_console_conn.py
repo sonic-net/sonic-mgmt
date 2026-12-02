@@ -7,6 +7,8 @@ import paramiko
 
 from netmiko.cisco_base_connection import CiscoBaseConnection
 
+from .line_watch import LineWatch
+
 try:
     from netmiko.ssh_exception import NetMikoAuthenticationException
 except ImportError:
@@ -111,6 +113,8 @@ class BaseConsoleConn(CiscoBaseConnection):
 
         for i in range(0, len(all_passwords)):
             kwargs['password'] = all_passwords[i]
+            # Every read while connecting goes through the watch first; see read_channel().
+            self.line_watch = LineWatch()
             try:
                 super(BaseConsoleConn, self).__init__(**kwargs)
             except NetMikoAuthenticationException as e:
@@ -118,6 +122,17 @@ class BaseConsoleConn(CiscoBaseConnection):
                     raise e
             else:
                 break
+        # Connected: from here on, what the line shows is the caller's to read.
+        self.line_watch = None
+
+    def read_channel(self):
+        """Read as netmiko does; while connecting, the line watch sees each new chunk first."""
+        # netmiko hands out again the text read_until_pattern() kept in _read_buffer; the rest is new.
+        kept = self._read_buffer
+        output = super(BaseConsoleConn, self).read_channel()
+        if self.line_watch is not None:
+            self.line_watch.feed(output[len(kept):])
+        return output
 
     def set_base_prompt(self, pri_prompt_terminator='#',
                         alt_prompt_terminator='$', delay_factor=1):
