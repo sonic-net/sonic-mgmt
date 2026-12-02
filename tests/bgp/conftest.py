@@ -850,6 +850,16 @@ def pytest_addoption(parser):
     """
 
     parser.addoption(
+        "--bgp-unnumbered-neighbor",
+        default=None,
+        help="Inventory neighbor on the preconfigured interface-based BGP link",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-transit-neighbor",
+        default=None,
+        help="Second inventory neighbor; numbered or unnumbered according to the selected test scenario",
+    )
+    parser.addoption(
         "--bgp_suppress_fib_pending",
         action="store_true",
         dest="bgp_suppress_fib_pending",

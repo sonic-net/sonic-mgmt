@@ -1,0 +1,301 @@
+# BGP Unnumbered Route Propagation and Loopback Reachability
+
+## Status and objective
+
+Review draft. This plan accompanies four independent test modules:
+
+- [Plain BGP](../../../tests/bgp/test_bgp_unnumbered_route_propagation.py).
+- [Confederation internal](../../../tests/bgp/test_bgp_unnumbered_confed_route_propagation.py).
+- [Confederation boundary](../../../tests/bgp/test_bgp_unnumbered_confed_boundary.py).
+- [Confederation internal, both links unnumbered](../../../tests/bgp/test_bgp_unnumbered_confed_dual_link.py).
+
+It does not claim a successful hardware execution.
+
+Validate a preconfigured interface-based BGP session, IPv4/IPv6 route exchange,
+and bidirectional Loopback reachability through a SONiC transit DUT. The separate
+confederation module also validates standard AS presentation and exported AS paths.
+
+The test module does not change configuration, save configuration, clear BGP,
+flap links, or restart services. Configure and approve the lab before execution.
+Normal sonic-mgmt harness setup and health checks still apply.
+
+## Generic topology
+
+```text
+  EOS/cEOS peer A             SONiC DUT                EOS/cEOS peer B
+  IPv4/IPv6 Loopback0 -------- transit ---------------- IPv4/IPv6 Loopback0
+                     unnumbered       numbered v4/v6
+                                      or unnumbered (scenario 4)
+                    IPv6 link-local
+```
+
+Required properties:
+
+- One single-ASIC SONiC DUT and two distinct EOS/cEOS inventory peers.
+- A default-VRF, link-local-only unnumbered interconnect to peer A.
+- Scenarios 1-3: one numbered IPv4 and one numbered IPv6 BGP session to peer B.
+- Scenario 4: a second link-local-only interface BGP session to peer B.
+- Both AFs enabled on every unnumbered session.
+- Host-route Loopback0 addresses on both peers, declared in their existing
+  topology `interfaces/Loopback0/ipv4` and `ipv6` configuration.
+- Each peer originates its Loopbacks into BGP. The deployed routing policies
+  permit the intended Loopback routes to cross the DUT.
+- Both receiving peers select a route back through the DUT, not through an
+  auxiliary backplane or management network.
+- Independent management connectivity to the DUT and both peers.
+- Each unnumbered EOS endpoint has exactly one configured interface BGP peer,
+  identifying the expected next-hop interface for this initial test version.
+
+The registered topology must accurately represent the lab. Markers describe the
+central SONiC DUT's testbed type, not every endpoint's device role:
+
+| Scenario | Topology marker |
+| --- | --- |
+| Ordinary BGP | `m1` |
+| Confederation internal, mixed links | `lt2` |
+| Confederation boundary, mixed links | `lma` |
+| Confederation internal, dual unnumbered | `lt2` |
+
+`lt2` is distinct from `t2`. A topology marker alone does not satisfy routing
+or three-node prerequisites. Converged/multi-VRF peers and multi-ASIC DUTs are
+not covered in this initial version. Additional testbed types require a verified
+deployment before extending the marker lists.
+
+## Independent test scenarios
+
+### Scenario 1: ordinary BGP
+
+```text
+Peer A -- unnumbered -- SONiC DUT -- numbered -- Peer B
+```
+
+Verify A-to-B Loopback forwarding and the reverse direction in both families.
+Use topology facts and running CONFIG_DB, not fixed lab device names, device
+tier labels, or implementation-specific policy assertions. The ordinary module
+rejects a DUT configured with a confederation identifier rather than silently
+running its checks on a confederation.
+
+### Scenario 2: all three devices inside a confederation
+
+```text
+Peer A -- unnumbered -- SONiC DUT -- numbered -- Peer B
+|_______________ one confederation ________________|
+```
+
+Verify the same endpoint Loopback reachability and additionally check
+confederation-internal behavior. All three devices must share the same
+confederation identifier and have distinct member-ASes. The DUT and each peer
+must list each other's member-AS as confederation peers.
+
+- Both neighbors see the DUT's member-AS.
+- Exported routes carry the DUT member-AS in a confederation segment, never
+  as an ordinary AS hop; the confederation identifier is absent internally.
+- The unnumbered recipient selects the DUT's link-local IPv6 next hop for
+  both route families.
+- The numbered recipient selects the DUT's numbered next hop in the route's
+  address family.
+- Source-specific endpoint ping succeeds in both directions/families.
+
+This tests actual next-hop-self behavior on the received routes, not just
+whether a configuration command exists or whether a BGP session establishes.
+
+### Scenario 3: internal unnumbered to external numbered
+
+```text
+Peer A -- unnumbered -- SONiC DUT -- numbered -- Peer B
+|_____ one confederation ______|                external AS
+```
+
+Peer A and the DUT share a confederation identifier and use different member-ASes.
+Peer B is an ordinary external AS without a confederation identifier and is
+not listed in the DUT's confederation peers.
+
+- The DUT presents its member-AS to A and its confederation identifier to B.
+- A-originated routes reach B with the confederation identifier and no
+  confederation segments/member-AS leakage.
+- B-originated routes reach A with the DUT's member segment.
+- A link-local next hop learned internally must not leak unchanged to the
+  external numbered recipient. B selects the DUT's numbered IPv4/IPv6 address.
+- Routes from B are propagated back to A with the DUT's link-local IPv6 next
+  hop, enabling return forwarding over the unnumbered link.
+- Verify A-to-B and B-to-A Loopback ping for both IPv4 and IPv6.
+
+This is not a full repetition of all confederation boundary tests. It targets
+the combination of an internal unnumbered link and an external numbered link.
+No device tier or proprietary policy name is needed in the code.
+
+### Scenario 4: both links unnumbered inside one confederation
+
+```text
+Peer A -- unnumbered -- SONiC DUT -- unnumbered -- Peer B
+|_______________ one confederation __________________|
+```
+
+All three devices share one confederation identifier, use distinct member-ASes,
+and list adjacent members reciprocally. Both SONiC interconnects must be
+link-local-only and both interface sessions must activate IPv4 and IPv6.
+
+- Verify both unnumbered sessions and both endpoint Loopback best paths.
+- IPv4 and IPv6 routes learned on one link propagate onto the other.
+- At each endpoint, the received next hop must be the DUT's link-local
+  address on that endpoint's link, not the original remote peer's address.
+- Verify the endpoint routing-table next-hop interface, not just its IP.
+  Link-local addresses can legitimately have the same numeric value on
+  different links; do not require addresses to be globally unique.
+- On the DUT, each endpoint Loopback route must use the corresponding ingress
+  interface-scoped IPv6 next hop.
+- Run source-specific IPv4/IPv6 Loopback ping in both directions.
+- Verify internal member-AS presentation and confederation AS_PATH segments.
+
+This adds unnumbered-to-unnumbered transit coverage without changing the
+existing mixed numbered/unnumbered scenarios.
+
+Before running a confederation module, define and deploy:
+
+| Parameter | Source / requirement |
+| --- | --- |
+| Confederation identifier | Read from DUT and endpoint running BGP configuration; enforce the selected scenario |
+| DUT member AS | Read from `router bgp` on the DUT |
+| Confederation peer member ASes | Read from `bgp confederation peers` |
+| Peer A/B AS configuration | Actual endpoint router ASNs must agree with DUT CONFIG_DB remote ASes; three ASNs must be distinct |
+| Boundary placement | Scenarios 2/4: A/B internal; scenario 3: A internal, B external |
+| Route policy | Must permit the exact endpoint Loopbacks and their return routes |
+
+The tests do not invent AS assignments or configure confederations. Each module
+rejects the wrong membership layout. Reading the DUT's confederation peer list
+alone is insufficient: both endpoint running configurations are also checked.
+Same-member iBGP and an external peer that belongs to a different confederation
+are outside this initial scope.
+
+Deployment-specific policy templates can be used by a lab image without
+including those templates in this test. Exact implementation-specific
+community/filter semantics require separate policy tests and are not asserted here.
+
+## Setup checklist
+
+1. Reserve the lab, obtain OOB access, and back up running/startup configuration.
+2. Record SONiC/EOS versions, test commit, topology, interfaces, ASNs and VRF.
+3. Configure peer A and the DUT for unnumbered BGP using the normal production
+   configuration paths.
+4. On EOS, enable IPv6 on the routed link, IPv6 routing and addressless IPv4
+   forwarding as supported by the version.
+5. Activate both BGP AFs and configure IPv4 routes to originate IPv6 next hops:
+
+   ```text
+   router bgp <peer-A-AS>
+      neighbor UNNUMBERED peer group
+      neighbor interface <interface> peer-group UNNUMBERED remote-as <DUT-presented-AS>
+      address-family ipv4
+         neighbor UNNUMBERED activate
+         neighbor UNNUMBERED next-hop address-family ipv6 originate
+      address-family ipv6
+         neighbor UNNUMBERED activate
+   ```
+
+6. On SONiC, configure `BGP_NEIGHBOR|<interface>` with peer A's inventory name,
+   actual remote AS, `admin_status=up` and `address_family=both`.
+7. Verify neighbor metadata and any role-template prerequisites for the image.
+8. For scenarios 1-3 retain the numbered peer B link and verify `local_addr`.
+   For scenario 4 configure peer B and its SONiC interface for unnumbered too,
+   including EOS IPv4 IPv6-next-hop origination and both AFs.
+9. Ensure both peer Loopbacks exist and are originated into BGP.
+10. Remove or disable obsolete sessions only under the approved setup procedure.
+    Do not remove unrelated backplane or management configuration.
+11. Confirm routing policies allow the selected test prefixes. Do not replace
+    intended filters with permit-all simply to make a test pass.
+
+The test discovers actual interfaces/ASNs from running SONiC configuration;
+the original numbered addresses in a topology file are not used as the current
+unnumbered transport addresses.
+
+## Automated cases
+
+All cases are parameterized for IPv4 and IPv6.
+
+| Case | Assertions |
+| --- | --- |
+| Unnumbered session | Exact selected sessions Established with expected remote AS; every unnumbered peer Loopback best path uses a link-local IPv6 next hop on the selected interface |
+| Route exchange | Both peer Loopbacks selected on the DUT through their intended peers; exact prefixes advertised to the opposite peers; receiving EOS best paths point back to DUT link addresses; unnumbered endpoint RIB next hops use the expected local interface |
+| Loopback reachability | Run 20 source-specific pings in each direction on the endpoint peers after verifying forward and return routing; all 20 must be received |
+| Confed AS presentation, confed modules only | Internal module: member-AS toward A/B; boundary module: member-AS toward A and confederation identifier toward B |
+| Confed path propagation, confed modules only | Configured member ASes do not leak as ordinary AS hops; internal recipients see a member segment; boundary B sees no confederation segments and sees the confederation identifier |
+
+Expected collection: six parameterized cases in the ordinary module and ten
+in each of the three confederation modules (36 total).
+Run each independently against its corresponding preconfigured deployment,
+not all four against one unchanged deployment.
+
+The module validates actual IPv4 routes with IPv6 next hops rather than just a
+nonzero prefix count. Route readiness checks use exact host prefixes and active
+paths to avoid passing on a default route or a withdrawn/empty BGP entry.
+
+The initial version does not claim direct ASIC-table inspection, packet
+captures, throughput qualification, restart recovery, AF transition, or
+withdrawal testing. Successful endpoint ping proves forwarding under the
+observed route state, not line-rate performance.
+
+## Execution
+
+From `tests`, use the existing testbed runner with the registered topology:
+
+```bash
+./run_tests.sh -n <testbed> -d <dut> \
+  -c bgp/test_bgp_unnumbered_route_propagation.py \
+  -f <testbed-file> -i <inventory> \
+  -e "--neighbor_type=ceos --bgp-unnumbered-neighbor=<peer-A-inventory-name> --bgp-unnumbered-transit-neighbor=<peer-B-inventory-name>"
+```
+
+Select the module for the deployed scenario, keeping the same neighbor options:
+
+| Scenario | Runner `-c` value |
+| --- | --- |
+| Ordinary BGP | `bgp/test_bgp_unnumbered_route_propagation.py` |
+| Confederation internal | `bgp/test_bgp_unnumbered_confed_route_propagation.py` |
+| Confederation boundary | `bgp/test_bgp_unnumbered_confed_boundary.py` |
+| Confederation internal, dual unnumbered | `bgp/test_bgp_unnumbered_confed_dual_link.py` |
+
+Use the EOS neighbor type appropriate to the existing testbed registration.
+Both neighbor-selection options are required to opt into this module's
+preconfigured topology. If omitted, the module skips with a prerequisite
+message; if supplied but incorrect or unhealthy, setup fails.
+
+No IP addresses, credentials or fixed lab hostnames are required in test code.
+
+## Convergence and reporting
+
+- Session and route readiness timeout: 180 seconds; poll every 10 seconds.
+- Ping: 20 probes per direction/family, zero loss after readiness.
+- Native command/JSON failures are errors, not an empty-route success.
+- Record image versions, test commit, inventory selections, peer membership,
+  exact prefixes, selected routes/next hops, ping source/count/loss and skips.
+- Confirm actual EOS and FRR JSON schema support on the target versions during
+  the initial lab run. Local mocked checks are not a substitute for this run.
+- Preserve sanitized diagnostics on failure; never publish credentials or
+  private testbed files with an upstream PR.
+
+## Review decisions
+
+- [ ] Confirm the ordinary BGP testbed and both selected peers.
+- [ ] Confirm the all-internal confederation testbed and both selected peers.
+- [ ] Confirm the confederation boundary testbed: A internal and B external.
+- [ ] Confirm the all-internal dual-unnumbered testbed and both interface mappings.
+- [ ] Approve confederation identifier, member ASes and boundary placement.
+- [ ] Confirm exact Loopback advertisements and policy-approved propagation.
+- [ ] Confirm the selected image contains the needed unnumbered role support.
+- [ ] Verify EOS/FRR JSON output and ping syntax on actual image versions.
+- [ ] Execute the read-only baseline and attach native lab results.
+- [ ] Track disruptive/scale/ASIC-observability extensions separately.
+
+## Local implementation validation
+
+All four entry modules passed local simulated execution: 36 scenario cases
+plus 30 membership/layout/next-hop/path/ping checks (66 total).
+Negative checks include wrong membership/layout,
+confederation-ID mismatch, missing reciprocal membership, AS mismatch,
+leaked next hops, wrong interface scope despite identical link-local
+addresses, member-AS leakage, and ping loss.
+
+Flake8, Python syntax, patch whitespace and document links were checked.
+Native sonic-mgmt collection on Windows is blocked by the framework's Linux
+`fcntl` dependency. These results do not prove compatibility with the actual
+EOS/FRR JSON output or success on a lab image; native lab execution is pending.
