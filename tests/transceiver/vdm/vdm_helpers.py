@@ -1,18 +1,22 @@
-"""VDM field planning, STATE_DB reads, and read-only validation."""
+"""VDM field planning, STATE_DB reads, validation, sampling, and recovery checks."""
 
 import logging
 import math
 import re
+import time
 from collections import defaultdict, namedtuple
 
 from tests.transceiver.attribute_parser.attribute_keys import VDM_ATTRIBUTES_KEY
+from tests.transceiver.common import scenario_ops
 from tests.transceiver.common.attribute_helpers import (
     LANE_NUM_PLACEHOLDER, MEDIA_LANE_MASK_KEY, OPERATIONAL_SUFFIX, THRESHOLD_SUFFIX,
-    parse_min_max_range, resolve_breakout_lanes,
+    parse_min_max_range, parse_positive_int, resolve_breakout_lanes,
 )
 from tests.transceiver.common.db_helpers import (
+    STATE_DB_UPDATE_TIME_FIELD,
     check_entry_freshness,
     parse_numeric,
+    parse_update_time,
     read_state_db_table_for_ports,
 )
 
@@ -29,6 +33,9 @@ VDM_THRESHOLD_TABLES = (
 HOST_LANE_MASK_KEY = "host_lane_mask"
 VDM_BANK_0_MAX_LANE = 8
 THRESHOLD_REL_TOLERANCE = 1e-9
+UPDATE_ADVANCE_MARGIN_SEC = 5
+VDM_RECOVERY_POLL_INTERVAL_SEC = 20
+_STATISTIC_FIELD = re.compile(r"^(prefec_ber|errored_frames)_(min|avg|max|curr)_(media_input|host_input)(\d+)$")
 
 VdmMappedField = namedtuple("VdmMappedField", ("source_attr", "attr_value", "lane_domain"))
 VdmLaneDomains = namedtuple("VdmLaneDomains", ("media", "host", "data_path", "host_path", "errors"))
@@ -426,3 +433,197 @@ def validate_vdm_thresholds(primary_ports, rows_by_severity, plan_by_port):
                         ))
         failures.extend("{}: {}".format(port, error) for error in port_failures)
     return failures, checked_fields, equality_checks
+
+
+def build_vdm_consistency_plan(port_attributes_dict, primary_ports, field_plan):
+    """Resolve timing and complete authored statistic families per primary."""
+    plans = {}
+    for port in primary_ports:
+        attrs = port_attributes_dict[port][VDM_ATTRIBUTES_KEY]
+        errors = list(field_plan[port]["errors"])
+        count, count_error = parse_positive_int(
+            "consistency_check_poll_count", attrs.get("consistency_check_poll_count"),
+            minimum=2, attribute_key=VDM_ATTRIBUTES_KEY,
+        )
+        if count_error:
+            errors.append(count_error)
+        interval, interval_error = parse_positive_int(
+            "max_update_time_sec", attrs.get("max_update_time_sec"),
+            minimum=1, attribute_key=VDM_ATTRIBUTES_KEY,
+        )
+        if interval_error:
+            errors.append(interval_error)
+        checked_attrs = set()
+        for mapped in field_plan[port]["expected_fields"].values():
+            if mapped.source_attr in checked_attrs:
+                continue
+            checked_attrs.add(mapped.source_attr)
+            _, _, range_error = parse_min_max_range(mapped, attribute_key=VDM_ATTRIBUTES_KEY)
+            if range_error:
+                errors.append(range_error)
+        families = defaultdict(dict)
+        for field in field_plan[port]["expected_fields"]:
+            match = _STATISTIC_FIELD.fullmatch(field)
+            if match:
+                metric, kind, side, lane = match.groups()
+                families["{}_{}{}".format(metric, side, lane)][kind] = field
+        complete_families = {}
+        for family, fields in sorted(families.items()):
+            if all(kind in fields for kind in ("min", "avg", "max")):
+                complete_families[family] = fields
+            elif set(fields) != {"curr"}:
+                logger.warning(
+                    "%s %s: reduced statistic coherence coverage; authored kinds=%s",
+                    port, family, sorted(fields),
+                )
+        plans[port] = {
+            "poll_count": count,
+            "interval_sec": interval,
+            "statistic_families": complete_families,
+            "errors": errors,
+        }
+    return plans
+
+
+def collect_vdm_samples(duthost, primary_ports, consistency_plan):
+    """Read a shared schedule; each primary consumes only its configured prefix."""
+    sample_count = max(consistency_plan[port]["poll_count"] for port in primary_ports)
+    interval_sec = max(consistency_plan[port]["interval_sec"] for port in primary_ports)
+    samples_by_port = {port: [] for port in primary_ports}
+    read_failures = []
+    for index in range(sample_count):
+        sample_ports = [port for port in primary_ports if index < consistency_plan[port]["poll_count"]]
+        rows, errors = read_vdm_real_values(duthost, sample_ports)
+        now_utc = duthost.get_now_time(utc_timezone=True)
+        read_failures.extend("sample {}: {}".format(index + 1, error) for error in errors)
+        for port in sample_ports:
+            samples_by_port[port].append({"row": rows.get(port), "now_utc": now_utc})
+        logger.info(
+            "Collected VDM consistency sample %d/%d for %d primary port(s)",
+            index + 1, sample_count, len(sample_ports),
+        )
+        if index + 1 < sample_count:
+            time.sleep(interval_sec + UPDATE_ADVANCE_MARGIN_SEC)
+    return samples_by_port, read_failures
+
+
+def _validate_statistic_coherence(port, row, families):
+    failures = []
+    checked_families = 0
+    for family, fields in families.items():
+        values = {kind: parse_numeric(row.get(field)) for kind, field in fields.items()}
+        # Availability/range validation reports missing and non-finite values.
+        if any(values[kind] is None or not math.isfinite(values[kind]) for kind in ("min", "avg", "max")):
+            continue
+        checked_families += 1
+        logger.debug("%s %s statistic tuple: %s", port, family, values)
+        if not values["min"] <= values["avg"] <= values["max"]:
+            failures.append("{}: {} has incoherent statistic tuple {} (expected min <= avg <= max)".format(
+                port, family, values,
+            ))
+    return failures, checked_families
+
+
+def validate_vdm_samples(duthost, primary_ports, samples_by_port, field_plan, consistency_plan):
+    """Validate every sample at its observation time, including timestamp advancement."""
+    failures = []
+    checked_samples = 0
+    checked_families = 0
+    for port in primary_ports:
+        plan = consistency_plan[port]
+        port_samples = samples_by_port[port][:plan["poll_count"]]
+        if len(port_samples) != plan["poll_count"]:
+            failures.append("{}: expected {} samples, collected {}".format(
+                port, plan["poll_count"], len(port_samples),
+            ))
+        previous_time = None
+        previous_raw = None
+        for index, sample in enumerate(port_samples, 1):
+            row = sample["row"]
+            sample_failures, _ = validate_vdm_operational_ranges(
+                duthost, [port], {port: row}, field_plan, now_utc=sample["now_utc"],
+            )
+            raw_time = row.get(STATE_DB_UPDATE_TIME_FIELD) if row else None
+            current_time = parse_update_time(raw_time)
+            if previous_time is not None and current_time is not None and current_time <= previous_time:
+                sample_failures.append("{}: {} did not advance (prev={!r}, curr={!r})".format(
+                    port, STATE_DB_UPDATE_TIME_FIELD, previous_raw, raw_time,
+                ))
+            previous_time, previous_raw = current_time, raw_time
+            if row:
+                statistic_failures, count = _validate_statistic_coherence(
+                    port, row, plan["statistic_families"],
+                )
+                sample_failures.extend(statistic_failures)
+                checked_families += count
+            failures.extend("sample {}: {}".format(index, failure) for failure in sample_failures)
+            checked_samples += 1
+    return failures, checked_samples, checked_families
+
+
+def resolve_vdm_recovery_wait(port_attributes_dict, primary_ports):
+    """Return ``(wait_sec, errors)``: the largest ``recovery_time_sec`` across primaries."""
+    wait_sec = 0
+    errors = []
+    for port in primary_ports:
+        value, error = parse_positive_int(
+            "recovery_time_sec",
+            port_attributes_dict[port][VDM_ATTRIBUTES_KEY].get("recovery_time_sec"),
+            minimum=1, attribute_key=VDM_ATTRIBUTES_KEY,
+        )
+        if error:
+            errors.append("{}: {}".format(port, error))
+        else:
+            wait_sec = max(wait_sec, value)
+    return wait_sec, errors
+
+
+def _not_published_after(primary_ports, rows, not_before):
+    """Return primaries whose row predates ``not_before`` (DUT UTC, second resolution)."""
+    failures = []
+    for port in primary_ports:
+        raw_time = (rows.get(port) or {}).get(STATE_DB_UPDATE_TIME_FIELD)
+        published = parse_update_time(raw_time)
+        # Missing rows and unparseable timestamps are reported by the availability check.
+        if published is not None and published <= not_before:
+            failures.append("{}: {} {!r} is not after the operation at {} UTC".format(
+                port, STATE_DB_UPDATE_TIME_FIELD, raw_time, not_before,
+            ))
+    return failures
+
+
+def poll_vdm_republished(duthost, primary_ports, field_plan, wait_sec, not_before=None, check_ranges=True,
+                         label="VDM recovery"):
+    """Poll until every primary is published after ``not_before`` with all authored fields.
+
+    ``check_ranges`` also requires each field within its operational range; without it
+    only presence, finite values, and freshness are required (e.g. while links are down).
+    ``not_before`` is a DUT UTC time taken just before the operation; ``None`` checks the
+    current publication only. Returns the failures left when ``wait_sec`` runs out.
+    """
+    def _check():
+        rows, read_errors = read_vdm_real_values(duthost, primary_ports)
+        failures = list(read_errors)
+        if not_before is not None:
+            failures += _not_published_after(primary_ports, rows, not_before)
+        if check_ranges:
+            port_failures, _ = validate_vdm_operational_ranges(duthost, primary_ports, rows, field_plan)
+        else:
+            port_failures, _ = validate_vdm_availability(duthost, primary_ports, [], rows, field_plan)
+        return failures + port_failures
+
+    return scenario_ops.poll_ports_recovered(_check, wait_sec, VDM_RECOVERY_POLL_INTERVAL_SEC, label)
+
+
+def verify_vdm_recovered(duthost, port_attributes_dict, primary_ports, field_plan, wait_sec, not_before=None):
+    """Confirm VDM recovered: republished after ``not_before``, fresh, and in range, then thresholds valid.
+
+    Threshold tables are read once after the value poll. Returns aggregated failures.
+    """
+    failures = poll_vdm_republished(
+        duthost, primary_ports, field_plan, wait_sec, not_before=not_before,
+    )
+    threshold_plan = build_vdm_threshold_plan(port_attributes_dict, primary_ports, field_plan)
+    rows_by_severity, read_errors = read_vdm_thresholds(duthost, primary_ports)
+    threshold_failures, _, _ = validate_vdm_thresholds(primary_ports, rows_by_severity, threshold_plan)
+    return failures + read_errors + threshold_failures
