@@ -109,7 +109,7 @@ OE_RESET_SETTLE_SEC = 3    # seconds to let the OE bus settle after a reset comm
 
 XCVRD_STOP_WAIT_SEC = 5
 
-BANK_SUFFIX_RE = re.compile(r"\s*\(Bank [A-Z]\)$")
+FW_IMAGE_SUFFIX_RE = re.compile(r"\s*\((?:Bank|Image) [A-Z]\)$")
 
 
 def parse_fwversion_text(output_lines):
@@ -124,7 +124,8 @@ def parse_fwversion_text(output_lines):
           Active Firmware: 1.2.0 (Bank A)
           Inactive Firmware: 1.1.0 (Bank B)
 
-    The "(Bank X)" suffix is dropped so the value matches the --json output.
+    The "(Bank X)" or "(Image X)" suffix is dropped so firmware versions
+    match the --json output.
     """
     result = {}
     current_target = None
@@ -138,7 +139,7 @@ def parse_fwversion_text(output_lines):
             continue
         if ":" in stripped and current_target is not None:
             key, _, value = stripped.partition(":")
-            result[current_target][key.strip()] = BANK_SUFFIX_RE.sub("", value.strip())
+            result[current_target][key.strip()] = FW_IMAGE_SUFFIX_RE.sub("", value.strip())
     return result
 
 
