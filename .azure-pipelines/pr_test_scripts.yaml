@@ -1087,8 +1087,6 @@ dualtor-aa-vpp:
   - fdb/test_fdb_mac_expire.py
   - fdb/test_fdb_mac_learning.py
   - fdb/test_fdb_mac_move.py
-  - ip/link_local/test_link_local_ip.py
-  - ipfwd/test_dir_bcast.py
 
 dualtor-vpp:
   - arp/test_arp_dualtor.py
