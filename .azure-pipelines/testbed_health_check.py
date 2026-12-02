@@ -354,14 +354,12 @@ class TestbedHealthChecker:
                             password = fanouthost.get_host_visible_var(fanouthost.hostname, prefix + "_password")
                             if password is None:
                                 raise HostInitFailed("Incomplete native fanout credentials for " + fanout_hostname)
-                            fanouthost.vm.extra_vars.update(
-                                {"ansible_ssh_user": user, "ansible_ssh_password": password})
+                            host = fanouthost.im.get_host(fanouthost.hostname)
+                            host.set_variable("ansible_ssh_user", user)
+                            host.set_variable("ansible_ssh_password", password)
                             break
                     else:
                         raise HostInitFailed("Missing native fanout credentials for " + fanout_hostname)
-                else:
-                    fanouthost.vm.extra_vars.pop("ansible_ssh_user", None)
-                    fanouthost.vm.extra_vars.pop("ansible_ssh_password", None)
 
                 is_reachable, result = fanouthost.reachable()
                 self.fanout_hosts[fanout_hostname] = fanouthost

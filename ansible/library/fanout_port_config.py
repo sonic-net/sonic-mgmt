@@ -3,6 +3,7 @@
 
 import copy
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -23,7 +24,7 @@ CONFIG_TABLES = (
 ) + PORT_TABLES
 PORT_FIELDS = (
     "alias", "index", "lanes", "speed", "subport", "mtu", "autoneg", "adv_speeds", "fec",
-    "admin_status", "pfc_asym", "link_training", "tpid",
+    "admin_status", "pfc_asym", "link_training", "tpid", "role", "description",
 )
 
 
@@ -198,9 +199,9 @@ class FanoutPortConfig:
             if actual is None:
                 errors.append("Missing port " + name)
                 continue
-            for key in PORT_FIELDS:
-                if key in row and self.port_field_value(key, row[key]) != self.port_field_value(key, actual.get(key)):
-                    errors.append("{} {} differs: expected {}, actual {}".format(name, key, row[key], actual.get(key)))
+            for key, value in row.items():
+                if self.port_field_value(key, value) != self.port_field_value(key, actual.get(key)):
+                    errors.append("{} {} differs: expected {}, actual {}".format(name, key, value, actual.get(key)))
         expected_members = self.vlan_members(self.layout)
         if "port_vlans" in self.layout:
             actual_members = {key: value for key, value in tables["VLAN_MEMBER"].items()
@@ -470,10 +471,63 @@ class FanoutPortConfig:
                     raise ValueError(message + ": " + (
                         detail or "Native API returned failure without details; inspect the fanout syslog"))
 
+    def validate_saved_dependencies(self, startup=None):
+        if startup is None:
+            with open(self.module.params["config_file"]) as source:
+                startup = json.load(source)
+        references = {
+            "PORT_QOS_MAP": {
+                "tc_to_pg_map": "TC_TO_PRIORITY_GROUP_MAP", "tc_to_queue_map": "TC_TO_QUEUE_MAP",
+                "pfc_to_queue_map": "MAP_PFC_PRIORITY_TO_QUEUE", "pfc_to_pg_map": "PFC_PRIORITY_TO_PRIORITY_GROUP_MAP",
+                "dscp_to_tc_map": "DSCP_TO_TC_MAP", "tc_to_dscp_map": "TC_TO_DSCP_MAP",
+                "dot1p_to_tc_map": "DOT1P_TO_TC_MAP", "tc_to_dot1p_map": "TC_TO_DOT1P_MAP",
+                "scheduler": "SCHEDULER",
+            },
+            "BUFFER_PG": {"profile": "BUFFER_PROFILE"},
+            "BUFFER_QUEUE": {"profile": "BUFFER_PROFILE"},
+            "BUFFER_PORT_INGRESS_PROFILE_LIST": {"profile_list": "BUFFER_PROFILE"},
+            "BUFFER_PORT_EGRESS_PROFILE_LIST": {"profile_list": "BUFFER_PROFILE"},
+            "QUEUE": {"scheduler": "SCHEDULER", "wred_profile": "WRED_PROFILE"},
+            "BUFFER_PROFILE": {"pool": "BUFFER_POOL"},
+        }
+
+        def dependencies(table, row):
+            for field, target in references.get(table, {}).items():
+                if field not in row:
+                    continue
+                values = row[field] if isinstance(row[field], list) else str(row[field]).split(",")
+                for value in values:
+                    name = str(value).strip("[]").split("|")[-1]
+                    if not name:
+                        raise ValueError("Invalid native startup dependency in " + table)
+                    yield target, name
+
+        pending = [
+            dependency for table in PORT_TABLES for key, row in self.tables[table].items()
+            if key.split("|", 1)[0] in self.owned_ports
+            for dependency in dependencies(table, row)
+        ]
+        visited = set()
+        current = dict(self.tables)
+        while pending:
+            table, name = pending.pop()
+            if (table, name) in visited:
+                continue
+            visited.add((table, name))
+            if table not in current:
+                current[table] = self.read_table(table)
+            saved = startup.get(table, {})
+            row = current[table].get(name)
+            if not isinstance(saved, dict) or not isinstance(row, dict) or row != saved.get(name):
+                raise ValueError("Refusing native startup dependency that is missing or differs: {}|{}".format(
+                    table, name))
+            pending.extend(dependencies(table, row))
+
     def persist(self):
         path = self.module.params["config_file"]
         with open(path) as source:
             startup = json.load(source)
+        self.validate_saved_dependencies(startup)
         protected = self.protected({name: startup.get(name, {}) for name in CONFIG_TABLES})
         current_protected = self.protected(self.tables)
         for table in ("PORT", "BREAKOUT_CFG", "VLAN_MEMBER", "DEVICE_NEIGHBOR") + PORT_TABLES:
@@ -510,6 +564,7 @@ class FanoutPortConfig:
         if not os.path.isfile(self.module.params["config_file"]):
             raise ValueError("Native startup configuration is missing; refusing an unpersistable port change")
         self.startup_errors()
+        self.validate_saved_dependencies()
         before = copy.deepcopy(self.tables)
         payload = {"PORT": {name: {key: value for key, value in row.items() if key in PORT_FIELDS}
                             for name, row in self.layout["ports"].items()}, "BREAKOUT_CFG": {}}
@@ -541,9 +596,12 @@ class FanoutPortConfig:
                        for key in before[table]):
                     raise ValueError("Refusing to break out a routed or portchannel fanout cage " + cage)
             bindings = self.port_bindings(current, before)
-            geometry_changed = set(current) != set(expected) or any(
-                row["lanes"] != current[name]["lanes"] for name, row in expected.items() if name in current)
-            if geometry_changed:
+            recreate = set(current) != set(expected) or any(
+                row["lanes"] != current[name]["lanes"]
+                or "fec" not in row and str(row["speed"]) != str(current[name]["speed"])
+                for name, row in expected.items() if name in current)
+            if recreate:
+                # Recreate an unspecified target FEC through native DPB; a field deletion leaves old ASIC FEC.
                 self.native_breakout(current)
                 operations.append((current, expected))
                 for table, sample in bindings.items():
@@ -609,7 +667,16 @@ def main():
         supports_check_mode=True,
     )
     try:
-        with tempfile.TemporaryDirectory(prefix="sonic-port-layout-") as workdir:
+        with contextlib.ExitStack() as stack:
+            if module.params["action"] == "apply" and not module.check_mode:
+                descriptor = os.open("/run/sonic-generic-port-config.lock",
+                                     os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                lock = stack.enter_context(os.fdopen(descriptor, "a"))
+                metadata = os.fstat(lock.fileno())
+                if metadata.st_uid != 0 or metadata.st_mode & 0o077:
+                    raise ValueError("Fanout coordination lock must be root-owned and private")
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            workdir = stack.enter_context(tempfile.TemporaryDirectory(prefix="sonic-port-layout-"))
             operation = FanoutPortConfig(module, workdir)
             if module.params["action"] == "check":
                 errors = operation.health_errors()

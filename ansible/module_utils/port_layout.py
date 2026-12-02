@@ -201,11 +201,12 @@ def _pair_fanout_choice(choice, wiring, connections, fanouts):
                     return None
                 if values:
                     peer_rows[peer_port][key] = next(iter(values))
-            if link.get("fec_disable") in (True, "true", "True"):
+            if str(link.get("fec_disable", "")).lower() == "true":
                 peer_rows[peer_port]["fec"] = "none"
             elif choice.get("retained") and row.get("fec"):
                 peer_rows[peer_port]["fec"] = row["fec"]
-            elif current.get("fec"):
+            elif ("fec" not in peer_rows[peer_port] and current.get("fec")
+                  and all(str(current.get(key)) == str(peer_rows[peer_port][key]) for key in ("lanes", "speed"))):
                 peer_rows[peer_port]["fec"] = current["fec"]
         return {
             "name": peer_name, "cage": peer_cage, "mode": candidate["mode"],
@@ -472,6 +473,8 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
                 row["link_training"] = link["linktraining"]
         if name not in service_ports:
             row["admin_status"] = "up"
+            if str(effective_connections.get(name, {}).get("fec_disable", "")).lower() == "true":
+                row["fec"] = "none"
             if row.get("autoneg") == "on":
                 row["adv_speeds"] = str(row["speed"])
         if connected:
