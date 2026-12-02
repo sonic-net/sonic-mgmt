@@ -3373,6 +3373,10 @@ class QosSaiBase(QosBase):
             src_mgfacts = src_dut.get_extended_minigraph_facts(tbinfo)
             src_intf = dutConfig['dutInterfaces'][dutConfig['testPorts']['src_port_id']]
             src_vm_neighbor = src_mgfacts['minigraph_neighbors'][src_intf]
+            if src_vm_neighbor['name'] not in nbrhosts:
+                logger.info("Source peer %s is not a neighbor VM; no VM LLDP change", src_vm_neighbor['name'])
+                yield
+                return
             src_vm_host = nbrhosts[src_vm_neighbor['name']]['host']
             if isinstance(src_vm_host, EosHost):
                 logger.info("Disabling LLDP Transmit for %s's peer on %s" % (src_intf, src_vm_neighbor['name']))

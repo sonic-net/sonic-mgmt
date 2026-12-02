@@ -200,6 +200,13 @@ arp/test_arp_dualtor.py::test_standby_unsolicited_neigh_learning[IPv4-active-sta
     conditions:
       - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-mgmt/issues/17441"
 
+arp/test_arp_dualtor.py::test_standby_unsolicited_neigh_learning[IPv6]:
+  xfail:
+    reason: "Unsolicited IPv6 neighbor learning does not reach REACHABLE on VPP dual-ToR.
+             See https://github.com/sonic-net/sonic-mgmt/issues/29586"
+    conditions:
+      - "asic_type == 'vpp' and https://github.com/sonic-net/sonic-mgmt/issues/29586"
+
 arp/test_arp_extended.py::test_arp_garp_enabled:
   xfail:
     reason: "xfail for IPv6-only topologies, with issue it try to parse with IPv4 style"
@@ -314,7 +321,7 @@ bfd/test_bfd.py:
     reason: "Test not supported for platforms other than Nvidia 4280/4600c/4700/5600 and cisco-8102. Skipping the test / VS do not support bfd test"
     conditions_logical_operator: or
     conditions:
-      -  "(release in ['201811', '201911']) or (platform not in ['x86_64-mlnx_msn4600c-r0', 'x86_64-mlnx_msn4700-r0', 'x86_64-nvidia_sn5600-r0', 'x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0'])"
+      -  "(platform not in ['x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0']) and (asic_type not in ['mellanox']) "
       - "asic_type in ['vs']"
 
 bfd/test_bfd.py::test_bfd_basic:
@@ -322,7 +329,7 @@ bfd/test_bfd.py::test_bfd_basic:
     reason: "Test not supported on platforms other than Cisco 8101/8102, Nvidia 4280/4600c/4700/5600. VS platforms do not support bfd test"
     conditions_logical_operator: or
     conditions:
-      - "platform not in ['x86_64-mlnx_msn4600c-r0', 'x86_64-mlnx_msn4700-r0', 'x86_64-nvidia_sn5600-r0', 'x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0']"
+      - "platform not in ['x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0'] and (asic_type not in ['mellanox']) "
       - "release in ['201811', '201911']"
       - "asic_type in ['vs']"
   xfail:
@@ -345,7 +352,7 @@ bfd/test_bfd.py::test_bfd_scale:
     reason: "Test is not supported for platforms other than Cisco 8102/8101, Nvidia 4280/4600c/4700/5600. VS platforms do not support bfd test"
     conditions_logical_operator: or
     conditions:
-      - "platform not in ['x86_64-mlnx_msn4600c-r0', 'x86_64-mlnx_msn4700-r0', 'x86_64-nvidia_sn5600-r0', 'x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0']"
+      - "platform not in ['x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0',  'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0'] and (asic_type not in ['mellanox']) "
       - "release in ['201811', '201911']"
       - "asic_type in ['vs']"
 
@@ -2843,7 +2850,7 @@ generic_config_updater/test_incremental_qos.py::test_incremental_qos_config_upda
     reason: "This test is not run on this hwsku/asic type or version or topology currently"
     conditions_logical_operator: "OR"
     conditions:
-      - "not any(i in hwsku for i in ['2700', 'Arista-7170-64C', 'montara', 'newport']) and asic_type in ['broadcom', 'cisco-8000'] and release in ['202211']"
+      - "not any(i in hwsku for i in ['2700']) and asic_type in ['broadcom', 'cisco-8000'] and release in ['202211']"
 
 generic_config_updater/test_ip_bgp.py::test_ip_suite[4]:
   skip:
@@ -3664,12 +3671,12 @@ ip/test_ip_packet.py::TestIPPacket::test_drop_l3_ip_packet_non_dut_mac:
 
 ip/test_ip_packet.py::TestIPPacket::test_forward_ip_packet_with_0xffff_chksum_drop:
   skip:
-    reason: "Broadcom, Cisco, Barefoot, VPP, and Marvell Asic/nokia-vs/Micas-vs will tolorate IP packets with 0xffff checksum
+    reason: "Broadcom, Cisco, VPP, and Marvell Asic/nokia-vs/Micas-vs will tolorate IP packets with 0xffff checksum
             / Skipping ip packet test since can't provide enough interfaces"
     conditions_logical_operator: or
     conditions:
 
-      - "asic_type in ['broadcom', 'cisco-8000', 'marvell', 'barefoot', 'marvell-teralynx', 'marvell-prestera', 'vpp', 'nokia-vs', 'micas-vs'] and asic_subtype not in ['broadcom-dnx']"
+      - "asic_type in ['broadcom', 'cisco-8000', 'marvell', 'marvell-teralynx', 'marvell-prestera', 'vpp', 'nokia-vs', 'micas-vs'] and asic_subtype not in ['broadcom-dnx']"
       - "len(minigraph_interfaces) < 2 and len(minigraph_portchannels) < 2"
       - "topo_name in ['t2_2lc_36p-masic', 't2_2lc_min_ports-masic', 't2_5lc-mixed-96']"
 
@@ -4404,6 +4411,17 @@ pfcwd/test_pfcwd_warm_reboot.py::TestPfcwdWb::test_pfcwd_wb[IPv6-async_storm:
 #######################################
 #####     platform_tests          #####
 #######################################
+platform_tests/api/test_sfp.py::TestSfpApi::test_lpmode:
+  xfail:
+    reason: "Testcase ignored on m2-w6940 due to CPO feature"
+    conditions:
+      - "platform in ['x86_64-micas_m2-w6940-128x1-fr4-r0']"
+
+platform_tests/api/test_sfp.py::TestSfpApi::test_reset:
+  xfail:
+    reason: "Testcase ignored on m2-w6940 due to CPO feature"
+    conditions:
+      - "platform in ['x86_64-micas_m2-w6940-128x1-fr4-r0']"
 
 platform_tests/counterpoll/test_counterpoll_watermark.py:
   xfail:
@@ -4674,7 +4692,6 @@ qos/test_qos_sai.py:
     reason: "qos_sai tests not supported on t1 topo / M* topo does not support qos and It is skipped for '202412' for now"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['barefoot'] and topo_name in ['t1']"
       - "topo_type in ['m0', 'mx', 'm1']"
       - "release in ['202412']"
 
@@ -5594,7 +5611,7 @@ snmp/test_snmp_queue.py:
   skip:
     reason: "Interfaces not present on supervisor node or M* topo does not support test_snmp_queue or unsupported platform"
     conditions:
-      - "topo_type in ['m0', 'mx', 'm1'] or asic_type in ['barefoot']"
+      - "topo_type in ['m0', 'mx', 'm1']"
 
 snmp/test_snmp_queue_counters.py:
   skip:
@@ -5750,7 +5767,7 @@ sub_port_interfaces:
     reason: "Unsupported platform or asic and not supported on this DUT topology"
     conditions_logical_operator: or
     conditions:
-      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['barefoot','marvell-teralynx']"
+      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['marvell-teralynx']"
       - "asic_type in ['mellanox', 'nvidia']"
       - "'dualtor' in topo_name"
       - "hwsku in ['Arista-7050CX3-32S-C32', 'Arista-7060CX-32S-C32','Arista-7060CX-32S-D48C8','Arista-7260CX3-C64','Arista-7260CX3-D108C8','Arista-7260CX3-D108C10']"
@@ -5761,7 +5778,7 @@ sub_port_interfaces/test_show_subinterface.py::test_subinterface_status[port]:
     conditions_logical_operator: or
     conditions:
       - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-buildimage/issues/19735"
-      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['barefoot','marvell-teralynx']"
+      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['marvell-teralynx']"
 
 sub_port_interfaces/test_show_subinterface.py::test_subinterface_status[port_in_lag]:
   skip:
@@ -5777,7 +5794,7 @@ sub_port_interfaces/test_sub_port_interfaces.py::TestSubPorts::test_tunneling_be
     conditions_logical_operator: or
     conditions:
       - "asic_type=='cisco-8000'"
-      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['barefoot','marvell-teralynx']"
+      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['marvell-teralynx']"
 
 sub_port_interfaces/test_sub_port_interfaces.py::TestSubPorts::test_untagged_packet_not_routed[port_in_lag] :
   skip:
@@ -5997,7 +6014,7 @@ vlan/test_vlan.py::test_vlan_tc7_tagged_qinq_switch_on_outer_tag:
   skip:
     reason: "Unsupported platform."
     conditions:
-      - "asic_type not in ['mellanox', 'barefoot', 'cisco-8000', 'marvell-teralynx']"
+      - "asic_type not in ['mellanox', 'cisco-8000', 'marvell-teralynx']"
 
 vlan/test_vlan_ping.py:
   skip:
@@ -6132,7 +6149,7 @@ vrf/test_vrf_attr.py::TestVrfAttrSrcMac::test_vrf1_neigh_with_default_router_mac
   skip:
     reason: "RIF MAC taking precedence over VRF MAC / Vrf test are skipped in PR testing."
     conditions:
-      - "asic_type in ['barefoot', 'vs']"
+      - "asic_type in ['vs']"
 
 #######################################
 #####           vxlan            #####
@@ -6183,11 +6200,11 @@ vxlan/test_vnet_route_leak.py:
 
 vxlan/test_vnet_vxlan.py:
   skip:
-    reason: "1. Enable tests only for: mellanox, barefoot, vs, marvell-teralynx and vpp
+    reason: "1. Enable tests only for: mellanox, vs, marvell-teralynx and vpp
              2. Test skipped due to issue #8374 on non-VPP platforms"
     conditions_logical_operator: OR
     conditions:
-      - "asic_type not in ['mellanox', 'barefoot', 'vs', 'marvell-teralynx', 'vpp']"
+      - "asic_type not in ['mellanox', 'vs', 'marvell-teralynx', 'vpp']"
       - "asic_type not in ['vpp'] and https://github.com/sonic-net/sonic-mgmt/issues/8374"
 
 vxlan/test_vxlan_bfd_tsa.py:
@@ -6376,12 +6393,20 @@ vxlan/test_vxlan_multi_tunnel.py:
     reason: "VxLAN multi-tunnel test is not yet supported on multi-ASIC platform. Also this test can only run on some platforms."
     conditions:
       - "(is_multi_asic == True) or (platform not in ['x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-nvidia_sn5640-r0', 'x86_64-mlnx_msn4600c-r0', 'x86_64-kvm_x86_64-r0', 'x86_64-mlnx_msn4700-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0'])"
+  xfail:
+    reason: "Xfail due to missing feature https://github.com/sonic-net/sonic-mgmt/issues/29382"
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/29382 and asic_type in ['mellanox', 'nvidia']"
 
 vxlan/test_vxlan_multiple_tunnels.py:
   skip:
     reason: "VxLAN multi-tunnel test is not yet supported on multi-ASIC platform. Also this test cannot currently run on most platforms."
     conditions:
       - "(is_multi_asic == True) or (platform not in ['x86_64-8101_32fh_o-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0'] and asic_type not in ['vpp'])"
+  xfail:
+    reason: "Xfail due to missing feature https://github.com/sonic-net/sonic-mgmt/issues/29382"
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/29382 and asic_type in ['mellanox', 'nvidia']"
 
 vxlan/test_vxlan_route_advertisement.py:
   skip:
