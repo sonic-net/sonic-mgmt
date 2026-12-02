@@ -132,6 +132,7 @@ def test_params(duthost, mg_facts, dut_qos_maps_module, downstream_links, upstre
         'ingress_port': {
             'name': ingress_port_name,
             'ptf_id': ingress_port[ingress_port_name]['ptf_port_id'],
+            'dut_members': ingress_port[ingress_port_name]['dut_members'],
         },
         'egress_ports': egress_ports
     }

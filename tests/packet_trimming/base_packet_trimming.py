@@ -490,7 +490,7 @@ class BasePacketTrimming:
                 counter_kwargs = self.get_verify_trimmed_counter_packet_kwargs(duthost, ptfadapter,
                                                                                {**trim_counter_params})
                 # TH5 cannot completely block egress queues, so trimmed packets will leak out of the trim queues.
-                if duthost.get_asic_name() == "th5":
+                if PacketTrimmingConfig.has_leaky_block_scheduler(duthost):
                     counter_kwargs.update({'expect_packets': "skip"})
                 else:
                     counter_kwargs.update({'expect_packets': False})
