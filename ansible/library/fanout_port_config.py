@@ -82,6 +82,16 @@ class FanoutPortConfig:
         lanes = self.lanes(self.native[cage][0]["ports"])
         return {name: row for name, row in ports.items() if set(row["lanes"].split(",")) <= lanes}
 
+    def validate_neighbor_scope(self, neighbors, ports):
+        if (not isinstance(neighbors, dict) or set(neighbors) - set(ports)
+                or neighbors and (not isinstance(self.layout.get("dut_name"), str)
+                                  or not self.layout["dut_name"])):
+            raise ValueError("Invalid owned fanout neighbor scope")
+        for row in neighbors.values():
+            if (not isinstance(row, dict) or row.get("name") != self.layout["dut_name"]
+                    or not isinstance(row.get("port"), str) or not row["port"]):
+                raise ValueError("Configured fanout neighbor belongs to an unrelated DUT")
+
     def validate_layout(self):
         if not self.tables["PORT"] or not self.layout.get("cages") or not self.layout.get("ports"):
             raise ValueError("Native port layout is empty")
@@ -118,15 +128,9 @@ class FanoutPortConfig:
                     raise ValueError("Invalid native fanout cable annotations")
             if "device_neighbors" not in scope:
                 continue
-            neighbors = scope["device_neighbors"]
-            if (not isinstance(neighbors, dict) or set(neighbors) - set(scope.get("ports", {}))
-                    or neighbors and (not isinstance(self.layout.get("dut_name"), str)
-                                      or not self.layout["dut_name"])):
-                raise ValueError("Invalid owned fanout neighbor scope")
-            for row in neighbors.values():
-                if (not isinstance(row, dict) or row.get("name") != self.layout["dut_name"]
-                        or not isinstance(row.get("port"), str) or not row["port"]):
-                    raise ValueError("Configured fanout neighbor belongs to an unrelated DUT")
+            self.validate_neighbor_scope(scope["device_neighbors"], scope.get("ports", {}))
+        if "current_device_neighbors" in self.layout:
+            self.validate_neighbor_scope(self.layout["current_device_neighbors"], self.owned_ports)
         if "baseline" in self.layout:
             baseline = self.layout["baseline"]
             if set(baseline.get("cages", {})) != set(self.layout["cages"]):
@@ -371,12 +375,13 @@ class FanoutPortConfig:
     def validate_current_neighbors(self, neighbors):
         baseline = self.layout.get("baseline", {}).get("device_neighbors", {})
         desired = self.layout.get("device_neighbors", {})
+        current = self.layout.get("current_device_neighbors", {})
         for name, row in neighbors.items():
             if name not in self.owned_ports:
                 continue
             if "device_neighbors" not in self.layout:
                 raise ValueError("Refusing to change a fanout cage with configured neighbors")
-            if row != baseline.get(name) and row != desired.get(name):
+            if row != baseline.get(name) and row != desired.get(name) and row != current.get(name):
                 raise ValueError("Refusing to change an unverified fanout neighbor: " + name)
 
     def native_breakout(self, current, expected=None):

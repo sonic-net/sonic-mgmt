@@ -237,29 +237,17 @@ standard SONiC commands; generated configuration is not hardware qualification.
 
 ## Read-only configuration and link checks
 
-After `add-topo` and `deploy-mg`, run the dedicated native pytest module:
+After `add-topo` and `deploy-mg`, inspect the generated topology and native
+DUT/fanout configuration. Verify the real HWSKU, ordered lanes/speeds,
+administrative and PHY policy, lookup cable classes, PG3/PG4 and PFC bindings,
+native buffer limits, routed IPv4/IPv6 upstreams, transport VLANs and startup
+persistence. Compare every declared PORT field, including target advertisements;
+native defaults absent from the intermediate golden PORT rows are not drift.
 
-```bash
-cd tests
-pytest platform_tests/test_generic_config.py --testbed <generic-testbed> \
-    --inventory ../ansible/<inventory>,../ansible/veos --topology generic,any --skip_sanity
-```
-
-It checks the real HWSKU, generated ordered lanes/speeds, administrative and PHY
-policy, startup/golden/runtime consistency, lookup cable classes, PG3/PG4 and PFC
-maps, native per-port/MMU limits, actual ASIC PG identities/profiles/maps/pools,
-mapped IPv4/IPv6 PORT upstreams outside the VLAN, and each paired fanout's native
-ports, links, transport VLANs and saved startup. It does not reload, save,
-reconfigure peers, or send traffic.
-Every declared PORT field is checked, including target advertisements, while
-native defaults added for fields absent from the golden PORT rows are allowed.
-Startup must still match running configuration completely, and an explicitly
-declared golden value is never ignored.
-
-The separate link-readiness case requires every data port to be operationally
-up at its configured speed. Unsupported fixed-peer combinations fail explicitly;
-configuration coverage is not reported as physical qualification. This does not
-replace a traffic or lossless-pause stress test.
+Check operational readiness separately: data ports must be up at their selected
+rates on both endpoints. Configuration coverage alone does not qualify physical
+links, forwarding, line rate or lossless-pause behavior. This PR does not add
+standalone pytest modules.
 
 The existing `.azure-pipelines/testbed_health_check.py` also reads the actual
 Generic metadata, independent of the registry topology label. It checks

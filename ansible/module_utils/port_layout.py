@@ -275,7 +275,7 @@ def remap_cable_lengths(current, expected, cables):
 
 
 def preserve_fanout_baseline(peers, previous):
-    """Retain original native PHY defaults only within a freshly validated graph scope."""
+    """Retain native baseline and recorded neighbors within the validated graph scope."""
     if not previous:
         return peers
     if set(previous) != set(peers):
@@ -294,6 +294,8 @@ def preserve_fanout_baseline(peers, previous):
                     row[key] = copy.deepcopy(old["ports"][port][key])
         if "cable_lengths" in old:
             baseline["cable_lengths"] = copy.deepcopy(old["cable_lengths"])
+        if "device_neighbors" in previous[name]:
+            peer["current_device_neighbors"] = copy.deepcopy(previous[name]["device_neighbors"])
     return peers
 
 

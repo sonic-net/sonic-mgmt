@@ -2,6 +2,7 @@
 
 import subprocess
 import logging
+import json
 import os
 import shlex
 import traceback
@@ -27,6 +28,7 @@ DOCUMENTATION = '''
     - external_port: external port
     - vlan_ids:      vlan list
     - ptf_name:      optional target PTF container for already-bound VLANs
+    - reconcile_ptf_names: align reused VLAN names with single-DUT Generic PTF indices
 '''
 
 CMD_DEBUG_FNAME = '/tmp/vlan_port.cmds.txt'
@@ -40,10 +42,11 @@ logging.basicConfig(
 
 
 class VlanPort(object):
-    def __init__(self, external_port, vlan_ids, ptf_name=None):
+    def __init__(self, external_port, vlan_ids, ptf_name=None, reconcile_ptf_names=False):
         self.external_port = external_port
         self.vlan_ids = vlan_ids
         self.ptf_name = ptf_name
+        self.reconcile_ptf_names = reconcile_ptf_names
 
         return
 
@@ -93,6 +96,10 @@ class VlanPort(object):
             namespace = os.readlink("/proc/%d/ns/net" % pid)
             if namespace == os.readlink("/proc/self/ns/net"):
                 raise ValueError("Target PTF container uses the server network namespace")
+        if self.reconcile_ptf_names:
+            if pid is None:
+                raise ValueError("PTF name reconciliation requires a target container")
+            self.reconcile_vlan_port_names(pid, namespace)
         for vlan_id in self.vlan_ids.values():
             if pid is not None:
                 if os.readlink("/proc/%d/ns/net" % pid) != namespace:
@@ -107,6 +114,86 @@ class VlanPort(object):
                                  self.external_port, vlan_id, self.ptf_name, existing)
                     continue
             self.create_vlan_port(self.external_port, vlan_id)
+
+    def reconcile_vlan_port_names(self, pid, namespace):
+        def run(*arguments):
+            if os.readlink("/proc/%d/ns/net" % pid) != namespace:
+                raise ValueError("Target PTF network namespace changed")
+            return VlanPort.cmd("nsenter -t %d -n %s" %
+                                (pid, " ".join(shlex.quote(str(value)) for value in arguments)))
+
+        requests, targets, vids = [], set(), set()
+        for index, vlan_id in self.vlan_ids.items():
+            index, vlan_id = int(index), int(vlan_id)
+            target = "eth%d" % index
+            if index < 0 or len(target) > 15 or not 1 <= vlan_id <= 4094:
+                raise ValueError("Invalid Generic PTF port index or VLAN mapping")
+            if target in targets or vlan_id in vids:
+                raise ValueError("Duplicate Generic PTF endpoint or VLAN mapping")
+            targets.add(target)
+            vids.add(vlan_id)
+            existing = VlanPort.get_vlan_intf(self.external_port, vlan_id, pid=pid)
+            if existing is not None and VlanPort.iface_exists("%s.%d" % (self.external_port, vlan_id)):
+                raise ValueError("VLAN %d exists in both the root and PTF namespaces" % vlan_id)
+            requests.append((existing, target))
+
+        links = json.loads(run("ip", "-j", "link", "show"))
+        if not isinstance(links, list) or any(
+                not isinstance(row, dict) or not isinstance(row.get("ifname"), str)
+                or not isinstance(row.get("flags"), list) for row in links):
+            raise ValueError("Invalid target PTF interface metadata")
+        interfaces = {row["ifname"]: row for row in links}
+        owned = {name for name, _ in requests if name is not None}
+        if targets & (set(interfaces) - owned):
+            raise ValueError("Generic PTF target name collision with an unrelated interface")
+        if owned - set(interfaces):
+            raise ValueError("Target PTF VLAN interfaces changed during reconciliation")
+
+        moves, reserved = [], set(interfaces) | targets
+        number = 0
+        for existing, target in requests:
+            if existing is None or existing == target:
+                continue
+            temporary = "vlan_tmp%d" % number
+            while temporary in reserved:
+                number += 1
+                temporary = "vlan_tmp%d" % number
+            reserved.add(temporary)
+            moves.append((existing, temporary, target, "UP" in interfaces[existing]["flags"]))
+
+        staged, completed, disabled = [], [], []
+        try:
+            # Vacate every source name before assigning targets, including cyclic swaps.
+            for existing, temporary, target, was_up in moves:
+                if was_up:
+                    run("ip", "link", "set", "dev", existing, "down")
+                    disabled.append(existing)
+                run("ip", "link", "set", "dev", existing, "name", temporary)
+                staged.append((existing, temporary, target, was_up))
+            for existing, temporary, target, was_up in staged:
+                run("ip", "link", "set", "dev", temporary, "name", target)
+                completed.append((existing, temporary, target, was_up))
+            for _, _, target, was_up in completed:
+                if was_up:
+                    run("ip", "link", "set", "dev", target, "up")
+        except Exception as error:
+            rollback = []
+            for _, temporary, target, _ in reversed(completed):
+                rollback.extend([
+                    ("ip", "link", "set", "dev", target, "down"),
+                    ("ip", "link", "set", "dev", target, "name", temporary),
+                ])
+            rollback.extend(("ip", "link", "set", "dev", temporary, "name", existing)
+                            for existing, temporary, _, _ in reversed(staged))
+            rollback.extend(("ip", "link", "set", "dev", existing, "up") for existing in disabled)
+            failures = []
+            for arguments in rollback:
+                try:
+                    run(*arguments)
+                except Exception as restore_error:
+                    failures.append(str(restore_error))
+            detail = "; rollback failed: " + "; ".join(failures) if failures else ""
+            raise RuntimeError("PTF VLAN name reconciliation failed: %s%s" % (error, detail)) from error
 
     def remove_vlan_ports(self):
         for vlan_id in self.vlan_ids.values():
@@ -221,6 +308,7 @@ def main():
         external_port=dict(required=True, type='str'),
         vlan_ids=dict(required=True, type='dict'),
         ptf_name=dict(type='str'),
+        reconcile_ptf_names=dict(type='bool', default=False),
     ))
 
     # log separator
@@ -233,7 +321,8 @@ def main():
 
     fp_ports = {}
 
-    vp = VlanPort(external_port, vlan_ids, ptf_name=module.params['ptf_name'])
+    vp = VlanPort(external_port, vlan_ids, ptf_name=module.params['ptf_name'],
+                  reconcile_ptf_names=module.params.get('reconcile_ptf_names', False))
     try:
         vp.up_external_port()
         if cmd == "create":

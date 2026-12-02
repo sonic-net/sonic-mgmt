@@ -1,6 +1,7 @@
 # add-topo fills host_interfaces from the calculated DUT ports and existing lab VLANs.
 topology:
   host_interfaces: []
+  VMs: {}
   DUT:
     vlan_configs:
       default_vlan_config: one_vlan_a
@@ -13,4 +14,5 @@ topology:
           intfs: []
 configuration_properties:
   common:
+    dut_asn: 64601
     dut_type: ToRRouter
