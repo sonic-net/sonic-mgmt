@@ -334,7 +334,19 @@ def setup_teardown(duthosts, rand_one_dut_hostname, request):
     _teardown_stress(duthost, context)
 
 
-def get_system_stats(duthost):
+def _get_total_memory(duthost):
+    """Return the DUT's physical memory total in KiB."""
+    for line in duthost.command("cat /proc/meminfo")["stdout_lines"]:
+        fields = line.split()
+        if fields[:1] == ["MemTotal:"] and len(fields) == 3:
+            total_memory = float(fields[1])
+            if fields[2] == "kB" and total_memory > 0:
+                return total_memory
+            break
+    raise ValueError("Unexpected MemTotal in /proc/meminfo")
+
+
+def get_system_stats(duthost, total_memory):
     """Return the DUT's current memory and CPU usage, each as a fraction (0-1).
 
     Plain ``vmstat`` reports CPU usage averaged since boot. Over a short test
@@ -345,12 +357,17 @@ def get_system_stats(duthost):
     """
     # The last line is the 1-second sample; line [2] is the boot average.
     stdout_lines = duthost.command("vmstat 1 2")["stdout_lines"]
-    return _parse_vmstat_line(stdout_lines[-1])
+    return _parse_vmstat_line(stdout_lines[-1], total_memory)
 
 
-def _get_usage_baseline(duthost, sample_count=RESOURCE_BASELINE_SAMPLES):
+def _get_usage_baseline(
+    duthost, total_memory, sample_count=RESOURCE_BASELINE_SAMPLES
+):
     """Return median current memory and CPU usage from multiple samples."""
-    samples = [get_system_stats(duthost) for _ in range(sample_count)]
+    samples = [
+        get_system_stats(duthost, total_memory)
+        for _ in range(sample_count)
+    ]
     baseline_mem = statistics.median(sample[0] for sample in samples)
     baseline_cpu = statistics.median(sample[1] for sample in samples)
     logging.info(
@@ -360,13 +377,17 @@ def _get_usage_baseline(duthost, sample_count=RESOURCE_BASELINE_SAMPLES):
     return baseline_mem, baseline_cpu
 
 
-def _parse_vmstat_line(line):
+def _parse_vmstat_line(line, total_memory):
     data = list(map(float, line.split()))
     if len(data) < 15:
         raise ValueError("Unexpected vmstat output: {!r}".format(line))
 
-    total_memory = sum(data[2:6])
-    used_memory = sum(data[4:6])
+    # Keep the denominator fixed to physical RAM. Using only vmstat's
+    # free/buffer/cache fields amplifies cache growth as total memory shrinks.
+    reclaimable_memory = sum(data[3:6])
+    if total_memory <= 0 or reclaimable_memory > total_memory:
+        raise ValueError("Unexpected vmstat memory values: {!r}".format(line))
+    used_memory = total_memory - reclaimable_memory
 
     total_cpu = sum(data[12:15])
     used_cpu = sum(data[12:14])
@@ -522,7 +543,9 @@ def _start_command_runner(
         raise
 
 
-def monitor_system(ssh, stop_event, failures, ready, metrics):
+def monitor_system(
+    ssh, stop_event, failures, ready, metrics, total_memory
+):
     """Monitor system usage through one persistent vmstat process."""
     stdout = None
 
@@ -544,7 +567,7 @@ def monitor_system(ssh, stop_event, failures, ready, metrics):
             if stop_event.is_set():
                 break
             try:
-                dut_stats = _parse_vmstat_line(line)
+                dut_stats = _parse_vmstat_line(line, total_memory)
             except ValueError:
                 continue
 
@@ -1039,7 +1062,7 @@ def work(
 
 
 def run_post_test_system_check(
-    init_mem, init_cpu, duthost, peak_mem, peak_cpu
+    init_mem, init_cpu, duthost, peak_mem, peak_cpu, total_memory
 ):
     """Accept the first current sample recovered near the pre-test baseline."""
     lowest_mem, lowest_cpu = 1.0, 1.0
@@ -1060,7 +1083,7 @@ def run_post_test_system_check(
         if time.monotonic() >= deadline:
             break
         poll += 1
-        mem, cpu = get_system_stats(duthost)
+        mem, cpu = get_system_stats(duthost, total_memory)
         completed_at = time.monotonic()
         if completed_at > deadline:
             break
@@ -1138,6 +1161,7 @@ def test_ssh_stress(duthosts, rand_one_dut_hostname, setup_teardown):
     password = setup_teardown["password"]
     command_pairs = setup_teardown["command_pairs"]
     command_settle_time = setup_teardown["command_settle_time"]
+    total_memory = _get_total_memory(duthost)
 
     worker_failures = queue.Queue()
     stress_durations = [[[], []] for _ in command_pairs]
@@ -1178,6 +1202,7 @@ def test_ssh_stress(duthosts, rand_one_dut_hostname, setup_teardown):
                 worker_failures,
                 monitor_ready,
                 metrics,
+                total_memory,
             ),
             name="ssh-stress-monitor",
             daemon=True,
@@ -1247,7 +1272,9 @@ def test_ssh_stress(duthosts, rand_one_dut_hostname, setup_teardown):
         )
 
         logging.info("Collecting pre-stress CPU and memory baseline")
-        init_mem, init_cpu = _get_usage_baseline(duthost)
+        init_mem, init_cpu = _get_usage_baseline(
+            duthost, total_memory
+        )
         _reset_usage_peaks(metrics, init_mem, init_cpu)
 
         logging.info("Releasing synchronized SSH command workers")
@@ -1282,6 +1309,7 @@ def test_ssh_stress(duthosts, rand_one_dut_hostname, setup_teardown):
         duthost,
         metrics["max_mem"],
         metrics["max_cpu"],
+        total_memory,
     )
 
     logging.info(
@@ -1310,6 +1338,7 @@ def test_ssh_stress(duthosts, rand_one_dut_hostname, setup_teardown):
                 monitor_failures,
                 monitor_ready,
                 metrics,
+                total_memory,
             ),
             name="ssh-session-monitor",
             daemon=True,
@@ -1328,7 +1357,9 @@ def test_ssh_stress(duthosts, rand_one_dut_hostname, setup_teardown):
         )
 
         logging.info("Collecting pre-session CPU and memory baseline")
-        init_mem, init_cpu = _get_usage_baseline(duthost)
+        init_mem, init_cpu = _get_usage_baseline(
+            duthost, total_memory
+        )
         _reset_usage_peaks(metrics, init_mem, init_cpu)
 
         for _ in range(20):
@@ -1378,4 +1409,5 @@ def test_ssh_stress(duthosts, rand_one_dut_hostname, setup_teardown):
         duthost,
         metrics["max_mem"],
         metrics["max_cpu"],
+        total_memory,
     )

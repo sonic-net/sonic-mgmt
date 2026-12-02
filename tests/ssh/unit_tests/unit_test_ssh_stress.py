@@ -1363,10 +1363,47 @@ def test_usage_baseline_is_median_of_current_samples(ssh_stress, monkeypatch):
         (0.20, 0.40),
     ])
     monkeypatch.setattr(
-        ssh_stress, "get_system_stats", lambda _duthost: next(readings)
+        ssh_stress,
+        "get_system_stats",
+        lambda _duthost, _total_memory: next(readings),
     )
 
-    assert ssh_stress._get_usage_baseline(object(), 3) == (0.20, 0.40)
+    assert ssh_stress._get_usage_baseline(
+        object(), 8_064_000, 3
+    ) == (0.20, 0.40)
+
+
+@pytest.mark.parametrize(
+    ("baseline_line", "final_line", "expected_increase"),
+    [
+        (
+            "1 0 0 2631692 58696 1952872 0 0 0 0 0 0 15 2 83 0 0",
+            "2 0 0 786536 50124 2512124 0 0 0 0 0 0 23 6 70 0 0",
+            0.1605,
+        ),
+        (
+            "2 0 0 2802920 46972 1771648 0 0 0 0 0 0 21 5 74 0 0",
+            "4 0 0 1181872 50636 2625968 0 0 0 0 0 0 22 6 72 0 0",
+            0.0946,
+        ),
+    ],
+)
+def test_vmstat_memory_recovery_uses_physical_total(
+    ssh_stress, baseline_line, final_line, expected_increase
+):
+    total_memory = 7_875 * 1024
+
+    baseline_mem, _ = ssh_stress._parse_vmstat_line(
+        baseline_line, total_memory
+    )
+    final_mem, _ = ssh_stress._parse_vmstat_line(
+        final_line, total_memory
+    )
+
+    assert final_mem - baseline_mem == pytest.approx(
+        expected_increase, abs=0.0001
+    )
+    assert final_mem - baseline_mem < ssh_stress.RECOVER_THRESHOLD
 
 
 def test_monitor_rejects_sample_read_across_phase_reset(ssh_stress):
@@ -1409,7 +1446,14 @@ def test_monitor_rejects_sample_read_across_phase_reset(ssh_stress):
 
     monitor_thread = ssh_stress.threading.Thread(
         target=ssh_stress.monitor_system,
-        args=(FakeSSH(), stop_event, failures, ready, metrics),
+        args=(
+            FakeSSH(),
+            stop_event,
+            failures,
+            ready,
+            metrics,
+            20,
+        ),
     )
     monitor_thread.start()
     assert read_blocked.wait(1)
@@ -1434,7 +1478,7 @@ def test_recovery_accepts_first_reading_within_threshold(
     ])
     sample_count = 0
 
-    def get_stats(_duthost):
+    def get_stats(_duthost, _total_memory):
         nonlocal sample_count
         sample_count += 1
         return next(readings)
@@ -1444,7 +1488,7 @@ def test_recovery_accepts_first_reading_within_threshold(
     _install_fake_clock(ssh_stress, monkeypatch)
 
     ssh_stress.run_post_test_system_check(
-        0.10, 0.10, object(), 0.80, 0.90
+        0.10, 0.10, object(), 0.80, 0.90, 8_064_000
     )
 
     assert sample_count == 1
@@ -1461,7 +1505,7 @@ def test_recovery_rejects_readings_outside_threshold(
     ])
     sample_count = 0
 
-    def get_stats(_duthost):
+    def get_stats(_duthost, _total_memory):
         nonlocal sample_count
         sample_count += 1
         return next(readings)
@@ -1472,7 +1516,7 @@ def test_recovery_rejects_readings_outside_threshold(
 
     with pytest.raises(AssertionError, match="did not return within 30 points"):
         ssh_stress.run_post_test_system_check(
-            0.10, 0.10, object(), 0.80, 0.90
+            0.10, 0.10, object(), 0.80, 0.90, 8_064_000
         )
 
     assert sample_count == 4
@@ -1486,7 +1530,7 @@ def test_recovery_rejects_samples_completed_after_deadline(
     monkeypatch.setattr(ssh_stress, "HEALTH_RECOVERY_TIMEOUT", 16)
     now = _install_fake_clock(ssh_stress, monkeypatch)
 
-    def get_stats(_duthost):
+    def get_stats(_duthost, _total_memory):
         sample_starts.append(now[0])
         now[0] += 2
         sample_completions.append(now[0])
@@ -1498,7 +1542,7 @@ def test_recovery_rejects_samples_completed_after_deadline(
 
     with pytest.raises(AssertionError, match="did not return within 30 points"):
         ssh_stress.run_post_test_system_check(
-            0.10, 0.10, object(), 0.80, 0.90
+            0.10, 0.10, object(), 0.80, 0.90, 8_064_000
         )
 
     assert sample_starts == [5, 10, 15]
