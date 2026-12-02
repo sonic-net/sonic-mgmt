@@ -1087,12 +1087,18 @@ class SonicHost(AnsibleHostBase):
     def get_networking_uptime(self):
         # Use monotonic time instead of wall-clock timestamps to avoid timezone parsing and clock corrections.
         service_props = self.get_service_props("networking", props=["ExecMainStartTimestampMonotonic"])
-        start_time_us = int(service_props["ExecMainStartTimestampMonotonic"])
-        if start_time_us <= 0:
-            raise ValueError("Networking service has no monotonic start timestamp")
-        monotonic_now = float(self.command(
-            'python3 -c "import time; print(time.clock_gettime(time.CLOCK_MONOTONIC))"')["stdout"])
-        return max(timedelta(seconds=monotonic_now) - timedelta(microseconds=start_time_us), timedelta(0))
+        try:
+            start_time_us = int(service_props["ExecMainStartTimestampMonotonic"])
+            if start_time_us <= 0:
+                raise ValueError("Networking service has no monotonic start timestamp")
+            monotonic_now = float(self.command(
+                'python3 -c "import time; print(time.clock_gettime(time.CLOCK_MONOTONIC))"')["stdout"])
+            return max(timedelta(seconds=monotonic_now) - timedelta(microseconds=start_time_us), timedelta(0))
+        except Exception as e:
+            logging.error("Exception raised while getting networking restart time: %s" % repr(e))
+            # Preserve the None-on-error contract documented in
+            # docs/api_wiki/sonichost_methods/get_networking_uptime.md.
+            return None
 
     def get_image_info(self):
         """
