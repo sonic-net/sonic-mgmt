@@ -12,6 +12,7 @@ Tests for the `show platform ...` commands in SONiC
 import glob
 import json
 import logging
+import os
 import re
 import pytest
 import six
@@ -23,6 +24,7 @@ from tests.common.platform.device_utils import get_dut_psu_line_pattern
 from tests.common.utilities import get_inventory_files, get_host_visible_vars
 from tests.common.utilities import skip_release_for_platform
 from tests.common.utilities import wait_until
+from tests.platform_tests.utils import get_config_from_yaml
 from tests.common.fixtures.duthost_utils import is_support_fan, is_support_psu, is_support_pdb, check_pdb_support  # noqa F401
 
 
@@ -41,13 +43,7 @@ VPD_DATA_FILE = "/var/run/hw-management/eeprom/vpd_data"
 
 BF_3_PLATFORM = 'arm64-nvda_bf-bf3comdpu'
 AMD_ELBA_PLATFORM = 'arm64-elba-asic-flash128-r0'
-<<<<<<< HEAD
-=======
-FIRMWARE_STATUS_CONFIG_FILE = os.path.join(os.path.dirname(__file__), "show_platform_firmware_status.yml")
 SENSOR_THRESHOLD_CONFIG_GLOB = os.path.join(os.path.dirname(__file__), "show_platform_sensor_thresholds*.yml")
-
-logger = logging.getLogger(__name__)
->>>>>>> 76a277af0 (NOS-17264: [platform_tests] Add a sensor threshold ordering sanity test (#3576))
 
 
 @pytest.fixture(scope='module')
