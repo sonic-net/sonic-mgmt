@@ -24,6 +24,8 @@ pytestmark = [
 SCALE_VENDORS = ["VendorS1", "VendorS2", "VendorS3", "VendorS4"]
 SCALE_CONVERGE_SECONDS = 30
 FLOOD_PORTS = 4
+# In ISC mode dhcprelayd spawns the dhcrelay worker itself, outside supervisord.
+DHCRELAY_WORKER = "/usr/sbin/dhcrelay"
 FLOOD_RATE = 100
 FLOOD_SECONDS = 60
 FLOOD_DEADLINE = 5
@@ -52,7 +54,7 @@ def _assert_services_healthy(duthost, pids, relay):
     pytest_assert(all("RUNNING" in line for line in status if line.startswith("dhcp-server-ipv4")),
                   "dhcp_server processes are not running: {}".format(status))
     pytest_assert(duthost.is_container_running(DHCP_RELAY_CONTAINER), "dhcp_relay is not running")
-    current_relay = get_container_process_identity(duthost, DHCP_RELAY_CONTAINER)
+    current_relay = get_container_process_identity(duthost, DHCP_RELAY_CONTAINER, DHCRELAY_WORKER)
     pytest_assert(current_relay == relay, "dhcp_relay restarted: {} -> {}".format(relay, current_relay))
 
 
@@ -130,7 +132,7 @@ def test_dhcp_server_match_flood(duthost, ptfhost, ptfadapter, match_env, relay_
     DhcpClient(env, ptfadapter, ports[0], VENDOR_A).expect_offer(env.ip_range(0, FLOOD_POOL_SIZE - 1))
     DhcpClient(env, ptfadapter, ports[0], "VendorZ").expect_no_offer()
     pids = get_dhcp_server_pids(duthost)
-    relay = get_container_process_identity(duthost, DHCP_RELAY_CONTAINER)
+    relay = get_container_process_identity(duthost, DHCP_RELAY_CONTAINER, DHCRELAY_WORKER)
 
     flood_config = {"clients": clients, "rate": FLOOD_RATE, "duration": FLOOD_SECONDS,
                     "deadline": FLOOD_DEADLINE, "drain": FLOOD_DRAIN}

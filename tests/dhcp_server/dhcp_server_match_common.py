@@ -758,13 +758,18 @@ def get_dhcp_server_pids(duthost):
         for program in ("dhcp-server-ipv4:dhcpservd", "dhcp-server-ipv4:kea-dhcp4"))
 
 
-def get_container_process_identity(duthost, container):
-    """Return the container start time and the (program, PID) pairs of its running supervisor programs."""
+def get_container_process_identity(duthost, container, unmanaged=None):
+    """Return the container start time, the (program, PID) pairs of its running supervisor programs and the
+    PIDs of processes matching ``unmanaged``, which supervisord does not track (pgrep -f pattern)."""
     status = duthost.shell("docker exec {} supervisorctl status".format(container),
                            module_ignore_errors=True)["stdout_lines"]
     programs = tuple(sorted((line.split()[0], line.split("pid ")[1].split(",")[0])
                             for line in status if " RUNNING " in line and "pid " in line))
-    return get_container_started_at(duthost, container), programs
+    pids = ()
+    if unmanaged:
+        pids = tuple(sorted(duthost.shell("docker exec {} pgrep -f {}".format(container, shlex.quote(unmanaged)),
+                                          module_ignore_errors=True)["stdout_lines"]))
+    return get_container_started_at(duthost, container), programs, pids
 
 
 # ---------------------------------------------------------------------------
