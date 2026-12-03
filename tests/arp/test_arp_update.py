@@ -11,7 +11,7 @@ from scapy.all import Ether, IPv6, ICMPv6ND_NS, ICMPv6NDOptSrcLLAddr, in6_getnsm
 from tests.arp.arp_utils import (clear_dut_arp_cache, fdb_cleanup, get_dut_mac,
                                  fdb_has_mac, get_vlan_last_ipv4, get_vlan_ipv4_for_subnet,
                                  get_vlan_ipv6, get_db_cli)
-from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_rand_selected_tor  # noqa: F401
+from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_enum_rand_one_per_hwsku_frontend_host_m  # noqa: F401, E501
 from tests.common.fixtures.ptfhost_utils import run_icmp_responder, vlan_arp_responder  # noqa: F401
 from tests.common.helpers.assertions import pytest_assert as pt_assert
 from tests.common.helpers.constants import PTF_TIMEOUT
@@ -160,7 +160,7 @@ def ip_version_string(version):
 def test_kernel_asic_mac_mismatch(
     pause_arp_update,
     setup_standby_ports_on_non_enum_rand_one_per_hwsku_frontend_host_m_unconditionally,
-    toggle_all_simulator_ports_to_rand_selected_tor,  # noqa: F811
+    toggle_all_simulator_ports_to_enum_rand_one_per_hwsku_frontend_host_m,  # noqa: F811
     dut_under_test, ip_version, setup_vlan_arp_responder,
     tbinfo, asic_under_test
 ):
