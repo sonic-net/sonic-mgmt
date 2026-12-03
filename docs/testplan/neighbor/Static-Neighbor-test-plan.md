@@ -5,6 +5,7 @@
 | Rev | Date       | Author         | Change Description           |
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/02/2026 | Khozema Miyaji | Initial version of test plan |
+| 0.2 | 12/03/2026 | Khozema Miyaji | Review updates: T0 routed port setup, PortChannel subnet, VLAN neighbor MAC and `arp_update`, N4 (invalid IP in the key), address removal on `t1`, N2 expected results, warm-reboot checks |
 
 ## Table of Contents
 
@@ -69,7 +70,7 @@ NEIGH|<port>|<neighbor-ip>
     "family" : "IPv4" | "IPv6"        ; pattern IPv4|IPV4|IPv6|IPV6
 ```
 
-- `<port>` is a leafref to `PORT`, `PORTCHANNEL`, or `VLAN`. The 2026-11-19 revision adds the `VLAN` leafref. Earlier revisions accept any string in this position.
+- `<port>` is a union of leafrefs to `PORT`, `PORTCHANNEL`, and `VLAN`. Since July 2025 ([sonic-buildimage#23477](https://github.com/sonic-net/sonic-buildimage/pull/23477), also on 202505, 202511 and 202605), the union is the `PORTCHANNEL` and `PORT` leafrefs and a `Vlan[0-9]+` pattern. The 2026-11-19 revision ([sonic-buildimage#30923](https://github.com/sonic-net/sonic-buildimage/pull/30923)) replaces only the pattern with the `VLAN` leafref. Before it, a name such as `Vlan999` is accepted even if the VLAN does not exist.
 - `<neighbor-ip>` is an `inet:ip-address`.
 - `neigh` uses the `yang:mac-address` pattern `[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}`.
 
@@ -130,6 +131,7 @@ Behaviors from the `nbrmgrd` source (`cfgmgr/nbrmgr.cpp`, `cfgmgr/nbrmgrd.cpp`) 
 | `tests/arp/test_neighbor_mac_aging.py`, `test_arp_update.py`, `test_wr_arp.py` | Aging, `arp_update`, and warm reboot with dynamic neighbors | None |
 | `tests/arp/test_unknown_mac.py` | Traffic to a neighbor whose MAC is not in the FDB | Uses `ip neigh replace ... nud permanent`, which bypasses CONFIG_DB and `nbrmgrd` |
 | `tests/vxlan/test_vxlan_ecmp.py` and `tests/vxlan/templates/vnet_nbr.j2` | VNET routes | Writes `NEIGH` entries only as test setup |
+| `tests/ecmp/test_fgnhg.py` | Fine-grained ECMP next-hop groups | Writes `NEIGH` entries on `Vlan1000` with the PTF port MACs as test setup (`setup_neighbors`). It does not check the entries themselves |
 | `docs/testplan/Distributed-VoQ-Arch-test-plan.md` | VoQ chassis neighbors | `SYSTEM_NEIGH` only, not the `NEIGH` table |
 | sonic-swss `tests/test_neighbor.py` (virtual switch) | Adding a `NEIGH` entry and checking `APPL_DB` and `ASIC_DB` | Removal is tested together with IP removal and admin shutdown, so `NEIGH` deletion by itself is not tested. No data plane, no reboot, no link events |
 | sonic-swss `tests/mock_tests/nbrmgrd` | `NEIGH_RESOLVE_TABLE` reconciliation and failed IPv6 neighbors | None for the `NEIGH` table |
@@ -169,15 +171,16 @@ Behaviors from the `nbrmgrd` source (`cfgmgr/nbrmgr.cpp`, `cfgmgr/nbrmgrd.cpp`) 
 
 ## Current Implementation Notes
 
-The plan describes the behavior that a configured entry should have. For three behaviors, the current `nbrmgrd` implementation is different. These were seen on a Broadcom-based DUT running 202511 and match the `master` source. The affected test cases describe both the target behavior and the current behavior, so that the automation can mark them as expected failures with a reason and remove the mark when the implementation changes.
+The plan describes the behavior that a configured entry should have. For four behaviors, the current implementation is different. N1 to N3 were seen on a Broadcom-based DUT running 202511 and match the `master` source. N4 was found in the `master` source during review. The affected test cases describe both the target behavior and the current behavior, so that the automation can mark them as expected failures with a reason and remove the mark when the implementation changes.
 
 | # | Event | Current behavior | Affected test cases | Tracking |
 | - | ----- | ---------------- | ------------------- | -------- |
 | N1 | Deleting a `NEIGH` key | `nbrmgrd` logs `Not yet implemented, key '<port>\|<ip>'`. The kernel, `APPL_DB`, and ASIC entries remain until they are deleted with `ip neigh del`. | TC-3.1, TC-7.1, test cleanup | `DEL_COMMAND` branch of `NbrMgr::doSetNeighTask` |
-| N2 | Admin shutdown of the interface, or a change of the netdev MAC | The kernel flushes PERMANENT entries. `nbrmgrd` does not detect this and does not reinstall the entries when the interface comes up. | TC-4.1, TC-4.3 | sonic-swss PR #4953 (open) |
+| N2 | Admin shutdown of the interface, or a change of the netdev MAC | The kernel flushes PERMANENT entries. `neighsyncd` then deletes the `APPL_DB` entry, and `NeighOrch` removes the neighbor and the next hop from the ASIC. `nbrmgrd` does not detect this and does not reinstall the entries when the interface comes up. | TC-4.1, TC-4.3 | [sonic-swss#4953](https://github.com/sonic-net/sonic-swss/pull/4953) (open) reinstalls them when the link comes up |
 | N3 | Removing and adding back the interface IP | The entries are removed when the last IP is removed. They are not reinstalled when the IP is added back, although CONFIG_DB still has them. | TC-3.2 | Same mechanism as N2 |
+| N4 | A `NEIGH` key with an invalid IP address, for example `NEIGH\|<intf1>\|10.10.1.300` | `NbrMgr::doSetNeighTask` builds `IpAddress ip(keys[1])` outside any `try` block. The constructor throws `std::invalid_argument`, which only `main()` catches: `nbrmgrd` logs `Runtime error: Error converting 10.10.1.300 to IP address` and exits. `nbrmgrd` is a critical process of `swss`, and `auto_restart` is enabled for `swss` by default, so the `swss` container restarts. The key stays in CONFIG_DB, so the new `nbrmgrd` exits again. GCU rejects the key (TC-1.4), but `config load` and direct CONFIG_DB writes do not check YANG. | TC-1.8 | [sonic-swss#5238](https://github.com/sonic-net/sonic-swss/issues/5238) |
 
-In all three cases the entry can be restored by writing the `NEIGH` entry again or by restarting `nbrmgrd`. TC-6.1 shows that a restart reinstalls every entry from CONFIG_DB.
+In N1 to N3 the entry can be restored by writing the `NEIGH` entry again or by restarting `nbrmgrd`. TC-6.1 shows that a restart reinstalls every entry from CONFIG_DB. In N4 the key must be deleted from CONFIG_DB and the configuration reloaded.
 
 ## Testbed
 
@@ -185,16 +188,24 @@ The test cases use the standard `sonic-mgmt` PTF testbed.
 
 | Topology | Interfaces used |
 | -------- | --------------- |
-| `t0`, `t0-64`, `t0-116` and similar | VLAN interface (`Vlan1000`) with PTF hosts, and a routed port taken out of the VLAN by the `intfs_for_test` fixture |
+| `t0`, `t0-64`, `t0-116` and similar | VLAN interface (`Vlan1000`) with PTF hosts, two routed ports made by the test from `Vlan1000` members (see below), and a PortChannel to a T1 neighbor |
 | `t1`, `t1-lag`, `t1-64-lag` and similar | Routed ports and PortChannels to the neighbor VMs, with PTF injecting on the same links |
 | `t0-backend`, `t1-backend` | VLAN sub-interfaces (see Open Question Q2) |
 | `t2` (VoQ chassis) | Ports on two linecards, for TC-8.2 |
 | Multi-ASIC `t1` | Ports in two ASIC namespaces, for TC-8.1 |
 | `t0` on KVM (`vs`) | Control plane tests only (TC-1.x, TC-2.1, TC-2.2, TC-3.x, TC-6.1, TC-6.2) |
 
-In these topologies the PTF sniffs all traffic that the DUT sends on the test ports. Static neighbors use locally administered MAC addresses (`02:xx:xx:xx:xx:xx`) so that the PTF can match them, and so that a static neighbor is never confused with a VM or PTF interface MAC unless a test needs that.
+In these topologies the PTF sniffs all traffic that the DUT sends on the test ports. On routed ports and PortChannels, static neighbors use locally administered MAC addresses (`02:xx:xx:xx:xx:xx`) so that the PTF can match them, and so that a static neighbor is never confused with a VM or PTF interface MAC unless a test needs that.
 
-On T1, the neighbor VM is on the same DUT link as the PTF port. A static neighbor that uses an address in the /31 point-to-point subnet would replace the ARP entry of the BGP peer. The tests use the `intfs_for_test` fixture, which removes two ports from their PortChannels and adds `10.10.1.2/28` and `10.10.1.20/28`, so the static neighbors use free addresses in these subnets.
+On T1, the neighbor VM is on the same DUT link as the PTF port. A static neighbor that uses an address in the /31 point-to-point subnet would replace the ARP entry of the BGP peer. So the static neighbors use free addresses in subnets that the test adds:
+
+- **Routed ports `<intf1>` and `<intf2>`:** the `intfs_for_test` fixture picks two ports. On `t1-lag` it removes them from their PortChannels. On `t1` and `t1-lag` it adds `10.10.1.2/28` and `10.10.1.20/28`. On `t0`, `intfs_for_test` picks two `Vlan1000` members that are not in a PortChannel and adds no address, and `nbrmgrd` installs an entry only when `STATE_DB INTERFACE_TABLE|<port>` exists. So on `t0` the test module removes both ports from `Vlan1000` (`config vlan member del 1000 <port>`) and adds the same addresses. The test adds the IPv6 addresses on all topologies.
+- **PortChannel `<pc1>`:** a PortChannel that does not contain `<intf1>` or `<intf2>`. The test adds `10.10.2.1/28` and `fc00:10:10:2::1/64` as additional addresses. The /31 and /126 BGP addresses are not changed. `t1` (no LAG) has no PortChannel, so the PortChannel cases are skipped there.
+- **VLAN interface (`t0` only):** the static neighbor uses a free address in the `Vlan1000` subnet and the MAC of the PTF port of a `Vlan1000` member. Before the checks, the test sends one frame with this source MAC from that PTF port, so that the FDB learns it, as `tests/ecmp/test_fgnhg.py` does. A `02:xx` MAC that is not in the FDB does not carry routed traffic: the packets are dropped, or flooded on Mellanox and VPP (`tests/arp/test_unknown_mac.py`).
+
+The module restores the configuration with `config_reload` (`config_db` source) at teardown, as `common_setup_teardown` in `tests/arp/conftest.py` does.
+
+**`arp_update`:** `arp_update` in the `swss` container sends ARP and NS to every neighbor on a VLAN interface, PERMANENT entries included (sonic-buildimage `files/scripts/arp_update`). For the checks that the DUT sends no ARP or NS for a static address on a VLAN interface, the test stops `arp_update` (`docker exec swss supervisorctl stop arp_update`) and starts it again afterwards, as `tests/arp/test_unknown_mac.py` does. Routed ports and PortChannels do not need this.
 
 ## Setup Configuration
 
@@ -202,11 +213,13 @@ On T1, the neighbor VM is on the same DUT link as the PTF port. A static neighbo
 
 | Item | IPv4 | IPv6 |
 | ---- | ---- | ---- |
-| DUT address on `intf1` (T1, added by `intfs_for_test`) | `10.10.1.2/28` | `fc00:10:10:1::2/64` (added by the test) |
+| DUT address on `<intf1>` (added by `intfs_for_test` on `t1`, by the test on `t0`) | `10.10.1.2/28` | `fc00:10:10:1::2/64` (added by the test) |
 | Static neighbor 1 | `10.10.1.5`, MAC `02:11:22:33:44:05` | `fc00:10:10:1::5`, MAC `02:11:22:33:66:05` |
 | Static neighbor 2 | `10.10.1.6`, MAC `02:11:22:33:44:06` | `fc00:10:10:1::6`, MAC `02:11:22:33:66:06` |
+| Additional DUT address on `<pc1>` (added by the test) | `10.10.2.1/28` | `fc00:10:10:2::1/64` |
+| Static neighbor on `<pc1>` | `10.10.2.5`, MAC `02:11:22:33:45:05` | `fc00:10:10:2::5`, MAC `02:11:22:33:67:05` |
 | Static route via neighbor 1 (TC-5.2) | `192.168.250.0/24` | `fc00:250::/64` |
-| On T0, the free VLAN host address | The first unused address in the `Vlan1000` subnet | The first unused address in the `Vlan1000` IPv6 subnet |
+| On T0, the VLAN static neighbor | The first unused address in the `Vlan1000` subnet, with the MAC of a PTF port in `Vlan1000` | The first unused address in the `Vlan1000` IPv6 subnet, with the same MAC |
 
 ### Sample configuration
 
@@ -284,14 +297,14 @@ The standard checks used below are:
 
 - **Parametrize:** `intf_type` takes these values:
   - `routed_port`
-  - `portchannel`
-  - `vlan_interface`, with a static neighbor in the VLAN subnet
+  - `portchannel`, with the static neighbor `10.10.2.5` on `<pc1>`
+  - `vlan_interface` (`t0` only), with a static neighbor in the VLAN subnet whose MAC is the MAC of a PTF port in `Vlan1000` (see [Testbed](#testbed))
   - `vrf_routed_port`, a routed port bound to a non-default VRF
-- **Steps:** Run TC-1.1 on an interface of each type.
+- **Steps:** Run TC-1.1 on an interface of each type. For `vlan_interface`, first send one frame from the PTF port with its MAC as the source, so that the FDB learns the MAC.
 - **Expected:**
   - The checks in TC-1.1 pass.
   - For `vrf_routed_port`, the kernel entry is on the port in the VRF, and the RIF of the ASIC entry belongs to the VRF's virtual router.
-  - For `vlan_interface`, the ASIC entry is on the VLAN RIF.
+  - For `vlan_interface`, the ASIC entry is on the VLAN RIF, and the FDB has the neighbor MAC on the member port.
 
 #### TC-1.3 Configuration methods
 
@@ -336,13 +349,17 @@ This test checks that `nbrmgrd` handles data that did not go through YANG valida
 
 #### TC-1.6 Entry configured before the interface is ready
 
+`STATE_DB INTERFACE_TABLE|<intf1>` exists while CONFIG_DB `INTERFACE|<intf1>` exists (`cfgmgr/intfmgr.cpp`). `config interface ip remove` deletes `INTERFACE|<intf1>` only after the last IPv4 and IPv6 address is removed, and only if the port is not bound to a VRF and IPv6 link-local mode is not enabled (sonic-utilities `config/main.py`). So this test removes every address of `<intf1>`. On `t1` these include the /31 and /126 BGP addresses, so the BGP session on `<intf1>` is down during the test. The `vrf_routed_port` type is not used.
+
 - **Steps:**
-  1. Add the static neighbor for `10.10.1.5` on `<intf1>` while `<intf1>` has no IP address.
-  2. Wait 10 seconds and check the kernel.
-  3. Add the IP address `10.10.1.2/28` to `<intf1>`.
+  1. Record all IPv4 and IPv6 addresses of `<intf1>`, and remove them all. Check that `STATE_DB INTERFACE_TABLE|<intf1>` no longer exists.
+  2. Add the static neighbor for `10.10.1.5` on `<intf1>`.
+  3. Wait 10 seconds and check the kernel.
+  4. Add the IP address `10.10.1.2/28` to `<intf1>`.
+  5. Add back the other addresses recorded in step 1.
 - **Expected:**
-  - After step 2, there is no kernel entry. This is because `STATE_DB INTERFACE_TABLE|<intf1>` does not exist.
-  - After step 3:
+  - After step 3, there is no kernel entry. This is because `STATE_DB INTERFACE_TABLE|<intf1>` does not exist.
+  - After step 4:
     - The kernel check and the DB check pass within 5 seconds.
     - `nbrmgrd` logs `Neigh entry added`.
 
@@ -359,6 +376,24 @@ A `NEIGH` entry without the `neigh` field asks the kernel to resolve the address
     - The kernel entry is `REACHABLE` or `STALE` (not `PERMANENT`) with MAC `02:11:22:33:44:08`.
     - The DB check passes with the learned MAC.
   - Without the responder, the kernel entry becomes `INCOMPLETE` and then `FAILED`, and there is no `APPL_DB` or ASIC entry.
+
+#### TC-1.8 Invalid IP address in a key written directly to CONFIG_DB
+
+This test runs last in the module, because with the current behavior (N4) it restarts `swss`.
+
+- **Steps:**
+  1. Add a valid static neighbor `10.10.1.5` on `<intf1>`.
+  2. `sonic-db-cli CONFIG_DB HSET 'NEIGH|<intf1>|10.10.1.300' neigh 02:11:22:33:44:30 family IPv4`
+  3. Wait 30 seconds.
+  4. Delete the key from step 2, and run `config reload -y` with the saved configuration.
+- **Expected (target behavior):**
+  - After step 3:
+    - `nbrmgrd` logs an error that names the key, and drops the entry.
+    - `nbrmgrd` keeps running, and the `swss` container does not restart.
+    - The entry for `10.10.1.5` is not changed.
+- **Current behavior (N4):**
+  - `nbrmgrd` logs `Runtime error: Error converting 10.10.1.300 to IP address` and exits, and the `swss` container restarts. It exits again after each restart while the key is in CONFIG_DB.
+  - The automation marks this test case as an expected failure (`xfail`) with this reason, and step 4 restores the DUT.
 
 ### 2. Modification and Coexistence with Dynamic Entries
 
@@ -434,14 +469,16 @@ A `NEIGH` entry without the `neigh` field asks the kernel to resolve the address
 
 #### TC-3.2 Remove and add back the interface IP
 
+As in TC-1.6, the test removes every IPv4 and IPv6 address of `<intf1>`, including the BGP addresses on `t1`, so that `INTERFACE|<intf1>` and the RIF are removed. The static routes of TC-5.2 must not exist, because `config interface ip remove` refuses to remove the last address while a static route uses the interface.
+
 - **Steps:**
   1. Add the static neighbor `10.10.1.5` on `<intf1>`.
-  2. Remove `10.10.1.2/28` from `<intf1>`.
-  3. Add `10.10.1.2/28` back.
+  2. Record all IPv4 and IPv6 addresses of `<intf1>`, and remove them all.
+  3. Add all the addresses back.
 - **Expected:**
   - After step 2:
     - The removed check passes.
-    - The RIF of `<intf1>` is removed from the ASIC.
+    - `STATE_DB INTERFACE_TABLE|<intf1>` no longer exists, and the RIF of `<intf1>` is removed from the ASIC.
     - orchagent logs no errors and no pending RIF removal.
   - After step 3, the static neighbor is reinstalled from CONFIG_DB within 5 seconds (target behavior).
 - **Current behavior (N3):** Step 3 does not reinstall the entry. It is reinstalled when the `NEIGH` key is written again.
@@ -450,19 +487,21 @@ A `NEIGH` entry without the `neigh` field asks the kernel to resolve the address
 
 #### TC-4.1 Admin shutdown and startup
 
-- **Parametrize:** `intf_type` takes `routed_port`, `portchannel`, and `vlan_interface`. For `vlan_interface`, the event is `config interface shutdown` on the VLAN member port, followed by a shutdown of the VLAN interface itself.
+- **Parametrize:** `intf_type` takes `routed_port`, `portchannel`, and `vlan_interface`. For `routed_port` and `portchannel`, the event is `config interface shutdown <intf>` and `config interface startup <intf>`. For `vlan_interface`, a member port shutdown does not take `Vlan1000` down while other members are up, so the event is `admin_status` `down` and then `up` in `VLAN|Vlan1000`, applied with `config apply-patch` (`"op": "add"` on `/VLAN/Vlan1000/admin_status`). `vlanmgrd` applies it with `ip link set Vlan1000 down` or `up` (`cfgmgr/vlanmgr.cpp`).
 - **Steps:**
   1. Add the static neighbors in TC-1.1 on the interface.
-  2. Run `config interface shutdown <intf>`.
-  3. Run `config interface startup <intf>` and wait for oper up.
+  2. Shut down the interface.
+  3. Start the interface and wait for oper up.
 - **Expected:**
-  - After step 2, the ASIC next hop for the neighbor is marked down, and traffic to the neighbor is dropped.
+  - After step 2:
+    - The kernel flushes the entries. `neighsyncd` deletes the `APPL_DB` entries, and `NeighOrch` removes the neighbor and next-hop objects from `ASIC_DB`.
+    - Traffic to the neighbor is dropped.
   - After step 3 (target behavior):
     - The kernel check and the DB check pass within 10 seconds.
     - Traffic to the neighbor uses the static MAC.
 - **Current behavior (N2):**
-  - The kernel flushes the entries in step 2, and they are not reinstalled in step 3.
-  - sonic-swss PR #4953 proposes to reinstall them.
+  - Step 3 does not reinstall the entries.
+  - [sonic-swss#4953](https://github.com/sonic-net/sonic-swss/pull/4953) reinstalls them when the link comes up.
   - The automation marks the step 3 check as `xfail` with this reason.
 
 #### TC-4.2 Carrier loss without admin shutdown
@@ -483,7 +522,7 @@ On carrier loss the kernel calls `neigh_carrier_down()`, which flushes dynamic e
 #### TC-4.3 PortChannel member and PortChannel events
 
 - **Steps:**
-  1. Add the static neighbors on a PortChannel with at least two members.
+  1. Add the static neighbors `10.10.2.5` and `fc00:10:10:2::5` on `<pc1>`, which has at least two members. Skip on topologies without such a PortChannel.
   2. Shut down one member, then bring it back up.
   3. Shut down all members, then bring them back up.
   4. Run `config interface shutdown` on the PortChannel, then `startup`.
@@ -571,13 +610,14 @@ This is the main operational use case: the next hop of a route does not answer A
 
 - **Steps:**
   1. Add the static neighbors in TC-1.1, add the static routes in TC-5.2, and run `config save -y`.
-  2. Start continuous traffic to `10.10.1.5` and `192.168.250.1`.
-  3. Run `warm-reboot`.
+  2. Record the `ASIC_DB` `SAI_OBJECT_TYPE_NEIGHBOR_ENTRY` keys and `SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS` of the static addresses.
+  3. Start continuous traffic to `10.10.1.5` and `192.168.250.1`.
+  4. Run `warm-reboot`.
 - **Expected:**
-  - During the reboot, the loss of traffic to the static neighbor and the static route is within the same limit as for dynamic neighbors in `tests/arp/test_wr_arp.py`.
+  - During the reboot, the longest loss of traffic to the static neighbor and to the static route is less than the data plane downtime limit of the advanced-reboot warm-reboot test: `reboot_limit_in_seconds` in `ansible/roles/test/files/ptftests/py3/advanced-reboot.py`, set by `--reboot_limit` in `tests/common/fixtures/advanced_reboot.py` (default 30 seconds).
   - `nbrmgrd` processes the `NEIGH` table only after `STATE_DB NEIGH_RESTORE_TABLE|Flags restored` is `true`, or after the 120-second timeout.
-  - `sairedis.rec` after the reboot has no remove and create of the static neighbor entries.
-  - After the reboot, the kernel check and the DB check pass, and the entries are still `PERMANENT`.
+  - In `sairedis.rec`, the lines after `a|APPLY_VIEW` have no remove (`r|`) or create (`c|`) of the static neighbor entries. The lines before it are not checked: orchagent writes every object again between `INIT_VIEW` and `APPLY_VIEW`, so they have a `c|SAI_OBJECT_TYPE_NEIGHBOR_ENTRY` line for every neighbor (`tests/common/platform/reboot_timing_constants.py` uses this line for reboot timing).
+  - After the reboot, the `ASIC_DB` keys and MACs are the same as in step 2, the kernel check and the DB check pass, and the entries are still `PERMANENT`.
 
 ### 7. Resources and Scale
 
@@ -644,7 +684,7 @@ This is the main operational use case: the next hop of a route does not answer A
 | R1 | A `NEIGH` entry with a MAC is programmed as a PERMANENT kernel entry, in `APPL_DB`, and in the ASIC. | TC-1.1, TC-1.3 |
 | R2 | IPv4 and IPv6 are both supported. | TC-1.1 and all other test cases |
 | R3 | Static neighbors work on routed ports, PortChannels, VLAN interfaces, and VRF interfaces. | TC-1.2 |
-| R4 | Invalid entries are rejected by YANG through GCU, and handled without disruption when written directly. | TC-1.4, TC-1.5 |
+| R4 | Invalid entries are rejected by YANG through GCU, and handled without disruption when written directly. | TC-1.4, TC-1.5, TC-1.8 |
 | R5 | An entry for an interface that is not ready is installed when the interface is ready. | TC-1.6 |
 | R6 | An entry without a MAC triggers address resolution. | TC-1.7 |
 | R7 | A MAC change is applied in place without removing the neighbor or next hop. | TC-2.1, TC-5.3 |
@@ -662,7 +702,7 @@ This is the main operational use case: the next hop of a route does not answer A
 
 | Test case | t0 | t1 / t1-lag | t0-backend / t1-backend | t2 (VoQ) | Multi-ASIC | KVM |
 | --------- | -- | ----------- | ----------------------- | -------- | ---------- | --- |
-| TC-1.1 to TC-1.7 | Y | Y | Y (see Q2) | Y | Y | Y |
+| TC-1.1 to TC-1.8 | Y | Y | Y (see Q2) | Y | Y | Y |
 | TC-2.1, TC-2.2 | Y | Y | Y | Y | Y | Y |
 | TC-2.3, TC-2.4 | Y | Y | Y | Y | Y | N |
 | TC-3.1, TC-3.2 | Y | Y | Y | Y | Y | Y |
@@ -676,18 +716,23 @@ This is the main operational use case: the next hop of a route does not answer A
 | TC-8.1 | N | N | N | N | Y | N |
 | TC-8.2 | N | N | N | Y | N | N |
 
+The `portchannel` cases (TC-1.2, TC-4.1, TC-4.3) need `<pc1>`, so they are skipped on `t1` without LAGs. The `vlan_interface` cases run only on `t0`.
+
 ## Automation Notes
 
 - **Location:** A new module, `tests/arp/test_static_neighbor.py`, using the existing `tests/arp/conftest.py` fixtures:
-  - `intfs_for_test` for two PTF-facing ports with addresses (on T1, it removes them from their PortChannels and adds `10.10.1.2/28` and `10.10.1.20/28`)
+  - `intfs_for_test` for two PTF-facing ports. On `t1` and `t1-lag` it adds `10.10.1.2/28` and `10.10.1.20/28` (and on `t1-lag` removes the ports from their PortChannels). On `t0` it adds no address, so a module fixture removes the two ports from `Vlan1000` and adds the addresses.
   - `config_facts`
   - `set_polling_interval` for CRM
+- **Module setup and teardown:** Setup backs up `/etc/sonic/config_db.json`, makes the `t0` routed ports, adds the IPv6 addresses and the `<pc1>` addresses. Teardown restores the backup and runs `config_reload` (`config_db` source), as `common_setup_teardown` does. The backup is needed because TC-6.2 to TC-6.4 run `config save -y`.
+- **Order:** TC-1.8 runs last, because with N4 it restarts `swss`.
+- **`arp_update`:** A fixture stops `arp_update` for the "no ARP or NS" checks on a VLAN interface and starts it again afterwards, as `dut_disable_arp_update` in `tests/arp/test_unknown_mac.py` does.
 - **Reboot tests:** TC-6.3 and TC-6.4 can be added to the existing reboot and warm-reboot test infrastructure, as a static-neighbor check before and after the reboot, instead of rebooting in the new module.
 - **Configuration helper:** One helper adds entries with `config apply-patch` and checks the result. The helper used by the negative tests writes with `sonic-db-cli` and always deletes its entries in a `finally` block, because one invalid `NEIGH` entry makes every later `config apply-patch` fail. This was seen during pre-validation.
 - **Cleanup:** Because of N1, cleanup deletes the CONFIG_DB key and then runs `ip neigh del <ip> dev <port>` for each test address. The cleanup then checks the removed check in all layers. Kernel deletion is safe because `neighsyncd` removes the `APPL_DB` entry and orchagent removes the ASIC entry.
-- **Version handling:** The `xfail` marks for N1 and N2 use `conditional_mark` with the image version or a feature check, so that they can be removed for images that include the fix.
+- **Version handling:** The `xfail` marks for N1 to N4 use `conditional_mark` with the image version or a feature check, so that they can be removed for images that include the fix.
 - **No PTF responder** unless a test needs it (TC-1.7). The PTF must not answer ARP or ND for static addresses in TC-5.2, so the test checks that the `arp_responder` service is stopped on the PTF.
-- **Loganalyzer:** Expected ERR messages in TC-1.5 (`Invalid Mac addr`) are added to the ignore list for that test only.
+- **Loganalyzer:** Expected ERR messages are added to the ignore list for their test only: `Invalid Mac addr` in TC-1.5, and in TC-1.8 the `nbrmgrd` `Runtime error` and the messages of the `swss` restart.
 - **Pre-validation:** The following were checked on a Broadcom-based DUT running 202511, using a link-down port:
   - TC-1.1, TC-1.2 (routed port, PortChannel, VLAN), TC-1.4, TC-1.5, TC-1.6, TC-2.1, and TC-2.2 (with a simulated dynamic entry)
   - TC-2.4 (`sonic-clear arp` step), TC-3.1 (current behavior), TC-3.2 (step 2, and step 3 current behavior)
@@ -712,6 +757,7 @@ This is the main operational use case: the next hop of a route does not answer A
 - [neighorch.cpp](https://github.com/sonic-net/sonic-swss/blob/master/orchagent/neighorch.cpp)
 - [sonic-swss tests/test_neighbor.py](https://github.com/sonic-net/sonic-swss/blob/master/tests/test_neighbor.py)
 - [sonic-swss PR #4953: Re-install CONFIG_DB static neighbors flushed by the kernel on link down or MAC change](https://github.com/sonic-net/sonic-swss/pull/4953)
+- [sonic-swss issue #5238: A NEIGH key with an invalid IP address makes nbrmgrd exit](https://github.com/sonic-net/sonic-swss/issues/5238)
 - [sonic-mgmt tests/arp](https://github.com/sonic-net/sonic-mgmt/tree/master/tests/arp)
 - [Distributed VoQ Architecture test plan](https://github.com/sonic-net/sonic-mgmt/blob/master/docs/testplan/Distributed-VoQ-Arch-test-plan.md)
 - [Generic Config Updater HLD](https://github.com/sonic-net/SONiC/blob/master/doc/config-generic-update-rollback/Json_Patch_Ordering_using_YANG_Models_Design.md)
