@@ -37,6 +37,46 @@ import time
 from datetime import datetime, timezone
 
 
+class CapacityProbe:
+    def __init__(self, resource_status=-4, retry_limit=10):
+        self.resource_status = resource_status
+        self.retry_limit = retry_limit
+        self.attempted_count = 0
+        self.successful_count = 0
+        self.resource_failure_count = 0
+        self.error_count = 0
+        self.consecutive_resource_failures = 0
+        self.exhausted = False
+
+    def observe(self, status):
+        self.attempted_count += 1
+        if status == 0:
+            self.successful_count += 1
+            self.consecutive_resource_failures = 0
+        elif status == self.resource_status:
+            self.resource_failure_count += 1
+            self.consecutive_resource_failures += 1
+        else:
+            self.error_count += 1
+            self.consecutive_resource_failures = 0
+        if self.consecutive_resource_failures >= self.retry_limit:
+            self.exhausted = True
+        return self.exhausted
+
+    def details(self):
+        return {
+            'attempted_count': self.attempted_count,
+            'completed_count': self.successful_count,
+            'successful_count': self.successful_count,
+            'resource_failure_count': self.resource_failure_count,
+            'error_count': self.error_count,
+            'consecutive_resource_failures': self.consecutive_resource_failures,
+            'resource_failure_limit': self.retry_limit,
+            'stop_reason': 'resource_exhausted' if self.exhausted else 'workload_limit',
+        }
+
+
+
 class Measurement:
     """Lightweight data carrier for one record_spec() call.
 

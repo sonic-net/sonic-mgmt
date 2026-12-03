@@ -61126,6 +61126,14 @@
     "metric_type": "throughput",
     "display_name": "ECMP route throughput"
   },
+  "fdb_scale": {
+    "description": "FDB flush throughput",
+    "direction": "higher_better",
+    "operations": ["flush"],
+    "unit": "entries/s",
+    "metric_type": "throughput",
+    "display_name": "FDB flush throughput"
+  },
   "fdb_entry": {
     "description": "Max FDB entries supported",
     "direction": "higher_better",
@@ -61357,6 +61365,30 @@
     "unit": "routes/s",
     "metric_type": "throughput",
     "display_name": "Route flap throughput"
+  },
+  "vlan": {
+    "description": "VLANs successfully created during capacity probing",
+    "direction": "higher_better",
+    "operations": [],
+    "unit": "vlans",
+    "metric_type": "scale",
+    "display_name": "VLAN scale"
+  },
+  "vlan_member": {
+    "description": "VLAN members successfully created during capacity probing",
+    "direction": "higher_better",
+    "operations": [],
+    "unit": "members",
+    "metric_type": "scale",
+    "display_name": "VLAN member scale"
+  },
+  "router_interface": {
+    "description": "Router interfaces successfully created during capacity probing",
+    "direction": "higher_better",
+    "operations": [],
+    "unit": "interfaces",
+    "metric_type": "scale",
+    "display_name": "Router interface scale"
   },
   "vlan_member_scale": {
     "description": "VLAN member create/remove throughput",

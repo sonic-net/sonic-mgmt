@@ -44,8 +44,8 @@ class SaiHelperScaleNeighbor(SaiHelperScaleL3):
     """
     
     # Neighbor IP address range configuration - for neighbor table entries
-    NEIGHBOR_IPV4_START = "10.1.1.1"  # Neighbor IPv4 start: 10.1.1.1
-    NEIGHBOR_IPV4_NETWORK = "10.1.0.0/16"  # Neighbor IPv4 network segment
+    NEIGHBOR_IPV4_START = "10.16.1.1"  # Neighbor IPv4 start: 10.16.1.1
+    NEIGHBOR_IPV4_NETWORK = "10.16.0.0/16"  # Neighbor IPv4 network segment
     
     NEIGHBOR_IPV6_START = "2001:db8:1::1"  # Neighbor IPv6 start: 2001:db8:1::1
     NEIGHBOR_IPV6_NETWORK = "2001:db8:1::/64"  # Neighbor IPv6 network segment
@@ -89,11 +89,6 @@ class SaiHelperScaleNeighbor(SaiHelperScaleL3):
         Setup test environment with router interfaces and VLANs.
         Creates PORT and VLAN type RIFs for neighbor testing.
         """
-        super(SaiHelperScaleNeighbor, self).setUp()
-
-        # Skip syslog verify for this test
-        self.skip_syslog_verify = True
-
         # Initialize lists for proper cleanup
         self.port_rif_list = []
         self.vlan_rif_list = []
@@ -101,11 +96,17 @@ class SaiHelperScaleNeighbor(SaiHelperScaleL3):
         self.created_bridge_ports = []
         self.created_vlan_members = []
         self.created_rifs = []
+        self._created_neighbors = {}
+        self.neighbor_error_count = 0
+        self.neighbor_remove_error_count = 0
+        super(SaiHelperScaleNeighbor, self).setUp()
+        self.skip_syslog_verify = True
 
         # 1. Create RIF VLANs (VLAN IDs 1000-2999)
         self.rif_vlan_list = []
         for i in range(1000, 3000):
             vlan_id = sai_thrift_create_vlan(self.client, vlan_id=i)
+            self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
             if vlan_id == SAI_NULL_OBJECT_ID:
                 raise Exception(f"Failed to create VLAN {i}")
             self.rif_vlan_list.append(vlan_id)
@@ -124,6 +125,7 @@ class SaiHelperScaleNeighbor(SaiHelperScaleL3):
                     port_id=port_oid,
                     type=SAI_BRIDGE_PORT_TYPE_PORT,
                     admin_state=True)
+                self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
                 if port_bp == SAI_NULL_OBJECT_ID:
                     raise Exception(
                         f"Failed to create bridge port {i} "
@@ -145,6 +147,7 @@ class SaiHelperScaleNeighbor(SaiHelperScaleL3):
                     vlan_id=vlan,
                     bridge_port_id=bp,
                     vlan_tagging_mode=SAI_VLAN_TAGGING_MODE_TAGGED)
+                self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
                 if member == SAI_NULL_OBJECT_ID:
                     raise Exception("Failed to create VLAN member")
                 self.rif_vlan_member_list.append(member)
@@ -159,6 +162,8 @@ class SaiHelperScaleNeighbor(SaiHelperScaleL3):
                 type=SAI_ROUTER_INTERFACE_TYPE_PORT,
                 virtual_router_id=self.default_vrf,
                 port_id=self.port_list[port_idx])
+            self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
+            self.assertNotEqual(rif, SAI_NULL_OBJECT_ID)
             self.port_rif_list.append(rif)
             self.rif_list.append(rif)
             self.created_rifs.append(rif)
@@ -171,6 +176,8 @@ class SaiHelperScaleNeighbor(SaiHelperScaleL3):
                 type=SAI_ROUTER_INTERFACE_TYPE_VLAN,
                 virtual_router_id=self.default_vrf,
                 vlan_id=vlan_oid)
+            self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
+            self.assertNotEqual(rif, SAI_NULL_OBJECT_ID)
             self.vlan_rif_list.append(rif)
             self.rif_list.append(rif)
             self.created_rifs.append(rif)
@@ -182,51 +189,35 @@ class SaiHelperScaleNeighbor(SaiHelperScaleL3):
         Removes VLAN members, bridge ports, router interfaces, and VLANs.
         """
         print("Cleaning up test environment...")
-        
-        # Clean up in reverse order of creation
+        cleanup_errors = []
+        for key, entry in list(self._created_neighbors.items()):
+            try:
+                status = sai_thrift_remove_neighbor_entry(self.client, entry)
+                self.assertEqual(status, SAI_STATUS_SUCCESS)
+                del self._created_neighbors[key]
+            except Exception as e:
+                cleanup_errors.append(f"neighbor {key}: {e}")
+        for objects, remove in (
+                (self.created_rifs, sai_thrift_remove_router_interface),
+                (self.created_vlan_members, sai_thrift_remove_vlan_member),
+                (self.created_bridge_ports, sai_thrift_remove_bridge_port),
+                (self.created_vlans, sai_thrift_remove_vlan)):
+            for oid in list(reversed(objects)):
+                try:
+                    status = remove(self.client, oid)
+                    self.assertEqual(status, SAI_STATUS_SUCCESS)
+                    objects.remove(oid)
+                    if remove == sai_thrift_remove_router_interface and oid in self.rif_list:
+                        self.rif_list.remove(oid)
+                except Exception as e:
+                    cleanup_errors.append(f"{remove.__name__} {oid}: {e}")
+        for error in cleanup_errors:
+            print(f"Cleanup failed: {error}")
         try:
-            # Remove VLAN members
-            for member in self.created_vlan_members:
-                try:
-                    sai_thrift_remove_vlan_member(self.client, member)
-                except Exception as e:
-                    print(f"Warning: Failed to remove VLAN member {member}: {e}")
-            self.rif_vlan_member_list = []
-            self.created_vlan_members = []
-            
-            # Remove bridge ports
-            for bp in self.created_bridge_ports:
-                try:
-                    sai_thrift_remove_bridge_port(self.client, bp)
-                except Exception as e:
-                    print(f"Warning: Failed to remove bridge port {bp}: {e}")
-            self.rif_port_bp_list = []
-            self.created_bridge_ports = []
-            
-            # Remove router interfaces (PORT and VLAN types)
-            for rif in self.created_rifs:
-                try:
-                    sai_thrift_remove_router_interface(self.client, rif)
-                except Exception as e:
-                    print(f"Warning: Failed to remove router interface {rif}: {e}")
-            self.rif_list = []
-            self.port_rif_list = []
-            self.vlan_rif_list = []
-            self.created_rifs = []
-            
-            # Remove VLANs (RIF VLANs)
-            for vlan in self.created_vlans:
-                try:
-                    sai_thrift_remove_vlan(self.client, vlan)
-                except Exception as e:
-                    print(f"Warning: Failed to remove VLAN {vlan}: {e}")
-            self.rif_vlan_list = []
-            self.created_vlans = []
-            
-        except Exception as e:
-            print(f"Error during cleanup: {e}")
-        
-        super(SaiHelperScaleNeighbor, self).tearDown()
+            super(SaiHelperScaleNeighbor, self).tearDown()
+        finally:
+            self.assertEqual(len(cleanup_errors), 0,
+                             f"Neighbor environment cleanup failed: {cleanup_errors[:5]}")
 
 
     def _generate_neighbor_ips_ipv4(self, count):
@@ -237,14 +228,14 @@ class SaiHelperScaleNeighbor(SaiHelperScaleL3):
             count: Number of neighbor IPs to generate
             
         Returns:
-            list: IPv4 neighbor IP address list, format as "10.1.x.y"
-                 Example: 10.1.1.1, 10.1.1.2, 10.1.1.3, ..., 10.1.2.1, ...
+            list: IPv4 neighbor IP address list, format as "10.16.x.y"
+                 Example: 10.16.1.1, 10.16.1.2, 10.16.1.3, ..., 10.16.2.1, ...
         """
         start_ip = ipaddress.IPv4Address(self.NEIGHBOR_IPV4_START)
         ips = []
         
         for i in range(count):
-            # Generate format: 10.1.x.y, where x and y increment
+            # Generate format: 10.16.x.y, where x and y increment
             current_ip = start_ip + i
             ips.append(str(current_ip))
             
@@ -312,54 +303,60 @@ class SaiHelperScaleNeighbor(SaiHelperScaleL3):
             - Uses SAI_PACKET_ACTION_FORWARD for all entries
             - Reports first 5 failures for debugging
         """
-        total_count = len(neighbor_entries)
-        if total_count == 0:
-            return 0, True, 0.0
-
+        probe = CapacityProbe()
         sai_create_time = 0.0
-        success_count = 0
         failed_entries = []
-
+        successful_entries = []
+        exhausted = False
         for i in range(0, len(neighbor_entries), bulk_size):
-            batch = neighbor_entries[i:i+bulk_size]
+            batch = neighbor_entries[i:i + bulk_size]
             for ip, info in batch:
+                t0 = time.perf_counter()
                 try:
-                    ip_addr = sai_ipaddress(ip)
                     neighbor_entry = sai_thrift_neighbor_entry_t(
-                        rif_id=info["rif"],
-                        ip_address=ip_addr
-                    )
-                    t0 = time.perf_counter()
+                        switch_id=self.switch_id, rif_id=info["rif"],
+                        ip_address=sai_ipaddress(ip))
                     status = sai_thrift_create_neighbor_entry(
-                        self.client,
-                        neighbor_entry,
+                        self.client, neighbor_entry,
                         dst_mac_address=info["mac"],
-                        packet_action=SAI_PACKET_ACTION_FORWARD
-                    )
-                    sai_create_time += time.perf_counter() - t0
+                        packet_action=SAI_PACKET_ACTION_FORWARD)
                     if status == SAI_STATUS_SUCCESS:
-                        success_count += 1
+                        self._created_neighbors[(info["rif"], ip)] = neighbor_entry
+                        successful_entries.append((ip, info))
                     else:
-                        failed_entries.append({'ip': ip, 'status': status})
+                        failed_entries.append({'ip': ip, 'rif': info["rif"], 'status': status})
                 except Exception as e:
-                    failed_entries.append({'ip': ip, 'error': str(e)})
+                    status = SAI_STATUS_FAILURE
+                    failed_entries.append({'ip': ip, 'rif': info["rif"], 'error': str(e)})
+                sai_create_time += time.perf_counter() - t0
+                exhausted = probe.observe(status)
+                if exhausted:
+                    break
+            if exhausted:
+                break
 
+        success_count = probe.successful_count
         create_perf = success_count / sai_create_time if sai_create_time > 0 else 0.0
-        if sai_create_time > 0:
-            print(f"   [BULK ADD] Result: {success_count} neighbors created, time: {sai_create_time:.3f}s")
-            print(f"   Performance: {create_perf:.0f} neighbors/s")
-
-        neighbor_create_pass = True
-        if failed_entries:
-            neighbor_create_pass = False
-            ipv4_cnt = sum(1 for f in failed_entries if '.' in f.get('ip', ''))
-            ipv6_cnt = sum(1 for f in failed_entries if ':' in f.get('ip', ''))
-            print(f"Warning: fail {len(failed_entries)}: ipv4 {ipv4_cnt}, ipv6 {ipv6_cnt}")
-            for failed in failed_entries[:5]:
-                print(f"   Failed: {failed}")
-
+        self.neighbor_error_count += probe.error_count
+        details = dict(probe.details(), scenario=self._scenario,
+                       failures=failed_entries, bulk_size=bulk_size)
+        print(f"   [BULK ADD] {probe.details()}, performance: {create_perf:.2f} neighbors/s")
+        for failed in failed_entries[:5]:
+            print(f"   Failed: {failed}")
+        self.record_spec("neighbor_scale", "create", count=success_count,
+                         actual_value=round(create_perf, 2),
+                         result="ERROR" if probe.error_count else None,
+                         duration=round(sai_create_time, 3), extra=details)
+        for version, spec_name in ((4, "ipv4_neighbor"), (6, "ipv6_neighbor")):
+            if ip_version != 'auto' and ip_version != version:
+                continue
+            count = sum(1 for ip, _ in successful_entries
+                        if ipaddress.ip_address(ip).version == version)
+            self.record_spec(spec_name, "", count=count, actual_value=count,
+                             result="ERROR" if probe.error_count else None,
+                             extra=details)
         print(f"Successfully created {success_count} neighbor entries")
-        return success_count, neighbor_create_pass, create_perf
+        return success_count, probe.error_count == 0, create_perf
 
     def _del_neighbors_bulk(self, neighbor_entries, bulk_size, ip_version='auto'):
         """
@@ -379,45 +376,39 @@ class SaiHelperScaleNeighbor(SaiHelperScaleL3):
         Note:
             - Reports first 5 failures for debugging
         """
-        total_count = len(neighbor_entries)
-        if total_count == 0:
-            return 0, 0.0
-
+        owned_entries = [(ip, info) for ip, info in neighbor_entries
+                         if (info["rif"], ip) in self._created_neighbors]
         sai_remove_time = 0.0
         success_count = 0
         failed_entries = []
-
-        for i in range(0, len(neighbor_entries), bulk_size):
-            batch = neighbor_entries[i:i+bulk_size]
-            for ip, info in batch:
+        for i in range(0, len(owned_entries), bulk_size):
+            for ip, info in owned_entries[i:i + bulk_size]:
+                key = (info["rif"], ip)
+                t0 = time.perf_counter()
                 try:
-                    if ip_version == 6 or (ip_version == 'auto' and ':' in ip):
-                        ip_addr = sai_ipaddress(ip)
+                    status = sai_thrift_remove_neighbor_entry(
+                        self.client, self._created_neighbors[key])
+                    if status == SAI_STATUS_SUCCESS:
+                        success_count += 1
+                        del self._created_neighbors[key]
                     else:
-                        ip_addr = sai_ipaddress(ip)
-                    neighbor_entry = sai_thrift_neighbor_entry_t(
-                        switch_id=self.switch_id,
-                        rif_id=info["rif"],
-                        ip_address=ip_addr
-                    )
-                    t0 = time.perf_counter()
-                    self.client.sai_thrift_remove_neighbor_entry(neighbor_entry)
-                    sai_remove_time += time.perf_counter() - t0
-                    success_count += 1
+                        failed_entries.append({'ip': ip, 'rif': info["rif"], 'status': status})
                 except Exception as e:
-                    failed_entries.append({'ip': ip, 'error': str(e)})
+                    failed_entries.append({'ip': ip, 'rif': info["rif"], 'error': str(e)})
+                sai_remove_time += time.perf_counter() - t0
 
         remove_perf = success_count / sai_remove_time if sai_remove_time > 0 else 0.0
-        if sai_remove_time > 0:
-            print(f"   [BULK DEL] Result: {success_count} neighbors deleted, time: {sai_remove_time:.3f}s")
-            print(f"   Performance: {remove_perf:.0f} neighbors/s")
-
-        if failed_entries:
-            print(f"Warning: {len(failed_entries)} neighbor entries failed to delete")
-            for failed in failed_entries[:5]:
-                print(f"   Failed: {failed}")
-
-        print(f"Successfully deleted {success_count} neighbor entries")
+        self.neighbor_remove_error_count += len(failed_entries)
+        self.record_spec("neighbor_scale", "remove", count=success_count,
+                         actual_value=round(remove_perf, 2),
+                         result="ERROR" if failed_entries else None,
+                         duration=round(sai_remove_time, 3),
+                         extra={"scenario": self._scenario, "total_count": len(owned_entries),
+                                "error_count": len(failed_entries), "failures": failed_entries})
+        for failed in failed_entries[:5]:
+            print(f"   Cleanup failed: {failed}")
+        print(f"Successfully deleted {success_count} neighbor entries, "
+              f"performance: {remove_perf:.2f} neighbors/s")
         return success_count, remove_perf
 
     def _verify_traffic(self, neighbor_dict, ip_list, ip_version=4):
@@ -597,14 +588,14 @@ class L3NeighborTableScaleIPv4Test(SaiHelperScaleNeighbor):
     
     Test Flow:
     1. Get available IPv4 neighbor entry capacity
-    2. Generate IPv4 neighbor IPs (10.1.1.1+) and MAC addresses (00:00:xx:xx:xx:xx)
+    2. Generate IPv4 neighbor IPs (10.16.1.1+) and MAC addresses (00:00:xx:xx:xx:xx)
     3. Create neighbor entries using bulk operations
     4. Verify resource usage and cleanup
     """
     def setUp(self):
         super().setUp()
-        self.bulk_sizes = [self.DEFAULT_BULK_SIZE]
         self.expected_perf = 1000
+        self.bulk_sizes = [self.DEFAULT_BULK_SIZE]
 
     def runTest(self):
         """
@@ -612,6 +603,8 @@ class L3NeighborTableScaleIPv4Test(SaiHelperScaleNeighbor):
         Creates neighbor entries up to available capacity, verifies traffic, and cleans up.
         """
         print("==== L3NeighborTableScaleIPv4Test Start ====")
+        self._spec_name = "neighbor_scale"
+        self._scenario = "ipv4"
 
         # Get available neighbor entries
         X = sai_thrift_get_switch_attribute(
@@ -619,7 +612,6 @@ class L3NeighborTableScaleIPv4Test(SaiHelperScaleNeighbor):
         print(f"Available IPv4 neighbor entry count: {X}")
         assert X > 0, "Failed to get available IPv4 neighbor entry count!"
 
-        self.record_spec("ipv4_neighbor", "", count=0, actual_value=X)
 
         # Use all available entries for testing
         neighbor_count = X
@@ -651,21 +643,19 @@ class L3NeighborTableScaleIPv4Test(SaiHelperScaleNeighbor):
 
             success_count, neighbor_create_pass, create_perf = self._add_neighbors_bulk(neighbor_entries, bulk_size, ip_version=4)
             print(f"Bulk add {success_count} neighbors completed, neighbor_create_pass: {neighbor_create_pass}")
-            self.record_spec("neighbor_scale", "create", count=success_count,
-                             actual_value=round(create_perf, 2))
 
             # Traffic verification
             #self._verify_traffic(neighbor_dict, ipv4_list, ip_version=4)
 
             del_count, remove_perf = self._del_neighbors_bulk(neighbor_entries, bulk_size, ip_version=4)
             print(f"Bulk del {del_count} neighbors completed")
-            self.record_spec("neighbor_scale", "remove", count=del_count,
-                             actual_value=round(remove_perf, 2))
 
             results = {'create': create_perf, 'remove': remove_perf}
             perf_pass = self.print_performance_results(
                 results, "IPv4 Neighbor Table Scale Performance Test Results")
 
+        self.assertEqual(self.neighbor_error_count, 0, "Neighbor probe encountered non-resource errors")
+        self.assertEqual(self.neighbor_remove_error_count, 0, "Neighbor cleanup failed")
         self.assertTrue(neighbor_create_pass and perf_pass, "IPv4 neighbor table scale test failed")
 
         # Resource verification
@@ -691,8 +681,8 @@ class L3NeighborTableScaleIPv6Test(SaiHelperScaleNeighbor):
     """
     def setUp(self):
         super().setUp()
-        self.bulk_sizes = [self.DEFAULT_BULK_SIZE]
         self.expected_perf = 1000
+        self.bulk_sizes = [self.DEFAULT_BULK_SIZE]
 
     def runTest(self):
         """
@@ -700,6 +690,8 @@ class L3NeighborTableScaleIPv6Test(SaiHelperScaleNeighbor):
         Creates neighbor entries up to available capacity, verifies traffic, and cleans up.
         """
         print("==== L3NeighborTableScaleIPv6Test Start ====")
+        self._spec_name = "neighbor_scale"
+        self._scenario = "ipv6"
 
         # Get available neighbor entries
         X = sai_thrift_get_switch_attribute(
@@ -707,7 +699,6 @@ class L3NeighborTableScaleIPv6Test(SaiHelperScaleNeighbor):
         print(f"Available IPv6 neighbor entry count: {X}")
         assert X > 0, "Failed to get available IPv6 neighbor entry count!"
 
-        self.record_spec("ipv6_neighbor", "", count=0, actual_value=X)
 
         # Use all available entries for testing
         neighbor_count = X
@@ -740,21 +731,19 @@ class L3NeighborTableScaleIPv6Test(SaiHelperScaleNeighbor):
 
             success_count, neighbor_create_pass, create_perf = self._add_neighbors_bulk(neighbor_entries, bulk_size, ip_version=6)
             print(f"Bulk add {success_count} neighbors completed, neighbor_create_pass: {neighbor_create_pass}")
-            self.record_spec("neighbor_scale", "create", count=success_count,
-                             actual_value=round(create_perf, 2))
 
             # Traffic verification
             #self._verify_traffic(neighbor_dict, ipv6_list, ip_version=6)
 
             del_count, remove_perf = self._del_neighbors_bulk(neighbor_entries, bulk_size, ip_version=6)
             print(f"Bulk del {del_count} neighbors completed")
-            self.record_spec("neighbor_scale", "remove", count=del_count,
-                             actual_value=round(remove_perf, 2))
 
             results = {'create': create_perf, 'remove': remove_perf}
             perf_pass = self.print_performance_results(
                 results, "IPv6 Neighbor Table Scale Performance Test Results")
 
+        self.assertEqual(self.neighbor_error_count, 0, "Neighbor probe encountered non-resource errors")
+        self.assertEqual(self.neighbor_remove_error_count, 0, "Neighbor cleanup failed")
         self.assertTrue(neighbor_create_pass and perf_pass, "IPv6 neighbor table scale test failed")
 
         # Resource verification
@@ -783,8 +772,8 @@ class L3NeighborTableScaleTest(SaiHelperScaleNeighbor):
     """
     def setUp(self):
         super().setUp()
-        self.bulk_sizes = [self.DEFAULT_BULK_SIZE]
         self.expected_perf = 1000
+        self.bulk_sizes = [self.DEFAULT_BULK_SIZE]
 
     def runTest(self):
         """
@@ -792,6 +781,8 @@ class L3NeighborTableScaleTest(SaiHelperScaleNeighbor):
         Creates both IPv4 and IPv6 neighbor entries, verifies traffic, and cleans up.
         """
         print("==== L3NeighborTableScaleTest Start ====")
+        self._spec_name = "neighbor_scale"
+        self._scenario = "mixed"
 
         # Get available neighbor entries
         X = sai_thrift_get_switch_attribute(
@@ -800,8 +791,6 @@ class L3NeighborTableScaleTest(SaiHelperScaleNeighbor):
             self.client, available_ipv6_neighbor_entry=True)['available_ipv6_neighbor_entry']
         print(f"Available IPv6 neighbor entry count: {Y}, Available IPv4 neighbor entry count: {X}")
 
-        self.record_spec("ipv4_neighbor", "", count=0, actual_value=X)
-        self.record_spec("ipv6_neighbor", "", count=0, actual_value=Y)
 
         # Generate reasonable numbers for mixed testing
         num_ipv4 = X//2
@@ -838,8 +827,6 @@ class L3NeighborTableScaleTest(SaiHelperScaleNeighbor):
 
             success_count, neighbor_create_pass, create_perf = self._add_neighbors_bulk(neighbor_entries, bulk_size, ip_version='auto')
             print(f"Bulk add {success_count} neighbors completed, neighbor_create_pass: {neighbor_create_pass}")
-            self.record_spec("neighbor_scale", "create", count=success_count,
-                             actual_value=round(create_perf, 2))
 
             # Traffic verification for both IPv4 and IPv6
             #self._verify_traffic(neighbor_dict, ipv4_list, ip_version=4)
@@ -847,13 +834,13 @@ class L3NeighborTableScaleTest(SaiHelperScaleNeighbor):
 
             del_count, remove_perf = self._del_neighbors_bulk(neighbor_entries, bulk_size, ip_version='auto')
             print(f"Bulk del {del_count} neighbors completed")
-            self.record_spec("neighbor_scale", "remove", count=del_count,
-                             actual_value=round(remove_perf, 2))
 
             results = {'create': create_perf, 'remove': remove_perf}
             perf_pass = self.print_performance_results(
                 results, "Mixed IPv4+IPv6 Neighbor Table Scale Performance Test Results")
 
+        self.assertEqual(self.neighbor_error_count, 0, "Neighbor probe encountered non-resource errors")
+        self.assertEqual(self.neighbor_remove_error_count, 0, "Neighbor cleanup failed")
         self.assertTrue(neighbor_create_pass and perf_pass, "Mixed IPv4+IPv6 neighbor table scale test failed")
 
         # Resource verification

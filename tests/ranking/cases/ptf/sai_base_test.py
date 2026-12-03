@@ -77,7 +77,7 @@ from config.port_configer import PortConfiger
 from config.config_db_loader import ConfigDBLoader
 from config.port_config_ini_loader import PortConfigInILoader
 
-from sai_test_result import TestResultCollector, SpecRegistry, Measurement
+from sai_test_result import CapacityProbe, TestResultCollector, SpecRegistry, Measurement
 
 # Performance cases omit attribute capture because they produce no capability evidence.
 PERF_MODULES = frozenset((

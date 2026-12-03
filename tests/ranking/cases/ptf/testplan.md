@@ -6,6 +6,19 @@ are P2. Functional/capability test cases are not shipped.
 
 The capability capture and reporting framework is retained independently.
 
+## Measurement behavior
+
+Capacity probes report successfully created objects. They stop at the planned
+workload limit or after ten consecutive `SAI_STATUS_INSUFFICIENT_RESOURCES`
+responses. Other SAI errors remain test failures. Fixed CRUD, route-flap,
+MTU checks, and cleanup still require their operations to succeed.
+
+Route fill-rate measurements retain the original planned workload as the
+denominator. The IPv6 ECMP probe uses a fixed random seed and varies flow
+fields to exercise the hash. Next-hop creation throughput accumulates the
+next-hop calls separately from neighbor creation; compare historical results
+only when the timing method matches.
+
 | Module | Cases | P0 | P2 |
 | --- | ---: | ---: | ---: |
 | `ext_sai_counter_stress_test` | 7 | 0 | 7 |

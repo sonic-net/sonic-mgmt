@@ -97,6 +97,11 @@ def execute(
                 'successful case did not publish a collector')
         else:
             collector = None
+        if status == 'passed' and collector and (
+                collector.get('overall_result') == 'FAIL' or any(
+                    spec.get('result') in ('FAIL', 'ERROR')
+                    for spec in collector['spec_results'])):
+            status = 'failed'
         merged = _merged_result(case, status, terminal, duration, collector)
         published = artifact_collection.publish(staging, case, merged)
         staging = None

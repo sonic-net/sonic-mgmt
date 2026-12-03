@@ -22,7 +22,7 @@ TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 PTF_DIR = os.path.dirname(TOOLS_DIR)
 REGISTRY_PATH = os.path.join(PTF_DIR, 'spec_registry.json')
 
-EXPECTED_SPEC_COUNT = 1641
+EXPECTED_SPEC_COUNT = 1645
 PERF_SPEC = 'ipv4_route_scale'
 CAPABILITY_SPEC = 'SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID'
 

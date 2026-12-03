@@ -56,14 +56,17 @@ class Th6CrossChipFixesTest(unittest.TestCase):
         self.assertLess(body.index('sai_thrift_create_neighbor_entry'),
                         body.index('sai_thrift_create_next_hop'))
         self.assertIn('isinstance(nh_id, int)', body)
-        self.assertIn('nh_id != SAI_NULL_OBJECT_ID', body)
+        self.assertIn('nh_id == SAI_NULL_OBJECT_ID', body)
+        self.assertIn('status = SAI_STATUS_FAILURE', body)
 
     def test_nexthop_removal_precedes_neighbor_removal(self):
         body = method_source('ext_sai_l3_nexthop_scale_test.py',
                              'SaiHelperScaleNexthop', '_remove_nexthops')
         self.assertLess(body.index('sai_thrift_remove_next_hop'),
                         body.index('sai_thrift_remove_neighbor_entry'))
-        self.assertIn("isinstance(nh.get('nh_id'), int)", body)
+        self.assertIn("if nh.get('nh_id') is not None:", body)
+        self.assertIn("nh['nh_id'] = None", body)
+        self.assertIn("if nh.get('nh_id') is None and", body)
 
     def test_nexthop_cases_are_bounded_by_neighbor_capacity(self):
         expectations = (
@@ -98,7 +101,7 @@ class Th6CrossChipFixesTest(unittest.TestCase):
 
     def test_brcm_policer_uses_ingress_acl_without_counter_action_list(self):
         body = method_source('ext_sai_counter_stress_test.py',
-                             'CollectPolicerCountersTest', 'runTest')
+                             'CollectPolicerCountersTest', '_run_counter_test')
         self.assertIn("SAI_ACL_STAGE_INGRESS if get_platform() == 'brcm'", body)
         self.assertIn("if get_platform() == 'brcm':", body)
         brcm_branch = body.split("if get_platform() == 'brcm':", 1)[1] \
@@ -107,7 +110,7 @@ class Th6CrossChipFixesTest(unittest.TestCase):
 
     def test_acl_counter_table_declares_counter_action(self):
         body = method_source('ext_sai_counter_stress_test.py',
-                             'CollectACLCountersTest', 'runTest')
+                             'CollectACLCountersTest', '_run_counter_test')
         self.assertIn('acl_action_type_list=', body)
         self.assertIn('SAI_ACL_ACTION_TYPE_COUNTER', body)
 

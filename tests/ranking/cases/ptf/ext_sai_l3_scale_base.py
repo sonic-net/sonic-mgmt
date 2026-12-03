@@ -32,6 +32,7 @@ import paramiko
 import os
 import re
 import threading
+import math
 
 class SaiHelperScaleL3(PlatformSaiHelper):
     """Large-scale route test topology base class
@@ -49,6 +50,7 @@ class SaiHelperScaleL3(PlatformSaiHelper):
 
     def setUp(self):
         super(SaiHelperScaleL3, self).setUp()
+        self.expected_load_factor = 0.85  # Expected load factor 85%
 
         self.support_route_bulk_api = True
         self.timestamp_type = 'L3'
@@ -77,7 +79,6 @@ class SaiHelperScaleL3(PlatformSaiHelper):
         self.rif_list = []
         self.route_nh_map = {}
         self.subif_vlan_list = []
-        self.expected_load_factor = 0.85  # Expected load factor 85%
         self.created_route_entries = []
         self._spec_name = "ipv4_route_scale"
 
@@ -290,41 +291,50 @@ class SaiHelperScaleL3(PlatformSaiHelper):
 
 
     def tearDown(self):
-        """Clean up topology configuration
-
-        Removes all created SAI objects in reverse order:
-        1. IPv4 and IPv6 neighbors and next hops
-        2. Router interfaces (sub-interfaces)
-        3. Base class cleanup
-        """
+        """Clean up tracked routes before topology, attempting all removals."""
         print("\nCleaning up large-scale L3 topology...")
-
-        # Remove IPv4 neighbors and next hops
-        for nh_info in self.nh_v4_dict.values():
-            nbr_entry = sai_thrift_neighbor_entry_t(
-                rif_id=nh_info['rif'],
-                ip_address=sai_ipaddress(nh_info['ip']))
-            sai_thrift_remove_neighbor_entry(self.client, nbr_entry)
-            sai_thrift_remove_next_hop(self.client, nh_info['nh'])
-
-        # Remove IPv6 neighbors and next hops
-        for nh_info in self.nh_v6_dict.values():
-            nbr_entry = sai_thrift_neighbor_entry_t(
-                rif_id=nh_info['rif'],
-                ip_address=sai_ipaddress(nh_info['ip']))
-            sai_thrift_remove_neighbor_entry(self.client, nbr_entry)
-            sai_thrift_remove_next_hop(self.client, nh_info['nh'])
-
-        # Remove all sub-interfaces
-        for rif_id in self.rif_info:
-            sai_thrift_remove_router_interface(self.client, rif_id)
-
+        cleanup_errors = []
+        try:
+            objects = [
+                ('route', sai_thrift_remove_route_entry, route)
+                for route in reversed(self.created_route_entries)
+            ]
+            for nh_dict in (self.nh_v4_dict, self.nh_v6_dict):
+                for nh_info in nh_dict.values():
+                    nbr_entry = sai_thrift_neighbor_entry_t(
+                        rif_id=nh_info['rif'],
+                        ip_address=sai_ipaddress(nh_info['ip']))
+                    objects.append(('next hop', sai_thrift_remove_next_hop,
+                                    nh_info['nh']))
+                    objects.append(('neighbor', sai_thrift_remove_neighbor_entry,
+                                    nbr_entry))
+            objects.extend(
+                ('router interface', sai_thrift_remove_router_interface, rif_id)
+                for rif_id in self.rif_info)
+            for label, remover, obj in objects:
+                try:
+                    status = remover(self.client, obj)
+                    self.assertEqual(status, SAI_STATUS_SUCCESS,
+                                     f"Failed to remove {label}: {status}")
+                    if label == 'route':
+                        self.created_route_entries.remove(obj)
+                except Exception as e:
+                    cleanup_errors.append(f"{label}: {e}")
+                    print(f"[FAIL] L3 topology cleanup {label}: {e}")
+        except Exception as e:
+            cleanup_errors.append(str(e))
+            print(f"[FAIL] L3 topology cleanup failed: {e}")
+        finally:
+            if getattr(self, 'ssh', None):
+                try:
+                    self.ssh.close()
+                except Exception as e:
+                    cleanup_errors.append(f"Timing connection cleanup: {e}")
+            if cleanup_errors:
+                self.mark_test_fail('; '.join(cleanup_errors))
+            super(SaiHelperScaleL3, self).tearDown()
+        self.assertFalse(cleanup_errors, '; '.join(cleanup_errors))
         print("Topology cleanup completed")
-
-        if getattr(self, 'ssh', None):
-            self.ssh.close()
-
-        super(SaiHelperScaleL3, self).tearDown()
 
     def _calc_and_report_perf(self, op_type, total_count, success_count,
                              fail_count, total_time, sai_time):
@@ -344,10 +354,9 @@ class SaiHelperScaleL3(PlatformSaiHelper):
         print(f"   Overall performance: {overall_perf:.0f} routes/s")
         print(f"   SAI performance: {sai_perf:.0f} routes/s (ratio: {sai_ratio:.1f}%)")
 
-        '''
-        if fail_count > 0:
-            self.assertEqual(fail_count, 0, f"Failed to {op_type.rstrip('d')} {fail_count} routes")
-        '''
+        self.assertEqual(
+            fail_count, 0,
+            f"Failed to {op_type.rstrip('d')} {fail_count} routes")
 
         """
         overall_perf means py perf test result
@@ -412,7 +421,10 @@ class SaiHelperScaleL3(PlatformSaiHelper):
 
     def _report_counter_perf(self, port_count, sai_time):
         """Calculate and report performance metrics with consistent formatting"""
-        overall_perf = sai_time / port_count  if port_count > 0 else 0.0
+        self.assertGreater(port_count, 0, "No counters available for measurement")
+        self.assertTrue(math.isfinite(sai_time) and sai_time > 0,
+                        "Counter duration must be finite and positive")
+        overall_perf = sai_time / port_count
 
 
         print(f"   Overall performance: {overall_perf:.5f} s/")
@@ -775,298 +787,236 @@ class SaiHelperScaleL3(PlatformSaiHelper):
         return str(destination)
 
     def bulk_create_routes(self, route_list, bulk_size):
-        """Bulk route creation method focused on performance testing
-
-        Args:
-            route_list: List of routes to create
-            bulk_size: Size of bulk operation
-
-        Returns:
-            tuple: (perf, success_route_cnt) - Performance metrics and number of successfully created routes
-        """
+        """Measure fixed route create workload and retain every confirmed object."""
         total_count = len(route_list)
-        if total_count == 0:
+        if not total_count:
             return 0.0, 0
-
-        print(f"\n[BULK CREATE - Performance Test]")
-
-        # Prepare next hop mappings
-        try:
-            nh_list = self._prepare_nh_list(route_list)
-        except ValueError as e:
-            print(f"ERROR: {e}")
-            return 0.0, 0
-
-        # Initialize tracking variables
+        self.assertGreater(bulk_size, 0, "Bulk size must be positive")
+        nh_list = self._prepare_nh_list(route_list)
         time1 = self._read_sai_api_time()
-        sai_api_time = 0.0
-
         start_time = time.perf_counter()
         sai_time = 0.0
-        batch_attrs = [1] * bulk_size
-        success_route_cnt = 0
-        fail_route_cnt = 0
-
-        # Process routes in batches
-        for i in range(0, total_count, bulk_size):
-            curr_batch_size = min(bulk_size, total_count - i)
-
+        success_count = 0
+        fail_count = 0
+        failures = []
+        for offset in range(0, total_count, bulk_size):
+            batch = route_list[offset:offset + bulk_size]
+            statuses = []
+            batch_start = time.perf_counter()
             try:
-                # Record SAI call time
-                batch_start = time.perf_counter()
-                status = sai_thrift_bulk_create_route_entry(
-                    self.client,
-                    route_list[i:i + curr_batch_size],
-                    batch_attrs[:curr_batch_size],
+                result = sai_thrift_bulk_create_route_entry(
+                    self.client, batch, [1] * len(batch),
                     SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR,
-                    next_hop_id=nh_list[i:i + curr_batch_size])
-                batch_end = time.perf_counter()
-                sai_time += (batch_end - batch_start)
-
-                # Count successful and failed routes
-                if self.status() == SAI_STATUS_SUCCESS:
-                    success_route_cnt += curr_batch_size
-                    for j in range(curr_batch_size):
-                        self.created_route_entries.append(route_list[i + j])
+                    next_hop_id=nh_list[offset:offset + len(batch)])
+                statuses = result if isinstance(result, (list, tuple)) else self.status()
+                if not isinstance(statuses, (list, tuple)):
+                    statuses = []
+                    raise ValueError("Bulk operation returned no entry statuses")
+                self.assertEqual(len(statuses), len(batch), "Incomplete bulk entry statuses")
+            except Exception as error:
+                failures.append(str(error))
+                print(f"[FAIL] Bulk route operation: {error}")
+            finally:
+                sai_time += time.perf_counter() - batch_start
+            # Every submitted entry has completed, including tail successes.
+            for route, status in zip(batch, statuses):
+                if status == SAI_STATUS_SUCCESS:
+                    success_count += 1
+                    self.created_route_entries.append(route)
                 else:
-                    for j in range(curr_batch_size):
-                        if status[j] == SAI_STATUS_SUCCESS:
-                            success_route_cnt += 1
-                            self.created_route_entries.append(route_list[i + j])
-                        else:
-                            fail_route_cnt += 1
-
-            except Exception:
-                fail_route_cnt += curr_batch_size
-
-        # Calculate and return performance results
+                    fail_count += 1
+            fail_count += max(0, len(batch) - len(statuses))
         total_time = time.perf_counter() - start_time
-
-        # Get sai api time
         time2 = self._read_sai_api_time()
         sai_api_time = self._calc_sai_elapsed(time1, time2, sai_time)
-
-        """
-            sai_time       :time take in python
-            sai_api_time   :time take in C
-        """
-        perf = self._calc_and_report_perf(
-            "created", total_count, success_route_cnt, fail_route_cnt, total_time, sai_api_time)
-        self.record_spec(self._spec_name, "create", count=success_route_cnt,
+        perf = success_count / total_time if total_time > 0 else 0.0
+        self.record_spec(self._spec_name, "create", count=success_count,
                          actual_value=round(perf, 2),
+                         result="ERROR" if fail_count or failures else None,
                          duration=round(total_time, 3),
-                         extra={"total_count": total_count,
-                                "fail_count": fail_route_cnt,
-                                "bulk_size": bulk_size})
-        return perf, success_route_cnt
+                         extra={"total_count": total_count, "fail_count": fail_count,
+                                "bulk_size": bulk_size, "failures": failures})
+        self._calc_and_report_perf(
+            "created", total_count, success_count, fail_count, total_time, sai_api_time)
+        self.assertFalse(failures, f"Bulk route operation failed: {failures}")
+        return perf, success_count
 
-    def bulk_create_routes_load_factor(self, route_list, bulk_size):
-        """Bulk route creation method focused on load factor testing
-
-        Args:
-            route_list: List of routes to create
-            bulk_size: Size of bulk operation
-
-        Returns:
-            tuple: (load_factor_pass, success_route_cnt) - Whether load factor passes and number of successfully created routes
-
-        Raises:
-            AttributeError: If self.expected_load_factor is not set
-        """
-        if not hasattr(self, 'expected_load_factor'):
-            raise AttributeError("expected_load_factor must be set before calling this method")
-
+    def bulk_create_routes_load_factor(self, route_list, bulk_size,
+                                       scenario=None):
+        """Probe capacity, accounting for every submitted batch entry."""
         total_count = len(route_list)
-        if total_count == 0:
-            return False, 0
-
-        # Count IPv4 and IPv6 routes
-        v4_total_count = 0
-        v6_total_count = 0
+        self.assertGreater(total_count, 0, "No routes supplied for capacity probe")
+        self.assertGreater(bulk_size, 0, "Capacity bulk size must be positive")
+        probe = CapacityProbe()
+        exhausted = False
+        attempted_count = 0
+        families = {
+            'ipv4': {'planned_count': 0, 'attempted_count': 0,
+                     'successful_count': 0, 'resource_failure_count': 0,
+                     'error_count': 0},
+            'ipv6': {'planned_count': 0, 'attempted_count': 0,
+                     'successful_count': 0, 'resource_failure_count': 0,
+                     'error_count': 0},
+        }
         for route in route_list:
-            if hasattr(route.destination, 'addr_family') and route.destination.addr_family == 1:
-                v6_total_count += 1
-            else:
-                v4_total_count += 1
-
-        # Prepare next hop mappings
+            family = 'ipv6' if route.destination.addr_family == 1 else 'ipv4'
+            families[family]['planned_count'] += 1
+        self._route_capacity_details = {
+            'planned_count': total_count,
+            'fill_denominator': {
+                family: counters['planned_count']
+                for family, counters in families.items() if counters['planned_count']},
+            'fill_denominator_basis': 'original_planned_routes_per_family',
+            'shared_fill_formula': 'mean_of_populated_family_fill_percentages',
+            'bulk_size': bulk_size, 'scenario': scenario,
+            'ipv4': families['ipv4'], 'ipv6': families['ipv6'],
+        }
         try:
             nh_list = self._prepare_nh_list(route_list)
-        except ValueError as e:
-            print(f"ERROR: {e}")
-            return False, 0
-
-        # Initialize counters
-        batch_attrs = [1] * bulk_size
-        success_route_cnt = 0
-        v4_success_cnt = 0
-        v6_success_cnt = 0
-        v4_fail_cnt = 0
-        v6_fail_cnt = 0
-
-        # Process routes in batches
-        for i in range(0, total_count, bulk_size):
-            curr_batch_size = min(bulk_size, total_count - i)
-
-            try:
-                status = sai_thrift_bulk_create_route_entry(
-                    self.client,
-                    route_list[i:i + curr_batch_size],
-                    batch_attrs[:curr_batch_size],
+            batch_attrs = [1] * bulk_size
+            for i in range(0, total_count, bulk_size):
+                batch = route_list[i:i + bulk_size]
+                attempted_count += len(batch)
+                for route in batch:
+                    family = ('ipv6' if route.destination.addr_family == 1
+                              else 'ipv4')
+                    families[family]['attempted_count'] += 1
+                statuses = sai_thrift_bulk_create_route_entry(
+                    self.client, batch, batch_attrs[:len(batch)],
                     SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR,
-                    next_hop_id=nh_list[i:i + curr_batch_size])
-
-                # Count results for each route
-                if self.status() == SAI_STATUS_SUCCESS:
-                    for j in range(curr_batch_size):
-                        route = route_list[i + j]
+                    next_hop_id=nh_list[i:i + len(batch)])
+                if not isinstance(statuses, (list, tuple)):
+                    raise ValueError("Bulk capacity probe returned no entry statuses")
+                # Do not break within a submitted batch: later successes must
+                # remain tracked even after ten consecutive resource failures.
+                for route, status in zip(batch, statuses):
+                    family = ('ipv6' if route.destination.addr_family == 1
+                              else 'ipv4')
+                    exhausted = probe.observe(status) or exhausted
+                    if status == SAI_STATUS_SUCCESS:
                         self.created_route_entries.append(route)
-                        if hasattr(route.destination, 'addr_family') and route.destination.addr_family == 1:
-                            v6_success_cnt += 1
-                        else:
-                            v4_success_cnt += 1
-                    success_route_cnt += curr_batch_size
-                else:
-                    for j in range(curr_batch_size):
-                        route = route_list[i + j]
-                        if status[j] == SAI_STATUS_SUCCESS:
-                            self.created_route_entries.append(route)
-                            if hasattr(route.destination, 'addr_family') and route.destination.addr_family == 1:
-                                v6_success_cnt += 1
-                            else:
-                                v4_success_cnt += 1
-                            success_route_cnt += 1
-                        else:
-                            if hasattr(route.destination, 'addr_family') and route.destination.addr_family == 1:
-                                v6_fail_cnt += 1
-                            else:
-                                v4_fail_cnt += 1
-
-            except Exception:
-                for j in range(curr_batch_size):
-                    route = route_list[i + j]
-                    if hasattr(route.destination, 'addr_family') and route.destination.addr_family == 1:
-                        v6_fail_cnt += 1
+                        families[family]['successful_count'] += 1
+                    elif status == SAI_STATUS_INSUFFICIENT_RESOURCES:
+                        families[family]['resource_failure_count'] += 1
                     else:
-                        v4_fail_cnt += 1
+                        families[family]['error_count'] += 1
+                        print(f"[FAIL] Capacity create {self.get_route_prefix(route)}: "
+                              f"status {status}")
+                self.assertEqual(len(statuses), len(batch),
+                                 "Incomplete bulk capacity entry statuses")
+                if exhausted or probe.error_count:
+                    break
+        except Exception as e:
+            self._route_capacity_details['exception'] = str(e)
+            print(f"[FAIL] Bulk route capacity probe failed: {e}")
+            raise
+        finally:
+            self._route_capacity_details.update(probe.details())
+            self._route_capacity_details['attempted_count'] = attempted_count
+            self._route_capacity_details['unknown_status_count'] = (
+                attempted_count - probe.attempted_count)
+            if exhausted:
+                self._route_capacity_details['stop_reason'] = 'resource_exhausted'
+            if probe.error_count or 'exception' in self._route_capacity_details:
+                self._route_capacity_details['stop_reason'] = 'error'
+            print(f"Route capacity ledger: {self._route_capacity_details}")
 
-        # Calculate load factors
-        v4_load_factor = (v4_success_cnt / v4_total_count) if v4_total_count > 0 else 0.0
-        v6_load_factor = (v6_success_cnt / v6_total_count) if v6_total_count > 0 else 0.0
-        # If both v4 and v6 exist, use the average as total_load_factor; otherwise, use the original algorithm
-        if v4_total_count > 0 and v6_total_count > 0:
-            total_load_factor = (v4_load_factor + v6_load_factor) / 2
-        else:
-            total_load_factor = (success_route_cnt / total_count) if total_count > 0 else 0.0
+        self.assertEqual(probe.error_count, 0,
+                         "Non-resource error during route capacity probe")
+        fill_spec = self._spec_name.replace('_route_scale', '_route_fill_rate')
+        # Preserve mixed shared-capacity accounting: each address family is
+        # normalized by its original plan, then their fill rates are averaged.
+        family_fills = [
+            counters['successful_count'] / counters['planned_count'] * 100.0
+            for counters in families.values() if counters['planned_count']
+        ]
+        fill_pct = round(sum(family_fills) / len(family_fills), 2)
+        passed = fill_pct >= self.expected_load_factor * 100
+        expected_text = f'{self.expected_load_factor * 100:g}%'
+        print(f"Shared route fill: {fill_pct:.2f}% "
+              f"(mean of family fills against original plans; "
+              f"{probe.successful_count} created, {total_count} planned), "
+              f"expected fill: {expected_text} - {'PASS' if passed else 'WARNING'}")
+        return passed, probe.successful_count
 
-        # Determine whether load factor passes
-        load_factor_pass = total_load_factor >= self.expected_load_factor
-
-        # Print load factor comparison results
-        print(f"\nLoad Factor Results: expected_load_factor: {self.expected_load_factor*100}%")
-        if v4_total_count > 0:
-            status = "PASS" if v4_load_factor >= self.expected_load_factor else "WARNING"
-            print(f"IPv4 load factor: {v4_load_factor*100:.2f}% - {status} v4_total_count: {v4_total_count}, v4_success_cnt: {v4_success_cnt}")
-
-        if v6_total_count > 0:
-            status = "PASS" if v6_load_factor >= self.expected_load_factor else "WARNING"
-            print(f"IPv6 load factor: {v6_load_factor*100:.2f}% - {status} v6_total_count: {v6_total_count}, v6_success_cnt: {v6_success_cnt}")
-
-        status = "PASS" if total_load_factor >= self.expected_load_factor else "WARNING"
-        print(f"Total load factor: {total_load_factor*100:.2f}% - {status} total_count: {total_count}, success_route_cnt: {success_route_cnt}")
-
-        return load_factor_pass, success_route_cnt
-
-    def loop_create_routes_load_factor(self, route_list):
-        """Loop-based route creation method focused on load factor testing
-
-        Args:
-            route_list: List of routes to create
-
-        Returns:
-            tuple: (load_factor_pass, success_route_cnt) - Whether load factor passes and number of successfully created routes
-
-        Raises:
-            AttributeError: If self.expected_load_factor is not set
-        """
-        if not hasattr(self, 'expected_load_factor'):
-            raise AttributeError("expected_load_factor must be set before calling this method")
-
+    def loop_create_routes_load_factor(self, route_list, scenario=None):
+        """Probe capacity with single-entry creates; never relax CRUD helpers."""
         total_count = len(route_list)
-        if total_count == 0:
-            return False, 0
-
-        # Automatically prepare nh_list, keep consistent with bulk_create_routes_load_factor
+        self.assertGreater(total_count, 0, "No routes supplied for capacity probe")
+        probe = CapacityProbe()
+        exhausted = False
+        attempted_count = 0
+        families = {
+            'ipv4': {'planned_count': 0, 'attempted_count': 0,
+                     'successful_count': 0, 'resource_failure_count': 0,
+                     'error_count': 0},
+            'ipv6': {'planned_count': 0, 'attempted_count': 0,
+                     'successful_count': 0, 'resource_failure_count': 0,
+                     'error_count': 0},
+        }
+        for route in route_list:
+            family = 'ipv6' if route.destination.addr_family == 1 else 'ipv4'
+            families[family]['planned_count'] += 1
+        self._route_capacity_details = {
+            'planned_count': total_count,
+            'fill_denominator': {
+                family: counters['planned_count']
+                for family, counters in families.items() if counters['planned_count']},
+            'fill_denominator_basis': 'original_planned_routes_per_family',
+            'shared_fill_formula': 'mean_of_populated_family_fill_percentages',
+            'mode': 'loop', 'scenario': scenario,
+            'ipv4': families['ipv4'], 'ipv6': families['ipv6'],
+        }
         try:
             nh_list = self._prepare_nh_list(route_list)
-        except ValueError as e:
-            print(f"ERROR: {e}")
-            return False, 0
-
-        v4_total_count = 0
-        v6_total_count = 0
-        for route in route_list:
-            if hasattr(route.destination, 'addr_family') and route.destination.addr_family == 1:
-                v6_total_count += 1
-            else:
-                v4_total_count += 1
-
-        success_route_cnt = 0
-        v4_success_cnt = 0
-        v6_success_cnt = 0
-        v4_fail_cnt = 0
-        v6_fail_cnt = 0
-
-        for i in range(total_count):
-            route = route_list[i]
-            nh_id = nh_list[i]
-            is_ipv6 = hasattr(route.destination, 'addr_family') and route.destination.addr_family == 1
-
-            try:
-                status = sai_thrift_create_route_entry(self.client, route, next_hop_id=nh_id)
-
+            for route, nh_id in zip(route_list, nh_list):
+                family = 'ipv6' if route.destination.addr_family == 1 else 'ipv4'
+                attempted_count += 1
+                families[family]['attempted_count'] += 1
+                status = sai_thrift_create_route_entry(
+                    self.client, route, next_hop_id=nh_id)
+                exhausted = probe.observe(status)
                 if status == SAI_STATUS_SUCCESS:
                     self.created_route_entries.append(route)
-                    success_route_cnt += 1
-                    if is_ipv6:
-                        v6_success_cnt += 1
-                    else:
-                        v4_success_cnt += 1
+                    families[family]['successful_count'] += 1
+                elif status == SAI_STATUS_INSUFFICIENT_RESOURCES:
+                    families[family]['resource_failure_count'] += 1
                 else:
-                    if is_ipv6:
-                        v6_fail_cnt += 1
-                    else:
-                        v4_fail_cnt += 1
-            except Exception:
-                if is_ipv6:
-                    v6_fail_cnt += 1
-                else:
-                    v4_fail_cnt += 1
+                    families[family]['error_count'] += 1
+                    print(f"[FAIL] Capacity create {self.get_route_prefix(route)}: "
+                          f"status {status}")
+                if exhausted or probe.error_count:
+                    break
+        except Exception as e:
+            self._route_capacity_details['exception'] = str(e)
+            print(f"[FAIL] Loop route capacity probe failed: {e}")
+            raise
+        finally:
+            self._route_capacity_details.update(probe.details())
+            self._route_capacity_details['attempted_count'] = attempted_count
+            self._route_capacity_details['unknown_status_count'] = (
+                attempted_count - probe.attempted_count)
+            if probe.error_count or 'exception' in self._route_capacity_details:
+                self._route_capacity_details['stop_reason'] = 'error'
+            print(f"Route capacity ledger: {self._route_capacity_details}")
 
-        v4_load_factor = (v4_success_cnt / v4_total_count) if v4_total_count > 0 else 0.0
-        v6_load_factor = (v6_success_cnt / v6_total_count) if v6_total_count > 0 else 0.0
-        # If both v4 and v6 exist, use the average as total_load_factor; otherwise, use the original algorithm
-        if v4_total_count > 0 and v6_total_count > 0:
-            total_load_factor = (v4_load_factor + v6_load_factor) / 2
-        else:
-            total_load_factor = (success_route_cnt / total_count) if total_count > 0 else 0.0
-
-        # Determine whether load factor passes
-        load_factor_pass = total_load_factor >= self.expected_load_factor
-
-        print(f"\nLoad Factor Results (Loop): expected_load_factor: {self.expected_load_factor}")
-        if v4_total_count > 0:
-            status = "PASS" if v4_load_factor >= self.expected_load_factor else "WARNING"
-            print(f"IPv4 load factor: {v4_load_factor*100:.2f}% - {status} v4_total_count: {v4_total_count}, v4_success_cnt: {v4_success_cnt}")
-
-        if v6_total_count > 0:
-            status = "PASS" if v6_load_factor >= self.expected_load_factor else "WARNING"
-            print(f"IPv6 load factor: {v6_load_factor*100:.2f}% - {status} v6_total_count: {v6_total_count}, v6_success_cnt: {v6_success_cnt}")
-
-        status = "PASS" if total_load_factor >= self.expected_load_factor else "WARNING"
-        print(f"Total load factor: {total_load_factor*100:.2f}% - {status} total_count: {total_count}, success_route_cnt: {success_route_cnt}")
-
-        return load_factor_pass, success_route_cnt
+        self.assertEqual(probe.error_count, 0,
+                         "Non-resource error during route capacity probe")
+        fill_spec = self._spec_name.replace('_route_scale', '_route_fill_rate')
+        # Preserve mixed shared-capacity accounting: each address family is
+        # normalized by its original plan, then their fill rates are averaged.
+        family_fills = [
+            counters['successful_count'] / counters['planned_count'] * 100.0
+            for counters in families.values() if counters['planned_count']
+        ]
+        fill_pct = round(sum(family_fills) / len(family_fills), 2)
+        passed = fill_pct >= self.expected_load_factor * 100
+        expected_text = f'{self.expected_load_factor * 100:g}%'
+        print(f"Shared route fill: {fill_pct:.2f}% "
+              f"(mean of family fills against original plans; "
+              f"{probe.successful_count} created, {total_count} planned), "
+              f"expected fill: {expected_text} - {'PASS' if passed else 'WARNING'}")
+        return passed, probe.successful_count
 
     def loop_create_routes(self, route_list):
         """Create routes one by one using a loop and measure performance
@@ -1265,85 +1215,62 @@ class SaiHelperScaleL3(PlatformSaiHelper):
         return get_pass
 
     def bulk_remove_routes(self, route_list, bulk_size):
-        """Bulk remove routes and measure performance"""
-
-        if self.created_route_entries:
-            to_remove_route_entries = self.created_route_entries
-        else:
-            to_remove_route_entries = route_list
-        total_count = len(to_remove_route_entries)
-        if total_count == 0:
+        """Measure fixed route remove workload and retain every confirmed object."""
+        route_list = list(self.created_route_entries or route_list)
+        total_count = len(route_list)
+        if not total_count:
             return 0.0
-
-        print(f"\n[BULK REMOVE]")
-
-        # Initialize tracking
+        self.assertGreater(bulk_size, 0, "Bulk size must be positive")
         time1 = self._read_sai_api_time()
-        sai_api_time = 0.0
-
         start_time = time.perf_counter()
+        sai_time = 0.0
         success_count = 0
         fail_count = 0
-        sai_time = 0.0
-
-        # Track indices of successfully deleted routes to remove from self.created_route_entries
-        deleted_indices = set()
-
-        # Process routes in batches
-        for i in range(0, total_count, bulk_size):
-            curr_batch_size = min(bulk_size, total_count - i)
-
-            try:
+        failures = []
+        removed_route_ids = set()
+        try:
+            for offset in range(0, total_count, bulk_size):
+                batch = route_list[offset:offset + bulk_size]
+                statuses = []
                 batch_start = time.perf_counter()
-                status = sai_thrift_bulk_remove_route_entry(
-                    self.client,
-                    to_remove_route_entries[i:i + curr_batch_size],
-                    SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR)
-                batch_end = time.perf_counter()
-
-                sai_time += (batch_end - batch_start)
-
-                if self.status() == SAI_STATUS_SUCCESS:
-                    success_count += curr_batch_size
-                    for idx in range(i, i + curr_batch_size):
-                        deleted_indices.add(idx)
-                else:
-                    for j in range(0, curr_batch_size):
-                        if status[j] != SAI_STATUS_SUCCESS:
-                            fail_count += 1
-                        else:
-                            success_count += 1
-                            deleted_indices.add(i + j)
-                    batch_num = (i // bulk_size) + 1
-                    total_batches = (total_count + bulk_size - 1) // bulk_size
-                    print(f"   ERROR: Batch {batch_num}/{total_batches} failed with status: {self.status()}")
-
-            except Exception as e:
-                fail_count += curr_batch_size
-                batch_num = (i // bulk_size) + 1
-                total_batches = (total_count + bulk_size - 1) // bulk_size
-                print(f"   ERROR: Batch {batch_num}/{total_batches} - {e}")
-
-        if self.created_route_entries and deleted_indices:
+                try:
+                    result = sai_thrift_bulk_remove_route_entry(
+                        self.client, batch, SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR)
+                    statuses = result if isinstance(result, (list, tuple)) else self.status()
+                    if not isinstance(statuses, (list, tuple)):
+                        statuses = []
+                        raise ValueError("Bulk operation returned no entry statuses")
+                    self.assertEqual(len(statuses), len(batch), "Incomplete bulk entry statuses")
+                except Exception as error:
+                    failures.append(str(error))
+                    print(f"[FAIL] Bulk route operation: {error}")
+                finally:
+                    sai_time += time.perf_counter() - batch_start
+                # Every submitted entry has completed, including tail successes.
+                for route, status in zip(batch, statuses):
+                    if status == SAI_STATUS_SUCCESS:
+                        success_count += 1
+                        removed_route_ids.add(id(route))
+                    else:
+                        fail_count += 1
+                fail_count += max(0, len(batch) - len(statuses))
+        finally:
+            total_time = time.perf_counter() - start_time
             self.created_route_entries[:] = [
-                route for idx, route in enumerate(self.created_route_entries)
-                if idx not in deleted_indices
-            ]
-
-        # Get sai api time
+                route for route in self.created_route_entries
+                if id(route) not in removed_route_ids]
         time2 = self._read_sai_api_time()
         sai_api_time = self._calc_sai_elapsed(time1, time2, sai_time)
-
-        # Calculate and report results
-        total_time = time.perf_counter() - start_time
-        perf = self._calc_and_report_perf(
-            "removed", total_count, success_count, fail_count, total_time, sai_api_time)
+        perf = success_count / total_time if total_time > 0 else 0.0
         self.record_spec(self._spec_name, "remove", count=success_count,
                          actual_value=round(perf, 2),
+                         result="ERROR" if fail_count or failures else None,
                          duration=round(total_time, 3),
-                         extra={"total_count": total_count,
-                                "fail_count": fail_count,
-                                "bulk_size": bulk_size})
+                         extra={"total_count": total_count, "fail_count": fail_count,
+                                "bulk_size": bulk_size, "failures": failures})
+        self._calc_and_report_perf(
+            "removed", total_count, success_count, fail_count, total_time, sai_api_time)
+        self.assertFalse(failures, f"Bulk route operation failed: {failures}")
         return perf
 
     def loop_remove_routes(self, route_list):
@@ -1411,77 +1338,56 @@ class SaiHelperScaleL3(PlatformSaiHelper):
         return perf
 
     def bulk_set_routes(self, route_list, bulk_size):
-        """Bulk set route attributes and measure performance"""
+        """Measure fixed route set workload and retain every confirmed object."""
         total_count = len(route_list)
-        if total_count == 0:
+        if not total_count:
             return 0.0
-
-        print(f"\n[BULK SET]")
-
-        # Prepare next hop mappings
-        try:
-            nh_list = self._prepare_nh_list(route_list)
-        except ValueError as e:
-            print(f"ERROR: {e}")
-            return 0.0
-
-        # Initialize tracking
+        self.assertGreater(bulk_size, 0, "Bulk size must be positive")
+        nh_list = self._prepare_nh_list(route_list)
         time1 = self._read_sai_api_time()
-        sai_api_time = 0.0
-        
         start_time = time.perf_counter()
+        sai_time = 0.0
         success_count = 0
         fail_count = 0
-        sai_time = 0.0
-
-        # Process routes in batches
-        for i in range(0, total_count, bulk_size):
-            curr_batch_size = min(bulk_size, total_count - i)
-
+        failures = []
+        for offset in range(0, total_count, bulk_size):
+            batch = route_list[offset:offset + bulk_size]
+            statuses = []
+            batch_start = time.perf_counter()
             try:
-                batch_start = time.perf_counter()
-                status = sai_thrift_bulk_set_route_entry_attribute(
-                    self.client,
-                    route_list[i:i + curr_batch_size],
-                    SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR,
-                    next_hop_id=nh_list[i:i + curr_batch_size])
-                batch_end = time.perf_counter()
-
-                sai_time += (batch_end - batch_start)
-
-                if all(x == SAI_STATUS_SUCCESS for x in self.status()):
-                    success_count += curr_batch_size
+                result = sai_thrift_bulk_set_route_entry_attribute(
+                    self.client, batch, SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR,
+                    next_hop_id=nh_list[offset:offset + len(batch)])
+                statuses = result if isinstance(result, (list, tuple)) else self.status()
+                if not isinstance(statuses, (list, tuple)):
+                    statuses = []
+                    raise ValueError("Bulk operation returned no entry statuses")
+                self.assertEqual(len(statuses), len(batch), "Incomplete bulk entry statuses")
+            except Exception as error:
+                failures.append(str(error))
+                print(f"[FAIL] Bulk route operation: {error}")
+            finally:
+                sai_time += time.perf_counter() - batch_start
+            # Every submitted entry has completed, including tail successes.
+            for route, status in zip(batch, statuses):
+                if status == SAI_STATUS_SUCCESS:
+                    success_count += 1
                 else:
-                    fail_count += curr_batch_size
-                    batch_num = (i // bulk_size) + 1
-                    total_batches = (total_count + bulk_size - 1) // bulk_size
-                    print(f"   ERROR: Batch {batch_num}/{total_batches} failed with status:{status}, self.status():{self.status()}")
-
-            except Exception as e:
-                fail_count += curr_batch_size
-                batch_num = (i // bulk_size) + 1
-                total_batches = (total_count + bulk_size - 1) // bulk_size
-                print(f"   ERROR: Batch {batch_num}/{total_batches} - {e}")
-
-        # Get sai api time
+                    fail_count += 1
+            fail_count += max(0, len(batch) - len(statuses))
+        total_time = time.perf_counter() - start_time
         time2 = self._read_sai_api_time()
         sai_api_time = self._calc_sai_elapsed(time1, time2, sai_time)
-        
-        """
-            sai_time         :time used in python
-            sai_api_time     :time used in C
-        """
-        
-        # Calculate and report results
-        total_time = time.perf_counter() - start_time
-        perf = self._calc_and_report_perf(
-            "updated", total_count, success_count, fail_count, total_time, sai_api_time)
+        perf = success_count / total_time if total_time > 0 else 0.0
         self.record_spec(self._spec_name, "set", count=success_count,
                          actual_value=round(perf, 2),
+                         result="ERROR" if fail_count or failures else None,
                          duration=round(total_time, 3),
-                         extra={"total_count": total_count,
-                                "fail_count": fail_count,
-                                "bulk_size": bulk_size})
+                         extra={"total_count": total_count, "fail_count": fail_count,
+                                "bulk_size": bulk_size, "failures": failures})
+        self._calc_and_report_perf(
+            "updated", total_count, success_count, fail_count, total_time, sai_api_time)
+        self.assertFalse(failures, f"Bulk route operation failed: {failures}")
         return perf
 
     def loop_set_routes(self, route_list):
@@ -1567,11 +1473,12 @@ class SaiHelperScaleL3(PlatformSaiHelper):
         else:
             return self.loop_get_routes(route_list)
 
-    def create_routes_load_factor(self, route_list, bulk_size):
+    def create_routes_load_factor(self, route_list, bulk_size, scenario=None):
         if self.support_route_bulk_api:
-            return self.bulk_create_routes_load_factor(route_list, bulk_size)
+            return self.bulk_create_routes_load_factor(
+                route_list, bulk_size, scenario=scenario)
         else:
-            return self.loop_create_routes_load_factor(route_list)
+            return self.loop_create_routes_load_factor(route_list, scenario=scenario)
 
     def find_longest_prefix_match(self, route_str):
         """
@@ -2054,88 +1961,98 @@ class L3RouteScaleTestBase(SaiHelperScaleL3):
 
     def _record_route_fill_rate(self, route_entries, success_route_cnt,
                                 order=None):
-        """fill rate = successfully installed routes / attempted routes (percent).
-
-        `order` tags which delivery round this is: a case runs the same routes
-        sequentially and then shuffled, and the two fill rates can differ a lot.
-        """
+        """Record shared fill against the original plan, not the attempted subset."""
         total = len(route_entries)
         if total <= 0:
             return
         fill_pct = round(success_route_cnt / total * 100.0, 2)
-        base = getattr(self, '_spec_name', 'ipv4_route_scale')
-        fill_spec = base.replace('_route_scale', '_route_fill_rate')
-        extra = {"success_route_cnt": success_route_cnt}
+        fill_spec = self._spec_name.replace('_route_scale', '_route_fill_rate')
+        extra = dict(getattr(self, '_route_capacity_details', {}))
+        extra.update({'planned_count': total, 'fill_denominator': total,
+                      'fill_denominator_basis': 'original_planned_routes',
+                      'success_route_cnt': success_route_cnt,
+                      'scenario': order})
         if order:
-            extra["order"] = order
-        self.record_spec(fill_spec, "", count=total,
-                         actual_value=fill_pct, extra=extra)
+            extra['order'] = order
+        family_fills = []
+        family_denominators = {}
+        for family in ('ipv4', 'ipv6'):
+            counters = extra.get(family, {})
+            planned = counters.get('planned_count', 0)
+            if planned:
+                family_fill = counters['successful_count'] / planned * 100.0
+                family_fills.append(family_fill)
+                family_denominators[family] = planned
+                counters['fill_pct'] = round(family_fill, 2)
+                print(f"{family.upper()} fill: {family_fill:.2f}% "
+                      f"({counters['successful_count']}/{planned} planned, "
+                      f"{counters['attempted_count']} attempted)")
+        if family_fills:
+            fill_pct = round(sum(family_fills) / len(family_fills), 2)
+        if len(family_fills) == 2:
+            extra.update({'fill_denominator': family_denominators,
+                          'fill_denominator_basis': 'original_planned_routes_per_family',
+                          'shared_fill_formula': 'mean_of_ipv4_and_ipv6_fill_percentages'})
+        failed = bool(extra.get('error_count') or extra.get('exception')
+                      or extra.get('unknown_status_count'))
+        self.record_spec(
+            fill_spec, '', count=extra.get('attempted_count', 0),
+            actual_value=fill_pct, result='ERROR' if failed else None,
+            extra=extra)
 
     def execute_load_factor_test(self, route_entries, order=None):
-        """Execute load factor test, supporting both bulk and loop modes.
-
-        Args:
-            route_entries: List of route entries to test.
-            order: delivery order tag ("sequential" / "random") recorded with
-                the fill rate, so a case's two rounds stay distinguishable.
-
-        Returns:
-            tuple: (load_factor_pass, success_route_cnt)
-                load_factor_pass: bool, whether load factor passes
-                success_route_cnt: int, number of successfully created routes
-        """
-        print(f"\n{'='*60}")
-        print(f"  LOAD FACTOR TEST")
-        print(f"{'='*60}")
-
-        # Record initial route count for later verification
+        """Probe capacity, then clean up and strictly check resource recovery."""
+        print(f"\n{'='*60}\n  LOAD FACTOR TEST\n{'='*60}")
+        self.assertFalse(self.created_route_entries,
+                         "Previous route workload was not cleaned up")
         init_v4_count = sai_thrift_get_switch_attribute(
             self.client, available_ipv4_route_entry=True)['available_ipv4_route_entry']
         init_v6_count = sai_thrift_get_switch_attribute(
             self.client, available_ipv6_route_entry=True)['available_ipv6_route_entry']
-
-        if self.support_route_bulk_api:
+        load_factor_pass = False
+        success_route_cnt = 0
+        failure = None
+        self._route_capacity_details = {}
+        try:
+            load_factor_pass, success_route_cnt = self.create_routes_load_factor(
+                route_entries, self.load_factor_bulk_size, scenario=order)
+        except Exception as e:
+            failure = e
+            self._route_capacity_details.setdefault('exception', str(e))
+            print(f"[FAIL] Route capacity test failed: {e}")
+        finally:
+            success_route_cnt = self._route_capacity_details.get(
+                'successful_count', success_route_cnt)
             try:
-                # 1. Create (bulk)
-                load_factor_pass, success_route_cnt = self.bulk_create_routes_load_factor(route_entries, self.load_factor_bulk_size)
-                self._record_route_fill_rate(route_entries, success_route_cnt,
-                                             order)
-                # 2. Remove
-                self.bulk_remove_routes(route_entries, self.load_factor_bulk_size)
-                # 3. Verify both IPv4 and IPv6 route count is restored
+                self._record_route_fill_rate(route_entries, success_route_cnt, order)
+            except Exception as e:
+                failure = failure if failure is not None else e
+                print(f"[FAIL] Route capacity reporting failed: {e}")
+            try:
+                # Never pass the uncreated plan to a remover when no route
+                # succeeded; cleanup covers only confirmed created entries.
+                if self.created_route_entries:
+                    self.remove_routes([], self.load_factor_bulk_size)
+                self.assertFalse(self.created_route_entries,
+                                 "Capacity routes remain after cleanup")
+            except Exception as e:
+                failure = failure if failure is not None else e
+                print(f"[FAIL] Route capacity cleanup failed: {e}")
+            try:
                 final_v4_count = sai_thrift_get_switch_attribute(
                     self.client, available_ipv4_route_entry=True)['available_ipv4_route_entry']
                 final_v6_count = sai_thrift_get_switch_attribute(
                     self.client, available_ipv6_route_entry=True)['available_ipv6_route_entry']
                 self.assertEqual(final_v4_count, init_v4_count,
-                    f"IPv4 route count not restored: initial {init_v4_count} != final {final_v4_count}")
+                                 "IPv4 route count not restored after capacity probe")
                 self.assertEqual(final_v6_count, init_v6_count,
-                    f"IPv6 route count not restored: initial {init_v6_count} != final {final_v6_count}")
-                return load_factor_pass, success_route_cnt
+                                 "IPv6 route count not restored after capacity probe")
             except Exception as e:
-                print(f"[ERROR] Exception during bulk load factor test: {e}")
-                return False, 0
-        else:
-            try:
-                # 1. Create (loop)
-                load_factor_pass, success_route_cnt = self.loop_create_routes_load_factor(route_entries)
-                self._record_route_fill_rate(route_entries, success_route_cnt,
-                                             order)
-                # 2. Remove
-                self.loop_remove_routes(route_entries)
-                # 3. Verify both IPv4 and IPv6 route count is restored
-                final_v4_count = sai_thrift_get_switch_attribute(
-                    self.client, available_ipv4_route_entry=True)['available_ipv4_route_entry']
-                final_v6_count = sai_thrift_get_switch_attribute(
-                    self.client, available_ipv6_route_entry=True)['available_ipv6_route_entry']
-                self.assertEqual(final_v4_count, init_v4_count,
-                    f"IPv4 route count not restored: initial {init_v4_count} != final {final_v4_count}")
-                self.assertEqual(final_v6_count, init_v6_count,
-                    f"IPv6 route count not restored: initial {init_v6_count} != final {final_v6_count}")
-                return load_factor_pass, success_route_cnt
-            except Exception as e:
-                print(f"[ERROR] Exception during loop load factor test: {e}")
-                return False, 0
+                failure = failure if failure is not None else e
+                print(f"[FAIL] Route capacity resource recovery failed: {e}")
+        if failure is not None:
+            raise failure
+        return load_factor_pass, success_route_cnt
 
     def _port_stats_thread_runner(self):
         PORT_STAT_COUNTER = [
@@ -2263,86 +2180,131 @@ class L3VrfScaleTest(SaiHelperScaleL3):
     VRF scale and resource recovery test (optimized, using SaiHelperScaleL3 methods)
     """
     def runTest(self):
-        # Skip syslog verify for this test
         self.skip_syslog_verify = True
-
         print("\n==== L3VrfScaleTest Start ====")
-        # Hide auxiliary multi-VRF route measurements in the registry so they
-        # do not compete with the dedicated route performance metric.
-        self._spec_name = "vrf_route_scale"
-        # 1. Get the maximum number of VRFs and define test parameters
-        max_vrf = sai_thrift_get_switch_attribute(self.client, max_virtual_routers=True)["max_virtual_routers"]
-        actual_test_vrf = max_vrf - 10
+        # Keep auxiliary multi-VRF CRUD measurements separate from route scale.
+        self._spec_name = 'vrf_route_scale'
+        max_vrf = sai_thrift_get_switch_attribute(
+            self.client, max_virtual_routers=True)['max_virtual_routers']
+        self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
+        # This post-setup baseline includes the unchanged 128-NH topology.
+        available_routes_before = sai_thrift_get_switch_attribute(
+            self.client, available_ipv4_route_entry=True)['available_ipv4_route_entry']
+        self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
+        VRF_RESERVE = 10
         ROUTES_PER_VRF = 32
-        print(f"Max VRF number: {max_vrf}, testing with {actual_test_vrf} new VRFs + default VRF.")
-
-        self.record_spec("vrf", "", count=0, actual_value=max_vrf)
-
-        # 2. Create new VRFs for the test to increase readability
+        ROUTE_BULK_SIZE = 10000
+        planned_vrf_count = max_vrf - VRF_RESERVE
+        self.assertGreater(planned_vrf_count, 0, "No VRF capacity workload available")
+        print(f"Reported VRF capability: {max_vrf}; planned new VRFs: {planned_vrf_count}")
+        print(f"Available IPv4 routes after setup: {available_routes_before}")
         self.vrf_list = []
-        for _ in range(actual_test_vrf):
-            vrf = sai_thrift_create_virtual_router(self.client)
-            assert vrf != SAI_NULL_OBJECT_ID, "Failed to create VRF!"
-            self.vrf_list.append(vrf)
-        print(f"Created {len(self.vrf_list)} new VRFs.")
+        probe = CapacityProbe()
+        attempted_count = 0
+        capacity_error = None
+        cleanup_errors = []
+        try:
+            try:
+                for _ in range(planned_vrf_count):
+                    attempted_count += 1
+                    vrf = sai_thrift_create_virtual_router(self.client)
+                    status = self.status()
+                    # Track every returned object before any assertion can fail.
+                    if isinstance(vrf, int) and vrf != SAI_NULL_OBJECT_ID:
+                        self.vrf_list.append(vrf)
+                    exhausted = probe.observe(status)
+                    if status == SAI_STATUS_SUCCESS:
+                        self.assertTrue(isinstance(vrf, int) and vrf != SAI_NULL_OBJECT_ID,
+                                        "Successful VRF create returned an invalid object ID")
+                    elif status == SAI_STATUS_INSUFFICIENT_RESOURCES:
+                        self.assertEqual(vrf, SAI_NULL_OBJECT_ID,
+                                         "Resource failure returned a VRF object")
+                    else:
+                        self.fail(f"VRF capacity create failed with status {status}")
+                    if exhausted:
+                        break
+            except Exception as e:
+                capacity_error = str(e)
+                print(f"[FAIL] VRF capacity probe failed: {e}")
+                raise
+            finally:
+                details = probe.details()
+                details.update({'planned_count': planned_vrf_count,
+                                'attempted_count': attempted_count,
+                                'unknown_status_count': attempted_count - probe.attempted_count,
+                                'reported_max': max_vrf,
+                                'created_vrf_count': len(self.vrf_list),
+                                'scenario': 'capacity'})
+                if capacity_error:
+                    details.update({'exception': capacity_error, 'stop_reason': 'error'})
+                self.record_spec(
+                    'vrf', '', count=attempted_count,
+                    actual_value=len(self.vrf_list),
+                    result='ERROR' if capacity_error else None,
+                    extra=details)
+                print(f"VRF capacity ledger: {details}")
 
-        # Combine new VRFs with the default VRF for a complete test set
-        vrf_list_for_test = self.vrf_list + [self.default_vrf]
-
-        # 3. Calculate total route count for the test
-        route_count = len(vrf_list_for_test) * ROUTES_PER_VRF
-        print(f"Total VRFs for testing: {len(vrf_list_for_test)}, test route count: {route_count}")
-
-        # 4. Generate route_count /24 prefixes
-        prefixes = self.generate_ipv4_prefixes(24, start_ip="100.0.0.0", step=1, count=route_count)
-        print(f"Generated {len(prefixes)} prefixes.")
-
-        # 5. Distribute routes evenly to each VRF and build route entry list
-        route_entries = []
-        prefix_idx = 0
-        self.route_dict = {vrf: [] for vrf in vrf_list_for_test}
-        for vrf in vrf_list_for_test:
-            for _ in range(ROUTES_PER_VRF):
-                if prefix_idx >= len(prefixes):
-                    print(f"Warning: Not enough prefixes generated. Stopping route creation.")
-                    break
-                route_entry = sai_thrift_route_entry_t(
-                    switch_id=self.switch_id,
-                    vr_id=vrf,
-                    destination=sai_ipprefix(prefixes[prefix_idx])
-                )
-                self.route_dict[vrf].append(route_entry)
-                route_entries.append(route_entry)
-                prefix_idx += 1
-        print(f"Prepared {len(route_entries)} route entries.")
-
-        # 6. Use base class method to assign next hops for all routes
-        self.route_nh_map = {}
-        _ = self.create_routes_from_prefixes(prefixes)
-
-        # 7. Bulk create routes
-        perf_create, _ = self.create_routes(route_entries, bulk_size=10000)
-        print(f"Bulk created {len(route_entries)} routes.")
-
-        # 8. (Optional) Traffic verification
-        #self.verify_traffic()
-
-        # 9. Bulk remove routes
-        perf_remove = self.remove_routes(route_entries, bulk_size=10000)
-        print(f"Bulk removed {len(route_entries)} routes.")
-
-        # 10. Remove only the VRFs created in this test
-        for vrf in self.vrf_list:
-            sai_thrift_remove_virtual_router(self.client, vrf)
-        print(f"Removed {len(self.vrf_list)} new VRFs.")
-
-        # 11. Resource recovery verification
-        max_vrf_after = sai_thrift_get_switch_attribute(self.client, max_virtual_routers=True)["max_virtual_routers"]
-        available_routes_after = sai_thrift_get_switch_attribute(self.client, available_ipv4_route_entry=True)["available_ipv4_route_entry"]
-        print(f"Max VRF number after test: {max_vrf_after}, Available IPv4 route entry: {available_routes_after}")
-        assert max_vrf_after == max_vrf, f"VRF resource leak: {max_vrf_after} != {max_vrf}"
-        assert available_routes_after == self.init_ipv4_route_count, f"Route resource leak: {available_routes_after} != {self.init_ipv4_route_count}"
-        print("==== L3VrfScaleTest End ====")
+            # Only created VRFs and the existing default VRF receive the fixed
+            # 32-route workload. Route resource failures are never capacity stops.
+            vrf_list_for_test = self.vrf_list + [self.default_vrf]
+            route_count = len(vrf_list_for_test) * ROUTES_PER_VRF
+            prefixes = self.generate_ipv4_prefixes(
+                24, start_ip='100.0.0.0', step=1, count=route_count)
+            self.assertEqual(len(prefixes), route_count,
+                             "Incomplete fixed per-VRF route workload")
+            route_entries = []
+            self.route_dict = {vrf: [] for vrf in vrf_list_for_test}
+            for vrf_idx, vrf in enumerate(vrf_list_for_test):
+                for prefix in prefixes[vrf_idx * ROUTES_PER_VRF:
+                                       (vrf_idx + 1) * ROUTES_PER_VRF]:
+                    route = sai_thrift_route_entry_t(
+                        switch_id=self.switch_id, vr_id=vrf,
+                        destination=sai_ipprefix(prefix))
+                    self.route_dict[vrf].append(route)
+                    route_entries.append(route)
+            self.route_nh_map = {}
+            self.create_routes_from_prefixes(prefixes)
+            _, created_count = self.create_routes(route_entries, ROUTE_BULK_SIZE)
+            self.assertEqual(created_count, route_count,
+                             "Fixed per-VRF route workload was not fully created")
+            self.remove_routes(route_entries, ROUTE_BULK_SIZE)
+            print(f"Created and removed {route_count} routes across "
+                  f"{len(vrf_list_for_test)} VRFs")
+        finally:
+            try:
+                if self.created_route_entries:
+                    self.remove_routes([], ROUTE_BULK_SIZE)
+                self.assertFalse(self.created_route_entries,
+                                 "VRF workload routes remain after cleanup")
+            except Exception as e:
+                cleanup_errors.append(f"VRF route cleanup: {e}")
+                print(f"[FAIL] VRF route cleanup failed: {e}")
+            for vrf in list(reversed(self.vrf_list)):
+                try:
+                    status = sai_thrift_remove_virtual_router(self.client, vrf)
+                    self.assertEqual(status, SAI_STATUS_SUCCESS,
+                                     f"Failed to remove VRF {vrf}: {status}")
+                    self.vrf_list.remove(vrf)
+                except Exception as e:
+                    cleanup_errors.append(f"VRF {vrf} cleanup: {e}")
+                    print(f"[FAIL] VRF cleanup failed: {e}")
+            try:
+                max_vrf_after = sai_thrift_get_switch_attribute(
+                    self.client, max_virtual_routers=True)['max_virtual_routers']
+                self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
+                # max_virtual_routers is capability, not available VRF usage.
+                self.assertEqual(max_vrf_after, max_vrf,
+                                 "Reported VRF capability changed")
+                available_routes_after = sai_thrift_get_switch_attribute(
+                    self.client, available_ipv4_route_entry=True)['available_ipv4_route_entry']
+                self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
+                self.assertEqual(available_routes_after, available_routes_before,
+                                 "IPv4 route resources not restored to post-setup baseline")
+            except Exception as e:
+                cleanup_errors.append(f"VRF resource recovery: {e}")
+                print(f"[FAIL] VRF resource recovery failed: {e}")
+            self.assertFalse(cleanup_errors, '; '.join(cleanup_errors))
+            print("==== L3VrfScaleTest End ====")
 
     def tearDown(self):
         super(L3VrfScaleTest, self).tearDown()
@@ -2352,89 +2314,172 @@ class L3SubIntfScaleTest(PlatformSaiHelper):
     Sub interface scale and resource recovery test (optimized)
     """
     def runTest(self):
-        # Skip syslog verify for this test
         self.skip_syslog_verify = True
-
         print("==== L3SubIntfScaleTest Start ====")
         PORT_COUNT = 16
         OTHER_PORT_COUNT = PORT_COUNT - 1
         VLAN_COUNT = 10
         SAME_PORT_RIF_COUNT = 1000
         OTHER_PORT_RIF_COUNT = 3000
-        VRF_COUNT = (OTHER_PORT_RIF_COUNT) // (OTHER_PORT_COUNT * VLAN_COUNT) + 1
+        VRF_COUNT = OTHER_PORT_RIF_COUNT // (OTHER_PORT_COUNT * VLAN_COUNT) + 1
         vlan_base = 1000
-
+        resources_before = sai_thrift_get_switch_attribute(
+            self.client, available_ipv4_route_entry=True,
+            available_ipv6_route_entry=True)
+        self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
         rif_list = []
         vrf_list = []
+        cleanup_errors = []
+        vrf_probe = CapacityProbe()
+        vrf_attempted_count = 0
+        vrf_error = None
         try:
-            # 1. Create VRFs
-            vrf_list = [sai_thrift_create_virtual_router(self.client) for _ in range(VRF_COUNT)]
-            for vrf in vrf_list:
-                assert vrf != SAI_NULL_OBJECT_ID, "Failed to create VRF!"
-            print(f"Created {len(vrf_list)} VRFs.")
+            try:
+                for _ in range(VRF_COUNT):
+                    vrf_attempted_count += 1
+                    vrf = sai_thrift_create_virtual_router(self.client)
+                    status = self.status()
+                    if isinstance(vrf, int) and vrf != SAI_NULL_OBJECT_ID:
+                        vrf_list.append(vrf)
+                    exhausted = vrf_probe.observe(status)
+                    if status == SAI_STATUS_SUCCESS:
+                        self.assertTrue(isinstance(vrf, int) and vrf != SAI_NULL_OBJECT_ID,
+                                        "Successful VRF create returned an invalid object ID")
+                    elif status == SAI_STATUS_INSUFFICIENT_RESOURCES:
+                        self.assertEqual(vrf, SAI_NULL_OBJECT_ID,
+                                         "Resource failure returned a VRF object")
+                    else:
+                        self.fail(f"Sub-interface VRF create failed: {status}")
+                    if exhausted:
+                        break
+            except Exception as e:
+                vrf_error = str(e)
+                print(f"[FAIL] Sub-interface VRF capacity probe failed: {e}")
+                raise
+            finally:
+                details = vrf_probe.details()
+                details.update({'planned_count': VRF_COUNT,
+                                'attempted_count': vrf_attempted_count,
+                                'unknown_status_count': vrf_attempted_count - vrf_probe.attempted_count,
+                                'created_vrf_count': len(vrf_list),
+                                'scenario': 'sub_interface_topology'})
+                if vrf_error:
+                    details.update({'exception': vrf_error, 'stop_reason': 'error'})
+                self.record_spec(
+                    'vrf', '', count=vrf_attempted_count,
+                    actual_value=len(vrf_list),
+                    result='ERROR' if vrf_error else None,
+                    extra=details)
+                print(f"Sub-interface VRF ledger: {details}")
+            self.assertTrue(vrf_list, "No VRFs available for sub-interface workload")
 
-            # 2.1 Create 1000 sub interfaces on one port, same VRF
-            for vlan in range(vlan_base, vlan_base + SAME_PORT_RIF_COUNT):
-                try:
+            # Build candidates only from successfully created VRFs. The report
+            # retains the original 4000-RIF plan even if fewer VRFs are available.
+            rif_configs = [
+                (self.port_list[0], vrf_list[0], vlan)
+                for vlan in range(vlan_base, vlan_base + SAME_PORT_RIF_COUNT)
+            ]
+            for vrf_idx, vrf in enumerate(vrf_list[1:], start=1):
+                vrf_vlan_base = vlan_base + vrf_idx * VLAN_COUNT
+                rif_configs.extend(
+                    (self.port_list[port_idx], vrf, vlan)
+                    for port_idx in range(1, PORT_COUNT)
+                    for vlan in range(vrf_vlan_base, vrf_vlan_base + VLAN_COUNT))
+            rif_probe = CapacityProbe()
+            rif_attempted_count = 0
+            same_port_success_count = 0
+            rif_error = None
+            try:
+                # One probe spans both port distributions; only success resets
+                # consecutive resource failures, never a change of port/VRF.
+                for port, vrf, vlan in rif_configs:
+                    rif_attempted_count += 1
                     rif = sai_thrift_create_router_interface(
-                        self.client,
-                        type=SAI_ROUTER_INTERFACE_TYPE_SUB_PORT,
-                        port_id=self.port_list[0],
-                        virtual_router_id=vrf_list[0],
-                        admin_v4_state=True,
-                        admin_v6_state=True,
-                        outer_vlan_id=vlan
-                    )
-                    assert rif != SAI_NULL_OBJECT_ID, "Failed to create sub intf!"
-                    rif_list.append(rif)
-                except Exception as e:
-                    print(f"Failed to create sub intf: {e}")
-                    continue
-            print(f"Created {len(rif_list)} sub interfaces.")
+                        self.client, type=SAI_ROUTER_INTERFACE_TYPE_SUB_PORT,
+                        port_id=port, virtual_router_id=vrf,
+                        admin_v4_state=True, admin_v6_state=True,
+                        outer_vlan_id=vlan)
+                    status = self.status()
+                    if isinstance(rif, int) and rif != SAI_NULL_OBJECT_ID:
+                        rif_list.append(rif)
+                    exhausted = rif_probe.observe(status)
+                    if status == SAI_STATUS_SUCCESS:
+                        self.assertTrue(isinstance(rif, int) and rif != SAI_NULL_OBJECT_ID,
+                                        "Successful RIF create returned an invalid object ID")
+                        if port == self.port_list[0]:
+                            same_port_success_count += 1
+                    elif status == SAI_STATUS_INSUFFICIENT_RESOURCES:
+                        self.assertEqual(rif, SAI_NULL_OBJECT_ID,
+                                         "Resource failure returned a RIF object")
+                    else:
+                        self.fail(f"Sub-interface capacity create failed: {status}")
+                    if exhausted:
+                        break
+            except Exception as e:
+                rif_error = str(e)
+                print(f"[FAIL] Sub-interface capacity probe failed: {e}")
+                raise
+            finally:
+                details = rif_probe.details()
+                details.update({
+                    'planned_count': SAME_PORT_RIF_COUNT + OTHER_PORT_RIF_COUNT,
+                    'candidate_count': len(rif_configs),
+                    'attempted_count': rif_attempted_count,
+                    'unknown_status_count': rif_attempted_count - rif_probe.attempted_count,
+                    'created_rif_count': len(rif_list),
+                    'same_port_success_count': same_port_success_count,
+                    'other_port_success_count': rif_probe.successful_count - same_port_success_count,
+                    'scenario': 'sub_port_capacity'})
+                if rif_error:
+                    details.update({'exception': rif_error, 'stop_reason': 'error'})
+                self.record_spec(
+                    'router_interface', '', count=rif_attempted_count,
+                    actual_value=len(rif_list),
+                    result='ERROR' if rif_error else None,
+                    extra=details)
+                print(f"Sub-interface capacity ledger: {details}")
+            self.assertTrue(rif_list, "No sub-interfaces available for MTU workload")
 
-            # 2.2 Create 3000 sub interfaces on other ports, round-robin VRF/VLAN
-            for vrf_idx in range(1, VRF_COUNT):
-                vrf_vlan_base = vlan_base + vrf_idx * VLAN_COUNT    # Each VRF uses independent VLAN range to avoid conflicts
-                for port_idx in range(1, PORT_COUNT):
-                    for vlan in range(vrf_vlan_base, vrf_vlan_base + VLAN_COUNT):
-                        try:
-                            rif = sai_thrift_create_router_interface(
-                                self.client,
-                                type=SAI_ROUTER_INTERFACE_TYPE_SUB_PORT,
-                                port_id=self.port_list[port_idx],
-                                virtual_router_id=vrf_list[vrf_idx],
-                                admin_v4_state=True,
-                                admin_v6_state=True,
-                                outer_vlan_id=vlan
-                            )
-                            assert rif != SAI_NULL_OBJECT_ID, "Failed to create sub intf!"
-                            rif_list.append(rif)
-                        except Exception as e:
-                            print(f"Failed to create sub intf: {e}")
-                            continue
-            print(f"Created {len(rif_list)} sub interfaces.")
-
-            # 3. Set/Get MTU for all sub interfaces
+            # MTU set/get is functional validation, never a capacity exception.
             for mtu in [1000, 9000]:
                 for rif in rif_list:
-                    sai_thrift_set_router_interface_attribute(self.client, rif, mtu=mtu)
-                    rif_attr = sai_thrift_get_router_interface_attribute(self.client, router_interface_oid=rif, mtu=True)
-                    assert rif_attr['mtu'] == mtu, f"MTU set/get failed for RIF {rif}"
-            print("MTU set/get verified for all sub interfaces.")
-
+                    status = sai_thrift_set_router_interface_attribute(
+                        self.client, rif, mtu=mtu)
+                    self.assertEqual(status, SAI_STATUS_SUCCESS,
+                                     f"MTU set failed for RIF {rif}: {status}")
+                    rif_attr = sai_thrift_get_router_interface_attribute(
+                        self.client, router_interface_oid=rif, mtu=True)
+                    self.assertEqual(self.status(), SAI_STATUS_SUCCESS,
+                                     f"MTU get failed for RIF {rif}")
+                    self.assertEqual(rif_attr['mtu'], mtu,
+                                     f"MTU set/get mismatch for RIF {rif}")
+            print("MTU set/get verified for all created sub interfaces.")
         finally:
-            # 4. Remove all RIFs if rif_list is a valid non-empty list
-            if isinstance(rif_list, list) and rif_list:
-                for rif in rif_list:
-                    sai_thrift_remove_router_interface(self.client, rif)
-                print(f"Removed {len(rif_list)} sub interfaces.")
-
-            # 5. Remove all VRFs if vrf_list is a valid non-empty list
-            if isinstance(vrf_list, list) and vrf_list:
-                for vrf in vrf_list:
-                    sai_thrift_remove_virtual_router(self.client, vrf)
-                print(f"Removed {len(vrf_list)} VRFs.")
-
+            for label, objects, remover in (
+                    ('RIF', rif_list, sai_thrift_remove_router_interface),
+                    ('VRF', vrf_list, sai_thrift_remove_virtual_router)):
+                for obj in list(reversed(objects)):
+                    try:
+                        status = remover(self.client, obj)
+                        self.assertEqual(status, SAI_STATUS_SUCCESS,
+                                         f"Failed to remove {label} {obj}: {status}")
+                        objects.remove(obj)
+                    except Exception as e:
+                        cleanup_errors.append(f"{label} {obj}: {e}")
+                        print(f"[FAIL] Sub-interface cleanup failed: {e}")
+            try:
+                resources_after = sai_thrift_get_switch_attribute(
+                    self.client, available_ipv4_route_entry=True,
+                    available_ipv6_route_entry=True)
+                self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
+                for resource in ('available_ipv4_route_entry',
+                                 'available_ipv6_route_entry'):
+                    self.assertEqual(resources_after[resource], resources_before[resource],
+                                     f"Sub-interface resource not restored: {resource}")
+            except Exception as e:
+                cleanup_errors.append(f"Resource recovery: {e}")
+                print(f"[FAIL] Sub-interface resource recovery failed: {e}")
+            self.assertFalse(cleanup_errors, '; '.join(cleanup_errors))
             print("==== L3SubIntfScaleTest End ====")
 
     def tearDown(self):

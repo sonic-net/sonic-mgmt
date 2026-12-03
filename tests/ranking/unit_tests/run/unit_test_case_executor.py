@@ -35,7 +35,8 @@ class Console:
         self.finished.append(args)
 
 
-def _wire(monkeypatch, tmp_path, rc=0, cleanup_error=None):
+def _wire(monkeypatch, tmp_path, rc=0, cleanup_error=None,
+          overall_result='PASS', spec_result='PASS'):
     from tests.ranking.run import artifact_collection, case_executor, ptf_container
 
     console = Console()
@@ -60,6 +61,7 @@ def _wire(monkeypatch, tmp_path, rc=0, cleanup_error=None):
         if rc == 0:
             (staging / 'sairoute_multipleRoutesTest.json').write_text(json.dumps({
                 'test_module': 'sairoute', 'test_class': 'multipleRoutesTest',
+                'overall_result': overall_result,
                 'error_message': None,
                 'metadata': {'platform': 'broadcom', 'port_count': 32},
                 'spec_results': [{
@@ -69,7 +71,7 @@ def _wire(monkeypatch, tmp_path, rc=0, cleanup_error=None):
                     'actual_value': 100,
                     'unit': 'entries',
                     'baseline': None,
-                    'result': 'PASS',
+                    'result': spec_result,
                     'result_type': 'scale',
                     'direction': 'higher_better',
                     'extra': {},
@@ -133,6 +135,29 @@ def test_normal_ptf_failure_is_not_an_infrastructure_error(monkeypatch, tmp_path
         'spec_results': [],
         'attr_records': [],
     }
+
+
+@pytest.mark.parametrize('overall_result,spec_result', [
+    ('FAIL', 'PASS'),
+    ('PASS', 'FAIL'),
+    ('PASS', 'ERROR'),
+])
+def test_collector_failure_overrides_successful_ptf_exit(
+        monkeypatch, tmp_path, overall_result, spec_result):
+    from tests.ranking.run.case_executor import execute
+
+    console = _wire(monkeypatch, tmp_path, overall_result=overall_result,
+                    spec_result=spec_result)
+    result = execute(object(), _config(), _session(tmp_path), CASE, tmp_path)
+
+    assert result['status'] == 'failed'
+    assert result['log_path'].is_file()
+    merged = json.loads((
+        tmp_path / 'cases/sairoute/results/multipleRoutesTest.json').read_text())
+    assert merged['status'] == 'failed'
+    assert merged['rc'] == 0
+    assert merged['spec_results'][0]['result'] == spec_result
+    assert console.finished[-1][0] == 'FAIL'
 
 
 def test_cleanup_failure_retains_published_case_and_stops_batch(monkeypatch, tmp_path):

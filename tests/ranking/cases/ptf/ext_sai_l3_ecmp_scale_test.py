@@ -21,7 +21,7 @@ Tests ECMP group/member creation, deletion, and performance with IPv4/IPv6 suppo
 
 Architecture:
     - Base class: L3EcmpScaleTestBase (inherits SaiHelperScaleL3)
-    - Performance baselines: 1000 groups/s, 5000 members/s, 20000 routes/s
+    - Existing ECMP performance thresholds
     - Bulk size testing: Groups(100-500), Members(500-2000), Routes(1000-8000)
     - L3 integration: 128 ready-made next hops, 16×8 sub-interface topology
 """
@@ -53,11 +53,15 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
 
         Sets up:
         - ECMP capability discovery (groups, members, max per group)
-        - Performance baselines (aligned with route testing standards)
+        - Existing ECMP performance thresholds
         - Test state tracking variables
         - Bulk API support detection
         """
         super(L3EcmpScaleTestBase, self).setUp()
+        self.expected_group_perf = 1000   # ECMP group creation baseline: 1000 groups/s
+        self.expected_member_create_perf = 800  # ECMP member creation baseline: 800 members/s
+        self.expected_member_remove_perf = 400  # ECMP member remove baseline: 400 members/s
+        self.expected_route_perf = 10000  # Route creation baseline: 10000 routes/s
 
         # Check bulk API support
         self.support_ecmp_member_bulk_api = True
@@ -76,13 +80,9 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
         self.record_spec("ecmp_member", "", count=0,
                          actual_value=self.init_member_count)
 
-        sai_thrift_set_switch_attribute(self.client, ecmp_default_hash_algorithm=SAI_HASH_ALGORITHM_CRC_32LO)
-
-        # Set performance baselines (aligned with route test)
-        self.expected_group_perf = 1000   # ECMP group creation baseline: 1000 groups/s
-        self.expected_member_create_perf = 800  # ECMP member creation baseline: 800 members/s
-        self.expected_member_remove_perf = 400  # ECMP member remove baseline: 400 members/s
-        self.expected_route_perf = 10000  # Route creation baseline: 10000 routes/s
+        status = sai_thrift_set_switch_attribute(
+            self.client, ecmp_default_hash_algorithm=SAI_HASH_ALGORITHM_CRC_32LO)
+        self.assertEqual(status, SAI_STATUS_SUCCESS, "ECMP hash setup failed")
 
         # bulk_size is fixed to 10k
         self.bulk_size = 10000
@@ -91,11 +91,6 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
         print(f"  Available ECMP groups (G): {self.init_group_count}")
         print(f"  Available ECMP members (M): {self.init_member_count}")
         print(f"  Max members per group (K): {self.max_members_per_ecmp}")
-        print(f"Performance baselines:")
-        print(f"  ECMP group performance: {self.expected_group_perf} groups/s")
-        print(f"  ECMP member creation performance: {self.expected_member_create_perf} members/s")
-        print(f"  ECMP member removal performance: {self.expected_member_remove_perf} members/s")
-        print(f"  Route performance: {self.expected_route_perf} routes/s")
         print(f"Network infrastructure:")
         print(f"  IPv4 next hops available: {len(self.nh_v4_dict)}")
         print(f"  IPv6 next hops available: {len(self.nh_v6_dict)}")
@@ -116,7 +111,9 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
             virtual_router_id=self.default_vrf,
             admin_v4_state=True,
             admin_v6_state=True)
-        self.assertGreater(self.traffic_in_rif, SAI_NULL_OBJECT_ID)
+        self.assertEqual(self.status(), SAI_STATUS_SUCCESS, "Traffic ingress RIF creation failed")
+        self.assertTrue(isinstance(self.traffic_in_rif, int)
+                        and self.traffic_in_rif != SAI_NULL_OBJECT_ID)
 
     def _calc_and_report_perf(self, op_type, total_count, success_count, 
                              fail_count, total_time, sai_time):
@@ -154,58 +151,77 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
 
         return overall_perf
 
+    def _bulk_statuses(self, object_statuses, count):
+        """Require complete per-object results for a partially successful bulk call."""
+        overall_status = self.status()
+        if not isinstance(overall_status, (list, tuple)):
+            # Bulk FAILURE can summarize valid per-object failures. Other API
+            # errors must not be reclassified as capacity exhaustion.
+            self.assertIn(overall_status, (SAI_STATUS_SUCCESS, SAI_STATUS_FAILURE,
+                                           SAI_STATUS_INSUFFICIENT_RESOURCES))
+        if isinstance(object_statuses, (list, tuple)) and object_statuses:
+            statuses = list(object_statuses)
+        elif isinstance(overall_status, (list, tuple)):
+            statuses = list(overall_status)
+        else:
+            self.assertEqual(
+                overall_status, SAI_STATUS_SUCCESS,
+                "Failed bulk operation did not provide per-object statuses")
+            statuses = [SAI_STATUS_SUCCESS] * count
+        self.assertEqual(len(statuses), count, "Incomplete bulk object statuses")
+        if all(status == SAI_STATUS_SUCCESS for status in statuses):
+            if not isinstance(overall_status, (list, tuple)):
+                self.assertEqual(overall_status, SAI_STATUS_SUCCESS)
+        return statuses
+
+    def _forget_member(self, member):
+        """Drop only successfully removed members from cleanup tracking."""
+        if member in self.ecmp_members:
+            self.ecmp_members.remove(member)
+        for members in self.group_to_members.values():
+            if member in members:
+                members.remove(member)
+
+    def _forget_group(self, group):
+        if group in self.ecmp_groups:
+            self.ecmp_groups.remove(group)
+        self.group_to_members.pop(group, None)
+
     def _cleanup_all_ecmp_resources(self):
-        """Clean up all ECMP test resources
-
-        Removes all created ECMP groups, members, and routes.
-        Resets all tracking state variables.
-        """
-        print(f"\nCleaning up all ECMP resources...")
-
-        # Clean up routes first
-        self._cleanup_resource_list(
-            self.test_routes,
-            sai_thrift_remove_route_entry,
-            "Route"
-        )
-
-        # Clean up ECMP members
-        self._cleanup_resource_list(
-            self.ecmp_members,
-            sai_thrift_remove_next_hop_group_member,
-            "ECMP member"
-        )
-
-        # Clean up ECMP groups
-        self._cleanup_resource_list(
-            self.ecmp_groups,
-            sai_thrift_remove_next_hop_group,
-            "ECMP group"
-        )
-
-        # Reset state
-        self.ecmp_groups = []
-        self.ecmp_members = []
-        self.test_routes = []
+        """Attempt cleanup in dependency order, retaining and failing on errors."""
+        print("\nCleaning up all ECMP resources...")
+        failures = []
+        for resources, remove_func, name in (
+                (self.test_routes, sai_thrift_remove_route_entry, "Route"),
+                (self.ecmp_members, sai_thrift_remove_next_hop_group_member, "ECMP member"),
+                (self.ecmp_groups, sai_thrift_remove_next_hop_group, "ECMP group")):
+            try:
+                self._cleanup_resource_list(resources, remove_func, name)
+            except Exception as error:
+                print(f"  [FAIL] {name} cleanup: {error}")
+                failures.append(str(error))
+        self.assertFalse(failures, f"ECMP cleanup failed: {failures}")
         self.route_nh_map = {}
         self.group_to_members = {}
 
     def _cleanup_resource_list(self, resource_list, remove_func, resource_name):
-        """Safely clean up a list of resources with error handling."""
-        if not resource_list:
-            return
-
-        success_count = 0
+        """Check every remove status; never silently discard failed resources."""
+        total_count = len(resource_list)
+        failures = []
+        remaining = []
         for resource in resource_list:
             try:
-                remove_func(self.client, resource)
-                success_count += 1
-            except Exception:
-                pass  # Silent error handling to avoid cleanup failures
-
-        if len(resource_list) > 0:
-            print(
-                f"{resource_name} cleanup: {success_count}/{len(resource_list)} successful")
+                status = remove_func(self.client, resource)
+                if status != SAI_STATUS_SUCCESS:
+                    failures.append(f"{resource}: status={status}")
+                    remaining.append(resource)
+            except Exception as error:
+                failures.append(f"{resource}: {error}")
+                remaining.append(resource)
+        resource_list[:] = remaining
+        if total_count:
+            print(f"  {resource_name} cleanup: {total_count - len(resource_list)}/{total_count} successful")
+        self.assertFalse(failures, f"{resource_name} cleanup failed: {failures}")
 
     def check_ecmp_resource_recovery(self):
         """Check if final ECMP state is properly restored
@@ -230,65 +246,152 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
         return group_match and member_match
 
     def tearDown(self):
-        """Enhanced cleanup with complete error handling"""
-        '''
+        """Attempt every cleanup step and retain the original failure."""
+        cleanup_errors = []
         try:
-            self._cleanup_all_ecmp_resources()
-        except Exception as e:
-            print(f"Error during cleanup: {e}")
-        '''
-        if hasattr(self, 'traffic_in_rif'):
-            sai_thrift_remove_router_interface(self.client, self.traffic_in_rif)
-            self.traffic_in_rif = None
+            try:
+                self._cleanup_all_ecmp_resources()
+            except Exception as error:
+                cleanup_errors.append(error)
+            try:
+                if getattr(self, 'traffic_in_rif', None):
+                    status = sai_thrift_remove_router_interface(self.client, self.traffic_in_rif)
+                    self.assertEqual(status, SAI_STATUS_SUCCESS)
+                    self.traffic_in_rif = None
+            except Exception as error:
+                cleanup_errors.append(error)
+            if len(cleanup_errors) == 1:
+                raise cleanup_errors[0]
+            if cleanup_errors:
+                raise AssertionError(
+                    'ECMP cleanup failed: {}; traffic RIF cleanup failed: {}'.format(
+                        *cleanup_errors)) from cleanup_errors[0]
+        finally:
+            super(L3EcmpScaleTestBase, self).tearDown()
 
-        super(L3EcmpScaleTestBase, self).tearDown()
+    def _record_capacity_result(self, spec_name, probe, requested_count):
+        """Report observed allocations, not an absolute hardware maximum."""
+        details = probe.details()
+        if not details.get('stop_reason'):
+            details['stop_reason'] = 'workload_limit'
+        details.update(requested_count=requested_count,
+                       observed_count=probe.successful_count,
+                       capacity_kind='observed')
+        print(f"  {spec_name} capacity probe: {details}")
+        if spec_name in ('ecmp_group', 'ecmp_member'):
+            self.record_spec(spec_name, "", count=probe.successful_count,
+                             actual_value=probe.successful_count, extra=details)
+        return details
 
-    def create_routes(self, route_list, group_list, measure_perf=False):
-        """
-        Creates routes in bulk, with an option to measure and report performance.
-        Uses bulk API if self.support_route_bulk_api is True, otherwise uses single route creation.
-        """
-        if not route_list:
-            return 0 if measure_perf else None
-
-        if measure_perf:
-            print(f"\nCreating {len(route_list)} routes...")
-
+    def create_routes(self, route_list, group_list, measure_perf=False,
+                      capacity_mode=False):
+        """Install and track successful routes; only capacity mode accepts -4."""
+        self.assertEqual(len(route_list), len(group_list))
+        self.assertTrue(route_list, "No routes available for ECMP test")
+        probe = (CapacityProbe(resource_status=SAI_STATUS_INSUFFICIENT_RESOURCES,
+                               retry_limit=10) if capacity_mode else None)
+        for route in route_list:
+            self.route_nh_map.pop(self.get_route_prefix(route), None)
         start_time = time.perf_counter()
+        success_count = 0
+        fail_count = 0
+        exhausted = False
+        bulk_size = self.bulk_size if self.support_route_bulk_api else 1
+        pending_routes = list(route_list)
+        pending_groups = list(group_list)
+        while pending_routes:
+            routes = pending_routes[:bulk_size]
+            groups = pending_groups[:bulk_size]
+            if self.support_route_bulk_api:
+                result = sai_thrift_bulk_create_route_entry(
+                    self.client, routes, [1] * len(routes),
+                    SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR, next_hop_id=groups)
+                returned_statuses = result if isinstance(result, (list, tuple)) else self.status()
+                try:
+                    statuses = self._bulk_statuses(result, len(routes))
+                except Exception:
+                    if isinstance(returned_statuses, (list, tuple)):
+                        for route, group, status in zip(routes, groups, returned_statuses):
+                            if status == SAI_STATUS_SUCCESS:
+                                self.test_routes.append(route)
+                                self.route_nh_map[self.get_route_prefix(route)] = group
+                    raise
+            else:
+                statuses = [sai_thrift_create_route_entry(
+                    self.client, routes[0], next_hop_id=groups[0])]
 
-        total_count = len(route_list)
-        if getattr(self, 'support_route_bulk_api', False):
-            # Use bulk API
-            for i in range(0, total_count, self.bulk_size):
-                curr_batch_size = min(self.bulk_size, total_count - i)
-                try:
-                    sai_thrift_bulk_create_route_entry(
-                        self.client,
-                        route_list[i:i + curr_batch_size],
-                        [1] * curr_batch_size,
-                        SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR,
-                        next_hop_id=group_list[i:i + curr_batch_size]
-                    )
-                except Exception as e:
-                    print(f"Bulk create ECMP group routes failed: {e}")
-        else:
-            # Use single API
-            for route_entry, nh_id in zip(route_list, group_list):
-                try:
-                    status = sai_thrift_create_route_entry(self.client, route_entry, next_hop_id=nh_id)
-                except Exception as e:
-                    print(f"Create ECMP group route failed: {e}")
+            # A submitted bulk call has finished in full: account for every result
+            # before deciding whether another batch may be submitted.
+            retry_routes = []
+            retry_groups = []
+            for route, group, status in zip(routes, groups, statuses):
+                if status == SAI_STATUS_SUCCESS:
+                    self.test_routes.append(route)
+                    self.route_nh_map[self.get_route_prefix(route)] = group
+                    success_count += 1
+                else:
+                    fail_count += 1
+                    print(f"  Route creation failed: {self.get_route_prefix(route)}, status={status}")
+                    if probe is not None and status == SAI_STATUS_INSUFFICIENT_RESOURCES:
+                        retry_routes.append(route)
+                        retry_groups.append(group)
+                if probe is not None:
+                    exhausted = probe.observe(status)
+            if probe is not None:
+                self.assertEqual(probe.error_count, 0, "Unexpected route creation error")
+            else:
+                self.assertEqual(fail_count, 0, "Fixed route workload creation failed")
+            if exhausted:
+                break
+            pending_routes = pending_routes[len(routes):] + retry_routes
+            pending_groups = pending_groups[len(groups):] + retry_groups
 
         total_time = time.perf_counter() - start_time
-
-        self.test_routes.extend(route_list)
-
-        if measure_perf:
+        perf = success_count / total_time if total_time > 0 else 0.0
+        if probe is not None:
+            details = self._record_capacity_result('ecmp_route', probe, len(route_list))
+            self.record_spec("ecmp_route_scale", "create", count=success_count,
+                             actual_value=round(perf, 2),
+                             duration=round(total_time, 3), extra=details)
+        elif measure_perf:
             perf = self._calc_and_report_perf(
-                "Routes", len(route_list), len(route_list), 0, total_time, total_time)
-            return perf
+                "Routes", len(route_list), success_count, fail_count, total_time, total_time)
+        return perf if measure_perf else None
 
-        return None
+    def remove_routes(self, route_list, bulk_size):
+        """Remove only installed ECMP routes and check all returned statuses."""
+        routes = list(route_list)
+        start_time = time.perf_counter()
+        success_count = 0
+        fail_count = 0
+        batch_size = bulk_size if self.support_route_bulk_api else 1
+        removed_ids = set()
+        try:
+            for i in range(0, len(routes), batch_size):
+                batch = routes[i:i + batch_size]
+                if self.support_route_bulk_api:
+                    result = sai_thrift_bulk_remove_route_entry(
+                        self.client, batch, SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR)
+                    statuses = self._bulk_statuses(result, len(batch))
+                else:
+                    statuses = [sai_thrift_remove_route_entry(self.client, batch[0])]
+                for route, status in zip(batch, statuses):
+                    if status == SAI_STATUS_SUCCESS:
+                        success_count += 1
+                        removed_ids.add(id(route))
+                        self.route_nh_map.pop(self.get_route_prefix(route), None)
+                    else:
+                        fail_count += 1
+                        print(f"  [FAIL] Route removal status={status}")
+        finally:
+            self.test_routes[:] = [route for route in self.test_routes
+                                   if id(route) not in removed_ids]
+        total_time = time.perf_counter() - start_time
+        self.assertEqual(fail_count, 0, "ECMP route removal failed")
+        perf = success_count / total_time if total_time > 0 else 0.0
+        self.record_spec("ecmp_route_scale", "remove", count=success_count,
+                         actual_value=round(perf, 2), duration=round(total_time, 3))
+        return perf
 
     def create_and_install_ipv4_routes(self, ecmp_groups):
         """Create SAI route entries from generated prefix list, assign ECMP group as next hop, and install routes in bulk."""
@@ -368,6 +471,8 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
 
         # 1000 = test_count (<=100) * pkts_per_prefix; split across groups by random sample, not 1000 per group.
         pkts_per_prefix = 10
+        probe_rng = random.Random(0)
+        ipv6_src_base = ipaddress.IPv6Address('2001:db8::')
 
         for grp_oid, prefixes in by_group.items():
             for port in self.port_list:
@@ -402,7 +507,11 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
                             eth_dst=ROUTER_MAC,
                             eth_src='00:22:22:22:22:22',
                             ipv6_dst=ip_dst,
-                            ipv6_src='2001:db8::1',
+                            # Vary low address bits and L4 fields as well as the
+                            # route prefix; repeated hosts can hash identically.
+                            ipv6_src=str(ipv6_src_base + probe_rng.getrandbits(64)),
+                            tcp_sport=probe_rng.randint(1024, 65535),
+                            tcp_dport=probe_rng.randint(1024, 65535),
                             ipv6_hlim=64,
                             pktlen=100)
                         send_packet(self, self.dev_port25, pkt)
@@ -447,78 +556,32 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
             f"   [PASS] Verified {test_count} sampled prefix(es) in {len(by_group)} ECMP group(s)")
         return True
 
-    def _verify_performance_results(self, results):
-        """
-        Verify and print performance test results based on the provided metrics.
-        This method dynamically checks for keys in the results dictionary,
-        allowing it to be used by different tests that measure different sets of metrics.
-        """
+    def _verify_performance_results(self, results, required_metrics=None,
+                                    route_flap=False, scenario=None):
+        """Validate complete positive samples against the existing thresholds."""
+        thresholds = {
+            'group_create_perf': self.expected_group_perf,
+            'group_remove_perf': self.expected_group_perf,
+            'member_create_perf': self.expected_member_create_perf,
+            'member_remove_perf': self.expected_member_remove_perf,
+            'route_create_perf': self.expected_route_perf,
+            'route_remove_perf': self.expected_route_perf,
+        }
+        if required_metrics is None:
+            required_metrics = ('group_create_perf', 'member_create_perf',
+                                'member_remove_perf', 'group_remove_perf')
+        all_pass = True
         print("\n=== Performance Test Results ===")
-        all_checks_passed = True
-
-        # Group creation performance
-        if 'group_create_perf' in results:
-            group_create_perf = results['group_create_perf']
-            group_create_met = group_create_perf >= self.expected_group_perf
-            print(f"  ECMP Group Creation: {group_create_perf:.2f} groups/s (Baseline: {self.expected_group_perf} groups/s) - {'PASS' if group_create_met else 'FAIL'}")
-            if not group_create_met:
-                all_checks_passed = False
-                print(f"    Warning: Group creation performance {group_create_perf:.2f} groups/s below baseline {self.expected_group_perf} groups/s")
-
-        # Member creation performance
-        if 'member_create_perf' in results:
-            member_create_perf = results['member_create_perf']
-            member_create_met = member_create_perf >= self.expected_member_create_perf
-            print(f"  ECMP Member Creation: {member_create_perf:.2f} members/s (Baseline: {self.expected_member_create_perf} members/s) - {'PASS' if member_create_met else 'FAIL'}")
-            if not member_create_met:
-                all_checks_passed = False
-                print(f"    Warning: Member creation performance {member_create_perf:.2f} members/s below baseline {self.expected_member_create_perf} members/s")
-
-        # Member removal performance
-        if 'member_remove_perf' in results:
-            member_remove_perf = results['member_remove_perf']
-            member_remove_met = member_remove_perf >= self.expected_member_remove_perf
-            print(f"  ECMP Member Removal: {member_remove_perf:.2f} members/s (Baseline: {self.expected_member_remove_perf} members/s) - {'PASS' if member_remove_met else 'FAIL'}")
-            if not member_remove_met:
-                all_checks_passed = False
-                print(f"    Warning: Member removal performance {member_remove_perf:.2f} members/s below baseline {self.expected_member_remove_perf} members/s")
-
-        # Group removal performance
-        if 'group_remove_perf' in results:
-            group_remove_perf = results['group_remove_perf']
-            group_remove_met = group_remove_perf >= self.expected_group_perf
-            print(f"  ECMP Group Removal: {group_remove_perf:.2f} groups/s (Baseline: {self.expected_group_perf} groups/s) - {'PASS' if group_remove_met else 'FAIL'}")
-            if not group_remove_met:
-                all_checks_passed = False
-                print(f"    Warning: Group removal performance {group_remove_perf:.2f} groups/s below baseline {self.expected_group_perf} groups/s")
-
-        # Route creation performance
-        if 'route_create_perf' in results:
-            route_create_perf = results.get('route_create_perf', 0)
-            route_create_met = route_create_perf >= self.expected_route_perf
-            print(f"  Route Creation: {route_create_perf:.2f} routes/s (Baseline: {self.expected_route_perf} routes/s) - {'PASS' if route_create_met else 'FAIL'}")
-            if not route_create_met:
-                all_checks_passed = False
-                print(f"    Warning: Route creation performance {route_create_perf:.2f} routes/s below baseline {self.expected_route_perf} routes/s")
-
-        # Route removal performance
-        if 'route_remove_perf' in results:
-            route_remove_perf = results.get('route_remove_perf', 0)
-            route_remove_met = route_remove_perf >= self.expected_route_perf
-            print(f"  Route Removal: {route_remove_perf:.2f} routes/s (Baseline: {self.expected_route_perf} routes/s) - {'PASS' if route_remove_met else 'FAIL'}")
-            if not route_remove_met:
-                all_checks_passed = False
-                print(f"    Warning: Route removal performance {route_remove_perf:.2f} routes/s below baseline {self.expected_route_perf} routes/s")
-
-        # Resource recovery verification
-        if 'final_verified' in results:
-            final_verified = results['final_verified']
-            print(f"  Resource Recovery: {'PASS' if final_verified else 'FAIL'}")
-            if not final_verified:
-                all_checks_passed = False
-                print("    Warning: Resource recovery verification failed")
-
-        return all_checks_passed
+        for metric in required_metrics:
+            actual = results.get(metric)
+            valid = type(actual) in (int, float) and math.isfinite(actual) and actual > 0
+            passed = valid and actual >= thresholds[metric]
+            print(f"  {metric}: {actual}, expected: {thresholds[metric]} - "
+                  f"{'PASS' if passed else 'FAIL'}")
+            all_pass = all_pass and passed
+        recovered = results.get('final_verified') is True
+        print(f"  Resource Recovery: {'PASS' if recovered else 'FAIL'}")
+        return all_pass and recovered
 
     def _run_generic_scale_test(self, nh_dict, install_routes_func):
         """
@@ -543,7 +606,7 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
             for iteration in range(3):
                 print(f"\n--- Iteration {iteration + 1}/3 ---")
                 # 1. Create ECMP groups
-                group_create_perf = self._create_ecmp_groups()
+                group_create_perf = self._create_ecmp_groups(capacity_mode=True)
                 performance_results['group_create_perf'].append(group_create_perf)
                 self.record_spec("ecmp_group_scale", "create",
                                  count=len(self.ecmp_groups),
@@ -551,7 +614,7 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
 
                 # 2. Create ECMP members
                 self.group_to_members, member_create_perf = self._create_ecmp_members(
-                    self.ecmp_groups, nh_dict)
+                    self.ecmp_groups, nh_dict, capacity_mode=True)
                 self.ecmp_members = [
                     m for members in self.group_to_members.values() for m in members]
                 performance_results['member_create_perf'].append(member_create_perf)
@@ -560,7 +623,10 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
                                  actual_value=round(member_create_perf, 2))
 
                 # 3. Create and install routes
-                install_routes_func(self.ecmp_groups)
+                route_groups = [group for group in self.ecmp_groups
+                                if self.group_to_members.get(group)]
+                self.assertTrue(route_groups, "No ECMP groups with successful members")
+                install_routes_func(route_groups)
 
                 # Capture counts before cleanup for summary report
                 group_count = len(self.ecmp_groups)
@@ -602,13 +668,13 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
             print(f"\n=== Performance Summary (3 iterations) ===")
             avg_results = {}
             for metric, values in performance_results.items():
-                if values:
+                if len(values) == 3 and all(math.isfinite(value) and value > 0 for value in values):
                     avg_value = sum(values) / len(values)
                     avg_results[metric] = avg_value
                     print(f"  {metric}: {avg_value:.2f} (values: {[f'{v:.2f}' for v in values]})")
                 else:
-                    avg_results[metric] = 0.0
-                    print(f"  {metric}: No data available")
+                    avg_results[metric] = None
+                    print(f"  {metric}: Missing or invalid iteration measurements")
 
             # 9. Verify performance results using averages
             avg_results['final_verified'] = self.check_ecmp_resource_recovery()
@@ -620,145 +686,170 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
             # Clean up any remaining resources
             self._cleanup_all_ecmp_resources()
 
-    def _create_ecmp_groups(self):
-        """Create ECMP groups
-
-        Returns:
-            float: Performance in groups/s
-        """
+    def _create_ecmp_groups(self, capacity_mode=False):
+        """Create the requested groups, probing exhaustion only in capacity mode."""
+        self.assertGreater(self.groups_to_create, 0, "No ECMP groups requested")
         start_time = time.perf_counter()
+        probe = (CapacityProbe(resource_status=SAI_STATUS_INSUFFICIENT_RESOURCES,
+                               retry_limit=10) if capacity_mode else None)
         groups = []
-
-        for _ in range(self.groups_to_create):
+        while len(groups) < self.groups_to_create:
             group = sai_thrift_create_next_hop_group(
-                self.client, 
-                type=SAI_NEXT_HOP_GROUP_TYPE_ECMP
-            )
-            if group:
+                self.client, type=SAI_NEXT_HOP_GROUP_TYPE_ECMP)
+            status = self.status()
+            valid_group = isinstance(group, int) and group != SAI_NULL_OBJECT_ID
+            if valid_group:
                 groups.append(group)
+                self.ecmp_groups.append(group)
+            if probe is not None:
+                exhausted = probe.observe(status)
+                if status == SAI_STATUS_SUCCESS:
+                    self.assertTrue(valid_group, 'Successful ECMP group create returned an invalid OID')
+                else:
+                    print(f"  ECMP group creation status={status}")
+                    self.assertIn(group, (None, SAI_NULL_OBJECT_ID))
+                self.assertEqual(probe.error_count, 0, "Unexpected ECMP group creation error")
+                if exhausted:
+                    break
+            else:
+                self.assertEqual(status, SAI_STATUS_SUCCESS, "Fixed ECMP group workload failed")
+                self.assertTrue(valid_group, 'Successful ECMP group create returned an invalid OID')
 
         total_time = time.perf_counter() - start_time
-        perf = len(groups) / total_time if total_time > 0 else 0
-
+        perf = len(groups) / total_time if total_time > 0 else 0.0
         print(f"  ECMP Groups: {len(groups)}/{self.groups_to_create} created, {total_time:.3f}s, {perf:.2f} groups/s")
-
-        self.ecmp_groups = groups
+        if probe is not None:
+            self._record_capacity_result('ecmp_group', probe, self.groups_to_create)
         return perf
 
-    def _create_ecmp_members(self, ecmp_groups, nh_dict):
-        """Create ECMP group members
-
-        Args:
-            ecmp_groups: List of ECMP groups
-            nh_dict: Next hop dictionary
-
-        Returns:
-            tuple: (member_map, create_perf)
-        """
-        start_time = time.perf_counter()
-
-        # Prepare next hop list
+    def _create_ecmp_members(self, ecmp_groups, nh_dict, capacity_mode=False):
+        """Create bounded memberships; fixed workloads reject every failed status."""
         nh_list = [v['nh'] for v in nh_dict.values()]
-        if not nh_list:
-            raise ValueError("No available next hops")
+        self.assertTrue(ecmp_groups, "No successfully created ECMP groups")
+        self.assertGreater(self.members_per_group, 0)
+        self.assertLessEqual(self.members_per_group, self.max_members_per_ecmp)
+        self.assertGreaterEqual(len(nh_list), self.members_per_group,
+                                "Not enough distinct next hops for requested membership")
+        pairs = [(group, random.sample(nh_list, self.members_per_group))
+                 for group in ecmp_groups]
+        member_map, _, _, perf = self._create_ecmp_member_pairs(
+            pairs, capacity_mode=capacity_mode)
+        return member_map, perf
 
-        # Randomly select members for each group
-        group_nh_lists = [
-            random.sample(nh_list, self.members_per_group) 
-            for _ in range(len(ecmp_groups))
-        ]
-
-        # Create members
-        group_to_members = {}
+    def _create_ecmp_member_pairs(self, group_nh_pairs, capacity_mode=False,
+                                  print_summary=True, expected_total_for_summary=None):
+        """Account for the entire member batch before stopping a capacity probe."""
+        start_time = time.perf_counter()
+        probe = (CapacityProbe(resource_status=SAI_STATUS_INSUFFICIENT_RESOURCES,
+                               retry_limit=10) if capacity_mode else None)
+        member_map = {}
         total_members = 0
         failed_members = 0
-
-        for group, nhs in zip(ecmp_groups, group_nh_lists):
-            if self.support_ecmp_member_bulk_api:
-                # Use bulk API
-                attr_counts = [2] * len(nhs)
-                next_hop_group_ids = [group] * len(nhs)
+        exhausted = False
+        requested_count = sum(len(nhs) for _, nhs in group_nh_pairs)
+        for group, nhs in group_nh_pairs:
+            self.assertLessEqual(len(nhs), self.max_members_per_ecmp)
+            member_map[group] = self.group_to_members.setdefault(group, [])
+            pending_nhs = list(nhs)
+            while pending_nhs:
+                batch_nhs = (pending_nhs if self.support_ecmp_member_bulk_api
+                             else pending_nhs[:1])
                 object_statuses = []
-                members = sai_thrift_bulk_create_next_hop_group_member(
-                    self.client,
-                    attr_counts,
-                    SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR,
-                    object_statuses,
-                    next_hop_group_id=next_hop_group_ids,
-                    next_hop_id=nhs
-                )
-                # Check bulk operation status
-                if self.status() != SAI_STATUS_SUCCESS:
-                    print(f"  Warning: Bulk member creation failed with status {self.status()}")
-                    failed_members += len(nhs)
-                    members = []
+                if self.support_ecmp_member_bulk_api:
+                    members = sai_thrift_bulk_create_next_hop_group_member(
+                        self.client, [2] * len(batch_nhs),
+                        SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR, object_statuses,
+                        next_hop_group_id=[group] * len(batch_nhs),
+                        next_hop_id=batch_nhs)
                 else:
-                    # Check individual member statuses
-                    for member in members:
-                        self.assertNotEqual(member, SAI_NULL_OBJECT_ID)
-            else:
-                # Create individually
-                members = []
-                for nh in nhs:
-                    member = sai_thrift_create_next_hop_group_member(
-                        self.client,
-                        next_hop_group_id=group,
-                        next_hop_id=nh
-                    )
-                    if member != SAI_NULL_OBJECT_ID:
-                        members.append(member)
-                    else:
-                        print(f"  Warning: Member creation returned NULL object ID")
-                        failed_members += 1
+                    members = [sai_thrift_create_next_hop_group_member(
+                        self.client, next_hop_group_id=group,
+                        next_hop_id=batch_nhs[0])]
+                    object_statuses = [self.status()]
 
-            group_to_members[group] = members
-            total_members += len(members)
-
-        total_time = time.perf_counter() - start_time
-        perf = total_members / total_time if total_time > 0 else 0
-
-        if failed_members > 0:
-            print(f"  ECMP Members: {total_members}/{len(ecmp_groups)*self.members_per_group} created, {failed_members} failed, {total_time:.3f}s, {perf:.2f} members/s")
-        else:
-            print(f"  ECMP Members: {total_members}/{len(ecmp_groups)*self.members_per_group} created, {total_time:.3f}s, {perf:.2f} members/s")
-
-        return group_to_members, perf
-    def _remove_ecmp_members(self, group_to_members):
-        """Remove ECMP group members
-
-        Args:
-            group_to_members: Member mapping dictionary
-
-        Returns:
-            float: Performance in members/s
-        """
-        start_time = time.perf_counter()
-
-        member_count = 0
-
-        for group, members in group_to_members.items():
-            if self.support_ecmp_member_bulk_api:
-                object_statuses = []
-                sai_thrift_bulk_remove_next_hop_group_member(
-                    self.client,
-                    members,
-                    SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR
-                )
-                self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
-                for status in object_statuses:
-                    self.assertEqual(status, SAI_STATUS_SUCCESS)
-            else:
+                # Preserve every returned OID, including successful objects after
+                # an exhaustion streak within an already submitted bulk request.
                 for member in members:
-                    status = sai_thrift_remove_next_hop_group_member(self.client, member)
-                    self.assertEqual(status, SAI_STATUS_SUCCESS)
-            member_count += len(members)
+                    if isinstance(member, int) and member != SAI_NULL_OBJECT_ID:
+                        member_map[group].append(member)
+                        self.ecmp_members.append(member)
+                statuses = self._bulk_statuses(object_statuses, len(batch_nhs))
+                self.assertEqual(len(members), len(batch_nhs), "Incomplete bulk member OIDs")
+                retry_nhs = []
+                invalid_results = 0
+                for nh, member, status in zip(batch_nhs, members, statuses):
+                    valid_oid = isinstance(member, int) and member != SAI_NULL_OBJECT_ID
+                    if (status == SAI_STATUS_SUCCESS) != valid_oid:
+                        invalid_results += 1
+                    if status == SAI_STATUS_SUCCESS:
+                        total_members += 1
+                    else:
+                        failed_members += 1
+                        print(f"  ECMP member creation status={status}, group=0x{group:x}")
+                        if status == SAI_STATUS_INSUFFICIENT_RESOURCES:
+                            retry_nhs.append(nh)
+                    if probe is not None:
+                        exhausted = probe.observe(status)
+                self.assertEqual(invalid_results, 0, "Member OIDs do not match SAI statuses")
+                if probe is not None:
+                    self.assertEqual(probe.error_count, 0, "Unexpected ECMP member creation error")
+                else:
+                    self.assertEqual(failed_members, 0, "Fixed ECMP member workload failed")
+                if exhausted:
+                    break
+                pending_nhs = pending_nhs[len(batch_nhs):] + retry_nhs
+            if exhausted:
+                break
 
         total_time = time.perf_counter() - start_time
-        perf = member_count / total_time if total_time > 0 else 0
-
-        print(f"  ECMP Members: {member_count} removed, {total_time:.3f}s, {perf:.2f} members/s")
-
-        return perf
+        perf = total_members / total_time if total_time > 0 else 0.0
+        if print_summary:
+            denominator = (requested_count if expected_total_for_summary is None
+                           else expected_total_for_summary)
+            print(f"  ECMP Members: {total_members}/{denominator} created, {failed_members} failed attempts, {total_time:.3f}s, {perf:.2f} members/s")
+        if probe is not None:
+            self._record_capacity_result('ecmp_member', probe, requested_count)
+        return member_map, total_members, total_time, perf
+    def _remove_ecmp_members(self, group_to_members):
+        """Remove members with strict per-object status checks and tracking."""
+        start_time = time.perf_counter()
+        member_count = 0
+        failed_count = 0
+        removed_members = set()
+        try:
+            for group, tracked_members in group_to_members.items():
+                members = list(tracked_members)
+                if not members:
+                    continue
+                if self.support_ecmp_member_bulk_api:
+                    result = sai_thrift_bulk_remove_next_hop_group_member(
+                        self.client, members, SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR)
+                    statuses = self._bulk_statuses(result, len(members))
+                    for member, status in zip(members, statuses):
+                        if status == SAI_STATUS_SUCCESS:
+                            removed_members.add(member)
+                            member_count += 1
+                        else:
+                            failed_count += 1
+                            print(f"  [FAIL] ECMP member removal status={status}")
+                else:
+                    for member in members:
+                        status = sai_thrift_remove_next_hop_group_member(self.client, member)
+                        if status == SAI_STATUS_SUCCESS:
+                            removed_members.add(member)
+                            member_count += 1
+                        else:
+                            failed_count += 1
+                            print(f"  [FAIL] ECMP member removal status={status}")
+        finally:
+            self.ecmp_members[:] = [member for member in self.ecmp_members
+                                    if member not in removed_members]
+            for members in self.group_to_members.values():
+                members[:] = [member for member in members if member not in removed_members]
+        total_time = time.perf_counter() - start_time
+        print(f"  ECMP Members: {member_count} removed, {failed_count} failed, {total_time:.3f}s")
+        self.assertEqual(failed_count, 0, "ECMP member removal failed")
+        return member_count / total_time if total_time > 0 else 0.0
 
     def _remove_ecmp_groups(self, ecmp_groups):
         """Remove ECMP groups
@@ -772,19 +863,25 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
         start_time = time.perf_counter()
 
         failed_count = 0
-        for group in ecmp_groups:
-            status = sai_thrift_remove_next_hop_group(self.client, group)
-            if status != SAI_STATUS_SUCCESS:
-                failed_count += 1
+        groups = list(ecmp_groups)
+        removed_groups = set()
+        try:
+            for group in groups:
+                status = sai_thrift_remove_next_hop_group(self.client, group)
+                if status != SAI_STATUS_SUCCESS:
+                    failed_count += 1
+                    print(f"  [FAIL] ECMP group removal status={status}")
+                else:
+                    removed_groups.add(group)
+                    self.group_to_members.pop(group, None)
+        finally:
+            self.ecmp_groups[:] = [group for group in self.ecmp_groups
+                                  if group not in removed_groups]
 
         total_time = time.perf_counter() - start_time
-        perf = len(ecmp_groups) / total_time if total_time > 0 else 0
-
-        if failed_count > 0:
-            print(f"  ECMP Groups: {len(ecmp_groups)} removed, {failed_count} failed, {total_time:.3f}s, {perf:.2f} groups/s")
-        else:
-            print(f"  ECMP Groups: {len(ecmp_groups)} removed, {total_time:.3f}s, {perf:.2f} groups/s")
-
+        perf = (len(groups) - failed_count) / total_time if total_time > 0 else 0.0
+        print(f"  ECMP Groups: {len(groups) - failed_count} removed, {failed_count} failed, {total_time:.3f}s, {perf:.2f} groups/s")
+        self.assertEqual(failed_count, 0, "ECMP group removal failed")
         return perf
 
     def _measure_member_add_performance(self, ecmp_group, nh_list):
@@ -810,13 +907,16 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
             elapsed = (time.perf_counter() - start) * 1000  # ms
             print(
                 f"    Add member {i+1}/{len(nh_list)}: {member}, time: {elapsed:.2f} ms")
-            self.assertIsNotNone(member, f"Failed to add member {i+1}")
+            if member not in (None, SAI_NULL_OBJECT_ID):
+                members.append(member)
+                self.ecmp_members.append(member)
+            self.assertEqual(self.status(), SAI_STATUS_SUCCESS, f"Failed to add member {i+1}")
+            self.assertNotIn(member, (None, SAI_NULL_OBJECT_ID), f"Failed to add member {i+1}")
             add_times.append(elapsed)
-            members.append(member)
 
         if not add_times:
-            print("  No members were added, skipping performance check.")
-            return members
+            print("  [FAIL] No member add measurements available.")
+            return members, False
 
         avg_add_time = statistics.mean(add_times)
         print(
@@ -826,12 +926,10 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
                          count=len(add_times),
                          actual_value=round(avg_add_time, 3))
 
-        if avg_add_time < self.max_op_time_ms:
-            perf_pass = True
-            print(f"  [PASS] Average member add time {avg_add_time:.2f} ms < {self.max_op_time_ms} ms")
-        else:
-            perf_pass = False
-            print(f"  [WARN] Average member add time {avg_add_time:.2f} ms >= {self.max_op_time_ms} ms")
+        perf_pass = avg_add_time < self.max_op_time_ms
+        status = 'PASS' if perf_pass else 'WARN'
+        print(f"  [{status}] Average member add time {avg_add_time:.2f} ms "
+              f"(limit: {self.max_op_time_ms} ms)")
 
         return members, perf_pass
 
@@ -843,7 +941,7 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
         """
         print(f"\n[Step] Removing {len(members)} members one by one")
         remove_times = []
-        for i, member in enumerate(members):
+        for i, member in enumerate(list(members)):
             start = time.perf_counter()
             status = sai_thrift_remove_next_hop_group_member(
                 self.client, member)
@@ -852,11 +950,12 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
                 f"    Remove member {i+1}/{len(members)}: status={status}, time: {elapsed:.2f} ms")
             self.assertEqual(
                 status, SAI_STATUS_SUCCESS, f"Failed to remove member {i+1}")
+            self._forget_member(member)
             remove_times.append(elapsed)
 
         if not remove_times:
-            print("  No members were removed, skipping performance check.")
-            return
+            print("  [FAIL] No member remove measurements available.")
+            return False
 
         avg_remove_time = statistics.mean(remove_times)
         print(
@@ -866,12 +965,10 @@ class L3EcmpScaleTestBase(SaiHelperScaleL3):
                          count=len(remove_times),
                          actual_value=round(avg_remove_time, 3))
 
-        if avg_remove_time < self.max_op_time_ms:
-            perf_pass = True
-            print(f"  [PASS] Average member remove time {avg_remove_time:.2f} ms < {self.max_op_time_ms} ms")
-        else:
-            perf_pass = False
-            print(f"  [WARN] Average member remove time {avg_remove_time:.2f} ms >= {self.max_op_time_ms} ms")
+        perf_pass = avg_remove_time < self.max_op_time_ms
+        status = 'PASS' if perf_pass else 'WARN'
+        print(f"  [{status}] Average member remove time {avg_remove_time:.2f} ms "
+              f"(limit: {self.max_op_time_ms} ms)")
 
         return perf_pass
 
@@ -899,7 +996,9 @@ class L3IPv4MaxEcmpGroupScaleTest(L3EcmpScaleTestBase):
         super(L3IPv4MaxEcmpGroupScaleTest, self).setUp()
 
         # Test parameters
-        self.members_per_group = min(self.init_member_count // self.init_group_count, 64)
+        self.members_per_group = min(self.init_member_count // self.init_group_count,
+                                     self.max_members_per_ecmp, 64,
+                                     len(self.nh_v4_dict), len(self.nh_v6_dict))
         self.groups_to_create = self.init_group_count
 
         # Resource tracking (inherited from base class)
@@ -983,7 +1082,9 @@ class L3IPv6MaxEcmpGroupScaleTest(L3EcmpScaleTestBase):
         super(L3IPv6MaxEcmpGroupScaleTest, self).setUp()
 
         # Test parameters
-        self.members_per_group = min(self.init_member_count // self.init_group_count, 64)
+        self.members_per_group = min(self.init_member_count // self.init_group_count,
+                                     self.max_members_per_ecmp, 64,
+                                     len(self.nh_v4_dict), len(self.nh_v6_dict))
         self.groups_to_create = self.init_group_count
 
         print(
@@ -1061,8 +1162,6 @@ class L3IPv4EcmpMemberOperPerformanceTest(L3EcmpScaleTestBase):
         - Resource tracking variables
         """
         super(L3IPv4EcmpMemberOperPerformanceTest, self).setUp()
-
-        # Performance requirements
         self.max_op_time_ms = 5.0  # 5ms performance limit
 
     def runTest(self):
@@ -1074,8 +1173,10 @@ class L3IPv4EcmpMemberOperPerformanceTest(L3EcmpScaleTestBase):
             print("\n[Step 1] Creating ECMP Group")
             ecmp_group = sai_thrift_create_next_hop_group(
                 self.client, type=SAI_NEXT_HOP_GROUP_TYPE_ECMP)
-            self.assertIsNotNone(ecmp_group, "ECMP group creation failed")
-            self.ecmp_groups.append(ecmp_group)
+            if ecmp_group not in (None, SAI_NULL_OBJECT_ID):
+                self.ecmp_groups.append(ecmp_group)
+            self.assertEqual(self.status(), SAI_STATUS_SUCCESS, "ECMP group creation failed")
+            self.assertNotIn(ecmp_group, (None, SAI_NULL_OBJECT_ID), "ECMP group creation failed")
             print(f"  ECMP group created: {ecmp_group}")
 
             # 2. Add members and measure performance
@@ -1090,8 +1191,10 @@ class L3IPv4EcmpMemberOperPerformanceTest(L3EcmpScaleTestBase):
             remove_perf_pass = self._measure_member_remove_performance(self.ecmp_members)
             self.ecmp_members = []
 
-            sai_thrift_remove_next_hop_group(self.client, ecmp_group)
-            self.ecmp_groups = []
+            status = sai_thrift_remove_next_hop_group(self.client, ecmp_group)
+            self.assertEqual(status, SAI_STATUS_SUCCESS)
+            self._forget_group(ecmp_group)
+            self.assertTrue(self.check_ecmp_resource_recovery(), "ECMP resource recovery failed")
 
             self.assertTrue(add_perf_pass and remove_perf_pass, "IPv4 ECMP Member Operation Performance Test failed")
 
@@ -1122,8 +1225,6 @@ class L3IPv6EcmpMemberOperPerformanceTest(L3EcmpScaleTestBase):
         - Resource tracking variables
         """
         super(L3IPv6EcmpMemberOperPerformanceTest, self).setUp()
-
-        # Performance requirements
         self.max_op_time_ms = 5.0  # 5ms performance limit
 
     def runTest(self):
@@ -1135,8 +1236,10 @@ class L3IPv6EcmpMemberOperPerformanceTest(L3EcmpScaleTestBase):
             print("\n[Step 1] Creating ECMP Group")
             ecmp_group = sai_thrift_create_next_hop_group(
                 self.client, type=SAI_NEXT_HOP_GROUP_TYPE_ECMP)
-            self.assertIsNotNone(ecmp_group, "ECMP group creation failed")
-            self.ecmp_groups.append(ecmp_group)
+            if ecmp_group not in (None, SAI_NULL_OBJECT_ID):
+                self.ecmp_groups.append(ecmp_group)
+            self.assertEqual(self.status(), SAI_STATUS_SUCCESS, "ECMP group creation failed")
+            self.assertNotIn(ecmp_group, (None, SAI_NULL_OBJECT_ID), "ECMP group creation failed")
             print(f"  ECMP group created: {ecmp_group}")
 
             # 2. Add members and measure performance
@@ -1151,8 +1254,10 @@ class L3IPv6EcmpMemberOperPerformanceTest(L3EcmpScaleTestBase):
             remove_perf_pass = self._measure_member_remove_performance(self.ecmp_members)
             self.ecmp_members = []
 
-            sai_thrift_remove_next_hop_group(self.client, ecmp_group)
-            self.ecmp_groups = []
+            status = sai_thrift_remove_next_hop_group(self.client, ecmp_group)
+            self.assertEqual(status, SAI_STATUS_SUCCESS)
+            self._forget_group(ecmp_group)
+            self.assertTrue(self.check_ecmp_resource_recovery(), "ECMP resource recovery failed")
 
             self.assertTrue(add_perf_pass and remove_perf_pass, "IPv6 ECMP Member Operation Performance Test failed")
 
@@ -1186,13 +1291,16 @@ class L3IPv4MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
         super(L3IPv4MaxRouteEcmpScaleTest, self).setUp()
 
         # Test parameters
-        self.routes_to_create = int(self.init_ipv4_route_count * 0.85)  # Maximum routes to test
+        # Keep the preset 85% workload; successful allocations are observed capacity.
+        self.routes_to_create = int(self.init_ipv4_route_count * 0.85)
         self.route16_count = int(self.routes_to_create * 0.10)
         self.route24_count = int(self.routes_to_create * 0.30)
         self.route28_count = int(self.routes_to_create * 0.40)
         self.route32_count = self.routes_to_create - self.route16_count - self.route24_count - self.route28_count
 
-        self.members_per_group = min(self.init_member_count // self.init_group_count, 64)
+        self.members_per_group = min(self.init_member_count // self.init_group_count,
+                                     self.max_members_per_ecmp, 64,
+                                     len(self.nh_v4_dict), len(self.nh_v6_dict))
         self.groups_to_create = self.init_group_count
 
 
@@ -1226,7 +1334,7 @@ class L3IPv4MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
                 print(f"\n--- Iteration {iteration + 1}/3 ---")
 
                 # 1. Create ECMP groups
-                group_create_perf = self._create_ecmp_groups()
+                group_create_perf = self._create_ecmp_groups(capacity_mode=True)
                 performance_results['group_create_perf'].append(group_create_perf)
                 self.record_spec("ecmp_group_scale", "create",
                                  count=len(self.ecmp_groups),
@@ -1234,7 +1342,7 @@ class L3IPv4MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
 
                 # 2. Create ECMP members
                 self.group_to_members, member_create_perf = self._create_ecmp_members(
-                    self.ecmp_groups, self.nh_v4_dict)
+                    self.ecmp_groups, self.nh_v4_dict, capacity_mode=True)
                 self.ecmp_members = [
                     m for members in self.group_to_members.values() for m in members]
                 performance_results['member_create_perf'].append(member_create_perf)
@@ -1242,24 +1350,15 @@ class L3IPv4MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
                                  count=len(self.ecmp_members),
                                  actual_value=round(member_create_perf, 2))
 
-                # 3. Create and install routes
-                route_list = []
-                group_list = []
-                for prefix in prefix_list:
-                    group = random.choice(self.ecmp_groups)
-                    route_entry = sai_thrift_route_entry_t(
-                        vr_id=self.default_vrf, destination=sai_ipprefix(prefix))
-                    self.route_nh_map[prefix] = group
-                    route_list.append(route_entry)
-                    group_list.append(group)
-
+                # 3. Probe the preset route workload using populated groups only.
+                route_groups = [group for group in self.ecmp_groups
+                                if self.group_to_members.get(group)]
+                self.assertTrue(route_groups, "No ECMP groups with successful members")
+                route_list, group_list = self._prepare_route_and_group_lists(
+                    prefix_list, route_groups, assignment_mode='random')
                 route_create_perf = self.create_routes(
-                    route_list, group_list, measure_perf=True)
-                if route_create_perf:
-                    performance_results['route_create_perf'].append(route_create_perf)
-                    self.record_spec("ecmp_route_scale", "create",
-                                     count=len(route_list),
-                                     actual_value=round(route_create_perf, 2))
+                    route_list, group_list, measure_perf=True, capacity_mode=True)
+                performance_results['route_create_perf'].append(route_create_perf)
 
                 # Capture counts before cleanup for summary
                 group_count = len(self.ecmp_groups)
@@ -1271,8 +1370,7 @@ class L3IPv4MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
 
                 # 5. Remove routes and measure performance
                 route_remove_perf = self.remove_routes(self.test_routes, self.bulk_size)
-                if route_remove_perf:
-                    performance_results['route_remove_perf'].append(route_remove_perf)
+                performance_results['route_remove_perf'].append(route_remove_perf)
                 self.test_routes = []
 
                 # 6. Remove ECMP members and measure performance
@@ -1294,6 +1392,7 @@ class L3IPv4MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
 
                 # 8. Resource recovery verification
                 final_verified = self.check_ecmp_resource_recovery()
+                self.assertTrue(final_verified, "ECMP resource recovery failed")
 
                 # Output iteration summary
                 print(f"  Iteration {iteration + 1} Summary: Groups={group_count}, Members={member_count}, Routes={route_count}, Recovery={'PASS' if final_verified else 'FAIL'}")
@@ -1302,17 +1401,18 @@ class L3IPv4MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
             print(f"\n=== Performance Summary (3 iterations) ===")
             avg_results = {}
             for metric, values in performance_results.items():
-                if values:
+                if len(values) == 3 and all(math.isfinite(value) and value > 0 for value in values):
                     avg_value = sum(values) / len(values)
                     avg_results[metric] = avg_value
                     print(f"  {metric}: {avg_value:.2f} (values: {[f'{v:.2f}' for v in values]})")
                 else:
-                    avg_results[metric] = 0.0
-                    print(f"  {metric}: No data available")
+                    avg_results[metric] = None
+                    print(f"  {metric}: Missing or invalid iteration measurements")
 
             # 9. Performance result verification using averages
             avg_results['final_verified'] = self.check_ecmp_resource_recovery()
-            perf_pass = self._verify_performance_results(avg_results)
+            perf_pass = self._verify_performance_results(
+                avg_results, required_metrics=tuple(performance_results))
             print(f"  Performance pass: {perf_pass}")
             self.assertTrue(perf_pass, "IPv4 Maximum Route ECMP Scale Test failed")
 
@@ -1344,12 +1444,15 @@ class L3IPv6MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
 
         # Test parameters
         self.groups_to_create = self.init_group_count
+        # Keep the preset 85% workload; successful allocations are observed capacity.
         self.routes_to_create = int(self.init_ipv6_route_count * 0.85)
         self.route48_count = int(self.routes_to_create * 0.30)
         self.route56_count = int(self.routes_to_create * 0.30)
         self.route64_count = self.routes_to_create - self.route48_count - self.route56_count
 
-        self.members_per_group = min(self.init_member_count // self.init_group_count, 64)
+        self.members_per_group = min(self.init_member_count // self.init_group_count,
+                                     self.max_members_per_ecmp, 64,
+                                     len(self.nh_v4_dict), len(self.nh_v6_dict))
         self.groups_to_create = self.init_group_count
 
 
@@ -1382,7 +1485,7 @@ class L3IPv6MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
                 print(f"\n--- Iteration {iteration + 1}/3 ---")
 
                 # 1. Create ECMP groups
-                group_create_perf = self._create_ecmp_groups()
+                group_create_perf = self._create_ecmp_groups(capacity_mode=True)
                 performance_results['group_create_perf'].append(group_create_perf)
                 self.record_spec("ecmp_group_scale", "create",
                                  count=len(self.ecmp_groups),
@@ -1390,7 +1493,7 @@ class L3IPv6MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
 
                 # 2. Create ECMP members
                 self.group_to_members, member_create_perf = self._create_ecmp_members(
-                    self.ecmp_groups, self.nh_v6_dict)
+                    self.ecmp_groups, self.nh_v6_dict, capacity_mode=True)
                 self.ecmp_members = [
                     m for members in self.group_to_members.values() for m in members]
                 performance_results['member_create_perf'].append(member_create_perf)
@@ -1398,17 +1501,15 @@ class L3IPv6MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
                                  count=len(self.ecmp_members),
                                  actual_value=round(member_create_perf, 2))
 
-                # 3. Create and install routes by pattern and proportion
+                # 3. Probe the preset route workload using populated groups only.
+                route_groups = [group for group in self.ecmp_groups
+                                if self.group_to_members.get(group)]
+                self.assertTrue(route_groups, "No ECMP groups with successful members")
                 route_list, group_list = self._prepare_route_and_group_lists(
-                    prefix_list, self.ecmp_groups, assignment_mode='random')
-
+                    prefix_list, route_groups, assignment_mode='random')
                 route_create_perf = self.create_routes(
-                    route_list, group_list, measure_perf=True)
-                if route_create_perf:
-                    performance_results['route_create_perf'].append(route_create_perf)
-                    self.record_spec("ecmp_route_scale", "create",
-                                     count=len(route_list),
-                                     actual_value=round(route_create_perf, 2))
+                    route_list, group_list, measure_perf=True, capacity_mode=True)
+                performance_results['route_create_perf'].append(route_create_perf)
 
                 # Capture counts before cleanup for summary
                 group_count = len(self.ecmp_groups)
@@ -1420,8 +1521,7 @@ class L3IPv6MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
 
                 # 5. Remove routes and measure performance
                 route_remove_perf = self.remove_routes(self.test_routes, self.bulk_size)
-                if route_remove_perf:
-                    performance_results['route_remove_perf'].append(route_remove_perf)
+                performance_results['route_remove_perf'].append(route_remove_perf)
                 self.test_routes = []
 
                 # 6. Remove ECMP members and measure performance
@@ -1443,6 +1543,7 @@ class L3IPv6MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
 
                 # 8. Resource recovery verification
                 final_verified = self.check_ecmp_resource_recovery()
+                self.assertTrue(final_verified, "ECMP resource recovery failed")
 
                 # Output iteration summary
                 print(f"  Iteration {iteration + 1} Summary: Groups={group_count}, Members={member_count}, Routes={route_count}, Recovery={'PASS' if final_verified else 'FAIL'}")
@@ -1451,17 +1552,18 @@ class L3IPv6MaxRouteEcmpScaleTest(L3EcmpScaleTestBase):
             print(f"\n=== Performance Summary (3 iterations) ===")
             avg_results = {}
             for metric, values in performance_results.items():
-                if values:
+                if len(values) == 3 and all(math.isfinite(value) and value > 0 for value in values):
                     avg_value = sum(values) / len(values)
                     avg_results[metric] = avg_value
                     print(f"  {metric}: {avg_value:.2f} (values: {[f'{v:.2f}' for v in values]})")
                 else:
-                    avg_results[metric] = 0.0
-                    print(f"  {metric}: No data available")
+                    avg_results[metric] = None
+                    print(f"  {metric}: Missing or invalid iteration measurements")
 
             # 9. Performance result verification using averages
             avg_results['final_verified'] = self.check_ecmp_resource_recovery()
-            perf_pass = self._verify_performance_results(avg_results)
+            perf_pass = self._verify_performance_results(
+                avg_results, required_metrics=tuple(performance_results))
             print(f"  Performance pass: {perf_pass}")
             self.assertTrue(perf_pass, "IPv6 Maximum Route ECMP Scale Test failed")
 
@@ -1503,6 +1605,8 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
         self.flap_member_times = []
         self.flap_group_remove_times = []
         self.flap_member_remove_times = []
+        self._flap_create_sample_count = 0
+        self._flap_remove_sample_count = 0
         self._fg_group_to_nh_indices = {
             gidx: list(nh_list)
             for gidx, nh_list in self.FG_ECMP_GROUP_TO_NH_INDICES
@@ -1514,9 +1618,17 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
         Requires cleanup first so check_ecmp_resource_recovery() matches initial
         switch capacity like the generic scale test.
         """
-        if (not self.flap_group_times
-                and not self.flap_group_remove_times):
-            return
+        samples = (self.flap_group_times, self.flap_member_times,
+                   self.flap_group_remove_times, self.flap_member_remove_times)
+        self.assertTrue(all(samples), "Missing route-flap performance measurements")
+        expected_counts = (self._flap_create_sample_count, self._flap_create_sample_count,
+                           self._flap_remove_sample_count, self._flap_remove_sample_count)
+        self.assertTrue(all(len(values) == count and count > 0
+                            for values, count in zip(samples, expected_counts)),
+                        "Incomplete route-flap operation measurements")
+        self.assertTrue(all(math.isfinite(value) and value > 0
+                            for values in samples for value in values),
+                        "Invalid route-flap throughput measurements")
         final_verified = self.check_ecmp_resource_recovery()
         results = {'final_verified': final_verified}
         if self.flap_group_times:
@@ -1545,8 +1657,9 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
             self.record_spec("route_flap", "member_remove",
                              count=len(self.flap_member_remove_times),
                              actual_value=round(results['member_remove_perf'], 2))
-        perf_pass = self._verify_performance_results(results)
+        perf_pass = self._verify_performance_results(results, route_flap=True)
         print(f"  Performance pass: {perf_pass}")
+        self.assertTrue(perf_pass, "ECMP route-flap performance or recovery failed")
 
     def _print_simulate_nh_down_intent(self, nh_indices_to_down, step_detail):
         """Log which NH are treated as down and which foreground groups must shrink."""
@@ -1575,64 +1688,10 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
         Same bulk/single-object path and status handling as _create_ecmp_members.
         Uses wall-clock only (no get_timetxt); for route-flap tests.
         """
-        start_time = time.perf_counter()
-        group_to_members = {}
-        total_members = 0
-        failed_members = 0
-
-        for group, nhs in group_nh_pairs:
-            if not nhs:
-                group_to_members[group] = []
-                continue
-            if self.support_ecmp_member_bulk_api:
-                attr_counts = [2] * len(nhs)
-                next_hop_group_ids = [group] * len(nhs)
-                object_statuses = []
-                members = sai_thrift_bulk_create_next_hop_group_member(
-                    self.client,
-                    attr_counts,
-                    SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR,
-                    object_statuses,
-                    next_hop_group_id=next_hop_group_ids,
-                    next_hop_id=nhs
-                )
-                if self.status() != SAI_STATUS_SUCCESS:
-                    print(f"  Warning: Bulk member creation failed with status {self.status()}")
-                    failed_members += len(nhs)
-                    members = []
-                else:
-                    for member in members:
-                        self.assertNotEqual(member, SAI_NULL_OBJECT_ID)
-            else:
-                members = []
-                for nh in nhs:
-                    member = sai_thrift_create_next_hop_group_member(
-                        self.client,
-                        next_hop_group_id=group,
-                        next_hop_id=nh
-                    )
-                    if member != SAI_NULL_OBJECT_ID:
-                        members.append(member)
-                    else:
-                        print(f"  Warning: Member creation returned NULL object ID")
-                        failed_members += 1
-
-            group_to_members[group] = members
-            total_members += len(members)
-
-        total_time = time.perf_counter() - start_time
-        perf = total_members / total_time if total_time > 0 else 0
-
-        if print_summary:
-            denom = expected_total_for_summary
-            if denom is None:
-                denom = sum(len(nhs) for _, nhs in group_nh_pairs)
-            if failed_members > 0:
-                print(f"  ECMP Members: {total_members}/{denom} created, {failed_members} failed, {total_time:.3f}s, {perf:.2f} members/s")
-            else:
-                print(f"  ECMP Members: {total_members}/{denom} created, {total_time:.3f}s, {perf:.2f} members/s")
-
-        return group_to_members, total_members, total_time, perf
+        # Flap workloads are fixed, including background setup: -4 is an error.
+        return self._create_ecmp_member_pairs(
+            group_nh_pairs, capacity_mode=False, print_summary=print_summary,
+            expected_total_for_summary=expected_total_for_summary)
 
     def _build_foreground_groups(self):
         """Create 4 ECMP groups with specified NH sets. Returns list of (group_oid, member_oids)."""
@@ -1652,8 +1711,10 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
         for name, nhs in groups_config:
             grp = sai_thrift_create_next_hop_group(
                 self.client, type=SAI_NEXT_HOP_GROUP_TYPE_ECMP)
-            self.assertNotEqual(grp, SAI_NULL_OBJECT_ID)
-            self.ecmp_groups.append(grp)
+            if grp not in (None, SAI_NULL_OBJECT_ID):
+                self.ecmp_groups.append(grp)
+            self.assertEqual(self.status(), SAI_STATUS_SUCCESS)
+            self.assertNotIn(grp, (None, SAI_NULL_OBJECT_ID))
             pairs.append((grp, nhs))
             meta.append((name, grp))
 
@@ -1662,7 +1723,6 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
         created = []
         for name, grp in meta:
             members = mem_map.get(grp, [])
-            self.ecmp_members.extend(members)
             self.group_to_members[grp] = members
             created.append((grp, members))
             print(f"  {name}: group oid:0x{grp:016x} with {len(members)} members")
@@ -1670,25 +1730,31 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
 
     def _create_background_ecmp(self, G_2, M_2):
         """Create G_2 ECMP groups with M_2 members each from NH_2."""
-        if not self.nh_2_list or G_2 <= 0 or M_2 <= 0:
-            return []
+        self.assertTrue(self.nh_2_list, "Missing background next hops")
+        self.assertGreater(G_2, 0, "No background ECMP groups requested")
+        self.assertGreater(M_2, 0, "No background ECMP members requested")
+        self.assertLessEqual(M_2, self.max_members_per_ecmp)
+        self.assertGreaterEqual(len(self.nh_2_list), M_2)
         nh_pool = list(self.nh_2_list)
         random.shuffle(nh_pool)
         groups = []
         for _ in range(G_2):
             grp = sai_thrift_create_next_hop_group(
                 self.client, type=SAI_NEXT_HOP_GROUP_TYPE_ECMP)
-            if grp == SAI_NULL_OBJECT_ID:
-                continue
-            self.bg_groups.append(grp)
-            chosen = random.sample(nh_pool, min(M_2, len(nh_pool)))
+            if grp not in (None, SAI_NULL_OBJECT_ID):
+                self.bg_groups.append(grp)
+            self.assertEqual(self.status(), SAI_STATUS_SUCCESS, "Background ECMP group creation failed")
+            self.assertNotIn(grp, (None, SAI_NULL_OBJECT_ID))
+            chosen = random.sample(nh_pool, M_2)
             members = []
             for nh_oid in chosen:
                 m = sai_thrift_create_next_hop_group_member(
                     self.client, next_hop_group_id=grp, next_hop_id=nh_oid)
-                self.assertNotEqual(m, SAI_NULL_OBJECT_ID)
-                members.append(m)
-                self.bg_members.append(m)
+                if m not in (None, SAI_NULL_OBJECT_ID):
+                    members.append(m)
+                    self.bg_members.append(m)
+                self.assertEqual(self.status(), SAI_STATUS_SUCCESS, "Background ECMP member creation failed")
+                self.assertNotIn(m, (None, SAI_NULL_OBJECT_ID))
             self.group_to_members[grp] = members
             groups.append(grp)
         print(f"  Background ECMP: {len(groups)} groups, {M_2} members per group")
@@ -1748,8 +1814,9 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
     def _update_routes_to_new_group(self, route_entries_with_prefix, new_group_oid):
         """Update route next_hop to new_group_oid and refresh route_nh_map and fg_groups_current."""
         for route_entry, prefix in route_entries_with_prefix:
-            sai_thrift_set_route_entry_attribute(
+            status = sai_thrift_set_route_entry_attribute(
                 self.client, route_entry, next_hop_id=new_group_oid)
+            self.assertEqual(status, SAI_STATUS_SUCCESS, "Route-flap next-hop update failed")
             self.route_nh_map[prefix] = new_group_oid
             gidx = self.fg_route_prefix_to_group_idx.get(prefix)
             if gidx is not None:
@@ -1771,12 +1838,12 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
             status = sai_thrift_remove_next_hop_group_member(self.client, m)
             member_thrift_seconds += time.perf_counter() - t0
             self.assertEqual(status, SAI_STATUS_SUCCESS)
+            self._forget_member(m)
         t0 = time.perf_counter()
         status = sai_thrift_remove_next_hop_group(self.client, group_oid)
         group_thrift_seconds = time.perf_counter() - t0
         self.assertEqual(status, SAI_STATUS_SUCCESS)
-        if group_oid in self.group_to_members:
-            del self.group_to_members[group_oid]
+        self._forget_group(group_oid)
         return len(members), member_thrift_seconds, group_thrift_seconds
 
     def _simulate_nh_down(self, nh_indices_to_down):
@@ -1805,6 +1872,9 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
             step_detail.append((gidx, removed_sorted))
 
         self._print_simulate_nh_down_intent(nh_indices_to_down, step_detail)
+        if affected:
+            self._flap_create_sample_count += 1
+            self._flap_remove_sample_count += 1
 
         pending = []
         t0 = time.perf_counter()
@@ -1812,8 +1882,10 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
             remain = remaining_by_idx.get(gidx, [])
             grp = sai_thrift_create_next_hop_group(
                 self.client, type=SAI_NEXT_HOP_GROUP_TYPE_ECMP)
-            if grp == SAI_NULL_OBJECT_ID:
-                continue
+            if grp not in (None, SAI_NULL_OBJECT_ID):
+                self.ecmp_groups.append(grp)
+            self.assertEqual(self.status(), SAI_STATUS_SUCCESS, "Route-flap group creation failed")
+            self.assertNotIn(grp, (None, SAI_NULL_OBJECT_ID))
             pending.append((gidx, grp, remain))
         t_grp = time.perf_counter() - t0
         n_groups_step = len(pending)
@@ -1831,7 +1903,6 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
         new_groups = {}
         for gidx, grp, remain in pending:
             members = mem_res.get(grp, []) if remain else []
-            self.ecmp_members.extend(members)
             self.group_to_members[grp] = members
             new_groups[gidx] = grp
 
@@ -1875,6 +1946,7 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
     def _simulate_nh_up_restore_full(self):
         """Restore full 4 groups and point foreground routes back to them."""
         print("    restore all NH — rebuild 4 full foreground ECMP groups")
+        self._flap_remove_sample_count += 1
         self._fg_group_to_nh_indices = {
             gidx: list(nh_list)
             for gidx, nh_list in self.FG_ECMP_GROUP_TO_NH_INDICES
@@ -1894,7 +1966,10 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
             grp = sai_thrift_create_next_hop_group(
                 self.client, type=SAI_NEXT_HOP_GROUP_TYPE_ECMP)
             t_grp_sum += time.perf_counter() - t0g
-            self.assertNotEqual(grp, SAI_NULL_OBJECT_ID)
+            if grp not in (None, SAI_NULL_OBJECT_ID):
+                self.ecmp_groups.append(grp)
+            self.assertEqual(self.status(), SAI_STATUS_SUCCESS, "Route-flap group restore failed")
+            self.assertNotIn(grp, (None, SAI_NULL_OBJECT_ID))
             n_groups_step += 1
             mem_res, mc, tm, _ = self._create_ecmp_members_for_pairs(
                 [(grp, nhs)], print_summary=False)
@@ -1902,8 +1977,6 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
             t_mem_sum += tm
             members = mem_res.get(grp, [])
             self.group_to_members[grp] = members
-            self.ecmp_groups.append(grp)
-            self.ecmp_members.extend(members)
             old_grp = self.fg_groups_current[gidx]
             route_pairs = self._routes_pointing_to_group(old_grp)
             self._update_routes_to_new_group(route_pairs, grp)
@@ -1935,48 +2008,23 @@ class L3EcmpRouteFlapTestBase(L3EcmpScaleTestBase):
             f"({grp_rm_rate:.2f} groups/s)")
 
     def _cleanup_flap_resources(self):
-        """Clean background ECMP and topology; base cleanup handles foreground."""
-
-        for route_entry in self.bg_route_entries:
-            status = sai_thrift_remove_route_entry(self.client, route_entry)
-            self.assertEqual(status, SAI_STATUS_SUCCESS)
-        self.bg_route_entries = []
-
-        for route_entry, _ in self.fg_route_entries:
-            status = sai_thrift_remove_route_entry(self.client, route_entry)
-            self.assertEqual(status, SAI_STATUS_SUCCESS)
-        self.fg_route_entries = []
-
-        for m in self.bg_members:
-            status = sai_thrift_remove_next_hop_group_member(self.client, m)
-            self.assertEqual(status, SAI_STATUS_SUCCESS)
-        self.bg_members = []
-        for grp in self.bg_groups:
-            status = sai_thrift_remove_next_hop_group(self.client, grp)
-            self.assertEqual(status, SAI_STATUS_SUCCESS)
-        self.bg_groups = []
-        self._cleanup_background_topology()
+        """Clean each live resource once, including partially completed setup."""
+        # test_routes owns both foreground and background routes. The other
+        # route lists are scenario metadata, not additional cleanup ownership.
         self._cleanup_all_ecmp_resources()
+        self.bg_route_entries = []
+        self.fg_route_entries = []
+        self._cleanup_resource_list(
+            self.bg_members, sai_thrift_remove_next_hop_group_member, "Background ECMP member")
+        self._cleanup_resource_list(
+            self.bg_groups, sai_thrift_remove_next_hop_group, "Background ECMP group")
+        self._cleanup_background_topology()
 
     def tearDown(self):
-        for route_entry in self.bg_route_entries:
-            status = sai_thrift_remove_route_entry(self.client, route_entry)
-            self.assertEqual(status, SAI_STATUS_SUCCESS)
-
-        for route_entry, _ in self.fg_route_entries:
-            status = sai_thrift_remove_route_entry(self.client, route_entry)
-            self.assertEqual(status, SAI_STATUS_SUCCESS)
-
-        if hasattr(self, 'bg_groups') and self.bg_groups:
-            for g in self.bg_groups:
-                status = sai_thrift_remove_next_hop_group(self.client, g)
-                self.assertEqual(status, SAI_STATUS_SUCCESS)
-        if hasattr(self, 'bg_members') and self.bg_members:
-            for m in self.bg_members:
-                status = sai_thrift_remove_next_hop_group_member(self.client, m)
-                self.assertEqual(status, SAI_STATUS_SUCCESS)
-        self._cleanup_background_topology()
-        super(L3EcmpRouteFlapTestBase, self).tearDown()
+        try:
+            self._cleanup_flap_resources()
+        finally:
+            super(L3EcmpRouteFlapTestBase, self).tearDown()
 
 
 class L3IPv4EcmpRouteFlapTest(L3EcmpRouteFlapTestBase):
@@ -2022,45 +2070,49 @@ class L3IPv4EcmpRouteFlapTest(L3EcmpRouteFlapTestBase):
                     admin_v4_state=True,
                     admin_v6_state=True,
                     outer_vlan_id=vlan)
-                if sub_port == SAI_NULL_OBJECT_ID:
-                    return False
-                self.bg_rif_list.append(sub_port)
+                if sub_port not in (None, SAI_NULL_OBJECT_ID):
+                    self.bg_rif_list.append(sub_port)
+                self.assertEqual(self.status(), SAI_STATUS_SUCCESS, "Background RIF creation failed")
+                self.assertNotIn(sub_port, (None, SAI_NULL_OBJECT_ID))
                 ipv4_addr = f"10.{port_idx}.{vlan // 100}.1"
                 mac_addr = f"00:11:22:33:{port_idx:02x}:{vlan // 100:02x}"
                 nbr_entry = sai_thrift_neighbor_entry_t(
                     rif_id=sub_port,
                     ip_address=sai_ipaddress(ipv4_addr))
-                sai_thrift_create_neighbor_entry(
+                status = sai_thrift_create_neighbor_entry(
                     self.client, nbr_entry, dst_mac_address=mac_addr)
+                self.assertEqual(status, SAI_STATUS_SUCCESS, "Background neighbor creation failed")
+                self.bg_route_flap_aux_nh[nh_idx] = {
+                    'nh': None, 'rif': sub_port, 'ip': ipv4_addr}
                 nhop = sai_thrift_create_next_hop(
                     self.client,
                     type=SAI_NEXT_HOP_TYPE_IP,
                     router_interface_id=sub_port,
                     ip=sai_ipaddress(ipv4_addr))
-                if nhop == SAI_NULL_OBJECT_ID:
-                    return False
-                self.bg_route_flap_aux_nh[nh_idx] = {
-                    'nh': nhop, 'rif': sub_port, 'ip': ipv4_addr}
-                self.nh_2_list.append(nhop)
+                self.bg_route_flap_aux_nh[nh_idx]['nh'] = nhop
+                if nhop not in (None, SAI_NULL_OBJECT_ID):
+                    self.nh_2_list.append(nhop)
+                self.assertEqual(self.status(), SAI_STATUS_SUCCESS, "Background next-hop creation failed")
+                self.assertNotIn(nhop, (None, SAI_NULL_OBJECT_ID))
                 nh_idx += 1
         print("  Background topology: 128 NH_2 created (ports 16-23)")
         return True
 
     def _cleanup_background_topology(self):
         """Remove background neighbors, next hops and router interfaces."""
-        for nh_idx, info in self.bg_route_flap_aux_nh.items():
-            status = sai_thrift_remove_next_hop(self.client, info['nh'])
-            self.assertEqual(status, SAI_STATUS_SUCCESS)
+        for nh_idx, info in list(self.bg_route_flap_aux_nh.items()):
+            if info['nh'] not in (None, SAI_NULL_OBJECT_ID):
+                status = sai_thrift_remove_next_hop(self.client, info['nh'])
+                self.assertEqual(status, SAI_STATUS_SUCCESS)
+                info['nh'] = None
             nbr_entry = sai_thrift_neighbor_entry_t(
                 rif_id=info['rif'],
                 ip_address=sai_ipaddress(info['ip']))
             status = sai_thrift_remove_neighbor_entry(self.client, nbr_entry)
             self.assertEqual(status, SAI_STATUS_SUCCESS)
-        for rif in self.bg_rif_list:
-            status = sai_thrift_remove_router_interface(self.client, rif)
-            self.assertEqual(status, SAI_STATUS_SUCCESS)
-        self.bg_rif_list = []
-        self.bg_route_flap_aux_nh = {}
+            del self.bg_route_flap_aux_nh[nh_idx]
+        self._cleanup_resource_list(
+            self.bg_rif_list, sai_thrift_remove_router_interface, "Background RIF")
         self.nh_2_list = []
 
     def runTest(self):
@@ -2076,10 +2128,8 @@ class L3IPv4EcmpRouteFlapTest(L3EcmpRouteFlapTestBase):
             # 1. Create background topology (PORT16-PORT23, 128 NH_2)
             print(f"\n  [Step 1] Create background topology")
             has_bg = self._create_background_topology()
-            if has_bg and G_2 > 0 and M_2 > 0:
-                bg_groups = self._create_background_ecmp(G_2, M_2)
-            else:
-                bg_groups = []
+            self.assertTrue(has_bg, "Fixed background topology setup failed")
+            bg_groups = self._create_background_ecmp(G_2, M_2)
 
             # 2. Create 4 foreground groups and 50K foreground routes
             print(f"\n  [Step 2] Create 4 foreground groups and routes")
@@ -2119,7 +2169,7 @@ class L3IPv4EcmpRouteFlapTest(L3EcmpRouteFlapTestBase):
 
         finally:
             self._cleanup_flap_resources()
-            self._report_route_flap_performance_summary()
+        self._report_route_flap_performance_summary()
 
 
 class L3IPv6EcmpRouteFlapTest(L3EcmpRouteFlapTestBase):
@@ -2165,46 +2215,50 @@ class L3IPv6EcmpRouteFlapTest(L3EcmpRouteFlapTestBase):
                     admin_v4_state=True,
                     admin_v6_state=True,
                     outer_vlan_id=vlan)
-                if sub_port == SAI_NULL_OBJECT_ID:
-                    return False
-                self.bg_rif_list.append(sub_port)
+                if sub_port not in (None, SAI_NULL_OBJECT_ID):
+                    self.bg_rif_list.append(sub_port)
+                self.assertEqual(self.status(), SAI_STATUS_SUCCESS, "Background RIF creation failed")
+                self.assertNotIn(sub_port, (None, SAI_NULL_OBJECT_ID))
                 # IPv6 address format: 2001:port_idx:vlan_high:vlan_low::1
                 ipv6_addr = f"2001:{port_idx:02x}:{vlan // 256:02x}:{vlan % 256:02x}::1"
                 mac_addr = f"00:11:22:33:{port_idx:02x}:{vlan // 100:02x}"
                 nbr_entry = sai_thrift_neighbor_entry_t(
                     rif_id=sub_port,
                     ip_address=sai_ipaddress(ipv6_addr))
-                sai_thrift_create_neighbor_entry(
+                status = sai_thrift_create_neighbor_entry(
                     self.client, nbr_entry, dst_mac_address=mac_addr)
+                self.assertEqual(status, SAI_STATUS_SUCCESS, "Background neighbor creation failed")
+                self.bg_route_flap_aux_nh[nh_idx] = {
+                    'nh': None, 'rif': sub_port, 'ip': ipv6_addr}
                 nhop = sai_thrift_create_next_hop(
                     self.client,
                     type=SAI_NEXT_HOP_TYPE_IP,
                     router_interface_id=sub_port,
                     ip=sai_ipaddress(ipv6_addr))
-                if nhop == SAI_NULL_OBJECT_ID:
-                    return False
-                self.bg_route_flap_aux_nh[nh_idx] = {
-                    'nh': nhop, 'rif': sub_port, 'ip': ipv6_addr}
-                self.nh_2_list.append(nhop)
+                self.bg_route_flap_aux_nh[nh_idx]['nh'] = nhop
+                if nhop not in (None, SAI_NULL_OBJECT_ID):
+                    self.nh_2_list.append(nhop)
+                self.assertEqual(self.status(), SAI_STATUS_SUCCESS, "Background next-hop creation failed")
+                self.assertNotIn(nhop, (None, SAI_NULL_OBJECT_ID))
                 nh_idx += 1
         print("  Background topology: 128 NH_2 created (ports 16-23)")
         return True
 
     def _cleanup_background_topology(self):
         """Remove background neighbors, next hops and router interfaces."""
-        for nh_idx, info in self.bg_route_flap_aux_nh.items():
-            status = sai_thrift_remove_next_hop(self.client, info['nh'])
-            self.assertEqual(status, SAI_STATUS_SUCCESS)
+        for nh_idx, info in list(self.bg_route_flap_aux_nh.items()):
+            if info['nh'] not in (None, SAI_NULL_OBJECT_ID):
+                status = sai_thrift_remove_next_hop(self.client, info['nh'])
+                self.assertEqual(status, SAI_STATUS_SUCCESS)
+                info['nh'] = None
             nbr_entry = sai_thrift_neighbor_entry_t(
                 rif_id=info['rif'],
                 ip_address=sai_ipaddress(info['ip']))
             status = sai_thrift_remove_neighbor_entry(self.client, nbr_entry)
             self.assertEqual(status, SAI_STATUS_SUCCESS)
-        for rif in self.bg_rif_list:
-            status = sai_thrift_remove_router_interface(self.client, rif)
-            self.assertEqual(status, SAI_STATUS_SUCCESS)
-        self.bg_rif_list = []
-        self.bg_route_flap_aux_nh = {}
+            del self.bg_route_flap_aux_nh[nh_idx]
+        self._cleanup_resource_list(
+            self.bg_rif_list, sai_thrift_remove_router_interface, "Background RIF")
         self.nh_2_list = []
 
     def runTest(self):
@@ -2220,10 +2274,8 @@ class L3IPv6EcmpRouteFlapTest(L3EcmpRouteFlapTestBase):
         try:
             # 1. Create background topology (PORT16-PORT23, 128 NH_2)
             has_bg = self._create_background_topology()
-            if has_bg and G_2 > 0 and M_2 > 0:
-                bg_groups = self._create_background_ecmp(G_2, M_2)
-            else:
-                bg_groups = []
+            self.assertTrue(has_bg, "Fixed background topology setup failed")
+            bg_groups = self._create_background_ecmp(G_2, M_2)
 
             # 2. Create 4 foreground groups and 50K foreground routes
             group_oids = []
@@ -2260,5 +2312,5 @@ class L3IPv6EcmpRouteFlapTest(L3EcmpRouteFlapTestBase):
 
         finally:
             self._cleanup_flap_resources()
-            self._report_route_flap_performance_summary()
+        self._report_route_flap_performance_summary()
 
