@@ -77,6 +77,7 @@ def get_interfaces(duthost, tbinfo, ns_arg=""):
                 continue
             return mg_facts["minigraph_portchannels"][interface]['members'], interface
     pytest.skip("No RIF interfaces nor PortChannels, skipping the test")
+    return None, None  # not reached: pytest.skip raises
 
 
 def get_oid_for_interface(duthost, table_name, interface_name, database="database"):
