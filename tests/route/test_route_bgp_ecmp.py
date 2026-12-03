@@ -69,15 +69,22 @@ def check_route(duthost, route, operation):
         logger.info("Run cmd: %s" % asic_cmd)
         outputs.append(json.loads(duthost.shell(asic_cmd, verbose=False)['stdout']))
     if (operation == ANNOUNCE):
-        # When ASICs are not connected to each other, only the ASIC(s) peering with the
-        # announcing neighbors learn the route
-        announced = [out for out in outputs if route in out] or outputs
-        out = max(announced, key=lambda output: output[route][0]['internalNextHopActiveNum'])
-        internalNextHopActiveNum = out[route][0]['internalNextHopActiveNum']
-        logger.info("internalNextHopActiveNum = %d" % internalNextHopActiveNum)
-        if (internalNextHopActiveNum < 2):
-            logger.info("Cli output: %s" % out)
-            pytest.fail("Active next hop number is less than 2")
+        if duthost.is_multi_asic:
+            # Only the ASICs peering with the announcing neighbors learn the route over eBGP, and each of
+            # them must have both paths. Other ASICs may not have it (ASICs not connected to each other)
+            # or may learn it over iBGP from another ASIC.
+            announced = [out for out in outputs if out.get(route) and out[route][0].get('distance') == 20]
+            if not announced:
+                logger.info("Cli output: %s" % outputs)
+                pytest.fail("Route is not learned over eBGP on any ASIC")
+        else:
+            announced = outputs
+        for out in announced:
+            internalNextHopActiveNum = out[route][0]['internalNextHopActiveNum']
+            logger.info("internalNextHopActiveNum = %d" % internalNextHopActiveNum)
+            if (internalNextHopActiveNum < 2):
+                logger.info("Cli output: %s" % out)
+                pytest.fail("Active next hop number is less than 2")
     elif (operation == WITHDRAW):
         for out in outputs:
             if (out != {}):
