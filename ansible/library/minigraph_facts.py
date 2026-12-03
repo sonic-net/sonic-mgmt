@@ -298,7 +298,7 @@ def parse_host_loopback(dpg, hname):
         return lo_intfs
 
 
-def parse_dpg(dpg, hname):
+def parse_dpg(dpg, hname, config=None):
 
     def _parse_intf(intfname, ipprefix):
         ipn = ipaddress.IPNetwork(ipprefix)
@@ -483,6 +483,22 @@ def parse_dpg(dpg, hname):
             if acl_intfs:
                 acls[aclname] = acl_intfs
 
+        if config is not None:
+            ports.clear()
+            ports.update({name: {"name": name, "alias": row.get("alias", name)}
+                          for name, row in config["PORT"].items()})
+            intfs = [_parse_intf(*key.split("|", 1))
+                     for table in ("INTERFACE", "VLAN_INTERFACE") for key in config.get(table, {}) if "|" in key]
+            vlans = {
+                name: {"name": name, "vlanid": row["vlanid"],
+                       "members": [key.split("|", 1)[1] for key in config.get("VLAN_MEMBER", {})
+                                   if key.split("|", 1)[0] == name]}
+                for name, row in config.get("VLAN", {}).items()
+            }
+            dhcp_servers = sorted({server for row in config.get("VLAN", {}).values()
+                                   for server in row.get("dhcp_servers", [])})
+            dhcpv6_servers = sorted({server for row in config.get("VLAN", {}).values()
+                                     for server in row.get("dhcpv6_servers", [])})
         return intfs, lo_intfs, mgmt_intf, vlans, pcs, acls, dhcp_servers, dhcpv6_servers
     return None, None, None, None, None, None, None
 
@@ -680,7 +696,7 @@ def parse_linkmeta(meta, hname):
     return macsec_enabled_ports, macsec_neighbors
 
 
-def parse_xml(filename, hostname, asic_name=None):
+def parse_xml(filename, hostname, asic_name=None, config=None):
     mini_graph_path, root = reconcile_mini_graph_locations(filename, hostname)
 
     u_neighbors = None
@@ -746,7 +762,7 @@ def parse_xml(filename, hostname, asic_name=None):
         if asic_name is None:
             if child.tag == str(QName(ns, "DpgDec")):
                 (intfs, lo_intfs, mgmt_intf, vlans, pcs, acls,
-                 dhcp_servers, dhcpv6_servers) = parse_dpg(child, hostname)
+                 dhcp_servers, dhcpv6_servers) = parse_dpg(child, hostname, config)
             elif child.tag == str(QName(ns, "CpgDec")):
                 (bgp_sessions, bgp_asn, bgp_peers_with_range) = parse_cpg(
                     child, hostname)
@@ -772,6 +788,10 @@ def parse_xml(filename, hostname, asic_name=None):
                 (neighbors, devices, _) = parse_asic_png(child, asic_name, hostname)
             elif child.tag == str(QName(ns, "LinkMetadataDeclaration")):
                 macsec_enabled_ports, macsec_neighbors = parse_linkmeta(child, hostname)
+
+    if config is not None:
+        neighbors = {name: dict(row, namespace="") for name, row in config.get("DEVICE_NEIGHBOR", {}).items()}
+        port_name_to_index_map = {}
 
     current_device = [devices[key]
                       for key in devices if key.lower() == hostname.lower()][0]
@@ -956,7 +976,19 @@ def main():
     namespace = m_args['namespace']
 
     try:
-        results = parse_xml(filename, m_args['host'], namespace)
+        config = None
+        generic_file = "/etc/sonic/port_config_generic.json"
+        if namespace is None and m_args['filename'] is None and os.path.isfile(generic_file):
+            with open(generic_file) as source:
+                layout = json.load(source)
+            rc, output, error = module.run_command(["sonic-cfggen", "-d", "--print-data"])
+            if rc:
+                module.fail_json(msg="Failed to read Generic CONFIG_DB facts: " + error)
+            config = json.loads(output)
+            if (layout.get("profile") != "generic" or layout.get("deployment") != "active"
+                    or layout.get("hwsku") != config.get("DEVICE_METADATA", {}).get("localhost", {}).get("hwsku")):
+                module.fail_json(msg="Generic layout is not active for the running HWSKU")
+        results = parse_xml(filename, m_args['host'], namespace, config)
         results_clean = json.loads(json.dumps(results, cls=minigraph_encoder))
         module.exit_json(ansible_facts=results_clean)
     except Exception as e:

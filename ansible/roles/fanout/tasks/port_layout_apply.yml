@@ -1,7 +1,44 @@
-- name: Apply paired native fanout layouts
-  include_tasks: port_layout_peer.yml
+- name: Generate native fanout startup configuration for paired cages
+  port_alias:
+    hwsku: "{{ item.value.hwsku }}"
+    fanout_layout: "{{ item.value }}"
+    allow_fanout_reload: "{{ generic_allow_fanout_reload | default(false) | bool }}"
+  delegate_to: "{{ item.key }}"
+  become: true
   vars:
-    fanout_layout_operation: apply
-  loop: "{{ fanout_layout.keys() | sort | list }}"
+    ansible_python_interpreter: "{{ hostvars[item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
+  loop: "{{ fanout_layout | dict2items }}"
+  register: fanout_reload_configs
   loop_control:
-    loop_var: fanout_layout_peer
+    label: "{{ item.key }}"
+
+- name: Apply changed fanout configuration through the native reload
+  command: config reload -y -f
+  delegate_to: "{{ item.item.key }}"
+  become: true
+  vars:
+    ansible_python_interpreter: "{{ hostvars[item.item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
+  async: 900
+  poll: 10
+  loop: "{{ fanout_reload_configs.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when: item.reload_required and not ansible_check_mode
+
+- name: Wait for the loaded native fanout port and VLAN configuration
+  port_alias:
+    hwsku: "{{ item.value.hwsku }}"
+    fanout_layout: "{{ item.value }}"
+  delegate_to: "{{ item.key }}"
+  become: true
+  check_mode: true
+  vars:
+    ansible_python_interpreter: "{{ hostvars[item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
+  register: fanout_reload_check
+  until: not fanout_reload_check.changed
+  retries: 60
+  delay: 5
+  loop: "{{ fanout_layout | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: not ansible_check_mode

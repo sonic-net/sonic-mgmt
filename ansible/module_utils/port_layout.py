@@ -423,21 +423,8 @@ def select_modes(cages, cables, connections, base_ports, vlans, min_subports=0, 
     return selected
 
 
-def render_port_config(ports):
-    """The full PORT attributes are also merged into the normal init_cfg.json."""
-    columns = ["name", "lanes", "alias", "index", "speed"]
-    if any("role" in row for row in ports.values()):
-        columns.append("role")
-    lines = ["# " + " ".join(columns)]
-    for name in sorted(ports, key=natural_key):
-        row = dict(ports[name], name=name)
-        lines.append(" ".join(str(row.get(column, "Ext") if column == "role" else row[column])
-                              for column in columns))
-    return "\n".join(lines) + "\n"
-
-
 def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_subports=0, current_ports=None,
-                         fanouts=None, dut_name=None):
+                         fanouts=None, dut_name=None, vlan_config=None):
     """Return ordinary PORT/CABLE_LENGTH/BREAKOUT_CFG data and PTF VLAN indices."""
     cables = read_lookup(lookup)
     vlans = {int(index): vlan for index, vlan in vlan_map.items()}
@@ -503,13 +490,26 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
             "BREAKOUT_CFG": {cage: {"brkout_mode": choice["mode"]} for cage, choice in selected.items()},
             "INTERFACE": interfaces,
         },
-        "port_config_ini": render_port_config(ports),
         "port_vlan_map": port_vlans,
-        "physical_ports": [
-            name for name in port_names if _physical_port(name, ports[name], effective_connections, base_ports)],
         "service_ports": sorted(service_ports, key=natural_key),
         "routed_port_indices": routed_indices,
     }
+    if vlan_config is not None:
+        if len(vlan_config) != 1:
+            raise ValueError("Generic requires one downlink VLAN")
+        vlan, properties = next(iter(vlan_config.items()))
+        result["config"]["VLAN"] = {vlan: {"vlanid": str(properties["id"])}}
+        for field in ("dhcp_servers", "dhcpv6_servers"):
+            if properties.get(field):
+                result["config"]["VLAN"][vlan][field] = copy.deepcopy(properties[field])
+        result["config"]["VLAN_INTERFACE"] = {vlan: {}}
+        for field in ("prefix", "prefix_v6"):
+            if field in properties:
+                result["config"]["VLAN_INTERFACE"][vlan + "|" + properties[field]] = {}
+        result["config"]["VLAN_MEMBER"] = {
+            vlan + "|" + port_names[index]: {"tagging_mode": "untagged"}
+            for index in port_vlans if index not in routed_indices
+        }
     if fanouts is not None:
         peers = {}
         for choice in selected.values():
@@ -553,3 +553,165 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
             peer["baseline"]["cable_lengths"] = remap_cable_lengths(current, peer["baseline"]["ports"], cables)
         result.update(dut_name=dut_name, device_conn=effective_connections, fanout_config=peers)
     return result
+
+
+def port_field_value(key, value):
+    if key == "adv_speeds" and value is not None:
+        values = value if isinstance(value, list) else str(value).split(",")
+        return tuple(sorted(str(item).lower() for item in values))
+    return str(value)
+
+
+def fanout_vlan_members(layout):
+    members = {}
+    for port, policy in layout.get("port_vlans", {}).items():
+        mode = policy.get("mode", "Access").lower()
+        if mode not in ("access", "trunk"):
+            raise ValueError("Unsupported fanout VLAN mode for " + port)
+        ids = policy.get("vlanlist")
+        if ids is None:
+            ids = []
+            for part in str(policy.get("vlanids", "")).split(","):
+                if not part:
+                    continue
+                bounds = [int(value) for value in part.split("-")]
+                if len(bounds) not in (1, 2) or bounds[0] > bounds[-1]:
+                    raise ValueError("Invalid fanout VLAN range")
+                ids.extend(range(bounds[0], bounds[-1] + 1))
+        if any(not 1 <= int(vid) <= 4094 for vid in ids) or mode == "access" and len(ids) > 1:
+            raise ValueError("Invalid fanout transport VLAN for " + port)
+        for vid in ids:
+            members["Vlan{}|{}".format(vid, port)] = {
+                "tagging_mode": "untagged" if mode == "access" else "tagged"}
+    return members
+
+
+def generate_fanout_config(config, layout, cages):
+    """Override owned cage rows in a complete native configuration for config reload."""
+    if config.get("DEVICE_METADATA", {}).get("localhost", {}).get("hwsku") != layout.get("hwsku"):
+        raise ValueError("Fanout configuration does not match the actual HWSKU")
+    expected = layout.get("ports", {})
+    if not expected or not layout.get("cages") or not config.get("PORT"):
+        raise ValueError("Native fanout port layout is empty")
+    owned, covered = set(), set()
+    for cage, mode in layout["cages"].items():
+        if cage not in cages:
+            raise ValueError("Unknown native fanout cage " + cage)
+        lanes = _cage_lanes(cages[cage])
+        selected = {name: row for name, row in expected.items() if _lanes(row) <= lanes}
+        candidates = [choice for choice in cages[cage] if choice["mode"] == mode
+                      and _port_signature(choice["ports"]) == _port_signature(selected)]
+        if not candidates or any(
+                str(row.get(field)) != str(candidates[0]["ports"][name][field])
+                for name, row in selected.items() for field in ("alias", "index", "subport")
+                if field in candidates[0]["ports"][name]):
+            raise ValueError("Noncanonical native fanout layout for " + cage)
+        covered.update(selected)
+        owned.update(name for choice in cages[cage] for name in choice["ports"])
+    if covered != set(expected) or set(layout.get("port_vlans", {})) - covered:
+        raise ValueError("Fanout layout contains ports outside its native cages")
+    lanes = set().union(*(_lanes(row) for row in expected.values()))
+    if any(_lanes(row) & lanes and (not _lanes(row) <= lanes or name not in owned)
+           for name, row in config["PORT"].items()):
+        raise ValueError("Fanout layout overlaps an unrelated current port")
+    bindings = (
+        "PORT_QOS_MAP", "BUFFER_PG", "BUFFER_QUEUE", "BUFFER_PORT_INGRESS_PROFILE_LIST",
+        "BUFFER_PORT_EGRESS_PROFILE_LIST", "QUEUE", "PFC_WD",
+    )
+    managed = set(bindings) | {"PORT", "BREAKOUT_CFG", "VLAN_MEMBER", "DEVICE_NEIGHBOR", "CABLE_LENGTH"}
+    for table, rows in config.items():
+        if table in managed or not isinstance(rows, dict):
+            continue
+        if any(set(key.replace("|", ",").split(",")) & owned for key in rows):
+            raise ValueError("Unsupported native fanout port dependency in " + table)
+        for row in rows.values():
+            if not isinstance(row, dict):
+                continue
+            for field in ("port", "ports", "members", "ifname", "interface"):
+                value = row.get(field, [])
+                if set(value if isinstance(value, list) else str(value).split(",")) & owned:
+                    raise ValueError("Unsupported native fanout port dependency in " + table)
+    desired_members = fanout_vlan_members(layout)
+    allowed = fanout_vlan_members(layout.get("baseline", layout))
+    if ({key.split("|")[0] for key in desired_members} - {key.split("|")[0] for key in allowed}
+            or any(key.split("|")[0] not in config.get("VLAN", {}) for key in desired_members)):
+        raise ValueError("Generated fanout VLANs are absent from the original wiring")
+    desired_neighbors = layout.get("device_neighbors", {})
+    for name, row in config.get("DEVICE_NEIGHBOR", {}).items():
+        if name in owned and all(row != source.get(name) for source in (
+                desired_neighbors, layout.get("baseline", {}).get("device_neighbors", {}),
+                layout.get("current_device_neighbors", {}))):
+            raise ValueError("Fanout neighbor differs from verified physical wiring: " + name)
+    if (set(desired_neighbors) - owned
+            or any(row.get("name") != layout.get("dut_name") or not row.get("port")
+                   for row in desired_neighbors.values())):
+        raise ValueError("Fanout neighbor belongs to an unrelated DUT")
+
+    generated = copy.deepcopy(config)
+    for cage, mode in layout["cages"].items():
+        cage_lanes = _cage_lanes(cages[cage])
+        current = {name: row for name, row in config["PORT"].items() if _lanes(row) <= cage_lanes}
+        selected = {name: row for name, row in expected.items() if _lanes(row) <= cage_lanes}
+        if not current or set().union(*(_lanes(row) for row in current.values())) != cage_lanes:
+            raise ValueError("Incomplete current native fanout cage " + cage)
+        if _port_signature(current) != _port_signature(selected):
+            for table in bindings:
+                if table not in config:
+                    continue
+                samples = [
+                    {key.partition("|")[2]: value for key, value in config[table].items()
+                     if name in key.split("|", 1)[0].split(",")}
+                    for name in current
+                ]
+                if any(sample != samples[0] for sample in samples[1:]):
+                    raise ValueError("Cannot expand nonuniform native fanout policy in " + table)
+                if table == "PORT_QOS_MAP" and str(samples[0].get("", {}).get("pfc_enable", "")) != "":
+                    raise ValueError("Generic breakout requires native lossy fanout policy")
+                if table in ("BUFFER_PG", "BUFFER_QUEUE"):
+                    for row in samples[0].values():
+                        profile = str(row["profile"]).strip("[]").split("|")[-1]
+                        if profile not in config.get("BUFFER_PROFILE", {}) or int(
+                                config["BUFFER_PROFILE"][profile].get("xoff", "0")):
+                            raise ValueError("Generic breakout requires native lossy buffer bindings")
+                rows = {}
+                for key, row in generated[table].items():
+                    names, separator, suffix = key.partition("|")
+                    retained = [name for name in names.split(",") if name not in current]
+                    if retained:
+                        rows[",".join(retained) + separator + suffix] = row
+                rows.update({name + ("|" + suffix if suffix else ""): copy.deepcopy(row)
+                             for name in selected for suffix, row in samples[0].items()})
+                generated[table] = rows
+        for name in current:
+            del generated["PORT"][name]
+        for name, row in selected.items():
+            previous = current.get(name, {})
+            target = copy.deepcopy(previous) if _matches_ports({"ports": {name: row}}, current) else {}
+            for field, value in row.items():
+                target[field] = copy.deepcopy(
+                    previous[field] if field in previous
+                    and port_field_value(field, previous[field]) == port_field_value(field, value) else value)
+            generated["PORT"][name] = target
+        generated.setdefault("BREAKOUT_CFG", {}).setdefault(cage, {})["brkout_mode"] = mode
+    for table, replacement in (("VLAN_MEMBER", desired_members), ("DEVICE_NEIGHBOR", desired_neighbors)):
+        rows = {key: value for key, value in config.get(table, {}).items()
+                if (key.split("|")[-1] if table == "VLAN_MEMBER" else key) not in owned}
+        rows.update(copy.deepcopy(replacement))
+        if rows:
+            generated[table] = rows
+        else:
+            generated.pop(table, None)
+    cables = layout.get("cable_lengths")
+    if cables is None:
+        cables = remap_cable_lengths(config["PORT"], expected, config.get("CABLE_LENGTH", {}))
+    if "CABLE_LENGTH" in config or cables:
+        generated["CABLE_LENGTH"] = {
+            group: {name: length for name, length in rows.items() if name not in owned}
+            for group, rows in config.get("CABLE_LENGTH", {}).items()}
+        for group, rows in cables.items():
+            if set(rows) - set(expected) or any(
+                    not isinstance(value, str) or not value.endswith("m") or not value[:-1].isdigit()
+                    for value in rows.values()):
+                raise ValueError("Fanout cable annotations contain unrelated ports")
+            generated["CABLE_LENGTH"].setdefault(group, {}).update(rows)
+    return generated

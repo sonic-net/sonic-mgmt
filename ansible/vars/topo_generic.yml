@@ -14,5 +14,4 @@ topology:
           intfs: []
 configuration_properties:
   common:
-    dut_asn: 64601
     dut_type: ToRRouter

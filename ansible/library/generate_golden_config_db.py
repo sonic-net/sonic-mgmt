@@ -27,7 +27,7 @@ Description:
         golden_config_db.json. This module is to generate required /etc/sonic/golden_config_db.json
     Input:
         topo_name: Name of current topo
-        port_config_file: Explicit generated port map; port_config then produces a complete configuration for reload
+        port_config: Generated Generic layout, including CONFIG_DB tables and PTF bindings
         finalize_generic_buffers: Complete Generic PG/PFC allocation after native port creation
 '''
 
@@ -181,8 +181,6 @@ class GenerateGoldenConfigDBModule(object):
         self.module = AnsibleModule(argument_spec=dict(topo_name=dict(required=True, type='str'),
                                     port_index_map=dict(required=False, type='dict', default=None),
                                     port_config=dict(required=False, type='dict', default={}),
-                                    port_config_file=dict(required=False, type='path', default=None),
-                                    service_ports=dict(required=False, type='list', elements='str', default=[]),
                                     finalize_generic_buffers=dict(required=False, type='bool', default=False),
                                     port_speeds=dict(required=False, type='dict', default=None),
                                     port_override_from_links=dict(required=False, type='bool', default=False),
@@ -206,15 +204,17 @@ class GenerateGoldenConfigDBModule(object):
                                     supports_check_mode=True)
         self.topo_name = self.module.params['topo_name']
         self.port_index_map = self.module.params['port_index_map']
-        self.port_config = self.module.params['port_config']
-        self.port_config_file = self.module.params['port_config_file']
-        self.service_ports = self.module.params['service_ports']
+        self.generic_layout = self.module.params['port_config']
+        self.port_config = self.generic_layout.get('config', {})
+        self.service_ports = self.generic_layout.get('service_ports', [])
         self.finalize_generic_buffers = self.module.params['finalize_generic_buffers']
         self.generic_headroom_limits = None
         self.port_speeds = self.module.params['port_speeds']
         self.port_override_from_links = self.module.params['port_override_from_links']
-        if self.port_config and not self.port_config_file:
-            self.module.fail_json(msg="port_config requires port_config_file")
+        required_tables = ("PORT", "CABLE_LENGTH", "BREAKOUT_CFG", "INTERFACE", "VLAN", "VLAN_INTERFACE", "VLAN_MEMBER")
+        if self.generic_layout and (self.topo_name != "generic" or not self.port_config.get("PORT")
+                                    or any(table not in self.port_config for table in required_tables)):
+            self.module.fail_json(msg="port_config requires the generated Generic layout")
         if self.port_config and self.port_override_from_links:
             self.module.fail_json(msg="port_config cannot be combined with port_override_from_links")
         if self.finalize_generic_buffers and (self.topo_name != "generic" or not self.port_config):
@@ -225,6 +225,9 @@ class GenerateGoldenConfigDBModule(object):
         self.num_asics = self.module.params['num_asics']
         self.hwsku = self.module.params['hwsku']
         self.platform, dut_hwsku = device_info.get_platform_and_hwsku()
+        if self.generic_layout and (self.generic_layout.get("profile") != "generic"
+                                    or self.generic_layout.get("hwsku") != dut_hwsku):
+            self.module.fail_json(msg="Generic layout does not match the real installed HWSKU")
         # Use DUT's own hwsku as fallback only when port override is active
         if self.port_override_from_links and not self.hwsku and dut_hwsku:
             self.hwsku = dut_hwsku
@@ -350,8 +353,6 @@ class GenerateGoldenConfigDBModule(object):
 
     def _get_minigraph_config(self):
         command = ["sonic-cfggen", "-H", "-m", "-j", "/etc/sonic/init_cfg.json", "--print-data"]
-        if self.port_config_file:
-            command.extend(["-p", self.port_config_file])
         rc, out, err = self.module.run_command(command)
         if rc != 0:
             self.module.fail_json(msg="Failed to get config from minigraph: {}".format(err))
@@ -1809,8 +1810,6 @@ class GenerateGoldenConfigDBModule(object):
         platform's port_config file explicitly to get the same pristine
         render.
         """
-        if self.port_config_file:
-            return self._get_minigraph_config().get('PORT', {})
         cmd = "sonic-cfggen -H -m -j /etc/sonic/init_cfg.json --print-data"
         try:
             port_config_path = device_info.get_path_to_port_config_file()
@@ -1931,16 +1930,15 @@ class GenerateGoldenConfigDBModule(object):
 
         if self.port_config:
             config_dict = json.loads(config)
-            native_ports = config_dict.get("PORT", {})
             config_dict.update(copy.deepcopy(self.port_config))
-            for name, row in config_dict.get("PORT", {}).items():
-                if name in self.service_ports:
-                    continue
-                # Native PORT uses the explicit generated -p map, including breakout children.
-                # Do not inherit speed-specific PHY settings from a different cage/base mode.
-                for field in ("autoneg", "fec"):
-                    if field in native_ports.get(name, {}):
-                        row[field] = native_ports[name][field]
+            config_dict["DEVICE_NEIGHBOR"] = {
+                name: {"name": link["peerdevice"], "port": link["peerport"]}
+                for name, link in self.generic_layout["device_conn"].items()
+            }
+            for name in ("EVERFLOW", "EVERFLOWV6"):
+                acl = config_dict.get("ACL_TABLE", {}).get(name)
+                if acl is not None and acl.get("ports") == []:
+                    acl["ports"] = list(config_dict["DEVICE_NEIGHBOR"])
             config = json.dumps(config_dict, indent=4)
 
         # set switch-host admin_up by default for BMC

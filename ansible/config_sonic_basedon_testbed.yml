@@ -272,12 +272,17 @@
       sort_by_index: false
     when: switch_type is defined and switch_type == "voq" and type == "kvm"
 
+  - name: Read the generated Generic layout for golden CONFIG_DB overrides
+    include_vars:
+      file: "vars/topo_generic_{{ testbed_name }}.yml"
+      name: generic_topology
+    when: topo == 'generic' and init_cfg_profile is not defined
+
   - name: Use the generated Generic DUT configuration
     set_fact:
-      port_config: "{{ vm_topo_config['DUT']['port_config'] }}"
-      port_config_file: /etc/sonic/port_config_generic.ini
-      sort_by_index: false
+      port_config: "{{ generic_topology.topology.DUT.port_config }}"
       neighbor_eosvm_mgmt: {}
+      enable_data_plane_acl: false
     when: topo == 'generic' and init_cfg_profile is not defined
 
   - name: Inspect native Generic state before standard deployment
@@ -302,16 +307,24 @@
           port_layout_dut: "{{ inventory_hostname }}"
 
       - name: Revalidate the Generic layout against actual fanout capabilities
+        vars:
+          generic_vlan: >-
+            {{ vm_topo_config.DUT.vlan_configs[vm_topo_config.DUT.vlan_configs.default_vlan_config] |
+               dict2items | first }}
         port_alias:
           hwsku: "{{ hwsku }}"
           generate_config: true
           device_conn: "{{ fanout_layout_graph.ansible_facts.device_conn[inventory_hostname] }}"
           vlan_map: "{{ device_vlan_map_list[inventory_hostname] }}"
+          vlan_config: >-
+            {{ {generic_vlan.key: generic_vlan.value | combine({
+              'dhcp_servers': dhcp_servers | default([]),
+              'dhcpv6_servers': dhcpv6_servers | default([])})} }}
           min_subports: "{{ generic_min_subports | default(0) }}"
           fanout_facts: "{{ fanout_port_config_facts }}"
           fanout_baseline: >-
             {{ generic_port_config_state.config.fanout_config |
-               default(vm_topo_config.DUT.port_config.fanout_config | default(omit, true), true) }}
+               default(generic_topology.topology.DUT.port_config.fanout_config | default(omit, true), true) }}
           dut_name: "{{ inventory_hostname }}"
         become: true
         when: topo == 'generic'
@@ -319,14 +332,9 @@
       - name: Require the standard PTF binding to match the paired Generic layout
         assert:
           that:
-            - port_config.port_config_ini == vm_topo_config.DUT.port_config.port_config_ini
-            - port_config.port_vlan_map == vm_topo_config.DUT.port_config.port_vlan_map
+            - port_config.config == generic_topology.topology.DUT.port_config.config
+            - port_config.port_vlan_map == generic_topology.topology.DUT.port_config.port_vlan_map
           fail_msg: "Generic layout/PTF mapping changed; run add-topo with this source before deploy-mg"
-        when: topo == 'generic'
-
-      - name: Keep the standard Generic port configuration path
-        set_fact:
-          port_config_file: /etc/sonic/port_config_generic.ini
         when: topo == 'generic'
 
       - name: Record the validated paired layout before fanout application
@@ -348,7 +356,7 @@
         become: true
         when: topo != 'generic'
 
-      - name: Apply Generic targets or restore original peer layouts without a switch reload
+      - name: Apply Generic targets or restore original peer layouts through native reload
         include_role:
           name: fanout
           tasks_from: port_layout_apply
@@ -359,18 +367,9 @@
       - init_cfg_profile is not defined
       - topo == 'generic' or generic_port_config_state.needs_restore | default(false)
 
-  - name: Install generated Generic port configuration
-    copy:
-      content: "{{ port_config.port_config_ini }}"
-      dest: "{{ port_config_file }}"
-      mode: "0644"
-    become: true
-    when: topo == 'generic' and init_cfg_profile is not defined and deploy | default(false) | bool
-
   - name: find interface name mapping and individual interface speed if defined from dut
     port_alias:
       hwsku: "{{ hwsku }}"
-      port_config: "{{ port_config.config.PORT if port_config is defined and topo == 'generic' else omit }}"
       card_type: "{{ card_type | default('fixed') }}"
       hostname: "{{ inventory_hostname | default('') }}"
       switchids: "{{ switchids | default([]) }}"
@@ -381,7 +380,6 @@
   - name: find interface name mapping and individual interface speed if defined with local data
     port_alias:
       hwsku: "{{ hwsku }}"
-      port_config: "{{ port_config.config.PORT if port_config is defined and topo == 'generic' else omit }}"
       num_asic: "{{ num_asics }}"
       card_type: "{{ card_type | default('fixed') }}"
       hostname: "{{ inventory_hostname | default('') }}"
@@ -390,15 +388,6 @@
       sort_by_index: "{{ sort_by_index | default(true) }}"
     delegate_to: localhost
     when: (deploy is not defined or deploy|bool == false) and not (is_bmc_topo | bool)
-
-  - name: Use generated Generic minigraph connection view
-    set_fact:
-      generic_minigraph_device_conn: >-
-        {{ device_conn | combine({inventory_hostname:
-          (port_config.device_conn | default(device_conn[inventory_hostname])) | dict2items |
-          selectattr('key', 'in', port_config.physical_ports) |
-          items2dict}) }}
-    when: topo == 'generic' and init_cfg_profile is not defined
 
   - name: find and generate fabric ASIC information
     fabric_info:
@@ -445,7 +434,10 @@
 
   - name: set is_tor_dut fact (aggregator dut_types contain the 'tor' substring but are NOT ToRs)
     set_fact:
-      is_tor_dut: "{{ ('tor' in vm_topo_config['dut_type'] | lower) and ('aggregator' not in vm_topo_config['dut_type'] | lower) }}"
+      # Generic data-plane tables are supplied by golden config, not the baseline XML.
+      is_tor_dut: >-
+        {{ topo != 'generic' and ('tor' in vm_topo_config['dut_type'] | lower)
+           and ('aggregator' not in vm_topo_config['dut_type'] | lower) }}
 
   - name: find all enabled host_interfaces
     set_fact:
@@ -720,19 +712,16 @@
           src: 'templates/docker_http_proxy.j2'
           dest: '/etc/systemd/system/docker.service.d/http-proxy.conf'
           force: yes
-        register: docker_proxy_config
 
       - name: restart docker service, let docker proxy takes effect
         systemd:
           state: restarted
           daemon_reload: yes
           name: docker
-        when: topo != 'generic' or docker_proxy_config.changed
 
       - name: Wait 60s for docker containers to restart
         pause:
           seconds: 60
-        when: topo != 'generic' or docker_proxy_config.changed
     become: true
     when: proxy_env is defined and deploy is defined and deploy|bool == true
 
@@ -777,6 +766,12 @@
           bgp_confd_asn: "{{ hostvars[inventory_hostname]['configuration_properties']['common']['dut_confed_asn'] | default(None) }}"
           bgp_confd_peers: "{{ hostvars[inventory_hostname]['configuration_properties']['common']['dut_confed_peers'] | default(None) }}"
 
+      - name: saved original minigraph file in SONiC DUT(ignore errors when file does not exist)
+        shell: mv /etc/sonic/minigraph.xml /etc/sonic/minigraph.xml.orig
+        become: true
+        ignore_errors: true
+        when: init_cfg_profile is not defined
+
       - name: Determine if configuring IPv6-only management (based on use_ipv6_mgmt flag, not current ansible_host)
         set_fact:
             sonic_mgmt_ipv6: "{{ use_ipv6_mgmt is defined and use_ipv6_mgmt|bool == true }}"
@@ -809,36 +804,11 @@
 
       - debug: msg="tacacs_servers {{ tacacs_servers }}"
 
-      - name: saved original minigraph file in SONiC DUT(ignore errors when file does not exist)
-        command: mv /etc/sonic/minigraph.xml /etc/sonic/minigraph.xml.orig
-        become: true
-        ignore_errors: true
-        when: init_cfg_profile is not defined and topo != 'generic'
-
       - name: create new minigraph file for SONiC device
-        template:
-          src: templates/minigraph_template.j2
-          dest: /etc/sonic/minigraph.xml
-          backup: "{{ topo == 'generic' }}"
-        register: minigraph_render
+        template: src=templates/minigraph_template.j2
+                  dest=/etc/sonic/minigraph.xml
         become: true
         when: init_cfg_profile is not defined
-
-      - name: Preserve the previous minigraph as the original backup
-        copy:
-          remote_src: true
-          src: "{{ minigraph_render.backup_file }}"
-          dest: /etc/sonic/minigraph.xml.orig
-          mode: preserve
-        become: true
-        when: topo == 'generic' and init_cfg_profile is not defined and minigraph_render.backup_file is defined
-
-      - name: Remove the preserved Generic minigraph timestamped backup
-        file:
-          path: "{{ minigraph_render.backup_file }}"
-          state: absent
-        become: true
-        when: topo == 'generic' and init_cfg_profile is not defined and minigraph_render.backup_file is defined
 
       - block:
         - name: Load variables from vars/init_cfg_profiles.yml
@@ -1078,9 +1048,7 @@
       - name: Generate golden_config_db.json
         generate_golden_config_db:
           topo_name: "{{ topo }}"
-          port_config: "{{ port_config.config if topo == 'generic' else omit }}"
-          port_config_file: "{{ port_config_file if topo == 'generic' else omit }}"
-          service_ports: "{{ port_config.service_ports if topo == 'generic' else omit }}"
+          port_config: "{{ port_config if topo == 'generic' else omit }}"
           port_index_map: "{{ port_index_map | default({}) }}"
           port_speeds: "{{ (lab_csv_result.stdout | from_json).port_speeds if (port_override_from_links | default(false) | bool) and lab_csv_result is defined and lab_csv_result.rc == 0 else omit }}"
           port_override_from_links: "{{ port_override_from_links | default(false) | bool }}"
@@ -1098,7 +1066,7 @@
           console_ports: "{{ device_serial_link[inventory_hostname] | default(omit) if 'c0' in topo else omit }}"
           enabled_dpu_indices: "{{ (testbed_facts.enabled_dpus[inventory_hostname] | map(attribute='dpu_index') | list) if (testbed_facts.enabled_dpus is defined and inventory_hostname in testbed_facts.enabled_dpus) else omit }}"
           lacp_fast_rate: "{{ lacp_fast_rate | default(false) }}"
-          device_conn: "{{ generic_minigraph_device_conn[inventory_hostname] if topo == 'generic' else device_conn[inventory_hostname] | default({}) }}"
+          device_conn: "{{ port_config.device_conn if topo == 'generic' else device_conn[inventory_hostname] | default({}) }}"
         become: true
         when: enable_macsec is not defined and init_cfg_profile is not defined
 
@@ -1133,7 +1101,7 @@
           register: load_minigraph_result
           failed_when:
             - load_minigraph_result.rc != 0
-            - "'no such option: --override_config' not in load_minigraph_result.stderr"
+            - "topo == 'generic' or 'no such option: --override_config' not in load_minigraph_result.stderr"
           # When switching to IPv6-only, the management IP changes and connection may drop
           # Use async to prevent SSH connection timeout from failing the task
           async: "{{ 300 if (use_ipv6_mgmt|default(false)|bool) else 0 }}"
@@ -1165,6 +1133,7 @@
             shell: config save -y
           when:
           - init_cfg_profile is not defined
+          - topo != 'generic'
           - hwsku is defined
           - hwsku == 'Mellanox-SN5640-C508O1X2'
 
@@ -1182,20 +1151,12 @@
           - hwsku is defined
           - hwsku == 'cisco-8101-p4-32x100-vs'
           - not (use_ipv6_mgmt|default(false)|bool)
-        when: init_cfg_profile is not defined and topo != 'generic'
+        when: init_cfg_profile is not defined
 
       - name: SONiC config reload to pick up config_db.json
         command: config reload -y
         become: yes
         when: init_cfg_profile is defined
-
-      - name: Load generated Generic configuration without changing startup
-        command: config reload -y /etc/sonic/golden_config_db.json
-        become: true
-        async: "{{ 300 if use_ipv6_mgmt | default(false) | bool else 0 }}"
-        poll: "{{ 0 if use_ipv6_mgmt | default(false) | bool else 15 }}"
-        register: generic_reload
-        when: topo == 'generic' and init_cfg_profile is not defined
 
       - name: Use IPv6 management after Generic reload
         set_fact:
@@ -1220,9 +1181,9 @@
           timeout: 600
         changed_when: false
 
-      - name: Wait for generated Generic reload to complete
+      - name: Wait for Generic native minigraph load to complete
         async_status:
-          jid: "{{ generic_reload.ansible_job_id }}"
+          jid: "{{ load_minigraph_result_ipv6.ansible_job_id }}"
         register: generic_reload_status
         until: generic_reload_status.finished | bool
         retries: 30
@@ -1234,9 +1195,7 @@
         generate_golden_config_db:
           topo_name: "{{ topo }}"
           hwsku: "{{ hwsku }}"
-          port_config: "{{ port_config.config }}"
-          port_config_file: /etc/sonic/port_config_generic.ini
-          service_ports: "{{ port_config.service_ports }}"
+          port_config: "{{ port_config }}"
           finalize_generic_buffers: true
         become: true
         register: generic_lossless_finalization
@@ -1660,7 +1619,6 @@
           state: absent
         loop:
           - /etc/sonic/port_config_generic.json
-          - /etc/sonic/port_config_generic.ini
         become: true
         when:
           - topo != 'generic'

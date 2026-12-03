@@ -153,11 +153,18 @@
       register: previous_generic_layout
 
     - name: Calculate canonical port configuration using existing lab connections
+      vars:
+        generic_vlan: >-
+          {{ topology.DUT.vlan_configs[topology.DUT.vlan_configs.default_vlan_config] | dict2items | first }}
       port_alias:
         hwsku: "{{ hostvars[duts_name].hwsku }}"
         generate_config: true
         device_conn: "{{ device_conn[duts_name] }}"
         vlan_map: "{{ device_vlan_map_list[duts_name] }}"
+        vlan_config: >-
+          {{ {generic_vlan.key: generic_vlan.value | combine({
+            'dhcp_servers': hostvars[duts_name].dhcp_servers | default([]),
+            'dhcpv6_servers': hostvars[duts_name].dhcpv6_servers | default([])})} }}
         min_subports: "{{ generic_min_subports | default(0) }}"
         fanout_facts: "{{ fanout_port_config_facts }}"
         fanout_baseline: >-
@@ -194,20 +201,6 @@
       delegate_to: localhost
       become: false
 
-    - name: Record paired layout before modifying fanout cages
-      copy:
-        content: "{{ port_config | combine({'deployment': 'pending'}) | to_nice_json }}"
-        dest: /etc/sonic/port_config_generic.json
-        mode: "0600"
-      delegate_to: "{{ duts_name }}"
-      become: true
-
-    - name: Align leaf fanout breakout before standard PTF binding
-      include_role:
-        name: fanout
-        tasks_from: port_layout_apply
-      vars:
-        fanout_layout: "{{ port_config.fanout_config }}"
     when: topo == 'generic'
 
   - name: Determine if the testbed is a VS testbed

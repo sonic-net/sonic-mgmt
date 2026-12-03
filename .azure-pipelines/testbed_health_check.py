@@ -99,7 +99,6 @@ class TestbedHealthChecker:
         self.is_multi_asic = False
         self.is_chassis = False
         self.generic_layouts = {}
-        self.fanout_hosts = {}
 
         self.inventory = inventory
         self.testbed_name = testbed_name
@@ -327,7 +326,7 @@ class TestbedHealthChecker:
                     module_attrs={"become": True, "async": DUT_BASIC_FACTS_TIMEOUT_SECONDS,
                                   "poll": ANSIBLE_POLL_INTERVAL_SECONDS},
                 )["ansible_facts"]["generic_port_config_state"]
-                if layout_state["config"] or layout_state["legacy"]:
+                if layout_state["config"]:
                     self.generic_layouts[sonichost.hostname] = layout_state
                     if (layout_state["config"]
                             and set(layout_state["config"].get("fanout_config", {})) != set(peer_devices)):
@@ -362,7 +361,6 @@ class TestbedHealthChecker:
                         raise HostInitFailed("Missing native fanout credentials for " + fanout_hostname)
 
                 is_reachable, result = fanouthost.reachable()
-                self.fanout_hosts[fanout_hostname] = fanouthost
 
                 logger.info(result)
 
@@ -594,34 +592,19 @@ class TestbedHealthChecker:
             raise TestbedUnhealthy(self.check_result.errmsg)
 
     def check_generic_port_layout(self, sonichost):
-        """Check declared Generic ports and paired fanouts, including missing/admin-down ports."""
-        state = self.generic_layouts[sonichost.hostname]
-        if state["legacy"]:
-            return {"health_errors": ["Legacy Generic lacks paired expectations; run add-topo and deploy-mg"]}
-        layout = state["config"]
+        """Check all declared DUT fields before the standard expected-up interface check."""
+        layout = self.generic_layouts[sonichost.hostname]["config"]
         errors = []
         if layout.get("deployment") != "active":
             errors.append("Generic paired deployment has not completed")
-        dut_layout = {
-            "hwsku": layout["hwsku"],
-            "cages": {cage: value["brkout_mode"] for cage, value in layout["config"]["BREAKOUT_CFG"].items()},
-            "ports": layout["config"]["PORT"],
-            "interfaces": layout["config"].get("INTERFACE", {}),
-        }
-        attributes = {"become": True, "async": DUT_BASIC_FACTS_TIMEOUT_SECONDS,
-                      "poll": ANSIBLE_POLL_INTERVAL_SECONDS}
-        result = sonichost.fanout_port_config(layout=dut_layout, action="check", module_attrs=attributes)
-        errors.extend("DUT: " + error for error in result["health_errors"])
-        peers = {}
-        for name, expected in layout["fanout_config"].items():
-            if name not in self.fanout_hosts:
-                errors.append("Missing declared fanout " + name)
-                continue
-            checked = self.fanout_hosts[name].fanout_port_config(
-                layout=expected, action="check", module_attrs=attributes)
-            peers[name] = checked
-            errors.extend(name + ": " + error for error in checked["health_errors"])
-        return {"dut": result, "fanouts": peers, "health_errors": errors}
+        state = sonichost.port_alias(
+            hwsku=layout["hwsku"], inspect_config=True, dut_name=sonichost.hostname,
+            module_attrs={"become": True, "async": DUT_BASIC_FACTS_TIMEOUT_SECONDS,
+                          "poll": ANSIBLE_POLL_INTERVAL_SECONDS},
+        )["ansible_facts"]["generic_port_config_state"]
+        if not state["active"]:
+            errors.append("Generic PORT names or declared fields differ from the deployed layout")
+        return {"health_errors": errors}
 
     def check_interface_status_of_up_ports(self):
         """
@@ -712,7 +695,7 @@ class TestbedHealthChecker:
                         failed = True
                         self.check_result.errmsg.extend(checked["health_errors"])
                     expected = self.generic_layouts[hostname]["config"]
-                    expected_ports = expected["config"]["PORT"] if expected else dict(ports)
+                    expected_ports = expected["config"]["PORT"]
                     up_ports = [p for p, value in expected_ports.items() if value.get("admin_status") == "up"]
                 else:
                     up_ports = [p for p, v in ports if v.get('admin_status', None) == 'up']

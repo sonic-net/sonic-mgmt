@@ -1,23 +1,14 @@
 # Generic DUT port configuration
 
-Generic uses the existing testbed commands and Ansible roles. There is no
-separate authentication, health, deployment, recovery or packet-test framework.
-The existing fanout role aligns only the paired leaf cages; normal
-`fanout_connect.yml` root-VLAN behavior is unchanged. Neither images nor real
-HWSKU assets are replaced, and the whole fanout is not reloaded.
+Generic is a single-DUT, single-ASIC topology using the real installed HWSKU,
+canonical SONiC breakout capabilities, existing connection graph and normal
+testbed commands. It does not create an HWSKU, generate `port_config.ini`,
+modify minigraph templates or introduce a separate deployment framework.
 
 ## Usage
 
-Add a normal single-DUT, single-ASIC testbed entry with `topo: generic`. Keep the actual base
-HWSKU in the DUT inventory and supply the usual PTF, server and inventory fields.
-No neighbor VM base, `generic_hwsku` policy section or separate request file is
-needed. The group-name and PTF fields identify existing PTF resources, not VMs.
-
-The shared `vm_set` role still provides the PTF container and interfaces.
-Generic clears its neighbor VM context and skips neighbor inventory, VM helper
-setup, libvirt discovery and VM-specific permissions on physical testbeds.
-Libvirt discovery needed by a virtual DUT itself is separate from neighbor VMs.
-Generic does not export a PTF image for deployment on a neighbor.
+Add a normal testbed entry with `topo: generic`, the actual DUT HWSKU and the
+usual inventory, server and PTF resources. Neighbor VMs are not required.
 
 ```bash
 ./testbed-cli.sh add-topo <testbed> <vault-password-file>
@@ -25,233 +16,81 @@ Generic does not export a PTF image for deployment on a neighbor.
 ./testbed-cli.sh remove-topo <testbed> <vault-password-file>
 ```
 
-`add-topo` calculates the DUT layout using the installed `platform.json`,
-SONiC breakout parser, base HWSKU and `pg_profile_lookup.ini`. It also reads each
-SONiC fanout's actual native capabilities and the original connection graph.
-The paired calculation requires complete, exclusive cage wiring with proven
-ordered baseline lane correspondence; missing capabilities, shared cages and
-unsupported required DUT coverage fail before configuration changes.
-Peer mode labels and interface numbers need not match the DUT.
-It maps the selected
-ports onto existing lab VLANs, then uses the normal `vm_set` role to create the
-PTF container and interfaces. Generated configuration is stored in
-`ansible/vars/topo_generic_<testbed>.yml`, outside the Git diff.
-This is a controller-local generated artifact, not a topology to commit.
-Keep it in the same workspace for `deploy-mg`, `remove-topo` and pytest.
-Before PTF binding, the native fanout role applies its generated peer layout.
-Root uplinks and other DUT cages stay outside that scope.
-Generated topology uses JSON-compatible YAML to preserve native fact values.
-After binding and MAC finalization, Generic initializes the PTF packet agent
-from the existing pytest template using the actual sparse interface indices.
-It updates only the agent's supervisor group when its configuration changes.
-Existing VLANs already moved into that PTF namespace are reused by parent/VID;
-a matching root VLAN is brought up without deletion or recreation.
+`add-topo` reads DUT/fanout capabilities and calculates paired port modes,
+cable lengths and PTF bindings. It prepares the normal PTF container and
+interfaces; it does not apply the DUT or leaf-fanout layouts. It saves
+`ansible/vars/topo_generic_<testbed>.yml` as controller-local generated data.
+Keep this workspace for `deploy-mg`, pytest and `remove-topo`. The existing
+root-fanout VLAN connection step remains unchanged.
 
-`deploy-mg` keeps the real HWSKU in inventory, minigraph and `DEVICE_METADATA`.
-It writes the generated map to `/etc/sonic/port_config_generic.ini` without
-changing installed HWSKU assets. Golden configuration generation passes this
-file explicitly to `sonic-cfggen -p` and retains the complete native minigraph
-configuration, including VLANs and interfaces, before applying the calculated
-ports, cable lengths and breakout modes. Native autoneg/FEC for the explicitly
-generated port map is retained; PHY settings are not borrowed from a different
-base cage mode.
-For primary ports with autonegotiation enabled, both DUT and paired fanout
-advertise only the selected speed through `adv_speeds`. Configuring `speed`
-alone does not constrain autonegotiation. AN-off or unspecified ports do not
-gain a new advertisement restriction. Auxiliary ports retain their own
-advertisement, speed and lane policy.
-Standard `deploy-mg` revalidates the paired layout and synchronizes fanouts too.
-If the calculated ports or PTF mapping changed, it requires `add-topo` rather
-than deploying a layout over stale PTF bindings.
+`deploy-mg` revalidates the generated layout against current wiring and native
+capabilities. A changed layout/PTF map requires another `add-topo`. The normal
+minigraph remains a native baseline. Golden configuration overrides `PORT`,
+`BREAKOUT_CFG`, `CABLE_LENGTH`, routed `INTERFACE`, downlink VLAN membership
+and neighbor metadata. Empty native Everflow ACL bindings use the generated
+graph-connected ports. It then renders the installed native buffer/QoS templates
+against the selected ports. The existing
+`config load_minigraph --override_config` path loads these overrides.
+Images without native golden-override support fail rather than load a
+different port layout. No generated INI or Generic XML bridge is used.
 
-Up to two compatible mapped data ports are routed upstream interfaces, using
-198.18.0.0/31 benchmark links and fc00:0:1::/126 subnets. At least one mapped
-data port remains a VLAN downlink. Routed ports stay in the PTF mapping but
-are excluded from VLAN membership; the interfaces appear in both minigraph
-and the complete configuration. No neighbor VM or BGP session is created.
-Preparation fails when there are not enough compatible data links for both roles.
+Paired fanout configuration is generated from its complete saved native
+CONFIG_DB. Matching running configuration is not reloaded, even when startup
+needs correction. A running configuration change fails before replacing startup
+unless the operator explicitly sets `-e generic_allow_fanout_reload=true`;
+only then is the existing `config reload -y -f` command permitted.
+Only graph-owned cage rows and their native lossy bindings, VLAN members,
+cable annotations and neighbor records are changed in that configuration.
+Unrelated saved rows and shared policy definitions are retained.
+**Reload affects the whole fanout, including other DUTs: use the normal
+maintenance/ownership approval before deploying. Unrelated unsaved running
+changes are not preserved across this native reload.**
+There is no custom DPB executor, partial-startup transaction or rollback engine.
+Unsupported port consumers and nonuniform or lossless fanout breakout policies
+fail explicitly.
 
-Minigraph link metadata and golden link-training overrides use a Generic view
-of generated ports with validated paired ordered lanes and speed. Wide ports
-can therefore use their actual generated peer rather than the obsolete
-single-lane graph row. A compatible physical link retains its native autoneg/FEC/link-training
-policy even when it has no PTF VLAN. PTF mapping remains independently constrained
-by the existing VLAN map; metadata does not create a PTF connection. The original
-connection graph remains unchanged. Ports with incompatible lanes or speeds do
-not inherit metadata from an unrelated baseline port.
+## Coverage and QoS
 
-For Generic only, minigraph rendering uses the native template action's backup and atomic replacement.
-A rendering failure leaves the existing file and original backup intact; a successful
-change preserves the previous file as `/etc/sonic/minigraph.xml.orig`. An unchanged
-Docker proxy template does not restart the daemon or pause for container recovery.
-The timestamped backup is removed after `.orig` is preserved. Ordinary topologies
-retain their existing backup and Docker-restart behavior.
+For each advertised data-port mode/speed, the required count is the maximum of
+its native child count, installed lookup cable-class count and optional
+`generic_min_subports` lower bound. Bounded deterministic search selects legal
+cage modes without silently lowering coverage. Complete exclusive DUT/fanout
+wiring and matching ordered lanes/speeds are required; peer labels need not match.
+The first complete layout is not a globally optimal PTF allocation.
 
-Native HWSKU QoS/buffer templates render against the selected ports and cable
-lengths before loading the complete configuration. A temporary buffer-template
-wrapper supplies the calculated cable lookup without changing installed SKU
-assets; a template that replaces those lengths fails explicitly. The render input
-does not use the physical-neighbor table to limit configured port coverage.
-The complete configuration still retains the actual neighbor graph.
+PTF uses only existing transport VLANs; no link or VLAN is invented. Up to two
+mapped data ports become routed upstreams, with at least one VLAN downlink.
+They retain their PTF bindings but are excluded from VLAN membership. No BGP
+ASN or neighbor is generated. Runtime facts use the actual Generic CONFIG_DB
+ports, interfaces and VLANs rather than the baseline minigraph's data-plane view.
+Sparse PTF interfaces use the existing packet-agent template.
 
-Generic data ports require bound lossless PG profiles and matching PFC, even
-when the base HWSKU's normal policy is full-lossy. Each selected speed/cable pair
-covers PG3 and PG4 using the installed lookup's XON, XOFF and threshold. Traditional
-BufferMgr uses `pg_lossless_<speed>_<cable>_profile` and rebinds PGs to those native
-names. Generic predefines safe canonical profiles for the actual port/cable
-cache, including auxiliary ports with empty PFC, so later native processing does
-not recreate unsafe defaults. Unbound cache profiles do not add active
-reservations or change auxiliary bindings. A conflicting profile still consumed
-by retained native PGs, queues or profile lists fails rather than changing that
-policy. Dynamic BufferMgr retains explicit `generic_pg_*` profiles without this
-traditional cache. Nonshared pools reserve at least XON+XOFF rather than using a
-shared-headroom lookup size. Shared pool sizes are reduced by the additional
-bound reservations, so native shared-plus-reserved budgets do not grow; an
-insufficient native budget fails explicitly. Queues 3/4 use native lossless
-egress sizing, or native egress sizing when the SKU has no lossless profile.
-Auxiliary-port QoS/PG bindings remain native, and existing watchdog policy is
-not confused with enabling PFC.
+Data ports are administratively up. Autonegotiating primary ports advertise
+only their selected speed on both endpoints. Single-lane auxiliary cages on
+mixed-width platforms retain their running mode and PORT policy, including
+advertisements, and keep their native QoS bindings. On entirely single-lane
+platforms, all cages participate in data coverage.
 
-Nonshared headroom also obeys each actual port's native `max_headroom_size`;
-speed alone cannot determine this breakout-dependent limit. Ports retain both
-PG3/4 when they fit, including retained PG reservations. Otherwise one fitting
-PG is assigned, alternating PG3 and PG4 across constrained ports of the same
-speed/cable class. Inactive priorities map to native lossy PG0 and are removed
-from the port's PFC mask. Missing/invalid limits, insufficient space for one PG,
-or a single constrained port without a dual-PG peer to cover its class fail
-explicitly. A native zero limit means no per-port restriction.
+Lossless PG3/PG4 and PFC use the installed lookup and native buffer sizing.
+Reservations respect pool budgets and actual per-port headroom. New nonshared
+ports start with PFC disabled until native headroom limits exist; the golden
+module then adds the fitting PGs/maps and enables PFC last, before the normal
+save. Constrained ports alternate one fitting PG across their speed/cable class;
+uncoverable classes fail. Generic does not run a later `config qos reload` that
+would replace the selected cable lengths.
 
-New-port limits do not exist before deployment. The complete configuration
-therefore stages nonshared data ports with lossless PGs/PFC disabled. After the
-ordinary port reload, the same golden module checks the loaded layout and native
-port readiness, reads actual limits, and writes only the required maps, pool,
-PG and PFC additions through `sonic-cfggen --write-to-db`, with PFC enabled last.
-It updates the complete golden files before the normal save step. This is part
-of `deploy-mg`, not a deferred pytest step or a second full reload. Native
-shared-headroom policy remains unchanged.
+## Lifecycle and verification
 
-Generic does not run a later `config qos reload`, which would clear the chosen
-cable lengths and regenerate platform defaults.
-After reload completes, Generic reads the loaded default PFC watchdog policy
-and starts the native default watchdog only when enabled.
+`/etc/sonic/port_config_generic.json` records layout inputs before peer changes
+and is marked active after successful DUT deployment/save. It contains neither
+credentials nor execution authority. Ordinary `deploy-mg` uses current native
+capabilities and original wiring to restore the peer baseline, then removes the
+record after a successful save. `remove-topo` removes PTF resources, not the DUT
+configuration; redeploy the original testbed for its declared baseline.
+Use normal operator backups for preexisting custom state.
 
-The complete `/etc/sonic/golden_config_db.json` is loaded directly with standard
-`config reload`. Startup configuration changes only at the normal `save` step;
-`save=false` leaves it unchanged. IPv6-only management transitions reload
-asynchronously and reconnect before checking completion.
-Generic does not call `config load_minigraph`,
-which would resolve the base port map again without an explicit generated map.
-Subsequent native reloads and startup use the saved configuration, not a derived
-HWSKU. `port_override_from_links` cannot be combined with the generated layout.
-The normal inventory credentials and Ansible errors are used throughout.
-When selected by pytest, Generic must have its generated topology and configured
-ports; a missing file fails with "run add-topo first". Generic does not reuse a
-cached topology after regeneration. Unprepared Generic entries elsewhere in the
-inventory do not prevent ordinary testbeds from being selected.
-
-`remove-topo` removes the PTF topology through the normal role. Like an ordinary
-testbed removal, it does not restore the DUT configuration. Redeploy the original
-testbed to recreate its declared baseline, not to recover preexisting custom state.
-This feature does not capture an original snapshot or provide rollback. Preserve
-any custom configuration through the operator's normal backup/restore procedure
-before deployment.
-Ordinary `deploy-mg` detects the native Generic layout metadata and restores
-the original peer modes/VLANs from current native capabilities and unchanged
-wiring. Original PHY defaults are retained only when their baseline identity
-still matches. `/etc/sonic/port_config_generic.json` holds these layout inputs,
-not credentials or execution authority. It is recorded before peer changes,
-marked active after native DUT reload/save, and removed with the Generic INI
-only after successful ordinary restoration/save. A stale unmatched INI alone
-does not trigger fanout changes.
-Existing peer advertisements are retained for ordinary restoration. If the
-original primary port had no explicit restriction, restoration uses `all`;
-this restores the unrestricted policy, not byte-identical missing-key state
-or independently observed historical SDK advertisements.
-
-Fanout updates use native `ConfigMgmtDPB` for owned port replacement and existing
-native VLAN/CONFIG_DB interfaces. This supports a baseline without `BREAKOUT_CFG`
-and does not rely on interactive CLI confirmation. Native lossy per-port
-fanout bindings are retained across child replacement; routed/portchannel/ACL
-dependencies, unmodeled port consumers and nonuniform or lossless policies
-fail explicitly. Scoped startup merging preserves unrelated saved values
-instead of adopting unrelated unsaved switch state.
-
-The native data-port model keeps all port-related tables and dependency checks,
-but excludes `MGMT_INTERFACE` rows belonging exclusively to declared `MGMT_PORT`
-interfaces. This avoids validating unrelated management address/gateway policy
-during data-port breakout; it does not disable data-port YANG validation or
-change management addresses. Undeclared or data-port management rows fail before
-mutation. Running and startup management tables remain protected and unchanged.
-
-Native cable-length field deletions use `HDEL` for the validated current ports,
-not null values passed to `mod_config`, which would leave invalid `"None"`
-lengths between cage replacements. Whole cable-row deletions and other native
-diff writes retain their normal semantics. Unrelated cable fields/rows are
-rejected before writing; original lengths are restored from native policy,
-never guessed, and malformed existing cable data still fails YANG validation.
-Cable annotations are remapped by overlapping lanes; a merged port keeps the
-longest existing cable annotation. Only graph-proven owned neighbor metadata
-is projected to the new children and restored afterward. Foreign or changed
-neighbor ownership still fails before mutation.
-
-## Port calculation
-
-`ansible/module_utils/port_layout.py` calculates
-port configuration and PTF indices. It does not execute commands or access devices.
-Names, aliases, lane ordering, subports and supported speed variants come from the
-installed canonical parser rather than interface-number arithmetic.
-
-For each data-port mode/speed, the requested count is the maximum of its canonical
-same-speed child count, its lookup cable-length count and an optional
-`generic_min_subports` lower bound. Deterministic bounded backtracking selects
-legal cage modes from the installed capabilities. Coverage counts generated
-ports, not only ports compatible with the old lab wiring. This allows a uniform
-base HWSKU to generate mixed breakout modes. Compatible PTF choices are preferred,
-but the first complete layout is not a globally optimal allocation.
-
-The unchanged graph supplies physical wiring and available transport VLANs.
-Canonical paired endpoint lane partitions/speeds constrain usable PTF ports.
-Generated data ports are administratively
-up for mode and PG configuration coverage, independently of that compatibility.
-A port without a compatible mapping is not added to the PTF topology and may
-remain operationally down. No transport VLAN or physical cable is fabricated.
-Configured coverage is not evidence of trained links or traffic coverage.
-
-On mixed-width platforms, single-lane auxiliary cages retain their running
-mode and PORT fields, including speed, administrative state, autonegotiation
-and FEC. The existing alias module reads the running PORT table before generation,
-and golden generation preserves these fields through native policy rendering.
-They are excluded from data-mode coverage, but their selected speed must still
-have a buffer lookup. On entirely single-lane platforms all cages are data cages.
-This structural rule does not identify arbitrary multi-lane service ports.
-Automatic transceiver capability collection is not part of this calculation.
-Keeping an auxiliary port's configuration does not prove that its installed
-media supports the configured rate or that its operational-speed check passes.
-
-Effective native minigraph autoneg/FEC settings are retained for data ports without
-restoring old port names, speeds or lane assignments. The calculation does not
-silently reduce required DUT coverage to the fanout intersection. A layout whose configured coverage
-cannot fit the available cages fails the ordinary `add-topo` Ansible task.
-Image/platform support and deployment errors remain the responsibility of the
-standard SONiC commands; generated configuration is not hardware qualification.
-
-## Read-only configuration and link checks
-
-After `add-topo` and `deploy-mg`, inspect the generated topology and native
-DUT/fanout configuration. Verify the real HWSKU, ordered lanes/speeds,
-administrative and PHY policy, lookup cable classes, PG3/PG4 and PFC bindings,
-native buffer limits, routed IPv4/IPv6 upstreams, transport VLANs and startup
-persistence. Compare every declared PORT field, including target advertisements;
-native defaults absent from the intermediate golden PORT rows are not drift.
-
-Check operational readiness separately: data ports must be up at their selected
-rates on both endpoints. Configuration coverage alone does not qualify physical
-links, forwarding, line rate or lossless-pause behavior. This PR does not add
-standalone pytest modules.
-
-The existing `.azure-pipelines/testbed_health_check.py` also reads the actual
-Generic metadata, independent of the registry topology label. It checks
-expected DUT and peer names/lanes/speeds, admin/oper state, AN/FEC, VLANs and
-startup, so missing or admin-disabled expected ports cannot disappear from the
-check. Container and BGP checks remain enabled. Ordinary testbeds keep their
-existing admin-up-only interface policy.
+The existing health checker validates declared Generic PORT fields and checks
+expected-up ports, so missing/admin-disabled data ports cannot disappear from
+the check. Verify startup, actual link rates, PG/PFC/ASIC bindings and PTF
+reachability separately. Configured mode/cable coverage is not full direct PTF
+coverage or proof of forwarding, line rate or lossless-pause behavior.
