@@ -7,33 +7,26 @@ from tests.common.fixtures.conn_graph_facts import conn_graph_facts, fanout_grap
 from tests.common.snappi_tests.snappi_fixtures import snappi_api_serv_ip, snappi_api_serv_port, \
      snappi_api                                                                                     # noqa: F401
 from tests.common.snappi_tests.snappi_helpers import get_dut_port_id
-from tests.common.broadcom_data import is_broadcom_dnx_device
 from tests.common.snappi_tests.common_helpers import pfc_class_enable_vector, config_wred, \
     enable_ecn, config_ingress_lossless_buffer_alpha, stop_pfcwd, disable_packet_aging, \
-    config_capture_pkt, traffic_flow_mode, calc_pfc_pause_flow_rate, get_pfc_frame_count, \
-    clear_counters, get_egress_queue_count, \
-    get_tx_frame_count, get_rx_frame_count, \
-    get_wred_counter, log_dut_counters, \
-    log_prio_dscp_map  # noqa: F401
-from tests.common.helpers.counterpoll_helper import ConterpollHelper
-from collections import Counter
+    config_capture_pkt, traffic_flow_mode, calc_pfc_pause_flow_rate, get_pfc_frame_count  # noqa: F401
 from tests.common.snappi_tests.read_pcap import get_ipv4_pkts
+from tests.common.helpers.ecn_wred_counters import get_ecn_wred_counters, clear_ecn_wred_counters
+from tabulate import tabulate
+import statistics
 from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
 from tests.common.snappi_tests.traffic_generation import setup_base_traffic_config, generate_test_flows, \
     generate_pause_flows, run_traffic                                       # noqa: F401
-from tabulate import tabulate
 import json
 from tests.snappi_tests.files.helper import get_fabric_mapping
 
 logger = logging.getLogger(__name__)
 
 EXP_DURATION_SEC = 1
-DATA_START_DELAY_SEC = 2
+DATA_START_DELAY_SEC = 0.1
 SNAPPI_POLL_DELAY_SEC = 2
 PAUSE_FLOW_NAME = 'Pause Storm'
 DATA_FLOW_NAME = 'Data Flow'
-CAPTURE_SLICE_SIZE = 32  # bytes kept per captured frame; enough for L2 + IPv4 header (DSCP/ECN)
-DNX_EXP_DURATION_SEC = 20  # longer run so the DUT-poll branch samples a stable egress-offset plateau
 
 
 def get_npu_voq_queue_counters(duthost, interface, priority, clear=False):
@@ -307,6 +300,63 @@ def verify_ecn_counters_for_flow_percent(
                                    format(test_flow_percent[0], flow3_ecn, test_flow_percent[1], flow4_ecn))
 
 
+PAUSE_GAP_DOMINANCE = 3  # the gap must be at least this many times the typical packet spacing
+
+
+def find_pause_boundary(timestamps):
+    """Count the egress-buffered packets in a capture, from the packet timestamps alone.
+
+    On a VOQ switch under PFC the queue fills from the egress side first: a few packets are
+    buffered in the egress port before congestion backs up into the ingress VOQ. When the
+    pause lifts they go out first, and the VOQ then takes a moment to resume, so the largest
+    inter-packet gap in the capture sits right after them. On a non-VOQ switch there is no
+    such gap.
+
+    The tgen quantizes capture timestamps (1/4096 s), so the gap is judged relative to the
+    typical packet spacing - the median of the other non-zero gaps - rather than in absolute
+    seconds. A median is not moved by the odd mid-drain stall of a quantum or two.
+
+    Args:
+        timestamps (list): capture timestamps in capture order.
+    Returns:
+        (boundary, gap, margin): index of the first packet after the gap (0 when no gap
+        dominates), the largest gap in seconds, and how many times the typical spacing it is.
+    """
+    if len(timestamps) < 4:
+        return 0, 0.0, 0.0
+    gaps = [(t2 - t1, idx) for idx, (t1, t2) in enumerate(zip(timestamps, timestamps[1:]), start=1)]
+    gap, boundary = max(gaps)
+    others = [g for g, idx in gaps if g > 0 and idx != boundary]
+    spacing = statistics.median(others) if others else 0.0
+    margin = gap / max(spacing, 1e-9)
+    if gap > 0 and margin >= PAUSE_GAP_DOMINANCE:
+        return boundary, gap, margin
+    return 0, gap, margin
+
+
+def clear_snappi_port_wred_counters(snappi_ports):
+    """Clear WRED/ECN queue counters on every DUT behind the snappi ports."""
+    for duthost in {port['duthost'] for port in snappi_ports}:
+        clear_ecn_wred_counters(duthost)
+
+
+def log_snappi_port_wred_counters(snappi_ports, priority):
+    """Log WRED/ECN queue counters for <priority> on the DUT side of each snappi port, as one table.
+
+    Needs the enable_wred_ecn_counterpoll fixture so the counters are being polled.
+    """
+    rows = []
+    for port in snappi_ports:
+        counters = get_ecn_wred_counters(port['duthost'], interface=port['peer_port'], priority=priority)
+        for txq, c in sorted(counters.get(port['peer_port'], {}).items()):
+            rows.append([port['duthost'].hostname, port['peer_port'], txq,
+                         c.get('wred_drop_pkts'), c.get('wred_drop_bytes'),
+                         c.get('ecn_marked_pkts'), c.get('ecn_marked_bytes')])
+    logger.info("WRED/ECN counters (prio %s):\n%s", priority, tabulate(
+        rows, headers=['DUT', 'Port', 'TxQ', 'WredDrp/pkts', 'WredDrp/bytes', 'EcnMarked/pkts', 'EcnMarked/bytes'],
+        tablefmt='psql'))
+
+
 def run_ecn_test(api,
                  testbed_config,
                  port_config_list,
@@ -316,8 +366,7 @@ def run_ecn_test(api,
                  lossless_prio,
                  prio_dscp_map,
                  iters,
-                 snappi_extra_params=None,
-                 lossless_prio_list=None):
+                 snappi_extra_params=None):
     """
     Run multidut ECN test
 
@@ -330,8 +379,6 @@ def run_ecn_test(api,
         dut_port (str): DUT port to test
         lossless_prio (int): lossless priority
         prio_dscp_map (dict): Priority vs. DSCP map (key = priority).
-        lossless_prio_list (list): all lossless priorities, used only to flag the
-            "Lossless" column in the per-iteration DSCP map dump.
 
     Returns:
         Return captured IP packets (list of list)
@@ -349,8 +396,6 @@ def run_ecn_test(api,
     tx_port = snappi_extra_params.multi_dut_params.multi_dut_ports[1]
     ingress_duthost = tx_port['duthost']
 
-    exp_duration_sec = DNX_EXP_DURATION_SEC if is_broadcom_dnx_device(egress_duthost) else EXP_DURATION_SEC
-
     pytest_assert(testbed_config is not None, 'Failed to get L2/3 testbed config')
 
     logger.info("Stopping PFC watchdog")
@@ -359,22 +404,21 @@ def run_ecn_test(api,
     logger.info("Disabling packet aging if necessary")
     disable_packet_aging(egress_duthost)
     disable_packet_aging(ingress_duthost)
-    logger.info("Enabling WRED queue counters")
-    ConterpollHelper.enable_counterpoll(egress_duthost, ['wredqueue'])
-    ConterpollHelper.enable_counterpoll(ingress_duthost, ['wredqueue'])
 
-    # Configure WRED/ECN thresholds
+    # Configure WRED/ECN thresholds and the marking probability (pmax, via the profile drop probability)
     logger.info("Configuring WRED and ECN thresholds")
     config_result = config_wred(host_ans=egress_duthost,
                                 kmin=snappi_extra_params.ecn_params["kmin"],
                                 kmax=snappi_extra_params.ecn_params["kmax"],
                                 pmax=snappi_extra_params.ecn_params["pmax"],
+                                kdrop=snappi_extra_params.ecn_params["pmax"],
                                 asic_value=rx_port['asic_value'])
     pytest_assert(config_result is True, 'Failed to configure WRED/ECN at the DUT')
     config_result = config_wred(host_ans=ingress_duthost,
                                 kmin=snappi_extra_params.ecn_params["kmin"],
                                 kmax=snappi_extra_params.ecn_params["kmax"],
                                 pmax=snappi_extra_params.ecn_params["pmax"],
+                                kdrop=snappi_extra_params.ecn_params["pmax"],
                                 asic_value=tx_port['asic_value'])
     pytest_assert(config_result is True, 'Failed to configure WRED/ECN at the DUT')
 
@@ -424,7 +468,7 @@ def run_ecn_test(api,
     logger.info("Setting pause flow config params")
     snappi_extra_params.traffic_flow_config.pause_flow_config = {
         "flow_name": PAUSE_FLOW_NAME,
-        "flow_dur_sec": exp_duration_sec,
+        "flow_dur_sec": EXP_DURATION_SEC,
         "flow_rate_percent": None,
         "flow_rate_pps": calc_pfc_pause_flow_rate(speed_gbps),
         "flow_rate_bps": None,
@@ -457,14 +501,10 @@ def run_ecn_test(api,
     snappi_extra_params.packet_capture_ports = [testbed_config.ports[port_id].name]
 
     result = []
-    snappi_extra_params.egress_offset = 0  # VOQ slip-through packets to trim; derived from polling below
-    # Slice frames so bursts can exceed the ~1k full-frame capture-buffer limit.
-    snappi_extra_params.capture_slice_size = CAPTURE_SLICE_SIZE
+    snappi_extra_params.egress_offset = 0  # egress-buffered packets to skip; derived from the capture below
     logger.info("Running {} iteration(s)".format(iters))
     for i in range(iters):
         logger.info("Running iteration {}".format(i))
-        # Log the DUT's live priority (TC) -> DSCP map each iteration.
-        log_prio_dscp_map(prio_dscp_map, lossless_prio_list, [lossless_prio])
         snappi_extra_params.packet_capture_file = "ECN_cap-{}".format(i)
         logger.info("Packet capture file: {}.pcapng".format(snappi_extra_params.packet_capture_file))
 
@@ -473,58 +513,27 @@ def run_ecn_test(api,
                            capture_type=snappi_extra_params.packet_capture_type,
                            capture_name=snappi_extra_params.packet_capture_file)
 
-        # Reset DUT counters so the post-run reading reflects only this iteration's traffic.
-        logger.info("Clearing DUT counters before iter %d traffic", i)
-        clear_counters(egress_duthost,  rx_port['peer_port'])
-        clear_counters(ingress_duthost, tx_port['peer_port'])
-
         logger.info("Running traffic")
-        _, switch_device_results, _ = run_traffic(duthost=egress_duthost,
-                                                  api=api,
-                                                  config=testbed_config,
-                                                  data_flow_names=data_flow_names,
-                                                  all_flow_names=all_flow_names,
-                                                  exp_dur_sec=exp_duration_sec,
-                                                  snappi_extra_params=snappi_extra_params)
-        # VOQ Broadcom DNX (e.g. Q3D): the mid-poll egress TX sample (during pause, before drain) is the slip count.
-        if is_broadcom_dnx_device(egress_duthost) and switch_device_results:
-            samples = switch_device_results["tx_frames"].get(lossless_prio, [])
-            if samples:
-                snappi_extra_params.egress_offset = max(snappi_extra_params.egress_offset, samples[len(samples) // 2])
-                logger.info("VOQ egress-offset (prio %d): egress queue samples = %s -> mid-poll offset = %d",
-                            lossless_prio, samples, snappi_extra_params.egress_offset)
+        run_traffic(duthost=egress_duthost,
+                    api=api,
+                    config=testbed_config,
+                    data_flow_names=data_flow_names,
+                    all_flow_names=all_flow_names,
+                    exp_dur_sec=EXP_DURATION_SEC,
+                    snappi_extra_params=snappi_extra_params)
 
-        # Log post-run DUT counters from both involved ports.
-        log_dut_counters(
-            [('EGRESS  (DUT->tgen)', egress_duthost, rx_port['peer_port']),
-             ('INGRESS (tgen->DUT)', ingress_duthost, tx_port['peer_port'])],
-            [lossless_prio],
-            "after iter {} (prio {})".format(i, lossless_prio))
+        ts_pkts = get_ipv4_pkts(snappi_extra_params.packet_capture_file + ".pcapng", protocol_num=17, with_ts=True)
+        result.append([pkt for _, pkt in ts_pkts])
 
-        ip_pkts_this_iter = get_ipv4_pkts(
-            snappi_extra_params.packet_capture_file + ".pcapng", protocol_num=17
-        )
-        result.append(ip_pkts_this_iter)
+        # Under PFC a VOQ fills from the egress side first. Packets buffered in the egress port before
+        # congestion backs up into the ingress VOQ leave during the pause and are never ECN-marked
+        # (marking is decided at dequeue from the VOQ), so they are skipped before verification.
+        boundary, gap, margin = find_pause_boundary([ts for ts, _ in ts_pkts])
+        if boundary:
+            logger.info("Egress-buffered packets = %d (gap after them %.6fs, %.1fx the typical spacing)",
+                        boundary, gap, margin)
+            snappi_extra_params.egress_offset = max(snappi_extra_params.egress_offset, boundary)
 
-        # Capture-side DSCP/ECN distribution
-        if ip_pkts_this_iter:
-            ECN_NAMES = {0: 'Not-ECT', 1: 'ECT(1)', 2: 'ECT(0)', 3: 'CE (marked)'}
-            dist = Counter(
-                ((pkt.tos >> 2) & 0x3F, pkt.tos & 0x3) for pkt in ip_pkts_this_iter
-            )
-            dscp_rows = [
-                [dscp, ecn, ECN_NAMES.get(ecn, '?'), count]
-                for (dscp, ecn), count in sorted(dist.items())
-            ]
-            logger.info(
-                "Captured packet DSCP/ECN distribution (iter %d, %d packets):\n%s",
-                i, len(ip_pkts_this_iter),
-                tabulate(
-                    dscp_rows,
-                    headers=['DSCP', 'ECN bits', 'ECN state', 'Packets'],
-                    tablefmt='psql',
-                ),
-            )
     return result
 
 
