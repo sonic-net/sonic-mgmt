@@ -23,9 +23,10 @@ from tests.common import constants
 
 import ptf.testutils as testutils
 
-from ipaddress import ip_network, IPv6Network, IPv4Network
+from ipaddress import ip_interface, ip_network, IPv6Network, IPv4Network
 
 from tests.common.fixtures.ptfhost_utils import remove_ip_addresses     # noqa: F401
+from tests.common.fixtures.ptfhost_utils import run_icmp_responder     # noqa: F401
 from tests.common.gu_utils import expect_op_success, expect_op_failure
 from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
 from tests.common.gu_utils import apply_formed_json_patch
@@ -59,7 +60,7 @@ CREATE_THREE_DROP_RULES_TEMPLATE = "create_three_drop_rules.j2"
 CREATE_ARP_FORWARD_RULE_FILE = "create_arp_forward_rule.json"
 CREATE_NDP_FORWARD_RULE_FILE = "create_ndp_forward_rule.json"
 CREATE_DHCP_FORWARD_RULE_FILE = "create_dhcp_forward_rule_both.json"
-CREATE_ICMP_IPV4V6_DST_IP_FORWARD_RULES_FILE = "create_icmp_ipv4v6_dst_ip_forward_rules.json"
+CREATE_ICMP_IPV4V6_DST_IP_FORWARD_RULES_TEMPLATE = "create_icmp_ipv4v6_dst_ip_forward_rules.j2"
 REPLACE_RULES_TEMPLATE = "replace_rules.j2"
 REPLACE_NONEXISTENT_RULE_FILE = "replace_nonexistent_rule.json"
 REMOVE_RULE_TEMPLATE = "remove_rule.j2"
@@ -1099,24 +1100,40 @@ def dynamic_acl_apply_forward_scale_rules(duthost, setup):
 
 def dynamic_acl_create_icmp_dst_ip_forward_rules(duthost, setup):
     """Allow IPv4 and IPv6 heartbeat traffic above the scale rules."""
-    outputs = load_and_apply_json_patch(
-        duthost, CREATE_ICMP_IPV4V6_DST_IP_FORWARD_RULES_FILE, setup, is_asic_specific=True)
+    if not setup["is_dualtor"]:
+        return
 
-    for output in outputs:
-        expect_op_success(duthost, output)
+    # Render and verify each ToR separately; the shared helpers otherwise also target its peer.
+    dut_setup = dict(setup, is_dualtor=False)
+    for dut in [duthost, setup["rand_unselected_dut"]]:
+        config_facts = dut.get_running_config_facts()
+        loopback_config = config_facts.get("LOOPBACK_INTERFACE", {}).get("Loopback2", {})
+        extra_vars = {}
+        for subnet in loopback_config:
+            if "/" not in subnet:
+                continue
+            address = ip_interface(subnet).ip
+            extra_vars["ipv{}_subnet".format(address.version)] = "{}/{}".format(address, address.max_prefixlen)
 
-    expected_rules = {
-        "ICMP_IPV4_DST_IP": [
-            "DYNAMIC_ACL_TABLE", "ICMP_IPV4_DST_IP", "900", "FORWARD",
-            "IP_PROTOCOL: 1", "DST_IP: 10.212.64.0/32", "Active"
-        ],
-        "ICMP_IPV6_DST_IP": [
-            "DYNAMIC_ACL_TABLE", "ICMP_IPV6_DST_IP", "899", "FORWARD",
-            "IP_PROTOCOL: 58", "DST_IPV6: 2603:10e1:100:d::1/128", "Active"
-        ]
-    }
-    for rule_name, expected_content in expected_rules.items():
-        expect_acl_rule_match(duthost, rule_name, expected_content, setup, timeout=60)
+        pytest_assert("ipv4_subnet" in extra_vars and "ipv6_subnet" in extra_vars,
+                      "{} requires IPv4 and IPv6 Loopback2 heartbeat addresses".format(dut.hostname))
+        outputs = format_and_apply_template(
+            dut, CREATE_ICMP_IPV4V6_DST_IP_FORWARD_RULES_TEMPLATE, extra_vars, dut_setup)
+        for output in outputs:
+            expect_op_success(dut, output)
+
+        expected_rules = {
+            "ICMP_IPV4_DST_IP": [
+                "DYNAMIC_ACL_TABLE", "ICMP_IPV4_DST_IP", "900", "FORWARD",
+                "IP_PROTOCOL: 1", "DST_IP: " + extra_vars["ipv4_subnet"], "Active"
+            ],
+            "ICMP_IPV6_DST_IP": [
+                "DYNAMIC_ACL_TABLE", "ICMP_IPV6_DST_IP", "899", "FORWARD",
+                "IP_PROTOCOL: 58", "DST_IPV6: " + extra_vars["ipv6_subnet"], "Active"
+            ]
+        }
+        for rule_name, expected_content in expected_rules.items():
+            expect_acl_rule_match(dut, rule_name, expected_content, dut_setup, timeout=60)
 
 
 def dynamic_acl_verify_mux_health(duthost, setup, mux_config):  # noqa: F811
