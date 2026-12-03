@@ -1171,7 +1171,6 @@
           - name: Sync DUT system time with NTP server
             become: true
             command: ntpd -gq
-            ignore_errors: true
             async: 60
             poll: 10
 
@@ -1180,6 +1179,7 @@
             command: hwclock --systohc
             ignore_errors: true
 
+        always:
           - name: Start ntp.service on DUT
             become: true
             service: name=ntp state=restarted enabled=true
@@ -1215,6 +1215,10 @@
             delay: 5
             changed_when: false
 
+          - name: Allow chrony to step a large offset on the next clock update
+            become: true
+            command: chronyc makestep 0.5 1
+
           - name: Force rapid NTP polling with chrony
             become: true
             command: chronyc burst 4/4
@@ -1226,12 +1230,8 @@
 
           - name: Wait for chrony synchronization (remaining correction < 0.5s)
             become: true
-            ignore_errors: true
             command: chronyc waitsync 12 0.5 10.0 5
-
-          - name: Force immediate time step with chrony
-            become: true
-            command: chronyc makestep
+            changed_when: false
 
         when: chrony_service.status.LoadState != "not-found" and init_cfg_profile is not defined
 
