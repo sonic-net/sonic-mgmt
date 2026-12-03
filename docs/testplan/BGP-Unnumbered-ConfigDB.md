@@ -29,6 +29,8 @@ This test plan covers the configuration path from CONFIG_DB through bgpcfgd to F
 
 Functional and resilience coverage (route exchange, traffic, ECMP, BFD, VRF/VNET, reboot) is in the BGP Unnumbered test plan ([sonic-net/sonic-mgmt#26874](https://github.com/sonic-net/sonic-mgmt/pull/26874)).
 
+Existing coverage: [`tests/bgp/test_bgp_link_local.py`](../../tests/bgp/test_bgp_link_local.py) already configures `BGP_NEIGHBOR|<intf>` through CONFIG_DB for the `ethernet` and `portchannel` variants and verifies that sessions establish and routes are received. These variants are currently skipped until [sonic-net/sonic-buildimage#26960](https://github.com/sonic-net/sonic-buildimage/issues/26960) is closed. Test cases in this plan that overlap with it (test cases #1 and #4) will be implemented by extending that test rather than duplicating it.
+
 Out of scope:
 - `next-hop-self` is not rendered for unnumbered neighbors, by design.
 - Route-reflector-client is not supported for unnumbered neighbors on VoQ chassis.
@@ -38,6 +40,7 @@ Out of scope:
 
 Applicable to T0, T1, and T2 topologies, with these exceptions:
 - Test case #9 applies to T1 (LeafRouter) only.
+- Test case #10 applies to spine-role topologies only (`t2`, `lt2`, `lrh`, `urh`), because `idf_isolation` is only supported on SpineRouter devices.
 - Test case #12 applies to T2 chassis only.
 - Test case #14 requires a topology with BGP confederation configured.
 
@@ -74,13 +77,13 @@ CONFIG_DB:
 }
 ```
 
-Rendered FRR configuration:
+Rendered FRR configuration (the `interface peer-group` line is rendered first, because FRR rejects attributes on an interface neighbor that does not exist yet):
 ```
 router bgp 65100
+  neighbor PortChannel101 interface peer-group PEER_UNNUMBERED
   neighbor PortChannel101 remote-as 65200
   neighbor PortChannel101 description spine1
   neighbor PortChannel101 timers connect 10
-  neighbor PortChannel101 interface peer-group PEER_UNNUMBERED
   address-family ipv4
     neighbor PortChannel101 activate
   exit-address-family
@@ -91,13 +94,19 @@ router bgp 65100
 
 ## Setup configuration
 
-1. Enable IPv6 link-local-only on each DUT interface used for unnumbered peering:
+1. Remove any existing numbered `BGP_NEIGHBOR` entries for the peer on the interfaces under test.
+2. Enable IPv6 link-local-only on each DUT interface used for unnumbered peering. This keeps the router interface when the last global address is removed in the next step:
    ```
    sudo config interface ipv6 enable use-link-local-only <intf>
    ```
-2. Configure the peer device for interface-based BGP peering on the connected interface, with IPv6 Router Advertisements and extended next-hop enabled.
-3. Remove any existing numbered `BGP_NEIGHBOR` entries for the peer on the interfaces under test.
-4. Restore the original configuration after each test case.
+3. Remove the IPv4 and global IPv6 addresses from each DUT interface used for unnumbered peering:
+   ```
+   sudo config interface ip remove <intf> <ipv4>/<prefixlen>
+   sudo config interface ip remove <intf> <ipv6>/<prefixlen>
+   ```
+   bgpcfgd does not render `v6only` for unnumbered neighbors, so if an IPv4 address (e.g. a /31) stays on the interface, FRR derives the peer from it and peers over IPv4 instead of IPv6 link-local.
+4. Configure the peer device for interface-based BGP peering on the connected interface, with IPv6 Router Advertisements and extended next-hop enabled.
+5. Restore the original configuration after each test case.
 
 ## Test cases
 
@@ -114,7 +123,7 @@ Steps:
 4. Delete the neighbor and add it again with non-default `keepalive` and `holdtime` (e.g. 30 and 90)
 
 Expected Result:
-1. FRR contains `neighbor PortChannel101 interface peer-group PEER_UNNUMBERED`, `remote-as <asn>`, `description <name>`, and `timers connect 10`
+1. FRR contains `neighbor PortChannel101 interface peer-group PEER_UNNUMBERED`, `remote-as <asn>`, `description <name>`, and `timers connect 10`, with the `interface peer-group` line rendered before the other neighbor lines
 2. With default timers, no `neighbor PortChannel101 timers <keepalive> <holdtime>` line is rendered; with non-default timers, `timers 30 90` is rendered
 3. The neighbor is activated in both IPv4 and IPv6 address-families
 4. STATE_DB `BGP_PEER_CONFIGURED_TABLE|PortChannel101` contains the neighbor attributes
@@ -176,7 +185,7 @@ Steps:
    * PortChannel, from the `PORTCHANNEL` table (e.g. `PortChannel101`)
    * Vlan, from the `VLAN` table (e.g. `Vlan1000`)
    * Ethernet sub-interface from the `VLAN_SUB_INTERFACE` table, long form (e.g. `Ethernet0.10`) and short form (e.g. `Eth0.10`)
-   * PortChannel sub-interface from the `VLAN_SUB_INTERFACE` table, long form (e.g. `PortChannel101.10`) and short form (e.g. `Po101.10`)
+   * PortChannel sub-interface from the `VLAN_SUB_INTERFACE` table, short form only (e.g. `Po101.10`), with the `vlan` field set. The long form (e.g. `PortChannel101.10`) exceeds the 15-character sub-interface name limit.
 2. Check the rendered FRR configuration and session state for each
 
 Expected Result:
@@ -282,6 +291,8 @@ Expected Result:
 
 Verify IDF isolation applies to unnumbered neighbors through the `TO_BGP_PEER_UNNUMBERED_V4` and `TO_BGP_PEER_UNNUMBERED_V6` route-maps.
 
+This test case runs on spine-role topologies only (`t2`, `lt2`, `lrh`, `urh`). On other device types, `idf_isolation` exits with "Operation is not supported on this platform".
+
 Steps:
 1. Configure an unnumbered neighbor and confirm IPv4 and IPv6 routes are advertised to the peer
 2. Isolate the device:
@@ -328,7 +339,7 @@ Steps:
 Expected Result:
 1. Each entry passes YANG validation
 2. The internal neighbor is rendered with `interface peer-group INTERNAL_PEER_UNNUMBERED`. The peer-group has `capability extended-nexthop`, `allowas-in 1`, `send-community`, and the `FROM_BGP_INTERNAL_PEER_UNNUMBERED_V4/_V6` and `TO_BGP_INTERNAL_PEER_UNNUMBERED_V4/_V6` route-maps
-3. The VoQ chassis neighbor is rendered with `interface peer-group VOQ_CHASSIS_PEER_UNNUMBERED`. The peer-group has `capability extended-nexthop`, `allowas-in 1`, `addpath-tx-all-paths`, `send-community`, and the `FROM_VOQ_CHASSIS_PEER_UNNUMBERED_V4/_V6` and `TO_VOQ_CHASSIS_PEER_UNNUMBERED_V4/_V6` route-maps
+3. The VoQ chassis neighbor is rendered with `interface peer-group VOQ_CHASSIS_PEER_UNNUMBERED`. The peer-group has `capability extended-nexthop`, `addpath-tx-all-paths`, `send-community`, and the `FROM_VOQ_CHASSIS_PEER_UNNUMBERED_V4/_V6` and `TO_VOQ_CHASSIS_PEER_UNNUMBERED_V4/_V6` route-maps. `allowas-in 1` is not rendered, because it is only added when the device type is ToRRouter and T2 linecards are SpineRouter
 4. `address_family` is applied the same way as for `BGP_NEIGHBOR`
 5. On VoQ chassis, the unnumbered neighbor is not configured as a route-reflector-client
 6. Sessions establish where a peer is configured
