@@ -423,7 +423,7 @@ Expected Result:
 Verify interface-keyed BGP unnumbered works on an Ethernet or PortChannel sub-interface.
 
 Steps:
-1. Configure a supported Ethernet or PortChannel sub-interface, for example `PortChannel101.100`, on the DUT and peer
+1. Configure a supported Ethernet or PortChannel sub-interface on the DUT and peer, for example `Ethernet0.100` or `Po101.100`. PortChannel sub-interfaces must use the short form (`Po<id>.<vlan>`) with the `vlan` field set, because the long form (e.g. `PortChannel101.100`) exceeds the 15-character sub-interface name limit.
 2. Enable IPv6 link-local-only addressing on the sub-interface
 3. Configure the interface-keyed BGP neighbor and activate the required address-family
 4. Verify the CONFIG_DB neighbor row, rendered FRR configuration, and BGP session state
