@@ -157,16 +157,38 @@ def mg_facts(rand_selected_dut, tbinfo):
     return mg_facts
 
 
+RUNNING_CONFIG_DIFF_SCRIPT = '''
+import json, subprocess, sys
+saved = json.load(open(sys.argv[1]))
+running = json.loads(subprocess.check_output(['sonic-cfggen', '-d', '--print-data']))
+diffs = []
+for table in sorted(set(saved) | set(running)):
+    old, new = saved.get(table), running.get(table)
+    if old == new:
+        continue
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        diffs.append((table, old, new))
+        continue
+    diffs.extend(('%s|%s' % (table, key), old.get(key), new.get(key))
+                 for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key))
+print(json.dumps(['%s: %s -> %s' % (name, json.dumps(old, sort_keys=True), json.dumps(new, sort_keys=True))[:500]
+                  for name, old, new in diffs]))
+'''
+
+
+def running_config_diff(duthost, snapshot):
+    result = duthost.shell(f"python3 -c {shlex.quote(RUNNING_CONFIG_DIFF_SCRIPT)} {shlex.quote(snapshot)}")['stdout']
+    try:
+        return json.loads(result)
+    except ValueError:
+        pytest.fail(f"Could not compare the hash test's running configuration: {result!r}")
+
+
 def running_config_matches(duthost, snapshot):
-    command = (
-        "import json, subprocess, sys; "
-        "saved = json.load(open(sys.argv[1])); "
-        "running = json.loads(subprocess.check_output(['sonic-cfggen', '-d', '--print-data'])); "
-        "print(saved == running)"
-    )
-    result = duthost.shell(f"python3 -c {shlex.quote(command)} {shlex.quote(snapshot)}")['stdout'].strip()
-    pytest_assert(result in ('True', 'False'), "Could not compare the hash test's running configuration.")
-    return result == 'True'
+    diffs = running_config_diff(duthost, snapshot)
+    if diffs:
+        logger.info("Running configuration differs from %s (snapshot -> running):\n%s", snapshot, "\n".join(diffs))
+    return not diffs
 
 
 def track_hash_interface(recovery, config, interface):
@@ -234,8 +256,12 @@ def preserve_hash_config(duthost, loganalyzer=None, preserve_running=True):
                     # Scope expected service-restart logs to recovery, not the test.
                     config_reload(duthost, safe_reload=True, check_intf_up_ports=True,
                                   ignore_loganalyzer=loganalyzer)
-                    pytest_assert(running_config_matches(duthost, running),
-                                  f"Hash test configuration was not restored; snapshots remain in {backup_dir}.")
+                    # Some services write CONFIG_DB after config_reload returns.
+                    if not wait_until(180, 10, 0, running_config_matches, duthost, running):
+                        diffs = running_config_diff(duthost, running)
+                        pytest_assert(not diffs,
+                                      f"Hash test configuration was not restored; snapshots remain in {backup_dir}. "
+                                      f"Differences (snapshot -> running):\n" + "\n".join(diffs))
                     if recovery['interfaces']:
                         pytest_assert(wait_until(120, 2, 0, check_hash_interfaces, duthost, recovery),
                                       f"Hash test interfaces/members were not restored; "
