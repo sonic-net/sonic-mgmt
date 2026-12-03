@@ -654,8 +654,10 @@ def bmcctld_stopped(bmc_duthost):
     so starting it is also how the test ends the unknown state. The yielded
     callable starts it and reports whether it is RUNNING and has republished
     the row. Every RACK_MANAGER_COMMAND row the test created is removed
-    afterwards, before bmcctld is started if the test did not get that far, so
-    a failed test cannot leave it a command to execute.
+    afterwards. If the test did not get as far as starting bmcctld, the bridge
+    is restarted first so it lets go of the command it still holds, and the
+    rows are removed before bmcctld starts, so a failed test leaves neither a
+    command to execute nor a bridge that keeps later resets waiting.
     """
     pyrequire(is_bmcctld_running(bmc_duthost), "{} is not RUNNING in the pmon container".format(BMCCTLD))
     keys_before = command_keys(bmc_duthost)
@@ -674,14 +676,24 @@ def bmcctld_stopped(bmc_duthost):
         bmc_duthost.stop_pmon_daemon_service(BMCCTLD)
         yield _start
     finally:
-        running = is_bmcctld_running(bmc_duthost)
-        if running:
+        if is_bmcctld_running(bmc_duthost):
             # bmcctld writes a status to a command it took, which would bring a deleted row back.
-            wait_until(COMMAND_DONE_TIMEOUT, DELIVERY_POLL, 0, _new_commands_done)
-        remove_new_commands(bmc_duthost, keys_before)
-        if not running:
-            pytest_assert(_start(), "{} did not start and republish {} within {}s".format(
-                BMCCTLD, HOST_STATE_KEY, BMCCTLD_TIMEOUT))
+            pytest_assert(
+                wait_until(COMMAND_DONE_TIMEOUT, DELIVERY_POLL, 0, _new_commands_done),
+                "New RACK_MANAGER_COMMAND rows did not finish within {}s, so they were left in place".format(
+                    COMMAND_DONE_TIMEOUT))
+            remove_new_commands(bmc_duthost, keys_before)
+        else:
+            # The test stopped before starting bmcctld. A command it sent is still
+            # held by the bridge, which would wait for its result and keep every
+            # later reset queued behind it. Restarting the bridge drops that
+            # command; only then are the rows removed and bmcctld started.
+            try:
+                _restart_bridge(bmc_duthost, module_ignore_errors=True)
+                remove_new_commands(bmc_duthost, keys_before)
+            finally:
+                pytest_assert(_start(), "{} did not start and republish {} within {}s".format(
+                    BMCCTLD, HOST_STATE_KEY, BMCCTLD_TIMEOUT))
 
 
 class TestRedfishEventSubscription:

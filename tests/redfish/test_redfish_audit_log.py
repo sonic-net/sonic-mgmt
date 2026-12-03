@@ -120,11 +120,19 @@ class AuditLog:
         """The number of audit lines so far, once it has stopped moving.
 
         A record of an earlier request can still be on its way through
-        rsyslog, and must not be taken for one the next request added.
+        rsyslog, and must not be taken for one the next request added. Fails
+        if the log is still growing after RECORD_TIMEOUT seconds, for example
+        on a BMC that something else keeps sending audited requests to.
         """
+        deadline = time.monotonic() + RECORD_TIMEOUT
         count = len(self.lines())
         while True:
-            time.sleep(1)
+            remaining = deadline - time.monotonic()
+            pytest_assert(
+                remaining > 0,
+                "The audit log kept growing for {}s, so no starting point could be taken; last count: {}".format(
+                    RECORD_TIMEOUT, count))
+            time.sleep(min(1, remaining))
             later = len(self.lines())
             if later == count:
                 return count
