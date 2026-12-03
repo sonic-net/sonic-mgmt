@@ -774,6 +774,25 @@ def get_duthost_console_params(duthost, localhost, conn_graph_facts, creds):
     )
 
 
+def get_duthost_console_clear_params(duthost, conn_graph_facts, creds, console_params):
+    """duthost_clear_console_port() keyword arguments for the DUT's console line. console_params is
+    what get_duthost_console_params() returns."""
+    console_type = console_params["console_type"]
+    menu_type = conn_graph_facts['device_console_link'][duthost.hostname]['ConsolePort']['menu_type']
+    if menu_type and menu_type.lower() != "n/a":
+        menu_type = f"{console_type}_{menu_type}"
+    else:
+        menu_type = console_type
+    return dict(
+        menu_type=menu_type,
+        console_host=console_params["console_host"],
+        console_port=console_params["console_port"],
+        console_username=console_params["console_username"],
+        console_password=console_params["console_password"],
+        enable_password=creds["console_enable_passwd"].get(console_type),
+    )
+
+
 def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_event=None,  # noqa: F811
                            attempts=3, clear_port=True, console_params=None):
     """
@@ -791,22 +810,9 @@ def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_e
             # A busy line: clear the console port, then redo this try and the ones left, without clearing again
             if clear_port and isinstance(e, PortInUseException):
                 logger.warning(f"Console port {console_params['console_port']} is busy, clearing it: {e}")
-                console_type = console_params["console_type"]
-                console_link = conn_graph_facts['device_console_link'][duthost.hostname]['ConsolePort']
-                console_menu_type = console_link['menu_type']
-                if console_menu_type and console_menu_type.lower() != "n/a":
-                    console_menu_type = f"{console_type}_{console_menu_type}"
-                else:
-                    console_menu_type = console_type
+                clear_params = get_duthost_console_clear_params(duthost, conn_graph_facts, creds, console_params)
                 try:
-                    duthost_clear_console_port(
-                        menu_type=console_menu_type,
-                        console_host=console_params["console_host"],
-                        console_port=console_params["console_port"],
-                        console_username=console_params["console_username"],
-                        console_password=console_params["console_password"],
-                        enable_password=creds["console_enable_passwd"].get(console_type)
-                    )
+                    duthost_clear_console_port(**clear_params)
                 except Exception as clear_error:
                     logger.warning(f"Issue trying to clear console port: {clear_error}")
                 return create_duthost_console(duthost, localhost, conn_graph_facts, creds,
