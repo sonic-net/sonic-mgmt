@@ -89,15 +89,23 @@ def _route_uses_peer(route, peer):
     if not paths:
         return False
     if peer["unnumbered"]:
-        return all(
-            any(
-                hop.get("interfaceName") == peer["keys"][4]
-                and _address(hop["ip"]).version == 6
+        interface = peer["keys"][4]
+        for path in paths:
+            peer_interface = path.get("peer", {}).get("interface")
+            if peer_interface is not None and peer_interface != interface:
+                return False
+            matches = any(
+                hop.get("ip") and _address(hop["ip"]).version == 6
                 and _address(hop["ip"]).is_link_local
+                and (
+                    hop.get("interfaceName") == interface
+                    or hop.get("interfaceName") is None and peer_interface == interface
+                )
                 for hop in path.get("nexthops", [])
             )
-            for path in paths
-        )
+            if not matches:
+                return False
+        return True
     return all(
         path.get("peer", {}).get("peerId")
         and _address(path["peer"]["peerId"]) == _address(peer["keys"][peer["version"]])
@@ -357,11 +365,17 @@ def check_unnumbered_session(duthost, unnumbered_transit, ip_version):
         if not peer["unnumbered"]:
             continue
         prefix = peer["loopbacks"][ip_version][1]
+
+        def route_ready():
+            route = _vtysh_json(duthost, "show bgp ipv{} unicast {} json".format(ip_version, prefix))
+            ready = _route_uses_peer(route, dict(peer, version=ip_version))
+            if not ready:
+                logger.info("Waiting for %s through %s; BGP paths: %s",
+                            prefix, peer["keys"][ip_version], route.get("paths", []))
+            return ready
+
         pytest_assert(
-            wait_until(TIMEOUT, INTERVAL, 0, lambda: _route_uses_peer(
-                _vtysh_json(duthost, "show bgp ipv{} unicast {} json".format(ip_version, prefix)),
-                dict(peer, version=ip_version),
-            )),
+            wait_until(TIMEOUT, INTERVAL, 0, route_ready),
             "Loopback {} lacks a best BGP path with a link-local next hop on {}".format(
                 prefix, peer["keys"][ip_version],
             ),

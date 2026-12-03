@@ -9,8 +9,9 @@ Review draft. This plan accompanies four independent test modules:
 - [Confederation boundary](../../../tests/bgp/test_bgp_unnumbered_confed_boundary.py).
 - [Confederation internal, both links unnumbered](../../../tests/bgp/test_bgp_unnumbered_confed_dual_link.py).
 
-Automated hardware execution is pending. Manual functional validation of the
-ordinary `m1` scenario has been reported; see the validation section.
+Automated lab qualification is pending. The first native ordinary `m1` attempt
+reached the test but failed a route-format assertion and post-test BGP sanity;
+see the validation section. Manual functional validation was reported separately.
 
 Validate a preconfigured interface-based BGP session, IPv4/IPv6 route exchange,
 and bidirectional Loopback reachability through a SONiC transit DUT. The separate
@@ -21,6 +22,10 @@ BGP, flap links, or restart services. The ordinary scenario additionally offers
 explicitly opted-in numbered-to-unnumbered conversion and full running-config
 restoration. This disruptive mode requires exclusive lab use and both safety
 flags described below. Normal sonic-mgmt harness health checks still apply.
+The shared BGP sanity checker can attempt a BGP service restart after a health
+failure independently of this module's configure flags. A default verification
+run therefore must not be assumed to make the entire framework read-only.
+Resolve health-check failures before repeating full runs on a shared lab.
 
 ## Generic topology
 
@@ -408,7 +413,19 @@ addresses, member-AS leakage, and ping loss.
 Flake8, Python syntax, patch whitespace and document links were checked.
 Native sonic-mgmt collection on Windows is blocked by the framework's Linux
 `fcntl` dependency. These simulated results do not prove compatibility with the actual EOS/FRR JSON
-output. Native automated lab execution is pending.
+output. Native automated lab qualification remains incomplete.
+
+The first native ordinary run passed the selected-session setup checks but
+failed to recognize a route whose explicit interface is in `paths[].peer.interface`
+rather than `paths[].nexthops[].interfaceName`. Native BGP and RIB output showed
+a valid best route with an installed, interface-scoped IPv6 link-local next hop.
+The parser now accepts either explicit interface location while rejecting
+missing or contradictory scope evidence; it does not infer a missing interface.
+[unit_test_bgp_unnumbered_routes.py](../../../tests/bgp/unit_tests/unit_test_bgp_unnumbered_routes.py)
+contains an anonymized native-shaped regression and negative scope/path cases.
+All ten route-parser cases and the existing 24 setup/recovery cases passed
+locally (34 total). A native rerun is still required. The separate post-test BGP
+sanity failure is unresolved; no passing six-case native result is claimed.
 
 The contributor reports manual verification of the ordinary `m1` scenario:
 BGP establishment, bidirectional route exchange, and IPv4/IPv6 endpoint
