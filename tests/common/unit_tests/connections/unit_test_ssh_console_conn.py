@@ -23,6 +23,7 @@ import collections
 import contextlib
 import os
 import socket
+import struct
 import sys
 import threading
 from unittest import mock
@@ -793,3 +794,43 @@ def test_connect_refused_login_is_not_busy(reason, error):
         with pytest.raises(NetMikoAuthenticationException, match=error):
             _connect_to(port, ["p1", "p2"])
     assert passwords == ["p1", "p2"]
+
+
+def test_disconnect_before_login_keeps_paramikos_error():
+    """A server that disconnects before the login: paramiko's own error, not an authentication failure."""
+    m = paramiko.Message()
+    m.add_byte(paramiko.common.cMSG_DISCONNECT)
+    m.add_int(2)
+    m.add_string("Too many connections")
+    m.add_string("")
+    payload = m.asbytes()
+    padding = 4 + -(len(payload) + 9) % 8    # whole 8-byte blocks, at least 4 bytes of padding
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def serve():
+        sock, _ = listener.accept()
+        sock.sendall(b"SSH-2.0-test\r\n" + struct.pack(">IB", 1 + len(payload) + padding, padding)
+                     + payload + bytes(padding))
+        sock.settimeout(5)
+        try:
+            while sock.recv(4096):
+                pass
+        except OSError:
+            pass
+        sock.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        with pytest.raises(paramiko.SSHException, match="Negotiation failed") as error:
+            client.connect("127.0.0.1", port=listener.getsockname()[1], username="u", password="p",
+                           look_for_keys=False, allow_agent=False, timeout=5)
+        assert not isinstance(error.value, paramiko.AuthenticationException)
+    finally:
+        client.close()
+        listener.close()
+        thread.join(5)

@@ -51,17 +51,18 @@ def _parse_disconnect(self, m):
     refuses fails with "Authentication failed: transport shut down or saw EOF". Cisco IOS console
     servers refuse a busy line that way, with "Requested line is busy!". Like paramiko does when
     the server refuses a channel, the reason is saved as the transport's exception, which the
-    waiting call then raises.
+    waiting login then raises.
     """
     code = m.get_int()
     desc = m.get_text()
     self._log(logging.INFO, "Disconnect (code {:d}): {}".format(code, desc))
-    # An AuthenticationException, so that netmiko raises it, with the reason, as the
-    # NetMikoAuthenticationException that BaseConsoleConn checks; a plain SSHException
-    # would become a NetmikoTimeoutException.
-    with self.lock:
-        self.saved_exception = paramiko.AuthenticationException(
-            "Server disconnected (code {:d}): {}".format(code, desc))
+    # Only during the login, where paramiko raises an AuthenticationException anyway: the same
+    # exception, with the server's reason. Before and after the login nothing is saved, so
+    # paramiko raises what it always did.
+    if self.auth_handler is not None and not self.auth_handler.is_authenticated():
+        with self.lock:
+            self.saved_exception = paramiko.AuthenticationException(
+                "Server disconnected (code {:d}): {}".format(code, desc))
 
 
 paramiko.Transport._parse_disconnect = _parse_disconnect
