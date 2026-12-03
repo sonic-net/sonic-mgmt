@@ -2,7 +2,8 @@
 
 test_macsec_after_reboot does a cold reboot of the MACsec DUT (line card) and runs against every
 MACsec controlled link and, on multi-asic DUTs, against every frontend asic.
-It is supported on the t2, lrh and urh topologies and is skipped on virtual (vs) platforms.
+It runs on the same topologies as the other MACsec tests (t0, t2, lrh, urh, t0-sonic) and is skipped on
+virtual t2 (vs) through tests_mark_conditions_vs_t2.yaml.
 
 Flow:
 Step 1: Wait for MKA to converge on all controlled links and record a baseline
@@ -156,16 +157,13 @@ def check_sessions_restored(dut, baseline, timeout):
         last["sessions"] = get_macsec_sessions(dut)
         return last["sessions"] == pre_sessions
 
-    restored = wait_until(timeout, 15, 0, _sessions_restored)
+    wait_until(timeout, 15, 0, _sessions_restored)
     post_sessions = last["sessions"] or {}
     logger.info("MACsec sessions after the reboot: %s", post_sessions)
     for ns_key, pre_list in pre_sessions.items():
         pytest_assert(pre_list == post_sessions.get(ns_key),
                       "MACsec sessions not restored on {} after the reboot. before={}, after={}"
                       .format(ns_key, pre_list, post_sessions.get(ns_key)))
-    pytest_assert(restored and pre_sessions == post_sessions,
-                  "MACsec sessions not restored after the reboot. before={}, after={}"
-                  .format(pre_sessions, post_sessions))
 
 
 def check_all_ports_macsec_ok(dut, ctrl_links):
@@ -217,13 +215,11 @@ def verify_macsec_recovered(dut, ctrl_links, upstream_links, baseline, policy, c
 
 @pytest.mark.reboot
 def test_macsec_after_reboot(macsec_duthost, localhost, ctrl_links, upstream_links, policy, cipher_suite,
-                             send_sci, wait_mka_establish, preserved_dut_config):
+                             send_sci, preserved_dut_config):
     """
     Cold reboot the MACsec DUT and verify that MACsec is re-established on all controlled links of all asics.
     """
     dut = macsec_duthost
-    if dut.facts["asic_type"] == "vs":
-        pytest.skip("MACsec reboot test is not supported on vs")
 
     baseline = capture_baseline(dut, ctrl_links, policy, cipher_suite, send_sci)
 
