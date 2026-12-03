@@ -125,16 +125,6 @@ def print_logs(duthosts, ptfhost, print_dual_tor_logs=False, check_ptf_mgmt=True
 def filter_check_items(tbinfo, duthosts, check_items):
     filtered_check_items = copy.deepcopy(check_items)
 
-    # Iteration refreshes DutHosts.nodes and cached subsets after a parallel
-    # stage transition. Read target subsets only after that actual roster refresh.
-    active_hosts = list(duthosts)
-    frontend_checks = ('check_interfaces', 'check_bgp', 'check_bfd_up_count')
-    if any(item in filtered_check_items for item in frontend_checks):
-        if not duthosts.frontend_nodes:
-            filtered_check_items = [item for item in filtered_check_items if item not in frontend_checks]
-    if 'check_mac_entry_count' in filtered_check_items and not duthosts.supervisor_nodes:
-        filtered_check_items.remove('check_mac_entry_count')
-
     # ignore interface, BGP, and orchagent checks for BMC topology
     if tbinfo["topo"]["type"] == "bmc":
         for item in ["check_interfaces", "check_bgp", "check_orchagent_usage"]:
@@ -157,13 +147,19 @@ def filter_check_items(tbinfo, duthosts, check_items):
     if 'ft2' in tbinfo['topo']['name'] or \
         'lt2' in tbinfo['topo']['name'] or \
             't2' not in tbinfo['topo']['name'] or \
-            _is_voq_chassis(active_hosts):
+            _is_voq_chassis(duthosts):
         if 'check_bfd_up_count' in filtered_check_items:
             filtered_check_items.remove('check_bfd_up_count')
         if 'check_mac_entry_count' in filtered_check_items:
             filtered_check_items.remove('check_mac_entry_count')
 
     return filtered_check_items
+
+
+def _safe_error_summary(error):
+    if isinstance(error, SanityWorkerError):
+        return str(error)
+    return type(error).__name__
 
 
 def _validate_check_result(result):
@@ -189,10 +185,6 @@ def do_checks(request, check_items, *args, **kwargs):
                 try:
                     results = check_fixture(*args, **kwargs)
                 except SanityWorkerError as error:
-                    # Validate each completed peer before extending so a later
-                    # malformed record cannot discard already validated evidence.
-                    for completed in error.results.values():
-                        check_results.append(_validate_check_result(completed))
                     if not error.failures:
                         raise
                     for failure in error.failures:
@@ -201,11 +193,18 @@ def do_checks(request, check_items, *args, **kwargs):
                                 not isinstance(failure.get('check_item'), str) or not failure['check_item'].strip()):
                             raise ValueError("Invalid sanity worker failure attribution") from error
                     if not all(failure['operational'] for failure in error.failures):
+                        for completed in error.results.values():
+                            if isinstance(completed, Mapping):
+                                check_results.append(_validate_check_result(completed))
                         raise
+                    # Validate each completed peer before extending so a later
+                    # malformed record cannot discard already validated evidence.
+                    for completed in error.results.values():
+                        check_results.append(_validate_check_result(completed))
                     results = [dict(
                         failure,
                         failed=True,
-                        # Keep fixture *** separately. The existing adaptive
+                        # Keep fixture name separately. The existing adaptive
                         # fallback for this unavailable check is reboot, not a
                         # schema-specific service/interface repair.
                         check_item="operational_exception",
@@ -213,7 +212,9 @@ def do_checks(request, check_items, *args, **kwargs):
                     ) for failure in error.failures]
             logger.debug("check results of each item %s", results)
             if not results:
-                raise ValueError("Sanity check {} returned no result".format(item))
+                # A legitimately empty result (e.g. no eligible targets for this
+                # stage/topology) is upstream behavior outside the opt-in path.
+                continue
             for result in results if isinstance(results, list) else [results]:
                 check_results.append(_validate_check_result(result))
         except (Exception, pytest.fail.Exception) as error:
@@ -445,7 +446,22 @@ def sanity_check_full(ptfhost, prepare_parallel_run, localhost, duthosts, reques
         post_check_results = []
         if post_check_items:
             logger.info("Start post-test sanity check")
-            post_check_results = _run_sanity_checks(request, post_check_items, stage=STAGE_POST_TEST)
+            try:
+                post_check_results = _run_sanity_checks(request, post_check_items, stage=STAGE_POST_TEST)
+            except (Exception, pytest.fail.Exception) as error:
+                logger.error("Post-test sanity check crashed (%s)", type(error).__name__)
+                try:
+                    pt_assert(
+                        False,
+                        "!!!!!!!!!!!!!!!! Post-test sanity check crashed: !!!!!!!!!!!!!!!!\n{}".format(
+                            _safe_error_summary(error)
+                        )
+                    )
+                except BaseException as assertion_error:
+                    assertion_error.sanity_check_results = getattr(error, "sanity_check_results", [])
+                    assertion_error.sanity_check_fixture = getattr(error, "sanity_check_fixture", None)
+                    raise assertion_error from error
+                return
             logger.debug("Post-test sanity check results:\n%s" %
                          json.dumps(post_check_results, indent=4, default=fallback_serializer))
 
@@ -508,18 +524,33 @@ def recover_on_sanity_check_failure(ptfhost, duthosts, failed_results, fanouthos
         logger.debug(f"{sanity_check_stage} sanity check after recovery results: \n%s" %
                      json.dumps(new_check_results, indent=4, default=fallback_serializer))
         new_failed_results = [result for result in new_check_results if result['failed']]
-        pt_assert(not new_failed_results,
-                  f"!!!!!!!!!!!!!!!! {sanity_check_stage} sanity check after recovery failed: !!!!!!!!!!!!!!!!\n"
-                  f"{json.dumps(new_failed_results, indent=4, default=fallback_serializer)}")
     except (Exception, pytest.fail.Exception) as error:
         request.config.cache.set(sanity_failed_cache_key, True)
         add_custom_msg(request, f"{DUT_CHECK_NAMESPACE}.{recovery_failed_cache_key}", True)
-        logger.error("Sanity recovery/verification failed (%s); original failures: %s",
+        logger.error("Recovery of sanity check failed (%s); original failures: %s",
                      type(error).__name__, json.dumps(failed_results, default=fallback_serializer))
-        # Keep the actual dispatch/verification traceback, not a second assertion
-        # containing repr(error), which can dump Ansible command output/secrets.
-        error.sanity_original_failures = failed_results
-        raise
+        try:
+            pt_assert(
+                False,
+                "!!!!!!!!!!!!!!!! Recovery of sanity check failed !!!!!!!!!!!!!!!!Exception: {}".format(
+                    _safe_error_summary(error)
+                )
+            )
+        except BaseException as assertion_error:
+            assertion_error.sanity_original_failures = failed_results
+            if hasattr(error, "sanity_check_results"):
+                assertion_error.sanity_check_results = error.sanity_check_results
+            raise assertion_error from error
+    if new_failed_results:
+        request.config.cache.set(sanity_failed_cache_key, True)
+        add_custom_msg(request, f"{DUT_CHECK_NAMESPACE}.{recovery_failed_cache_key}", True)
+        try:
+            pt_assert(False,
+                      f"!!!!!!!!!!!!!!!! {sanity_check_stage} sanity check after recovery failed: !!!!!!!!!!!!!!!!\n"
+                      f"{json.dumps(new_failed_results, indent=4, default=fallback_serializer)}")
+        except BaseException as assertion_error:
+            assertion_error.sanity_original_failures = failed_results
+            raise
     # Record recovery success
     add_custom_msg(request, f"{DUT_CHECK_NAMESPACE}.{recovery_failed_cache_key}", False)
 

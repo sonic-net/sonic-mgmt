@@ -9,7 +9,6 @@ import tempfile
 import threading
 import time
 import traceback
-import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from collections.abc import Mapping, MutableMapping
@@ -103,36 +102,15 @@ def _is_command_result(result):
             result.get('exception') in (None, '', '(traceback unavailable)'))
 
 
-def _safe_worker_frames(formatted_traceback):
-    """Extract headers only; never return code, messages, locals or root paths."""
-    allowed = (
-        'tests/common/helpers/parallel.py',
-        'tests/common/plugins/sanity_check/checks.py',
-        'tests/common/plugins/sanity_check/__init__.py',
-        'tests/common/devices/base.py',
-        'tests/common/devices/sonic.py',
-        'tests/common/devices/sonic_asic.py',
-        'tests/common/devices/multi_asic.py',
-    )
-    if not isinstance(formatted_traceback, str) or len(formatted_traceback) > 16384:
-        return []
-    frames = []
-    for line in formatted_traceback.splitlines()[:128]:
-        if len(line) > 512:
-            continue
-        match = re.fullmatch(r'  File "([^"\r\n]+)", line ([1-9][0-9]{0,6}), in ([A-Za-z_][A-Za-z0-9_]{0,63})', line)
-        if match is None:
-            continue
-        filename, number, function = match.groups()
-        # Reject traversal/backslashes/ambiguous repeated repository segments.
-        # Only explicit known suffixes can shed an absolute deployment prefix.
-        if '\\' in filename or '..' in filename.split('/') or filename.count('tests/') != 1:
-            continue
-        relative = filename[filename.index('tests/'):]
-        if relative not in allowed or not (filename == relative or filename.endswith('/' + relative)):
-            continue
-        frames.append({'file': relative, 'line': int(number), 'function': function})
-    return frames[-8:]
+def _sanity_node_name(node):
+    hostname = getattr(node, "hostname", None)
+    if isinstance(hostname, str) and hostname.strip():
+        return hostname
+    if isinstance(node, Mapping):
+        nbr_name = node.get("nbr_name")
+        if isinstance(nbr_name, str) and nbr_name.strip():
+            return nbr_name
+    return None
 
 
 def _sanity_worker_failure(check_item, hostname, worker_exception):
@@ -140,7 +118,7 @@ def _sanity_worker_failure(check_item, hostname, worker_exception):
     operational = isinstance(error, (AnsibleConnectionFailure, PytestAnsibleConnectionFailure))
     if isinstance(error, RunAnsibleModuleFail):
         operational = _is_operational_module_result(error.results)
-    failure = {
+    return {
         "check_item": check_item,
         "host": hostname,
         "exception_type": type(error).__name__,
@@ -148,11 +126,6 @@ def _sanity_worker_failure(check_item, hostname, worker_exception):
         "error_msg": ("DUT command or connection failed" if operational
                       else "Unexpected worker failure; inspect worker traceback"),
     }
-    if not operational:
-        frames = _safe_worker_frames(worker_exception[1] if worker_exception and len(worker_exception) == 2 else None)
-        failure['diagnostic_frames'] = frames
-        failure['diagnostic_status'] = 'available' if frames else 'unavailable'
-    return failure
 
 
 def patch_ansible_worker_process():
@@ -387,7 +360,7 @@ def parallel_run(
                         kwargs=kwargs
                     )
             if sanity_check is not None:
-                worker_hosts[process_name] = getattr(node, "hostname", None)
+                worker_hosts[process_name] = _sanity_node_name(node)
                 retained_workers[process_name] = worker
             worker.start()
             tasks_running += 1
@@ -493,7 +466,7 @@ def parallel_run(
         unfinished = set(worker_hosts) - completed_workers - set(failed_processes)
         unfinished.update(timed_out_workers - set(failed_processes))
         timeout_hosts = [worker_hosts[name] for name in unfinished]
-        timeout_hosts.extend(getattr(node, 'hostname', None) for node in nodes)
+        timeout_hosts.extend(_sanity_node_name(node) for node in nodes)
         for hostname in timeout_hosts:
             failures.append({
                 'check_item': sanity_check, 'host': hostname, 'exception_type': 'WorkerTimeout',
