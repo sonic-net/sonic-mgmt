@@ -19,7 +19,8 @@ pytestmark = [
 ]
 
 
-def configure_max_prefix(duthost, neighbor, max_prefix_limit, warning_only=False, use_frr=None):
+def configure_max_prefix(duthost, neighbor, max_prefix_limit, warning_only=False, use_frr=None,
+                         namespace=DEFAULT_NAMESPACE):
     """Configure BGP maximum prefix limit for a neighbor.
 
     Args:
@@ -29,6 +30,7 @@ def configure_max_prefix(duthost, neighbor, max_prefix_limit, warning_only=False
         warning_only (bool, optional): If True, only warn when limit is exceeded. Defaults to False.
         use_frr (bool, optional): Whether to use FRR management framework.
                                 If None, will auto-detect using get_frr_mgmt_framework_config()
+        namespace (str, optional): ASIC namespace of the neighbor on multi-ASIC DUTs.
 
     Returns:
         bool: True if configuration was successful
@@ -43,7 +45,7 @@ def configure_max_prefix(duthost, neighbor, max_prefix_limit, warning_only=False
 
         # Check if the neighbor exists in BGP_NEIGHBOR table
         cmd = f"sonic-db-cli CONFIG_DB HGETALL \"BGP_NEIGHBOR|default|{neighbor}\""
-        result = duthost.shell(cmd)
+        result = duthost.shell(duthost.get_cli_cmd_for_namespace(cmd, namespace))
         neighbor_exists = bool(result['stdout'].strip())
         logger.info(f"Neighbor exists in CONFIG_DB: {neighbor_exists}")
 
@@ -54,14 +56,14 @@ def configure_max_prefix(duthost, neighbor, max_prefix_limit, warning_only=False
 
             # Check if BGP_NEIGHBOR_AF table exists
             cmd = "sonic-db-cli CONFIG_DB KEYS \"BGP_NEIGHBOR_AF*\""
-            result = duthost.shell(cmd)
+            result = duthost.shell(duthost.get_cli_cmd_for_namespace(cmd, namespace))
             has_bgp_neighbor_af = bool(result['stdout'].strip())
             logger.info(f"BGP_NEIGHBOR_AF exists: {has_bgp_neighbor_af}")
 
             if has_bgp_neighbor_af:
                 # Check if the specific AF entry exists
                 cmd = f"sonic-db-cli CONFIG_DB HGETALL \"BGP_NEIGHBOR_AF|default|{neighbor}|{af_suffix}\""
-                result = duthost.shell(cmd)
+                result = duthost.shell(duthost.get_cli_cmd_for_namespace(cmd, namespace))
                 af_entry_exists = bool(result['stdout'].strip())
                 logger.info(f"AF entry exists: {af_entry_exists}")
 
@@ -94,7 +96,8 @@ def configure_max_prefix(duthost, neighbor, max_prefix_limit, warning_only=False
 
             logger.info(f"Generated JSON patch: {json_patch}")
 
-            json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True)
+            json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True,
+                                                         asic_namespaces=[namespace] if namespace else None)
             logger.info(f"Formatted JSON patch for multiasic: {json_patch}")
 
             tmpfile = generate_tmpfile(duthost)
@@ -109,7 +112,7 @@ def configure_max_prefix(duthost, neighbor, max_prefix_limit, warning_only=False
             return False
     else:
         # Get local ASN from config facts
-        config_facts = duthost.get_running_config_facts()
+        config_facts = _get_running_config_facts(duthost, namespace)
         local_asn = config_facts['DEVICE_METADATA']['localhost']['bgp_asn']
 
         # Determine address family from neighbor IP
@@ -125,17 +128,19 @@ def configure_max_prefix(duthost, neighbor, max_prefix_limit, warning_only=False
             "end"
         ]
 
-        result = duthost.shell("vtysh -c '" + "' -c '".join(commands) + "'")
+        cmd = "vtysh -c '" + "' -c '".join(commands) + "'"
+        result = duthost.shell(duthost.get_vtysh_cmd_for_namespace(cmd, namespace))
         return result['rc'] == 0
 
 
-def remove_max_prefix_config(duthost, neighbor, use_frr=None):
+def remove_max_prefix_config(duthost, neighbor, use_frr=None, namespace=DEFAULT_NAMESPACE):
     """Remove max-prefix configuration for a neighbor.
 
     Args:
         duthost: DUT host object
         neighbor (str): BGP neighbor IP address
         use_frr (bool, optional): Whether to use FRR management framework
+        namespace (str, optional): ASIC namespace of the neighbor on multi-ASIC DUTs.
     """
     if use_frr is None:
         use_frr = duthost.get_frr_mgmt_framework_config()
@@ -149,13 +154,13 @@ def remove_max_prefix_config(duthost, neighbor, use_frr=None):
 
         # Check if BGP_NEIGHBOR_AF table exists
         cmd = "sonic-db-cli CONFIG_DB KEYS \"BGP_NEIGHBOR_AF*\""
-        result = duthost.shell(cmd)
+        result = duthost.shell(duthost.get_cli_cmd_for_namespace(cmd, namespace))
         has_bgp_neighbor_af = bool(result['stdout'].strip())
 
         if has_bgp_neighbor_af:
             # Check if the specific AF entry exists
             cmd = f"sonic-db-cli CONFIG_DB HGETALL \"BGP_NEIGHBOR_AF|default|{neighbor}|{af_suffix}\""
-            result = duthost.shell(cmd)
+            result = duthost.shell(duthost.get_cli_cmd_for_namespace(cmd, namespace))
             af_entry_exists = bool(result['stdout'].strip())
 
             if af_entry_exists:
@@ -175,7 +180,8 @@ def remove_max_prefix_config(duthost, neighbor, use_frr=None):
 
                 json_patch = format_json_patch_for_multiasic(duthost=duthost,
                                                              json_data=json_patch,
-                                                             is_asic_specific=True)
+                                                             is_asic_specific=True,
+                                                             asic_namespaces=[namespace] if namespace else None)
                 logger.info(f"Formatted JSON patch for multiasic: {json_patch}")
 
                 tmpfile = generate_tmpfile(duthost)
@@ -192,7 +198,7 @@ def remove_max_prefix_config(duthost, neighbor, use_frr=None):
             logger.info("BGP_NEIGHBOR_AF table doesn't exist, nothing to remove")
             return True
     else:
-        config_facts = duthost.get_running_config_facts()
+        config_facts = _get_running_config_facts(duthost, namespace)
         local_asn = config_facts['DEVICE_METADATA']['localhost']['bgp_asn']
         af = "ipv4" if ipaddress.ip_address(neighbor).version == 4 else "ipv6"
         af_cmd = "ipv4" if af == "ipv4" else "ipv6"
@@ -204,22 +210,31 @@ def remove_max_prefix_config(duthost, neighbor, use_frr=None):
             f"no neighbor {neighbor} maximum-prefix",
             "end"
         ]
-        result = duthost.shell("vtysh -c '" + "' -c '".join(commands) + "'")
+        cmd = "vtysh -c '" + "' -c '".join(commands) + "'"
+        result = duthost.shell(duthost.get_vtysh_cmd_for_namespace(cmd, namespace))
         return result['rc'] == 0
 
 
-def check_bgp_session_state(duthost, neighbor, state="established"):
+def _get_running_config_facts(duthost, namespace=DEFAULT_NAMESPACE):
+    if namespace:
+        asic = duthost.asic_instance_from_namespace(namespace)
+        return asic.config_facts(source='running', verbose=False)['ansible_facts']
+    return duthost.get_running_config_facts()
+
+
+def check_bgp_session_state(duthost, neighbor, state="established", namespace=DEFAULT_NAMESPACE):
     """Check if BGP session is in the specified state.
 
     Args:
         duthost: DUT host object
         neighbor (str): BGP neighbor IP address
         state (str, optional): Expected BGP state. Defaults to "established".
+        namespace (str, optional): ASIC namespace of the neighbor on multi-ASIC DUTs.
 
     Returns:
         bool: True if session is in expected state
     """
-    bgp_neighbors = {DEFAULT_NAMESPACE: {neighbor: {}}}
+    bgp_neighbors = {namespace: {neighbor: {}}}
     return duthost.check_bgp_session_state_all_asics(bgp_neighbors, state=state)
 
 
@@ -237,23 +252,35 @@ def test_bgp_max_prefix_behavior(duthosts, rand_one_dut_hostname, af):
     duthost = duthosts[rand_one_dut_hostname]
     use_frr = duthost.get_frr_mgmt_framework_config()
 
-    # Get current route count and find suitable neighbor
-    bgp_summary = duthost.get_route(prefix=None)
-
     target_neighbor = None
     route_count = 0
+    found_peers = False
 
-    # Parse BGP summary based on address family
-    peers = bgp_summary.get(f'{af}Unicast', {}).get('peers', {})
-    if not peers:
-        pytest.skip(f"No BGP peers found for {af} address family")
+    # On multi-ASIC, BGP runs per ASIC namespace and the ASICs may not be connected
+    # to each other, so pick a neighbor and keep all config and checks in its namespace.
+    for namespace in duthost.get_frontend_asic_namespace_list():
+        # Get current route count and find suitable neighbor
+        bgp_summary = duthost.get_route(prefix=None, namespace=namespace)
 
-    for peer_ip, peer_data in peers.items():
-        curr_routes = int(peer_data.get('pfxRcd', 0))
-        if curr_routes > 1:
-            target_neighbor = peer_ip
-            route_count = curr_routes
+        # Parse BGP summary based on address family
+        afi_summary = bgp_summary.get(f'{af}Unicast', {})
+        peers = afi_summary.get('peers', {})
+        found_peers = found_peers or bool(peers)
+
+        for peer_ip, peer_data in peers.items():
+            # Skip internal (iBGP) peers between ASICs of a multi-ASIC DUT
+            if namespace and peer_data.get('remoteAs') == afi_summary.get('as'):
+                continue
+            curr_routes = int(peer_data.get('pfxRcd', 0))
+            if curr_routes > 1:
+                target_neighbor = peer_ip
+                route_count = curr_routes
+                break
+        if target_neighbor is not None:
             break
+
+    if not found_peers:
+        pytest.skip(f"No BGP peers found for {af} address family")
 
     pytest_assert(target_neighbor is not None,
                   f"No suitable {af} neighbor found with more than 1 route")
@@ -262,18 +289,19 @@ def test_bgp_max_prefix_behavior(duthosts, rand_one_dut_hostname, af):
         # Test 1: Strict max-prefix behavior
         max_prefix_limit = max(1, route_count - 100)
         pytest_assert(
-            configure_max_prefix(duthost, target_neighbor, max_prefix_limit, use_frr=use_frr),
+            configure_max_prefix(duthost, target_neighbor, max_prefix_limit, use_frr=use_frr,
+                                 namespace=namespace),
             f"Failed to configure max-prefix limit for {target_neighbor}"
         )
 
         # Wait for session to go down
         pytest_assert(
-            wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor, "idle"),
+            wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor, "idle", namespace),
             f"BGP session for {target_neighbor} should be down due to max-prefix violation"
         )
 
         # Remove max-prefix config and restart BGP session
-        remove_max_prefix_config(duthost, target_neighbor, use_frr=use_frr)
+        remove_max_prefix_config(duthost, target_neighbor, use_frr=use_frr, namespace=namespace)
 
         # Test 2: Warning-only behavior
         max_prefix_limit = max(1, route_count - 1)
@@ -298,20 +326,21 @@ def test_bgp_max_prefix_behavior(duthosts, rand_one_dut_hostname, af):
         with loganalyzer:  # Start monitoring logs
 
             pytest_assert(
-                configure_max_prefix(duthost, target_neighbor, max_prefix_limit, warning_only=True, use_frr=use_frr),
+                configure_max_prefix(duthost, target_neighbor, max_prefix_limit, warning_only=True, use_frr=use_frr,
+                                     namespace=namespace),
                 f"Failed to configure warning-only max-prefix limit for {target_neighbor}"
             )
 
-            restart_bgp_session(duthost, neighbor=target_neighbor)
+            restart_bgp_session(duthost, neighbor=target_neighbor, asic_namespace=namespace)
 
             # Wait for session to come back up
             pytest_assert(
-                wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor),
+                wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor, "established", namespace),
                 f"BGP session for {target_neighbor} failed to re-establish"
             )
 
             def check_routes_exceed_limit():
-                bgp_summary = duthost.get_route(prefix=None)
+                bgp_summary = duthost.get_route(prefix=None, namespace=namespace)
 
                 current_routes = int(bgp_summary[f'{af}Unicast']['peers'][target_neighbor]['pfxRcd'])
                 logger.info(f"Current routes: {current_routes}, Max limit: {max_prefix_limit}")
@@ -324,6 +353,6 @@ def test_bgp_max_prefix_behavior(duthosts, rand_one_dut_hostname, af):
 
     finally:
         # Cleanup
-        remove_max_prefix_config(duthost, target_neighbor, use_frr=use_frr)
-        restart_bgp_session(duthost, neighbor=target_neighbor)
-        wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor)
+        remove_max_prefix_config(duthost, target_neighbor, use_frr=use_frr, namespace=namespace)
+        restart_bgp_session(duthost, neighbor=target_neighbor, asic_namespace=namespace)
+        wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor, "established", namespace)
