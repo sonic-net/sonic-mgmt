@@ -424,8 +424,28 @@ missing or contradictory scope evidence; it does not infer a missing interface.
 [unit_test_bgp_unnumbered_routes.py](../../../tests/bgp/unit_tests/unit_test_bgp_unnumbered_routes.py)
 contains an anonymized native-shaped regression and negative scope/path cases.
 All ten route-parser cases and the existing 24 setup/recovery cases passed
-locally (34 total). A native rerun is still required. The separate post-test BGP
-sanity failure is unresolved; no passing six-case native result is claimed.
+locally (34 total). A native rerun is still required; no passing six-case
+native result is claimed.
+
+Separate read-only diagnosis found that the native minigraph Loopback baseline
+differs from the running router ID. The shared sanity checker compares the router
+ID with the first minigraph Loopback address, not the current running interface.
+This baseline mismatch remains unresolved; neither device configuration nor the
+shared router-ID check is changed here.
+
+Diagnosis also confirmed that FRR emits interface peers as `BGP neighbor on
+<interface>: <link-local>` while the original `bgp_facts` module split only on
+`BGP neighbor is`. Interface peers were omitted and their fields could overwrite
+the preceding numbered peer. The module now isolates both header forms and keys
+interface peers by interface name, retaining IPv6 transport classification even
+when both address families are active. Numbered keys remain unchanged. Ten
+host-independent regressions in
+[unit_test_bgp_facts.py](../../../tests/bgp/unit_tests/unit_test_bgp_facts.py)
+cover native-shaped headers, adjacent-neighbor isolation, shared link-local
+addresses, confederation membership, shutdown state and numbered compatibility.
+All ten facts cases plus the existing route/setup cases passed locally (44 total);
+eight facts regressions failed against the original parser. Native facts
+collection must still be repeated after this correction.
 
 The contributor reports manual verification of the ordinary `m1` scenario:
 BGP establishment, bidirectional route exchange, and IPv4/IPv6 endpoint

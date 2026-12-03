@@ -7,10 +7,11 @@ DOCUMENTATION = '''
 module:         bgp_facts
 version_added:  "2.0"
 author:         John Arnold (johnar@microsoft.com)
-short_description: Retrieve BGP neighbor information from Quagga
+short_description: Retrieve BGP neighbor information from Quagga or FRR
 description:
-    - Retrieve BGP neighbor information from Quagga, using the VTYSH command line
+    - Retrieve BGP neighbor information from Quagga or FRR, using the VTYSH command line
     - Retrieved facts will be inserted into the 'bgp_neighbors' key
+    - FRR interface peers are keyed by interface name and counted as IPv6 transport neighbors
 '''
 
 EXAMPLES = '''
@@ -138,8 +139,9 @@ class BgpModule(object):
     def parse_neighbors(self):
         regex_ipv4 = re.compile(
             r'^BGP neighbor is \*?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})')
-        regex_confed_link = re.compile(r'^BGP neighbor is .*(confed-(?:internal|external) link)')
+        regex_confed_link = re.compile(r'^BGP neighbor (?:is|on) .*(confed-(?:internal|external) link)')
         regex_ipv6 = re.compile(r'^BGP neighbor is \*?([0-9a-fA-F:]+)')
+        regex_interface = re.compile(r'^BGP neighbor on (\S+):')
         regex_remote_as = re.compile(r'.*remote AS (\d+)')
         regex_local_as = re.compile(r'.*local AS (\d+)')
         regex_desc = re.compile(r'.*Description: (.*)')
@@ -168,16 +170,14 @@ class BgpModule(object):
         neighbors = {}
 
         try:
-            split_output = self.out.split("BGP neighbor is")
+            split_output = re.split(r'(?=^BGP neighbor (?:is|on) )', self.out, flags=re.MULTILINE)
 
             for n in split_output:
 
-                # ignore empty rows
-                if 'BGP' in n:
+                if n.startswith(("BGP neighbor is ", "BGP neighbor on ")):
                     neighbor = {}
                     capabilities = {}
                     message_stats = {}
-                    n = "BGP neighbor is" + n
                     lines = n.splitlines()
                     neighbor['admin'] = 'up'
                     neighbor['accepted prefixes'] = 0
@@ -194,6 +194,10 @@ class BgpModule(object):
                         elif regex_ipv6.match(line):
                             neighbor_ip = regex_ipv6.match(
                                 line).group(1).lower()
+                            neighbor['ip_version'] = 6
+                        elif regex_interface.match(line):
+                            neighbor_ip = regex_interface.match(line).group(1)
+                            # Interface peers use IPv6 transport for both address families.
                             neighbor['ip_version'] = 6
                         if regex_remote_as.match(line):
                             neighbor['remote AS'] = int(
