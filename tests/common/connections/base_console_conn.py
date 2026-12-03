@@ -7,6 +7,8 @@ import paramiko
 
 from netmiko.cisco_base_connection import CiscoBaseConnection
 
+from .line_watch import LineWatch
+
 try:
     from netmiko.ssh_exception import NetMikoAuthenticationException
 except ImportError:
@@ -28,6 +30,8 @@ CONSOLE_TELNET = "console_telnet"
 CONSOLE_SSH = "console_ssh"
 # Console login via SSH, then login to devices by 'menu ports'
 CONSOLE_SSH_MENU_PORTS = "console_ssh_menu_ports"
+# Console login via SSH based on port
+CONSOLE_SSH_TO_PORT = "console_ssh_to_port"
 # Console login via SSH, no stage 2 login (Digi Config Menu)
 CONSOLE_SSH_DIGI_CONFIG = "console_ssh_digi_config"
 # Console login via SSH, no stage 2 login (SONiC switch config)
@@ -36,6 +40,8 @@ CONSOLE_SSH_SONIC_CONFIG = "console_ssh_sonic_config"
 CONSOLE_SSH_CISCO_CONFIG = "console_ssh_cisco_config"
 # Console login via conserver
 CONSOLE_CONSERVER = "console_conserver"
+# Console login via SSH to Raritan
+CONSOLE_SSH_RARITAN_CONFIG = "console_ssh_to_port_raritan_config"
 
 
 class BaseConsoleConn(CiscoBaseConnection):
@@ -44,10 +50,17 @@ class BaseConsoleConn(CiscoBaseConnection):
         self.logger = logging.getLogger(__name__)
         # Clear additional args before passing to BaseConsoleConn
         all_passwords = kwargs['console_password']
-        key_to_rm = ['console_username', 'console_password',
-                     'console_host', 'console_port',
-                     'sonic_username', 'sonic_password',
-                     'console_type', 'console_device']
+        key_to_rm = [
+            "console_username",
+            "console_password",
+            "console_host",
+            "console_port",
+            "sonic_username",
+            "sonic_password",
+            "console_type",
+            "console_device",
+            "direct_ssh_port",
+        ]
         for key in key_to_rm:
             if key in kwargs:
                 del kwargs[key]
@@ -100,6 +113,8 @@ class BaseConsoleConn(CiscoBaseConnection):
 
         for i in range(0, len(all_passwords)):
             kwargs['password'] = all_passwords[i]
+            # Every read while connecting goes through the watch first; see read_channel().
+            self.line_watch = LineWatch()
             try:
                 super(BaseConsoleConn, self).__init__(**kwargs)
             except NetMikoAuthenticationException as e:
@@ -107,6 +122,17 @@ class BaseConsoleConn(CiscoBaseConnection):
                     raise e
             else:
                 break
+        # Connected: from here on, what the line shows is the caller's to read.
+        self.line_watch = None
+
+    def read_channel(self):
+        """Read as netmiko does; while connecting, the line watch sees each new chunk first."""
+        # netmiko hands out again the text read_until_pattern() kept in _read_buffer; the rest is new.
+        kept = self._read_buffer
+        output = super(BaseConsoleConn, self).read_channel()
+        if self.line_watch is not None:
+            self.line_watch.feed(output[len(kept):])
+        return output
 
     def set_base_prompt(self, pri_prompt_terminator='#',
                         alt_prompt_terminator='$', delay_factor=1):
