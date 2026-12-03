@@ -551,6 +551,17 @@ snmp/test_snmp_psu.py:
       - "asic_type in ['vpp'] and platform in ['x86_64-kvm_x86_64-r0']"
 
 #######################################
+#####           SSH               #####
+#######################################
+ssh/test_ssh_stress.py:
+  skip:
+    reason: "Memory doesn't recover in time after the stress on t1-lag-vpp since swss_zmq was enabled on T1:
+             AsyncDBUpdater falls behind under route churn (sonic-net/sonic-swss-common#1336).
+             See https://github.com/sonic-net/sonic-mgmt/issues/29651"
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/29651 and asic_type in ['vpp'] and topo_name == 't1-lag'"
+
+#######################################
 #####          Stress             #####
 #######################################
 stress/test_stress_routes.py::test_announce_withdraw_route:

@@ -94,18 +94,23 @@ def setup(rand_selected_dut, ptfhost, tbinfo, config_sflow_feature):
         var['collector%s' % i]['port'] = udp_port
         udp_port += 1
     collector_ports = var['ptf_test_indices'][0:2]
-    setup_ptf(ptfhost, collector_ports)
+    try:
+        setup_ptf(ptfhost, collector_ports)
 
-    # -------- Testing ----------
-    yield
-    # -------- Teardown ----------
-    config_reload(
-        duthost,
-        config_source='running_golden_config',
-        wait=120,
-        safe_reload=True
-    )
-    duthost.command('sudo config save -y')
+        # -------- Testing ----------
+        yield
+    finally:
+        # -------- Teardown ----------
+        try:
+            teardown_ptf(ptfhost, collector_ports)
+        finally:
+            config_reload(
+                duthost,
+                config_source='running_golden_config',
+                wait=120,
+                safe_reload=True
+            )
+            duthost.command('sudo config save -y')
 
 # ----------------------------------------------------------------------------------
 
@@ -121,6 +126,17 @@ def setup_ptf(ptfhost, collector_ports):
         ptfhost.shell('ifconfig eth%s %s/24' %
                       (collector_ports[i], var['collector%s' % i]['ip_addr']))
     ptfhost.copy(content=var['portmap'], dest="/tmp/sflow_ports.json")
+
+# ----------------------------------------------------------------------------------
+
+
+def teardown_ptf(ptfhost, collector_ports):
+    # Undo setup_ptf: stale collector IPs on the PTF ports break later modules (e.g. bgp/test_bgp_dual_asn.py)
+    for i in range(len(collector_ports)):
+        ptfhost.shell('ip addr del %s/24 dev eth%s' %
+                      (var['collector%s' % i]['ip_addr'], collector_ports[i]), module_ignore_errors=True)
+    ptfhost.file(path="/etc/supervisor/conf.d/arp_responder.conf", state="absent")
+    ptfhost.shell('supervisorctl reread && supervisorctl update', module_ignore_errors=True)
 
 # ----------------------------------------------------------------------------------
 
