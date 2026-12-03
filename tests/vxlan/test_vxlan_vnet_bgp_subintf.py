@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 pytestmark = [
     pytest.mark.topology("t0"),
     pytest.mark.device_type('physical'),
-    pytest.mark.asic('cisco-8000')
+    pytest.mark.device_type('vs'),
+    pytest.mark.asic('cisco-8000', 'vpp')
 ]
 
 CONFIG_DB_PATH = '/etc/sonic/config_db.json'
@@ -32,6 +33,7 @@ EXABGP_PORT = 5100
 
 PORTCHANNEL_NAMES = ["PortChannel1031", "PortChannel1032"]
 VXLAN_PORT = 4789
+VXLAN_ROUTER_MAC = "00:12:34:56:78:9a"
 TUNNEL_ENDPOINT = "100.0.1.10"
 INNER_SRC_MAC = "00:11:22:33:44:55"
 INNER_SRC_IP = "2.2.2.2"
@@ -48,6 +50,7 @@ temp_files = []
 
 def validate_encap_wl_to_t1(duthost, ptfadapter, wl_portchannel_info, subintfs_info, test_configs):
     logger.info("Starting WL to T1 VXLAN encapsulation test...")
+    is_vpp = duthost.facts["asic_type"] == "vpp"
 
     for _, val in subintfs_info.items():
         # Build inner TCP packet to inject from southbound side
@@ -68,9 +71,13 @@ def validate_encap_wl_to_t1(duthost, ptfadapter, wl_portchannel_info, subintfs_i
         inner_pkt = testutils.simple_tcp_packet(**pkt_opts)
 
         # Build expected packet
-        vxlan_router_mac = duthost.shell("sonic-db-cli APPL_DB HGET 'SWITCH_TABLE:switch' 'vxlan_router_mac'")
+        if is_vpp:
+            vxlan_router_mac = test_configs["vxlan_router_mac"]
+        else:
+            result = duthost.shell("sonic-db-cli APPL_DB HGET 'SWITCH_TABLE:switch' 'vxlan_router_mac'")
+            vxlan_router_mac = result["stdout"].strip()
         pkt_opts["eth_src"] = INNER_SRC_MAC  # expected rewritten inner src mac
-        pkt_opts["eth_dst"] = vxlan_router_mac['stdout'].strip()
+        pkt_opts["eth_dst"] = vxlan_router_mac
         pkt_opts["ip_ttl"] = 63
         pkt_opts["dl_vlan_enable"] = False
         pkt_opts["pktlen"] = 96  # 100 - 4, remove vlan tag length
@@ -83,7 +90,7 @@ def validate_encap_wl_to_t1(duthost, ptfadapter, wl_portchannel_info, subintfs_i
             ip_src=test_configs["loopback_ip"],
             ip_dst=TUNNEL_ENDPOINT,
             ip_id=0,
-            ip_flags=0x2,
+            ip_flags=0 if is_vpp else 0x2,
             udp_sport=1234,
             udp_dport=VXLAN_PORT,
             with_udp_chksum=False,
@@ -124,9 +131,14 @@ def validate_decap_t1_to_wl(duthost, ptfadapter, wl_portchannel_info, subintfs_i
             ports_per_vnet[vni] = []
         ports_per_vnet[vni].append(val["ptf_port_index"])
 
+    inner_dst_mac = "aa:bb:cc:dd:ee:ff"
+    if duthost.facts["asic_type"] == "vpp":
+        # VPP routes the inner frame via a BVI that owns the VXLAN router MAC.
+        inner_dst_mac = test_configs["vxlan_router_mac"]
+
     for _, val in subintfs_info.items():
         pkt_opts = {
-            "eth_dst": "aa:bb:cc:dd:ee:ff",
+            "eth_dst": inner_dst_mac,
             "eth_src": duthost.facts['router_mac'],
             "ip_src": "8.8.8.8",
             "ip_dst": "10.11.255.255",
@@ -398,24 +410,29 @@ def setup_acl_config(duthost, ptfhost, ports, vnet_vnis):
         } for vni in vnet_vnis
     }, "acl_rule")
 
-    # Check acl table and rules are set
-    def _acl_table_and_rule_active(duthost):
-        acl_table = duthost.shell(
-            f"sonic-db-cli STATE_DB HGET 'ACL_TABLE_TABLE|{ACL_TABLE_NAME}' 'status'",
-            module_ignore_errors=True)
-        if acl_table.get('stdout', '').strip().lower() != "active":
-            return False
-
-        for vni in vnet_vnis:
-            acl_rule = duthost.shell(
-                f"sonic-db-cli STATE_DB HGET 'ACL_RULE_TABLE|{ACL_TABLE_NAME}|rule_{vni}' 'status'",
-                module_ignore_errors=True)
-            if acl_rule.get('stdout', '').strip().lower() != "active":
-                return False
-        return True
-
-    pytest_assert(wait_until(60, 2, 0, _acl_table_and_rule_active, duthost),
+    pytest_assert(wait_until(60, 2, 0, acl_table_and_rules_active, duthost, vnet_vnis),
                   f"ACL table {ACL_TABLE_NAME} or its rules not active after 60 seconds.")
+
+
+def acl_table_and_rules_active(duthost, vnet_vnis):
+    acl_table = duthost.shell(
+        f"sonic-db-cli STATE_DB HGET 'ACL_TABLE_TABLE|{ACL_TABLE_NAME}' 'status'",
+        module_ignore_errors=True)
+    if acl_table.get('stdout', '').strip().lower() != "active":
+        return False
+
+    for vni in vnet_vnis:
+        acl_rule = duthost.shell(
+            f"sonic-db-cli STATE_DB HGET 'ACL_RULE_TABLE|{ACL_TABLE_NAME}|rule_{vni}' 'status'",
+            module_ignore_errors=True)
+        if acl_rule.get('stdout', '').strip().lower() != "active":
+            return False
+    return True
+
+
+def vnet_tunnel_route_is_active(duthost, vni):
+    result = duthost.shell(f"sonic-db-cli STATE_DB HGET 'VNET_ROUTE_TUNNEL_TABLE|Vnet{vni}|0.0.0.0/0' state")
+    return result["stdout"].strip().lower() == "active"
 
 
 def setup_vnet_routes(duthost, ptfhost, vnet_vnis):
@@ -428,9 +445,7 @@ def setup_vnet_routes(duthost, ptfhost, vnet_vnis):
     # Check vnet routes are set
     time.sleep(5)
     for vni in vnet_vnis:
-        route_tunnel = duthost.shell(f"sonic-db-cli STATE_DB HGET \
-                                     'VNET_ROUTE_TUNNEL_TABLE|Vnet{vni}|0.0.0.0/0' 'state'")
-        pytest_assert(route_tunnel['stdout'].strip().lower() == "active",
+        pytest_assert(vnet_tunnel_route_is_active(duthost, vni),
                       f"VNET route tunnel for Vnet{vni} not active.")
 
 
@@ -486,6 +501,11 @@ neighbor {dut_ip.split('/')[0]} {{
     ptfhost.copy(src='/tmp/exabgp_update.conf', dest=EXABGP_CONFIG_PATH)
     ptfhost.shell(f"nohup exabgp {EXABGP_CONFIG_PATH} > /var/log/exabgp_all_vnets.log 2>&1 &")
 
+    if duthost.facts["asic_type"] == "vpp":
+        pytest_assert(wait_until(120, 5, 0, vnet_bgp_peers_ready, duthost, vnet_vnis),
+                      "VNET BGP peers did not advertise routes after setup")
+        return
+
     # Check vrf bgp session is up
     time.sleep(40)
     for vni in vnet_vnis:
@@ -494,6 +514,18 @@ neighbor {dut_ip.split('/')[0]} {{
         for val in vnet_bgps:
             pytest_assert(val["neighborname"] == "WLPARTNER_PASSIVE_V4" and val["state/pfxrcd"].isdigit()
                           and int(val["state/pfxrcd"]) > 0, f"BGP neighbor not found for vnet Vnet{vni}.")
+
+
+def vnet_bgp_peers_ready(duthost, vnet_vnis):
+    for vni in vnet_vnis:
+        peers = duthost.show_and_parse(f"show ip bgp vrf Vnet{vni} summary")
+        if len(peers) < len(PORTCHANNEL_NAMES):
+            return False
+        if any(peer.get("neighborname") != "WLPARTNER_PASSIVE_V4"
+               or not peer.get("state/pfxrcd", "").isdigit() or int(peer["state/pfxrcd"]) == 0
+               for peer in peers):
+            return False
+    return True
 
 
 def setup_portchannel_subintfs(duthost, ptfhost, portchannel_info, vnet_vnis, base_vlan, dut_ips, ptf_ips):
@@ -653,6 +685,7 @@ def setup_gnmi_server(duthost, localhost, ptfhost):
 @pytest.fixture(scope="module")
 def common_setup_and_teardown(tbinfo, duthosts, rand_one_dut_hostname, ptfhost, ptfadapter, localhost):
     duthost = duthosts[rand_one_dut_hostname]
+    is_vpp = duthost.facts["asic_type"] == "vpp"
 
     # backup config_db.json for cleanup
     duthost.shell(f"cp {CONFIG_DB_PATH} {CONFIG_DB_PATH}.bak")
@@ -681,9 +714,10 @@ def common_setup_and_teardown(tbinfo, duthosts, rand_one_dut_hostname, ptfhost, 
         # setup gnmi server
         setup_gnmi_server(duthost, localhost, ptfhost)
 
-        # Remove everflow acl tables
-        duthost.remove_acl_table("EVERFLOW")
-        duthost.remove_acl_table("EVERFLOWV6")
+        if not is_vpp:
+            # Free TCAM space for the inner source MAC rewrite ACL.
+            duthost.remove_acl_table("EVERFLOW")
+            duthost.remove_acl_table("EVERFLOWV6")
 
         # Create loopback interface
         duthost.shell("config int ip add Loopback6 10.10.1.1")
@@ -691,6 +725,10 @@ def common_setup_and_teardown(tbinfo, duthosts, rand_one_dut_hostname, ptfhost, 
 
         subnet_ip = "10.11.0.0/16"
         subnet_ip_int, _ = convert_str_to_ip_int(subnet_ip)
+
+        vxlan_router_mac = ecmp_utils.get_vxlan_router_mac(duthost) if is_vpp else VXLAN_ROUTER_MAC
+        if is_vpp:
+            ecmp_utils.configure_vxlan_switch(duthost, VXLAN_PORT, vxlan_router_mac)
 
         # Set up vxlan
         setup_vxlan_tunnel(duthost, ptfhost, "tunnel_v4", loopback_ip)
@@ -728,12 +766,10 @@ def common_setup_and_teardown(tbinfo, duthosts, rand_one_dut_hostname, ptfhost, 
         # Set up vnet routes
         setup_vnet_routes(duthost, ptfhost, vnet_vnis)
 
-        # Setup acl configs
         config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
         setup_acl_config(duthost, ptfhost, list(config_facts.get("PORTCHANNEL", {}).keys()), vnet_vnis)
-
-        # Configure vxlan port
-        ecmp_utils.configure_vxlan_switch(duthost, VXLAN_PORT, "00:12:34:56:78:9a")
+        if not is_vpp:
+            ecmp_utils.configure_vxlan_switch(duthost, VXLAN_PORT, vxlan_router_mac)
 
         # Get ptf eth of T1 portchannels
         t1_ptf_port_nums = []
@@ -759,7 +795,12 @@ def common_setup_and_teardown(tbinfo, duthosts, rand_one_dut_hostname, ptfhost, 
         cleanup(duthost, ptfhost, localhost, wl_portchannel_info, subintfs_info)
         pytest.fail(f"Setup failed: {repr(e)}")
 
-    test_configs = {"vnet_vnis": vnet_vnis, "t1_ptf_port_nums": t1_ptf_port_nums, "loopback_ip": loopback_ip}
+    test_configs = {
+        "vnet_vnis": vnet_vnis,
+        "t1_ptf_port_nums": t1_ptf_port_nums,
+        "loopback_ip": loopback_ip,
+        "vxlan_router_mac": vxlan_router_mac,
+    }
     yield duthost, ptfadapter, wl_portchannel_info, subintfs_info, test_configs
 
     # Cleanup
@@ -781,8 +822,20 @@ def test_vnet_with_bgp_intf_smacrewrite(common_setup_and_teardown):
     config_reload(duthost, safe_reload=True, check_intf_up_ports=True, yang_validate=False)
     time.sleep(10)
 
-    # Configure vxlan port
-    ecmp_utils.configure_vxlan_switch(duthost, VXLAN_PORT, "00:12:34:56:78:9a")
+    ecmp_utils.configure_vxlan_switch(duthost, VXLAN_PORT, test_configs["vxlan_router_mac"])
+    if duthost.facts["asic_type"] == "vpp":
+        vnet_vnis = test_configs["vnet_vnis"]
+        pytest_assert(wait_until(120, 5, 0, vnet_bgp_peers_ready, duthost, vnet_vnis),
+                      "VNET BGP peers did not advertise routes after config reload")
+
+        def vnet_tunnel_routes_ready():
+            return all(vnet_tunnel_route_is_active(duthost, vni) for vni in vnet_vnis)
+
+        pytest_assert(wait_until(120, 5, 0, vnet_tunnel_routes_ready),
+                      f"VNET tunnel routes for VNIs {vnet_vnis} did not become active after config reload")
+
+        pytest_assert(wait_until(60, 2, 0, acl_table_and_rules_active, duthost, vnet_vnis),
+                      f"ACL table {ACL_TABLE_NAME} or its rules did not become active after config reload")
 
     validate_decap_t1_to_wl(duthost, ptfadapter, wl_portchannel_info, subintfs_info, test_configs)
 

@@ -3,6 +3,7 @@ import ptf
 from ptf.base_tests import BaseTest
 from ptf.mask import Mask
 import logging
+import time
 import ptf.packet as scapy
 from ptf.testutils import (
     simple_tcp_packet,
@@ -58,6 +59,7 @@ class VXLANScaleTest(BaseTest):
         self.tcp_sport = 1234
         self.tcp_dport = 5000
         self.vxlan_port = self.test_params['vxlan_port']
+        self.outer_ipv4_df = self.test_params.get("outer_ipv4_df", True)
         self.udp_sport = 49366
 
         self.logger = logging.getLogger("VXLANScaleTest")
@@ -94,7 +96,7 @@ class VXLANScaleTest(BaseTest):
             vxlan_vni=vni,
             inner_frame=inner_exp_pkt,
         )
-        encap_pkt[scapy.IP].flags = 0x2
+        encap_pkt[scapy.IP].flags = 0x2 if self.outer_ipv4_df else 0
 
         m = Mask(encap_pkt)
         m.set_ignore_extra_bytes()
@@ -180,7 +182,44 @@ class VXLANScaleTest(BaseTest):
         if total > 0:
             self.fail(f"MAC+VNI validation failed ({total} failures).")
 
+    def _build_endpoint_packets(self, mapping, route):
+        vnet_id = mapping["vnet_id"]
+        return self._build_packets_for_test(
+            int(mapping["ptf_ifindex"]), route["route"], f"201.0.{vnet_id}.101",
+            self.mac_switch, self.vnet_base + vnet_id, route["endpoint"]
+        )
+
+    def _wait_for_reload_forwarding(self, timeout):
+        deadline = time.monotonic() + timeout
+        probe_count = min(3, self.samples_per_vnet)
+        for vnet, mapping in self.vnet_ptf_map.items():
+            ingress_port = int(mapping["ptf_ifindex"])
+            for route in self.routes_to_test[vnet][:probe_count]:
+                last_error = None
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise AssertionError(
+                            f"VXLAN forwarding did not become ready within {timeout} s after reload "
+                            f"for {vnet} route {route['route']} via {route['endpoint']} on ingress {ingress_port}"
+                        ) from last_error
+
+                    inner, masked = self._build_endpoint_packets(mapping, route)
+                    send_packet(self, ingress_port, inner)
+                    try:
+                        verify_packet_any_port(self, masked, self.egress_ptf_if, timeout=min(3, remaining))
+                    except AssertionError as error:
+                        last_error = error
+                    else:
+                        break
+
+        self.dataplane.flush()
+
     def run_endpoint_test(self):
+        readiness_timeout = self.test_params.get("reload_readiness_timeout", 0)
+        if readiness_timeout:
+            self._wait_for_reload_forwarding(readiness_timeout)
+
         # Track failures per VNET
         failures = {vnet_name: 0 for vnet_name in self.vnet_ptf_map}
 
@@ -197,15 +236,7 @@ class VXLANScaleTest(BaseTest):
             )
 
             for i in range(self.samples_per_vnet):
-                dst_ip = self.routes_to_test[vnet_name][i]["route"]
-                ip_src = f"201.0.{vnet_id}.101"
-
-                endpoint = self.routes_to_test[vnet_name][i]["endpoint"]
-
-                inner, masked = self._build_packets_for_test(
-                    ingress_port, dst_ip, ip_src, self.mac_switch, vni, endpoint
-                )
-
+                inner, masked = self._build_endpoint_packets(mapping, self.routes_to_test[vnet_name][i])
                 self._send_and_verify(vnet_name, ingress_port, inner, masked,
                                       failures, "SCALE")
 

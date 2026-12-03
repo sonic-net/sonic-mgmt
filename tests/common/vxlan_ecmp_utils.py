@@ -379,6 +379,17 @@ class Ecmp_Utils(object):
 
         return ret_list
 
+    def get_vxlan_router_mac(self, duthost):
+        """Return the configured VXLAN router MAC or the platform default."""
+        cmd = "redis-cli -n 0 hget 'SWITCH_TABLE:switch' vxlan_router_mac"
+        mac = duthost.shell(cmd)["stdout"].strip()
+        if mac:
+            return mac
+        if duthost.facts["asic_type"] == "vpp":
+            # SAIVPP uses this address for unconfigured tunnel neighbors and BVIs.
+            return "00:00:00:00:00:01"
+        return duthost.facts["router_mac"]
+
     def configure_vxlan_switch(self, duthost, vxlan_port=4789, dutmac=None,
                                vxlan_sport=None, vxlan_mask=None):
         '''

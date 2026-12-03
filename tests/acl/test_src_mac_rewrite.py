@@ -28,7 +28,8 @@ pytestmark = [
     pytest.mark.topology('t0'),  # Only run on T0 testbed
     pytest.mark.disable_loganalyzer,  # Disable automatic loganalyzer, since we use it for the test
     pytest.mark.device_type('physical'),
-    pytest.mark.asic('cisco-8000')  # Only run on Cisco-8000 ASICs that support INNER_SRC_MAC_REWRITE_ACTION
+    pytest.mark.device_type('vs'),
+    pytest.mark.asic('cisco-8000', 'vpp')
 ]
 
 # Test configuration constants
@@ -303,6 +304,8 @@ def fixture_setUp(request, rand_selected_dut, tbinfo, ptfadapter):
         duthost=rand_selected_dut,
         tunnel_name=data['vxlan_tunnel_name'],
         src_ip=data['loopback_src_ip'],
+        ingress_port=data['vnet_ingress_port'],
+        ingress_vlan=data['vnet_ingress_vlan'],
     )
 
     # Verify VNET was created and wait for its route to be active (confirms orchagent programmed it)
@@ -323,7 +326,8 @@ def fixture_setUp(request, rand_selected_dut, tbinfo, ptfadapter):
 
     # Bind the ingress interface into the VNET so the DUT VXLAN-encapsulates ingress traffic
     # (without this the packet is plain-routed and the ACL never matches).
-    setup_vnet_ingress_datapath(rand_selected_dut, data['vnet_ingress_port'], data['vnet_ingress_vlan'])
+    if rand_selected_dut.facts["asic_type"] != "vpp":
+        setup_vnet_ingress_datapath(rand_selected_dut, data['vnet_ingress_port'], data['vnet_ingress_vlan'])
 
     return data
 
@@ -685,13 +689,17 @@ def remove_bulk_acl_rules(duthost):
     logger.info(f"Successfully removed {rule_count} ACL rules")
 
 
-def create_vxlan_vnet_config(duthost, tunnel_name, src_ip):
+def create_vxlan_vnet_config(duthost, tunnel_name, src_ip, ingress_port, ingress_vlan):
     # --- VXLAN parameters ---
     vnet_base = VXLAN_VNI
     ptf_vtep = PTF_VTEP_IP
 
     ecmp_utils.Constants['KEEP_TEMP_FILES'] = True
     ecmp_utils.Constants['DEBUG'] = False
+
+    is_vpp = duthost.facts["asic_type"] == "vpp"
+    if is_vpp:
+        ecmp_utils.configure_vxlan_switch(duthost, vxlan_port=VXLAN_UDP_PORT, dutmac=VXLAN_ROUTER_MAC)
 
     # First create the VXLAN tunnel manually (since we need specific src_ip)
     vxlan_tunnel_entry = {"src_ip": src_ip}
@@ -728,6 +736,9 @@ def create_vxlan_vnet_config(duthost, tunnel_name, src_ip):
     # Get the VNET name (should be VNET_PRIMARY_NAME based on ecmp_utils naming)
     vnet_name = list(vnet_vni_map.keys())[0]
 
+    if is_vpp:
+        setup_vnet_ingress_datapath(duthost, ingress_port, ingress_vlan)
+
     # Configure VNET route via CONFIG_DB so 'show vnet route all' can see it
     logger.info("Configuring primary VNET route via CONFIG_DB")
     route_config = {
@@ -742,7 +753,8 @@ def create_vxlan_vnet_config(duthost, tunnel_name, src_ip):
     pytest_assert(wait_until(60, 5, 5, _check_vxlan_tunnel_config, duthost, tunnel_name),
                   f"VXLAN tunnel {tunnel_name} not found in CONFIG_DB after setup")
 
-    ecmp_utils.configure_vxlan_switch(duthost, vxlan_port=VXLAN_UDP_PORT, dutmac=VXLAN_ROUTER_MAC)
+    if not is_vpp:
+        ecmp_utils.configure_vxlan_switch(duthost, vxlan_port=VXLAN_UDP_PORT, dutmac=VXLAN_ROUTER_MAC)
 
     # Allow time for VXLAN switch config to propagate through swss pipeline
     pytest_assert(wait_until(10, 2, 2, _check_vxlan_switch_config, duthost),
@@ -918,9 +930,10 @@ def _send_and_verify_mac_rewrite(ptfadapter, ptf_port_1, ptf_ports, duthost,
         pktlen=100, eth_src=expected_inner_src_mac, eth_dst=vxlan_router_mac,
         ip_src=src_ip, ip_dst=dst_ip, ip_id=105, ip_ttl=63,
         tcp_sport=1234, tcp_dport=5000, ip_ecn=0)
+    outer_ip_flags = 0 if duthost.facts["asic_type"] == "vpp" else 0x2
     expected_pkt = testutils.simple_vxlan_packet(
         eth_src=router_mac, eth_dst="ff:ff:ff:ff:ff:ff",
-        ip_src=dut_vtep_ip, ip_dst=PTF_VTEP_IP, ip_id=0, ip_flags=0x2,
+        ip_src=dut_vtep_ip, ip_dst=PTF_VTEP_IP, ip_id=0, ip_flags=outer_ip_flags,
         udp_sport=0, udp_dport=VXLAN_UDP_PORT, with_udp_chksum=False,
         vxlan_vni=vni, inner_frame=inner_exp)
 
