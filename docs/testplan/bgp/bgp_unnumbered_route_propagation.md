@@ -245,7 +245,7 @@ From `tests`, use the existing testbed runner with the registered topology:
 ./run_tests.sh -n <testbed> -d <dut> \
   -c bgp/test_bgp_unnumbered_route_propagation.py \
   -f <testbed-file> -i <inventory> \
-  -e "--neighbor_type=ceos --bgp-unnumbered-neighbor=<peer-A-inventory-name> --bgp-unnumbered-transit-neighbor=<peer-B-inventory-name>"
+  -e "--neighbor_type=eos --bgp-unnumbered-neighbor=<peer-A-inventory-name> --bgp-unnumbered-transit-neighbor=<peer-B-inventory-name>"
 ```
 
 Select the module for the deployed scenario, keeping the same neighbor options:
@@ -257,12 +257,33 @@ Select the module for the deployed scenario, keeping the same neighbor options:
 | Confederation boundary | `bgp/test_bgp_unnumbered_confed_boundary.py` |
 | Confederation internal, dual unnumbered | `bgp/test_bgp_unnumbered_confed_dual_link.py` |
 
-Use the EOS neighbor type appropriate to the existing testbed registration.
+Use `--neighbor_type=eos` for EOS/cEOS CLI access on this source baseline:
+the shared `nbrhosts` fixture constructs `EosHost` in its `eos` branch but
+does not implement a separate `ceos` host branch, despite accepting that value
+as an option. This selects the connection driver, not the VM/container image.
+Keep the actual cEOS deployment/testbed definition unchanged.
 Both neighbor-selection options are required to opt into this module's
 preconfigured topology. If omitted, the module skips with a prerequisite
 message; if supplied but incorrect or unhealthy, setup fails.
 
 No IP addresses, credentials or fixed lab hostnames are required in test code.
+
+### Authentication
+
+The tests reuse the standard `duthost` and `nbrhosts` fixtures from
+[tests/conftest.py](../../../tests/conftest.py); no separate password loader or
+SSH implementation is added. DUT access uses the existing Ansible inventory
+and host/group connection variables. EOS/cEOS `EosHost` instances use
+`creds['eos_login']` and `creds['eos_password']`.
+
+The shared `creds` fixture delegates to
+[creds_on_dut](../../../tests/common/helpers/dut_utils.py), which gathers local
+Ansible variables according to the DUT's inventory groups, including the
+common variable files. Keep the existing lab credential/decryption provisioning
+in place; these tests do not introduce a new Vault workflow or request secrets
+as command-line parameters. Automatic setup additionally needs DUT sudo and
+EOS configuration/backup/restore permissions. Never print or attach resolved
+credential dictionaries to test reports or PRs.
 
 ## Opt-in automatic numbered-to-unnumbered conversion
 
@@ -284,7 +305,7 @@ For example:
 ./run_tests.sh -n <testbed> -d <dut> \
   -c bgp/test_bgp_unnumbered_route_propagation.py \
   -f <testbed-file> -i <inventory> \
-  -e "--neighbor_type=ceos --bgp-unnumbered-neighbor=<peer-A> --bgp-unnumbered-transit-neighbor=<peer-B> --bgp-unnumbered-configure --bgp-unnumbered-allow-disruptive-restore -n 0"
+  -e "--neighbor_type=eos --bgp-unnumbered-neighbor=<peer-A> --bgp-unnumbered-transit-neighbor=<peer-B> --bgp-unnumbered-configure --bgp-unnumbered-allow-disruptive-restore -n 0"
 ```
 
 Run serially (for example with pytest-xdist `-n 0`). Do not run other tests or
