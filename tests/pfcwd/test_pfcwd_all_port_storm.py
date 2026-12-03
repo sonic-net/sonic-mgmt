@@ -9,7 +9,7 @@ from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer
 from tests.common.helpers.pfcwd_helper import start_wd_on_ports, update_pfc_poll_interval  # noqa: F401
 from tests.common.helpers.pfcwd_helper import EXPECT_PFC_WD_DETECT_RE, EXPECT_PFC_WD_RESTORE_RE, \
     fetch_vendor_specific_diagnosis_re, verify_all_ports_pfc_storm_in_expected_state, \
-    get_pfc_storm_baseline_counters, is_pfcwd_hw_recovery_enabled, get_pfcwd_hw_timers
+    get_pfc_storm_baseline_counters, is_pfcwd_hw_recovery_enabled, get_pfcwd_hw_timers, get_port_asic
 from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_enum_rand_one_per_hwsku_frontend_host_m # noqa F401, E501
 from tests.common.helpers.pfcwd_helper import send_background_traffic
 from tests.common import config_reload
@@ -230,23 +230,26 @@ def resolve_arp(duthost, ptfhost, test_ports_info, vlan, ip_version):
         if ip_version == "IPv4":
             for port, port_info in test_ports_info.items():
                 if port_info['test_port_type'] == 'vlan':
-                    duthost.command(f"docker exec -i swss arping {port_info['test_neighbor_addr']} -c 3")
+                    swss = get_port_asic(duthost, port).get_docker_name("swss")
+                    duthost.command(f"docker exec -i {swss} arping {port_info['test_neighbor_addr']} -c 3")
         else:
             for port, port_info in test_ports_info.items():
                 if port_info['test_port_type'] == 'vlan':
-                    duthost.command(f"docker exec -i swss ping -6 -c 3 {port_info['test_neighbor_addr']}")
+                    swss = get_port_asic(duthost, port).get_docker_name("swss")
+                    duthost.command(f"docker exec -i {swss} ping -6 -c 3 {port_info['test_neighbor_addr']}")
     else:
         # Original behavior: resolve ARP for the first VLAN port only
         for port, port_info in test_ports_info.items():
             if port_info['test_port_type'] == 'vlan':
                 neighbor_ip = port_info['test_neighbor_addr']
                 ptf_port = f"eth{port_info['test_port_id']}"
+                swss = get_port_asic(duthost, port).get_docker_name("swss")
                 if ip_version == "IPv4":
                     ptfhost.command(f"ifconfig {ptf_port} {neighbor_ip}")
-                    duthost.command(f"docker exec -i swss arping {neighbor_ip} -c 5")
+                    duthost.command(f"docker exec -i {swss} arping {neighbor_ip} -c 5")
                 else:
                     ptfhost.command(f"ip -6 addr add {neighbor_ip}/{vlan['prefix']} dev {ptf_port}")
-                    duthost.command(f"docker exec -i swss ping -6 -c 5 {neighbor_ip}")
+                    duthost.command(f"docker exec -i {swss} ping -6 -c 5 {neighbor_ip}")
                 break
 
 
