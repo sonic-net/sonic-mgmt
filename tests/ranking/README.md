@@ -23,27 +23,71 @@ over Thrift RPC. Test packets travel between the PTF and DUT front-panel ports.
 
 The reference physical topology uses 32 data links.
 
-## Directory Layout
+## Architecture and Directory Ownership
+
+Ranking has three stages with different execution boundaries.
+
+| Stage | Execution boundary | Responsibility |
+| --- | --- | --- |
+| Prepare | The operator starts pytest on the controller. The selected environment package manages the DUT and PTF host through the standard sonic-mgmt fixtures. | Optionally configures the lab, checks readiness, and deploys the PTF case package. |
+| Run | The operator starts pytest on the controller. Controller-side code selects and orchestrates cases. The PTF executable and injected runner execute in the configured PTF container. | Runs each selected case, collects and verifies its remote artifacts, and publishes the final batch on the controller. The DUT is the SAI RPC and data-plane target. Ranking test Python does not execute on the DUT. |
+| Report | The operator starts the report command on the controller. No DUT or PTF connection is required. | Reads an existing batch together with the checked-in manifest and report metadata, then generates the HTML report. |
+
+The controller-side framework owns case selection, orchestration, artifact
+transfer and verification, and final batch publication. The PTF runner and
+cases produce the raw logs, process outcomes, captures, and case result JSON
+files.
+
+Cleanup follows resource ownership. A PTF case is responsible for the SAI and
+test objects it creates. The injected runner terminates the process group for
+the current case. Run removes its temporary artifacts and session directories
+from the PTF container and PTF host. Restoring the complete DUT/PTF lab remains
+the responsibility of the operator or scheduler.
 
 Ranking lives under `tests/ranking/` in the sonic-mgmt repository.
 
 ```text
 tests/ranking/
 ├── cases/
-│   ├── ptf/                 PTF test cases and their helpers
-│   └── manifest.json        Registered case names and priorities
+│   ├── ptf/                 Deployable PTF package and maintenance resources
+│   ├── manifest.json        Case inventory, priorities, and source identity
+│   └── generate_manifest.py Manifest maintenance tool
 ├── environments/
-│   └── sonic_sonic/         SONiC-to-SONiC environment template
-├── prepare/                 Lab setup, checks, and case deployment
-├── run/                     Case execution and result collection
-├── report/                  Offline report generation and metadata
-├── common/                  Shared utilities used by the framework
-└── unit_tests/              Unit tests for Ranking itself
+│   └── sonic_sonic/         Reference SONiC-to-SONiC environment package
+├── prepare/                 Controller-side Prepare orchestration
+├── run/                     Run orchestration and injected remote helpers
+├── report/
+│   ├── metadata/            Checked-in Report metadata
+│   └── tools/               Report metadata maintenance tools
+├── common/                  Shared controller-side contracts and utilities
+└── unit_tests/              Framework tests that do not require a testbed
 ```
 
+| Path | Responsibility |
+| --- | --- |
+| `cases/ptf/` | Contains the PTF case modules and runtime helpers deployed to the configured PTF container. It also contains documentation and maintenance tools that are not part of normal remote case execution. Much of this package is imported or adapted SAI/PTF code. |
+| `cases/manifest.json` | Contains the manifest schema version, source identity, modules, case names, and priorities. Run uses it for case selection. Report uses it to determine the complete published case set. The file is read from the checkout and is not deployed with `cases/ptf/`. |
+| `cases/generate_manifest.py` | Rebuilds the manifest from a PTF test-name listing. It retains priorities for rediscovered case names, assigns new cases the default `P2` priority, removes cases that are no longer present, and preserves the source identity. |
+| `cases/ptf/spec_registry.json` | Contains the authoritative case-side definitions for capability, performance, and scale measurements. PTF cases load it at runtime. The Report metadata generator also uses it as an input. |
+| `environments/<name>/` | Owns lab-specific topology, host access, runtime paths, and device preparation. A new lab type should normally use a new environment package instead of changing generic Prepare or Run code. |
+| `prepare/` | Provides the generic `configure_env`, `check_env`, and `sync_cases` workflow on the controller. The selected environment package supplies device operations and readiness rules. |
+| `run/` | Contains controller-side selection, orchestration, collection, and publication code. It also contains the runner and artifact helpers executed in the PTF container or on the PTF host. |
+| `common/` | Contains controller-side contracts and utilities shared by Prepare, Run, and Report. Lab-specific device operations belong in an environment package. |
+| `report/` | Validates final case artifacts and combines them with the manifest and checked-in metadata to generate the report offline. |
+| `report/metadata/` | Contains the generated and committed `enum_values.json`, `skeleton.json`, and `spec_registry.json` consumed by Report. These files are maintenance outputs, not per-Run artifacts. |
+| `unit_tests/` | Verifies framework and environment contracts without a live DUT or PTF host. Tests are grouped by the package they cover. |
+
+Prepare and Run use different parts of an environment package. Prepare loads
+`environment.py` for environment validation and controller configuration, then
+uses `prepare.py` for device preparation and readiness checks. Run uses
+`environment.py` to validate the same configuration and compile the runtime
+settings required by the generic runner.
+
 For example, `ext_sai_counter_stress_test.CollectPortCountersTest` refers to
-`CollectPortCountersTest` in `cases/ptf/ext_sai_counter_stress_test.py`. Run selects cases from `cases/manifest.json`
-and executes the deployed PTF code inside the PTF container.
+`CollectPortCountersTest` in
+`cases/ptf/ext_sai_counter_stress_test.py`. Run resolves the name through
+`cases/manifest.json` and executes the deployed PTF code in the configured
+PTF container.
 
 ## Test Workflow
 
