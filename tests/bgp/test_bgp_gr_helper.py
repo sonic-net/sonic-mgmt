@@ -119,6 +119,21 @@ def test_bgp_gr_helper_routes_perserved(duthosts, rand_one_dut_hostname, nbrhost
         exabgp_sessions = ['exabgp_v4', 'exabgp_v6']
     vrf = "default"
 
+    _prev_default_nh = {}
+
+    def _default_route_nexthops_stable():
+        cur = {}
+        if not is_v6_topo:
+            rt = duthost.get_ip_route_info(ipaddress.ip_network("0.0.0.0/0"))
+            cur["v4"] = frozenset(nh[1] for nh in rt["nexthops"])
+        rt6 = duthost.get_ip_route_info(ipaddress.ip_network("::/0"))
+        cur["v6"] = frozenset(nh[1] for nh in rt6["nexthops"])
+        stable = cur == _prev_default_nh.get("cur")
+        _prev_default_nh["cur"] = cur
+        return stable
+
+    wait_until(30, 3, 0, _default_route_nexthops_stable)
+
     # select neighbor to test
     if duthost.check_bgp_default_route(ipv4=not is_v6_topo):
         # if default route is present, select from default route nexthops
@@ -196,6 +211,8 @@ def test_bgp_gr_helper_routes_perserved(duthosts, rand_one_dut_hostname, nbrhost
             )
 
         # confirm routes from the neighbor still there
+        _prev_default_nh.clear()
+        wait_until(30, 3, 0, _default_route_nexthops_stable)
         rib_after_gr = _get_rib(duthost)
         _verify_bgp_neighbor_routes_during_graceful_restart(all_neighbor_routes_before_gr, rib_after_gr)
 
