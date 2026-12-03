@@ -79,7 +79,7 @@ def test_dequeue_ecn(request,
     snappi_extra_params.is_snappi_ingress_port_cap = True
 
     data_flow_pkt_size = 1024
-    ecn_test_params = _get_ecn_test_params(duthosts[0])
+    ecn_test_params = _get_ecn_test_params(snappi_ports[0]['duthost'])  # egress DUT, where marking happens
     snappi_extra_params.ecn_params = ecn_test_params['ecn_params']
     data_flow_pkt_count = ecn_test_params['pkt_count']
 

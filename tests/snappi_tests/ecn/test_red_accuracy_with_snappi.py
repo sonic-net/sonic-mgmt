@@ -88,7 +88,8 @@ def test_red_accuracy(request,
     snappi_extra_params.is_snappi_ingress_port_cap = True
     kmin, kmax, pmax = 500000, 900000, 5
     snappi_extra_params.ecn_params = {'kmin': kmin, 'kmax': kmax, 'pmax': pmax}
-    flow = RED_FLOW_BY_PLATFORM['dnx' if is_broadcom_dnx_device(duthosts[0]) else 'default']
+    egress_duthost = snappi_ports[0]['duthost']  # run_ecn_test sends to snappi_ports[0]; marking happens there
+    flow = RED_FLOW_BY_PLATFORM['dnx' if is_broadcom_dnx_device(egress_duthost) else 'default']
     frame_size, data_flow_pkt_count = flow['frame_size'], flow['pkt_count']
     num_iterations = 1
 

@@ -308,30 +308,32 @@ def find_pause_boundary(timestamps):
 
     On a VOQ switch under PFC the queue fills from the egress side first: a few packets are
     buffered in the egress port before congestion backs up into the ingress VOQ. When the
-    pause lifts they go out first, and the VOQ then takes a moment to resume, so the largest
-    inter-packet gap in the capture sits right after them. On a non-VOQ switch there is no
-    such gap.
+    pause lifts they go out first, and the VOQ then takes a moment to resume, so the first
+    large inter-packet gap in the capture sits right after them. On a non-VOQ switch there
+    is no such gap.
 
-    The tgen quantizes capture timestamps (1/4096 s), so the gap is judged relative to the
-    typical packet spacing - the median of the other non-zero gaps - rather than in absolute
-    seconds. A median is not moved by the odd mid-drain stall of a quantum or two.
+    The tgen quantizes capture timestamps (1/4096 s), so a gap counts as large when it is
+    at least PAUSE_GAP_DOMINANCE times the typical packet spacing (the median non-zero gap)
+    rather than by absolute seconds. Scanning from the head of the capture means a later
+    stall during the drain cannot be taken for the boundary.
 
     Args:
         timestamps (list): capture timestamps in capture order.
     Returns:
-        (boundary, gap, margin): index of the first packet after the gap (0 when no gap
-        dominates), the largest gap in seconds, and how many times the typical spacing it is.
+        (boundary, gap, margin): index of the first packet after the first large gap (0 when
+        there is none), that gap in seconds, and how many times the typical spacing it is.
     """
     if len(timestamps) < 4:
         return 0, 0.0, 0.0
-    gaps = [(t2 - t1, idx) for idx, (t1, t2) in enumerate(zip(timestamps, timestamps[1:]), start=1)]
-    gap, boundary = max(gaps)
-    others = [g for g, idx in gaps if g > 0 and idx != boundary]
-    spacing = statistics.median(others) if others else 0.0
-    margin = gap / max(spacing, 1e-9)
-    if gap > 0 and margin >= PAUSE_GAP_DOMINANCE:
-        return boundary, gap, margin
-    return 0, gap, margin
+    gaps = [t2 - t1 for t1, t2 in zip(timestamps, timestamps[1:])]
+    nonzero = [g for g in gaps if g > 0]
+    if not nonzero:
+        return 0, 0.0, 0.0
+    spacing = statistics.median(nonzero)
+    for idx, gap in enumerate(gaps, start=1):
+        if gap >= PAUSE_GAP_DOMINANCE * spacing:
+            return idx, gap, gap / spacing
+    return 0, max(gaps), max(gaps) / spacing
 
 
 def clear_snappi_port_wred_counters(snappi_ports):
@@ -530,7 +532,7 @@ def run_ecn_test(api,
         # (marking is decided at dequeue from the VOQ), so they are skipped before verification.
         boundary, gap, margin = find_pause_boundary([ts for ts, _ in ts_pkts])
         if boundary:
-            logger.info("Egress-buffered packets = %d (gap after them %.6fs, %.1fx the typical spacing)",
+            logger.info("Egress-buffered packets = %d (first large gap %.6fs, %.1fx the typical spacing)",
                         boundary, gap, margin)
             snappi_extra_params.egress_offset = max(snappi_extra_params.egress_offset, boundary)
 
