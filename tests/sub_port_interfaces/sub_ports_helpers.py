@@ -1,4 +1,5 @@
 import os
+import json
 import time
 import random
 import ipaddress
@@ -1043,6 +1044,51 @@ def add_member_to_vlan(duthost, vlan_id, vlan_member):
         duthost.shell('config vlan member add {} {}'.format(vlan_id, vlan_member))
         pytest_assert(wait_until(3, 1, 0, __check_vlan_member, duthost, vlan_id, vlan_member),
                       "VLAN RIF Vlan{} doesn't have {} member".format(vlan_id, vlan_member))
+
+
+def get_port_ip_vlan_config(duthost):
+    """
+    Get IP addresses and VLAN membership of the DUT ports from the running config
+
+    Args:
+        duthost: DUT host object
+
+    Returns:
+        Dictionary of INTERFACE and VLAN_MEMBER tables, for example:
+        {
+            'INTERFACE': {'Ethernet72': {}, 'Ethernet72|10.0.0.36/31': {}, 'Ethernet72|FC00::49/126': {}},
+            'VLAN_MEMBER': {'Vlan1000|Ethernet12': {'tagging_mode': 'untagged'}}
+        }
+    """
+    port_config = {}
+    for table in ('INTERFACE', 'VLAN_MEMBER'):
+        out = duthost.shell('sonic-cfggen -d --var-json {}'.format(table))['stdout']
+        port_config[table] = json.loads(out) if out.strip() else {}
+
+    return port_config
+
+
+def restore_port_ip_vlan_config(duthost, port_config):
+    """
+    Restore IP addresses and VLAN membership of the DUT ports that were removed
+    after port_config was taken
+
+    Args:
+        duthost: DUT host object
+        port_config: Dictionary returned by get_port_ip_vlan_config()
+    """
+    current_config = get_port_ip_vlan_config(duthost)
+    removed_config = {}
+    for table, entries in list(port_config.items()):
+        removed_entries = {key: value for key, value in list(entries.items()) if key not in current_config[table]}
+        if removed_entries:
+            removed_config[table] = removed_entries
+
+    if removed_config:
+        logger.info("Restoring removed port config: {}".format(removed_config))
+        # Write the entries back verbatim like 'config load' does, 'config interface ip add'
+        # would store IPv6 addresses in lower case unlike /etc/sonic/config_db.json
+        duthost.shell("sonic-cfggen -a '{}' --write-to-db".format(json.dumps(removed_config)))
 
 
 def remove_sub_port_from_ptf(ptfhost, sub_port, ip):
