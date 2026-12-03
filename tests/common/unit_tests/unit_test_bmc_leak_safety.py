@@ -169,7 +169,7 @@ def test_timer_assertion_selects_current_and_legacy_contract():
     source = THERMAL.read_text()
     assert "is_major_leak_supported(self.duthost, 'thermalctld')" in source
     assert "escalation_status = 'MAJOR' if major_supported else 'CRITICAL'" in source
-    assert 'leak_mocker, escalation_status, 2 * poll_interval, poll_interval)' in source
+    assert 'leak_mocker, escalation_status, 2 * poll_interval + 10, poll_interval)' in source
     assert 'pytest_assert(\n                    escalated,' in source
 
 
