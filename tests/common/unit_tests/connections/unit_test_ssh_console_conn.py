@@ -814,23 +814,20 @@ def test_disconnect_before_login_keeps_paramikos_error():
         sock.sendall(b"SSH-2.0-test\r\n" + struct.pack(">IB", 1 + len(payload) + padding, padding)
                      + payload + bytes(padding))
         sock.settimeout(5)
-        try:
+        with contextlib.suppress(OSError):    # read until the client hangs up
             while sock.recv(4096):
                 pass
-        except OSError:
-            pass
         sock.close()
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    # paramiko's own wait before the login; no host key is checked before the key exchange ends.
+    transport = paramiko.Transport(socket.create_connection(listener.getsockname(), timeout=5))
     try:
         with pytest.raises(paramiko.SSHException, match="Negotiation failed") as error:
-            client.connect("127.0.0.1", port=listener.getsockname()[1], username="u", password="p",
-                           look_for_keys=False, allow_agent=False, timeout=5)
+            transport.start_client(timeout=5)
         assert not isinstance(error.value, paramiko.AuthenticationException)
     finally:
-        client.close()
+        transport.close()
         listener.close()
         thread.join(5)
