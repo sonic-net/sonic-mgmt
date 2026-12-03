@@ -11,6 +11,10 @@ from contextlib import ExitStack
 from tests.common.storage_backend.backend_utils import skip_test_module_over_backend_topologies     # noqa F401
 from tests.common.utilities import skip_release, wait_until
 from tests.common.helpers.assertions import pytest_assert as _pytest_assert
+from tests.common.helpers.dut_utils import restart_service_with_startlimit_guard
+from tests.common.platform.interface_utils import get_dut_interfaces_status, wait_ports_oper_status
+from tests.common.platform.processes_utils import get_docker_started_at, wait_critical_processes
+from tests.common.plugins.loganalyzer.utils import support_ignore_loganalyzer
 from erspan_helpers import (   # noqa F401
     ERSPAN_SESSION_NAME,
     ERSPAN_SRC_IP,
@@ -21,8 +25,12 @@ from erspan_helpers import (   # noqa F401
     ERSPAN_GRE_TYPE,
     ERSPAN_DEFAULT_DIRECTION,
     MIRROR_GRE_METADATA_LEN,
+    collect_cleanup_error,
     remove_mirror_session,
     create_erspan_session_config,
+    config_db_key_exists,
+    sample_bindings,
+    wait_for_sample_binding,
 )
 
 logger = logging.getLogger(__name__)
@@ -411,8 +419,126 @@ def sampling_direction(request, erspan_capabilities):
     return direction
 
 
+@support_ignore_loganalyzer
+def _restart_sampling_runtime(duthost, up_ports, bgp_neighbors):
+    '''The sampling mode is owned by orchagent for the lifetime of the process.'''
+    before = get_docker_started_at(duthost, 'swss')
+    # Cold swss restarts count against each dependent unit's own systemd start limit.
+    for service in ('bgp', 'syncd'):
+        duthost.reset_service(service)
+
+    units = ' '.join(f'{s}.service' for s in ('teamd', 'radv', 'dhcp_relay', 'snmp', 'mux', 'dhcp_server', 'macsec'))
+    loaded = duthost.command(f'systemctl list-units --all --state=loaded --plain --no-legend {units}')
+    for line in loaded['stdout_lines']:
+        unit, _, active, *_ = line.split()
+        service = unit.partition('.')[0]
+        running = active in ('active', 'activating', 'reloading', 'refreshing')
+        if service in ('dhcp_relay', 'macsec'):
+            state = duthost.command(f'sonic-db-cli CONFIG_DB HGET "FEATURE|{service}" state')['stdout'].strip()
+        else:
+            state = duthost.command(f'systemctl is-enabled {unit}', module_ignore_errors=True)['stdout'].strip()
+        if state.startswith('enabled') or (running and (state == 'static' or service == 'macsec')):
+            duthost.reset_service(service)
+
+    restart_service_with_startlimit_guard(duthost, 'swss')
+    wait_critical_processes(duthost)
+    after = get_docker_started_at(duthost, 'swss')
+    _pytest_assert(before and after and after != before, f'swss restart not confirmed: {before!r} -> {after!r}')
+    pending = wait_ports_oper_status(duthost, up_ports, 'up', 300, poll_interval_sec=5)
+    _pytest_assert(not pending, 'Ports did not recover after swss restart: {}'.format(pending))
+    _pytest_assert(wait_until(300, 10, 0, duthost.check_bgp_session_state_all_asics, bgp_neighbors),
+                   'Established BGP neighbors did not recover after swss restart')
+
+
+@pytest.fixture(scope='module')
+def sampled_mirror_cli(rand_selected_dut):
+    if rand_selected_dut.is_multi_asic:
+        pytest.skip('ERSPAN sampling session setup currently requires a single-ASIC DUT')
+    result = rand_selected_dut.command('config mirror_session sample --help', module_ignore_errors=True)
+    output = result['stderr'] + result['stdout']
+    if result['rc'] and "No such command 'sample'" in output:
+        pytest.skip('Image does not support per-port sampled ERSPAN')
+    _pytest_assert(result['rc'] == 0, output)
+    _skip_existing_sampling_config(rand_selected_dut)
+
+
+def _skip_existing_sampling_config(duthost):
+    if config_db_key_exists(duthost, 'SFLOW|global'):
+        pytest.skip('Sampled bindings require SFLOW|global to be absent, even when disabled')
+    if sample_bindings(duthost):
+        pytest.skip('Preserving pre-existing sampled mirror bindings')
+
+
+@pytest.fixture(scope='module')
+def restart_sampling_runtime(rand_selected_dut, sampled_mirror_cli):
+    baseline = None
+    entry_ready = None
+
+    def restart(*, entry=False, ignore_loganalyzer=None):
+        nonlocal baseline, entry_ready
+        if entry:
+            if entry_ready is not None:
+                _pytest_assert(entry_ready, 'The initial swss restart failed earlier in this module')
+                return
+            _skip_existing_sampling_config(rand_selected_dut)
+            entry_ready = False
+        if baseline is None:
+            ports = get_dut_interfaces_status(rand_selected_dut)
+            up_ports = [port for port, status in ports.items() if status['oper'] == 'up']
+            baseline = up_ports, rand_selected_dut.get_bgp_neighbors_per_asic(state='established')
+        _restart_sampling_runtime(rand_selected_dut, *baseline, ignore_loganalyzer=ignore_loganalyzer)
+        if entry:
+            entry_ready = True
+
+    return restart
+
+
+@pytest.fixture(scope='module')
+def sampled_session_state(rand_selected_dut, restart_sampling_runtime):
+    '''Track binding writes and unfinished session cleanup across tests.'''
+    used, pending_cleanup = set(), set()
+    yield used, pending_cleanup
+
+    errors = []
+    for name in sorted(pending_cleanup):
+        with collect_cleanup_error(errors, f'retry cleanup of {name}'):
+            remove_mirror_session(rand_selected_dut, name, on_binding=used.add)
+    if used:
+        # orchagent selects the sampling mode from these tables at startup.
+        with collect_cleanup_error(errors, 'check sampled bindings'):
+            remaining = sample_bindings(rand_selected_dut)
+            _pytest_assert(not remaining, f'Sampling mode not restored: PORT_MIRROR_SAMPLE entries remain: {remaining}')
+        with collect_cleanup_error(errors, 'check sFlow configuration'):
+            _pytest_assert(not config_db_key_exists(rand_selected_dut, 'SFLOW|global'),
+                           'Sampling mode not restored: SFLOW|global exists at teardown')
+        with collect_cleanup_error(errors, 'restart swss'):
+            restart_sampling_runtime()
+    if errors:
+        pytest.fail('Sampled ERSPAN module cleanup failed:\n' + '\n'.join(errors))
+
+
 @pytest.fixture
-def mirror_session_cleanup(duthosts, rand_one_dut_hostname):
+def create_sampled_session(rand_selected_dut, restart_sampling_runtime, sampled_session_state, loganalyzer):
+    '''Request after eligibility checks: the first use restarts swss.'''
+    used, _ = sampled_session_state
+    hostname = rand_selected_dut.hostname
+    active = {hostname: loganalyzer[hostname]} if loganalyzer and hostname in loganalyzer else {}
+    restart_sampling_runtime(entry=True, ignore_loganalyzer=active)
+
+    def create(session_name, source_port, direction, sample_rate, truncate_size=None):
+        result = create_erspan_session_config(rand_selected_dut, session_name, source_port, direction,
+                                              sample_rate=sample_rate, truncate_size=truncate_size)
+        if not used:
+            rows = sample_bindings(rand_selected_dut)
+            if any(row.get('mirror_session') == session_name for row in rows.values()):
+                used.add(session_name)
+        return result
+
+    return create
+
+
+@pytest.fixture
+def mirror_session_cleanup(request, duthosts, rand_one_dut_hostname, sampled_session_state):
     '''Register mirror-session names for guaranteed removal at teardown.
 
     A lightweight alternative to per-test try/finally remove_mirror_session boilerplate for
@@ -422,16 +548,17 @@ def mirror_session_cleanup(duthosts, rand_one_dut_hostname):
         session_name = mirror_session_cleanup("my_session")
     '''
     duthost = duthosts[rand_one_dut_hostname]
-    session_names = []
+    used, pending_cleanup = sampled_session_state
 
     def register(session_name):
-        session_names.append(session_name)
+        if config_db_key_exists(duthost, 'MIRROR_SESSION|' + session_name):
+            pytest.skip('Preserving existing mirror session {}'.format(session_name))
+
+        request.addfinalizer(lambda: remove_mirror_session(duthost, session_name, on_binding=used.add,
+                                                           pending_cleanup=pending_cleanup))
         return session_name
 
-    yield register
-
-    for session_name in session_names:
-        remove_mirror_session(duthost, session_name)
+    return register
 
 
 @pytest.fixture(scope="module")
@@ -450,7 +577,7 @@ def erspan_config_source(duthosts, rand_one_dut_hostname):
 
 
 @pytest.fixture(scope="module")
-def erspan_ports(duthosts, rand_one_dut_hostname, tbinfo):
+def erspan_ports(duthosts, rand_one_dut_hostname, tbinfo, sampled_mirror_cli):
     '''Discover existing routed paths using the common active-interface API.'''
     duthost = duthosts[rand_one_dut_hostname]
     # Session CLI/STATE_DB operations below are single-ASIC scoped.
@@ -495,9 +622,9 @@ def setup_erspan_route(duthosts, rand_one_dut_hostname, erspan_ports):
 
 
 @pytest.fixture
-def erspan_session(request, duthosts, rand_one_dut_hostname, erspan_ports):
+def erspan_session(request, duthosts, rand_one_dut_hostname, mirror_session_cleanup):
     '''
-    Create and teardown an ERSPAN mirror session with optional sample_rate/truncate_size.
+    Create and teardown an export and source binding with a sample rate and optional truncation.
 
     Usage:
         @pytest.mark.parametrize('erspan_session', [{'sample_rate': 256}], indirect=True)
@@ -505,25 +632,26 @@ def erspan_session(request, duthosts, rand_one_dut_hostname, erspan_ports):
     '''
     duthost = duthosts[rand_one_dut_hostname]
     params = getattr(request, 'param', {}) or {}
-    sample_rate = params.get('sample_rate')
+    sample_rate = params['sample_rate']
     truncate_size = params.get('truncate_size')
+    metadata_len = request.getfixturevalue('erspan_gre_metadata_len')
+    erspan_ports = request.getfixturevalue('erspan_ports')
     src_port = erspan_ports['source']['name']
     direction = params.get('direction', ERSPAN_DEFAULT_DIRECTION)
     # A single-member source ensures TX probes leave through the mirrored port.
     if direction in ('tx', 'both') and len(erspan_ports['source']['members']) != 1:
         pytest.skip('TX/BOTH ERSPAN dataplane tests require a single-member routed mirror source')
-    metadata_len = request.getfixturevalue('erspan_gre_metadata_len')
-    # Check eligibility before configuring routes.
+    mirror_session_cleanup(ERSPAN_SESSION_NAME)
+    # A cold swss restart can drop temporary vtysh routes.
+    create_session = request.getfixturevalue('create_sampled_session')
+    wait_for_sample_binding(duthost, src_port, direction, enabled=False)
     request.getfixturevalue('setup_erspan_route')
-    request.addfinalizer(lambda: remove_mirror_session(duthost, ERSPAN_SESSION_NAME))
 
-    # create_erspan_session_config pre-cleans any leftover same-named session, then
-    # creates it with the requested direction / sampling / truncation parameters.
     logger.info(
         "Creating ERSPAN session %s on %s (direction=%s, sample_rate=%s, truncate_size=%s)",
         ERSPAN_SESSION_NAME, src_port, direction, sample_rate, truncate_size)
-    create_erspan_session_config(
-        duthost, ERSPAN_SESSION_NAME,
+    create_session(
+        ERSPAN_SESSION_NAME,
         sample_rate=sample_rate, truncate_size=truncate_size,
         source_port=src_port, direction=direction)
 
@@ -566,9 +694,11 @@ def erspan_session(request, duthosts, rand_one_dut_hostname, erspan_ports):
         ready,
         "Mirror session {} not active or monitor_port not in {}; STATE_DB: {}".format(
             ERSPAN_SESSION_NAME, sorted(expected_monitors), state_dump))
+    wait_for_sample_binding(duthost, src_port, direction)
 
     yield {
         'session_name': ERSPAN_SESSION_NAME,
+        'source_port': src_port,
         'source_index': erspan_ports['source']['index'],
         'gre_egress_indices': collector['indices'],
         'tx_ingress_index': erspan_ports['tx_ingress']['index'],
