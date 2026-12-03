@@ -147,13 +147,28 @@ def test_tc2a_cpoutil_read_eeprom_interface(dut, cpo_test_port, target):
         out.lstrip().startswith(EEPROM_HEXDUMP_TITLE),
         f"{cmd}: output does not start with '{EEPROM_HEXDUMP_TITLE}':\n{out}",
     )
-    dump = parse_cpoutil_hexdump(out)
-    missing = sorted(set(range(0x80)) - set(dump))
-    pytest_assert(
-        not missing,
-        f"{cmd}: lower page (bytes 0x00-0x7f) not fully dumped; {len(missing)} offsets missing "
-        f"(first: {[hex(o) for o in missing[:8]]}):\n{out}",
-    )
+    if target == "--els":
+        # ELS page B0h uses offsets 0x80-0xff.
+        # Check that page specifically; other upper pages reuse those offsets.
+        page_header = "Upper page b0h"
+        dump = parse_cpoutil_hexdump(out, page_header=page_header)
+        expected = set(range(0x80, 0x100))
+        missing = sorted(expected - dump.keys())
+        unexpected = sorted(dump.keys() - expected)
+        pytest_assert(
+            not missing and not unexpected,
+            f"{cmd}: {page_header} must contain offsets 0x80-0xff; "
+            f"missing {len(missing)} (first: {[hex(o) for o in missing[:8]]}), "
+            f"unexpected {len(unexpected)} (first: {[hex(o) for o in unexpected[:8]]}):\n{out}",
+        )
+    else:
+        dump = parse_cpoutil_hexdump(out)
+        missing = sorted(set(range(0x80)) - set(dump))
+        pytest_assert(
+            not missing,
+            f"{cmd}: lower page (bytes 0x00-0x7f) not fully dumped; {len(missing)} offsets missing "
+            f"(first: {[hex(o) for o in missing[:8]]}):\n{out}",
+        )
 
 
 def test_tc2b_cpoutil_read_eeprom_interface_range(dut, cpo_test_port):

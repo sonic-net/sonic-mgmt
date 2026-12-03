@@ -54,6 +54,8 @@ _HEXDUMP_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_HEXDUMP_PAGE_RE = re.compile(r"^(?:Lower|Upper) page [0-9a-f]+h$", re.IGNORECASE)
+
 # Per-endpoint ``--json`` dom key that carries the lane number.
 _LANE_KEY_RES = {
     "oe": re.compile(r"^rx(?P<n>\d+)power$"),
@@ -84,10 +86,21 @@ def parse_cpoutil_dom_text(output):
     return parsed
 
 
-def parse_cpoutil_hexdump(output):
-    """Return ``{offset: byte}`` from a ``cpoutil read-eeprom`` hexdump."""
+def parse_cpoutil_hexdump(output, page_header=None):
+    """Return ``{offset: byte}``, optionally limited to one named page block.
+
+    Upper pages reuse offsets, so use a header such as ``Upper page b0h``
+    when checking page-specific data in a full dump.
+    """
     data = {}
+    in_page = page_header is None
     for line in output.splitlines():
+        if page_header is not None and _HEXDUMP_PAGE_RE.fullmatch(line.strip()):
+            if in_page:
+                break
+            in_page = line.strip().lower() == page_header.lower()
+        if not in_page:
+            continue
         m = _HEXDUMP_LINE_RE.match(line)
         if not m:
             continue
