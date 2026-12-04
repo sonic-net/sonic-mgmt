@@ -186,7 +186,9 @@ def test_preflight_imports_the_installed_startup_script(tmp_path, monkeypatch, s
         'from pathlib import Path\n'
         'def check_topology():\n'
         '    assert READY and ' + repr(supported) + '\n'
-        'def configured_instances():\n'
+        '    return [""]\n'
+        'def configured_instances(numbers):\n'
+        '    assert numbers == [""]\n'
         '    Path(' + repr(str(marker)) + ').write_text("checked")\n')
     monkeypatch.setattr(control, 'STARTUP', str(startup))
 
