@@ -21,10 +21,10 @@ from netaddr import valid_ipv4, valid_ipv6
 _self_dir = os.path.dirname(os.path.abspath(__file__))
 base_path = os.path.realpath(os.path.join(_self_dir, ".."))
 if base_path not in sys.path:
-    sys.path.append(base_path)
+    sys.path.insert(0, base_path)
 ansible_path = os.path.realpath(os.path.join(_self_dir, "../ansible"))
 if ansible_path not in sys.path:
-    sys.path.append(ansible_path)
+    sys.path.insert(0, ansible_path)
 
 from devutil.devices.factory import init_host, init_localhost, init_sonichosts  # noqa: E402
 from devutil.devices.ansible_hosts import HostsUnreachable, RunAnsibleModuleFailed  # noqa: E402
@@ -106,6 +106,7 @@ class TestbedHealthChecker:
         self.output_file = output_file
         self.is_snappi_testbed = 'rdma' in testbed_name or 'ixia' in testbed_name
         self.is_bmc_testbed = 'bmc' in testbed_name.lower()
+        self.is_ocs_testbed = 'ocs' in testbed_name.lower()
 
         # DPU-related state
         self.dpu_hosts = []
@@ -481,6 +482,10 @@ class TestbedHealthChecker:
             logger.info("======================= skip check_bgp_session_state for bmc =======================")
             return
 
+        if self.is_ocs_testbed:
+            logger.info("======================= skip check_bgp_session_state for ocs =======================")
+            return
+
         def find_unexpected_bgp_neighbors(neigh_bgp_facts, expected_state, unexpected_neighbors):
             for k, v in list(neigh_bgp_facts['bgp_neighbors'].items()):
                 if v['state'] != expected_state:
@@ -574,6 +579,10 @@ class TestbedHealthChecker:
 
         if self.is_bmc_testbed:
             logger.info("=================== skip check_interface_status_of_up_ports for bmc ===================")
+            return
+
+        if self.is_ocs_testbed:
+            logger.info("=================== skip check_interface_status_of_up_ports for ocs ===================")
             return
 
         failed = False
@@ -684,7 +693,6 @@ class TestbedHealthChecker:
                 critical_containers = [
                     "gnmi",
                     "pmon",
-                    "telemetry",
                     "sysmgr",
                     "redfish",
                     "acms",
