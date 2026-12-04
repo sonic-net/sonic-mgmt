@@ -444,8 +444,13 @@ host-independent regressions in
 cover native-shaped headers, adjacent-neighbor isolation, shared link-local
 addresses, confederation membership, shutdown state and numbered compatibility.
 All ten facts cases plus the existing route/setup cases passed locally (44 total);
-eight facts regressions failed against the original parser. Native facts
-collection must still be repeated after this correction.
+eight facts regressions failed against the original parser. Standalone native
+facts collection after the correction includes the previously omitted interface
+peer as an established IPv6 transport session, with no idle or administratively
+down peers. A dual-address-family interface session appears in both FRR AF
+summaries but is counted only once in the transport statistics. This verifies
+native facts parsing, not the route/ping suite or automatic conversion/restoration.
+The minigraph baseline mismatch still blocks full qualification.
 
 The contributor reports manual verification of the ordinary `m1` scenario:
 BGP establishment, bidirectional route exchange, and IPv4/IPv6 endpoint
