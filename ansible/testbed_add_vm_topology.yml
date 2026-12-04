@@ -102,6 +102,16 @@
     fail: msg="Unknown topology {{ topo }}"
     when: base_topo not in topologies
 
+  - name: Require converged peers for cSONiC T1-LAG
+    fail:
+      msg: >-
+        cSONiC topo='t1-lag' requires use_converged_peers=True;
+        unconverged cSONiC T1-LAG is not supported.
+    when:
+      - vm_type | default('ceos') == 'csonic'
+      - topo == 't1-lag'
+      - not (use_converged_peers | default(false) | bool)
+
   - name: Check that variable ptf_imagename is defined
     fail: msg="Define ptf_imagename variable with -e ptf_imagename=something"
     when: ptf_imagename is not defined
@@ -111,6 +121,22 @@
 
   - name: Load topo variables
     include_vars: "vars/topo_{{ topo }}.yml"
+
+  - name: Verify converged topology data for cSONiC T1-LAG
+    fail:
+      msg: >-
+        cSONiC topo='t1-lag' requires a converged topology definition
+        with nonempty convergence_data.vrf_name_mapping;
+        run testbed-cli.sh so csonic_topo_converger prepares the topology.
+    when:
+      - vm_type | default('ceos') == 'csonic'
+      - topo == 't1-lag'
+      - use_converged_peers | default(false) | bool
+      - >-
+        not (topo_is_multi_vrf | default(false) | bool)
+        or convergence_data is not defined
+        or convergence_data.vrf_name_mapping is not defined
+        or not (convergence_data.vrf_name_mapping | length)
 
   - name: Read duts minigraph
     conn_graph_facts:
