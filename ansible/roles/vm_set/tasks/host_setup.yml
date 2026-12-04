@@ -46,7 +46,10 @@
 
 - name: Install br_netfilter kernel module
   become: yes
-  modprobe: name=br_netfilter state=present
+  modprobe:
+    name: br_netfilter
+    state: present
+    persistent: present
 
 - name: Set sysctl bridge parameters for testbed
   sysctl:
