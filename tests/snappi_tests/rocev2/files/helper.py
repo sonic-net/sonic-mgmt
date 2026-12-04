@@ -84,7 +84,7 @@ __all__ = [
     "get_stats", "sample_flow_rates", "run_rocev2_step",
     # DUT-side data
     "scheduler_weights", "disable_wred", "restore_wred", "pfc_counters",
-    "ecn_queue_latency_caps",
+    "ecn_queue_latency_caps", "dut_port_speed_gbps",
     "queue_counters", "queue_stats",
     # analysis + checks
     "dwrr_expected_rates", "make_check", "assert_queries",
@@ -241,7 +241,7 @@ def configure_rocev2_topology(config, port_config_list, topology):
         tx_port.transmit_type.target_line_rate.value = port_cfg.get("target_line_rate", 100)
         tx_port.transmit_type.choice = port_cfg.get("transmit_type", "target_line_rate")
 
-        logger.info(f"Configuring QPs:")
+        logger.info(f"Configuring QPs: {len(qps_objs[tx_port_id])} for Port {tx_port_id}")
         for qps_name, qp_cfg in qps_objs[tx_port_id]:
             stf_peer_flow = tx_port.transmit_type.target_line_rate.flows.add()
             stf_peer_flow.tx_endpoint = qps_name
@@ -559,6 +559,28 @@ def ecn_queue_latency_caps(snappi_dut_port_map, lossless_queues,
     logger.info(f"Derived congestion latency caps {caps} from DUT WRED/port config:\n"
                 f"{tabulate(details, headers=detail_headers, tablefmt='psql')}")
     return caps
+
+
+def dut_port_speed_gbps(snappi_dut_port_map):
+    """
+    {snappi_port: line speed in Gbps} for each DUT interface in the port map,
+    read from PORT.speed (Mbps) in CONFIG_DB via config_facts (per-ASIC). Used to
+    compare measured aggregate rx throughput against the rx port's line rate.
+    """
+    speeds = {}
+    for duthost, dut_snappi_ports_map in snappi_dut_port_map.items():
+        by_index = collections.defaultdict(dict)
+        for intf, snappi_port in dut_snappi_ports_map.items():
+            by_index[duthost.get_port_asic_instance(intf).asic_index][intf] = snappi_port
+        for aidx, intfs in by_index.items():
+            cfg = duthost.config_facts(host=duthost.hostname, asic_index=aidx,
+                                       source="running")["ansible_facts"]
+            port_cfg = cfg.get("PORT", {})
+            for intf, snappi_port in intfs.items():
+                mbps = int(port_cfg.get(intf, {}).get("speed", 0) or 0)
+                if mbps > 0:
+                    speeds[snappi_port] = mbps / 1000.0
+    return speeds
 
 
 def scheduler_weights(snappi_dut_port_map, queue_ids=None):
