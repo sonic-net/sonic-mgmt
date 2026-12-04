@@ -19,7 +19,8 @@ pytestmark = [
     pytest.mark.topology('t0'),
     pytest.mark.disable_loganalyzer,
     pytest.mark.device_type('physical'),
-    pytest.mark.asic('cisco-8000')
+    pytest.mark.device_type('vs'),
+    pytest.mark.asic('cisco-8000', 'vpp')
 ]
 
 VNET_NAME = "Vnet1"
@@ -152,6 +153,10 @@ def vxlan_setup_one_vnet(duthost, ptfhost, tbinfo, cfg_facts,
     ptfhost.shell(f"ip addr add {ptf_ip}/24 dev {port_name}")
     ptfhost.shell(f"ip link set {port_name} up")
 
+    is_vpp = duthost.facts["asic_type"] == "vpp"
+    if is_vpp:
+        ecmp_utils.configure_vxlan_switch(duthost, vxlan_port=vxlan_port)
+
     logger.info(f"Programming route {PREFIX} -> {','.join(INITIAL_ENDPOINTS)}")
     apply_chunk(
         duthost,
@@ -160,8 +165,9 @@ def vxlan_setup_one_vnet(duthost, ptfhost, tbinfo, cfg_facts,
     )
     time.sleep(5)
 
-    ecmp_utils.configure_vxlan_switch(duthost, vxlan_port=vxlan_port,
-                                      vxlan_sport=vxlan_sport, vxlan_mask=vxlan_mask)
+    if not is_vpp:
+        ecmp_utils.configure_vxlan_switch(duthost, vxlan_port=vxlan_port,
+                                          vxlan_sport=vxlan_sport, vxlan_mask=vxlan_mask)
 
     return {
         "dut_vtep": dut_vtep,
@@ -170,6 +176,7 @@ def vxlan_setup_one_vnet(duthost, ptfhost, tbinfo, cfg_facts,
         "ptf_ingress_port": ptf_port_index,
         "router_mac": duthost.facts["router_mac"],
         "vxlan_port": vxlan_port,
+        "outer_ipv4_df": not is_vpp,
     }
 
 
