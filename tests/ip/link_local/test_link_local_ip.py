@@ -14,6 +14,7 @@ from tests.common import utilities
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.portstat_utilities import parse_portstat
 from tests.common.utilities import parse_rif_counters, wait_until
+from tests.common.vpp_data import set_vpp_link_local_drop
 from tests.ip.ip_util import sum_ifaces_counts
 
 pytestmark = [
@@ -29,8 +30,14 @@ IPV6_LINK_LOCAL_ADDRESS = "fe80::7efe:90ff:fe12:2024"
 VLAN_ID = 10
 PKT_NUM = 500
 PKT_NUM_ZERO = 0
+PKT_BATCH_SIZE = 50
+PKT_BATCH_INTERVAL = 0.1
 PACKET_SAVE_PATH = "/tmp/link_local.pcap"
 TCPDUMP_WAIT_TIME = 50
+TCPDUMP_LOG_PATH = "/tmp/link_local_tcpdump.log"
+TCPDUMP_BUFFER_SIZE_KB = 8192
+TCPDUMP_START_TIMEOUT = 15
+TCPDUMP_STOP_TIMEOUT = 10
 
 
 def cleanup(cleanup_list):
@@ -57,11 +64,31 @@ class TestLinkLocalIPacket:
 
     @staticmethod
     def check_if_test_is_supported(duthost):
+        if duthost.facts["asic_type"] == "vpp":
+            # VPP has no sai.profile knob for this, link-local forwarding is enabled by the
+            # disable_vpp_link_local_drop fixture instead
+            return
         platform = duthost.facts['platform']
         hwsku = duthost.facts['hwsku']
         sai_settings = {}
-        sai_profile = "/usr/share/sonic/device/{}/{}/sai.profile".format(platform, hwsku)
-        for line in duthost.command("cat %s" % sai_profile)["stdout_lines"]:
+        hwsku_dir = "/usr/share/sonic/device/{}/{}".format(platform, hwsku)
+        sai_profile = "{}/sai.profile".format(hwsku_dir)
+        # On multi-ASIC platforms, sai.profile is per-ASIC-instance under a numeric
+        # subdirectory (e.g. <hwsku_dir>/0/sai.profile), rather than directly under
+        # <hwsku_dir>/sai.profile as on single-ASIC platforms. All ASIC instances on a
+        # given DUT share the same SAI capability settings, so checking asic 0 suffices.
+        sai_profile_asic = "{}/0/sai.profile".format(hwsku_dir)
+        sai_profile_template = "{}.j2".format(sai_profile)
+        if duthost.facts.get('num_asic', 1) > 1 and duthost.stat(path=sai_profile_asic)["stat"]["exists"]:
+            sai_profile_cmd = "cat {}".format(sai_profile_asic)
+        elif duthost.stat(path=sai_profile)["stat"]["exists"]:
+            sai_profile_cmd = "cat {}".format(sai_profile)
+        elif duthost.stat(path=sai_profile_template)["stat"]["exists"]:
+            sai_profile_cmd = "sonic-cfggen -d -t {}".format(sai_profile_template)
+        else:
+            pytest.skip("Unable to determine link-local support: sai.profile or sai.profile.j2 is not present")
+            return
+        for line in duthost.command(sai_profile_cmd)["stdout_lines"]:
             if (not re.match("^[ \t]*#", line)) and re.search("=", line):
                 # line should not a comment, and must contain the "=".
                 key, value = line.split("=")
@@ -70,7 +97,28 @@ class TestLinkLocalIPacket:
             pytest.skip("Test is not supported, SAI_NOT_DROP_SIP_DIP_LINK_LOCAL is not equal 1 or not specified")
 
     @pytest.fixture(scope="class", autouse=True)
-    def common_params(self, duthosts, rand_one_dut_hostname, tbinfo, ptfadapter, ptfhost):
+    def disable_vpp_link_local_drop(self, duthosts, rand_one_dut_hostname):
+        """
+        Turn off the link-local drop of the VPP ip-validate plugin for the duration of this class
+
+        VPP drops link-local sourced/destined packets by default, which this test expects to be
+        forwarded. The plugin reads the setting at startup, so each change requires a config
+        reload. No-op on non VPP platforms.
+        """
+        duthost = duthosts[rand_one_dut_hostname]
+        if duthost.facts["asic_type"] != "vpp":
+            yield
+            return
+
+        set_vpp_link_local_drop(duthost, False)
+
+        yield
+
+        set_vpp_link_local_drop(duthost, True)
+
+    @pytest.fixture(scope="class", autouse=True)
+    def common_params(self, duthosts, rand_one_dut_hostname, tbinfo, ptfadapter, ptfhost,
+                      disable_vpp_link_local_drop):
         duthost = duthosts[rand_one_dut_hostname]
         self.check_if_test_is_supported(duthost)
         mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
@@ -235,7 +283,7 @@ class TestLinkLocalIPacket:
             self.clear_counters(duthost, rif_support)
             ptfadapter.dataplane.flush()
 
-            testutils.send(ptfadapter, ptf_idx, pkt, PKT_NUM)
+            self.send_packets(duthost, ptfadapter, ptf_idx, pkt)
             self.validate_counters(duthost, ptfadapter, exp_pkt, dut_rx_iface, rif_rx_iface,
                                    out_ptf_indices, out_ifaces, out_rif_ifaces, rif_support)
 
@@ -257,7 +305,7 @@ class TestLinkLocalIPacket:
 
             self.clear_counters(duthost, rif_support)
             ptfadapter.dataplane.flush()
-            testutils.send(ptfadapter, ptf_idx, pkt, PKT_NUM)
+            self.send_packets(duthost, ptfadapter, ptf_idx, pkt)
             self.validate_counters(duthost, ptfadapter, exp_pkt, dut_rx_iface, rif_rx_iface,
                                    out_ptf_indices, out_ifaces, out_rif_ifaces, rif_support)
 
@@ -274,22 +322,34 @@ class TestLinkLocalIPacket:
                                              eth_src=ptf_rx_mac,
                                              ipv6_src=link_local_src,
                                              ipv6_dst=dut_link_local_dst)
-        start_pcap = "tcpdump -i {} -w {} -vv ip6 'src host {} and dst host {}'".format(rx_iface,
-                                                                                        PACKET_SAVE_PATH,
-                                                                                        link_local_src,
-                                                                                        dut_link_local_dst)
-        start_pcap = "nohup %s" % start_pcap
-        stop_pcap = 'pkill tcpdump'
-        duthost.shell(start_pcap, module_async=True)
-        self.clear_counters(duthost, rif_support)
-        ptfadapter.dataplane.flush()
-        testutils.send(ptfadapter, ptf_rx_idx, pkt, PKT_NUM)
-        # Wait for portstat rx_ok counter to converge before checking
-        pytest_assert(wait_until(3, 1, 1, self.check_portstat_rx_ok, duthost, rx_iface),
-                      f"portstat rx_ok on {rx_iface} did not converge to >= {PKT_NUM} within 3s timeout")
-        # Sleep to ensure all packets will be captured
-        time.sleep(TCPDUMP_WAIT_TIME)
-        duthost.shell(stop_pcap, module_ignore_errors=True)
+        start_pcap = ("nohup tcpdump --immediate-mode -U --buffer-size={} -i {} -w {} "
+                      "ip6 'src host {} and dst host {}' >/dev/null 2>{} & echo $!"
+                      .format(TCPDUMP_BUFFER_SIZE_KB, rx_iface, PACKET_SAVE_PATH, link_local_src,
+                              dut_link_local_dst, TCPDUMP_LOG_PATH))
+        duthost.shell("rm -f {} {}".format(PACKET_SAVE_PATH, TCPDUMP_LOG_PATH))
+        tcpdump_pid = duthost.shell(start_pcap)["stdout"].strip()
+        # The pcap header is written once the capture filter is installed
+        pytest_assert(wait_until(TCPDUMP_START_TIMEOUT, 0.5, 0,
+                                 lambda: duthost.shell("test -s {}".format(PACKET_SAVE_PATH),
+                                                       module_ignore_errors=True)["rc"] == 0),
+                      "tcpdump did not start capturing within {}s".format(TCPDUMP_START_TIMEOUT))
+        try:
+            self.clear_counters(duthost, rif_support)
+            ptfadapter.dataplane.flush()
+            self.send_packets(duthost, ptfadapter, ptf_rx_idx, pkt)
+            # Wait for portstat rx_ok counter to converge before checking
+            pytest_assert(wait_until(5, 1, 1, self.check_portstat_rx_ok, duthost, rx_iface),
+                          f"portstat rx_ok on {rx_iface} did not converge to >= {PKT_NUM} within 5s timeout")
+            # Sleep to ensure all packets will be captured
+            time.sleep(TCPDUMP_WAIT_TIME)
+        finally:
+            duthost.shell("kill -INT {}".format(tcpdump_pid), module_ignore_errors=True)
+            if not wait_until(TCPDUMP_STOP_TIMEOUT, 0.5, 0,
+                              lambda: duthost.shell("kill -0 {}".format(tcpdump_pid),
+                                                    module_ignore_errors=True)["rc"] != 0):
+                duthost.shell("kill -9 {}".format(tcpdump_pid), module_ignore_errors=True)
+            logger.info("tcpdump summary: {}".format(
+                duthost.shell("cat {}".format(TCPDUMP_LOG_PATH), module_ignore_errors=True)["stdout"]))
 
         tmp_pcap = tempfile.NamedTemporaryFile()
         duthost.fetch(src=PACKET_SAVE_PATH, dest=tmp_pcap.name, flat=True)
@@ -324,7 +384,7 @@ class TestLinkLocalIPacket:
         self.clear_counters(duthost, rif_support)
         ptfadapter.dataplane.flush()
 
-        testutils.send(ptfadapter, ptf_rx_idx, pkt, PKT_NUM)
+        self.send_packets(duthost, ptfadapter, ptf_rx_idx, pkt)
         self.validate_counters(duthost, ptfadapter, exp_pkt, rx_iface, None,
                                out_ptf_indices, out_ifaces, out_rif_ifaces, rif_support)
 
@@ -347,7 +407,7 @@ class TestLinkLocalIPacket:
         out_rif_ifaces, out_ifaces, out_ptf_indices = None, [tx_iface], [ptf_tx_idx]
         self.clear_counters(duthost, rif_support)
         ptfadapter.dataplane.flush()
-        testutils.send(ptfadapter, ptf_rx_idx, pkt, PKT_NUM)
+        self.send_packets(duthost, ptfadapter, ptf_rx_idx, pkt)
         self.validate_counters(duthost, ptfadapter, exp_pkt, rx_iface, None,
                                out_ptf_indices, out_ifaces, out_rif_ifaces, rif_support)
 
@@ -357,6 +417,7 @@ class TestLinkLocalIPacket:
         config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
 
         vlan_member = config_facts.get('VLAN_MEMBER')
+        ports_added = False
         if vlan_member:
             for vlan_interface, vlan_members in vlan_member.items():
                 vlan_id = re.search(r"Vlan(\d+)", vlan_interface).group(1)
@@ -370,7 +431,9 @@ class TestLinkLocalIPacket:
                         cleanup_list.append((duthost.command,
                                              ("config vlan member add {} {} {}".format(vlan_id,
                                                                                        iface, tagging_mode), ), {}))
-        else:
+                    ports_added = True
+                    break
+        if not ports_added:
             for iface in [rx_iface, tx_iface]:
                 duthost.command("config vlan member add {} {} -u".format(VLAN_ID, iface))
                 cleanup_list.append((duthost.command,
@@ -426,12 +489,23 @@ class TestLinkLocalIPacket:
         return rx_ok >= PKT_NUM
 
     @staticmethod
+    def send_packets(duthost, ptfadapter, ptf_idx, pkt):
+        if not (duthost.facts["asic_type"] == "vpp" and "kvm" in duthost.facts["platform"]):
+            testutils.send(ptfadapter, ptf_idx, pkt, PKT_NUM)
+            return
+        # On KVM VPP, sending all packets in one burst can overrun ptf_nn_agent on a loaded
+        # PTF host, which then loses some of the forwarded copies before they reach ptfadapter.
+        for sent in range(0, PKT_NUM, PKT_BATCH_SIZE):
+            testutils.send(ptfadapter, ptf_idx, pkt, min(PKT_BATCH_SIZE, PKT_NUM - sent))
+            time.sleep(PKT_BATCH_INTERVAL)
+
+    @staticmethod
     def validate_counters(duthost, ptfadapter, exp_pkt, dut_rx_iface, rif_rx_ifaces, out_ptf_indices,
                           out_ifaces, out_rif_ifaces, rif_support):
         # Wait for portstat rx_ok counter to converge. On shared servers with slow PTF,
         # PORT_STAT flex counters may need multiple polling cycles to reflect all packets.
-        pytest_assert(wait_until(3, 1, 1, TestLinkLocalIPacket.check_portstat_rx_ok, duthost, dut_rx_iface),
-                      f"portstat rx_ok on {dut_rx_iface} did not converge to >= {PKT_NUM} within 3s timeout")
+        pytest_assert(wait_until(5, 1, 1, TestLinkLocalIPacket.check_portstat_rx_ok, duthost, dut_rx_iface),
+                      f"portstat rx_ok on {dut_rx_iface} did not converge to >= {PKT_NUM} within 5s timeout")
 
         portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
         if rif_support:
