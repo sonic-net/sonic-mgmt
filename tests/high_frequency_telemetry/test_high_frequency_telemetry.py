@@ -5,14 +5,20 @@ import pytest
 from _pytest.outcomes import OutcomeException
 
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.sonic_db import redis_hget, redis_keys
 from tests.common.utilities import wait_until
 from tests.high_frequency_telemetry.counter_profiles import (
     CounterObjectType,
+    get_support_counter_list,
 )
 from tests.high_frequency_telemetry.utilities import (
     ContinuousTraffic,
+    _apply_hft_patch,
     build_expected_series,
     cleanup_hft_config,
+    get_configured_buffer_pools,
+    get_configured_buffer_queue_objects,
+    get_configured_queue_objects,
     setup_hft_config,
     setup_hft_stream_state,
 )
@@ -78,6 +84,95 @@ def test_hft_full_queue_counters(
         timeout=120,
         interval_tolerance=0.10,
     )
+
+
+@pytest.mark.hft_requirements(CounterObjectType.PORT)
+def test_hft_full_counters(
+        duthosts, enum_rand_one_per_hwsku_hostname, hft_influxdb,
+        skip_unsupported_hft_test):
+    """Verify the counters of every supported object type in one profile.
+
+    The single-type cases cover every object, so a few objects per type are
+    enough to prove that the types share one session. The case follows the
+    Queue case, whose fixture restarts countersyncd, so that no sample of an
+    earlier exhaustive case is still being exported when it starts.
+    """
+    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    profile_name = "full_hft_profile"
+    objects_by_type = {
+        CounterObjectType.PORT: skip_unsupported_hft_test["objects"],
+        CounterObjectType.QUEUE: get_configured_queue_objects(duthost),
+        CounterObjectType.INGRESS_PRIORITY_GROUP: get_configured_buffer_queue_objects(duthost),
+        CounterObjectType.BUFFER_POOL: get_configured_buffer_pools(duthost),
+    }
+    selected = [
+        (counter_type, objects[:4], get_support_counter_list(duthost, counter_type))
+        for counter_type, objects in objects_by_type.items()
+    ]
+    selected = [item for item in selected if item[1] and item[2]]
+    if len(selected) < 2:
+        pytest.skip("Fewer than two object types are supported on this platform")
+    expected = [
+        series for item in selected for series in build_expected_series(*item)
+    ]
+    tel_type_keys = "ASIC_STATE:SAI_OBJECT_TYPE_TAM_TEL_TYPE:*"
+    session_keys = f"HIGH_FREQUENCY_TELEMETRY_SESSION_TABLE|{profile_name}|*"
+
+    try:
+        # SAI rejects several object types in one profile unless orchagent
+        # selected the MIXED telemetry type mode, so start with the PORT group
+        # alone, which is valid in either mode, and read the mode from it.
+        _, ports, port_counters = selected[0]
+        setup_hft_config(
+            duthost, profile_name, "PORT", ports, port_counters,
+            stream_state="disabled",
+        )
+        pytest_assert(
+            wait_until(30, 1, 0, redis_keys, duthost, "ASIC_DB", tel_type_keys),
+            "No TAM telemetry type was created for the PORT group",
+        )
+        mode = redis_hget(
+            duthost, "ASIC_DB", redis_keys(duthost, "ASIC_DB", tel_type_keys)[0],
+            "SAI_TAM_TEL_TYPE_ATTR_MODE",
+        )
+        if mode != "SAI_TAM_TEL_TYPE_MODE_MIXED_TYPE":
+            pytest.skip(
+                "Several object types in one profile need "
+                f"SAI_TAM_TEL_TYPE_MODE_MIXED_TYPE, orchagent uses {mode}"
+            )
+
+        # MIXED mode applies group changes only while the stream is stopped,
+        # so enable the stream once every group has its session.
+        _apply_hft_patch(duthost, [
+            {
+                "op": "add",
+                "path": f"/HIGH_FREQUENCY_TELEMETRY_GROUP/{profile_name}|{counter_type.name}",
+                "value": {"object_names": objects, "object_counters": counters},
+            }
+            for counter_type, objects, counters in selected[1:]
+        ])
+        pytest_assert(
+            wait_until(
+                30, 1, 0,
+                lambda: len(redis_keys(duthost, "STATE_DB", session_keys))
+                == len(selected),
+            ),
+            f"Not every group of {profile_name} got a STATE_DB session",
+        )
+        setup_hft_stream_state(duthost, profile_name, "enabled")
+        stats = hft_influxdb.wait_and_validate(
+            expected,
+            DEFAULT_POLL_INTERVAL_US,
+            min_points=20,
+            timeout=90,
+            validate_cadence=False,
+        )
+        pytest_assert(
+            len(stats) == len(expected),
+            f"Validated {len(stats)} series, expected {len(expected)}",
+        )
+    finally:
+        cleanup_hft_config(duthost, profile_name)
 
 
 @pytest.mark.hft_requirements(CounterObjectType.INGRESS_PRIORITY_GROUP)
