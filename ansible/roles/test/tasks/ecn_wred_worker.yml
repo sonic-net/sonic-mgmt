@@ -13,7 +13,6 @@
   shell: >-
     docker exec database redis-cli
     -s {{ ecn_asic_redis.unix_socket_path | quote }}
-    -n {{ ecn_asic_db.id }} --eval {{ (tmp_dir ~ '/get_red_min.lua') | quote }} , {{ item | quote }}
-    | grep {{ item | quote }}
+    -n {{ ecn_asic_db.id }} --eval {{ tmp_dir }}/get_red_min.lua , {{ item }} | grep {{ item }}
   register: wred_objects
   failed_when: wred_objects.rc != 0

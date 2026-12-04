@@ -102,7 +102,6 @@ unchanged propagation of `SystemExit`, `KeyboardInterrupt`, and `pytest.exit`.
 Mixed-group coverage also checks independent same-scope finalizers and errors
 raised before the group, so completing ancestor scopes alone is not sufficient.
 
-
 ## Ansible Redis callers
 
 `unit_test_ansible_redis_callers.py` checks the configured native endpoints used

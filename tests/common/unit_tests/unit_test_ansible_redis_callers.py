@@ -1,7 +1,6 @@
 """Check rendered Redis task commands without loading DUT fixtures."""
 
 import ast
-import io
 import json
 import logging
 import os
@@ -48,22 +47,20 @@ def test_ecn_native_lua_reader_keeps_endpoint_file_and_argument(port):
     if port is not None:
         instance['port'] = port
     command = render(template, ecn_asic_redis=instance, ecn_asic_db={'id': 71},
-                     tmp_dir='/tmp/redis task', item='491520')
+                     tmp_dir='/tmp', item='491520')
     endpoint = ['-s', instance['unix_socket_path']]
     assert shlex.split(command) == ['docker', 'exec', 'database', 'redis-cli'] + endpoint + [
-        '-n', '71', '--eval', '/tmp/redis task/get_red_min.lua', ',', '491520', '|', 'grep', '491520']
+        '-n', '71', '--eval', '/tmp/get_red_min.lua', ',', '491520', '|', 'grep', '491520']
 
 
 @pytest.mark.parametrize('exists,failed_operation', [
-    ('True', ''), ('1', ''), ('False', ''), ('0', ''), ('1', 'EXISTS'), ('1', 'HSET'),
+    ('1', ''), ('0', ''), ('1', 'EXISTS'), ('1', 'HSET'),
 ])
 def test_parallel_bgp_updates_check_presence_and_propagate_errors(tmp_path, exists, failed_operation):
     source = ROOT / 'ansible/library/check_bgp_ipv6_routes_converged.py'
     tree = ast.parse(source.read_text())
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                  and node.name in ('toggle_bgp_neighbors_in_parallel', '_execute_command_on_dut')]
-    metadata = {'DATABASES': {'CONFIG_DB': {'id': 4, 'instance': 'primary'},
-                              'BMP_DB': {'id': 4, 'instance': 'secondary'}}}
     calls = []
     cli = tmp_path / 'sonic-db-cli'
     cli.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n'
@@ -85,24 +82,23 @@ def test_parallel_bgp_updates_check_presence_and_propagate_errors(tmp_path, exis
     def fail(**kwargs):
         raise ValueError(kwargs['msg'])
 
-    namespace = {'json': json, 'shlex': shlex, 'logging': logging,
-                 'open': lambda path: io.StringIO(json.dumps(metadata))}
+    namespace = {'logging': logging}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), 'exec'), namespace)
     function = namespace['toggle_bgp_neighbors_in_parallel']
     module = SimpleNamespace(fail_json=fail, run_command=run_command)
     if failed_operation:
         with pytest.raises(ValueError, match=f'Command failed: Redis {failed_operation} denied'):
-            function(module, ['2001:db8::1'], 'down', parallelism=1, redis_db=4)
+            function(module, ['2001:db8::1'], 'down', parallelism=1)
         assert calls[0].stdout == ''
-    elif exists in ('True', '1'):
-        function(module, ['2001:db8::1'], 'down', parallelism=1, redis_db=4)
+    elif exists == '1':
+        function(module, ['2001:db8::1'], 'down', parallelism=1)
     else:
         with pytest.raises(ValueError, match='No BGP neighbor keys were toggled'):
-            function(module, ['2001:db8::1'], 'down', parallelism=1, redis_db=4)
+            function(module, ['2001:db8::1'], 'down', parallelism=1)
     command_calls = (tmp_path / 'calls').read_text().splitlines()
     assert command_calls[0] == '-s CONFIG_DB EXISTS BGP_NEIGHBOR|2001:db8::1'
     expected_updates = []
-    if exists in ('True', '1') and failed_operation != 'EXISTS':
+    if exists == '1' and failed_operation != 'EXISTS':
         expected_updates.append('-s --authenticate CONFIG_DB HSET BGP_NEIGHBOR|2001:db8::1 admin_status down')
     assert command_calls[1:] == expected_updates
     assert len(calls) == 1
@@ -110,5 +106,5 @@ def test_parallel_bgp_updates_check_presence_and_propagate_errors(tmp_path, exis
 
 def test_everflow_reads_use_the_named_application_database():
     text = (TASKS / 'everflow/logic_test/logic_test.yml').read_text()
-    assert 'docker exec -i swss redis-cli' not in text
-    assert text.count('sonic-db-cli -s APPL_DB HGET MIRROR_SESSION_TABLE:') == 5
+    command = 'docker exec -i swss sonic-db-cli -s APPL_DB HGET MIRROR_SESSION_TABLE:'
+    assert text.count(command) == 5

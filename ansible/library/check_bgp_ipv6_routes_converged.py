@@ -2,7 +2,6 @@
 
 from ansible.module_utils.basic import AnsibleModule
 import json
-import shlex
 import time
 import logging
 import datetime
@@ -23,7 +22,7 @@ def get_bgp_ipv6_routes(module):
     return json.loads(out)
 
 
-def toggle_bgp_neighbors_in_parallel(module, ip_addrs, state, parallelism=100, redis_db=4):
+def toggle_bgp_neighbors_in_parallel(module, ip_addrs, state, parallelism=100):
     """
     Toggle admin_status of multiple BGP neighbors in parallel using Redis.
 
@@ -32,40 +31,32 @@ def toggle_bgp_neighbors_in_parallel(module, ip_addrs, state, parallelism=100, r
         ip_addrs: List of BGP neighbor IP addresses to toggle.
         state: Target state ('up' or 'down').
         parallelism: Max concurrent operations (default: 100).
-        redis_db: Redis database number for CONFIG_DB (default: 4).
     """
     if state not in ("up", "down"):
         module.fail_json(msg=f"Invalid state={state}. Expected 'up' or 'down'.")
     if not isinstance(ip_addrs, list) or not ip_addrs:
         module.fail_json(msg="ip_addrs must be a non-empty list of neighbor name strings.")
 
-    db = int(redis_db)
-    with open('/var/run/redis/sonic-db/database_config.json') as stream:
-        database_config = json.load(stream)
-    primary = database_config['DATABASES']['CONFIG_DB']['instance']
-    db_name = next((name for name, settings in database_config['DATABASES'].items()
-                    if settings['id'] == db and settings['instance'] == primary), None)
-    if db_name is None:
-        module.fail_json(msg=f"Database {db} is not configured in the CONFIG_DB Redis instance.")
     p = int(parallelism)
     ip_payload = "".join(f"{n}\n" for n in ip_addrs)
-    logging.info(f"Toggling BGP neighbors in parallel mode: state={state}, parallelism={p}, db={db}, names={ip_addrs}")
+    logging.info("Toggling BGP neighbors in parallel mode: state=%s, parallelism=%s, db=CONFIG_DB, names=%s",
+                 state, p, ip_addrs)
 
     cmd = (
         "set -euo pipefail\n"
         "cat <<'EOF_NEIGHBORS' | xargs -r -n 1 -P {p} sh -ec '\n"
         "ip=\"$1\"\n"
         "key=\"BGP_NEIGHBOR|$ip\"\n"
-        "exists=$(sonic-db-cli -s {db} EXISTS \"$key\")\n"
-        "if [ \"$exists\" = True ] || [ \"$exists\" = 1 ]; then\n"
-        "sonic-db-cli -s --authenticate {db} HSET \"$key\" admin_status {state} >/dev/null\n"
+        "exists=$(sonic-db-cli -s CONFIG_DB EXISTS \"$key\")\n"
+        "if [ \"$exists\" = 1 ]; then\n"
+        "sonic-db-cli -s --authenticate CONFIG_DB HSET \"$key\" admin_status {state} >/dev/null\n"
         "echo \"{state} $key\"\n"
         "else\n"
         "echo \"SKIP missing $key\" 1>&2\n"
         "fi\n"
         "' sh\n"
         "{ip_payload}EOF_NEIGHBORS\n"
-    ).format(p=p, db=shlex.quote(db_name), state=state, ip_payload=ip_payload)
+    ).format(p=p, state=state, ip_payload=ip_payload)
 
     out = _execute_command_on_dut(module, cmd)
     # Validate that at least one neighbor was toggled
