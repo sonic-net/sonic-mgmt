@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Seconds to wait after SIGKILL before polling for the container to be up.
 KILL_SETTLE_SECONDS = 5
-# Maximum seconds to wait for the macsec container to respawn.
+# Maximum seconds to wait for all macsec containers to respawn.
 CONTAINER_UP_TIMEOUT = 120
 # Maximum seconds to wait for MKA (re-)convergence.
 MKA_CONVERGE_TIMEOUT = 300
@@ -123,14 +123,12 @@ def wait_for_macsec_container(duthost):
     """
     time.sleep(KILL_SETTLE_SECONDS)
     container_names = macsec_containers(duthost)
-    are_containers_up = []
 
-    def _wait_up(container_name):
-        return wait_until(CONTAINER_UP_TIMEOUT, 2, 0,
-                          is_container_running, duthost, container_name)
-    are_containers_up = [_wait_up(container_name)
-                         for container_name in container_names]
-    if all(are_containers_up):
+    def _wait_up():
+        return all(is_container_running(duthost, container_name)
+                   for container_name in container_names)
+
+    if wait_until(CONTAINER_UP_TIMEOUT, 2, 0, _wait_up):
         logger.info("macsec containers auto-respawned on %s", duthost.hostname)
         return
 
@@ -149,11 +147,9 @@ def wait_for_macsec_container(duthost):
                       module_ignore_errors=True)
         duthost.shell("sudo systemctl start {}.service".format(service_name),
                       module_ignore_errors=True)
-    for container_name in container_names:
-        pytest_assert(
-            wait_until(CONTAINER_UP_TIMEOUT, 2, 0,
-                       is_container_running, duthost, container_name),
-            "macsec container did not come up after dirty kill + fallback start")
+    pytest_assert(
+        wait_until(CONTAINER_UP_TIMEOUT, 2, 0, _wait_up),
+        "macsec containers did not come up after dirty kill + fallback start")
     logger.info("macsec container started via fallback on %s", duthost.hostname)
 
 
