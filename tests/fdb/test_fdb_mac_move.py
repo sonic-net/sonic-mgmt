@@ -96,10 +96,11 @@ def _storm_pps(num_ifaces, threshold=MAC_MOVE_GUARD_THRESHOLD,
     """Aggregate send rate (frames/s) that moves each MAC STORM_MOVE_RATE_MARGIN
     times faster than the guard needs to trip.
 
-    One round sends every MAC once on each of ``num_ifaces`` storm interfaces
-    and produces ``num_ifaces - 1`` MAC moves per MAC, so each move costs
-    ``num_ifaces / (num_ifaces - 1)`` frames (2 frames per move with the
-    two-interface storm).
+    One round sends every MAC once on each of ``num_ifaces`` storm interfaces.
+    Counting the wrap from the last interface back to the first, that is
+    ``num_ifaces`` moves per MAC per round, one per frame, with or without
+    side dwell. The rate below budgets ``num_ifaces / (num_ifaces - 1)`` frames
+    per move, so it over-delivers by that factor (2x with two interfaces).
     """
     moves_per_sec_per_mac = STORM_MOVE_RATE_MARGIN * int(math.ceil(
         float(threshold) / detect_interval))
@@ -1052,8 +1053,8 @@ def test_fdb_mac_move_guard_disable_mac_learning(duthosts, fanouthosts,
         logger.info("Bumped orchagent log level to INFO (was %r)",
                     original_loglevel or "default")
 
-        side_dwell = (VPP_STORM_SIDE_DWELL_SECONDS
-                      if duthost.facts.get("asic_type") == "vpp" else 0.0)
+        is_vpp = duthost.facts.get("asic_type") == "vpp"
+        side_dwell = VPP_STORM_SIDE_DWELL_SECONDS if is_vpp else 0.0
         pid = _start_storm_sender(ptfhost, ptf_ifaces, router_mac,
                                   vlan_tag=STORM_VLAN_TAG, side_dwell=side_dwell)
         logger.info("MAC-move storm sender started on ptfhost (pid=%s, vlan_tag=%d)",

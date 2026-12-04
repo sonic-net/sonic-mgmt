@@ -12,6 +12,7 @@ import logging
 import time
 
 import pytest
+from _pytest.outcomes import OutcomeException
 
 from tests.common.config_reload import config_reload
 from tests.common.helpers.assertions import pytest_assert
@@ -144,11 +145,12 @@ def _failure_lines(duthost):
     return set(line for line in out.splitlines() if line.strip())
 
 
-def _storm_status(ptfhost, pid):
+def _storm_status(ptfhost, pid, started):
     """Return (ok, detail). The sender logs "pkts=<n> pps=<rate>" every
     STORM_REPORT_INTERVAL and keeps looping on send errors, so a live process
     alone does not prove frames are leaving; require the log to have been
-    written within two intervals, a sufficient rate and no send errors."""
+    written within two intervals, a rate report once an interval has passed since
+    ``started``, a sufficient last rate and no send errors."""
     alive = ptfhost.shell("kill -0 {}".format(pid), module_ignore_errors=True)['rc'] == 0
     res = ptfhost.shell("echo $(( $(date +%s) - $(stat -c %Y {log}) )); cat {log}".format(log=STORM_SENDER_LOG),
                         module_ignore_errors=True)
@@ -158,7 +160,9 @@ def _storm_status(ptfhost, pid):
     send_errors = sum(1 for line in lines if line.startswith("send error"))
     last_pps = rates[-1] if rates else 0
     fresh = log_age is not None and log_age <= 2 * STORM_REPORT_INTERVAL
-    ok = alive and fresh and (not rates or last_pps >= STORM_MIN_PPS) and send_errors == 0
+    # Slack for the sender's start-up and for a report that lands at the end of a send round.
+    reported = rates or time.time() - started < STORM_REPORT_INTERVAL + 5
+    ok = alive and fresh and reported and (not rates or last_pps >= STORM_MIN_PPS) and send_errors == 0
     detail = "alive={} log_age={}s reports={} last_pps={} send_errors={}".format(
         alive, log_age, len(rates), last_pps, send_errors)
     return ok, detail
@@ -194,7 +198,8 @@ def _churn_round(duthost, ptfhost, conf_facts, dut_ports, ptf_ifaces, label, fir
     """Churn for ROUND_CHURN_SECONDS, then tear down and reload the config.
 
     Fails at once on a crash or a stalled storm. Returns (cycles run, failure
-    lines, missed cycles, syncd cores written during the teardown or reload)."""
+    lines, missed cycles, syncd or orchagent cores written during the teardown or
+    reload)."""
     neighbors = _neighbors()
     mac_base = NEIGH_MAC_BASE
     baseline = {
@@ -219,7 +224,7 @@ def _churn_round(duthost, ptfhost, conf_facts, dut_ports, ptf_ifaces, label, fir
         storm_pid = _start_storm_sender(ptfhost, ptf_ifaces, duthost.facts['router_mac'],
                                         vlan_tag=VLAN_ID, pps=STORM_PPS,
                                         num_macs=NUM_NEIGHBORS, mac_base=NEIGH_MAC_BASE)
-        round_start = time.time()
+        round_start = storm_started = time.time()
         logger.info("%s: storm on %s (DUT %s)", label, ptf_ifaces, dut_ports)
 
         while time.time() - round_start < ROUND_CHURN_SECONDS:
@@ -232,6 +237,7 @@ def _churn_round(duthost, ptfhost, conf_facts, dut_ports, ptf_ifaces, label, fir
                 storm_pid = _start_storm_sender(ptfhost, ptf_ifaces, duthost.facts['router_mac'],
                                                 vlan_tag=VLAN_ID, pps=STORM_PPS,
                                                 num_macs=NUM_NEIGHBORS, mac_base=mac_base)
+                storm_started = time.time()
             cycle += 1
             routes_added = True
             _set_routes(duthost, neighbors, "add")
@@ -247,7 +253,7 @@ def _churn_round(duthost, ptfhost, conf_facts, dut_ports, ptf_ifaces, label, fir
                 _learned_neighbor_macs(duthost, mac_base=mac_base)) or learned[-1] == NUM_NEIGHBORS)
             health = _dut_health(duthost, baseline)
             failure_lines |= health.pop("new_failure_lines")
-            storm_ok, storm_detail = _storm_status(ptfhost, storm_pid)
+            storm_ok, storm_detail = _storm_status(ptfhost, storm_pid, storm_started)
             logger.info("%s cycle %d: programmed=%s removed=%s storm(%s) learned_neighbor_macs=%s "
                         "failure_lines=%d %s", label, cycle, programmed, removed, storm_detail,
                         learned[-1] if learned else None, len(failure_lines), health)
@@ -262,23 +268,33 @@ def _churn_round(duthost, ptfhost, conf_facts, dut_ports, ptf_ifaces, label, fir
                 missed_cycles.append(cycle)
         round_failed = False
     finally:
-        if storm_pid:
-            _stop_storm_sender(ptfhost, storm_pid)
-            logger.info("storm log tail:\n%s", ptfhost.shell(
-                "tail -n 5 {}".format(STORM_SENDER_LOG), module_ignore_errors=True)['stdout'])
-        if routes_added:
-            _set_routes(duthost, neighbors, "del")
-        _set_neighbors(duthost, neighbors, "del")
-        duthost.shell("config interface ip remove Vlan{} {}".format(VLAN_ID, SVI_PREFIX),
-                      module_ignore_errors=True)
-        _restore_storm_ports(duthost, VLAN_ID, dut_ports, removed_ips, removed_lags)
-        try:
-            config_reload(duthost, safe_reload=True)
-        except Exception:
-            # Do not let a reload error replace the round's own failure.
-            if not round_failed:
-                raise
-            logger.exception("%s: config reload after the failed round also failed", label)
+        def stop_storm():
+            if storm_pid:
+                _stop_storm_sender(ptfhost, storm_pid)
+                logger.info("storm log tail:\n%s", ptfhost.shell(
+                    "tail -n 5 {}".format(STORM_SENDER_LOG), module_ignore_errors=True)['stdout'])
+
+        teardown = [
+            stop_storm,
+            lambda: routes_added and _set_routes(duthost, neighbors, "del"),
+            lambda: _set_neighbors(duthost, neighbors, "del"),
+            lambda: duthost.shell("config interface ip remove Vlan{} {}".format(VLAN_ID, SVI_PREFIX),
+                                  module_ignore_errors=True),
+            lambda: _restore_storm_ports(duthost, VLAN_ID, dut_ports, removed_ips, removed_lags),
+            lambda: config_reload(duthost, safe_reload=True),
+        ]
+        # Run every step, so the reload still happens after an earlier step fails.
+        # config_reload fails through pytest.fail, an OutcomeException.
+        teardown_errors = []
+        for step in teardown:
+            try:
+                step()
+            except (Exception, OutcomeException) as e:
+                logger.exception("%s: teardown step failed", label)
+                teardown_errors.append(e)
+        # Do not let a teardown error replace the round's own failure.
+        if teardown_errors and not round_failed:
+            raise teardown_errors[0]
     # Counted after the reload: a core can be written after syncd exits. The churn
     # checks already failed on any earlier core, so new ones are from the teardown or reload.
     return cycle, failure_lines, missed_cycles, sorted(_crash_cores(duthost) - baseline["crash_cores"])
@@ -291,8 +307,8 @@ def test_fdb_mac_move_route_churn(duthosts, rand_one_dut_hostname, ptfhost, tbin
     a config reload.
 
     A syncd or orchagent crash, the storm stopping, a neighbor MAC missing from
-    the FDB, or a syncd core written during a round's teardown or reload fails the test in
-    that round. A logged route/next-hop programming error, or a cycle whose
+    the FDB, or a syncd or orchagent core written during a round's teardown or
+    reload fails the test in that round. A logged route/next-hop programming error, or a cycle whose
     routes did not reach or leave ASIC_DB in time, fails it after the last round.
     """
     duthost = duthosts[rand_one_dut_hostname]

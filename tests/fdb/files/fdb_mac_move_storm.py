@@ -111,10 +111,11 @@ def main():
             args.pps if args.pps > 0 else "unlimited", args.side_dwell))
     sys.stdout.flush()
 
-    # One round sends every MAC on every interface (len(socks) * n frames) and
-    # produces len(socks) - 1 MAC moves per MAC on the DUT, so the round period
-    # that yields the requested frame rate is (len(socks) * n) / pps. Pacing
-    # per round rather than per packet keeps the per-frame cost negligible.
+    # One round sends every MAC on every interface (len(socks) * n frames) and,
+    # counting the wrap back to the first interface, produces len(socks) MAC
+    # moves per MAC on the DUT. The round period that yields the requested
+    # frame rate is (len(socks) * n) / pps. Pacing per round rather than per
+    # packet keeps the per-frame cost negligible.
     round_period = (float(len(socks)) * n / args.pps) if args.pps > 0 else 0.0
     side_period = max((float(n) / args.pps) if args.pps > 0 else 0.0,
                       args.side_dwell)
@@ -142,7 +143,7 @@ def main():
                     time.sleep(side_period)
         else:
             # One round: each MAC is sent on every interface in turn, producing
-            # len(ifaces)-1 FDB MAC-move events per MAC per round on the DUT.
+            # len(ifaces) FDB MAC-move events per MAC per round on the DUT.
             next_round += round_period
             for i in range(n):
                 if not _running:
