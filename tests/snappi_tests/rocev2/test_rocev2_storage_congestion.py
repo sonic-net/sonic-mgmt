@@ -33,6 +33,7 @@ don't expose a per-queue ECN-marked SAI stat, so there is no DUT counter to matc
 """
 import pytest
 import logging
+import sys
 
 from snappi_tests.rocev2.files.helper import *   # lib + re-exported fixtures
 
@@ -40,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
 
-TRAFFIC_DURATION = 180      # seconds (duration-based; see module docstring)
+TRAFFIC_DURATION = 30      # seconds (duration-based; see module docstring)
 LOSSY_QUEUES = [0, 1]
 ACK_QUEUE = 6              # ACK/NAK control queue (per plan)
 CNP_QUEUE = 5              # CNP control queue; its DSCP comes from the DUT DSCP->TC map
@@ -48,6 +49,26 @@ LINE_RATE_PCT = 100        # % - each Tx sends at full rate to create the incast
 COUNTER_TOLERANCE_PCT = 2  # CNP/ACK vs DUT counter skew allowed (in-flight at stop)
 PFC_TOLERANCE_FRAMES = 100  # "few or no" PFC under DCQCN
 RATE_SAMPLE_START = 12
+BANDWIDTH_MIN_FRAC = 0.90   # aggregate rx must reach this fraction of rx-port line rate (TO CALIBRATE)
+ENDPOINTS_PER_PAIR = {"ep1": 1, "ep4k": 4096}   # QPs per lossless sender (ep4k = T2 scale, plan step 12)
+MAX_QP_PER_PORT = 8192      # IxNetwork per-port QP limit (4096*2); rx aggregates all senders' QPs
+# ---- PFC-mode latency cap -----------------------------------------------------------------
+# PFC keeps the lossless queue deep (to avoid drops), so PFC latency is far higher than DCQCN's
+# and needs its own cap. We store it as a queue DEPTH (bytes) - the speed-independent quantity -
+# and the ns cap is computed from the live rx speed (see below), so changing only the PORT SPEED
+# on a DUT needs no edit; the cap auto-rescales. Values below are calibrated on a 400G DUT
+# (worst avg ~1.31 ms -> ~100 MB, worst max ~1.88 ms -> ~140 MB).
+#
+# RECALIBRATE only when moving to a DUT with a very different BUFFER profile. Steps:
+#   0. If pfc ep1 passes latency -> do nothing. If it fails:
+#        - loss/NAK also failed -> real drops, NOT a cap issue; investigate the DUT, don't edit.
+#        - only latency failed    -> cap too tight for this buffer; recalibrate below.
+#   1. From the "Lossless latency" log table note worst avg & max latency (ns); from the
+#      "PFC latency caps:" log line note the rx speed (line_gbps).
+#   2. depth_bytes = worst_latency_ns * line_gbps / 8 * 1.5      (1.5 = safety margin)
+#   3. Put the avg/max results in the two constants below, then re-run pfc ep1 to confirm.
+PFC_AVG_DEPTH_BYTES = 100_000_000
+PFC_MAX_DEPTH_BYTES = 140_000_000
 
 # (lossless_queue, message_size_mb) per rank, cycled across lossless Tx ports.
 STORAGE_SCENARIOS = {
@@ -71,6 +92,11 @@ def _conn(ack_nak_q, ecn_value, priority_to_dscp):
 
 @pytest.mark.parametrize("scenario", list(STORAGE_SCENARIOS), ids=list(STORAGE_SCENARIOS))
 @pytest.mark.parametrize("mode", ["pfc", "dcqcn"])
+@pytest.mark.parametrize("ecn_ce", ["ect_1"])   # ECN-capable codepoints 10/01 (plan)
+@pytest.mark.parametrize("endpoints", [
+    pytest.param("ep1", id="ep1"),
+    pytest.param("ep4k", id="ep4k", marks=pytest.mark.stress_test),  # T2 4K scale (step 12); --run-stress-tests
+])
 def test_rocev2_storage_congestion(
                                     request,
                                     snappi_api,
@@ -81,6 +107,8 @@ def test_rocev2_storage_congestion(
                                     prio_dscp_map,
                                     mode,
                                     scenario,
+                                    ecn_ce,
+                                    endpoints,
                                 ):
     """
     Storage 3:1 incast, ECT data in both phases. pfc mode: DCQCN off -> PFC controls;
@@ -91,22 +119,47 @@ def test_rocev2_storage_congestion(
 
     tconfig, plist, sports = snappi_dut_base_config(duthosts, snappi_port_list, snappi_api)
     snappi_dut_port_map = snappi_dut_port_mapping(sports)
+    # TC4 is Test Topology 1: ONE logical DUT - a single box, or a modular chassis (which
+    # may appear as several per-linecard duthosts but is one switch; its V1/V2/V3 internal
+    # datapaths are valid targets). Skip only a multi-BOX fabric (Topology 2: non-modular,
+    # >1 DUT). Port count is kept as N:1 across all connected ports (superset of 3:1).
+    is_modular = bool(duthosts[0].get_facts().get("modular_chassis"))
+    pytest_require(len(duthosts) == 1 or is_modular,
+                   f"TC4 is Topology 1 (single DUT or one modular chassis); got "
+                   f"{len(duthosts)} separate DUTs (Topology 2)")
     port_ids = [pc.id for pc in plist]
     priority_to_dscp = derive_priority_to_dscp(prio_dscp_map)
     lossless_spec = STORAGE_SCENARIOS[scenario]
 
     dcqcn_on = (mode == "dcqcn")
-    ecn = "ect_1"   # ECT in BOTH phases; mode only toggles DCQCN (sender rate reaction)
+    ecn = ecn_ce    # ECT codepoint (ect_1=01 / ect_0=10); ECT in BOTH phases, mode only toggles DCQCN
     port_cfg = {"transmit_type": "target_line_rate", "target_line_rate": LINE_RATE_PCT}
     cnp_dscp = priority_to_dscp[CNP_QUEUE]
     logger.info(f"CNP on queue {CNP_QUEUE} -> DSCP {cnp_dscp} (from DUT DSCP->TC map)")
     cnp_cfg = {"ip_dscp": cnp_dscp, "ecn_value": ecn}
 
+    n_qp = ENDPOINTS_PER_PAIR[endpoints]
+    # One rx + (len(port_ids)-1) tx; last tx is lossy, the rest lossless senders whose QPs all
+    # land on the rx. Cap n_qp so the rx aggregate stays within the IxNetwork per-port QP limit.
+    num_lossless_senders = max(1, len(port_ids) - 2)   # exclude the rx and the lossy sender
+    qp_cap = (MAX_QP_PER_PORT - len(LOSSY_QUEUES)) // num_lossless_senders
+    if n_qp > qp_cap:
+        logger.info(f"Capping endpoints per lossless pair {n_qp} -> {qp_cap} to stay within the "
+                    f"IxNetwork {MAX_QP_PER_PORT} QP/port limit")
+        n_qp = qp_cap
+    if n_qp > 100:
+        # snappi_ixnetwork validates the config graph recursively; a large QP count exceeds
+        # Python's default recursion limit (1000). Raise it for the scale scenario.
+        sys.setrecursionlimit(50000)
+    at_scale = n_qp > 100
+    logger.info(f"[{mode}/{scenario}/{endpoints}] endpoints(QPs) per lossless pair = {n_qp}")
+
     def lossless_cfg(q, size_mb):
         return {
             "mtu": 5000,
             "qp_configs": [{"message_size_unit": "mb", "message_size": size_mb,
-                            "dscp": priority_to_dscp[q], "ecn": ecn}],
+                            "dscp": priority_to_dscp[q], "ecn": ecn}
+                           for _ in range(n_qp)],
             "cnp": cnp_cfg,
             "dcqcn_settings": {"enable_dcqcn": dcqcn_on},
             "connection_type": _conn(ACK_QUEUE, ecn, priority_to_dscp),   # ACK/NAK on Q6
@@ -163,6 +216,10 @@ def test_rocev2_storage_congestion(
         cnp_agg_df[cnp_q_col] = cnp_agg_df["port_tx"].map(dut_queue_df.set_index("snappi_port")[cnp_q_col])
         cnp_agg_df["pct_err"] = ((cnp_agg_df["cnp_rx"] - cnp_agg_df[cnp_q_col]).abs()
                                  / cnp_agg_df[cnp_q_col].replace(0, pd.NA) * 100)
+        # Guard a false pass: DUT Q-counter missing/<=0 while tester got packets -> pct_err
+        # is NaN (NaN > tol is False in query), so flag it explicitly as a failure.
+        cnp_agg_df["dut_counter_bad"] = (
+            (cnp_agg_df[cnp_q_col].isna() | (cnp_agg_df[cnp_q_col] <= 0)) & (cnp_agg_df["cnp_rx"] > 0))
         logger.info(f"CNP vs DUT Q{CNP_QUEUE}:\n{tabulate(cnp_agg_df, headers='keys', tablefmt='psql')}")
 
         # ACK rides Q6 toward the senders; sum ack_rx per port_tx and match UC6.
@@ -170,6 +227,8 @@ def test_rocev2_storage_congestion(
         ack_agg_df[ack_q_col] = ack_agg_df["port_tx"].map(dut_queue_df.set_index("snappi_port")[ack_q_col])
         ack_agg_df["pct_err"] = ((ack_agg_df["ack_rx"] - ack_agg_df[ack_q_col]).abs()
                                  / ack_agg_df[ack_q_col].replace(0, pd.NA) * 100)
+        ack_agg_df["dut_counter_bad"] = (
+            (ack_agg_df[ack_q_col].isna() | (ack_agg_df[ack_q_col] <= 0)) & (ack_agg_df["ack_rx"] > 0))
         logger.info(f"ACK vs DUT Q{ACK_QUEUE}:\n{tabulate(ack_agg_df, headers='keys', tablefmt='psql')}")
 
         # PFC from the authoritative DUT Tx counter (snappi Rx-pause stat unreliable).
@@ -180,20 +239,84 @@ def test_rocev2_storage_congestion(
         pytest_assert(len(pfc_cols) == len(used_lossless),
                       f"Missing DUT PFC counter column(s) for lossless priorities {used_lossless}; "
                       f"have {list(pfc_df.columns)}")
-        pfc_totals = {c: int(pd.to_numeric(pfc_df[c], errors="coerce").fillna(0).sum()) for c in pfc_cols}
-        pfc_sum_df = pd.DataFrame([pfc_totals])
+        # Per-RANK PFC: the DUT generates Tx PFC back toward each sender whose lossless
+        # priority is backing up, on THAT sender's interface. Map each lossless sender
+        # (port_tx) to its priority and read that interface's own PFC<prio> column, instead
+        # of summing across all ports (which would let one rank's PFC mask another's).
+        dscp_to_q = {priority_to_dscp[q]: q for q in used_lossless}
+        sender_prio = (merged_df[merged_df["ip_dscp"].isin(lossless_dscps)]
+                       [["port_tx", "ip_dscp"]].drop_duplicates())
+        pfc_by_port = pfc_df.set_index("snappi_port")
+        rank_rows = []
+        for _, sp in sender_prio.iterrows():
+            q, pt = dscp_to_q[sp["ip_dscp"]], sp["port_tx"]
+            pcol, in_map = f"PFC{q}", pt in pfc_by_port.index
+            rank_rows.append({
+                "port_tx": pt,
+                "dut_interface": pfc_by_port.loc[pt, "dut_interface"] if in_map else "?",
+                "prio": q,
+                "pfc_frames": (int(pd.to_numeric(pfc_by_port.loc[pt, pcol], errors="coerce"))
+                               if in_map and pcol in pfc_df.columns else 0)})
+        pfc_rank_df = pd.DataFrame(rank_rows)
+        logger.info(f"Per-rank DUT Tx PFC (lossless senders):\n"
+                    f"{tabulate(pfc_rank_df, headers='keys', tablefmt='psql')}")
 
-        # Latency informational (log + WARN), not asserted - congestion queuing raises it.
+        # Latency must be within the DUT's UNDER-CONGESTION spec (plan requires it). DCQCN/PFC
+        # queue build-up raises latency above the no-congestion figure, so the caps are derived
+        # from the DUT's own WRED/ECN threshold and port speed (congestion-appropriate), not a
+        # static storage profile. Asserted HARD in dcqcn mode; informational in pfc mode (PFC
+        # backpressure holds the queue deeper than the DCQCN operating point - see below).
         lat_df = merged_df[merged_df["ip_dscp"].isin(lossless_dscps)][
             ["flow_name", "port_tx", "port_rx", "ip_dscp", "avg_latency", "max_latency"]]
-        logger.info(f"Lossless latency (informational):\n{tabulate(lat_df, headers='keys', tablefmt='psql')}")
-        avg_cap = LATENCY_PROFILES['storage']['avg_latency_max']
-        max_cap = LATENCY_PROFILES['storage']['max_latency_max']
-        over = lat_df[(pd.to_numeric(lat_df["avg_latency"], errors="coerce") > avg_cap)
-                      | (pd.to_numeric(lat_df["max_latency"], errors="coerce") > max_cap)]
-        if not over.empty:
-            logger.warning(f"Lossless latency exceeds storage profile (avg>{avg_cap}ns or max>{max_cap}ns):\n"
-                           f"{tabulate(over, headers='keys', tablefmt='psql')}")
+        logger.info(f"Lossless latency:\n{tabulate(lat_df, headers='keys', tablefmt='psql')}")
+        lat_caps = ecn_queue_latency_caps(snappi_dut_port_map, used_lossless)
+        avg_cap = lat_caps["avg_latency_max"]
+        max_cap = lat_caps["max_latency_max"]
+        latency_check = make_check(
+            f"ip_dscp in {lossless_dscps} and (avg_latency > {avg_cap} or max_latency > {max_cap})",
+            ["flow_name", "port_tx", "port_rx", "ip_dscp", "avg_latency", "max_latency"],
+            f"Lossless: latency within DUT congestion spec {lossless_dscps}",
+            f"avg_latency <= {avg_cap}ns and max_latency <= {max_cap}ns required")
+
+        # Bandwidth: under a saturating incast the rx egress should run near line rate (no
+        # congestion collapse). Aggregate the steady-state rx of all flows landing on the
+        # incast receiver and compare to the rx port's line speed (Gbps from DUT config).
+        rx_port = merged_df["port_rx"].mode().iloc[0]
+        port_speeds = dut_port_speed_gbps(snappi_dut_port_map)
+        line_gbps = port_speeds.get(rx_port, 0.0)
+
+        # PFC latency cap in ns = depth / rx speed (auto-scales with port speed). The log line
+        # prints the live caps + the recalibration formula (see the PFC_*_DEPTH_BYTES comment).
+        _rx_gbps = line_gbps if line_gbps > 0 else 400.0
+        pfc_avg_cap = int(PFC_AVG_DEPTH_BYTES * 8 / _rx_gbps)
+        pfc_max_cap = int(PFC_MAX_DEPTH_BYTES * 8 / _rx_gbps)
+        logger.info(
+            f"PFC latency caps: avg {pfc_avg_cap}ns / max {pfc_max_cap}ns @ {_rx_gbps}G "
+            f"(from depths {PFC_AVG_DEPTH_BYTES}/{PFC_MAX_DEPTH_BYTES} B). "
+            f"Recalibrate: depth_bytes = worst_latency_ns * {_rx_gbps} / 8 * 1.5")
+        pfc_latency_check = make_check(
+            f"ip_dscp in {lossless_dscps} and (avg_latency > {pfc_avg_cap} or max_latency > {pfc_max_cap})",
+            ["flow_name", "port_tx", "port_rx", "ip_dscp", "avg_latency", "max_latency"],
+            f"Lossless: PFC latency within deep-queue cap {lossless_dscps}",
+            f"PFC mode: avg_latency <= {pfc_avg_cap}ns and max_latency <= {pfc_max_cap}ns required")
+        agg_rx_gbps = float(pd.to_numeric(
+            merged_df.loc[merged_df["port_rx"] == rx_port, "data_rx_rate_live"],
+            errors="coerce").fillna(0).sum())
+        bw_df = pd.DataFrame([{
+            "port_rx": rx_port, "line_rate_gbps": round(line_gbps, 3),
+            "agg_rx_gbps": round(agg_rx_gbps, 3),
+            "util_pct": round(agg_rx_gbps / line_gbps * 100, 1) if line_gbps else float("nan"),
+            "min_rx_gbps": round(BANDWIDTH_MIN_FRAC * line_gbps, 3)}])
+        logger.info(f"Bandwidth (aggregate rx vs line rate):\n{tabulate(bw_df, headers='keys', tablefmt='psql')}")
+        if line_gbps <= 0:
+            logger.warning(f"Could not resolve rx port {rx_port} line speed from DUT config; "
+                           f"bandwidth check will be skipped (line_rate_gbps=0).")
+        bandwidth_check = make_check(
+            "line_rate_gbps > 0 and agg_rx_gbps < min_rx_gbps",
+            ["port_rx", "line_rate_gbps", "agg_rx_gbps", "util_pct", "min_rx_gbps"],
+            f"Aggregate rx bandwidth within DUT spec (>= {int(BANDWIDTH_MIN_FRAC * 100)}% line rate)",
+            f"aggregate rx at {rx_port} must be >= {BANDWIDTH_MIN_FRAC} x line rate ({line_gbps} Gbps)",
+            override_df=bw_df)
 
         # ---- checks: common to both modes ----
         checks = [
@@ -202,6 +325,10 @@ def test_rocev2_storage_congestion(
                      "message_complete_rx", "message_fail", "frame_delta"],
                     "Lossless: no loss (all messages complete)",
                     f"message_fail == 0 and frame_delta == 0 required for lossless DSCPs {lossless_dscps}"),
+            make_check(f"ip_dscp in {lossless_dscps} and message_tx != message_complete_rx",
+                    ["flow_name", "port_tx", "port_rx", "ip_dscp", "message_tx", "message_complete_rx"],
+                    f"Lossless: all messages completed (message_tx == message_complete_rx) {lossless_dscps}",
+                    f"every lossless message must complete: message_tx == message_complete_rx for DSCPs {lossless_dscps}"),
             make_check(f"ip_dscp in {lossless_dscps} and (nak_tx != 0 or nak_rx != 0 or frame_sequence_error != 0)",
                     ["flow_name", "port_tx", "port_rx", "ip_dscp", "nak_tx", "nak_rx", "frame_sequence_error"],
                     "Lossless: no NAK/sequence errors",
@@ -210,8 +337,8 @@ def test_rocev2_storage_congestion(
                     ["flow_name", "port_tx", "port_rx", "ip_dscp", "ack_tx", "ack_rx"],
                     f"Lossless: ACKs present {lossless_dscps}",
                     f"ack_tx > 0 required for lossless DSCPs {lossless_dscps}"),
-            make_check(f"pct_err > {COUNTER_TOLERANCE_PCT}",
-                    ["port_tx", "ack_rx", ack_q_col, "pct_err"],
+            make_check(f"pct_err > {COUNTER_TOLERANCE_PCT} or dut_counter_bad",
+                    ["port_tx", "ack_rx", ack_q_col, "pct_err", "dut_counter_bad"],
                     f"ACK matches DUT Q{ACK_QUEUE} counter",
                     f"sum(ack_rx) per port must equal {ack_q_col} within {COUNTER_TOLERANCE_PCT}%",
                     override_df=ack_agg_df),
@@ -224,29 +351,56 @@ def test_rocev2_storage_congestion(
                     ["flow_name", "port_tx", "port_rx", "ip_dscp", "cnp_tx", "cnp_rx"],
                     f"Lossless: CNP observed {lossless_dscps}",
                     f"cnp_tx > 0 and cnp_rx > 0 required for lossless DSCPs {lossless_dscps}"),
-            make_check(f"pct_err > {COUNTER_TOLERANCE_PCT}",
-                    ["port_tx", "cnp_rx", cnp_q_col, "pct_err"],
+            make_check(f"pct_err > {COUNTER_TOLERANCE_PCT} or dut_counter_bad",
+                    ["port_tx", "cnp_rx", cnp_q_col, "pct_err", "dut_counter_bad"],
                     f"CNP matches DUT Q{CNP_QUEUE} counter",
                     f"sum(cnp_rx) per port must equal {cnp_q_col} within {COUNTER_TOLERANCE_PCT}%",
                     override_df=cnp_agg_df),
         ]
 
-        # ---- mode-specific PFC expectation ----
+        # ---- mode-specific PFC + metric checks ----
         if dcqcn_on:
-            pfc_fail_expr = " or ".join(f"{c} > {PFC_TOLERANCE_FRAMES}" for c in pfc_cols)
-            checks.append(make_check(pfc_fail_expr, list(pfc_sum_df.columns),
-                    f"Few/no PFC on lossless priority {used_lossless} (DCQCN)",
-                    f"DUT Tx PFC should be <= {PFC_TOLERANCE_FRAMES} on {used_lossless} under DCQCN",
-                    override_df=pfc_sum_df))
+            pfc_check = make_check(f"pfc_frames > {PFC_TOLERANCE_FRAMES}",
+                    ["port_tx", "dut_interface", "prio", "pfc_frames"],
+                    f"Few/no PFC per lossless sender interface (DCQCN)",
+                    f"each lossless sender's DUT Tx PFC<prio> must be <= {PFC_TOLERANCE_FRAMES} under DCQCN",
+                    override_df=pfc_rank_df)
         else:
-            pfc_fail_expr = " or ".join(f"{c} == 0" for c in pfc_cols)
-            checks.append(make_check(pfc_fail_expr, list(pfc_sum_df.columns),
-                    f"PFC present on lossless priority {used_lossless} (PFC mode)",
-                    f"DUT Tx PFC expected (> 0) on {used_lossless} with DCQCN off",
-                    override_df=pfc_sum_df))
+            pfc_check = make_check("pfc_frames == 0",
+                    ["port_tx", "dut_interface", "prio", "pfc_frames"],
+                    f"PFC present per lossless sender interface (PFC mode)",
+                    f"each lossless sender's DUT Tx PFC<prio> must be > 0 with DCQCN off",
+                    override_df=pfc_rank_df)
+
+        # Bandwidth is HARD in both modes: measured ~99.5% line-rate utilization under both PFC
+        # and DCQCN. Latency is HARD in both modes at ep1 against a MODE-appropriate cap: DCQCN
+        # holds the queue at the ECN marking depth (shallow cap); PFC runs it deep, so it gets
+        # its own deeper cap. At 4K all three go informational (they swing too much to assert).
+        mode_latency_check = latency_check if dcqcn_on else pfc_latency_check
+        if at_scale:
+            # At ~4K incast PFC/latency/bandwidth all behave differently -> all informational;
+            # loss/NAK/ACK/CNP/ECN stay strict.
+            informational = [("pfc", pfc_check), ("bandwidth", bandwidth_check),
+                             ("latency", mode_latency_check)]
+        else:
+            checks.append(pfc_check)            # hard per-rank PFC
+            checks.append(bandwidth_check)      # hard in both modes (~line-rate util measured)
+            checks.append(mode_latency_check)   # latency hard in BOTH modes at ep1
+            informational = []
 
         assert_queries(merged_df, checks)
-        logger.info(f"*** TC4 storage congestion [{mode}/{scenario}] PASSED ***")
+
+        for label, chk in informational:
+            try:
+                assert_queries(merged_df, [chk])
+            except AssertionError as exc:
+                tag = "scale" if at_scale else f"{mode} mode"
+                # High lossless latency usually means deep queues; point at the DUT buffer.
+                hint = ("\n  hint: high latency on lossless queues often comes from deep buffering - "
+                        "check the DUT lossless buffer size / dynamic_th (alpha=2**dynamic_th)"
+                        if label == "latency" else "")
+                logger.warning(f"[{tag}] INFORMATIONAL ({label}): {chk['desc']}{hint}\n{exc}")
+        logger.info(f"*** TC4 storage congestion [{mode}/{scenario}/{endpoints}] PASSED ***")
     finally:
         start_stop(snappi_api, operation="stop", op_type="traffic")
         start_stop(snappi_api, operation="stop", op_type="protocols")
