@@ -63,10 +63,17 @@ def setup_check_snmp_ready(duthosts, localhost):
                     if community not in snmp_comm_redis_vals:
                         duthost.shell(f"sudo config snmp community add {community} 'rw'")  # set snmp cli
 
+        # Adding a community restarts SNMP and may create the location entry.
+        snmp_location_redis_keys = check_redis_output(duthost, 'SNMP|LOCATION')
+        snmp_location_redis_vals = list(map(extract_redis_keys, snmp_location_redis_keys))
         yaml_snmp_location = yaml_snmp_info.get('snmp_location')
         if yaml_snmp_location:
             if 'LOCATION' not in snmp_location_redis_vals:
-                duthost.shell(f'sudo config snmp location add {yaml_snmp_location}')  # set snmp cli
+                result = duthost.shell(
+                    f'sudo config snmp location add {yaml_snmp_location}',
+                    module_ignore_errors=True)
+                if result["rc"] != 0 and "Location already exists" not in result["stdout"]:
+                    pytest.fail(f"Failed to configure SNMP location: {result}")
 
     yield
 
