@@ -28,7 +28,7 @@ sonic-mgmgt
            | - ......      -----|
 ```
 Under sonic-mgmt, there are several top-level folders such as `.azure-pipelines`, `ansible`, `docs`, `tests`, and more.
-Except for the `tests` folder, we classify all other folders as part of the shared section of the repo.
+Except for the `tests` folder and the files whose impact is known (see Design), we classify all other folders as part of the shared section of the repo.
 
 Within the `tests` folder, there are multiple second-level directories.
 Among them, the common folder is also considered part of the shared section.
@@ -46,17 +46,41 @@ To achieve our goal, we carried out some preparatory work by eliminating these c
 ## Design
 ### Impcated Area
 To take advantage of such code structure, we introduce a new term called `impacted area`, which represents the scope of PR testing.
-The `impacted area` can be defined by specific features, so that we can narrow down the scope into folders.
+`get_test_scripts.py --diff-base <commit>` keeps, from the full list of each PR checker, only the scripts that the changed files can impact.
+The rules are in `impact_rules.py`.
 
-This term can be elaborated as follows:
-- If the changes are confined to a specific feature folder, we can narrow the scope of testing to only include files within that folder.
-As files in other feature folders remain unaffected and do not require testing.
-- If the changes affect the common components, we cannot narrow the testing scope and must run all test scripts to ensure comprehensive coverage, as they are commonly used by other features.
-
-We can determine the impcated area using command `git diff`.
+We can determine the changed files using command `git diff`.
 In a PR build, the diff is taken against the first parent of the PR's merge commit, which is the target branch tip.
 The diff uses `--no-renames`, so it lists both the old path and the new path of a moved file.
-Files excluded from the PR trigger in `azure-pipelines.yml` (`.github`, `docs`, `sdn_tests`, `LICENSE` and `*.md`) cannot affect test results, so they are left out of the impacted area.
+Files excluded from the PR trigger in `azure-pipelines.yml` (`.github`, `docs`, `sdn_tests`, `LICENSE` and `*.md`) cannot affect test results, so they are ignored (`EXCLUDED_PATHS`).
+Each other file is classified by the first matching rule:
+
+| Changed file | Selected scripts |
+|---|---|
+| Unit tests of the pipelines, such as `test_get_test_scripts.py` | None |
+| Files that build and run the PR test plans, such as `azure-pipelines.yml`, `pr_test_template.yml`, `test_plan.py` and this folder | Every script |
+| `pr_test_scripts.yaml` | The scripts added to a test set, and the scripts of a changed `specific_param` entry, on the checkers whose jobs read the test set. `test_plan.py` reads the test set named by the job's topology (`PR_CHECKER_TOPOLOGIES`) |
+| Files that do not affect a test run, such as other pipelines, linter settings, `spytest`, `tools` and the unit tests of ansible modules | None |
+| `ansible/vars/topo_*.yml` | The full lists of the checkers deploying the topology, directly or through a symlink. A HwSKU topology file, which has no `topology` key, selects every script |
+| `ansible/roles/eos/templates/*` | The full lists of the cEOS neighbour checkers whose topologies render the template |
+| Other files of `ansible/roles/eos` or `ansible/roles/sonic` | The full lists of the cEOS or SONiC neighbour checkers |
+| `tests/common/plugins/conditional_mark/tests_mark_conditions*.yaml` | The scripts matched by the changed keys |
+| A script in the list of a checker | The script |
+| Another test module, or a unit test | None |
+| Shared test code: files at the top of `tests`, under `tests/common*` or `tests/scripts`, or in a folder without test scripts, such as `saitests` and `ptftests` | Every script |
+| Any other file under `tests` | The scripts of its feature folder |
+| Any other file | Every script |
+
+A changed python file under `tests` also selects what its importers select, following imports and the `pytest_plugins` of conftest files transitively, so a helper imported by shared test code selects every script.
+A file that a symlink under `tests` points to is also classified as the symlink's path.
+For example, `tests/acl/templates/acltb_table.j2` also selects the `show_techsupport` scripts.
+
+An empty diff, as in a build of the target branch, or a failure to classify the changes selects every script.
+If every changed file is ignored or has no impact, no checker runs.
+`get_test_scripts.py` logs the rule matched by each file to stderr, so the "Get impacted area" step shows why each script was selected.
+
+The rules cannot follow references that are not python imports, such as a file loaded by its path from another feature folder or a module imported dynamically.
+Baseline testing (see Safeguard) still runs every script.
 
 ### Distribute scripts to PR checkers
 In our new PR test, we will have multiple PR checkers classified by topology type.
