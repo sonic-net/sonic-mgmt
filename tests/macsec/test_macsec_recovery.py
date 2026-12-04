@@ -175,6 +175,12 @@ def test_dirty_container_kill_preserves_sak_consistency(
     logger.info("APPL_DB SAKs confirmed in ASIC_DB on all %d ctrl_link ports",
                 len(ctrl_links))
 
+    # New SAKs can be programmed while stale SAs at old ANs remain installed.
+    logger.info("Step 6c: verifying exactly one egress SA per SC in ASIC_DB")
+    assert_one_egress_sa_per_sc(duthost, ctrl_links)
+    logger.info("One-SA-per-SC invariant holds on all %d ctrl_link ports",
+                len(ctrl_links))
+
 
 @pytest.mark.backstop
 def test_dirty_container_kill_recovers_encoding_an(
