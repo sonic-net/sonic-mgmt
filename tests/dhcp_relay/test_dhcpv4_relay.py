@@ -67,6 +67,34 @@ def _restore_interface_ip_entries(duthost, saved_entries):
                     'sonic-db-cli CONFIG_DB HSET "{}" "{}" "{}"'.format(key, field, value))
 
 
+LEGACY_DHCP_SERVER_FIELDS = ["dhcp_servers@", "dhcpv6_servers@"]
+
+
+def _remove_legacy_dhcp_servers(duthost, vlan_iface):
+    """Remove the legacy DHCP servers from the VLAN entry and return them.
+
+    Legacy DHCP servers in the VLAN entry need a VLAN IP of the same family, so
+    while they are set the CLI refuses to remove the VLAN's last IP or bind the
+    VLAN to a VRF. The SONiC DHCPv4 relay under test does not use them.
+    """
+    key = "VLAN|{}".format(vlan_iface)
+    saved = {}
+    for field in LEGACY_DHCP_SERVER_FIELDS:
+        value = duthost.shell(
+            'sonic-db-cli CONFIG_DB HGET "{}" "{}"'.format(key, field))['stdout'].strip()
+        if value:
+            saved[field] = value
+            duthost.shell('sonic-db-cli CONFIG_DB HDEL "{}" "{}"'.format(key, field))
+    return saved
+
+
+def _restore_legacy_dhcp_servers(duthost, vlan_iface, saved):
+    """Restore the legacy DHCP servers removed by _remove_legacy_dhcp_servers."""
+    for field, value in saved.items():
+        duthost.shell(
+            'sonic-db-cli CONFIG_DB HSET "VLAN|{}" "{}" "{}"'.format(vlan_iface, field, value))
+
+
 pytestmark = [
     pytest.mark.topology('t0', 'm0'),
     pytest.mark.device_type('vs'),
@@ -500,6 +528,7 @@ def test_dhcp_relay_with_non_default_vrf(
     saved_pc_ips = {}
     for pc in portchannels:
         saved_pc_ips.update(_save_interface_ip_entries(duthost, "PORTCHANNEL_INTERFACE", pc))
+    saved_dhcp_servers = _remove_legacy_dhcp_servers(duthost, vlan_iface)
 
     # Step 1: Remove IPs from interfaces
     for pc, params in portchannels.items():
@@ -660,6 +689,7 @@ def test_dhcp_relay_with_non_default_vrf(
         _restore_interface_ip_entries(duthost, saved_loopback_ips)
         _restore_interface_ip_entries(duthost, saved_vlan_ips)
         _restore_interface_ip_entries(duthost, saved_pc_ips)
+        _restore_legacy_dhcp_servers(duthost, vlan_iface, saved_dhcp_servers)
         duthost.shell("sudo config save -y")
 
 
@@ -717,6 +747,7 @@ def test_dhcp_relay_with_different_non_default_vrf(
     saved_pc_ips = {}
     for pc in portchannels:
         saved_pc_ips.update(_save_interface_ip_entries(duthost, "PORTCHANNEL_INTERFACE", pc))
+    saved_dhcp_servers = _remove_legacy_dhcp_servers(duthost, vlan_iface)
 
     # Step 1: Remove IPs from interfaces
     for pc, params in portchannels.items():
@@ -869,6 +900,7 @@ def test_dhcp_relay_with_different_non_default_vrf(
         # automatically applies the restored entries to the kernel.
         _restore_interface_ip_entries(duthost, saved_vlan_ips)
         _restore_interface_ip_entries(duthost, saved_pc_ips)
+        _restore_legacy_dhcp_servers(duthost, vlan_iface, saved_dhcp_servers)
         duthost.shell("sudo config save -y")
 
 
