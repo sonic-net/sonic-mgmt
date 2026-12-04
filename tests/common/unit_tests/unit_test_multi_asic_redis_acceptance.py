@@ -144,6 +144,7 @@ def test_named_and_raw_clis_keep_the_selected_namespace(helper, monkeypatch):
         calls.append((args, ordinary))
         if args[0] == 'sonic-db-cli':
             assert args[1:3] == ['-n', 'asic1']
+            assert ('--authenticate' in args) == (not ordinary and 'SET' in args)
         assert args[0] != '/usr/bin/redis-cli', 'Host wrapper cannot reach an ASIC socket'
         if args[0] == 'docker':
             assert 'database1' in args and '/var/run/redis1/redis.sock' in args

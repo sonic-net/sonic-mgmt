@@ -510,7 +510,7 @@ def _is_db_omem_over_threshold(command_output):
 
 
 @pytest.fixture(scope="module")
-def check_dbmemory(duthosts):
+def check_dbmemory(duthosts, request):
     def _check(*args, **kwargs):
         init_result = {"failed": False, "check_item": "dbmemory"}
         result = parallel_run(_check_dbmemory_on_dut, args, kwargs, duthosts, timeout=600, init_result=init_result)
@@ -522,11 +522,11 @@ def check_dbmemory(duthosts):
         results = kwargs['results']
 
         logger.info("Checking database memory on %s..." % dut.hostname)
-        redis_cmd = "client list"
+        auth = "--authenticate " if request.config.getoption("--redis-protection-mode") == "enforce" else ""
         check_result = {"failed": False, "check_item": "dbmemory", "host": dut.hostname}
         # check the db memory on the redis instance running on each instance
         for asic in dut.asics:
-            res = asic.run_sonic_db_cli_cmd('APPL_DB ' + redis_cmd)['stdout_lines']
+            res = asic.run_sonic_db_cli_cmd(auth + "APPL_DB client list")['stdout_lines']
             result, total_omem, non_zero_output, addrs, fds = _is_db_omem_over_threshold(res)
             check_result["total_omem"] = total_omem
             if result:

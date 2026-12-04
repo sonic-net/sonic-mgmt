@@ -239,8 +239,10 @@ def cli_checks(metadata, processes, controls, prefix, preflight, namespace=''):
         client.execute_command('SELECT', database['id'])
         value = process['value'].encode()
         transport = ['-s'] if process['protected'] else []
-        args = ['sonic-db-cli'] + ns_args + transport + [name]
-        result = execute(args + ['SET', prefix + ':cli', value.decode(), 'EX', '300'])
+        cli = ['sonic-db-cli'] + ns_args + transport
+        args = cli + [name]
+        writer = cli + (['--authenticate'] if process['protected'] else []) + [name]
+        result = execute(writer + ['SET', prefix + ':cli', value.decode(), 'EX', '300'])
         require(result[0] == 0 and client.get(prefix + ':cli') == value, 'Admin sonic-db-cli write failed: ' + name)
         result = execute(['sonic-db-cli'] + ns_args + transport + ['-j', name, 'HGETALL', prefix + ':hash'])
         require(result[0] == 0 and json.loads(result[1]) == {'field': value.decode()},
@@ -314,6 +316,8 @@ def main(preflight, allow_tcp_exceptions=False):
         exceptions = protection_scope(local, selected, allow_tcp_exceptions=allow_tcp_exceptions, intent=intent)
     secret = SECRET.read_bytes() if selected else None
     from swsscommon import swsscommon
+    if selected and any(maps):
+        swsscommon.SonicDBConfig.initializeGlobalConfig()
     prefix = '__sonic_redis_access_test__:' + uuid.uuid4().hex
     processes, controls = {}, {}
     seeded = 0
@@ -334,12 +338,19 @@ def main(preflight, allow_tcp_exceptions=False):
                                    protected=policy is not None, host=instance['hostname'], port=instance['port'],
                                    namespace=instance['namespace'], container=instance['container'],
                                    value=value.decode())
+            if policy:
+                namespace = instance['namespace']
+                instance_name = name.rsplit('/', 1)[-1]
+                db_name = next(db for db, entry in maps[namespace]['DATABASES'].items()
+                               if entry['instance'] == instance_name)
+                # Reuse an explicit writer context when selecting unnamed DB IDs.
+                writer = swsscommon.DBConnector(db_name, 1000, False, namespace, True)
             for database in range(count):
                 client.execute_command('SELECT', database)
                 client.set(prefix, value, ex=300)
                 client.hset(prefix + ':hash', 'field', value)
                 client.expire(prefix + ':hash', 300)
-                native = (swsscommon.DBConnector(database, socket, 1000) if policy else
+                native = (swsscommon.DBConnector(database, writer) if policy else
                           swsscommon.DBConnector(database, instance['hostname'], instance['port'], 1000))
                 require(native.set(prefix, value.decode()), 'Admin native write failed')
                 client.expire(prefix, 300)
