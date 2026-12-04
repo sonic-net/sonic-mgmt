@@ -64,3 +64,22 @@ def test_raises_once():
         watch.feed("Cannot connect: line [14] is busy\r\n")
     # The connection reads on while it closes; the watch does not raise again.
     watch.feed("Cannot connect: line [14] is busy\r\n")
+
+
+@pytest.mark.parametrize("notice", [
+    "Successful connection to line [14]\r\nPress ^A ^X to disconnect\r\n",
+    "You are now master for the port\r\n",
+])
+def test_line_connected_notice_is_noted(notice):
+    watch = LineWatch()
+    watch.feed(BANNER)
+    assert not watch.line_connected
+    watch.feed(notice)
+    assert watch.line_connected
+
+
+def test_line_connected_notice_split_across_reads():
+    watch = LineWatch()
+    watch.feed("Successful connection to li")
+    watch.feed("ne [14]\r\n")
+    assert watch.line_connected

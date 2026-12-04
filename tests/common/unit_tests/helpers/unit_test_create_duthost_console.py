@@ -3,7 +3,7 @@
 The DUT's console line is on a Cisco IOS console server. While someone else holds the line, the
 server refuses the login with "Requested line is busy!", which netmiko reports as an authentication
 error ending with that reason. Only netmiko's connect and the clear are faked; ConsoleHost and the
-console connection classes are real.
+console connection classes are real. An attach (attach_only) goes through the same steps.
 
 Follows the repo unit-test convention (unit_test_*.py, run with --noconftest).
 """
@@ -27,7 +27,11 @@ from tests.common.helpers import dut_utils  # noqa: E402
 PARAMS = dict(console_type="console_ssh", console_host="cs", console_port="27", sonic_username="admin",
               sonic_password=["pw"], console_username="u", console_password=["p"], console_device=None,
               console_direct_ssh_port=None)
-GRAPH = {"device_console_link": {"dut": {"ConsolePort": {"menu_type": "cisco_config"}}}}
+GRAPH = {
+    "device_console_info": {"dut": {"ManagementIp": "cs/24", "AuthType": ""}},
+    "device_console_link": {"dut": {"ConsolePort": {"peerport": "27", "type": "ssh", "proxy": "u", "peerdevice": None,
+                                                    "direct_ssh_port": None, "menu_type": "cisco_config"}}},
+}
 CREDS = {"console_enable_passwd": {"console_ssh": "en"}}
 BUSY = ("Authentication to device failed.\n\nCommon causes of this problem are:\n"
         "1. Invalid username and password\n2. Incorrect SSH-key file\n3. Connecting to the wrong device\n\n"
@@ -41,10 +45,14 @@ class _Line(object):
         self.held = held
         self.freed_by_clear = freed_by_clear
         self.logins = 0
+        self.attaches = 0
         self.clears = []
 
-    def login(self):
-        self.logins += 1
+    def login(self, attach_only):
+        if attach_only:
+            self.attaches += 1
+        else:
+            self.logins += 1
         if self.held:
             raise NetMikoAuthenticationException(BUSY)
 
@@ -54,9 +62,9 @@ class _Line(object):
             self.held = False
 
 
-def _connect(line, **kwargs):
+def _connect(line, creds=CREDS, localhost=None, console_params=PARAMS, **kwargs):
     def netmiko_connect(conn, **conn_kwargs):
-        line.login()
+        line.login(conn.attach_only)
 
     duthost = mock.Mock(hostname="dut")
     # dut_utils' logger is mocked: the repo's log format needs a field only its conftest adds.
@@ -64,7 +72,8 @@ def _connect(line, **kwargs):
             mock.patch.object(dut_utils, "duthost_clear_console_port", side_effect=line.clear), \
             mock.patch.object(dut_utils, "logger"), \
             mock.patch.object(dut_utils.time, "sleep"):
-        return dut_utils.create_duthost_console(duthost, None, GRAPH, CREDS, console_params=PARAMS, **kwargs)
+        return dut_utils.create_duthost_console(duthost, localhost, GRAPH, creds, console_params=console_params,
+                                                **kwargs)
 
 
 def test_busy_line_is_cleared_then_logged_in():
@@ -96,3 +105,23 @@ def test_free_line_is_not_cleared():
     assert isinstance(_connect(line), SSHConsoleConn)
     assert line.logins == 1
     assert line.clears == []
+
+
+def test_busy_line_is_cleared_then_attached_to():
+    line = _Line(held=True)
+    assert isinstance(_connect(line, attach_only=True), SSHConsoleConn)
+    assert (line.attaches, line.logins) == (2, 0)
+    assert len(line.clears) == 1
+
+
+def test_attach_reads_the_console_logins_from_the_host_variables():
+    # No creds and no console_params: an attach needs no DUT login, so creds_on_dut() is not needed.
+    localhost = mock.Mock()
+    localhost.host.options = {"variable_manager": mock.Mock(_hostvars={"dut": {
+        "console_login": {"console_ssh": {"user": "u", "passwd": ["p"], "enable_passwd": "en"}}}})}
+    line = _Line(held=True)
+    console = _connect(line, creds=None, localhost=localhost, console_params=None, attach_only=True, attempts=1)
+    assert isinstance(console, SSHConsoleConn)
+    assert line.attaches == 2
+    assert line.clears == [dict(menu_type=CONSOLE_SSH_CISCO_CONFIG, console_host="cs", console_port="27",
+                                console_username="u", console_password=["p"], enable_password="en")]

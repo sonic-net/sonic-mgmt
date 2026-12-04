@@ -712,8 +712,38 @@ def create_linecard_console(supervisor, linecard_duthost, inv_files, creds):
         pytest.skip(f"Linecard console not supported: {str(e)}")
 
 
-def get_duthost_console_params(duthost, localhost, conn_graph_facts, creds):
-    """ConsoleHost() keyword arguments for the DUT's console line, from the inventory and creds."""
+def get_dut_host_vars(localhost, dut_hostname):
+    """The DUT's host variables, as the inventory gives them."""
+    # ansible-core >= 2.21: variable_manager._hostvars is None outside of a play run (it stays
+    # None in the pytest-ansible adhoc context). Fall back to the public get_vars() API, which
+    # resolves inventory + group + host vars for the target host.
+    _vm = localhost.host.options['variable_manager']
+    if _vm._hostvars is not None:
+        return _vm._hostvars[dut_hostname]
+    _host_obj = localhost.host.options['inventory_manager'].get_host(dut_hostname)
+    return _vm.get_vars(host=_host_obj) if _host_obj is not None else {}
+
+
+def get_console_creds(localhost, dut_hostname):
+    """
+    The console logins of the DUT, from its host variables, in the form creds_on_dut() gives
+    them. For an attach, which does not log in to the DUT: creds_on_dut() renders every host
+    variable, which takes about 15 seconds.
+    """
+    host_vars = get_dut_host_vars(localhost, dut_hostname)
+    console_login = host_vars.get("console_login", {})
+    return {
+        "console_login_options": host_vars.get("console_login_options", {}),
+        "console_password": {k: v["passwd"] for k, v in console_login.items()},
+        "console_enable_passwd": {k: v["enable_passwd"] for k, v in console_login.items() if "enable_passwd" in v},
+    }
+
+
+def get_duthost_console_params(duthost, localhost, conn_graph_facts, creds, attach_only=False):
+    """
+    ConsoleHost() keyword arguments for the DUT's console line, from the inventory and creds.
+    With attach_only, for an attach, which does not log in to the DUT: no DUT login details.
+    """
     dut_hostname = duthost.hostname
     console_host = conn_graph_facts['device_console_info'][dut_hostname]['ManagementIp']
     if "/" in console_host:
@@ -728,44 +758,39 @@ def get_duthost_console_params(duthost, localhost, conn_graph_facts, creds):
     console_type = f"console_{console_type}"
     update_console_creds(creds, console_auth_type)
 
-    # console password and sonic_password are lists, which may contain more than one password
-    # ansible-core >= 2.21: variable_manager._hostvars is None outside of a play run (it stays
-    # None in the pytest-ansible adhoc context). Fall back to the public get_vars() API, which
-    # resolves inventory + group + host vars for the target host.
-    _vm = localhost.host.options['variable_manager']
-    if _vm._hostvars is not None:
-        _host_vars = _vm._hostvars[dut_hostname]
-    else:
-        _host_obj = localhost.host.options['inventory_manager'].get_host(dut_hostname)
-        _host_vars = _vm.get_vars(host=_host_obj) if _host_obj is not None else {}
-    sonicadmin_alt_password = _host_vars.get("ansible_altpassword")
-    sonic_password = [creds['sonicadmin_password'], sonicadmin_alt_password]
+    sonic_username = None
+    sonic_password = None
+    if not attach_only:
+        sonic_username = creds["sonicadmin_user"]
+        # console password and sonic_password are lists, which may contain more than one password
+        sonicadmin_alt_password = get_dut_host_vars(localhost, dut_hostname).get("ansible_altpassword")
+        sonic_password = [creds['sonicadmin_password'], sonicadmin_alt_password]
 
-    if console_type in creds["console_password"]:
-        sonic_password.extend(creds["console_password"][console_type])
+        if console_type in creds["console_password"]:
+            sonic_password.extend(creds["console_password"][console_type])
 
-    # Move the DUT's actual current password to the front so the console login succeeds on the first attempt.
-    try:
-        current_passwd = get_dut_current_passwd(
-            duthost.mgmt_ip,
-            duthost.mgmt_ipv6,
-            creds["sonicadmin_user"],
-            [p for p in sonic_password if p],
-        )
-        if current_passwd and current_passwd in sonic_password:
-            sonic_password.remove(current_passwd)
-        if current_passwd:
-            sonic_password.insert(0, current_passwd)
-    except Exception as e:
-        logger.warning(
-            f"Could not resolve current DUT console password, using default "
-            f"order: {e}")
+        # Move the DUT's actual current password to the front so the console login succeeds on the first attempt.
+        try:
+            current_passwd = get_dut_current_passwd(
+                duthost.mgmt_ip,
+                duthost.mgmt_ipv6,
+                sonic_username,
+                [p for p in sonic_password if p],
+            )
+            if current_passwd and current_passwd in sonic_password:
+                sonic_password.remove(current_passwd)
+            if current_passwd:
+                sonic_password.insert(0, current_passwd)
+        except Exception as e:
+            logger.warning(
+                f"Could not resolve current DUT console password, using default "
+                f"order: {e}")
 
     return dict(
         console_type=console_type,
         console_host=console_host,
         console_port=console_port,
-        sonic_username=creds["sonicadmin_user"],
+        sonic_username=sonic_username,
         sonic_password=sonic_password,
         console_username=console_username,
         console_password=creds["console_password"][console_type],
@@ -794,18 +819,24 @@ def get_duthost_console_clear_params(duthost, conn_graph_facts, creds, console_p
 
 
 def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_event=None,  # noqa: F811
-                           attempts=3, clear_port=True, console_params=None):
+                           attempts=3, clear_port=True, console_params=None, attach_only=False):
     """
-    Log in to the DUT console, up to attempts tries. console_params is what
-    get_duthost_console_params() returns; pass it to skip working it out again.
+    Log in to the DUT console, up to attempts tries. With attach_only, attach to the DUT console
+    line instead, without logging in to the DUT or writing to the line, e.g. to read what the DUT
+    prints during a reboot; creds may then be None, and the console logins are read from the
+    DUT's host variables. console_params is what get_duthost_console_params() returns; pass it to
+    skip working it out again.
     """
+    if attach_only and creds is None:
+        creds = get_console_creds(localhost, duthost.hostname)
     if console_params is None:
-        console_params = get_duthost_console_params(duthost, localhost, conn_graph_facts, creds)
+        console_params = get_duthost_console_params(duthost, localhost, conn_graph_facts, creds,
+                                                    attach_only=attach_only)
 
     # Set up console host
     for attempt in range(1, attempts + 1):
         try:
-            return ConsoleHost(cancel_event=cancel_event, **console_params)
+            return ConsoleHost(cancel_event=cancel_event, attach_only=attach_only, **console_params)
         except Exception as e:
             # A busy line: clear the console port, then redo this try and the ones left, without clearing again
             if clear_port and isinstance(e, PortInUseException):
@@ -817,7 +848,8 @@ def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_e
                     logger.warning(f"Issue trying to clear console port: {clear_error}")
                 return create_duthost_console(duthost, localhost, conn_graph_facts, creds,
                                               cancel_event=cancel_event, attempts=attempts - attempt + 1,
-                                              clear_port=False, console_params=console_params)
+                                              clear_port=False, console_params=console_params,
+                                              attach_only=attach_only)
             logger.warning(f"Attempt {attempt}/{attempts} failed: {e}")
             # Back off so rapid retries do not trip the DUT serial-getty start limit.
             if attempt < attempts:

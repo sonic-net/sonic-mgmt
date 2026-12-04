@@ -106,7 +106,7 @@ def get_ssh_info(sonichost):
     return sonic_username, sonic_password, sonic_ip
 
 
-def duthost_console(sonichost, conn_graph_facts):
+def duthost_console(sonichost, conn_graph_facts, attach_only=False):
     console_host, console_port, console_type, auth_type = get_console_info(sonichost, conn_graph_facts)
     console_type = "console_" + console_type
     if "/" in console_host:
@@ -124,7 +124,8 @@ def duthost_console(sonichost, conn_graph_facts):
                        sonic_username=creds['sonicadmin_user'],
                        sonic_password=[creds['sonicadmin_password'], sonicadmin_alt_password],
                        console_username=creds['console_user'][console_type],
-                       console_password=creds['console_password'][console_type])
+                       console_password=creds['console_password'][console_type],
+                       attach_only=attach_only)
 
     return host
 

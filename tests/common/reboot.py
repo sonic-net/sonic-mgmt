@@ -821,10 +821,9 @@ def check_determine_reboot_cause_service(dut):
             Current sub-state: {sub_state}"
 
 
-def try_create_dut_console(duthost, localhost, conn_graph_facts, creds, cancel_event=None):
+def try_create_dut_console(duthost, localhost, conn_graph_facts, creds, **kwargs):
     try:
-        dut_console = create_duthost_console(duthost, localhost, conn_graph_facts, creds,
-                                             cancel_event=cancel_event)
+        dut_console = create_duthost_console(duthost, localhost, conn_graph_facts, creds, **kwargs)
     except Exception as err:
         logger.warning(f"Fail to create dut console. Please check console config or if console works or not. {err}")
         return None
@@ -834,7 +833,12 @@ def try_create_dut_console(duthost, localhost, conn_graph_facts, creds, cancel_e
 
 def collect_console_log(duthost, localhost, cancel_event=None):
     """
-    Collect console log during reboot.
+    Attach to the DUT console line before a reboot.
+
+    The attached console does not log in to the DUT and does not write to the line, so it
+    cannot stop a bootloader's autoboot. It reads the console logins from the DUT's host
+    variables instead of creds_on_dut(), which takes about 15 seconds, and gets one try, so it
+    does not keep connecting into the boot.
 
     This function blocks until console connection is established or fails.
     The caller should use pool.apply_async().get(timeout=X) to wait for the result.
@@ -849,10 +853,9 @@ def collect_console_log(duthost, localhost, cancel_event=None):
     Returns:
         ConsoleHost object if successful, None otherwise
     """
-    creds = creds_on_dut(duthost)
     conn_graph_facts = get_graph_facts(duthost, localhost, [duthost.hostname])
-    dut_console = try_create_dut_console(duthost, localhost, conn_graph_facts, creds,
-                                         cancel_event=cancel_event)
+    dut_console = try_create_dut_console(duthost, localhost, conn_graph_facts, None,
+                                         cancel_event=cancel_event, attach_only=True, attempts=1)
     if dut_console:
         logger.info("Console connection established successfully")
     else:
