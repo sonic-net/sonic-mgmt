@@ -7,7 +7,7 @@
 ###############################################################################
 - name: Set base facts and container paths
   set_fact:
-    node_cfg: "{{ configuration[inventory_hostname] }}"
+    node_cfg: "{{ configuration[hostname] }}"
     container_name: "crpd_{{ hostvars[inventory_hostname].vm_set_name }}_{{ inventory_hostname }}"
 
 - name: Identify LACP member interfaces
