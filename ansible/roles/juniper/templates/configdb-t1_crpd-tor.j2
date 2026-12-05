@@ -97,7 +97,7 @@ protocols {
             neighbor {{ peer_ip }} {
                 peer-as {{ peer_asn }};
                 description "Peer {{ peer_ip }}";
-                
+
                 {% if ':' in peer_ip %}
                 local-ipv4-address {{ host_config['interfaces'][target_intf]['ipv4'] | ipaddr('address') }};
                 local-address {{ host_config['interfaces'][target_intf]['ipv6'] | ipaddr('address') }};

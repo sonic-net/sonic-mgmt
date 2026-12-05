@@ -178,7 +178,7 @@ configuration:
         - 10.0.0.60
         - FC00::79
     bond_iface: bond2
-    chassis_id_value: 00:11:22:33:44:22 
+    chassis_id_value: 00:11:22:33:44:22
     interfaces:
       Loopback0:
         ipv4: 100.1.0.31/32
