@@ -34,8 +34,11 @@ host, the test infrastructure sitting on the BMC's management subnet. That
 keeps the rack manager outside the BMC (neither in the redfish container nor
 on the BMC host) while remaining reachable from a BMC that has no route to
 the test runner. Reachability is confirmed with a probe POST issued from
-inside the redfish container, the exact network path bmcweb uses.
+inside the redfish container, the exact network path bmcweb uses. The PTF is
+addressed by whichever of its management addresses (IPv4 or IPv6) that probe
+reaches, so the tests also run on a BMC with IPv6-only management.
 """
+import ipaddress
 import json
 import logging
 import os
@@ -214,6 +217,26 @@ def _reachable_from_redfish_container(bmc_duthost, url):
         module_ignore_errors=True,
     )
     return res["rc"] == 0 and res["stdout"].strip() == "204"
+
+
+def _receiver_base_urls(bmc_duthost, ptfhost):
+    """Base URLs of the receiver on the PTF, one per PTF management address.
+
+    The address family the BMC management network uses comes first: IPv6 when
+    the BMC management is IPv6-only, IPv4 otherwise.
+    """
+    addresses = []
+    for address in (ptfhost.mgmt_ip, ptfhost.mgmt_ipv6):
+        if address and address not in addresses:
+            addresses.append(address)
+    facts = bmc_duthost.dut_basic_facts()["ansible_facts"]["dut_basic_facts"]
+    ipv6_first = bool(facts.get("is_mgmt_ipv6_only", False))
+    addresses.sort(key=lambda address: (ipaddress.ip_address(address).version == 6) != ipv6_first)
+    return [
+        "http://{}:{}".format(
+            "[{}]".format(address) if ipaddress.ip_address(address).version == 6 else address, RECEIVER_PORT)
+        for address in addresses
+    ]
 
 
 def _subscription_ids(redfish_client):
@@ -506,23 +529,31 @@ class RmcReceiver:
 def rmc_receiver(bmc_duthost, ptfhost, redfish_feature_enabled):
     """Start the rack manager's webhook endpoint on the PTF host.
 
-    The standalone listener runs on the PTF and is addressed by the PTF's
-    management IP. Reachability is confirmed with a POST issued from inside
-    the redfish container, i.e. the exact network path bmcweb will use for
-    deliveries.
+    The standalone listener runs on the PTF and accepts IPv4 and IPv6. It is
+    addressed by the first PTF management address that a POST issued from
+    inside the redfish container reaches, i.e. over the exact network path
+    bmcweb will use for deliveries.
     """
     pyrequire(ptfhost is not None, "This topology has no PTF host to run the rack manager's webhook endpoint on")
-    base_url = "http://{}:{}".format(ptfhost.mgmt_ip, RECEIVER_PORT)
+    candidates = _receiver_base_urls(bmc_duthost, ptfhost)
 
     ptfhost.copy(src=RECEIVER_SCRIPT, dest=PTF_RECEIVER_SCRIPT)
     ptfhost.shell("{}; rm -f {}".format(PTF_RECEIVER_PKILL, PTF_RECEIVER_OUTPUT))
     ptfhost.shell(
         "nohup python3 {} --port {} --output {} </dev/null >{} 2>&1 &".format(
             PTF_RECEIVER_SCRIPT, RECEIVER_PORT, PTF_RECEIVER_OUTPUT, PTF_RECEIVER_LOG))
+    base_url = None
+    for candidate in candidates:
+        # The first probe also waits for the listener to come up.
+        timeout = 20 if candidate == candidates[0] else 6
+        if wait_until(timeout, 2, 0, _reachable_from_redfish_container, bmc_duthost, candidate + "/probe"):
+            base_url = candidate
+            break
     pyrequire(
-        wait_until(20, 2, 0, _reachable_from_redfish_container, bmc_duthost, base_url + "/probe"),
+        base_url is not None,
         "redfish container cannot reach the RMC receiver on the PTF at {}; receiver log: {}".format(
-            base_url, ptfhost.shell("cat {}".format(PTF_RECEIVER_LOG), module_ignore_errors=True)["stdout"])
+            " or ".join(candidates),
+            ptfhost.shell("cat {}".format(PTF_RECEIVER_LOG), module_ignore_errors=True)["stdout"])
     )
     logger.info("RMC receiver running on PTF %s at %s", ptfhost.hostname, base_url)
 
