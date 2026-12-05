@@ -104,18 +104,18 @@ protocols {
             neighbor {{ peer_ip }} {
                 peer-as {{ peer_asn }};
                 description "Peer {{ peer_ip }}";
-                
+
                 {# Handle IPv6 specific requirements #}
                 {% if ':' in peer_ip %}
                 local-ipv4-address {{ host_config['interfaces'][target_intf].get('ipv4', '127.0.0.1/32') | ipaddr('address') }};
                 local-address {{ host_config['interfaces'][target_intf].get('ipv6', '::1/128') | ipaddr('address') }};
-                
+
                 family inet6 {
                     unicast;
                 }
                 {% else %}
                 local-address {{ host_config['interfaces'][target_intf].get('ipv4', '127.0.0.1/32') | ipaddr('address') }};
-                
+
                 family inet {
                     unicast;
                 }

@@ -13,13 +13,19 @@
       - net_admin
     privileged: yes
 
+# cRPD uses the Linux interfaces of the container as they are, so the front
+# panel interfaces are named after the Ethernet interfaces of the neighbor
+# configuration in the topology, one per front panel link.
 - name: Create network for crpd container crpd_{{ vm_set_name }}_{{ item }}
   become: yes
-  crpd_network:
+  csonic_network:
     name: net_{{ vm_set_name }}_{{ item }}
     vm_name: "{{ item }}"
     fp_mtu: "{{ fp_mtu_size }}"
     max_fp_num: "{{ max_fp_num }}"
     mgmt_bridge: "{{ mgmt_bridge }}"
     vm_offset: "{{ topology.VMs[vm_inv_to_topo[item]].vm_offset }}"
-    sonic_naming: true
+    num_fp_links: "{{ topology.VMs[vm_inv_to_topo[item]].vlans | length }}"
+    fp_int_names: "{{ configuration[vm_inv_to_topo[item]].interfaces.keys() | select('match', '^Ethernet') | list }}"
+    bp_int_name: eth_bp
+    sonic_naming: false

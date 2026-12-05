@@ -16,11 +16,5 @@
     fp_mtu:       "{{ fp_mtu_size }}"
     max_fp_num:   "{{ max_fp_num }}"
 
-- name: Add OVS flow rules for VM bridges
-  become: yes
-  command: "ovs-ofctl add-flow br-{{ item }}-{{ topology.VMs[vm_inv_to_topo[item]].vm_offset }} action=normal"
-  with_items: "{{ VM_targets }}"
-  failed_when: false
-
 - include_tasks: add_crpd.yml
   with_items: "{{ VM_targets }}"

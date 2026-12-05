@@ -1,45 +1,23 @@
-# ansible/roles/sonic/tasks/crpd_config.yml
-
-- name: Get netbase container info
-  docker_container_info:
-    name: net_{{ vm_set_name }}_{{ inventory_hostname }}
-  register: ctninfo
-  delegate_to: "{{ VM_host[0] }}"
-  become: yes
-
-- debug:
-    msg: "{{ ctninfo.container.State.Pid }}"
-
-- name: Get front panel port in netbase container
-  shell: nsenter -t {{ ctninfo.container.State.Pid }} -n ip link show | grep -E eth[0-9]+ | wc -l
-  register: fp_num
-  delegate_to: "{{ VM_host[0] }}"
-  become: yes
-
-- debug:
-    msg: "{{ fp_num }}"
-
-- name: Set EOS backplane port name
-  set_fact:
-    bp_ifname: "Ethernet{{ fp_num.stdout|int - 1 }}"
-
+# ansible/roles/juniper/tasks/crpd_config.yml
 
 - name: Set variables for the current host
   set_fact:
     host_config: "{{ configuration[hostname] }}"
 
-- name: Generate password hash
+# The salt is seeded from the host name, so the hash and with it the rendered
+# configuration stay the same from one run to the next.
+- name: Generate Junos root password hash
   set_fact:
-    junos_root_hash: "{{ ansible_password | password_hash('sha512') }}"
+    junos_root_hash: "{{ ansible_password | password_hash('sha512', 65534 | random(seed=inventory_hostname) | string) }}"
 
-- name: create directory for sonic config
+- name: Create directory for the cRPD configuration
   become: yes
   file:
-    path: "/data/crpd/crpd_{{ vm_set_name }}_{{ inventory_hostname }}/sonic"
+    path: "/data/crpd/crpd_{{ vm_set_name }}_{{ inventory_hostname }}"
     state: directory
   delegate_to: "{{ VM_host[0] }}"
 
-- name: create config db
+- name: Render the Junos configuration
   become: yes
   vars:
     _configdb_role: "{{ 'spine' if props.swrole == 'core' else props.swrole }}"
@@ -54,5 +32,5 @@
       }) | basename }}
   template:
     src: "{{ _configdb_template }}"
-    dest: "/data/crpd/crpd_{{ vm_set_name }}_{{ inventory_hostname }}/sonic/config_db.j2"
+    dest: "/data/crpd/crpd_{{ vm_set_name }}_{{ inventory_hostname }}/junos.conf"
   delegate_to: "{{ VM_host[0] }}"
