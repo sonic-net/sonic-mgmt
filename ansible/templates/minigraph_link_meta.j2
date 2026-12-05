@@ -8,6 +8,13 @@
       device_conn[inventory_hostname].values() | selectattr('autoneg', 'defined') | selectattr('autoneg', 'in', ['on', 'off']) | list | length > 0 -%}
     {% set ns.link_metadata_defined = True %}
 {%- endif -%}
+
+{#- A link with fec_disable set emits <a:LinkMetadata> below, so the <Link xmlns:a=...> wrapper must be opened for it too.
+    Otherwise the minigraph is malformed ("Namespace prefix a on LinkMetadata is not defined"). -#}
+{%- if device_conn is defined and inventory_hostname in device_conn and
+      device_conn[inventory_hostname].values() | selectattr('fec_disable', 'defined') | selectattr('fec_disable') | list | length > 0 -%}
+    {% set ns.link_metadata_defined = True %}
+{%- endif -%}
 {% if ns.link_metadata_defined %}
 
   <LinkMetadataDeclaration>
