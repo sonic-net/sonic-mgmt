@@ -517,11 +517,11 @@ neighbor {dut_ip} {{
     return tmp, "/etc/exabgp/all_vnets.conf"
 
 
-def apply_single_exabgp(ptfhost, vnet_count, subifs_per_vnet, dut_asn, ptf_asn):
+def apply_single_exabgp(ptfhost, vnet_count, subifs_per_vnet, dut_asn, ptf_asn, wait_time):
     tmp, cfg_path = generate_single_exabgp_config(vnet_count, subifs_per_vnet, dut_asn, ptf_asn)
     ptfhost.copy(src=tmp, dest=cfg_path)
     ptfhost.shell("nohup exabgp {} > /var/log/exabgp_all_vnets.log 2>&1 &".format(cfg_path))
-    time.sleep(120)
+    time.sleep(wait_time)
     exabgp_batch_announce_routes(ptfhost, vnet_count, subifs_per_vnet)
 
 
@@ -595,7 +595,7 @@ def vnet_bgp_setup(duthosts, rand_one_dut_hostname, ptfhost, tbinfo, vnet_count,
         time.sleep(wait_time)
 
         apply_config_to_dut(duthost, bgp_config, "bgp")
-        apply_single_exabgp(ptfhost, vnet_count, subif_per_vnet, dut_asn, peer_asn)
+        apply_single_exabgp(ptfhost, vnet_count, subif_per_vnet, dut_asn, peer_asn, wait_time)
 
     except Exception as exc:
         logger.error("vnet_bgp_setup failed: %s", str(exc))
