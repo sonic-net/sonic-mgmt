@@ -1,3 +1,13 @@
+- name: Build VM name to topo VM name mapping
+  set_fact:
+    vm_inv_to_topo: >-
+      {{ vm_inv_to_topo | default({}) | combine({
+           VM_hosts[VM_hosts.index(VM_base) + topo_vm.value.vm_offset]: topo_vm.key
+         }) }}
+  loop: "{{ topology.VMs | dict2items }}"
+  loop_control:
+    loop_var: topo_vm
+
 - name: Create VMs network
   become: yes
   vm_topology:
@@ -5,12 +15,6 @@
     vm_names:     "{{ VM_hosts }}"
     fp_mtu:       "{{ fp_mtu_size }}"
     max_fp_num:   "{{ max_fp_num }}"
-
-- name: Add OVS flow rules for VM bridges
-  become: yes
-  command: "ovs-ofctl add-flow br-{{ item }}-{{ topology.VMs[item].vm_offset }} action=normal"
-  with_items: "{{ VM_targets }}"
-  failed_when: false
 
 - include_tasks: add_crpd.yml
   with_items: "{{ VM_targets }}"

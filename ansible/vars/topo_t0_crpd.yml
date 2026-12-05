@@ -34,19 +34,19 @@ topology:
     - 26
     - 27
   VMs:
-    VM0100:
+    CRPD0100:
       vlans:
         - 28
       vm_offset: 0
-    VM0101:
+    CRPD0101:
       vlans:
         - 29
       vm_offset: 1
-    VM0102:
+    CRPD0102:
       vlans:
         - 30
       vm_offset: 2
-    VM0103:
+    CRPD0103:
       vlans:
         - 31
       vm_offset: 3
@@ -120,7 +120,7 @@ configuration_properties:
     failure_rate: 0
 
 configuration:
-  VM0100:
+  CRPD0100:
     properties:
     - common
     bgp:
@@ -144,7 +144,7 @@ configuration:
       ipv4: 10.10.246.29/24
       ipv6: fc0a::1d/64
 
-  VM0101:
+  CRPD0101:
     properties:
     - common
     bgp:
@@ -168,7 +168,7 @@ configuration:
       ipv4: 10.10.246.30/24
       ipv6: fc0a::1e/64
 
-  VM0102:
+  CRPD0102:
     properties:
     - common
     bgp:
@@ -178,7 +178,7 @@ configuration:
         - 10.0.0.60
         - FC00::79
     bond_iface: bond2
-    chassis_id_value: 00:11:22:33:44:22 
+    chassis_id_value: 00:11:22:33:44:22
     interfaces:
       Loopback0:
         ipv4: 100.1.0.31/32
@@ -192,7 +192,7 @@ configuration:
       ipv4: 10.10.246.31/24
       ipv6: fc0a::1f/64
 
-  VM0103:
+  CRPD0103:
     properties:
     - common
     bgp:
