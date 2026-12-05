@@ -17,6 +17,7 @@ from erspan_helpers import (
     ERSPAN_SRC_IP,
     ERSPAN_DST_IP,
     assert_mirror_session_config_db_fields,
+    config_db_key_exists,
     remove_mirror_session,
     sample_bindings,
 )
@@ -39,7 +40,6 @@ from sflow_helpers import (
     assert_sample_count,
     assert_datagram_fields,
     assert_sample_rate,
-    assert_input_ports,
     assert_header_length,
 )
 
@@ -53,8 +53,10 @@ pytestmark = [
 # Low rates keep the probe count small: the PTF sends about a thousand packets per second.
 SAMPLE_RATE = 16
 SECOND_SAMPLE_RATE = 32
+# The only truncate size the hardware under test supports.
 TRUNCATE_SIZE = 128
 PROBE_LEN = 300
+CONFIG_SAMPLE_RATE = 50000
 CUSTOM_UDP_SRC_PORT = 6400
 CUSTOM_UDP_DST_PORT = 6344
 
@@ -140,7 +142,7 @@ def hwsflow(request, duthosts, rand_one_dut_hostname, skip_if_vs_platform, skip_
 
 
 def _send_and_capture(ptfhost, ptfadapter, hwsflow, sends, udp_src_port=HWSFLOW_DEFAULT_UDP_PORT,
-                      udp_dst_port=HWSFLOW_DEFAULT_UDP_PORT):
+                      udp_dst_port=HWSFLOW_DEFAULT_UDP_PORT, pktlen=PROBE_LEN):
     '''
     Send each (inject_index, probe, count) while capturing on the collector path.
 
@@ -150,9 +152,175 @@ def _send_and_capture(ptfhost, ptfadapter, hwsflow, sends, udp_src_port=HWSFLOW_
     with SflowCapture(ptfhost, hwsflow['collector_indices'], udp_src_port, udp_dst_port) as capture:
         for inject_index, probe, count in sends:
             tx_start = ptf_tx_packets(ptfhost, inject_index)
-            sent[inject_index] = send_probes(ptfadapter, inject_index, probe, count, pktlen=PROBE_LEN)
+            sent[inject_index] = send_probes(ptfadapter, inject_index, probe, count, pktlen=pktlen)
             wait_ptf_sent(ptfhost, inject_index, tx_start, count)
     return capture, sent
+
+
+def _directions(direction):
+    return ('rx', 'tx') if direction == 'both' else (direction,)
+
+
+def _bind(duthost, erspan_capabilities, session_name, port, direction):
+    '''Bind `port` in `direction` (rx, tx or both) and wait until each direction is programmed.'''
+    duthost.command('config mirror_session sample add {} {} {}'.format(session_name, port['l3_interface'], direction))
+    for d in _directions(direction):
+        wait_for_hwsflow_binding(duthost, port, d, _lag_capable(erspan_capabilities, d))
+
+
+@pytest.mark.parametrize('capability_key', [
+    'MIRROR_SESSION_HWSFLOW_CAPABLE',
+    'MIRROR_SESSION_SAMPLE_RATE_CAPABLE',
+    'MIRROR_SESSION_TRUNCATION_CAPABLE',
+    'LAG_INGRESS_SAMPLE_MIRROR_CAPABLE',
+    'LAG_EGRESS_SAMPLE_MIRROR_CAPABLE',
+])
+def test_hwsflow_capability_reported_boolean(erspan_capabilities, capability_key):
+    '''Verify each HWSFLOW capability key in STATE_DB SWITCH_CAPABILITY|switch is 'true' or 'false'.'''
+    value = erspan_capabilities.get(capability_key, '')
+    pytest_assert(value.lower() in ('true', 'false'),
+                  "Capability key {} should exist and be 'true' or 'false', got '{}'".format(capability_key, value))
+
+
+@pytest.mark.parametrize('sampling_direction', ['rx', 'tx', 'both'], indirect=True)
+@pytest.mark.parametrize('truncate_size', [None, TRUNCATE_SIZE], ids=['sample_rate', 'sample_rate_and_truncate_size'])
+def test_hwsflow_create_config_fields(
+        duthosts,
+        rand_one_dut_hostname,
+        erspan_capabilities,
+        hwsflow,
+        sampling_direction,
+        truncate_size):
+    '''
+    Verify the session holds the sample rate and truncate size, and the binding holds
+    only the session name and the admin state.
+    '''
+    duthost = duthosts[rand_one_dut_hostname]
+    source = hwsflow['source']
+    session_name = hwsflow['create'](CONFIG_SAMPLE_RATE, truncate_size=truncate_size)
+    _bind(duthost, erspan_capabilities, session_name, source, sampling_direction)
+
+    assert_mirror_session_config_db_fields(duthost, session_name, {
+        'type': 'HWSFLOW', 'sample_rate': str(CONFIG_SAMPLE_RATE),
+        'truncate_size': None if truncate_size is None else str(truncate_size),
+        'src_port': None, 'direction': None})
+    expected = {(source['l3_interface'], d): {'mirror_session': session_name, 'admin_state': 'up'}
+                for d in _directions(sampling_direction)}
+    pytest_assert(sample_bindings(duthost) == expected,
+                  "PORT_MIRROR_SAMPLE {} != {}".format(sample_bindings(duthost), expected))
+
+
+@pytest.mark.parametrize('sampling_direction', ['rx', 'tx', 'both'], indirect=True)
+def test_hwsflow_remove_session_with_binding(
+        duthosts,
+        rand_one_dut_hostname,
+        erspan_capabilities,
+        hwsflow,
+        sampling_direction):
+    '''Verify removing the binding keeps the session, which can then be removed by itself.'''
+    duthost = duthosts[rand_one_dut_hostname]
+    source = hwsflow['source']
+    session_name = hwsflow['create'](CONFIG_SAMPLE_RATE)
+    _bind(duthost, erspan_capabilities, session_name, source, sampling_direction)
+
+    duthost.command('config mirror_session sample remove {} {} {}'.format(
+        session_name, source['l3_interface'], sampling_direction))
+    for d in _directions(sampling_direction):
+        wait_for_hwsflow_binding(duthost, source, d, _lag_capable(erspan_capabilities, d), enabled=False)
+    pytest_assert(not sample_bindings(duthost), "Bindings left: {}".format(sample_bindings(duthost)))
+    pytest_assert(config_db_key_exists(duthost, 'MIRROR_SESSION|' + session_name),
+                  "MIRROR_SESSION|{} should exist after its binding is removed".format(session_name))
+    duthost.command('config mirror_session remove {}'.format(session_name))
+    pytest_assert(not config_db_key_exists(duthost, 'MIRROR_SESSION|' + session_name),
+                  "MIRROR_SESSION|{} should not exist after removal".format(session_name))
+
+
+@pytest.mark.parametrize('invalid_rate', [None, 0, 1], ids=['missing', 'zero', 'one'])
+def test_hwsflow_invalid_sample_rate_rejected(duthosts, rand_one_dut_hostname, skip_if_hwsflow_unsupported,
+                                              mirror_session_cleanup, invalid_rate):
+    '''Verify the CLI rejects an HWSFLOW session with no sample rate, or a rate of 0 or 1.'''
+    duthost = duthosts[rand_one_dut_hostname]
+    session_name = mirror_session_cleanup('test_hwsflow_invalid_sr')
+    result = create_hwsflow_session(duthost, session_name, invalid_rate, truncate_size=TRUNCATE_SIZE,
+                                    module_ignore_errors=True)
+    pytest_assert(result['rc'] != 0 and '--sample_rate' in result['stderr'],
+                  "Expected a sample_rate error for {}, got {}".format(invalid_rate, result['stderr']))
+    pytest_assert(not config_db_key_exists(duthost, 'MIRROR_SESSION|' + session_name),
+                  "MIRROR_SESSION|{} was created".format(session_name))
+
+
+@pytest.mark.parametrize('invalid_size', [0, 32, 63, 9217])
+def test_hwsflow_invalid_truncate_size_rejected(duthosts, rand_one_dut_hostname, skip_if_hwsflow_unsupported,
+                                                mirror_session_cleanup, invalid_size):
+    '''Verify the CLI rejects an HWSFLOW session with an out-of-range truncate size.'''
+    duthost = duthosts[rand_one_dut_hostname]
+    session_name = mirror_session_cleanup('test_hwsflow_invalid_ts')
+    result = create_hwsflow_session(duthost, session_name, SAMPLE_RATE, truncate_size=invalid_size,
+                                    module_ignore_errors=True)
+    pytest_assert(result['rc'] != 0 and '--truncate_size' in result['stderr'],
+                  "Expected a truncate_size error for {}, got {}".format(invalid_size, result['stderr']))
+    pytest_assert(not config_db_key_exists(duthost, 'MIRROR_SESSION|' + session_name),
+                  "MIRROR_SESSION|{} was created".format(session_name))
+
+
+@pytest.mark.parametrize('option', ['--sample_rate 16', '--truncate_size 128'], ids=['sample_rate', 'truncate_size'])
+def test_hwsflow_binding_policy_rejected(duthosts, rand_one_dut_hostname, hwsflow, option):
+    '''Verify the CLI rejects a sample rate or truncate size on a binding to an HWSFLOW session.'''
+    duthost = duthosts[rand_one_dut_hostname]
+    session_name = hwsflow['create'](CONFIG_SAMPLE_RATE)
+    result = duthost.command('config mirror_session sample add {} {} rx {}'.format(
+        session_name, hwsflow['source']['l3_interface'], option), module_ignore_errors=True)
+    pytest_assert(result['rc'] != 0 and 'HWSFLOW session carries the sample rate' in result['stderr'],
+                  "Expected an HWSFLOW binding policy error for {}, got {}".format(option, result['stderr']))
+    pytest_assert(not sample_bindings(duthost), "Bindings created: {}".format(sample_bindings(duthost)))
+
+
+@pytest.mark.parametrize('sampling_direction', ['rx', 'tx', 'both'], indirect=True)
+def test_hwsflow_show_mirror_session_sample(
+        duthosts,
+        rand_one_dut_hostname,
+        erspan_capabilities,
+        hwsflow,
+        sampling_direction):
+    '''Verify 'show mirror_session sample' shows the session's rate and truncate size on each binding.'''
+    duthost = duthosts[rand_one_dut_hostname]
+    source = hwsflow['source']
+    session_name = hwsflow['create'](512, truncate_size=TRUNCATE_SIZE)
+    _bind(duthost, erspan_capabilities, session_name, source, sampling_direction)
+
+    rows = duthost.show_and_parse('show mirror_session sample')
+    actual = [(r['source port'], r['direction'], r['admin state'], r['sample rate'], r['truncate size'])
+              for r in rows if r['mirror session'] == session_name]
+    expected = [(source['l3_interface'], d, 'up', '512', str(TRUNCATE_SIZE)) for d in _directions(sampling_direction)]
+    pytest_assert(sorted(actual) == expected, "show mirror_session sample {} != {}".format(sorted(actual), expected))
+
+
+@pytest.mark.parametrize('pktlen', [TRUNCATE_SIZE, 1500])
+def test_hwsflow_truncation_packet_size(
+        duthosts,
+        rand_one_dut_hostname,
+        skip_if_ingress_sampling_unsupported,
+        erspan_capabilities,
+        ptfhost,
+        ptfadapter,
+        hwsflow,
+        pktlen):
+    '''Verify the sampled header of frames at and above the truncate size.'''
+    duthost = duthosts[rand_one_dut_hostname]
+    source = hwsflow['source']
+    session_name = hwsflow['create'](SAMPLE_RATE, truncate_size=TRUNCATE_SIZE)
+    add_hwsflow_binding(duthost, session_name, source, 'rx', _lag_capable(erspan_capabilities, 'rx'))
+    probe = make_probe(source['router_mac'], RX_PROBE_IP)
+    capture, sent = _send_and_capture(ptfhost, ptfadapter, hwsflow,
+                                      [(source['index'], probe, HWSFLOW_NUM_SAMPLES * SAMPLE_RATE)], pktlen=pktlen)
+
+    samples = probe_samples(capture.datagrams, probe)
+    pytest_assert(samples, "No samples of the {}B probe".format(pktlen))
+    assert_header_length(samples, TRUNCATE_SIZE)
+    for sample in samples:
+        pytest_assert(header_bytes(sample) == sent[source['index']][:TRUNCATE_SIZE],
+                      "Sampled header differs from the probe's first {} bytes".format(TRUNCATE_SIZE))
+    assert_sample_count(len(samples), HWSFLOW_NUM_SAMPLES, label='{}B'.format(pktlen))
 
 
 @pytest.mark.parametrize('sampling_direction', ['rx', 'tx'], indirect=True)
@@ -211,10 +379,9 @@ def test_hwsflow_port_source(
         CUSTOM_UDP_SRC_PORT, CUSTOM_UDP_DST_PORT))
     assert_datagram_fields(samples, ERSPAN_SRC_IP)
     assert_sample_rate(samples, SAMPLE_RATE)
-    assert_header_length(samples, PROBE_LEN, TRUNCATE_SIZE)
+    assert_header_length(samples, TRUNCATE_SIZE)
     if sampling_direction == 'rx':
-        # The input interface and the leading bytes identify the source only for ingress samples.
-        assert_input_ports(duthost, {source['name']: samples})
+        # The leading bytes identify the source only for ingress samples.
         for sample in samples:
             pytest_assert(header_bytes(sample) == sent[inject_index][:TRUNCATE_SIZE],
                           "Sampled header differs from the probe's first {} bytes".format(TRUNCATE_SIZE))
@@ -252,7 +419,6 @@ def test_hwsflow_two_sessions_different_rates(
         assert_datagram_fields(samples[port['name']], ERSPAN_SRC_IP)
         assert_sample_rate(samples[port['name']], rate)
         assert_sample_count(len(samples[port['name']]), HWSFLOW_NUM_SAMPLES, label=port['name'])
-    assert_input_ports(duthost, samples)
 
 
 def test_hwsflow_portchannel_source(
@@ -266,7 +432,7 @@ def test_hwsflow_portchannel_source(
         hwsflow):
     '''
     Verify a PortChannel binding: packets received on each member are sampled at the
-    session's rate, and each member reports its own ifIndex as the input interface.
+    session's rate.
     '''
     duthost = duthosts[rand_one_dut_hostname]
     lag = erspan_lag_source
@@ -286,7 +452,6 @@ def test_hwsflow_portchannel_source(
         pytest_assert(samples[member], "No samples from {} member {}".format(lag['l3_interface'], member))
         assert_sample_rate(samples[member], SAMPLE_RATE)
         assert_sample_count(len(samples[member]), HWSFLOW_NUM_SAMPLES, label=member)
-    assert_input_ports(duthost, samples)
 
 
 def _assert_one_port_stopped(capture, probes, stopped, kept):

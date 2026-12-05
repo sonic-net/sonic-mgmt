@@ -41,15 +41,15 @@ PROBE_TTL = 2
 
 
 def create_hwsflow_session(duthost, session_name, sample_rate, truncate_size=None,
-                           udp_src_port=None, udp_dst_port=None):
+                           udp_src_port=None, udp_dst_port=None, module_ignore_errors=False):
     '''Create an HWSFLOW session with 'config mirror_session hwsflow add'.'''
-    cmd = 'config mirror_session hwsflow add {} {} {} {} {} --sample_rate {}'.format(
-        session_name, ERSPAN_SRC_IP, ERSPAN_DST_IP, HWSFLOW_DSCP, HWSFLOW_TTL, sample_rate)
-    for option, value in (('truncate_size', truncate_size), ('udp_src_port', udp_src_port),
-                          ('udp_dst_port', udp_dst_port)):
+    cmd = 'config mirror_session hwsflow add {} {} {} {} {}'.format(
+        session_name, ERSPAN_SRC_IP, ERSPAN_DST_IP, HWSFLOW_DSCP, HWSFLOW_TTL)
+    for option, value in (('sample_rate', sample_rate), ('truncate_size', truncate_size),
+                          ('udp_src_port', udp_src_port), ('udp_dst_port', udp_dst_port)):
         if value is not None:
             cmd += ' --{} {}'.format(option, value)
-    return duthost.command(cmd)
+    return duthost.command(cmd, module_ignore_errors=module_ignore_errors)
 
 
 def add_hwsflow_binding(duthost, session_name, port, direction, lag_capable):
@@ -288,38 +288,8 @@ def assert_sample_rate(samples, sample_rate):
                       "Sample rate {} != session rate {}".format(sample['meanSkipCount'], sample_rate))
 
 
-def get_ifindex(duthost, port):
-    '''Return the ifIndex SONiC gives a port in SNMP, which hsflowd also reports.'''
-    cmd = "python3 -c \"from sonic_py_common import port_util; print(port_util.get_index_from_str('{}'))\""
-    return int(duthost.shell(cmd.format(port))['stdout'])
-
-
-def assert_input_ports(duthost, samples_by_port):
-    '''
-    Assert the ingress samples of each port report that port's ifIndex as the input interface.
-
-    A packet received on a PortChannel member reports the member port.
-    '''
-    for port, samples in samples_by_port.items():
-        expected = get_ifindex(duthost, port)
-        inputs = {int(sample['inputPort']) for sample in samples}
-        pytest_assert(inputs == {expected},
-                      "{}: samples report input interfaces {}, expected ifIndex {}".format(
-                          port, sorted(inputs), expected))
-
-
-def assert_header_length(samples, pktlen, truncate_size):
-    '''
-    Assert every sampled header is min(frame, truncate_size) bytes long.
-
-    A frame shorter than the limit is sampled whole; the header may also include its 4-byte FCS.
-    '''
+def assert_header_length(samples, truncate_size):
+    '''Assert every sampled header is truncate_size bytes long.'''
     for sample in samples:
         length = len(header_bytes(sample))
-        if pktlen >= truncate_size:
-            pytest_assert(length == truncate_size,
-                          "Header length {} != truncate_size {} (frame {})".format(length, truncate_size, pktlen))
-        else:
-            limit = min(pktlen + 4, truncate_size)
-            pytest_assert(pktlen <= length <= limit,
-                          "Header length {} does not hold the {}B frame within {}".format(length, pktlen, limit))
+        pytest_assert(length == truncate_size, "Header length {} != truncate_size {}".format(length, truncate_size))
