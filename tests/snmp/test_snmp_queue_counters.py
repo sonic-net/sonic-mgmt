@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 CFG_DB_PATH = "/etc/sonic/config_db.json"
 ORIG_CFG_DB = "/etc/sonic/orig_config_db.json"
+# {config_db path: backup path} of every config_db file modified by the test
+CFG_DB_BACKUPS = {}
 UNICAST_CTRS = 4
 MULTICAST_CTRS = 4
 
@@ -251,6 +253,7 @@ def test_snmp_queue_counters(duthosts,
         cmd = "sonic-cfggen -d --print-data > {}".format(ORIG_CFG_DB)
 
     duthost.shell(cmd)
+    CFG_DB_BACKUPS[CFG_DB_PATH] = ORIG_CFG_DB
     data = json.loads(duthost.shell("cat {}".format(ORIG_CFG_DB),
                                     verbose=False)['stdout'])
     buffer_queue_to_del = None
@@ -384,6 +387,8 @@ def teardown(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     yield
-    # Cleanup
-    duthost.copy(src=ORIG_CFG_DB, dest=CFG_DB_PATH, remote_src=True)
+    # Cleanup: restore every per-ASIC config_db file touched by the test, not only the last one
+    for cfg_db_path, orig_cfg_db in (CFG_DB_BACKUPS or {CFG_DB_PATH: ORIG_CFG_DB}).items():
+        duthost.copy(src=orig_cfg_db, dest=cfg_db_path, remote_src=True)
+    CFG_DB_BACKUPS.clear()
     config_reload(duthost, config_source='config_db', safe_reload=True)
