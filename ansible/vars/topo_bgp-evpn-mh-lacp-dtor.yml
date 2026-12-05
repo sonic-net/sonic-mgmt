@@ -1,0 +1,269 @@
+# topo_bgp-evpn-mh-lacp-dtor.yml
+# BGP EVPN multihoming dual-ToR (dT0) topology with a PTF LACP server simulator.
+# Test plan: https://github.com/sonic-net/sonic-mgmt/pull/26752
+#
+# Notes:
+#   - No host_interfaces_active_active / disabled_host_interfaces, so add_topo.yml does not start
+#     nic_simulator. The topology name must not contain "dualtor" so mux_simulator is not started either.
+#   - Each server uses two separate PTF ports, one per DUT. A "0.N,1.N" pair would attach a single PTF
+#     port to both DUTs (mux-style) and cannot be a LAG member.
+#   - ptf_emulated_lacp_hosts describes the hosts emulated inside the PTF container. Each host has a LACP LAG
+#     (lag_backend: teamd or bond) over its two PTF ports in the root netns, plus a macvlan carrying the host
+#     MAC/IP in a separate per-host netns (named after the entry, e.g. ce1).
+#
+# PTF port layout: 0-3 host ports, 4-11 T2 uplinks.
+#   ce1: bond0 = eth0 (DUT0 port 1) + eth1 (DUT1 port 1)
+#   ce2: bond1 = eth2 (DUT0 port 2) + eth3 (DUT1 port 2)
+
+topology:
+  dut_num: 2
+  host_interfaces:
+    - 0.1@0
+    - 1.1@1
+    - 0.2@2
+    - 1.2@3
+  ptf_emulated_lacp_hosts:
+    - name: ce1
+      lag: bond0
+      lag_backend: teamd
+      members: [0, 1]
+      lag_mac: 00:11:22:33:44:a1
+      mac: 00:11:22:33:44:01
+      lacp_rate: fast
+      min_links: 1
+      ip: 192.168.0.2/21
+      gateway: 192.168.0.1
+      portchannel: PortChannel1
+    - name: ce2
+      lag: bond1
+      lag_backend: teamd
+      members: [2, 3]
+      lag_mac: 00:11:22:33:44:a2
+      mac: 00:11:22:33:44:02
+      lacp_rate: fast
+      min_links: 1
+      ip: 192.168.0.3/21
+      gateway: 192.168.0.1
+      portchannel: PortChannel2
+  VMs:
+    ARISTA01T2:
+      vlans:
+        - "0.28@4"
+        - "1.28@5"
+      vm_offset: 0
+    ARISTA02T2:
+      vlans:
+        - "0.29@6"
+        - "1.29@7"
+      vm_offset: 1
+    ARISTA03T2:
+      vlans:
+        - "0.30@8"
+        - "1.30@9"
+      vm_offset: 2
+    ARISTA04T2:
+      vlans:
+        - "0.31@10"
+        - "1.31@11"
+      vm_offset: 3
+  DUT:
+    # Emitted as the minigraph device <SubType> and the DPG <VNI> (L3VNI of the default VRF; the ES system MAC
+    # and the SAG gateway MAC derive from it).
+    device_subtype: L3EvpnMH
+    vni: 50000
+    # DUT-side LAGs: intfs are DUT port indexes (same on both DUTs). The PTF-side bond members
+    # (PTF port indexes spanning both DUTs) are in ptf_emulated_lacp_hosts[].members, never in this block.
+    portchannel_config:
+      PortChannel1:
+        intfs: [1]
+      PortChannel2:
+        intfs: [2]
+    loopback:
+      ipv4:
+        - 10.1.0.32/32
+        - 10.1.0.33/32
+      ipv6:
+        - FC00:1:0:32::/128
+        - FC00:1:0:33::/128
+    loopback1:
+      ipv4:
+        - 10.1.0.34/32
+        - 10.1.0.34/32
+      ipv6:
+        - FC00:1:0:34::/128
+        - FC00:1:0:34::/128
+    loopback2:
+      ipv4:
+        - 10.1.0.36/32
+        - 10.1.0.36/32
+      ipv6:
+        - FC00:1:0:36::/128
+        - FC00:1:0:36::/128
+    loopback3:
+      ipv4:
+        - 10.1.0.38/32
+        - 10.1.0.39/32
+      ipv6:
+        - FC00:1:0:38::/128
+        - FC00:1:0:39::/128
+    vlan_configs:
+      default_vlan_config: one_vlan_a
+      one_vlan_a:
+        Vlan1000:
+          id: 1000
+          intfs: []
+          portchannels: [PortChannel1, PortChannel2]
+          prefix: 192.168.0.1/21
+          prefix_v6: fc02:1000::1/64
+          tag: 1000
+    tunnel_configs:
+      default_tunnel_config: tunnel_vxlan_evpn
+      tunnel_vxlan_evpn:
+        VxlanTunnel0:
+          type: Vxlan
+          attach_to: Loopback0
+          src_ip: Loopback0
+          evpn_nvo: nvo
+    lacp_configs:
+      # DUT side of each host LAG. The PTF side is ptf_emulated_lacp_hosts above.
+      default_lacp_config: server_lacp
+      server_lacp:
+        mode: active
+        rate: fast
+        min_links: 1
+        system_priority: 32768
+        portchannels: [PortChannel1, PortChannel2]
+
+configuration_properties:
+  common:
+    dut_asn: 65100
+    dut_type: ToRRouter
+    swrole: leaf
+    nhipv4: 10.10.246.254
+    nhipv6: FC0A::FF
+    l2vpn_evpn: true
+
+configuration:
+  ARISTA01T2:
+    properties:
+    - common
+    bgp:
+      asn: 64600
+      peers:
+        65100:
+        - 10.0.0.56
+        - FC00::71
+        - 10.0.1.56
+        - FC00::1:71
+    interfaces:
+      Loopback0:
+        ipv4: 100.1.0.29/32
+        ipv6: 2064:100::1d/128
+      Ethernet1:
+        lacp: 1
+        dut_index: 0
+      Ethernet2:
+        lacp: 2
+        dut_index: 1
+      Port-Channel1:
+        ipv4: 10.0.0.57/31
+        ipv6: fc00::72/126
+      Port-Channel2:
+        ipv4: 10.0.1.57/31
+        ipv6: fc00::1:72/126
+    bp_interface:
+      ipv4: 10.10.246.29/24
+      ipv6: fc0a::1d/64
+
+  ARISTA02T2:
+    properties:
+    - common
+    bgp:
+      asn: 64600
+      peers:
+        65100:
+        - 10.0.0.58
+        - FC00::75
+        - 10.0.1.58
+        - FC00::1:75
+    interfaces:
+      Loopback0:
+        ipv4: 100.1.0.30/32
+        ipv6: 2064:100::1e/128
+      Ethernet1:
+        lacp: 1
+        dut_index: 0
+      Ethernet2:
+        lacp: 2
+        dut_index: 1
+      Port-Channel1:
+        ipv4: 10.0.0.59/31
+        ipv6: fc00::76/126
+      Port-Channel2:
+        ipv4: 10.0.1.59/31
+        ipv6: fc00::1:76/126
+    bp_interface:
+      ipv4: 10.10.246.30/24
+      ipv6: fc0a::1e/64
+
+  ARISTA03T2:
+    properties:
+    - common
+    bgp:
+      asn: 64600
+      peers:
+        65100:
+        - 10.0.0.60
+        - FC00::79
+        - 10.0.1.60
+        - FC00::1:79
+    interfaces:
+      Loopback0:
+        ipv4: 100.1.0.31/32
+        ipv6: 2064:100::1f/128
+      Ethernet1:
+        lacp: 1
+        dut_index: 0
+      Ethernet2:
+        lacp: 2
+        dut_index: 1
+      Port-Channel1:
+        ipv4: 10.0.0.61/31
+        ipv6: fc00::7a/126
+      Port-Channel2:
+        ipv4: 10.0.1.61/31
+        ipv6: fc00::1:7a/126
+    bp_interface:
+      ipv4: 10.10.246.31/24
+      ipv6: fc0a::1f/64
+
+  ARISTA04T2:
+    properties:
+    - common
+    bgp:
+      asn: 64600
+      peers:
+        65100:
+        - 10.0.0.62
+        - FC00::7D
+        - 10.0.1.62
+        - FC00::1:7D
+    interfaces:
+      Loopback0:
+        ipv4: 100.1.0.32/32
+        ipv6: 2064:100::20/128
+      Ethernet1:
+        lacp: 1
+        dut_index: 0
+      Ethernet2:
+        lacp: 2
+        dut_index: 1
+      Port-Channel1:
+        ipv4: 10.0.0.63/31
+        ipv6: fc00::7e/126
+      Port-Channel2:
+        ipv4: 10.0.1.63/31
+        ipv6: fc00::1:7e/126
+    bp_interface:
+      ipv4: 10.10.246.32/24
+      ipv6: fc0a::20/64

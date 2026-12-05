@@ -122,6 +122,9 @@
       <MplsTeInterfaces/>
       <RsvpInterfaces/>
       <Hostname>{{ inventory_hostname }}</Hostname>
+{% if vm_topo_config['DUT']['vni'] is defined %}
+      <VNI>{{ vm_topo_config['DUT']['vni'] }}</VNI>
+{% endif %}
       <PortChannelInterfaces>
 {% if vm_topo_config['topo_type'] != 'wan' %}
 {% for index in range(vms_number) %}
@@ -157,9 +160,13 @@
 {% endfor %}
 {% endif %}
       </PortChannelInterfaces>
-{% if tunnel_configs | length > 0 %}
+{# Vxlan tunnels (L3EvpnMH) are not minigraph objects: the parser would emit TUNNEL|VxlanTunnel0, which the
+   YANG models reject. sonic-config-engine builds VXLAN_TUNNEL/VXLAN_EVPN_NVO/VRF/EVPN_ETHERNET_SEGMENT itself from
+   the device SubType and the DPG <VNI>. #}
+{% set non_vxlan_tunnels = tunnel_configs.items() | rejectattr('1.type', 'equalto', 'Vxlan') | list %}
+{% if non_vxlan_tunnels | length > 0 %}
       <TunnelInterfaces>
-{% for tunnel, tunnel_param in tunnel_configs.items() %}
+{% for tunnel, tunnel_param in non_vxlan_tunnels %}
         <TunnelInterface Name="{{ tunnel }}" Type="{{ tunnel_param['type'] }}" AttachTo="{{ tunnel_param['attach_to'] }}" DifferentiatedServicesCodePointMode="{{ tunnel_param['dscp'] }}" EcnEncapsulationMode="{{ tunnel_param['ecn_encap'] }}" EcnDecapsulationMode="{{ tunnel_param['ecn_decap'] }}" TtlMode="{{ tunnel_param['ttl_mode'] }}" />
 {% endfor %}
       </TunnelInterfaces>
