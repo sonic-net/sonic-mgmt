@@ -16,6 +16,21 @@ def _raise_err(msg):
     raise Exception(msg)
 
 
+def _ospf_process_parent(vrf):
+    if not vrf:
+        return 'router ospf 1'
+    match = re.search(r'(\d+)', vrf)
+    if not match:
+        raise ValueError('Unable to derive OSPF process ID from VRF {}'.format(vrf))
+    return 'router ospf {} vrf {}'.format(int(match.group(1)), vrf)
+
+
+def _ospf_interface_options(interface):
+    if isinstance(interface, dict):
+        return interface['name'], bool(interface.get('mtu_ignore'))
+    return interface, False
+
+
 FEC_MAP = {
     'fc': 'fire-code',
     'rs': 'reed-solomon'
@@ -700,6 +715,111 @@ class EosHost(AnsibleHostBase):
                 # expect the per-neighbor view here.
                 vrfs['default'] = vrfs[effective_vrf]
         return out
+
+    def add_static_route(self, prefix, nexthop, vrf=None):
+        """Add an IPv4 static route through the EOS configuration API."""
+        effective_vrf = vrf or self.bgp_vrf
+        vrf_clause = ' vrf {}'.format(effective_vrf) if effective_vrf else ''
+        return self.eos_config(
+            lines=['ip route{} {} {}'.format(vrf_clause, prefix, nexthop)],
+            module_ignore_errors=True,
+        )
+
+    def remove_static_route(self, prefix, nexthop, vrf=None):
+        """Remove the static route added by :meth:`add_static_route`."""
+        effective_vrf = vrf or self.bgp_vrf
+        vrf_clause = ' vrf {}'.format(effective_vrf) if effective_vrf else ''
+        return self.eos_config(
+            lines=['no ip route{} {} {}'.format(vrf_clause, prefix, nexthop)],
+            module_ignore_errors=True,
+        )
+
+    def configure_ospf(self, interfaces, router_id, area='0.0.0.0', bfd=False):
+        """Configure OSPF from the interface records shared by OSPF tests.
+
+        An interface may be a name or a mapping containing ``name`` and an
+        optional ``mtu_ignore`` flag. Each device class translates this common
+        intent into its native commands. All supported neighbor backends
+        redistribute their preexisting BGP RIB, originate its default route,
+        and redistribute fixture-owned static routes.
+        """
+        results = []
+        process = _ospf_process_parent(self.bgp_vrf)
+        try:
+            process_result = self.eos_config(
+                lines=[
+                    'router-id {}'.format(router_id),
+                    'redistribute bgp',
+                    'default-information originate',
+                    'redistribute static',
+                ] + (['bfd default', 'bfd adjacency state any'] if bfd else []),
+                parents=[process],
+                module_ignore_errors=True,
+            )
+            results.append(process_result)
+            if process_result.get('failed'):
+                return {'changed': False, 'failed': True, 'results': results}
+
+            for interface in interfaces:
+                name, mtu_ignore = _ospf_interface_options(interface)
+                lines = ['ip ospf area {}'.format(area)]
+                if mtu_ignore:
+                    lines.append('ip ospf mtu-ignore')
+                result = self.eos_config(
+                    lines=lines,
+                    parents=['interface {}'.format(name)],
+                    module_ignore_errors=True,
+                )
+                results.append(result)
+                if result.get('failed'):
+                    return {'changed': False, 'failed': True, 'results': results}
+        except Exception as error:
+            return {
+                'changed': False,
+                'failed': True,
+                'results': results,
+                'msg': str(error),
+            }
+        return {'changed': True, 'failed': False, 'results': results}
+
+    def remove_ospf(self, interfaces=None, area='0.0.0.0', bfd=False):
+        """Remove only the OSPF state represented by ``interfaces``."""
+        results = []
+        errors = []
+        for interface in reversed(interfaces or []):
+            name, mtu_ignore = _ospf_interface_options(interface)
+            lines = ['no ip ospf area {}'.format(area)]
+            if mtu_ignore:
+                lines.append('no ip ospf mtu-ignore')
+            try:
+                result = self.eos_config(
+                    lines=lines,
+                    parents=['interface {}'.format(name)],
+                    module_ignore_errors=True,
+                )
+                results.append(result)
+                if result.get('failed'):
+                    errors.append(result)
+            except Exception as error:
+                errors.append(error)
+
+        try:
+            result = self.eos_config(
+                lines=['no {}'.format(_ospf_process_parent(self.bgp_vrf))],
+                module_ignore_errors=True,
+            )
+            results.append(result)
+            if result.get('failed'):
+                errors.append(result)
+        except Exception as error:
+            errors.append(error)
+
+        return {
+            'changed': bool(results),
+            'failed': bool(errors),
+            'results': results,
+            'errors': errors,
+        }
 
     def run_command_json(self, cmd):
         return self.eos_command(commands=[{

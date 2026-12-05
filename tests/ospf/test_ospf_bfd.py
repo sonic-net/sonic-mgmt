@@ -1,6 +1,10 @@
-import pytest
 import logging
+import shlex
 import time
+
+import pytest
+
+from tests.ospf import ospf_helpers
 
 logger = logging.getLogger(__name__)
 
@@ -33,120 +37,144 @@ def start_bfdd(duthosts, rand_one_dut_hostname):
             duthost.shell(cmd)
 
 
+def _vtysh(commands):
+    return "vtysh {}".format(
+        " ".join("-c {}".format(shlex.quote(command)) for command in commands)
+    )
+
+
+def _dut_ospf_commands(peer_ips, mtu_ignore_interfaces=()):
+    commands = [
+        'configure terminal',
+        'no router bgp',
+        'router ospf',
+    ]
+    commands.extend('network {}/31 area 0'.format(peer_ip) for peer_ip in peer_ips)
+    commands.append('exit')
+    for interface in sorted(set(mtu_ignore_interfaces)):
+        commands.extend([
+            'interface {}'.format(interface),
+            'ip ospf mtu-ignore',
+            'exit',
+        ])
+    commands.extend(['do write', 'end'])
+    return commands
+
+
+def _dut_bfd_commands(interface):
+    return [
+        'configure terminal',
+        'interface {}'.format(interface),
+        'ip ospf bfd',
+        'do write',
+        'end',
+    ]
+
+
 def test_ospf_with_bfd(ospf_Bfd_setup, duthosts, rand_one_dut_hostname,
                        start_ospfd, start_bfdd):
-    setup_info_nbr_addr = ospf_Bfd_setup
-    neighbor_ip_addrs = setup_info_nbr_addr.keys()
     duthost = duthosts[rand_one_dut_hostname]
-
-    # Configure OSPF on the DUT
-    net_cmds = " ".join([f"-c 'network {str(ip_addr)}/31 area 0'" for ip_addr in neighbor_ip_addrs])
+    peers = ospf_Bfd_setup['peers']
+    neighbor_ip_addrs = list(peers)
+    assert neighbor_ip_addrs, "No OSPF/BFD peers were configured"
 
     for asic in duthost.asics:
-        ospf_cfg_cmd = (
-            f"vtysh "
-            "-c 'configure terminal' "
-            "-c 'no router bgp' "
-            "-c 'router ospf' "
-            f"{net_cmds} "
-            "-c 'do write' "
-            "-c 'end'"
+        asic_peers = [
+            peer_ip for peer_ip, details in peers.items()
+            if details['asic'] is asic
+        ]
+        if not asic_peers:
+            continue
+        mtu_interfaces = [
+            peers[peer_ip]['dut_interface']
+            for peer_ip in asic_peers
+            if peers[peer_ip].get('dut_interface')
+        ]
+        command = asic.get_vtysh_cmd_for_namespace(
+            _vtysh(_dut_ospf_commands(asic_peers, mtu_interfaces))
+        )
+        ospf_helpers.assert_command_succeeded(
+            duthost.shell(command, module_ignore_errors=True),
+            "configuring DUT OSPF",
         )
 
-        ospf_cfg_cmd = asic.get_vtysh_cmd_for_namespace(ospf_cfg_cmd)
+    time.sleep(15)
+    ospf_interfaces = {}
+    for peer_ip, details in peers.items():
+        asic = details['asic']
+        if details.get('dut_interface'):
+            ospf_interfaces[(asic, details['dut_interface'])] = None
+            continue
+        for neighbor_id, interface_info in (get_ospf_dut_interfaces(asic) or {}).items():
+            ospf_interfaces[(asic, interface_info['interface'])] = neighbor_id
+    assert ospf_interfaces, "No DUT OSPF interfaces were discovered for BFD"
 
-        duthost.shell_cmds(cmds=[ospf_cfg_cmd], module_ignore_errors=True)
+    for asic, interface_name in ospf_interfaces:
+        command = asic.get_vtysh_cmd_for_namespace(
+            _vtysh(_dut_bfd_commands(interface_name))
+        )
+        ospf_helpers.assert_command_succeeded(
+            duthost.command(command),
+            "enabling OSPF BFD on {}".format(interface_name),
+        )
 
-    # Enable BFD on the DUT
-    for ip_addr in neighbor_ip_addrs:
-        asic = setup_info_nbr_addr[ip_addr]["asic"]
+    if ospf_helpers.is_eos_setup(ospf_Bfd_setup):
+        # Qualified cEOS uses an ACL to create silent BFD loss while keeping
+        # carrier up. Legacy SONiC/cSONiC continues below and shuts the DUT
+        # interface, preserving its established failure-injection contract.
+        ospf_helpers.wait_for_ospf_peers(duthost, neighbor_ip_addrs)
+        ospf_helpers.wait_for_ospf_routes(
+            duthost,
+            [details['loopback'] for details in peers.values()],
+        )
+        ospf_helpers.wait_for_bfd_peers(duthost, peers)
+        ospf_helpers.verify_bfd_failure(ospf_Bfd_setup, duthost)
+        return
 
-        cmd = asic.get_vtysh_cmd_for_namespace((
-            f"vtysh "
-            "-c 'configure terminal' "
-            "-c 'bfd' "
-            f"-c 'peer {ip_addr}' "
-            "-c 'end'"
-        ))
+    time.sleep(15)
+    for asic, interface_name in ospf_interfaces:
+        route_command = asic.get_vtysh_cmd_for_namespace('vtysh -c "show ip route ospf"')
+        ospf_routes = duthost.command(route_command)['stdout'].split("\n")
+        assert any("O>" in route for route in ospf_routes)
 
-        duthost.command(cmd)
-
-        # # Get interface name for the neighbor
-        interface_names = get_ospf_dut_interfaces(
-            asic,
-        ) or []
-
-        for neighbor_id in interface_names:
-            interface_name = interface_names[neighbor_id]["interface"]
-
-            cmd = asic.get_vtysh_cmd_for_namespace((
-                f"vtysh "
-                "-c 'configure terminal' "
-                f"-c 'interface {interface_name}' "
-                "-c 'ip ospf bfd' "
-                "-c 'end'"
-            ))
-
-            duthost.command(cmd)
-
-            time.sleep(15)
-
-            cmd = asic.get_vtysh_cmd_for_namespace('vtysh -c "show ip route ospf"')
-
-            ospf_routes = duthost.command(cmd)['stdout'].split("\n")
-            assert any(["O>" in route for route in ospf_routes])
-
-            if interface_name:
-                faulty_neighbor_ip = simulate_link_failure(setup_info_nbr_addr[ip_addr]["asic"],
-                                                           interface_name)
-
-                if faulty_neighbor_ip:
-                    ospf_routes = duthost.command(cmd)['stdout'].split("\n")
-                    assert all([faulty_neighbor_ip not in route for route in ospf_routes])
+        faulty_neighbor_ip = simulate_link_failure(asic, interface_name)
+        assert faulty_neighbor_ip, "Could not map {} to an OSPF neighbor".format(interface_name)
+        ospf_routes = duthost.command(route_command)['stdout'].split("\n")
+        assert all(faulty_neighbor_ip not in route for route in ospf_routes)
 
 
 def simulate_link_failure(asic, interface_name):
-    # Get the neighbor IP corresponding to the interface
     neighbor_ip = get_ospf_neighbor_ip(asic, interface_name)
-
     if not neighbor_ip:
-        return
+        return None
 
-    # Shutdown the specified interface
     asic.shutdown_interface(interface_name)
-
-    # Sleep for 5 seconds
     time.sleep(5)
-
     return neighbor_ip
 
 
 def get_ospf_neighbor_ip(asic, interface_name):
     cmd = asic.get_vtysh_cmd_for_namespace('vtysh -c "show ip ospf neighbor"')
-
     ospf_neighbor_output = asic.shell(cmd)['stdout']
 
     for line in ospf_neighbor_output.split('\n'):
         columns = line.split()
-        if len(columns) >= 7 and columns[6] == interface_name:
-            return columns[0]  # Neighbor IP
+        if len(columns) >= 7 and columns[6].split(':', 1)[0] == interface_name:
+            return columns[0]
     return None
 
 
 def get_ospf_dut_interfaces(asic):
     cmd = asic.get_vtysh_cmd_for_namespace('vtysh -c "show ip ospf neighbor"')
-
     ospf_neighbor_output = asic.shell(cmd)['stdout']
-
     dut_int_info = {}
 
-    # Parse the output to find the interface name corresponding to the neighbor IP
     for line in ospf_neighbor_output.split('\n'):
         columns = line.split()
-        # Check if the line has at least 7 columns and if the interface column contains 'PortChannel'
         if len(columns) >= 7 and 'PortChannel' in columns[6]:
-            interface_info = columns[6].split(':')
-            dut_int_info[columns[0]] = {'interface': interface_info[0], 'ip': interface_info[1]}
-
-    # Return None if no OSPF interfaces found or if they don't match the criteria
-    return dut_int_info if dut_int_info else None
+            interface_info = columns[6].split(':', 1)
+            dut_int_info[columns[0]] = {
+                'interface': interface_info[0],
+                'ip': interface_info[1] if len(interface_info) == 2 else '',
+            }
+    return dut_int_info or None
