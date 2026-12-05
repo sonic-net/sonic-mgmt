@@ -292,13 +292,13 @@ def create_ptf_emulated_lacp_hosts(module, hosts):
 
         # The LAG stays in the root netns; the host identity lives in a macvlan inside its own netns
         ns = host_netns(host)
-        vlan = "mv_{}".format(lag)
+        # Short fixed name inside the netns: within the 15-byte Linux interface name limit
+        vlan = "host0"
         exec_command(module, "ip netns del {}".format(ns), ignore_error=True)
         exec_command(module, "ip netns add {}".format(ns))
-        exec_command(module, "ip link add link {} name {} type macvlan mode bridge".format(lag, vlan))
-        if host.get("mac"):
-            exec_command(module, "ip link set dev {} address {}".format(vlan, host["mac"]))
-        exec_command(module, "ip link set dev {} netns {}".format(vlan, ns))
+        mac_opt = " address {}".format(host["mac"]) if host.get("mac") else ""
+        exec_command(module, "ip link add link {} name {} netns {}{} type macvlan mode bridge".format(
+            lag, vlan, ns, mac_opt))
         ns_exec = "ip netns exec {} ".format(ns)
         exec_command(module, ns_exec + "ip link set dev lo up")
         exec_command(module, ns_exec + "ip link set dev {} up".format(vlan))
