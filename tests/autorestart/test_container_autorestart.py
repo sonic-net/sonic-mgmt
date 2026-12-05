@@ -577,6 +577,22 @@ def reload_and_restore_autorestart(duthost):
         enable_autorestart(duthost)
 
 
+def recover_dut_after_autorestart_failure(duthost, container_name):
+    """Best-effort DUT recovery bounded independently from the test watchdog."""
+    try:
+        with single_container_timeout(container_name, timeout_secs=RECOVERY_RELOAD_TIMEOUT_SECS):
+            config_reload(duthost, safe_reload=True, wait_for_bgp=True)
+            enable_autorestart(duthost)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except ContainerAutorestartTimeout as recovery_timeout_err:
+        logger.error("Recovery after failure on container '%s' timed out: %s",
+                     container_name, recovery_timeout_err)
+    except (Exception, OutcomeException) as recovery_err:
+        logger.exception("Recovery after failure on container '%s' failed: %s",
+                         container_name, recovery_err)
+
+
 def is_process_running(duthost, container_name, program_name):
     global PROGRAM_STATUS
     program_status, _ = get_program_info(duthost, container_name, program_name)
@@ -665,8 +681,8 @@ def run_test_on_single_container(duthost, container_name, service_name, tbinfo):
         # will appear established in the error message after recovery.
         failed_check = "[Critical Process] " if not critical_proceses else ""
         failed_check += "[BGP] " if not bgp_check else ""
-        # Reload for ordinary diagnostic errors, but let the watchdog timeout
-        # reach the bounded recovery handler in test_containers_autorestart.
+        pstatus = []
+        bgp_failures = []
         try:
             processes_status = duthost.all_critical_process_status()
             if not critical_proceses:
@@ -693,11 +709,11 @@ def run_test_on_single_container(duthost, container_name, service_name, tbinfo):
                 logger.info("Post-check: BGP sessions not established: {}".format(bgp_failures))
         except ContainerAutorestartTimeout:
             raise
-        except (Exception, OutcomeException):
-            reload_and_restore_autorestart(duthost)
-            raise
-        else:
-            reload_and_restore_autorestart(duthost)
+        except (Exception, OutcomeException) as diagnostic_err:
+            logger.exception("Post-check diagnostics failed for container '%s': %s",
+                             container_name, diagnostic_err)
+
+        recover_dut_after_autorestart_failure(duthost, container_name)
 
         if (duthost.get_facts().get("modular_chassis") and
                 duthost.facts["asic_type"] == "cisco-8000" and
@@ -744,25 +760,7 @@ def test_containers_autorestart(duthosts, enum_rand_one_per_hwsku_hostname, enum
         # as a normal failure (with junit) instead of a phantom run. The recovery is
         # itself bounded so it cannot hang the module either.
         logger.error(str(timeout_err))
-        try:
-            with single_container_timeout(container_name, timeout_secs=RECOVERY_RELOAD_TIMEOUT_SECS):
-                config_reload(duthost, safe_reload=True, wait_for_bgp=True)
-                enable_autorestart(duthost)
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except ContainerAutorestartTimeout as recovery_timeout_err:
-            # Recovery itself exceeded RECOVERY_RELOAD_TIMEOUT_SECS. ContainerAutorestartTimeout
-            # is a BaseException (so wait_until cannot swallow it) and is therefore not caught by
-            # the (Exception, OutcomeException) handler below; catch it explicitly here, log it,
-            # and still fail with the original hang reason rather than letting it propagate raw.
-            logger.error("Recovery after hang on container '%s' itself timed out: %s",
-                         container_name, recovery_timeout_err)
-        except (Exception, OutcomeException) as recovery_err:
-            # Recovery itself failed -- e.g. a config_reload assertion such as BGP-not-converged,
-            # which pytest raises as Failed (an OutcomeException, not a plain Exception). Log it
-            # with the traceback but still fail with the original hang reason so triage sees which
-            # container hung rather than a masked recovery error.
-            logger.exception("Recovery after hang on container '%s' failed: %s", container_name, recovery_err)
+        recover_dut_after_autorestart_failure(duthost, container_name)
         pytest.fail(str(timeout_err))
 
 
