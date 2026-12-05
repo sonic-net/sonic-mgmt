@@ -8,6 +8,7 @@ import os
 import ptf
 from ptf.base_tests import BaseTest
 from ptf import config
+from ptf.ptfutils import Timeout
 import ptf.testutils as testutils
 import json
 import socket
@@ -175,6 +176,8 @@ class ThriftInterface(BaseTest):
             print('Caught exception socket.timeout: {}, {}, {}'.format(
                 repr(e), str(e), type(e)), file=sys.stderr)
             retValue = 255
+        except Timeout.TimeoutError:
+            raise
         except Exception as e:
             print('Exception caught: {}, {}, type: {}'.format(
                 repr(e), str(e), type(e)), file=sys.stderr)
