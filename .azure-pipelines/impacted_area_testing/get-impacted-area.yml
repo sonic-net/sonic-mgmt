@@ -59,27 +59,21 @@ steps:
       fi
     fi
 
-    DIFF_FOLDERS=""
+    if [[ -n "$DIFF_BASE" ]]; then
+      echo "Changed files:"
+      if ! git diff --name-status --no-renames "$DIFF_BASE" HEAD; then
+        echo "##vso[task.logissue type=warning]git diff against ${DIFF_BASE} failed."
+        DIFF_BASE=""
+      fi
+    fi
     if [[ -z "$DIFF_BASE" ]]; then
       echo "##vso[task.logissue type=warning]Cannot determine the diff base, running all test scripts."
-    else
-      # --no-renames also lists the old path of a moved file. So a file moved from tests/
-      # to an excluded path, such as docs/, still adds its old folder to the impacted area.
-      CHANGED_FILES=$(git diff --name-only --no-renames "$DIFF_BASE" HEAD)
-      echo "Changed files:"
-      echo "$CHANGED_FILES"
-
-      # Paths excluded from the PR trigger in azure-pipelines.yml cannot affect test
-      # results, so they must not widen the impacted area. Keep the two lists in sync.
-      EXCLUDED_PATHS='^(\.github|docs|sdn_tests)/|^LICENSE$|\.md$'
-      IMPACT_FILES=$(grep -Ev "$EXCLUDED_PATHS" <<< "$CHANGED_FILES" || true)
-      DIFF_FOLDERS=$(printf '%s' "$IMPACT_FILES" | xargs -r -d '\n' -n1 dirname | sort -u | tr '\n' ' ')
     fi
 
-    echo "Diff folders: ${DIFF_FOLDERS}"
-    echo -n "##vso[task.setvariable variable=DIFF_FOLDERS]$DIFF_FOLDERS"
+    # get_test_scripts.py selects the scripts impacted by the changes, see impact_rules.py.
+    echo "##vso[task.setvariable variable=DIFF_BASE]$DIFF_BASE"
   continueOnError: false
-  displayName: "Get diff folders"
+  displayName: "Get diff base"
 
 - script: |
     set -x
@@ -96,43 +90,11 @@ steps:
     fi
     sudo uv pip install --system PyYAML natsort
 
-    FINAL_FEATURES=""
-    IFS=' ' read -ra FEATURES_LIST <<< "$(DIFF_FOLDERS)"
-
-    # Define the list of folders include common features
-    COMMON_DIRS=("tests/common" "tests/scripts")
-
-    for FEATURE in "${FEATURES_LIST[@]}"
-    do
-      for COMMON_DIR in "${COMMON_DIRS[@]}"; do
-        if [[ "$FEATURE" == *$COMMON_DIR* ]]; then
-          FINAL_FEATURES=""
-          break 2
-        fi
-      done
-
-      # If changes only limited to specific feature, the scope of PR testing is impacted area.
-      if [[ "$FEATURE" =~ ^tests\/.* ]]; then
-        # Cut the feature path
-        if [[ $FEATURE == */*/* ]]; then
-            FEATURE=$(echo "$FEATURE" | cut -d'/' -f1-2)
-        fi
-
-        FEATURE=${FEATURE#tests/}
-
-        if [[ -z "$FINAL_FEATURES" ]]; then
-          FINAL_FEATURES="$FEATURE"
-        elif [[ ! "$FINAL_FEATURES" == *$FEATURE* ]]; then
-          FINAL_FEATURES="$FINAL_FEATURES,$FEATURE"
-        fi
-
-      # If changes related to other folders excpet tests, we also consider them as common part.
-      # The scope of PR testing is all test scripts.
-      else
-        FINAL_FEATURES=""
-        break
-      fi
-    done
+    # Without a diff base, every script is selected.
+    SELECT_ARGS=()
+    if [[ -n "${DIFF_BASE:-}" ]]; then
+      SELECT_ARGS=(--diff-base "$DIFF_BASE")
+    fi
 
     # Generate TEST_SCRIPTS with retry logic for JSON validation
     MAX_RETRIES=3
@@ -150,7 +112,7 @@ steps:
     while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
       echo "Attempt $((RETRY_COUNT + 1)): Generating test scripts..."
 
-      TEST_SCRIPTS=$(python3 ./.azure-pipelines/impacted_area_testing/get_test_scripts.py --features ${FINAL_FEATURES} --location tests "${DEDUP_ARGS[@]}")
+      TEST_SCRIPTS=$(python3 ./.azure-pipelines/impacted_area_testing/get_test_scripts.py --location tests "${SELECT_ARGS[@]}" "${DEDUP_ARGS[@]}")
 
       if [[ $? -ne 0 ]]; then
         echo "Get test scripts command failed on attempt $((RETRY_COUNT + 1))"

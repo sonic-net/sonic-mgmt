@@ -1,0 +1,635 @@
+"""
+    Select the test scripts that the changes of a PR can impact.
+
+    select_impacted_scripts() diffs HEAD against the PR base and keeps, from each PR checker's
+    full list, the scripts that the changed files can impact. Files matching EXCLUDED_PATHS are
+    ignored. Each other file is classified by the first matching rule:
+
+    1. Unit tests of the pipelines select nothing. The files that build and run the PR test
+       plans select every script.
+    2. .azure-pipelines/pr_test_scripts.yaml selects the scripts added to a test set, and the
+       scripts of a changed specific_param entry, on the checkers that read the test set.
+    3. Files that do not affect a test run, such as linter settings, other pipelines, spytest
+       and the unit tests of ansible modules, select nothing.
+    4. A topology file selects the full lists of the checkers deploying it, directly or through
+       a symlink. A HwSKU topology file, without a topology key, selects every script.
+    5. A template of the eos role selects the full lists of the cEOS neighbour checkers whose
+       topologies render it. Other files of the role select all cEOS neighbour checkers.
+    6. The sonic role selects the full lists of the SONiC neighbour checkers.
+    7. Files under tests:
+       a. tests_mark_conditions*.yaml selects the scripts matched by the changed keys.
+       b. A script in a checker's list selects itself.
+       c. Another test module, or a unit test, selects nothing by itself.
+       d. Shared code, at the top of tests, under common* or scripts, or in a folder without
+          test scripts, such as saitests, selects every script. Unit tests are not test scripts.
+       e. Any other file selects the scripts of its feature folder.
+       A python file also selects what its importers select, following imports and the
+       pytest_plugins of conftest files transitively.
+       A file that a symlink under tests points to is also classified as the symlink's path.
+    8. Any other file selects every script.
+
+    An empty diff, or a failure to classify the changes, selects every script.
+"""
+import ast
+import json
+import logging
+import os
+import re
+import subprocess
+import warnings
+
+import yaml
+
+from constant import (CEOS_NEIGHBOR_CHECKERS, EXCLUDE_TEST_SCRIPTS, EXCLUDED_PATHS, PR_CHECKER_TOPOLOGIES,
+                      SONIC_NEIGHBOR_CHECKERS)
+
+logger = logging.getLogger(__name__)
+
+PR_TEST_SCRIPTS_FILE = ".azure-pipelines/pr_test_scripts.yaml"
+SPECIFIC_PARAM_KEY = "specific_param"
+EOS_ROLE = "ansible/roles/eos/"
+EOS_TEMPLATES = "ansible/roles/eos/templates"
+SONIC_ROLE = "ansible/roles/sonic/"
+TOPO_FILE = "ansible/vars/topo_{}.yml"
+MAX_LINK_HOPS = 10
+
+# Unit tests of the pipeline scripts. test_plan.py is not one, it creates the test plans.
+PIPELINE_TEST = re.compile(r"^\.azure-pipelines/(?!test_plan\.py$)(.+/)?(test_[^/]*|[^/]*_test)\.py$")
+PIPELINE_RUNNER = re.compile(
+    r"^(azure-pipelines\.yml|setup-container\.sh)$"
+    r"|^\.azure-pipelines/(impacted_area_testing|recover_testbed)/"
+    r"|^\.azure-pipelines/(pr_test_template|run-test-elastictest-template)\.yml$"
+    r"|^\.azure-pipelines/cancel-previous-elastictest-testplan\.yml$"
+    r"|^\.azure-pipelines/[^/]+\.py$")
+NO_IMPACT = re.compile(
+    r"^\.azure-pipelines/|^\.hooks/|^\.pre-commit|^\.markdownlint|(^|/)\.gitignore$"
+    r"|^(\.flake8|pylintrc|pyproject\.toml|renovate\.json|sonic_dictionary\.txt|Makefile)$"
+    r"|^(spytest|test_reporting|tools)/"
+    r"|^ansible/roles/fanout/|^ansible/vars/configdb_jsons/7nodes_|^ansible/TestbedProcessing\.py$"
+    r"|^ansible/(.+/)?(tests|[^/]*unit_tests)/")
+TOPO_PATH = re.compile(r"^ansible/vars/topo_[^/]+\.yml$")
+EOS_TEMPLATE = re.compile(r"^ansible/roles/eos/templates/[^/]+$")
+MARK_FILE = re.compile(r"^common/plugins/conditional_mark/tests_mark_conditions[^/]*\.yaml$")
+
+SWROLE = re.compile(r"""\bswrole:\s*['"]?([\w-]+)""")
+JINJA_REFERENCE = re.compile(r"\{%-?\s*(?:include|import|extends|from)\s+(.*?)-?%\}", re.DOTALL)
+QUOTED_NAME = re.compile(r"""\s*(['"])([^'"]+)\1""")
+# The folders and the start of the file name that every nodeid matched by a regex starts with.
+REGEX_LITERAL = re.compile(r"((?:[\w\-]+/)+[\w\-]*)")
+IMPORT_LINE = re.compile(r"^[ \t]*(?:from[ \t]+(\.*)([\w.]*)[ \t]+import[ \t]+\(?([\w \t,*]+)"
+                         r"|import[ \t]+([\w. \t,]+))", re.MULTILINE)
+
+
+class Impact(object):
+    """The scripts selected by the changed files."""
+
+    def __init__(self):
+        self.all_reasons = []
+        self.scripts = set()
+        self.features = set()
+        self.checkers = set()
+        self.checker_scripts = {}
+
+    def select(self, full_lists):
+        if self.all_reasons:
+            return {checker: list(scripts) for checker, scripts in full_lists.items() if scripts}
+
+        selected = {}
+        for checker, scripts in full_lists.items():
+            if checker in self.checkers:
+                kept = list(scripts)
+            else:
+                added = self.checker_scripts.get(checker, set())
+                kept = [script for script in scripts
+                        if script in self.scripts or script in added or script.split("/", 1)[0] in self.features]
+            if kept:
+                selected[checker] = kept
+        return selected
+
+
+def _read_text(path):
+    with open(path, "rb") as f:
+        return f.read().decode("utf-8", "replace")
+
+
+def _split_alternatives(pattern):
+    """Split a regex on the | outside groups and character classes."""
+    branches = []
+    depth = 0
+    start = 0
+    in_class = False
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+            if pattern[i + 1:i + 2] == "^":
+                i += 1
+            if pattern[i + 1:i + 2] == "]":
+                i += 1
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "|" and depth == 0:
+            branches.append(pattern[start:i])
+            start = i + 1
+        i += 1
+    branches.append(pattern[start:])
+    return branches
+
+
+def _parse_imports(source):
+    """Return (level, module, names) for each import in a python source."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        # Python 2 modules, such as some PTF tests.
+        imports = []
+        for match in IMPORT_LINE.finditer(source.decode("utf-8", "replace")):
+            if match.group(4) is not None:
+                imports.extend((0, item.split()[0], ()) for item in match.group(4).split(",") if item.split())
+            else:
+                names = tuple(item.split()[0] for item in match.group(3).split(",") if item.split())
+                imports.append((len(match.group(1)), match.group(2), names))
+        return imports
+
+    imports = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.extend((0, alias.name, ()) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imports.append((node.level or 0, node.module or "", tuple(alias.name for alias in node.names)))
+    imports.extend((0, name, ()) for name in _plugin_names(tree))
+    return imports
+
+
+def _plugin_names(tree):
+    """The modules that a pytest_plugins variable of the module, such as in tests/conftest.py, loads."""
+    names = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            targets = [node.target]
+        else:
+            continue
+        if not any(isinstance(target, ast.Name) and target.id == "pytest_plugins" for target in targets):
+            continue
+        values = node.value.elts if isinstance(node.value, (ast.Tuple, ast.List)) else [node.value]
+        for value in values:
+            # ast.Constant has value, the ast.Str of python 3.7 has s.
+            value = getattr(value, "value", getattr(value, "s", None))
+            if isinstance(value, str):
+                names.append(value)
+    return names
+
+
+def _is_unit_test(rel):
+    """Whether a path relative to tests is a unit test, or its helper, that no testbed runs."""
+    parts = rel.split("/")
+    return parts[-1].startswith("unit_test_") or "unit_tests" in parts[:-1] or "mock" in parts[:-1]
+
+
+def _module_files(base, module, names):
+    """The files that `from <module> import <names>` may load, relative to the folder base."""
+    parts = module.split(".") if module else []
+    prefix = [base] if base else []
+    # Importing a.b.c runs a/__init__.py, a/b/__init__.py and a/b/c/__init__.py if a.b.c is a package.
+    files = [os.path.join(*(prefix + parts[:i] + ["__init__.py"])) for i in range(1, len(parts) + 1)]
+    if parts:
+        files.append(os.path.join(*(prefix + parts)) + ".py")
+    elif prefix:
+        # `from . import name` may get name from the package's __init__.py.
+        files.append(os.path.join(base, "__init__.py"))
+    for name in names:
+        files.append(os.path.join(*(prefix + parts + [name])) + ".py")
+        files.append(os.path.join(*(prefix + parts + [name, "__init__.py"])))
+    return files
+
+
+class _Analyzer(object):
+
+    def __init__(self, full_lists, diff_base, location):
+        self.full_lists = full_lists
+        self.listed = set(script for scripts in full_lists.values() for script in scripts)
+        self.diff_base = diff_base
+        toplevel = subprocess.check_output(["git", "-C", location, "rev-parse", "--show-toplevel"])
+        self.root = os.path.realpath(os.fsdecode(toplevel.strip()))
+        self.tests = os.path.relpath(os.path.realpath(location), self.root)
+        if self.tests == os.curdir or self.tests == os.pardir or self.tests.startswith(os.pardir + os.sep):
+            raise ValueError("{} is not a folder in the repository {}".format(location, self.root))
+        self.impact = Impact()
+        self.changed_modules = []
+        self._feature_folders = {}
+        self._eos_templates = {}
+        self._tests_links = None
+        self._test_files = None
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", self.root] + list(args))
+
+    def head_text(self, status, path):
+        if status == "D":
+            return None
+        with open(os.path.join(self.root, path), "rb") as f:
+            return f.read().decode("utf-8")
+
+    def base_text(self, status, path):
+        if status == "A":
+            return None
+        return self.git("show", "{}:{}".format(self.diff_base, path)).decode("utf-8")
+
+    def run(self):
+        fields = self.git("diff", "--name-status", "--no-renames", "-z", self.diff_base, "HEAD").split(b"\0")
+        changes = [(fields[i].decode(), os.fsdecode(fields[i + 1])) for i in range(0, len(fields) - 1, 2)]
+        if not changes:
+            # A pipeline building a commit of the target branch, such as the baseline, has an empty diff.
+            self.select_all(self.diff_base, "empty diff")
+            return self.impact
+
+        excluded = re.compile(EXCLUDED_PATHS)
+        for status, path in changes:
+            if excluded.search(path):
+                logger.info("%s %s: excluded", status, path)
+                continue
+            logger.info("%s %s: %s", status, path, self.classify(status, path))
+            for alias in self.tests_aliases(path):
+                logger.info("%s %s as %s: %s", status, path, alias,
+                            self.classify_tests(status, path, alias[len(self.tests) + 1:]))
+        self.select_importers()
+        return self.impact
+
+    def select_all(self, path, reason):
+        self.impact.all_reasons.append("{}: {}".format(path, reason))
+        return "every script, {}".format(reason)
+
+    def select_checkers(self, checkers, reason):
+        self.impact.checkers.update(checkers)
+        return "full lists of {}, {}".format(", ".join(sorted(checkers)) or "no checker", reason)
+
+    def classify(self, status, path):
+        if PIPELINE_TEST.search(path):
+            return "pipeline unit test"
+        if PIPELINE_RUNNER.search(path):
+            return self.select_all(path, "runs the PR tests")
+        if path == PR_TEST_SCRIPTS_FILE:
+            return self.classify_pr_test_scripts(status, path)
+        if NO_IMPACT.search(path):
+            return "no impact"
+        if TOPO_PATH.search(path):
+            return self.classify_topo(status, path)
+        if EOS_TEMPLATE.search(path):
+            name = os.path.basename(path)
+            checkers = [checker for checker in CEOS_NEIGHBOR_CHECKERS
+                        if any(self.eos_template_used(topology, path) for topology in PR_CHECKER_TOPOLOGIES[checker])]
+            return self.select_checkers(checkers, "rendering {}".format(name))
+        if path.startswith(EOS_ROLE):
+            return self.select_checkers(CEOS_NEIGHBOR_CHECKERS, "cEOS neighbour role")
+        if path.startswith(SONIC_ROLE):
+            return self.select_checkers(SONIC_NEIGHBOR_CHECKERS, "SONiC neighbour role")
+        if path.startswith(self.tests + "/"):
+            return self.classify_tests(status, path, path[len(self.tests) + 1:])
+        return self.select_all(path, "shared file")
+
+    @staticmethod
+    def test_set_checkers(test_set):
+        # test_plan.py reads the test set named by the job's topology. The VPP checkers also take their full lists
+        # from it.
+        return set(checker for checker, topologies in PR_CHECKER_TOPOLOGIES.items() if test_set in topologies)
+
+    def classify_pr_test_scripts(self, status, path):
+        head = yaml.safe_load(self.head_text(status, path) or "")
+        base_text = self.base_text(status, path)
+        base = yaml.safe_load(base_text) if base_text is not None else None
+        base = {} if base is None else base
+        if not isinstance(head, dict) or not isinstance(base, dict):
+            return self.select_all(path, "not a mapping")
+
+        for test_set in sorted(set(head) | set(base), key=str):
+            checkers = self.test_set_checkers(test_set)
+            if test_set == SPECIFIC_PARAM_KEY or not checkers:
+                continue
+            head_scripts = head.get(test_set, [])
+            base_scripts = base.get(test_set, [])
+            if not isinstance(head_scripts, list) or not isinstance(base_scripts, list):
+                return self.select_all(path, "test set {} is not a list".format(test_set))
+            added = set(head_scripts) - set(base_scripts)
+            for checker in checkers:
+                self.impact.checker_scripts.setdefault(checker, set()).update(added)
+
+        head_params = head.get(SPECIFIC_PARAM_KEY, {})
+        base_params = base.get(SPECIFIC_PARAM_KEY, {})
+        if not isinstance(head_params, dict) or not isinstance(base_params, dict):
+            return self.select_all(path, "{} is not a mapping".format(SPECIFIC_PARAM_KEY))
+        for test_set in sorted(set(head_params) | set(base_params), key=str):
+            checkers = self.test_set_checkers(test_set)
+            if not checkers:
+                continue
+            head_entries = head_params.get(test_set, [])
+            base_entries = base_params.get(test_set, [])
+            if not isinstance(head_entries, list) or not isinstance(base_entries, list):
+                return self.select_all(path, "{} of {} is not a list".format(SPECIFIC_PARAM_KEY, test_set))
+            head_keys = set(json.dumps(entry, sort_keys=True) for entry in head_entries)
+            base_keys = set(json.dumps(entry, sort_keys=True) for entry in base_entries)
+            for entry in head_entries + base_entries:
+                if json.dumps(entry, sort_keys=True) not in head_keys ^ base_keys:
+                    continue
+                name = entry.get("name") if isinstance(entry, dict) else None
+                if not isinstance(name, str) or not name:
+                    return self.select_all(path, "{} entry without a name".format(SPECIFIC_PARAM_KEY))
+                for checker in checkers:
+                    self.impact.checker_scripts.setdefault(checker, set()).update(
+                        script for script in self.full_lists.get(checker, []) if script.startswith(name))
+        return "added scripts and changed {}".format(SPECIFIC_PARAM_KEY)
+
+    def resolve_link(self, path):
+        """The path that the symlink path points to, relative to the repository."""
+        full = os.path.join(self.root, path)
+        target = os.path.normpath(os.path.join(os.path.dirname(full), os.readlink(full)))
+        return os.path.relpath(target, self.root)
+
+    def link_chain(self, path):
+        chain = [path]
+        while os.path.islink(os.path.join(self.root, path)) and len(chain) <= MAX_LINK_HOPS:
+            path = self.resolve_link(path)
+            chain.append(path)
+        return chain
+
+    def classify_topo(self, status, path):
+        # tests/common/testbed.py loads the topology of every testbed in the testbed file.
+        if status == "D":
+            return self.select_all(path, "deleted topology")
+        head = yaml.safe_load(self.head_text(status, path))
+        if not isinstance(head, dict):
+            return self.select_all(path, "topology is not a mapping")
+        base_text = self.base_text(status, path)
+        base = yaml.safe_load(base_text) if base_text is not None else None
+        # topo_facts.py also loads topo_<hwsku>.yml, the ASIC layout of the DUTs of that HwSKU. It has no topology key.
+        if "topology" not in head or (isinstance(base, dict) and "topology" not in base):
+            return self.select_all(path, "HwSKU topology")
+        checkers = [checker for checker, topologies in PR_CHECKER_TOPOLOGIES.items()
+                    if any(path in self.link_chain(TOPO_FILE.format(topology)) for topology in topologies)]
+        return self.select_checkers(checkers, "deploying the topology")
+
+    def eos_template_used(self, topology, path):
+        """Whether the cEOS neighbours of a topology render the template path."""
+        if topology not in self._eos_templates:
+            self._eos_templates[topology] = self.eos_templates(topology)
+        used = self._eos_templates[topology]
+        return used is None or path in used
+
+    def eos_templates(self, topology):
+        """The templates rendered for the cEOS neighbours of a topology, or None if unknown."""
+        topo_file = os.path.join(self.root, TOPO_FILE.format(topology))
+        if not os.path.isfile(topo_file):
+            return None
+        roles = set(SWROLE.findall(_read_text(topo_file)))
+        if not roles:
+            return None
+
+        # ansible/roles/eos/tasks/ceos_config.yml
+        base_topo = topology.split("_")[0]
+        pending = ["{}/{}-{}.j2".format(EOS_TEMPLATES, base_topo, role) for role in roles]
+        pending.append("{}/ceos_bp_compat.j2".format(EOS_TEMPLATES))
+        used = set()
+        while pending:
+            path = pending.pop()
+            if path in used:
+                continue
+            used.add(path)
+            full = os.path.join(self.root, path)
+            if os.path.islink(full):
+                pending.append(self.resolve_link(path))
+            elif os.path.isfile(full):
+                for reference in JINJA_REFERENCE.finditer(_read_text(full)):
+                    name = QUOTED_NAME.match(reference.group(1))
+                    if not name:
+                        return None
+                    pending.append("{}/{}".format(EOS_TEMPLATES, name.group(2)))
+        return used
+
+    def tests_aliases(self, path):
+        """The paths of path through the symlinks under tests that point to it or to a folder above it."""
+        if self._tests_links is None:
+            self._tests_links = []
+            for dirpath, dirnames, filenames in os.walk(os.path.join(self.root, self.tests)):
+                for name in dirnames + filenames:
+                    full = os.path.join(dirpath, name)
+                    if os.path.islink(full):
+                        target = os.path.relpath(os.path.realpath(full), self.root)
+                        if target != os.pardir and not target.startswith(os.pardir + os.sep):
+                            self._tests_links.append((os.path.relpath(full, self.root), target))
+        return [link + path[len(target):] for link, target in self._tests_links
+                if path == target or path.startswith(target + "/")]
+
+    def test_files(self):
+        """Every test_*.py under tests, relative to tests."""
+        if self._test_files is None:
+            self._test_files = set()
+            tests_dir = os.path.join(self.root, self.tests)
+            for dirpath, _, filenames in os.walk(tests_dir):
+                self._test_files.update(os.path.relpath(os.path.join(dirpath, name), tests_dir)
+                                        for name in filenames if name.startswith("test_") and name.endswith(".py"))
+        return self._test_files
+
+    def is_feature_folder(self, top):
+        """
+        Whether the folder top of tests has test scripts, so its files only impact its own scripts.
+        Folders without them, such as saitests, hold code that other folders use.
+        """
+        if top not in self._feature_folders:
+            folder = os.path.join(self.root, self.tests, top)
+            if os.path.lexists(folder):
+                test_files = self.test_files()
+            else:
+                # A folder removed by the PR.
+                listed = self.git("ls-tree", "-r", "-z", "--name-only", self.diff_base, "--",
+                                  "{}/{}".format(self.tests, top))
+                test_files = [os.fsdecode(path)[len(self.tests) + 1:] for path in listed.split(b"\0") if path]
+                test_files = [path for path in test_files
+                              if os.path.basename(path).startswith("test_") and path.endswith(".py")]
+            self._feature_folders[top] = any(path.startswith(top + "/") and not _is_unit_test(path)
+                                             for path in test_files)
+        return self._feature_folders[top]
+
+    def tests_kind(self, rel):
+        """Return the kind of a path relative to tests: script, test_module, shared or feature."""
+        if rel in self.listed:
+            return "script"
+        parts = rel.split("/")
+        name = parts[-1]
+        if _is_unit_test(rel) or (len(parts) > 1 and name.startswith("test_") and name.endswith(".py")):
+            return "test_module"
+        if len(parts) == 1 or parts[0] == "scripts" or parts[0].startswith("common") \
+                or not self.is_feature_folder(parts[0]):
+            return "shared"
+        return "feature"
+
+    def classify_tests(self, status, path, rel):
+        if MARK_FILE.search(rel):
+            return self.classify_marks(status, path)
+        kind = self.tests_kind(rel)
+        if kind == "shared":
+            return self.select_all(path, "shared test code")
+        if rel.endswith(".py"):
+            self.changed_modules.append("{}/{}".format(self.tests, rel))
+        if kind == "script":
+            self.impact.scripts.add(rel)
+            return "the script"
+        if kind == "feature":
+            self.impact.features.add(rel.split("/", 1)[0])
+            return "feature {}".format(rel.split("/", 1)[0])
+        return "test module"
+
+    def classify_marks(self, status, path):
+        if status == "D":
+            head = {}
+        else:
+            head = yaml.safe_load(self.head_text(status, path))
+        base_text = self.base_text(status, path)
+        base = yaml.safe_load(base_text) if base_text is not None else None
+        base = {} if base is None else base
+        # The conditional_mark plugin fails every test on an empty file.
+        if not isinstance(head, dict) or not isinstance(base, dict):
+            return self.select_all(path, "not a mapping")
+
+        # A key without a value is null, which the plugin fails on, so it differs from a missing key.
+        changed = set(key for key in set(base) | set(head)
+                      if key not in base or key not in head or base[key] != head[key])
+        # A script matched by several keys may get the marks of another key if they are reordered.
+        base_order = [key for key in base if key in head]
+        head_order = [key for key in head if key in base]
+        changed.update(key for keys in zip(base_order, head_order) if keys[0] != keys[1] for key in keys)
+
+        for key in sorted(changed, key=str):
+            if not isinstance(key, str):
+                return self.select_all(path, "key {!r} is not a string".format(key))
+            for conditions in (mapping[key] for mapping in (base, head) if key in mapping):
+                reason = self.select_marked(key, conditions)
+                if reason:
+                    return self.select_all(path, "key {}, {}".format(key, reason))
+        return "scripts of {} changed keys".format(len(changed))
+
+    def select_marked(self, key, conditions):
+        """Select the scripts that a mark conditions key matches. Return why it cannot, if so."""
+        if not isinstance(conditions, dict):
+            return "conditions are not a mapping"
+        if "regex" not in conditions:
+            if not isinstance(conditions.get("use_longest", False), bool):
+                return "use_longest is not a bool"
+            matched = set(script for script in self.listed.union(EXCLUDE_TEST_SCRIPTS)
+                          if script.startswith(key) or key.startswith(script))
+        elif conditions["regex"] is False:
+            return None
+        elif conditions["regex"] is not True:
+            return "regex is not a bool"
+        else:
+            try:
+                re.compile(key)
+            except re.error:
+                return "invalid regex"
+            matched = set()
+            for branch in _split_alternatives(key):
+                anchored = branch.startswith("^")
+                branch = branch[1:] if anchored else branch
+                literal = REGEX_LITERAL.match(branch)
+                literal = literal.group(1) if literal else ""
+                if branch[len(literal):len(literal) + 1] in ("?", "*", "+", "{") and literal:
+                    literal = literal[:-1]
+                hits = set(script for script in self.test_files()
+                           if (script.startswith(literal) if anchored else literal in script)) if literal else set()
+                if not hits:
+                    return "cannot tell the scripts matched by {}".format(branch)
+                matched.update(hits)
+        if matched.intersection(EXCLUDE_TEST_SCRIPTS):
+            return "matches a script run by every test plan"
+        self.impact.scripts.update(matched)
+        return None
+
+    def import_index(self):
+        """Map each python file under tests, and each changed one, to the files that import it."""
+        modules = set()
+        for dirpath, dirnames, filenames in os.walk(os.path.join(self.root, self.tests)):
+            dirnames[:] = [name for name in dirnames if name != "__pycache__"]
+            modules.update(os.path.relpath(os.path.join(dirpath, name), self.root)
+                           for name in filenames if name.endswith(".py"))
+        targets = modules.union(self.changed_modules)
+
+        importers = {}
+        for module in modules:
+            folder = os.path.dirname(module)
+            # Bare imports may resolve against any folder on sys.path, which pytest sets to an ancestor.
+            ancestors = [folder]
+            while ancestors[-1]:
+                ancestors.append(os.path.dirname(ancestors[-1]))
+            with open(os.path.join(self.root, module), "rb") as f:
+                imports = _parse_imports(f.read())
+            for level, name, names in imports:
+                if level:
+                    parts = folder.split("/") if folder else []
+                    if level - 1 > len(parts):
+                        continue
+                    bases = ["/".join(parts[:len(parts) - level + 1])]
+                else:
+                    bases = ancestors
+                for base in bases:
+                    for target in _module_files(base, name, names):
+                        if target in targets and target != module:
+                            importers.setdefault(target, set()).add(module)
+        return importers
+
+    def select_importers(self):
+        """Select the scripts that the importers of the changed python files select."""
+        if self.impact.all_reasons or not self.changed_modules:
+            return
+        importers = self.import_index()
+        queue = list(self.changed_modules)
+        seen = set(queue)
+        while queue:
+            module = queue.pop(0)
+            for importer in sorted(importers.get(module, ())):
+                if importer in seen:
+                    continue
+                seen.add(importer)
+                rel = importer[len(self.tests) + 1:]
+                kind = self.tests_kind(rel)
+                logger.info("%s imports %s: %s", importer, module, kind)
+                if kind == "shared":
+                    self.select_all(importer, "shared test code importing {}".format(module))
+                    return
+                if kind == "script":
+                    self.impact.scripts.add(rel)
+                elif kind == "feature":
+                    self.impact.features.add(rel.split("/", 1)[0])
+                queue.append(importer)
+
+
+def select_impacted_scripts(full_lists, diff_base, location):
+    """
+    Keep the scripts of full_lists that the changes from diff_base to HEAD can impact.
+
+    Args:
+        full_lists: Every script of each checker, relative to location.
+        diff_base: The commit the PR is diffed against.
+        location: The tests folder of the repository.
+
+    Returns:
+        Dict: The impacted scripts of each checker, without the checkers that have none.
+    """
+    try:
+        impact = _Analyzer(full_lists, diff_base, location).run()
+    except Exception:
+        logger.warning("Cannot classify the changes from %s, selecting every script", diff_base, exc_info=True)
+        impact = Impact()
+        impact.all_reasons.append("cannot classify the changes")
+    for reason in impact.all_reasons:
+        logger.info("Every script is selected for %s", reason)
+    return impact.select(full_lists)

@@ -77,3 +77,31 @@ PR_CHECKER_JOBS = {
 
 MAX_INSTANCE_NUMBER = 40
 MAX_GET_TOKEN_RETRY_TIMES = 3
+
+# Changed files that never widen the impacted area. They are excluded from the
+# PR trigger in azure-pipelines.yml, so keep the two lists in sync.
+EXCLUDED_PATHS = r"^(\.github|docs|sdn_tests)/|^LICENSE$|\.md$"
+
+# Topologies deployed by the jobs that run each checker's scripts in
+# pr_test_template.yml. A change to a topology file or to the cEOS templates
+# its neighbours render selects the full list of these checkers.
+# test_plan.py also reads the test set of .azure-pipelines/pr_test_scripts.yaml
+# named by the topology.
+PR_CHECKER_TOPOLOGIES = {
+    "t0_checker": ["t0"],
+    "t0-2vlans_checker": ["t0"],
+    "t0-sonic_checker": ["t0-64-32"],
+    "t0-vpp_checker": ["t0-vpp"],
+    "t1_checker": ["t1-lag", "t1-8-lag"],
+    "t1-lag-vpp_checker": ["t1-lag-vpp"],
+    "dpu_checker": ["dpu"],
+    "dualtor_checker": ["dualtor"],
+    "dualtor-aa-vpp_checker": ["dualtor-aa-vpp"],
+    "dualtor-vpp_checker": ["dualtor-vpp"],
+    "t2_checker": ["t2"],
+}
+
+# Checkers with a job whose neighbours are cEOS (the eos role) or SONiC (the
+# sonic role, VM_TYPE csonic or vsonic).
+SONIC_NEIGHBOR_CHECKERS = ["t0_checker", "t0-sonic_checker"]
+CEOS_NEIGHBOR_CHECKERS = [checker for checker in PR_CHECKER_TOPOLOGIES if checker != "t0-sonic_checker"]
