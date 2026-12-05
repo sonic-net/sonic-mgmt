@@ -313,7 +313,8 @@ class ParseTestbedTopoinfo():
         if 'topo_type' in topo_definition['topology']:
             vm_topo_config['topo_type'] = topo_definition['topology']['topo_type']
 
-        if 'VMs' in topo_definition['topology']:
+        if 'VMs' in topo_definition['topology'] and (
+                topo_name != 'generic' or topo_definition['topology']['VMs']):
             dut_asn = topo_definition['configuration_properties']['common']['dut_asn']
             vm_topo_config['dut_asn'] = dut_asn
             vm_topo_config['dut_type'] = topo_definition['configuration_properties']['common']['dut_type']

@@ -1,0 +1,59 @@
+- name: Read complete physical wiring for the DUT and its peers
+  conn_graph_facts:
+    anchor: ["{{ port_layout_dut }}"]
+    group: "{{ conn_graph_group | default(omit) }}"
+  delegate_to: localhost
+  register: fanout_layout_graph
+
+- name: Select declared physical fanouts
+  set_fact:
+    fanout_layout_peers: >-
+      {{ fanout_layout_graph.ansible_facts.device_conn[port_layout_dut].values() |
+         map(attribute='peerdevice') | unique | sort | list }}
+    fanout_port_config_facts: {}
+
+- name: Require native SONiC fanouts in the existing inventory
+  assert:
+    that:
+      - item in hostvars
+      - fanout_layout_graph.ansible_facts.device_info[item].Os == 'sonic'
+      - "'Fanout' in fanout_layout_graph.ansible_facts.device_info[item].Type"
+    fail_msg: "Generic paired breakout requires native SONiC fanout capabilities: {{ item }}"
+  loop: "{{ fanout_layout_peers }}"
+
+- name: Select existing native SONiC fanout credentials
+  vars:
+    login: "{{ hostvars[item] }}"
+  set_fact:
+    ansible_ssh_user: >-
+      {{ login.fanout_tacacs_user | default(login.fanout_tacacs_sonic_user | default(login.fanout_sonic_user)) }}
+    ansible_ssh_pass: >-
+      {{ login.fanout_tacacs_password if login.fanout_tacacs_user is defined else
+         (login.fanout_tacacs_sonic_password if login.fanout_tacacs_sonic_user is defined
+          else login.fanout_sonic_password) }}
+  delegate_to: "{{ item }}"
+  delegate_facts: true
+  loop: "{{ fanout_layout_peers }}"
+  no_log: true
+
+- name: Read canonical fanout capabilities without modifying the installed HWSKU
+  port_alias:
+    hwsku: "{{ fanout_layout_graph.ansible_facts.device_info[item].HwSku }}"
+    collect_config: true
+  delegate_to: "{{ item }}"
+  become: true
+  vars:
+    ansible_python_interpreter: "{{ hostvars[item].ansible_python_interpreter | default('/usr/bin/python3') }}"
+  loop: "{{ fanout_layout_peers }}"
+  register: fanout_native_configs
+
+- name: Combine native fanout capabilities with complete physical wiring
+  set_fact:
+    fanout_port_config_facts: >-
+      {{ fanout_port_config_facts | combine({item.item: item.ansible_facts.port_config_facts | combine({
+        'connections': fanout_layout_graph.ansible_facts.device_conn[item.item],
+        'port_vlans': fanout_layout_graph.ansible_facts.device_port_vlans[item.item],
+        'linked_ports': fanout_layout_graph.ansible_facts.device_linked_ports[item.item]})}) }}
+  loop: "{{ fanout_native_configs.results }}"
+  loop_control:
+    label: "{{ item.item }}"
