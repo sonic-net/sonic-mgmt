@@ -8,7 +8,8 @@ from tests.common.helpers.assertions import pytest_assert
 from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer
 from tests.common.config_reload import config_reload
 from tests.common.utilities import update_pfcwd_default_state
-from tests.common.helpers.pfcwd_helper import is_pfcwd_hw_recovery_enabled, get_pfcwd_hw_timer_limits
+from tests.common.helpers.pfcwd_helper import is_pfcwd_hw_recovery_enabled, get_pfcwd_hw_timer_limits, \
+    get_port_asic
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +123,7 @@ def cfg_teardown(duthost):
 
 
 @pytest.fixture(scope='class')
-def cfg_setup(setup_pfc_test, duthosts, enum_rand_one_per_hwsku_frontend_hostname):
+def cfg_setup(request, setup_pfc_test, duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """
     Class level automatic fixture. Prior to the test run, create all the templates
     needed for each individual test and copy them on the DUT.
@@ -136,6 +137,8 @@ def cfg_setup(setup_pfc_test, duthosts, enum_rand_one_per_hwsku_frontend_hostnam
     setup_info = setup_pfc_test
     pfc_wd_test_port = list(setup_info['test_ports'].keys())[0]
     hw_limits = get_pfcwd_hw_timer_limits(duthost, pfc_wd_test_port)
+    # PFC_WD is applied from the CONFIG_DB of the test port's ASIC
+    request.cls.cfggen_ns_option = get_port_asic(duthost, pfc_wd_test_port).cli_ns_option
     logger.info("Creating json templates for all config tests")
     cfg_params = generate_cfg_templates(pfc_wd_test_port, hw_limits)
     logger.info("Copying templates over to the DUT")
@@ -202,6 +205,8 @@ class TestPfcConfig(object):
     """
     Test case definition and helper function class
     """
+    cfggen_ns_option = ""
+
     def execute_test(self, duthost, syslog_marker, ignore_regex=None, expect_regex=None, expect_errors=False):
         """
         Helper function that loads each template on the DUT and verifies the expected behavior
@@ -229,7 +234,8 @@ class TestPfcConfig(object):
 
         loganalyzer.match_regex = []
         with loganalyzer(fail=not expect_errors):
-            cmd = "sonic-cfggen -j {}/{}.json --write-to-db".format(DUT_RUN_DIR, syslog_marker)
+            ns_option = "{} ".format(self.cfggen_ns_option) if self.cfggen_ns_option else ""
+            cmd = "sonic-cfggen {}-j {}/{}.json --write-to-db".format(ns_option, DUT_RUN_DIR, syslog_marker)
             out = duthost.command(cmd)
             pytest_assert(out["rc"] == 0, "Failed to execute cmd {}: Error: {}".format(cmd, out["stderr"]))
 
