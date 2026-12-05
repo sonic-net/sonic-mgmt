@@ -7953,6 +7953,42 @@ sensors_checks:
       - tmp464-i2c-28-48/JE0_C Diode/temp5_crit_alarm
       - tmp464-i2c-28-48/JE0_C Diode/temp5_fault
       - tmp464-i2c-28-48/JE0_C Diode/temp5_max_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_crit_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_lcrit_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_max_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_crit_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_lcrit_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_max_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_crit_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_lcrit_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_max_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_crit_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_lcrit_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_max_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_max_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_max_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_max_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_max_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_max_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_max_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_crit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_lcrit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_max_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_crit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_lcrit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_max_alarm
 
     compares:
       fan: [ ]
@@ -7986,6 +8022,30 @@ sensors_checks:
         - tmp464-i2c-28-48/JE1_C Diode/temp4_crit
       - - tmp464-i2c-28-48/JE0_C Diode/temp5_input
         - tmp464-i2c-28-48/JE0_C Diode/temp5_crit
+      - - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_input
+        - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_crit
+      - - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_input
+        - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_crit
+      - - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_input
+        - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_crit
+      - - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_input
+        - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_crit
+      - - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_input
+        - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_crit
+      - - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_input
+        - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_crit
+      - - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_input
+        - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_crit
+      - - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_input
+        - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_crit
+      - - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_input
+        - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_crit
+      - - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_input
+        - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_crit
+      - - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_input
+        - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_crit
+      - - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_input
+        - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_crit
 
     non_zero:
       fan:
@@ -8111,6 +8171,42 @@ sensors_checks:
       - tmp464-i2c-28-48/JE0_C Diode/temp5_crit_alarm
       - tmp464-i2c-28-48/JE0_C Diode/temp5_fault
       - tmp464-i2c-28-48/JE0_C Diode/temp5_max_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_crit_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_lcrit_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_max_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_crit_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_lcrit_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_max_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_crit_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_lcrit_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_max_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_crit_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_lcrit_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_max_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_max_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_max_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_max_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_max_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_max_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_max_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_crit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_lcrit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_max_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_crit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_lcrit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_max_alarm
 
     compares:
       fan: [ ]
@@ -8144,6 +8240,30 @@ sensors_checks:
         - tmp464-i2c-28-48/JE1_C Diode/temp4_crit
       - - tmp464-i2c-28-48/JE0_C Diode/temp5_input
         - tmp464-i2c-28-48/JE0_C Diode/temp5_crit
+      - - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_input
+        - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_crit
+      - - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_input
+        - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_crit
+      - - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_input
+        - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_crit
+      - - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_input
+        - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_crit
+      - - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_input
+        - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_crit
+      - - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_input
+        - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_crit
+      - - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_input
+        - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_crit
+      - - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_input
+        - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_crit
+      - - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_input
+        - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_crit
+      - - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_input
+        - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_crit
+      - - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_input
+        - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_crit
+      - - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_input
+        - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_crit
 
     non_zero:
       fan:
@@ -8269,6 +8389,42 @@ sensors_checks:
       - tmp464-i2c-28-48/JE0_C Diode/temp5_crit_alarm
       - tmp464-i2c-28-48/JE0_C Diode/temp5_fault
       - tmp464-i2c-28-48/JE0_C Diode/temp5_max_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_crit_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_lcrit_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_max_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_crit_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_lcrit_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_max_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_crit_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_lcrit_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_max_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_crit_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_lcrit_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_max_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_max_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_max_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_max_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_max_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_max_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_max_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_crit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_lcrit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_max_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_crit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_lcrit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_max_alarm
 
     compares:
       fan: [ ]
@@ -8302,6 +8458,30 @@ sensors_checks:
         - tmp464-i2c-28-48/JE1_C Diode/temp4_crit
       - - tmp464-i2c-28-48/JE0_C Diode/temp5_input
         - tmp464-i2c-28-48/JE0_C Diode/temp5_crit
+      - - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_input
+        - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_crit
+      - - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_input
+        - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_crit
+      - - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_input
+        - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_crit
+      - - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_input
+        - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_crit
+      - - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_input
+        - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_crit
+      - - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_input
+        - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_crit
+      - - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_input
+        - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_crit
+      - - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_input
+        - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_crit
+      - - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_input
+        - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_crit
+      - - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_input
+        - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_crit
+      - - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_input
+        - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_crit
+      - - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_input
+        - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_crit
 
     non_zero:
       fan:
@@ -8427,6 +8607,42 @@ sensors_checks:
       - tmp464-i2c-28-48/JE0_C Diode/temp5_crit_alarm
       - tmp464-i2c-28-48/JE0_C Diode/temp5_fault
       - tmp464-i2c-28-48/JE0_C Diode/temp5_max_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_crit_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_lcrit_alarm
+      - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_max_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_crit_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_lcrit_alarm
+      - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_max_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_crit_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_lcrit_alarm
+      - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_max_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_crit_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_lcrit_alarm
+      - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_max_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_max_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_max_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_crit_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_lcrit_alarm
+      - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_max_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_max_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_max_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_crit_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_lcrit_alarm
+      - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_max_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_crit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_lcrit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_max_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_crit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_lcrit_alarm
+      - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_max_alarm
 
     compares:
       fan: [ ]
@@ -8460,6 +8676,30 @@ sensors_checks:
         - tmp464-i2c-28-48/JE1_C Diode/temp4_crit
       - - tmp464-i2c-28-48/JE0_C Diode/temp5_input
         - tmp464-i2c-28-48/JE0_C Diode/temp5_crit
+      - - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_input
+        - raa228228-i2c-25-4c/POS0V75_VDDC_JE0/temp1_crit
+      - - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_input
+        - raa228228-i2c-25-4c/POS0V75_RTVDD_JE0/temp2_crit
+      - - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_input
+        - raa228228-i2c-25-4d/POS0V75_VDDC_JE1/temp1_crit
+      - - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_input
+        - raa228228-i2c-25-4d/POS0V75_RTVDD_JE1/temp2_crit
+      - - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_input
+        - isl68221-i2c-25-54/POS1V2_HBM0_VDD_JE0/temp1_crit
+      - - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_input
+        - isl68221-i2c-25-54/POS1V2_HBM1_VDD_JE0/temp2_crit
+      - - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_input
+        - isl68221-i2c-25-54/POS1V2_TVDD_JE0/temp3_crit
+      - - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_input
+        - isl68221-i2c-25-55/POS1V2_HBM0_VDD_JE1/temp1_crit
+      - - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_input
+        - isl68221-i2c-25-55/POS1V2_HBM1_VDD_JE1/temp2_crit
+      - - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_input
+        - isl68221-i2c-25-55/POS1V2_TVDD_JE1/temp3_crit
+      - - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_input
+        - isl68225-i2c-25-61/QSFP_3V3_LEFT/temp1_crit
+      - - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_input
+        - isl68225-i2c-25-61/QSFP_3V3_RIGHT/temp2_crit
 
     non_zero:
       fan:
