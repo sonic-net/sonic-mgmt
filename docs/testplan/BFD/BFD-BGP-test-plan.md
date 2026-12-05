@@ -6,6 +6,7 @@
 | --- | ---------- | ------ | ---------------------------- |
 | 0.1 | 12/02/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/03/2026 | Khozema Miyaji | Address review comments: OVS flows, caclmgrd BFD rule, timers by neighbor type, FRR configuration modes, COPP `always_enabled`, expected values, and run time |
+| 0.3 | 12/05/2026 | Khozema Miyaji | TC-6.4: correct the default warm-reboot data plane limit (0 seconds on physical testbeds) |
 
 ## Table of Contents
 
@@ -735,7 +736,7 @@ In default mode, `bfdd` and the BFD configuration are not restored after a `bgp`
   - In step 5:
     - the neighbor BFD session for the DUT is `down`
     - the DUT routes are kept on the neighbors as stale routes
-  - Data plane disruption is within the limit used by the existing warm-reboot test for the same topology: the `--reboot_limit` option of `tests/common/fixtures/advanced_reboot.py`, passed to the advanced-reboot PTF test as `reboot_limit_in_seconds` (30 seconds by default).
+  - Data plane disruption is within the limit used by the existing warm-reboot test for the same topology: the `--reboot_limit` option of `tests/common/fixtures/advanced_reboot.py`, passed to the advanced-reboot PTF test as `reboot_limit_in_seconds`. Without the option, the fixture uses 0 seconds for `warm-reboot` on physical testbeds (no data plane downtime) and 215 seconds on KVM. The 30-second default applies only to the other reboot types.
   - After reboot, BFD and BGP return to Up, and the stale routes are refreshed.
 
 #### TC-6.5 Fast reboot and cold reboot
