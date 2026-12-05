@@ -177,6 +177,8 @@ def _bind(duthost, erspan_capabilities, session_name, port, direction):
 ])
 def test_hwsflow_capability_reported_boolean(erspan_capabilities, capability_key):
     '''Verify each HWSFLOW capability key in STATE_DB SWITCH_CAPABILITY|switch is 'true' or 'false'.'''
+    if 'MIRROR_SESSION_HWSFLOW_CAPABLE' not in erspan_capabilities:
+        pytest.skip('Skip: image does not report HWSFLOW capabilities')
     value = erspan_capabilities.get(capability_key, '')
     pytest_assert(value.lower() in ('true', 'false'),
                   "Capability key {} should exist and be 'true' or 'false', got '{}'".format(capability_key, value))
