@@ -11,8 +11,10 @@ import ipaddress
 import json
 
 from _pytest.outcomes import OutcomeException
+from ansible.errors import AnsibleConnectionFailure as AnsibleCoreConnectionFailure
 from pytest_ansible.errors import AnsibleConnectionFailure
 from paramiko.ssh_exception import AuthenticationException
+from retry import retry
 
 from tests.common import config_reload
 from tests.common.helpers.assertions import pytest_assert as pt_assert
@@ -260,9 +262,11 @@ def ports_list(duthosts, rand_one_dut_hostname, rand_selected_dut, tbinfo):
     return ports
 
 
+@retry((AnsibleConnectionFailure, AnsibleCoreConnectionFailure), tries=3, delay=2, logger=logger)
 def check_orch_cpu_utilization(dut, orch_cpu_threshold, timeout):
     """
     Wait on the DUT for five consecutive orchagent CPU samples below the threshold.
+    Retry connection failures up to three attempts, but do not retry a not-ready result.
 
     Args:
         dut: DUT host object

@@ -44,6 +44,12 @@ arguments are omitted. Readiness results contain only matching processes; the
 psutil path avoids collecting expensive statistics for unrelated processes on
 every sample.
 
+The eBGP readiness helper retries Ansible connection failures up to three total
+attempts, with a two-second delay between attempts and a warning for each retry.
+Each attempt retains the supplied DUT-local sampling timeout. A valid not-ready
+result and non-connection errors are not retried; an exhausted connection failure
+is propagated to the existing eBGP cleanup path.
+
 ## Arguments
 - `delay_interval` - delay between polling (in seconds)
     - Required: `False`
