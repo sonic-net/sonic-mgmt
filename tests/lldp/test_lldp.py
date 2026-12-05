@@ -412,14 +412,9 @@ def verify_lldp_table(duthost, intf_status_output, test_name=""):
                 ifaces.add(interface)
         return ifaces
 
-    # show lldp table is a remote-neighbor table: eth0 appears only when the
-    # management path delivers LLDP frames. Log presence/absence; do not assert.
-    # DUT-side coverage that lldpd manages eth0 is in verify_lldpcli_interfaces.
+    # Neighbor table: do not assert eth0. DUT-side coverage that lldpd
+    # manages eth0 is in verify_lldpcli_interfaces.
     lldp_table_interfaces = _parse_lldp_table()
-    if 'eth0' in lldp_table_interfaces:
-        logger.info("eth0 present in LLDP table{}".format(context))
-    else:
-        logger.info("eth0 not in LLDP table (no management LLDP neighbor){}".format(context))
 
     logger.info("LLDP table interfaces{}: {}".format(context, sorted(lldp_table_interfaces)))
     logger.info("LLDP table interfaces in total: {}".format(len(lldp_table_interfaces)))
@@ -570,12 +565,6 @@ def verify_lldpctl_facts(duthost, enum_frontend_asic_index, intf_status_output, 
         asic_instance_id=enum_frontend_asic_index,
         skip_interface_pattern_list=["Ethernet-BP", "Ethernet-IB"] + internal_port_list
     )['ansible_facts']
-
-    # lldpctl_facts is a neighbor table: eth0 is present only with a mgmt LLDP peer.
-    if 'eth0' in lldpctl_facts.get('lldpctl', {}):
-        logger.info("eth0 present in lldpctl_facts{}".format(context))
-    else:
-        logger.info("eth0 not in lldpctl_facts (no management LLDP neighbor){}".format(context))
 
     # Get interfaces from lldpctl_facts (excluding eth0)
     lldpctl_facts_interfaces = set(lldpctl_facts.get('lldpctl', {}).keys()) - {'eth0'}
