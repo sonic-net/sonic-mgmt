@@ -155,18 +155,21 @@ def get_fdb_dict(ptfadapter, vlan_table, dummay_mac_count):
     return fdb
 
 
-def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, rand_one_dut_hostname, ptfhost,
+# rotate_syslog enum-parametrizes this test, so on active-standby dualtor only an enum-ToR marker sets up the mux.
+@pytest.mark.dualtor_active_standby_toggle_to_enum_tor_manual_mode
+def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost,
                       get_function_completeness_level, rotate_syslog):
+    """Send ARP requests from many dummy MACs on each VLAN member port and verify the DUT learns them."""
 
     # Perform FDB clean up before each test
-    fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
+    fdb_cleanup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, fanouthosts)
 
     normalized_level = get_function_completeness_level
     if normalized_level is None:
         normalized_level = "debug"
     loop_times = LOOP_TIMES_LEVEL_MAP[normalized_level]
 
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     conf_facts = duthost.config_facts(host=duthost.hostname, source="persistent")['ansible_facts']
 
     # reinitialize data plane due to above changes on PTF interfaces
@@ -192,6 +195,9 @@ def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, rand_one_dut_hostname, 
     name = list(conf_facts['VLAN'].keys())[0]
     vlan = conf_facts['VLAN'][name]
     vlan_id = int(vlan['vlanid'])
+    # Dualtor VLANs use a shared MAC instead of router_mac. ARPs sent to router_mac are unknown
+    # unicast there and get flooded to all VLAN members, so send them to the VLAN MAC instead.
+    dst_mac = vlan.get('mac', router_mac)
     vlan_table[vlan_id] = []
 
     for ifname in list(conf_facts['VLAN_MEMBER'][name].keys()):
@@ -229,7 +235,7 @@ def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, rand_one_dut_hostname, 
             port_index = port_list[(port_index_start + i) % len(port_list)]
             dummy_mac_set = dummy_mac_list[(port_index_start + i) % len(port_list)]
             for dummy_mac in dummy_mac_set:
-                send_arp_request(ptfadapter, port_index, dummy_mac, router_mac, vlan_id)
+                send_arp_request(ptfadapter, port_index, dummy_mac, dst_mac, vlan_id)
 
         time.sleep(FDB_POPULATE_SLEEP_TIMEOUT)
         pytest_assert(
@@ -241,7 +247,7 @@ def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, rand_one_dut_hostname, 
         # Flush dataplane
         ptfadapter.dataplane.flush()
         time.sleep(10)
-        fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
+        fdb_cleanup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, fanouthosts)
         # Wait for 10 seconds before starting next loop
         time.sleep(10)
 
