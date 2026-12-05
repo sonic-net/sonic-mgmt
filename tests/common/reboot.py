@@ -199,6 +199,11 @@ REBOOT_CAUSE_HISTORY_TITLE = ["name", "cause", "time", "user", "comment"]
 # Retry logic config
 MAX_RETRIES = 3
 RETRY_BACKOFF_SECONDS = 15
+# reboot() attaches to the DUT console before rebooting, with one try this long.
+CONSOLE_ATTACH_TIMEOUT_S = 10
+# collect_mgmt_config_by_console() logs in after the SSH wait failed, when the DUT may still
+# be booting: each login try waits up to this long for the DUT's login prompt.
+CONSOLE_MGMT_CONFIG_TIMEOUT_S = 60
 
 
 def check_warmboot_finalizer_inactive(duthost):
@@ -434,29 +439,14 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
         logger.info('Fetching reboot cause history before rebooting')
         prev_reboot_cause_history = duthost.show_and_parse("show reboot-cause history")
 
-    console_obj = None
-    # Set right before the reboot to tell a still-running console worker to stop
-    # writing to the DUT serial line (see below): console_thread_res.get(timeout=)
-    # does NOT cancel the ThreadPool task, so the worker can outlive the timeout.
-    reboot_started_event = threading.Event()
-    console_thread_res = pool.apply_async(
-        collect_console_log, args=(duthost, localhost),
-        kwds={"cancel_event": reboot_started_event})
-
-    # Block and wait for console to be ready before starting reboot
-    console_wait_max_seconds = 10
-    logger.info(f"Waiting up to {console_wait_max_seconds}s for console connection before reboot...")
+    # Attach to the DUT console before rebooting, so it is on the line through the boot. The
+    # attach does not log in or write to the line; the reboot goes ahead without it if it
+    # does not attach in time or fails.
     try:
-        console_obj = console_thread_res.get(timeout=console_wait_max_seconds)
-    except Exception as e:
-        logger.warning(f"Console connection timed out or failed: {e}, proceeding with reboot anyway")
+        console_obj = collect_console_log(duthost, localhost)
+    except Exception as err:
+        logger.warning(f"Could not attach to the DUT console, rebooting without it: {err}")
         console_obj = None
-
-    # The reboot is about to start. Signal any console worker still running its
-    # session preparation (the get(timeout=) above did not cancel it) to stop
-    # writing to the DUT: a late login/wake-up CR must not land in the bootloader
-    # autoboot window and trap the DUT -- the exact race this fix guards against.
-    reboot_started_event.set()
 
     # Capture a monotonic timestamp on the test host right before issuing the reboot.
     reboot_start_time = time.monotonic()
@@ -481,6 +471,9 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
 
     # if wait_for_ssh flag is False, do not wait for dut to boot up
     if not wait_for_ssh:
+        if console_obj:
+            console_obj.disconnect()
+            logger.info('end: collect console log')
         pool.terminate()
         return
 
@@ -495,6 +488,9 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
         raise Exception(f"dut not start: {err}")
 
     if return_after_reconnect:
+        if console_obj:
+            console_obj.disconnect()
+            logger.info('end: collect console log')
         return
 
     logger.info('waiting for switch {} to initialize'.format(hostname))
@@ -821,42 +817,35 @@ def check_determine_reboot_cause_service(dut):
             Current sub-state: {sub_state}"
 
 
-def try_create_dut_console(duthost, localhost, conn_graph_facts, creds, cancel_event=None):
+def try_create_dut_console(duthost, localhost, conn_graph_facts, creds, **kwargs):
     try:
-        dut_console = create_duthost_console(duthost, localhost, conn_graph_facts, creds,
-                                             cancel_event=cancel_event)
+        dut_console = create_duthost_console(duthost, localhost, conn_graph_facts, creds, **kwargs)
     except Exception as err:
         logger.warning(f"Fail to create dut console. Please check console config or if console works or not. {err}")
         return None
-    logger.info("creating dut console succeeds")
+    if dut_console:
+        logger.info("creating dut console succeeds")
     return dut_console
 
 
-def collect_console_log(duthost, localhost, cancel_event=None):
+def collect_console_log(duthost, localhost):
     """
-    Collect console log during reboot.
+    Attach to the DUT console line before a reboot.
 
-    This function blocks until console connection is established or fails.
-    The caller should use pool.apply_async().get(timeout=X) to wait for the result.
-
-    Args:
-        duthost: DUT host object
-        localhost: localhost object
-        cancel_event: optional threading.Event the caller sets right before it
-            reboots the DUT. Once set, the console connection stops writing to the
-            DUT serial line so a late CR cannot interrupt bootloader autoboot.
+    The attached console does not log in to the DUT and never writes to the line, so it
+    cannot interrupt a bootloader autoboot countdown. The attach gets one try of
+    CONSOLE_ATTACH_TIMEOUT_S seconds, so the reboot is not held up.
 
     Returns:
-        ConsoleHost object if successful, None otherwise
+        The attached console, or None if it did not attach
     """
-    creds = creds_on_dut(duthost)
     conn_graph_facts = get_graph_facts(duthost, localhost, [duthost.hostname])
-    dut_console = try_create_dut_console(duthost, localhost, conn_graph_facts, creds,
-                                         cancel_event=cancel_event)
-    if dut_console:
-        logger.info("Console connection established successfully")
-    else:
+    dut_console = try_create_dut_console(duthost, localhost, conn_graph_facts, None, attach_only=True,
+                                         timeout_s=CONSOLE_ATTACH_TIMEOUT_S, attempts=1)
+    if not dut_console:
         logger.warning("dut console is not ready, we cannot get log by console")
+        return None
+    logger.info("start: collect console log")
     return dut_console
 
 
@@ -942,19 +931,10 @@ def collect_mgmt_config_by_console(duthost, localhost):
     logger.info("Start: collect mgmt config by console")
     creds = creds_on_dut(duthost)
     conn_graph_facts = get_graph_facts(duthost, localhost, [duthost.hostname])
-    dut_console = try_create_dut_console(duthost, localhost, conn_graph_facts, creds)
+    # SSH did not come back in time, so the DUT may still be booting: wait for its login prompt.
+    dut_console = try_create_dut_console(duthost, localhost, conn_graph_facts, creds,
+                                         wait_for_boot=True, timeout_s=CONSOLE_MGMT_CONFIG_TIMEOUT_S)
     if dut_console:
-        # try_create_dut_console may hand back a console that deferred its
-        # session preparation because the DUT was still in the bootloader/boot
-        # stage. Such an object has no established prompt, so send_command would
-        # just time out (and, historically, could nudge the bootloader). Skip the
-        # console commands in that case rather than driving a half-initialized
-        # session.
-        if getattr(dut_console, "_bootloader_deferred", False):
-            logger.warning("DUT appears stuck in bootloader/boot stage; "
-                           "skipping console mgmt-config commands")
-            dut_console.disconnect()
-            return
         dut_console.send_command("ip a s eth0")
         dut_console.send_command("show ip int")
         dut_console.disconnect()
