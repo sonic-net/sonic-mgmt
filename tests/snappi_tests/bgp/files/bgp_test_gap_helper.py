@@ -75,6 +75,8 @@ def run_bgp_scalability_v4_v6(snappi_api,
         ipv6_prefix: ipv6 prefix length
     """
 
+    global temp_tg_port
+    temp_tg_port = tgen_ports
     port_count = multipath + 1
 
     """ Create bgp config on dut """
@@ -119,24 +121,21 @@ def duthost_bgp_scalability_config(duthost, tgen_ports, multipath):
     temp_tg_port = tgen_ports
     for i in range(port_count):
         port = tgen_ports[i]
-        intf_config = (
-            f"sudo config interface ip remove {port['peer_port']} {port['peer_ip']}/{port['prefix']}\n"
-            f"sudo config interface ip remove {port['peer_port']} {port['peer_ipv6']}/{port['ipv6_prefix']}\n"
-        )
+        asic = duthost.get_port_asic_instance(port['peer_port'])
         logger.info(f"Removing IPs from {port['peer_port']}")
-        duthost.shell(intf_config)
+        asic.config_ip_intf(port['peer_port'], f"{port['peer_ip']}/{port['prefix']}", 'remove')
+        asic.config_ip_intf(port['peer_port'], f"{port['peer_ipv6']}/{port['ipv6_prefix']}", 'remove')
 
     for i in range(port_count):
         port = tgen_ports[i]
         idx = i + 1
-        portchannel_config = (
-            f"sudo config portchannel add PortChannel{idx} \n"
-            f"sudo config portchannel member add PortChannel{idx} {port['peer_port']}\n"
-            f"sudo config interface ip add PortChannel{idx} {port['peer_ip']}/{port['prefix']}\n"
-            f"sudo config interface ip add PortChannel{idx} {port['peer_ipv6']}/{port['ipv6_prefix']}\n"
-        )
+        asic = duthost.get_port_asic_instance(port['peer_port'])
+        portchannel = f"PortChannel{idx}"
         logger.info(f"Configuring {port['peer_port']} to PortChannel{idx}")
-        duthost.shell(portchannel_config)
+        asic.config_portchannel(portchannel, 'add')
+        asic.config_portchannel_member(portchannel, port['peer_port'], 'add')
+        asic.config_ip_intf(portchannel, f"{port['peer_ip']}/{port['prefix']}", 'add')
+        asic.config_ip_intf(portchannel, f"{port['peer_ipv6']}/{port['ipv6_prefix']}", 'add')
 
     duthost.command("sudo config save -y")
     # BGP Configuration
@@ -209,7 +208,8 @@ def __tgen_bgp_config(snappi_api,
         dual_stack_flag: notation for dual or single stack
     """
     config = snappi_api.config()
-    snappi_api.enable_scaling(True)
+    if hasattr(snappi_api, 'enable_scaling'):
+        snappi_api.enable_scaling(True)
     p1, p2 = (
         config.ports.port(name="Source", location=temp_tg_port[0]['location'])
         .port(name="Destination", location=temp_tg_port[1]['location'])
@@ -240,7 +240,7 @@ def __tgen_bgp_config(snappi_api,
     # Source
     config.devices.device(name='Tx')
     eth_1 = config.devices[0].ethernets.add()
-    eth_1.connection.port_name = lag1.name
+    eth_1.connection.lag_name = lag1.name
     eth_1.name = 'Ethernet 1'
     eth_1.mac = "00:14:0a:00:00:01"
     ipv4_1 = eth_1.ipv4_addresses.add()
@@ -256,7 +256,7 @@ def __tgen_bgp_config(snappi_api,
     # Destination
     config.devices.device(name="Rx")
     eth_2 = config.devices[1].ethernets.add()
-    eth_2.connection.port_name = lag2.name
+    eth_2.connection.lag_name = lag2.name
     eth_2.name = 'Ethernet 2'
     eth_2.mac = "00:14:01:00:00:01"
     ipv4_2 = eth_2.ipv4_addresses.add()
@@ -377,7 +377,7 @@ def get_convergence_for_remote_link_failover(snappi_api,
 
         def create_v4_topo():
             eth = config.devices[0].ethernets.add()
-            eth.connection.port_name = config.lags[0].name
+            eth.connection.lag_name = config.lags[0].name
             eth.name = 'Ethernet 1'
             eth.mac = "00:00:00:00:00:01"
             ipv4 = eth.ipv4_addresses.add()
@@ -394,7 +394,7 @@ def get_convergence_for_remote_link_failover(snappi_api,
                     m = hex(i).split('0x')[1]
 
                 ethernet_stack = config.devices[i - 1].ethernets.add()
-                ethernet_stack.connection.port_name = config.lags[i - 1].name
+                ethernet_stack.connection.lag_name = config.lags[i - 1].name
                 ethernet_stack.name = 'Ethernet %d' % i
                 ethernet_stack.mac = "00:00:00:00:00:%s" % m
                 ipv4_stack = ethernet_stack.ipv4_addresses.add()
@@ -422,7 +422,7 @@ def get_convergence_for_remote_link_failover(snappi_api,
 
         def create_v6_topo():
             eth = config.devices[0].ethernets.add()
-            eth.connection.port_name = config.lags[0].name
+            eth.connection.lag_name = config.lags[0].name
             eth.name = 'Ethernet 1'
             eth.mac = "00:00:00:00:00:01"
             ipv6 = eth.ipv6_addresses.add()
@@ -438,7 +438,7 @@ def get_convergence_for_remote_link_failover(snappi_api,
                 else:
                     m = hex(i).split('0x')[1]
                 ethernet_stack = config.devices[i - 1].ethernets.add()
-                ethernet_stack.connection.port_name = config.lags[i - 1].name
+                ethernet_stack.connection.lag_name = config.lags[i - 1].name
                 ethernet_stack.name = 'Ethernet %d' % i
                 ethernet_stack.mac = "00:00:00:00:00:%s" % m
                 ipv6_stack = ethernet_stack.ipv6_addresses.add()
@@ -475,7 +475,13 @@ def get_convergence_for_remote_link_failover(snappi_api,
             flow = config.flows.flow(name='IPv6_Traffic_%d' % routes)[-1]
         else:
             raise Exception('Invalid route type given')
-        flow.tx_rx.device.tx_names = [config.devices[0].name]
+        # Source must be the IP interface (not the Ethernet) so traffic generator builds
+        # an IPv4/IPv6 traffic item towards the BGP route-range endpoints.
+        tx_eth = config.devices[0].ethernets[0]
+        if route_type == 'IPv4':
+            flow.tx_rx.device.tx_names = [tx_eth.ipv4_addresses[0].name]
+        else:
+            flow.tx_rx.device.tx_names = [tx_eth.ipv6_addresses[0].name]
         flow.tx_rx.device.rx_names = rx_flows
         flow.size.fixed = 1024
         flow.rate.percentage = 100
@@ -515,8 +521,9 @@ def get_convergence_for_remote_link_failover(snappi_api,
             for flow in flows:
                 tx_frate.append(flow.frames_tx_rate)
                 rx_frate.append(flow.frames_rx_rate)
-            assert abs(sum(tx_frate) - sum(rx_frate)) < 500, "Traffic has not converged after lroute withdraw \
-                       TxFrameRate:{},RxFrameRate:{}".format(sum(tx_frate), sum(rx_frate))
+            assert abs(sum(tx_frate) - sum(rx_frate)) / sum(rx_frate) < 0.00002, \
+                "Traffic has not converged after lroute withdraw TxFramerate:{},RxFrameRate:{}"\
+                .format(sum(tx_frate), sum(rx_frate))
             logger.info("Traffic has converged after route withdraw")
 
             """ Get control plane to data plane convergence value """

@@ -11,6 +11,7 @@ from tests.common.utilities import skip_release
 from tests.common.utilities import wait_tcp_connection
 from tests.common.utilities import wait_until
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.bgp import namespace_cli_arg
 from tests.common2.routing.bgp.bgp_route_control import update_routes
 from tests.common.gu_utils import get_bgp_speaker_runningconfig
 from tests.common.gu_utils import apply_patch, expect_op_success
@@ -28,15 +29,17 @@ pytestmark = [pytest.mark.topology("t0")]
 
 
 @pytest.fixture(autouse=True, scope="module")
-def check_image_version(duthost):
+def check_image_version(duthosts, rand_one_dut_hostname):
     """Skips this test if the SONiC image installed on DUT is older than 202205
 
     Args:
-        duthost: Hostname of DUT.
+        duthosts: DUT host objects.
+        rand_one_dut_hostname: Hostname selected for this test module.
 
     Returns:
         None.
     """
+    duthost = duthosts[rand_one_dut_hostname]
     skip_release(duthost, ["201811", "201911", "202012", "202106", "202111"])
 
 
@@ -110,6 +113,7 @@ class BgpDualAsn:
         self.peer_subnets_v6 = []
         self.peer_addrs = []
         self.peer_addrs_v6 = []
+        self.ptf_ports = []
 
     def __gen_vlan_subnets(self, vlan_ipv4_entry, vlan_ipv6_entry):
         # Generate peer ipv4 addresses
@@ -238,6 +242,8 @@ class BgpDualAsn:
 
         # setup ip addr and routes on ptf
         # config ip addresses on one ptf port to avoid FDB, ND Cache mismatch issue
+        # flush addresses left on the port by other modules (e.g. sflow collector IPs) first
+        ptfhost.shell("ip addr flush dev {} scope global".format(self.ptf_ports[0]))
         for i in range(0, 2):
             ptfhost.shell(
                 "ip addr add %s/%d dev %s:%s"
@@ -271,9 +277,11 @@ class BgpDualAsn:
         except Exception:
             logger.info("route may already exists, ignore error !")
 
-        # Issue a ping command to populate entry for next_hop
+        # Issue a ping command to populate entry for next_hop. Set the sender IP explicitly:
+        # by default arping uses the port's first IPv4 address, and the DUT (arp_ignore=2)
+        # ignores requests whose sender is not in the Vlan subnet.
         for port in self.ptf_ports:
-            ptfhost.shell("arping %s -I %s -c 6" % (vlan_addr, port))
+            ptfhost.shell("arping %s -I %s -S %s -c 6" % (vlan_addr, port, self.peer_addrs[0]))
 
     def dual_asn_teardown(self, duthosts, rand_one_dut_hostname, ptfhost):
         logger.info("########### Teardown for bgp dual-asn testing ###########")
@@ -290,9 +298,9 @@ class BgpDualAsn:
         del_keys = " ".join('"BGP_PEER_RANGE|{}"'.format(n) for n in test_peer_ranges)
         ns_list = duthost.get_frontend_asic_namespace_list() or [None]
         for ns in ns_list:
-            ns_flag = "-n {} ".format(ns) if ns else ""
+            ns_flag = namespace_cli_arg(ns)
             duthost.shell(
-                "sonic-db-cli {}CONFIG_DB del {}".format(ns_flag, del_keys),
+                "sonic-db-cli {} CONFIG_DB del {}".format(ns_flag, del_keys),
                 module_ignore_errors=True
             )
 
@@ -514,9 +522,10 @@ def test_bgp_dual_asn_v4(
     duthost = duthosts[rand_one_dut_hostname]
 
     dualAsn = BgpDualAsn()
-    dualAsn.dual_asn_setup(duthosts, rand_one_dut_hostname, ptfhost, localhost, tbinfo)
 
     try:
+        dualAsn.dual_asn_setup(duthosts, rand_one_dut_hostname, ptfhost, localhost, tbinfo)
+
         # peer range group cleanup
         bgp_peer_range_config_cleanup(duthost)
 
