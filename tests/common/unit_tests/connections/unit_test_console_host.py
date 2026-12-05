@@ -107,3 +107,16 @@ def test_no_cancel_event_never_injected(console_type):
     # receive the kwarg at all.
     kwargs = _capture_init_kwargs(console_type, None)
     assert "cancel_event" not in kwargs
+
+
+@pytest.mark.parametrize("console_type", [CONSOLE_SSH, CONSOLE_TELNET])
+def test_attach_only_reaches_ssh_and_telnet_consoles(console_type):
+    cls = console_host_mod.ConsoleTypeMapper[console_type]
+    with mock.patch.object(cls, "__init__", return_value=None) as mocked_init:
+        ConsoleHost(console_type=console_type, attach_only=True, **_COMMON_KWARGS)
+    assert mocked_init.call_args.kwargs["attach_only"] is True
+
+
+def test_attach_only_is_refused_for_other_consoles():
+    with pytest.raises(ValueError, match="attach_only is not supported"):
+        ConsoleHost(console_type=CONSOLE_CONSERVER, attach_only=True, **_COMMON_KWARGS)
