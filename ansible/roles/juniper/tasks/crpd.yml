@@ -1,0 +1,144 @@
+# ansible/roles/juniper/tasks/crpd.yml
+
+- include_tasks: crpd_config.yml
+
+###############################################################################
+# 1. VARIABLE INITIALIZATION
+###############################################################################
+- name: Set base facts and container paths
+  set_fact:
+    node_cfg: "{{ configuration[hostname] }}"
+    container_name: "crpd_{{ hostvars[inventory_hostname].vm_set_name }}_{{ inventory_hostname }}"
+
+- name: Identify LACP member interfaces
+  set_fact:
+    lacp_member_list: "{{ node_cfg.interfaces | dict2items | selectattr('value.lacp', 'defined') | map(attribute='key') | list }}"
+
+# A neighbor with LACP members gets a bond, whatever the topology type is.
+- name: Determine whether the neighbor uses a LAG
+  set_fact:
+    has_lag: "{{ lacp_member_list | length > 0 }}"
+    bond_name: "{{ node_cfg.bond_iface | default('bond0') }}"
+
+- name: Determine Target Interface Name and Data
+  set_fact:
+    # With a LAG the L3 data is under 'Port-Channel1', otherwise under the first Ethernet with an IPv4 address.
+    target_inventory_key: >-
+      {{ 'Port-Channel1' if has_lag
+         else (node_cfg.interfaces | dict2items | selectattr('value.ipv4', 'defined') | selectattr('key', 'match', '^Ethernet') | first).key }}
+
+- name: Extract L3 configuration data
+  set_fact:
+    l3_data: "{{ node_cfg.interfaces[target_inventory_key] }}"
+    # The actual interface name inside the container OS
+    linux_ifname: "{{ bond_name if has_lag else target_inventory_key }}"
+
+###############################################################################
+# 2. CONTAINER DEPLOYMENT
+###############################################################################
+- name: Create and Start cRPD Container
+  become: yes
+  docker_container:
+    name: "{{ container_name }}"
+    image: "{{ crpd_image }}"
+    state: started
+    privileged: yes
+    network_mode: "container:net_{{ vm_set_name }}_{{ inventory_hostname }}"
+    capabilities: [ net_admin ]
+  delegate_to: "{{ VM_host[0] }}"
+
+- name: Wait for the Junos CLI of the cRPD container
+  become: yes
+  command: docker exec {{ container_name }} cli -c "show version"
+  delegate_to: "{{ VM_host[0] }}"
+  register: crpd_cli
+  until: crpd_cli.rc == 0 and crpd_cli.stdout | trim | length > 0
+  retries: 30
+  delay: 2
+  changed_when: false
+
+###############################################################################
+# 3. JUNOS CONFIGURATION (junos.conf)
+###############################################################################
+- name: Set config path
+  set_fact:
+    _crpd_cfg: "/data/crpd/crpd_{{ vm_set_name }}_{{ inventory_hostname }}/junos.conf"
+
+- name: Copy config into cRPD container
+  become: yes
+  command: docker cp {{ _crpd_cfg }} {{ container_name }}:/config/junos.conf
+  delegate_to: "{{ VM_host[0] }}"
+
+- name: Load and commit config inside cRPD
+  become: yes
+  command: docker exec {{ container_name }} cli -c "configure; load merge /config/junos.conf; commit"
+  delegate_to: "{{ VM_host[0] }}"
+  register: crpd_commit
+  failed_when: crpd_commit.rc != 0 or 'commit complete' not in crpd_commit.stdout
+
+###############################################################################
+# 4. LINUX NETWORKING (bond for a LAG neighbor, plain Ethernet otherwise)
+###############################################################################
+- name: Configure Container Networking Stack
+  become: yes
+  shell: |
+    docker exec {{ container_name }} bash -ec '
+    {% if has_lag %}
+      ip link del {{ bond_name }} 2>/dev/null || true
+      ip link add {{ bond_name }} type bond mode 802.3ad lacp_rate fast
+      ip link set {{ bond_name }} up
+    {% for member in lacp_member_list %}
+      ip link set {{ member }} down
+      ip link set {{ member }} master {{ bond_name }}
+      ip link set {{ member }} up
+    {% endfor %}
+    {% else %}
+      ip link set {{ linux_ifname }} up
+    {% endif %}
+    '
+  delegate_to: "{{ VM_host[0] }}"
+
+###############################################################################
+# 5. IP ADDRESSING & LLDP (Junos CLI)
+###############################################################################
+- name: Apply L3 Interface Config
+  become: yes
+  vars:
+    crpd_l3_config: >-
+      configure;
+      delete interfaces {{ linux_ifname }} unit 0;
+      {% if l3_data.ipv4 is defined %}
+      set interfaces {{ linux_ifname }} unit 0 family inet address {{ l3_data.ipv4 }};
+      {% endif %}
+      {% if l3_data.ipv6 is defined %}
+      set interfaces {{ linux_ifname }} unit 0 family inet6 address {{ l3_data.ipv6 }};
+      {% endif %}
+      set protocols lldp interface {{ linux_ifname }};
+      set protocols lldp chassis-id chassis-id-type mac-address;
+      set protocols lldp chassis-id chassis-id-type mac-address chassis-id-value {{ node_cfg.chassis_id_value }};
+      commit and-quit
+  command:
+    argv:
+      - docker
+      - exec
+      - "{{ container_name }}"
+      - cli
+      - -c
+      - "{{ crpd_l3_config }}"
+  delegate_to: "{{ VM_host[0] }}"
+  register: crpd_l3_commit
+  failed_when: crpd_l3_commit.rc != 0 or 'commit complete' not in crpd_l3_commit.stdout
+
+###############################################################################
+# 6. VERIFICATION
+###############################################################################
+- name: Verify BGP is running
+  become: yes
+  command: docker exec {{ container_name }} cli -c "show bgp summary"
+  delegate_to: "{{ VM_host[0] }}"
+  register: bgp_summary
+  changed_when: false
+
+- name: Display BGP summary
+  debug:
+    msg: "{{ bgp_summary.stdout_lines }}"
