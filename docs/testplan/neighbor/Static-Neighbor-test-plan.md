@@ -6,6 +6,7 @@
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/02/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/03/2026 | Khozema Miyaji | Review updates: T0 routed port setup, PortChannel subnet, VLAN neighbor MAC and `arp_update`, N4 (invalid IP in the key), address removal on `t1`, N2 expected results, warm-reboot checks |
+| 0.3 | 12/05/2026 | Khozema Miyaji | TC-6.4: explicit warm-reboot loss limit, compare neighbor `ip` and MAC instead of `ASIC_DB` keys. Automation Notes: fixture order for teardown |
 
 ## Table of Contents
 
@@ -610,14 +611,14 @@ This is the main operational use case: the next hop of a route does not answer A
 
 - **Steps:**
   1. Add the static neighbors in TC-1.1, add the static routes in TC-5.2, and run `config save -y`.
-  2. Record the `ASIC_DB` `SAI_OBJECT_TYPE_NEIGHBOR_ENTRY` keys and `SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS` of the static addresses.
+  2. Record the `ip` field of the `ASIC_DB` `SAI_OBJECT_TYPE_NEIGHBOR_ENTRY` keys and the `SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS` of the static addresses. The `rif` field of the key is not compared: orchagent creates each RIF again with a new VID during warm reboot, and syncd maps the new VID to the old RID (sonic-sairedis `syncd/ComparisonLogic.cpp`, `syncd/Syncd.cpp`).
   3. Start continuous traffic to `10.10.1.5` and `192.168.250.1`.
   4. Run `warm-reboot`.
 - **Expected:**
-  - During the reboot, the longest loss of traffic to the static neighbor and to the static route is less than the data plane downtime limit of the advanced-reboot warm-reboot test: `reboot_limit_in_seconds` in `ansible/roles/test/files/ptftests/py3/advanced-reboot.py`, set by `--reboot_limit` in `tests/common/fixtures/advanced_reboot.py` (default 30 seconds).
+  - During the reboot, the longest loss of traffic to the static neighbor and to the static route is at most 1 second. This is a choice of this plan, the same as TC-5.3. For comparison, without `--reboot_limit`, `tests/common/fixtures/advanced_reboot.py` uses 0 seconds for `warm-reboot` on physical testbeds (30 seconds only for the other reboot types, and 215 seconds on KVM).
   - `nbrmgrd` processes the `NEIGH` table only after `STATE_DB NEIGH_RESTORE_TABLE|Flags restored` is `true`, or after the 120-second timeout.
   - In `sairedis.rec`, the lines after `a|APPLY_VIEW` have no remove (`r|`) or create (`c|`) of the static neighbor entries. The lines before it are not checked: orchagent writes every object again between `INIT_VIEW` and `APPLY_VIEW`, so they have a `c|SAI_OBJECT_TYPE_NEIGHBOR_ENTRY` line for every neighbor (`tests/common/platform/reboot_timing_constants.py` uses this line for reboot timing).
-  - After the reboot, the `ASIC_DB` keys and MACs are the same as in step 2, the kernel check and the DB check pass, and the entries are still `PERMANENT`.
+  - After the reboot, the `ip` fields and MACs are the same as in step 2, the kernel check and the DB check pass, and the entries are still `PERMANENT`.
 
 ### 7. Resources and Scale
 
@@ -724,7 +725,9 @@ The `portchannel` cases (TC-1.2, TC-4.1, TC-4.3) need `<pc1>`, so they are skipp
   - `intfs_for_test` for two PTF-facing ports. On `t1` and `t1-lag` it adds `10.10.1.2/28` and `10.10.1.20/28` (and on `t1-lag` removes the ports from their PortChannels). On `t0` it adds no address, so a module fixture removes the two ports from `Vlan1000` and adds the addresses.
   - `config_facts`
   - `set_polling_interval` for CRM
-- **Module setup and teardown:** Setup backs up `/etc/sonic/config_db.json`, makes the `t0` routed ports, adds the IPv6 addresses and the `<pc1>` addresses. Teardown restores the backup and runs `config_reload` (`config_db` source), as `common_setup_teardown` does. The backup is needed because TC-6.2 to TC-6.4 run `config save -y`.
+- **Module setup and teardown:** Two module fixtures, because pytest tears down a fixture before the fixtures it depends on:
+  - `static_neigh_restore`: backs up `/etc/sonic/config_db.json` before `yield`, and in a `finally` block restores the backup and runs `config_reload` (`config_db` source). The test requests it before `intfs_for_test`, as `test_arpall.py` does with `common_setup_teardown` (`tests/arp/conftest.py`). So it is torn down after `intfs_for_test`, and it also restores the DUT when a later setup step fails. The backup is needed because TC-6.2 to TC-6.4 run `config save -y`.
+  - `static_neigh_setup`: depends on `intfs_for_test`, makes the `t0` routed ports, and adds the IPv6 addresses and the `<pc1>` addresses. Its teardown removes only what it added, so that the `intfs_for_test` teardown (`config portchannel member add` on `t1-lag`) runs on the configuration it expects.
 - **Order:** TC-1.8 runs last, because with N4 it restarts `swss`.
 - **`arp_update`:** A fixture stops `arp_update` for the "no ARP or NS" checks on a VLAN interface and starts it again afterwards, as `dut_disable_arp_update` in `tests/arp/test_unknown_mac.py` does.
 - **Reboot tests:** TC-6.3 and TC-6.4 can be added to the existing reboot and warm-reboot test infrastructure, as a static-neighbor check before and after the reboot, instead of rebooting in the new module.
