@@ -86,6 +86,8 @@ class DualTorParser:
         for dut_num, dut in enumerate(self.testbed_facts['duts']):
             loopback_ips[dut]['ipv4'] = self.vm_config['DUT']['loopback']['ipv4'][dut_num]
             loopback_ips[dut]['ipv6'] = self.vm_config['DUT']['loopback']['ipv6'][dut_num]
+            # Keep an entry for every DUT so templates can iterate it when no additional loopbacks exist
+            addl_loopback_ips[dut] = {}
 
             # Generate two additional loopback IPs, Loopback1, Loopback2, and Loopback3
             for loopback_num in range(1, 4):
