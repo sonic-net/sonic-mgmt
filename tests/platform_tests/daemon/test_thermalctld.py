@@ -35,10 +35,11 @@ from tests.common.helpers.sonic_db import (
 )
 from tests.common.platform.bmc_utils import (
     BMC_EVENT_LOG,
+    action_is_syslog_only,
     bmc_log_zgrep,
     get_major_leak_min_sensors,
     is_major_leak_supported,
-    power_down_action_configured,
+    require_liquid_cooling_publisher,
     get_switch_host_or_skip_test,
     get_system_leak_status,
     is_real_leak_present,
@@ -107,14 +108,28 @@ def _is_eligible_leak_sensor_duration(max_minor_duration_sec, max_minor_duration
 def _select_leak_sensor_indices(leak_mocker, severities, max_minor_duration_sec_lb, max_minor_duration_sec_ub):
     """Randomly pick one sensor per requested severity that won't escalate during the test window.
 
-    Returns indices aligned with severities. Sensors that cannot be set to the requested
-    severity (e.g. fixed per-sensor severity) are not selected.
+    `severities` may be a sequence of severity names (e.g. ['MINOR', 'CRITICAL']) or a positive
+    integer count (checked before allocating a MIN-N-sized list). Sensors that cannot be set to
+    the requested severity (e.g. fixed per-sensor severity) are not selected.
     """
     candidates = [
         index for index, name in enumerate(leak_mocker.sensor_names)
         if _is_eligible_leak_sensor_duration(
             leak_mocker.sensors[name]['max_minor_duration_sec'], max_minor_duration_sec_lb, max_minor_duration_sec_ub)
     ]
+
+    if isinstance(severities, int):
+        if len(candidates) < severities:
+            pytest.skip(
+                "Not enough eligible leak sensors with max_minor_duration_sec in bounds [{}, {}] "
+                "for count {} ({} candidate(s))".format(
+                    max_minor_duration_sec_lb, max_minor_duration_sec_ub, severities, len(candidates)))
+        severities = ['MINOR'] * severities
+    elif len(candidates) < len(severities):
+        pytest.skip(
+            "No assignment of distinct leak sensors with max_minor_duration_sec in bounds [{}, {}] "
+            "supports severities {} ({} candidate(s))".format(
+                max_minor_duration_sec_lb, max_minor_duration_sec_ub, list(severities), len(candidates)))
 
     # Backtracking assignment so a flexible sensor is not used up by an earlier severity
     random.shuffle(candidates)
@@ -449,24 +464,28 @@ class TestThermalctldDaemon:
             self, mocker_factory, platform_api_conn, leak_severities,  # noqa: F811
             expected_system_leak_status, escalation):
         """Verify is_leak() → LIQUID_COOLING_INFO → SYSTEM_LEAK_STATUS aggregation."""
-        _skip_if_real_leak_present(self.duthost)
+        baseline = require_liquid_cooling_publisher(self.duthost)
+        if baseline in ('MINOR', 'MAJOR', 'CRITICAL') and is_real_leak_present(self.duthost):
+            pytest.skip("Real system leak status is {}; refusing sensor injection".format(baseline))
 
         # MAJOR_SYSTEM_LEAK is triggered either by MIN-N or more concurrent Minor leaks,
         # or by a single Minor leak persisting beyond max_minor_duration_sec (escalation).
         # MIN-N is platform-defined (get_major_leak_num_min_sensors), user-overridable via
         # LEAK_CONTROL_POLICY|system_major_leak_num_min_sensors. MIN-N 0 turns off only the
         # count rule; the escalation rule is independent of MIN-N.
-        # A lingering MINOR leak escalates to MAJOR, so MAJOR actions apply in that case too
-        peak_system_leak_status = 'MAJOR' if escalation is True else expected_system_leak_status
-        if peak_system_leak_status == 'MAJOR' and not is_major_leak_supported(self.duthost):
+        major_supported = is_major_leak_supported(self.duthost, 'thermalctld')
+        escalation_status = 'MAJOR' if major_supported else 'CRITICAL'
+        peak_system_leak_status = escalation_status if escalation is True else expected_system_leak_status
+        if expected_system_leak_status == 'MAJOR' and not major_supported:
             pytest.skip("MAJOR_SYSTEM_LEAK is not supported on this image")
-        min_n = get_major_leak_min_sensors(self.duthost)
+        min_n = get_major_leak_min_sensors(self.duthost) if major_supported else None
+        required_sensors = len(leak_severities)
         if expected_system_leak_status == 'MAJOR' and escalation is not True:
             if min_n is None:
                 pytest.skip("MIN-N is not available (platform API not implemented)")
             if min_n < 2:
                 pytest.skip("Count-based MAJOR_SYSTEM_LEAK is off on this platform (MIN-N < 2)")
-            leak_severities = ['MINOR'] * min_n
+            required_sensors = min_n
 
         # Prefer the vendor-independent leak test platform API; fall back to the vendor mocker
         if LeakTestApiInjector.is_supported(platform_api_conn):
@@ -482,17 +501,23 @@ class TestThermalctldDaemon:
         if escalation is None:
             # aggregation cases: MINOR leaks must not escalate by timeout, CRITICAL-only cases have no limit
             no_escalation_lb = MIN_NO_ESCALATION_TIMEOUT_SEC if 'MINOR' in leak_severities else None
+            selection_spec = (
+                required_sensors if expected_system_leak_status == 'MAJOR' else leak_severities)
             sensor_indices = _select_leak_sensor_indices(
-                leak_mocker, leak_severities, no_escalation_lb, None)
+                leak_mocker, selection_spec, no_escalation_lb, None)
         elif escalation is True:
             # A single MINOR sensor persisting > max_minor_duration_sec escalates the
-            # system to MAJOR_SYSTEM_LEAK (not CRITICAL).
+            # system to MAJOR on current daemons, CRITICAL on the legacy contract.
             sensor_indices = _select_leak_sensor_indices(
                 leak_mocker, leak_severities, MIN_ESCALATION_TIMEOUT_SEC, MAX_ESCALATION_TIMEOUT_SEC)
         else:
             # MINOR sensor will not escalate (stays MINOR)
             sensor_indices = _select_leak_sensor_indices(
                 leak_mocker, leak_severities, MIN_NO_ESCALATION_TIMEOUT_SEC, None)
+
+        # Capacity/eligibility was checked before constructing a MIN-N-sized list.
+        if expected_system_leak_status == 'MAJOR' and escalation is not True:
+            leak_severities = ['MINOR'] * len(sensor_indices)
 
         selected_sensor_names = [leak_mocker.get_sensor_name(index) for index in sensor_indices]
         la = make_bmc_loganalyzer(self.duthost, "thermalctld_leak_severity_aggregation")
@@ -535,11 +560,11 @@ class TestThermalctldDaemon:
             if escalation is True:
                 time.sleep(leak_mocker.sensors[selected_sensor_names[0]]["max_minor_duration_sec"])
                 escalated = _wait_for_system_leak_status(
-                    leak_mocker, 'MAJOR', 2 * poll_interval + 10, poll_interval)
+                    leak_mocker, escalation_status, 2 * poll_interval + 10, poll_interval)
                 pytest_assert(
                     escalated,
-                    "Expected SYSTEM_LEAK_STATUS=MAJOR after escalation, got {}".format(
-                        leak_mocker.get_device_leak_status()))
+                    "Expected SYSTEM_LEAK_STATUS={} after escalation, got {}".format(
+                        escalation_status, leak_mocker.get_device_leak_status()))
 
             syslog_la = la._get_syslog_analyzer()
             syslog_la.expect_regex = [
@@ -560,18 +585,19 @@ class TestThermalctldDaemon:
             status_cleared = _wait_for_system_leak_status(
                 leak_mocker, 'None', 2 * poll_interval + 10, poll_interval)
             # Only a vendor mocker injecting a real leak can power the switch-host off: CRITICAL,
-            # or MAJOR when system_major_leak_action is a power-down action
+            # or MAJOR when system_major_leak_action is not syslog_only
             if (not isinstance(leak_mocker, LeakTestApiInjector)
                     and (peak_system_leak_status == 'CRITICAL'
                          or (peak_system_leak_status == 'MAJOR'
-                             and power_down_action_configured(self.duthost, 'system_major_leak_action')))):
+                             and not action_is_syslog_only(self.duthost, 'system_major_leak_action')))):
                 recover_switch_host_after_power_off(self.duthost, host)
 
             pytest_assert(status_cleared,
                           f"SYSTEM_LEAK_STATUS did not return to None, got {leak_mocker.get_device_leak_status()}")
             recovery_syslog_la = la._get_syslog_analyzer()
             recovery_syslog_la.expect_regex = [
-                _leak_recovered_syslog_regex(name, leak_severity == 'CRITICAL')
+                _leak_recovered_syslog_regex(
+                    name, leak_severity == 'CRITICAL' or (escalation is True and not major_supported))
                 for name, leak_severity in zip(selected_sensor_names, leak_severities)]
             la.analyze(recovery_marker, fail=True, log_target='syslog')
 
