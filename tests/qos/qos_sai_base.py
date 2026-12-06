@@ -3858,12 +3858,24 @@ class QosSaiBase(QosBase):
                     "permit_only_test_traffic_on_fanout: "
                     "failed to delete ACL on %s: %s", fanout_name, str(e))
 
-        # Restart LLDP container on SONiC fanouts where we stopped it
+        # Restart LLDP container on SONiC fanouts where we stopped it.
+        # module_ignore_errors=True never raises on failure, so check rc
+        # and log a warning instead of treating every restart as success.
         for fanout_name in sonic_lldp_stopped:
             try:
                 fanout = fanouthosts[fanout_name]
-                fanout.host.command(
+                result = fanout.host.command(
                     "docker start lldp", module_ignore_errors=True)
+                if result.get('failed', False) or result.get('rc', 0) != 0:
+                    logger.warning(
+                        "permit_only_test_traffic_on_fanout: "
+                        "docker start lldp on SONiC %s returned rc=%s, "
+                        "LLDP may not be running",
+                        fanout_name, result.get('rc', '?'))
+                else:
+                    logger.info(
+                        "permit_only_test_traffic_on_fanout: restarted lldp "
+                        "container on SONiC %s", fanout_name)
             except Exception as e:
                 logger.warning(
                     "permit_only_test_traffic_on_fanout: "
