@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 def skip_warm_reboot(duthost, reboot_type):
     """
-    Skip warm/fast reboot tests for TD2 asics and Cisco devices
+    Skip unsupported warm/fast reboot tests
 
     Args:
         duthost (pytest fixture): device under test
@@ -35,7 +35,7 @@ def skip_warm_reboot(duthost, reboot_type):
     Returns:
         None
     """
-    SKIP_LIST = ["td2", "jr2", "j2c+"]
+    SKIP_LIST = ["td2", "jr2", "j2c+", "th5"]
     asic_type = duthost.get_asic_name()
     # Each branch states the check it actually applied, so the skip log points at
     # the real gate instead of a generic vendor-wide claim.
