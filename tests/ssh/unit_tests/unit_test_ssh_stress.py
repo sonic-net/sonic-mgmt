@@ -1363,10 +1363,76 @@ def test_usage_baseline_is_median_of_current_samples(ssh_stress, monkeypatch):
         (0.20, 0.40),
     ])
     monkeypatch.setattr(
-        ssh_stress, "get_system_stats", lambda _duthost: next(readings)
+        ssh_stress,
+        "get_system_stats",
+        lambda _duthost: next(readings),
     )
 
     assert ssh_stress._get_usage_baseline(object(), 3) == (0.20, 0.40)
+
+
+@pytest.mark.parametrize(
+    "sample", ["8388608  10 0 90", "0 0 10 0 90", "8388608 9000000 10 0 90"]
+)
+def test_system_stats_rejects_missing_or_invalid_memory(ssh_stress, sample):
+    with pytest.raises(ValueError, match="MemTotal.*MemAvailable"):
+        ssh_stress._parse_system_stats(sample)
+
+
+def test_system_stats_reads_one_live_interval(ssh_stress):
+    """Collect a single interval without accepting a boot-average row."""
+    def shell(command):
+        assert "vmstat -n -y 1 1" in command
+        return {"stdout_lines": ["8388608 7340032 10 0 90"]}
+
+    assert ssh_stress.get_system_stats(types.SimpleNamespace(shell=shell)) == (0.125, 0.10)
+
+
+@pytest.mark.parametrize("sample_count", [0, 2])
+def test_system_stats_rejects_unexpected_interval_count(ssh_stress, sample_count):
+    """Reject missing or ambiguous measurements rather than report recovery."""
+    duthost = types.SimpleNamespace(
+        shell=lambda _command: {"stdout_lines": ["8388608 7340032 10 0 90"] * sample_count}
+    )
+    with pytest.raises(ValueError, match="Expected one interval usage sample"):
+        ssh_stress.get_system_stats(duthost)
+
+
+@pytest.mark.parametrize(
+    "retained_shared_memory", [False, True], ids=["file-cache", "shared-memory"]
+)
+def test_recovery_distinguishes_reclaimable_and_shared_memory(
+    ssh_stress, monkeypatch, retained_shared_memory
+):
+    gib = 1024 ** 2  # KiB per GiB
+    total_memory = 8 * gib
+
+    class FakeDut:
+        after_stress = False
+
+        def shell(self, _command):
+            # In this model, 3 GiB of file cache remains reclaimable
+            # while 3 GiB of retained tmpfs reduces available memory.
+            available = (4 if self.after_stress and retained_shared_memory else 7) * gib
+            return {"stdout_lines": [f"{total_memory} {available} 10 0 90"]}
+
+    duthost = FakeDut()
+    init_mem, init_cpu = ssh_stress._get_usage_baseline(duthost)
+    assert (init_mem, init_cpu) == (0.125, 0.10)
+    duthost.after_stress = True
+    monkeypatch.setattr(ssh_stress, "HEALTH_RECOVERY_TIMEOUT", 15)
+    _install_fake_clock(ssh_stress, monkeypatch)
+
+    def check_recovery():
+        ssh_stress.run_post_test_system_check(
+            init_mem, init_cpu, duthost, 0.50, 0.20
+        )
+
+    if retained_shared_memory:
+        with pytest.raises(AssertionError, match="did not return within 30 points"):
+            check_recovery()
+    else:
+        check_recovery()
 
 
 def test_monitor_rejects_sample_read_across_phase_reset(ssh_stress):
@@ -1376,7 +1442,7 @@ def test_monitor_rejects_sample_read_across_phase_reset(ssh_stress):
     metrics = ssh_stress._new_usage_metrics()
     read_blocked = ssh_stress.threading.Event()
     release_read = ssh_stress.threading.Event()
-    high_sample = "0 0 1 1 9 9 0 0 0 0 0 0 45 45 10 0 0\n"
+    high_sample = "20 2 45 45 10\n"
 
     class FakeChannel:
         def close(self):
@@ -1391,13 +1457,11 @@ def test_monitor_rejects_sample_read_across_phase_reset(ssh_stress):
         def readline(self):
             self.read_count += 1
             if self.read_count == 1:
-                return "procs -----------memory---------- ---swap--\n"
-            if self.read_count == 2:
-                return high_sample  # vmstat's since-boot sample is discarded
-            if self.read_count == 3:
                 read_blocked.set()
                 assert release_read.wait(1)
                 return high_sample
+            if self.read_count == 2:
+                return "20 10 30 10 60\n"
             stop_event.set()
             return ""
 
@@ -1409,7 +1473,13 @@ def test_monitor_rejects_sample_read_across_phase_reset(ssh_stress):
 
     monitor_thread = ssh_stress.threading.Thread(
         target=ssh_stress.monitor_system,
-        args=(FakeSSH(), stop_event, failures, ready, metrics),
+        args=(
+            FakeSSH(),
+            stop_event,
+            failures,
+            ready,
+            metrics,
+        ),
     )
     monitor_thread.start()
     assert read_blocked.wait(1)
@@ -1421,8 +1491,8 @@ def test_monitor_rejects_sample_read_across_phase_reset(ssh_stress):
     assert not monitor_thread.is_alive()
     assert failures.empty()
     assert ready.is_set()
-    assert metrics["max_mem"] == 0.20
-    assert metrics["max_cpu"] == 0.30
+    assert metrics["max_mem"] == 0.50
+    assert metrics["max_cpu"] == 0.40
 
 
 def test_recovery_accepts_first_reading_within_threshold(
