@@ -11,6 +11,9 @@ from tests.common.snappi_tests.common_helpers import pfc_class_enable_vector, co
     enable_ecn, config_ingress_lossless_buffer_alpha, stop_pfcwd, disable_packet_aging, \
     config_capture_pkt, traffic_flow_mode, calc_pfc_pause_flow_rate, get_pfc_frame_count  # noqa: F401
 from tests.common.snappi_tests.read_pcap import get_ipv4_pkts
+from tests.common.helpers.ecn_wred_counters import get_ecn_wred_counters, clear_ecn_wred_counters
+from tabulate import tabulate
+import statistics
 from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
 from tests.common.snappi_tests.traffic_generation import setup_base_traffic_config, generate_test_flows, \
     generate_pause_flows, run_traffic                                       # noqa: F401
@@ -297,6 +300,65 @@ def verify_ecn_counters_for_flow_percent(
                                    format(test_flow_percent[0], flow3_ecn, test_flow_percent[1], flow4_ecn))
 
 
+PAUSE_GAP_DOMINANCE = 3  # the gap must be at least this many times the typical packet spacing
+
+
+def find_pause_boundary(timestamps):
+    """Count the egress-buffered packets in a capture, from the packet timestamps alone.
+
+    On a VOQ switch under PFC the queue fills from the egress side first: a few packets are
+    buffered in the egress port before congestion backs up into the ingress VOQ. When the
+    pause lifts they go out first, and the VOQ then takes a moment to resume, so the first
+    large inter-packet gap in the capture sits right after them. On a non-VOQ switch there
+    is no such gap.
+
+    The tgen quantizes capture timestamps (1/4096 s), so a gap counts as large when it is
+    at least PAUSE_GAP_DOMINANCE times the typical packet spacing (the median non-zero gap)
+    rather than by absolute seconds. Scanning from the head of the capture means a later
+    stall during the drain cannot be taken for the boundary.
+
+    Args:
+        timestamps (list): capture timestamps in capture order.
+    Returns:
+        (boundary, gap, margin): index of the first packet after the first large gap (0 when
+        there is none), that gap in seconds, and how many times the typical spacing it is.
+    """
+    if len(timestamps) < 4:
+        return 0, 0.0, 0.0
+    gaps = [t2 - t1 for t1, t2 in zip(timestamps, timestamps[1:])]
+    nonzero = [g for g in gaps if g > 0]
+    if not nonzero:
+        return 0, 0.0, 0.0
+    spacing = statistics.median(nonzero)
+    for idx, gap in enumerate(gaps, start=1):
+        if gap >= PAUSE_GAP_DOMINANCE * spacing:
+            return idx, gap, gap / spacing
+    return 0, max(gaps), max(gaps) / spacing
+
+
+def clear_snappi_port_wred_counters(snappi_ports):
+    """Clear WRED/ECN queue counters on every DUT behind the snappi ports."""
+    for duthost in {port['duthost'] for port in snappi_ports}:
+        clear_ecn_wred_counters(duthost)
+
+
+def log_snappi_port_wred_counters(snappi_ports, priority):
+    """Log WRED/ECN queue counters for <priority> on the DUT side of each snappi port, as one table.
+
+    Needs the enable_wred_ecn_counterpoll fixture so the counters are being polled.
+    """
+    rows = []
+    for port in snappi_ports:
+        counters = get_ecn_wred_counters(port['duthost'], interface=port['peer_port'], priority=priority)
+        for txq, c in sorted(counters.get(port['peer_port'], {}).items()):
+            rows.append([port['duthost'].hostname, port['peer_port'], txq,
+                         c.get('wred_drop_pkts'), c.get('wred_drop_bytes'),
+                         c.get('ecn_marked_pkts'), c.get('ecn_marked_bytes')])
+    logger.info("WRED/ECN counters (prio %s):\n%s", priority, tabulate(
+        rows, headers=['DUT', 'Port', 'TxQ', 'WredDrp/pkts', 'WredDrp/bytes', 'EcnMarked/pkts', 'EcnMarked/bytes'],
+        tablefmt='psql'))
+
+
 def run_ecn_test(api,
                  testbed_config,
                  port_config_list,
@@ -345,18 +407,20 @@ def run_ecn_test(api,
     disable_packet_aging(egress_duthost)
     disable_packet_aging(ingress_duthost)
 
-    # Configure WRED/ECN thresholds
+    # Configure WRED/ECN thresholds and the marking probability (pmax, via the profile drop probability)
     logger.info("Configuring WRED and ECN thresholds")
     config_result = config_wred(host_ans=egress_duthost,
                                 kmin=snappi_extra_params.ecn_params["kmin"],
                                 kmax=snappi_extra_params.ecn_params["kmax"],
                                 pmax=snappi_extra_params.ecn_params["pmax"],
+                                kdrop=snappi_extra_params.ecn_params["pmax"],
                                 asic_value=rx_port['asic_value'])
     pytest_assert(config_result is True, 'Failed to configure WRED/ECN at the DUT')
     config_result = config_wred(host_ans=ingress_duthost,
                                 kmin=snappi_extra_params.ecn_params["kmin"],
                                 kmax=snappi_extra_params.ecn_params["kmax"],
                                 pmax=snappi_extra_params.ecn_params["pmax"],
+                                kdrop=snappi_extra_params.ecn_params["pmax"],
                                 asic_value=tx_port['asic_value'])
     pytest_assert(config_result is True, 'Failed to configure WRED/ECN at the DUT')
 
@@ -439,6 +503,7 @@ def run_ecn_test(api,
     snappi_extra_params.packet_capture_ports = [testbed_config.ports[port_id].name]
 
     result = []
+    snappi_extra_params.egress_offset = 0  # egress-buffered packets to skip; derived from the capture below
     logger.info("Running {} iteration(s)".format(iters))
     for i in range(iters):
         logger.info("Running iteration {}".format(i))
@@ -459,7 +524,17 @@ def run_ecn_test(api,
                     exp_dur_sec=EXP_DURATION_SEC,
                     snappi_extra_params=snappi_extra_params)
 
-        result.append(get_ipv4_pkts(snappi_extra_params.packet_capture_file + ".pcapng", protocol_num=17))
+        ts_pkts = get_ipv4_pkts(snappi_extra_params.packet_capture_file + ".pcapng", protocol_num=17, with_ts=True)
+        result.append([pkt for _, pkt in ts_pkts])
+
+        # Under PFC a VOQ fills from the egress side first. Packets buffered in the egress port before
+        # congestion backs up into the ingress VOQ leave during the pause and are never ECN-marked
+        # (marking is decided at dequeue from the VOQ), so they are skipped before verification.
+        boundary, gap, margin = find_pause_boundary([ts for ts, _ in ts_pkts])
+        if boundary:
+            logger.info("Egress-buffered packets = %d (first large gap %.6fs, %.1fx the typical spacing)",
+                        boundary, gap, margin)
+            snappi_extra_params.egress_offset = max(snappi_extra_params.egress_offset, boundary)
 
     return result
 
