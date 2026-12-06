@@ -249,6 +249,19 @@ class TestTestsFiles:
         repo.append("tests/acl/events/acl_events.py")
         assert repo.select() == _only("acl/test_acl.py", "decap/test_decap.py", "show_techsupport/test_techsupport.py")
 
+    @pytest.mark.parametrize("source, path", [
+        ("from tests.acl.events import *\n", "tests/acl/events/acl_events.py"),
+        # A star import of a package imports the submodules that its __all__ names, such as a subpackage.
+        ("from tests.acl import *\n", "tests/acl/events/__init__.py"),
+        ('__import__("tests.acl.events", fromlist=["acl_events"])\n', "tests/acl/events/acl_events.py"),
+        ('__import__("tests.acl.events", globals(), locals(), ["*"])\n', "tests/acl/events/acl_events.py"),
+    ])
+    def test_import_of_package_submodules(self, repo, source, path):
+        repo.write("tests/decap/test_decap.py", source)
+        repo.commit()
+        repo.append(path)
+        assert repo.select() == _only("acl/test_acl.py", "decap/test_decap.py", "show_techsupport/test_techsupport.py")
+
     @pytest.mark.parametrize("path", [
         "tests/test_pretest.py",
         "tests/conftest.py",
@@ -296,6 +309,13 @@ class TestTestsFiles:
     # __import__ resolves the name against the package of the globals it gets.
     ('__import__("x", globals(), locals(), [], 1)\n', [(0, None)]),
     ('__import__("tests.a", globals(), locals(), [], 0)\n', [(0, "tests.a")]),
+    # The fromlist of __import__ imports the submodules it names, any of them if it cannot be traced.
+    ('__import__("tests.acl", fromlist=["acl_utils", "events"])\n',
+     [(0, "tests.acl"), (0, "tests.acl.acl_utils"), (0, "tests.acl.events")]),
+    ('def load(names):\n    return __import__("tests.acl", fromlist=names)\n', [(0, "tests.acl"), (0, "tests.acl.*")]),
+    ('__import__("tests.a", fromlist=None)\n', [(0, "tests.a")]),
+    # A name that cannot be traced at all already matches the submodules under the caller's folder.
+    ('def load(name):\n    return __import__(name, fromlist=["x"])\n', [(0, "*")]),
     ('def load(kind):\n    return __import__(f"saitests.probe.{kind}_probing_executor")\n',
      [(0, "saitests.probe.*_probing_executor")]),
     ('PREFIX = "tests.acl."\n\n\ndef load(name, v6):\n'

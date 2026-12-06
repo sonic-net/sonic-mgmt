@@ -75,9 +75,11 @@ Each other file is classified by the first matching rule:
 
 A changed file under `tests` also selects what the files depending on it select, transitively, so a file that shared test code depends on selects every script:
 - The importers of a python file, following imports and the `pytest_plugins` of conftest files.
+  A star import of a package also imports the submodules that its `__all__` names, so it may load any of them.
 - The callers of `importlib.import_module`, `__import__` and `pytest.importorskip` that may load a python file.
   The module name is traced through str literals, f-strings, `+`, `%`, `str.format`, conditional expressions and the assignments of the names it uses.
   A part that cannot be traced matches any name, a name that cannot be traced at all matches any module under the folder of the caller, and more than 16 possible names match any module.
+  The fromlist of `__import__` also imports the submodules it names, or any submodule of the package for a `*` or a fromlist that cannot be traced.
 - The files that name the path relative to `tests` of a helper or data file of a feature folder, such as `tests/common/arp_utils.py` naming `arp/files/ferret.py`.
   Only the str literals of a python file count, not its docstrings or comments. The conditional mark files only name the scripts they mark, so they do not count.
 

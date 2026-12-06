@@ -29,7 +29,8 @@
        e. Any other file selects the scripts of its feature folder.
        A file also selects what the files depending on it select, transitively: the python files
        importing it, by an import statement, the pytest_plugins of a conftest file, or an
-       import_module, __import__ or importorskip call, and, for a file of a feature folder, the
+       import_module, __import__ or importorskip call, including the submodules that a star
+       import or the fromlist of __import__ may load, and, for a file of a feature folder, the
        files that have its path relative to tests, such as arp/files/ferret.py.
        A file that a symlink under tests points to is also classified as the symlink's path.
     8. Any other file selects every script.
@@ -192,6 +193,14 @@ def _int_literal(node):
     # ast.Constant has value, the ast.Num of python 3.7 has n.
     value = node.value if hasattr(node, "value") else node.n
     return value if type(value) is int else None
+
+
+def _is_false_literal(node):
+    """Whether node is a literal of a false value, such as None or an empty list."""
+    try:
+        return not ast.literal_eval(node)
+    except (ValueError, TypeError):
+        return False
 
 
 def _argument(call, position, keyword):
@@ -447,6 +456,8 @@ class _DynamicImports(ast.NodeVisitor):
             elif package is not None and not (isinstance(package, ast.Name) and package.id == "__package__"):
                 # import_module resolves a relative name against the package it gets, not the module's.
                 patterns = _resolve_names(patterns, self.str_patterns(package, scopes, 0))
+            elif function == "__import__":
+                patterns = self.fromlist_patterns(patterns, _argument(call, 3, "fromlist"), scopes)
             if patterns is None:
                 found.add((0, None))
                 continue
@@ -454,6 +465,22 @@ class _DynamicImports(ast.NodeVisitor):
                 name = pattern.lstrip(".")
                 found.add((len(pattern) - len(name), name))
         return sorted(found, key=lambda item: (item[0], item[1] is None, item[1] or ""))
+
+    def fromlist_patterns(self, patterns, fromlist, scopes):
+        """
+        Add the submodules that the fromlist of an __import__ call may import to the patterns of the module it
+        imports. Return None if they may be any module.
+        """
+        if patterns is None or fromlist is None or _is_false_literal(fromlist):
+            return patterns
+        # A * imports the submodules that the __all__ of the package names, which may be any.
+        names = {"*"}
+        if isinstance(fromlist, (ast.List, ast.Tuple, ast.Set)):
+            traced = [self.str_patterns(item, scopes, 0) for item in fromlist.elts]
+            if None not in traced:
+                names = set().union(*traced)
+        # A name that the analysis cannot tell at all already matches any module under the caller's folder.
+        return _limit(patterns.union(pattern + "." + name for pattern in patterns if pattern != "*" for name in names))
 
     def str_patterns(self, node, scopes, depth):
         """The patterns of the str values of node, or None if there are too many."""
@@ -923,6 +950,14 @@ class _Analyzer(object):
             modules.update(os.path.relpath(os.path.join(dirpath, name), self.root)
                            for name in filenames if name.endswith(".py"))
         self._python_files = modules.union(path for path in self.changed_files if path.endswith(".py"))
+        # The submodules of each package, which a star import of it may load: its python files and the
+        # __init__.py of its subpackages.
+        submodules = {}
+        for path in self._python_files:
+            package = os.path.dirname(path)
+            if os.path.basename(path) == "__init__.py":
+                package = os.path.dirname(package)
+            submodules.setdefault(package, []).append(path)
 
         self._importers = {}
         self._dynamic_imports = []
@@ -943,7 +978,11 @@ class _Analyzer(object):
                 else:
                     bases = ancestors
                 for base in bases:
-                    for target in _module_files(base, name, names):
+                    targets = _module_files(base, name, names)
+                    if "*" in names:
+                        # A star import of a package imports the submodules that its __all__ names.
+                        targets.extend(submodules.get(os.path.join(base, *name.split(".")) if name else base, []))
+                    for target in targets:
                         if target in self._python_files and target != module:
                             self._importers.setdefault(target, set()).add(module)
             for level, pattern in patterns:
