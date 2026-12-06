@@ -15,6 +15,8 @@ management prefix and service lists, not the address used to reach the DUT.
 The result contains metadata.ptf_map and hosts[dut].default.ansible_facts. The
 minigraph_* keys are compatibility names; minigraph_as_xml is intentionally absent.
 For routed links, peer_addr is the configured neighbor, not an assumed adjacent address.
+Only inline BGP for one DUT is supported. Disabled host ports retain their logical
+PTF indices even when uncabled; active host ports and VM links require cabling.
 No live CONFIG_DB, captured facts or XML is an input. The CLI creates a new file
 and never overwrites an existing output.
 """
@@ -44,6 +46,32 @@ def one(items, description):
     items = list(items)
     require(len(items) == 1, f"Expected exactly one {description}, found {len(items)}")
     return items[0]
+
+
+def neighbor_type(label, refs, groups):
+    require(isinstance(refs, list) and all(isinstance(ref, str) for ref in refs), f"Invalid property list for {label}")
+    properties = {}
+    for ref in refs:
+        group = groups.get(ref, {})
+        require(isinstance(group, dict), f"Invalid property group {ref} for {label}")
+        properties.update(group)
+    if "device_type" in properties:
+        kind = properties["device_type"]
+    else:
+        # Keep minigraph_png.j2 precedence; unsupported roles must not fall through to a generic T2 or T0.
+        markers = (("T1", "LeafRouter"), ("LT2", "LowerSpineRouter"), ("FT2", "FabricSpineRouter"),
+                   ("UT2", "UpperSpineRouter"), ("LRH", None), ("FRH", None), ("URH", None), ("RWA", None),
+                   ("T2", "SpineRouter"), ("T3", None), ("T0", "ToRRouter"))
+        kind = next((value for marker, value in markers if marker in label), None)
+    require(isinstance(kind, str) and kind.strip(), f"Unsupported neighbor role for {label}")
+    return kind
+
+
+def bgp_asn(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        value = int(value)
+    require(type(value) is int and 0 < value <= 0xFFFFFFFF, f"Invalid BGP ASN: {value}")
+    return value
 
 
 def port_maps(port_config):
@@ -146,7 +174,7 @@ def build_bundle(assignment, doc, port_config):
             ipaddress.ip_network(prefix)
     require(type(services["data_plane_acl"]) is bool and isinstance(services["deployment_id"], str)
             and services["zebra_nexthop"] in ("enabled", "disabled"), "Incomplete device policy")
-    dut_asn, dut_type = common["dut_asn"], common["dut_type"]
+    dut_asn, dut_type = bgp_asn(common["dut_asn"]), common["dut_type"]
     require(dut_type == ("ToRRouter" if role == "t0" else "LeafRouter"), "Role disagrees with topology")
     # The stock device record exposes ManagementAddress, not ManagementAddressV6.
     device = {"lo_addr": None, "mgmt_addr": None if ipv6_only else str(mgmt.ip), "type": dut_type, "hwsku": sku}
@@ -156,11 +184,10 @@ def build_bundle(assignment, doc, port_config):
 
     def index_port(index):
         require(type(index) is int and 0 <= index < len(names), f"Invalid topology port index: {index}")
-        name = names[index]
-        require(name in wires, f"Missing intended cabling for {host}:{name}")
-        return name
+        return names[index]
 
     def add_neighbor(port, label, remote):
+        require(port in wires, f"Missing intended cabling for {host}:{port}")
         require(port not in neighbors, f"Topology reuses DUT port {port}")
         neighbors[port] = {"name": label, "port": remote, "namespace": ""}
 
@@ -170,24 +197,32 @@ def build_bundle(assignment, doc, port_config):
         offset = vm["vm_offset"]
         require(type(offset) is int and offset >= 0 and offset not in used_vms, "Duplicate or invalid VM offset")
         used_vms.add(offset)
-        kind = next((v for k, v in (("T0", "ToRRouter"), ("T1", "LeafRouter"), ("T2", "SpineRouter"))
-                     if label.endswith(k)), None)
-        require(kind and label != host, "Unsupported neighbor role")
+        require(label != host, "DUT cannot be its own neighbor")
+        kind = neighbor_type(label, conf.get("properties", []), doc["configuration_properties"])
+        require("init_cfg_profile" not in conf, f"Unsupported init_cfg_profile for {label}")
+        interfaces = conf["interfaces"]
+        require(isinstance(interfaces, dict) and all(isinstance(n, str) and isinstance(p, dict)
+                for n, p in interfaces.items()), f"Invalid interface definitions for {label}")
+        for params in interfaces.values():
+            dut_index = params.get("dut_index", 0)
+            require(type(dut_index) is int and dut_index == 0, f"Invalid single-DUT dut_index for {label}")
         addr = ipaddress.ip_address(assignment["vm_management"][label])
         require(addr not in vm_addresses and addr != mgmt.ip, "Duplicate management address")
         vm_addresses.add(addr)
         devices[label] = {"lo_addr": None, "type": kind, "mgmt_addr": str(addr), "hwsku": "Arista-VM"}
-        remote = sorted(n for n in conf["interfaces"] if n.startswith("Ethernet"))
-        member_ports = [index_port(i) for i in sorted(vm["vlans"])]
+        remote = sorted(n for n in interfaces if n.startswith("Ethernet"))
+        member_ports = [index_port(i) for i in vm["vlans"]]
         require(remote and len(remote) == len(member_ports), f"Neighbor endpoint count mismatch for {label}")
-        for port, intf in zip(member_ports, remote):
+        # Neighbor links pair sorted endpoints; PortChannel and DataAcl lists keep the authored member order.
+        for index, intf in zip(sorted(vm["vlans"]), remote):
+            port = names[index]
             add_neighbor(port, label, intf)
             ports[port] = {"name": port, "alias": aliases[port]}
-        routed, cfg = one(((n, a) for n, a in conf["interfaces"].items() if not n.startswith("Loopback")
+        routed, cfg = one(((n, a) for n, a in interfaces.items() if not n.startswith("Loopback")
                            and ("ipv4" in a or "ipv6" in a)), "routed neighbor interface")
         is_lag = routed.startswith("Port-Channel")
         if is_lag:
-            require(all(str(conf["interfaces"][n].get("lacp")) == routed[len("Port-Channel"):] for n in remote),
+            require(all(str(interfaces[n].get("lacp")) == routed[len("Port-Channel"):] for n in remote),
                     "LAG members do not match routed interface")
             attach = f"PortChannel{100 + ordinal}"
             channels[attach] = {"name": attach, "members": member_ports, "namespace": ""}
@@ -195,9 +230,17 @@ def build_bundle(assignment, doc, port_config):
             require(remote == [routed], "Unsupported multiple physical routed interfaces")
             attach = member_ports[0]
         acl_members.append((is_lag, member_ports))
-        require(set(conf["bgp"]["peers"]) == {dut_asn}, f"Unexpected BGP peer group for {label}")
-        local_peers = [ipaddress.ip_address(p) for p in conf["bgp"]["peers"][dut_asn]]
-        require(len(local_peers) == 2, "Profile requires one peer per address family")
+        neighbor_bgp = conf["bgp"]
+        require(isinstance(neighbor_bgp, dict) and isinstance(neighbor_bgp.get("peers"), dict),
+                f"Expected BGP peer groups for {label}")
+        require(not neighbor_bgp.get("peer_in_bgp_confed"), f"Unsupported BGP confederation for {label}")
+        group, peers = one(neighbor_bgp["peers"].items(), f"BGP peer group for {label}")
+        require(type(group) is type(common["dut_asn"]) and group == common["dut_asn"],
+                f"Unexpected BGP peer group for {label}")
+        peer_asn = bgp_asn(neighbor_bgp["asn"])
+        require(isinstance(peers, list) and len(peers) == 2 and all(isinstance(p, str) for p in peers),
+                "Profile requires one peer per address family")
+        local_peers = [ipaddress.ip_interface(p).ip for p in peers]
         for family in (4, 6):
             neighbor = ipaddress.ip_interface(cfg[f"ipv{family}"])
             require(neighbor.version == family, f"Wrong address family for {label} {routed}")
@@ -205,7 +248,7 @@ def build_bundle(assignment, doc, port_config):
             require(local != neighbor.ip and not {local, neighbor.ip} & seen_addrs, "Duplicate or self BGP peer")
             seen_addrs.update((local, neighbor.ip))
             bgp.append({"name": label, "addr": str(neighbor.ip).upper(), "peer_addr": str(local).upper(),
-                        "asn": int(conf["bgp"]["asn"])})
+                        "asn": peer_asn})
             (channel_ips if is_lag else phy_ips).append(
                 interface(attach, f"{local}/{neighbor.network.prefixlen}", peer_addr=neighbor.ip))
 

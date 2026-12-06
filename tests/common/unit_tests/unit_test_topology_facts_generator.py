@@ -81,6 +81,32 @@ def test_expected_ports_peers_and_bindings(inputs):
     assert facts["dhcp_servers"] == ["192.0.2.11"]
 
 
+def test_disabled_host_cable_does_not_change_logical_facts(inputs):
+    assignment, topology = inputs
+    wired = generator.build_bundle(assignment, topology, PORT_CONFIG)
+    del assignment["physical_links"]["Ethernet0"]
+    assert generator.build_bundle(assignment, topology, PORT_CONFIG) == wired
+
+
+@pytest.mark.parametrize("label,groups,expected", [
+    ("R01T1", ["leaf", "missing", "spine", "common"], "SpineRouter"),
+    ("peer-a", ["spine", "leaf"], "LeafRouter"),
+    ("R01T1A", ["common"], "LeafRouter"),
+    ("R01LT2", [], "LowerSpineRouter"),
+    ("R01FT2", [], "FabricSpineRouter"),
+    ("R01UT2", [], "UpperSpineRouter"),
+])
+def test_neighbor_type_uses_properties_before_name(inputs, label, groups, expected):
+    assignment, topology = inputs
+    for mapping in (assignment["vm_management"], topology["topology"]["VMs"], topology["configuration"]):
+        mapping[label] = mapping.pop("R01T1")
+    topology["configuration_properties"].update(leaf={"device_type": "LeafRouter"},
+                                                spine={"device_type": "SpineRouter"})
+    topology["configuration"][label]["properties"] = groups
+    facts = generator.build_bundle(assignment, topology, PORT_CONFIG)["hosts"]["leaf"]["default"]["ansible_facts"]
+    assert facts["minigraph_devices"][label]["type"] == expected
+
+
 @pytest.mark.parametrize("routed,fact", [
     ("Ethernet1", "minigraph_interfaces"),
     ("Port-Channel1", "minigraph_portchannel_interfaces"),
@@ -101,13 +127,27 @@ def test_routed_peer_is_the_configured_neighbor(inputs, routed, fact):
     assert {row["peer_addr"].lower(): row["addr"].lower() for row in facts["minigraph_bgp"]} == expected
 
 
+@pytest.mark.parametrize("notation", ["prefixes", "quoted-asns"])
+def test_bgp_input_notation_preserves_routed_facts(inputs, notation):
+    assignment, topology = inputs
+    expected = generator.build_bundle(assignment, topology, PORT_CONFIG)
+    bgp = topology["configuration"]["R01T1"]["bgp"]
+    if notation == "prefixes":
+        bgp["peers"][64512] = ["203.0.113.0/31", "2001:db8::1/126"]
+    else:
+        topology["configuration_properties"]["common"]["dut_asn"] = "64512"
+        bgp["peers"]["64512"] = bgp["peers"].pop(64512)
+        bgp["asn"] = "64513"
+    assert generator.build_bundle(assignment, topology, PORT_CONFIG) == expected
+
+
 def test_t1_lag_with_routed_and_bundled_ports(inputs):
     """T1-LAG keeps routed interfaces distinct from LAGs and does not inherit T0 VLAN services."""
     assignment, topology = inputs
     assignment.update(topology="t1-lag", vm_management={"R01T0": "192.0.2.4", "R02T2": "192.0.2.5"})
     assignment["policy"]["passive_peers"] = []
     topology["configuration_properties"]["common"]["dut_type"] = "LeafRouter"
-    topology["topology"] = {"VMs": {"R01T0": {"vlans": [2, 3], "vm_offset": 1},
+    topology["topology"] = {"VMs": {"R01T0": {"vlans": [3, 2], "vm_offset": 1},
                                     "R02T2": {"vlans": [0], "vm_offset": 0}}}
     topology["configuration"]["R01T0"] = topology["configuration"].pop("R01T1")
     topology["configuration"]["R02T2"] = {
@@ -117,7 +157,9 @@ def test_t1_lag_with_routed_and_bundled_ports(inputs):
     facts = generator.build_bundle(assignment, topology, PORT_CONFIG)["hosts"]["leaf"]["default"]["ansible_facts"]
     assert [ip["attachto"] for ip in facts["minigraph_interfaces"]] == ["Ethernet0"] * 2
     assert [ip["attachto"] for ip in facts["minigraph_portchannel_interfaces"]] == ["PortChannel101"] * 2
-    assert facts["minigraph_acls"] == {"DataAcl": ["Ethernet8", "Ethernet12", "Ethernet0"]}
+    assert facts["minigraph_portchannels"]["PortChannel101"]["members"] == ["Ethernet12", "Ethernet8"]
+    assert facts["minigraph_acls"] == {"DataAcl": ["Ethernet12", "Ethernet8", "Ethernet0"]}
+    assert [facts["minigraph_neighbors"][p]["port"] for p in ("Ethernet8", "Ethernet12")] == ["Ethernet1", "Ethernet2"]
     assert not facts["minigraph_vlans"] and not facts["dhcp_servers"] and not facts["dhcpv6_servers"]
 
 
@@ -168,21 +210,39 @@ def test_inconsistent_management_assignment_is_rejected(inputs, profile, prefix,
     ("wire", "Missing intended cabling"), ("peer", "local peer"), ("binding", "assigned neighbor set"),
     ("alias", "Ambiguous port order"), ("missing-index", "Missing platform port index"),
     ("multi-asic", "single-ASIC"), ("peer-group", "BGP peer group"),
+    ("active-wire", "Missing intended cabling"), ("disabled-vm", "Overlapping"), ("disabled-index", "port index"),
+    ("delegated", "init_cfg_profile"), ("foreign-dut", "dut_index"), ("confederation", "confederation"),
+    ("boolean-asn", "ASN"),
 ])
 def test_incomplete_or_unsupported_intent_fails(inputs, bad_input, reason):
     """Ambiguous identity, ports, or BGP intent must not produce expected facts."""
     assignment, topology = inputs
     table = PORT_CONFIG
+    neighbor = topology["configuration"]["R01T1"]
     if bad_input == "wire":
         del assignment["physical_links"]["Ethernet12"]
+    elif bad_input == "active-wire":
+        topology["topology"]["host_interfaces"].append(4)
+    elif bad_input in ("disabled-vm", "disabled-index"):
+        index = 2 if bad_input == "disabled-vm" else 6
+        topology["topology"]["host_interfaces"].append(index)
+        topology["topology"]["disabled_host_interfaces"].append(index)
+    elif bad_input == "delegated":
+        neighbor["init_cfg_profile"] = "external"
+    elif bad_input == "foreign-dut":
+        neighbor["interfaces"]["Ethernet1"]["dut_index"] = 1
+    elif bad_input == "confederation":
+        neighbor["bgp"]["peer_in_bgp_confed"] = True
+    elif bad_input == "boolean-asn":
+        neighbor["bgp"]["asn"] = True
     elif bad_input == "peer":
-        topology["configuration"]["R01T1"]["bgp"]["peers"][64512][1] = "2001:db8:ffff::1"
+        neighbor["bgp"]["peers"][64512][1] = "2001:db8:ffff::1"
     elif bad_input == "binding":
         assignment["vm_management"].clear()
     elif bad_input == "multi-asic":
         assignment["asic_count"] = 2
     elif bad_input == "peer-group":
-        topology["configuration"]["R01T1"]["bgp"]["peers"][64514] = ["203.0.113.9"]
+        neighbor["bgp"]["peers"][64514] = ["203.0.113.9"]
     elif bad_input == "missing-index":
         table = "\n".join(row for row in table.splitlines() if not row.startswith("Ethernet4 "))
     else:
