@@ -17,8 +17,10 @@ from tests.bgp.bgp_unnumbered_helpers import (
     _address,
     _bgp_config,
     _is_address,
+    _link_addresses,
     _loopback,
     _routes_ready,
+    _sessions_ready,
     _vtysh,
     _vtysh_json,
     check_loopback_reachability,
@@ -173,6 +175,7 @@ def _conversion_plan(duthost, nbrhosts, names):
             wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, peers, version),
             "Healthy numbered forward/return routes are required before conversion",
         )
+        check_loopback_reachability(duthost, {"peers": peers}, version)
     summary = _vtysh_json(duthost, "show bgp summary json")
     established = {
         af: {key: int(peer["remoteAs"]) for key, peer in family.get("peers", {}).items()
@@ -218,11 +221,12 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
     )
     workers = request.config.getoption("numprocesses", default=0)
     pytest_assert(workers in (None, 0, 1), "Run conversion serially; disable pytest-xdist with -n 0")
+    keep_config = request.config.getoption("--bgp-unnumbered-keep-config")
     token = uuid.uuid4().hex
     backup = "/tmp/sonic-mgmt-bgp-unnumbered-{}.json".format(token)
     eos_backup = "flash:sonic-mgmt-bgp-unnumbered-{}.cfg".format(token)
     group = "SM_UNNUMBERED_" + token[:8]
-    state = {"plan": None, "dut_backup": False, "eos_backup": False, "modified": False}
+    state = {"plan": None, "dut_backup": False, "eos_backup": False, "modified": False, "converted": False}
     lock_command = "umask 077; mkdir {0} && printf %s {1} > {0}/owner".format(LOCK, shlex.quote(token))
     result = duthost.shell(lock_command, module_ignore_errors=True)
     pytest_assert(result["rc"] == 0, "Cannot reserve DUT; inspect existing lock " + LOCK)
@@ -231,6 +235,14 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
         complete = False
         try:
             plan = state["plan"]
+            if keep_config and state["converted"]:
+                logger.warning(
+                    "Retaining converted running configuration for inspection: %s on DUT %s / EOS %s. "
+                    "Tests may have failed. Original backups remain at %s and %s; startup configuration is unchanged.",
+                    plan["interface"], duthost.hostname, plan["eos_interface"], backup, eos_backup,
+                )
+                complete = True
+                return
             if state["modified"]:
                 logger.warning("Restoring full EOS and SONiC configurations; all DUT BGP sessions may be interrupted")
                 try:
@@ -270,6 +282,7 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
                 logger.error("Recovery incomplete. Preserve lock %s and backups %s / %s", LOCK, backup, eos_backup)
 
     request.addfinalizer(restore)
+    logger.info("Validating numbered baseline for selected peers %s before configuration changes", names)
     state["plan"] = plan = _conversion_plan(duthost, nbrhosts, names)
     _dut(duthost, ["sudo", "sh", "-c", "umask 077; config save -y " + shlex.quote(backup)])
     state["dut_backup"] = True
@@ -279,6 +292,7 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
     copied = _eos_text(source["host"], "copy running-config " + eos_backup)
     state["eos_backup"] = True
     pytest_assert("Copy completed successfully" in copied, "EOS running-config backup was not confirmed")
+    logger.info("Original running configurations backed up to DUT %s and EOS %s", backup, eos_backup)
     state["modified"] = True
 
     for key in source["keys"].values():
@@ -319,3 +333,27 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
     for key, value in sorted(plan["session"].items()):
         arguments.extend([key, value])
     _dut(duthost, arguments)
+
+    def conversion_ready():
+        addresses = _link_addresses(duthost, plan["interface"])
+        if not any(address.version == 6 and address.is_link_local for address in addresses) or any(
+            not address.is_link_local for address in addresses
+        ):
+            logger.info("Waiting for a link-local-only interface on %s", plan["interface"])
+            return False
+        converted = dict(source, keys={4: plan["interface"], 6: plan["interface"]}, unnumbered=True)
+        return all(
+            _sessions_ready(duthost, [converted, plan["peers"][1]], version)
+            for version in (4, 6)
+        )
+
+    pytest_assert(
+        wait_until(TIMEOUT, INTERVAL, 0, conversion_ready),
+        "Converted interface and both selected dual-stack sessions did not become ready; restoring numbered baseline",
+    )
+    state["converted"] = True
+    logger.info(
+        "Conversion completed on %s / %s; %s after verification",
+        plan["interface"], plan["eos_interface"],
+        "retain running configuration and backups" if keep_config else "restore original running configuration",
+    )

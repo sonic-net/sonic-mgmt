@@ -33,6 +33,8 @@ def setup_functions():
         "_is_address": lambda value: re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", value) is not None,
         "_loopback": Mock(return_value=("192.0.2.1", "192.0.2.1/32")),
         "_routes_ready": Mock(return_value=True),
+        "_link_addresses": Mock(return_value={ipaddress.ip_address("fe80::2")}),
+        "_sessions_ready": Mock(return_value=True),
         "_vtysh_json": Mock(return_value={"ipv4Unicast": {"peers": {}}}),
         "check_loopback_reachability": Mock(),
     }
@@ -83,7 +85,7 @@ def lab(setup_functions):
         return {"rc": 0, "stdout": "", "stderr": ""}
 
     eos = SimpleNamespace(eos_command=Mock(side_effect=eos_command), eos_config=Mock(side_effect=eos_config))
-    dut = SimpleNamespace(shell=Mock(side_effect=shell))
+    dut = SimpleNamespace(hostname="dut", shell=Mock(side_effect=shell))
     source = {
         "name": "peer-a", "host": eos, "asn": 65200,
         "keys": {4: "10.1.0.1", 6: "2001:db8:1::1"},
@@ -173,7 +175,9 @@ def test_preflight_failure_releases_lock_without_config_restore(lab):
     assert "rmdir" in commands[-1]
 
 
-def test_partial_setup_failure_still_restores_both_devices(lab):
+@pytest.mark.parametrize("keep_config", [False, True])
+def test_partial_setup_failure_still_restores_both_devices(lab, keep_config):
+    lab.options["--bgp-unnumbered-keep-config"] = keep_config
     lab.fault["at"] = "conversion"
     with pytest.raises(RuntimeError, match="partial conversion"):
         _convert(lab)
@@ -181,6 +185,40 @@ def test_partial_setup_failure_still_restores_both_devices(lab):
     assert any("config reload" in command for command in _dut_commands(lab))
     assert any(event[0] == "eos-config" and event[1][0].startswith("configure replace") for event in lab.events)
     assert "rmdir" in _dut_commands(lab)[-1]
+
+
+@pytest.mark.parametrize("test_failed", [False, True])
+def test_keep_config_retains_converted_configuration_and_backups(lab, test_failed, caplog):
+    lab.options["--bgp-unnumbered-keep-config"] = True
+    _convert(lab)
+    if test_failed:
+        with pytest.raises(pytest.fail.Exception):
+            pytest.fail("verification failed after successful conversion")
+    lab.finalizers[0]()
+    commands = _dut_commands(lab)
+    assert not any("config reload" in command or command.startswith("sudo rm") for command in commands)
+    assert not any(event[0] == "eos-config" and event[1][0].startswith("configure replace") for event in lab.events)
+    assert not any(event[0] == "eos-command" and event[1].startswith("delete ") for event in lab.events)
+    assert "rmdir" in commands[-1]
+    assert not lab.functions["_baseline_restored"].called
+    assert "Retaining converted running configuration" in caplog.text
+    assert "Original backups remain" in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["sessions", "global-address"])
+def test_unready_conversion_rolls_back_even_with_keep_config(lab, failure):
+    lab.options["--bgp-unnumbered-keep-config"] = True
+    if failure == "sessions":
+        lab.functions["_sessions_ready"].return_value = False
+    else:
+        lab.functions["_link_addresses"].return_value = {
+            ipaddress.ip_address("fe80::2"), ipaddress.ip_address("192.0.2.2"),
+        }
+    with pytest.raises(pytest.fail.Exception, match="did not become ready"):
+        _convert(lab)
+    lab.finalizers[0]()
+    assert any("config reload" in command for command in _dut_commands(lab))
+    assert any(event[0] == "eos-config" and event[1][0].startswith("configure replace") for event in lab.events)
 
 
 @pytest.mark.parametrize("fault", ["eos-restore", "dut-restore"])
@@ -303,12 +341,16 @@ def test_restoration_waits_for_services_configuration_and_original_peers(setup_f
 def test_automatic_conversion_rejects_unimplemented_confed_scenarios(scenario):
     path = MODULE.parent / "bgp_unnumbered_helpers.py"
     tree = ast.parse(path.read_text())
-    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "unnumbered_transit")
+    nodes = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in ("_selected_neighbor_names", "unnumbered_transit")
+    ]
     namespace = {"pytest": pytest, "pytest_assert": _assert, "pytest_require": _assert}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     options = {
         "--bgp-unnumbered-neighbor": "peer-a", "--bgp-unnumbered-transit-neighbor": "peer-b",
         "--bgp-unnumbered-configure": True,
+        "--bgp-unnumbered-keep-config": False,
     }
     request = SimpleNamespace(config=SimpleNamespace(getoption=lambda name: options[name]))
     with pytest.raises(pytest.fail.Exception, match="ordinary scenario only"):

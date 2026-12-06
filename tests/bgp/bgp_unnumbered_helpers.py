@@ -7,6 +7,7 @@ advertisements, endpoint next hops and source-specific ping in both directions.
 Separate entry modules enforce plain BGP, confederation-internal, or
 confederation-internal-to-external membership on all three devices.
 """
+import copy
 import ipaddress
 import json
 import logging
@@ -15,8 +16,11 @@ import shlex
 
 import pytest
 
+from tests.common.devices.base import NeighborDevice
 from tests.common.devices.eos import EosHost
 from tests.common.helpers.assertions import pytest_assert, pytest_require
+from tests.common.multi_servers_utils import MultiServersUtils
+from tests.common.sonic_inventory import register_neighbor_inventory_host
 from tests.common.utilities import wait_until
 
 
@@ -261,13 +265,20 @@ def _validate_scenario(scenario, dut, peers):
     return dut
 
 
-@pytest.fixture(scope="module")
-def unnumbered_transit(request, duthost, nbrhosts, bgp_scenario):
+def _selected_neighbor_names(request):
     names = [
         request.config.getoption("--bgp-unnumbered-neighbor"),
         request.config.getoption("--bgp-unnumbered-transit-neighbor"),
     ]
     configure = request.config.getoption("--bgp-unnumbered-configure")
+    if request.config.getoption("--bgp-unnumbered-keep-config"):
+        pytest_assert(configure, "--bgp-unnumbered-keep-config requires --bgp-unnumbered-configure")
+        marker = request.node.get_closest_marker("sanity_check")
+        pytest_assert(
+            not request.config.getoption("allow_recover", default=False)
+            and not (marker and marker.kwargs.get("allow_recover", False)),
+            "--bgp-unnumbered-keep-config cannot be combined with framework allow_recover",
+        )
     if configure:
         pytest_assert(all(names), "Automatic conversion requires both neighbor-selection options")
     pytest_require(
@@ -276,16 +287,83 @@ def unnumbered_transit(request, duthost, nbrhosts, bgp_scenario):
     )
     pytest_assert(all(names), "Specify both neighbor-selection options")
     pytest_assert(names[0] != names[1], "Select two distinct neighbor devices")
+    return names
+
+
+def _selected_neighbor_specs(tbinfo, names):
+    properties = tbinfo["topo"]["properties"]
+    pytest_require(
+        not properties.get("topo_is_multi_vrf", False),
+        "Converged/multi-VRF neighbor support is not covered by this test",
+    )
+    pytest_assert("VMs" in properties["topology"], "Selected peers require a VM topology")
+    configuration = properties["configuration"]
+    pytest_assert(all(name in configuration for name in names), "Selected peer configuration is missing")
+    if "servers" in tbinfo:
+        servers = list(tbinfo["servers"].values())
+    else:
+        pytest_assert("server" in tbinfo, "Cannot resolve the selected peers without testbed server information")
+        servers = [tbinfo]
+    specs = {}
+    for server in servers:
+        vm_base = server.get("vm_base")
+        pytest_assert(
+            isinstance(vm_base, str) and re.fullmatch(r"VM\d+", vm_base),
+            "Testbed server requires a valid VM base",
+        )
+        vms = properties["topology"]["VMs"]
+        if "dut_interfaces" in server:
+            vms = MultiServersUtils.get_vms_by_dut_interfaces(copy.deepcopy(vms), server["dut_interfaces"])
+        for name in names:
+            if name not in vms:
+                continue
+            pytest_assert(name not in specs, "{} maps to more than one testbed server".format(name))
+            offset = vms[name].get("vm_offset")
+            pytest_assert(isinstance(offset, int), "{} requires a VM offset".format(name))
+            vm_name = "VM{0:0{1}d}".format(int(vm_base[2:]) + offset, len(vm_base) - 2)
+            specs[name] = (vm_name, configuration[name])
+    pytest_assert(all(name in specs for name in names), "Selected peer is missing from the VM topology")
+    return [(name, *specs[name]) for name in names]
+
+
+@pytest.fixture(scope="module")
+def unnumbered_neighbors(request, ansible_adhoc, tbinfo, creds, enhance_inventory):
+    names = _selected_neighbor_names(request)
+    pytest_require(request.config.getoption("--neighbor_type") == "eos", "Use --neighbor_type=eos for EOS/cEOS peers")
+    specs = _selected_neighbor_specs(tbinfo, names)
+    devices = {}
+    for name, vm_name, configuration in specs:
+        logger.info("Initializing selected neighbor %s (%s)", name, vm_name)
+        host = EosHost(
+            ansible_adhoc, vm_name, creds["eos_login"], creds["eos_password"],
+            shell_user=creds.get("eos_root_user"), shell_passwd=creds.get("eos_root_password"),
+        )
+        result = host.eos_command(commands=[{"command": "show version", "output": "text"}])
+        output = result.get("stdout")
+        pytest_assert(
+            not result.get("failed") and isinstance(output, list) and output
+            and isinstance(output[0], str) and output[0].strip(),
+            "Cannot verify EOS CLI reachability for {} ({})".format(name, vm_name),
+        )
+        device = NeighborDevice({"host": host, "conf": configuration, "is_multi_vrf_peer": False})
+        register_neighbor_inventory_host(devices, name, device, vm_name)
+    return devices
+
+
+@pytest.fixture(scope="module")
+def unnumbered_transit(request, duthost, unnumbered_neighbors, bgp_scenario):
+    names = _selected_neighbor_names(request)
+    configure = request.config.getoption("--bgp-unnumbered-configure")
     if configure:
         pytest_assert(bgp_scenario == "plain", "Automatic conversion currently supports the ordinary scenario only")
         from tests.bgp.bgp_unnumbered_setup import configure_numbered_link
-        configure_numbered_link(request, duthost, nbrhosts, names)
+        configure_numbered_link(request, duthost, unnumbered_neighbors, names)
     pytest_require(not duthost.is_multi_asic, "This test currently supports single-ASIC DUTs only")
     facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
     peers = []
     for index, name in enumerate(names):
-        pytest_assert(name in nbrhosts, "{} is not in the neighbor inventory".format(name))
-        neighbor = nbrhosts[name]
+        pytest_assert(name in unnumbered_neighbors, "{} is not in the neighbor inventory".format(name))
+        neighbor = unnumbered_neighbors[name]
         pytest_require(isinstance(neighbor["host"], EosHost), "This test requires EOS/cEOS peers")
         pytest_require(
             not neighbor.get("is_multi_vrf_peer", False),

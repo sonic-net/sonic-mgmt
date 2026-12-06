@@ -13,6 +13,7 @@ import tempfile
 
 from jinja2 import Template
 from tests.bgp.constants import SHOW_IP_INTERFACE_CMD
+from tests.bgp.bgp_unnumbered_helpers import unnumbered_neighbors  # noqa: F401
 from tests.common.helpers.assertions import pytest_assert as pt_assert
 from tests.common.helpers.generators import generate_ips
 from tests.common.helpers.parallel import parallel_run
@@ -863,13 +864,19 @@ def pytest_addoption(parser):
         "--bgp-unnumbered-configure",
         action="store_true",
         default=False,
-        help="Convert the ordinary scenario's peer A link from numbered to unnumbered, then restore it",
+        help="Convert the ordinary scenario's peer A link; restore by default unless keep-config is selected",
     )
     parser.addoption(
         "--bgp-unnumbered-allow-disruptive-restore",
         action="store_true",
         default=False,
         help="Acknowledge exclusive lab use and full EOS/SONiC configuration restoration with config reload",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-keep-config",
+        action="store_true",
+        default=False,
+        help="Retain a successfully converted running configuration and backups for inspection, even if tests fail",
     )
     parser.addoption(
         "--bgp_suppress_fib_pending",

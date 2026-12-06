@@ -1,7 +1,8 @@
 """Plain eBGP verification: unnumbered peer A -- SONiC -- numbered peer B.
 
 Read-only by default. Explicit setup flags convert peer A's numbered link
-temporarily and restore full running configurations after the tests.
+temporarily and restore full running configurations by default, or explicitly
+retain a successfully converted running state for post-test inspection.
 """
 import pytest
 

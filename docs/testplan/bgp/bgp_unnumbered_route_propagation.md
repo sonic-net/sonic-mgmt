@@ -9,9 +9,10 @@ Review draft. This plan accompanies four independent test modules:
 - [Confederation boundary](../../../tests/bgp/test_bgp_unnumbered_confed_boundary.py).
 - [Confederation internal, both links unnumbered](../../../tests/bgp/test_bgp_unnumbered_confed_dual_link.py).
 
-Automated lab qualification is pending. The first native ordinary `m1` attempt
-reached the test but failed a route-format assertion and post-test BGP sanity;
-see the validation section. Manual functional validation was reported separately.
+Automated lab qualification is incomplete. Native ordinary `m1` IPv4/IPv6
+session cases and post-test sanity passed after route parsing and lab-baseline
+corrections. Full route/forwarding and automatic conversion qualification remain
+pending; see the validation section.
 
 Validate a preconfigured interface-based BGP session, IPv4/IPv6 route exchange,
 and bidirectional Loopback reachability through a SONiC transit DUT. The separate
@@ -262,10 +263,14 @@ Select the module for the deployed scenario, keeping the same neighbor options:
 | Confederation boundary | `bgp/test_bgp_unnumbered_confed_boundary.py` |
 | Confederation internal, dual unnumbered | `bgp/test_bgp_unnumbered_confed_dual_link.py` |
 
-Use `--neighbor_type=eos` for EOS/cEOS CLI access on this source baseline:
-the shared `nbrhosts` fixture constructs `EosHost` in its `eos` branch but
-does not implement a separate `ceos` host branch, despite accepting that value
-as an option. This selects the connection driver, not the VM/container image.
+Use `--neighbor_type=eos` for EOS/cEOS CLI access. These modules use a dedicated
+`unnumbered_neighbors` fixture that initializes only the two selected `EosHost`
+instances and checks their CLI reachability with `show version`. VM names are
+resolved using the testbed VM base/offsets and existing multi-server mapping,
+without changing shared topology offsets. This avoids initializing every
+neighbor in a large topology. The global `nbrhosts` fixture is unchanged;
+framework recovery can still request it independently. The option selects the
+connection driver, not the VM/container image.
 Keep the actual cEOS deployment/testbed definition unchanged.
 Both neighbor-selection options are required to opt into this module's
 preconfigured topology. If omitted, the module skips with a prerequisite
@@ -275,10 +280,12 @@ No IP addresses, credentials or fixed lab hostnames are required in test code.
 
 ### Authentication
 
-The tests reuse the standard `duthost` and `nbrhosts` fixtures from
-[tests/conftest.py](../../../tests/conftest.py); no separate password loader or
-SSH implementation is added. DUT access uses the existing Ansible inventory
-and host/group connection variables. EOS/cEOS `EosHost` instances use
+The tests reuse the standard `duthost` and `creds` fixtures from
+[tests/conftest.py](../../../tests/conftest.py), with selected-peer initialization
+in [bgp_unnumbered_helpers.py](../../../tests/bgp/bgp_unnumbered_helpers.py).
+No separate password loader or SSH implementation is added. DUT access uses
+the existing Ansible inventory and host/group connection variables.
+EOS/cEOS `EosHost` instances use
 `creds['eos_login']` and `creds['eos_password']`.
 
 The shared `creds` fixture delegates to
@@ -332,7 +339,8 @@ test-specific lock, but that lock cannot stop unrelated administrators/jobs.
 - EOS neighbor policy/authentication/peer-group inheritance is not migrated.
   Such a baseline is rejected instead of silently dropping restrictions.
 - The numbered topology already propagates both endpoint Loopbacks through the
-  selected DUT peers in both directions.
+  selected DUT peers in both directions, and source-specific Loopback pings
+  pass for both address families before any configuration mutation.
 - All three devices are ordinary BGP ASes; this mode does not change ASNs or
   create confederations. Other scenario modules reject the configure flag.
 
@@ -342,7 +350,8 @@ missing configuration by guessing from an old topology file.
 
 ### Setup and verification
 
-1. Validate the numbered baseline and acquire the DUT reservation.
+1. Initialize only the selected peers and verify their CLI reachability.
+   Acquire the DUT reservation and validate the numbered routing/ping baseline.
 2. Save the current running SONiC configuration to a unique protected temporary
    JSON file and EOS running configuration to a unique flash file. Do not
    overwrite startup configurations.
@@ -355,7 +364,9 @@ missing configuration by guessing from an old topology file.
    activation and IPv4 IPv6-next-hop origination. Leave peer B unchanged.
 6. Create the SONiC interface neighbor through CONFIG_DB with both AFs enabled.
    Do not stop bgpcfgd or manually repair its FRR session configuration.
-7. Execute the ordinary session, route, next-hop and source-specific ping tests.
+7. Require a link-local-only DUT interface and both selected peers' dual-stack
+   sessions to become Established before marking conversion complete.
+8. Execute the ordinary session, route, next-hop and source-specific ping tests.
 
 ### Restoration, including setup/test failure
 
@@ -375,6 +386,40 @@ missing configuration by guessing from an old topology file.
 Conversion and restoration are opt-in, disruptive operations. Native lab
 calibration is required before enabling them in scheduled CI. Configuration
 automation for the three confederation scenarios is a separate follow-up.
+
+### Optional retention for post-test inspection
+
+To inspect the converted running state after verification, add:
+
+```text
+--bgp-unnumbered-configure --bgp-unnumbered-allow-disruptive-restore --bgp-unnumbered-keep-config
+```
+
+`--bgp-unnumbered-keep-config` requires automatic configuration. It is incompatible
+with framework `allow_recover` (CLI or module sanity marker), because generic
+recovery could replace the retained configuration. Health checks are not disabled;
+the shared BGP sanity checker can still attempt a BGP service restart.
+
+- Once conversion is complete and both selected dual-stack sessions are ready,
+  retain the DUT/EOS running configuration even if subsequent verification fails.
+- Keep both original running-config backups. Log their locations and the converted
+  interfaces, then release the owned test lock. A retained configuration is not
+  evidence that the tests passed.
+- A partial or unready conversion still follows the full restoration procedure
+  above, even when keep-config is selected. The disruption acknowledgment remains
+  mandatory because this failure path can interrupt unrelated DUT BGP sessions.
+- Without keep-config, restoration on setup/test completion or failure remains
+  the default. Peer B and unrelated peer configurations are not intentionally
+  changed by conversion.
+- Retention does not write either device's startup configuration. Do not reboot
+  expecting the retained running state to persist. Preserve the backups until the
+  operator has inspected the DUT and EOS endpoint.
+
+For a later verification-only run of the retained state, omit all three automatic
+configuration flags. To restore manually in a reserved window, use EOS
+`configure replace <logged-flash-backup>` and SONiC
+`sudo config reload -y <logged-running-json-backup>`, then verify the numbered
+baseline and unrelated configuration before deleting any backup.
 
 ## Convergence and reporting
 
@@ -430,8 +475,11 @@ native result is claimed.
 Separate read-only diagnosis found that the native minigraph Loopback baseline
 differs from the running router ID. The shared sanity checker compares the router
 ID with the first minigraph Loopback address, not the current running interface.
-This baseline mismatch remains unresolved; neither device configuration nor the
-shared router-ID check is changed here.
+The lab baseline was corrected separately without loading it into running
+configuration. The framework's persistent `mg_facts` cache also held the old
+baseline and required targeted invalidation. Native IPv4/IPv6 session cases
+subsequently passed with post-test sanity. Neither the shared router-ID check nor
+its cache behavior is changed here.
 
 Diagnosis also confirmed that FRR emits interface peers as `BGP neighbor on
 <interface>: <link-local>` while the original `bgp_facts` module split only on
@@ -450,7 +498,7 @@ peer as an established IPv6 transport session, with no idle or administratively
 down peers. A dual-address-family interface session appears in both FRR AF
 summaries but is counted only once in the transport statistics. This verifies
 native facts parsing, not the route/ping suite or automatic conversion/restoration.
-The minigraph baseline mismatch still blocks full qualification.
+Full route/forwarding and automatic conversion qualification remain pending.
 
 The contributor reports manual verification of the ordinary `m1` scenario:
 BGP establishment, bidirectional route exchange, and IPv4/IPv6 endpoint
@@ -466,7 +514,12 @@ Coverage includes conversion ordering, real numbered preconditions, unsupported
 policy rejection, partial setup failure, both-device restoration attempts,
 backup/lock retention on failure, restored service/peer readiness, and rejecting
 automatic configuration for the unimplemented confederation scenarios.
-All 24 setup/recovery unit cases passed locally.
+The inspection workflow has additional focused regressions for retention after
+successful conversion, test failure, rollback after partial/unready conversion,
+and selected-only initialization from a 128-peer topology. Local validation:
+29 setup/recovery cases, 14 selected-peer cases, ten route-parser cases and ten
+facts-parser cases passed (63 total). These host-independent results do not
+qualify native automatic conversion or prove its startup-time improvement.
 
 An isolated Linux invocation is:
 
