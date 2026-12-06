@@ -81,7 +81,8 @@ OPTIONAL_PR_JOBS = ["t0_csonic_job", "dualtor_vpp_job"]
 
 # The jobs of each checker whose failures fail the build. The dedup only drops
 # a script in favour of these jobs, and a topology that none of them deploys
-# is checked against the testbed file that every test plan parses.
+# is checked against the testbed file that every test plan parses. Both only
+# count the jobs that INCLUDE_JOBS enables.
 REQUIRED_PR_CHECKER_JOBS = {checker: [job for job in jobs if job not in OPTIONAL_PR_JOBS]
                             for checker, jobs in PR_CHECKER_JOBS.items()}
 

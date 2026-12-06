@@ -131,6 +131,7 @@ stages:
 
     - script: |
         set -euo pipefail
+        sudo apt-get -o DPkg::Lock::Timeout=600 -y install jq
         sudo uv pip install --system pytest PyYAML natsort
         python3 -m pytest -q -p no:cacheprovider .azure-pipelines/impacted_area_testing
       displayName: "Run impacted area unit tests"

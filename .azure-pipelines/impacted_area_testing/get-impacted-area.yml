@@ -95,10 +95,12 @@ steps:
     fi
     sudo uv pip install --system PyYAML natsort
 
-    # Without a diff base, every script is selected.
-    SELECT_ARGS=()
+    # INCLUDE_JOBS tells which jobs will run, so a changed topology that no enabled required job deploys
+    # is checked against the testbed file, and the dedup only drops a script when a required job that
+    # keeps it is enabled. Without a diff base, every script is selected.
+    SELECT_ARGS=(--include-jobs '${{ parameters.INCLUDE_JOBS }}')
     if [[ -n "${DIFF_BASE:-}" ]]; then
-      SELECT_ARGS=(--diff-base "$DIFF_BASE")
+      SELECT_ARGS+=(--diff-base "$DIFF_BASE")
     fi
 
     # Generate TEST_SCRIPTS with retry logic for JSON validation
@@ -107,11 +109,9 @@ steps:
 
     # Drop control-plane tests duplicated between checkers only in PR builds,
     # so the scheduled baseline keeps running every script on every topology.
-    # INCLUDE_JOBS tells the dedup which jobs will run, so a script is only
-    # dropped when a required job that keeps it is enabled.
     DEDUP_ARGS=()
     if [[ "$(Build.Reason)" == "PullRequest" ]]; then
-      DEDUP_ARGS=(--dedup-control-plane --include-jobs '${{ parameters.INCLUDE_JOBS }}')
+      DEDUP_ARGS=(--dedup-control-plane)
     fi
 
     while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do

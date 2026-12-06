@@ -12,10 +12,11 @@
     3. Files that do not affect a test run, such as linter settings, other pipelines, spytest
        and the unit tests of ansible modules, select nothing.
     4. A topology file selects the full lists of the checkers deploying it, directly or through
-       a symlink. A topology that no required job deploys (REQUIRED_PR_CHECKER_JOBS) selects
-       every script if a testbed of ansible/vtestbed.yaml uses it, or if that file cannot be
-       read, since tests/common/testbed.py parses the topology of every testbed. A HwSKU
-       topology file, without a topology key, selects every script.
+       a symlink. Unless one of these checkers has scripts and a required job
+       (REQUIRED_PR_CHECKER_JOBS) that INCLUDE_JOBS enables, the topology selects every script
+       if a testbed of ansible/vtestbed.yaml uses it, or if that file cannot be read, since
+       tests/common/testbed.py parses the topology of every testbed. A HwSKU topology file,
+       without a topology key, selects every script.
     5. A template of the eos role selects the full lists of the cEOS neighbour checkers whose
        topologies render it. Other files of the role select all cEOS neighbour checkers.
     6. The sonic role selects the full lists of the SONiC neighbour checkers.
@@ -120,6 +121,12 @@ class Impact(object):
             if kept:
                 selected[checker] = kept
         return selected
+
+
+def job_enabled(job, include_jobs):
+    """Mirror RUN_BY_INCLUDE_JOBS in pr_test_template.yml (ADO eq/contains ignore case)."""
+    include_jobs = include_jobs.lower()
+    return include_jobs == "all" or job.lower() in include_jobs
 
 
 def _read_text(path):
@@ -540,9 +547,13 @@ def _dynamic_bases(path, anchor, pattern, regex):
 
 class _Analyzer(object):
 
-    def __init__(self, full_lists, diff_base, location):
+    def __init__(self, full_lists, diff_base, location, include_jobs):
         self.full_lists = full_lists
         self.listed = set(script for scripts in full_lists.values() for script in scripts)
+        # The checkers whose scripts run on a job that INCLUDE_JOBS enables and whose failures fail the build.
+        self.required_checkers = set(
+            checker for checker, scripts in full_lists.items()
+            if scripts and any(job_enabled(job, include_jobs) for job in REQUIRED_PR_CHECKER_JOBS.get(checker, [])))
         self.diff_base = diff_base
         toplevel = subprocess.check_output(["git", "-C", location, "rev-parse", "--show-toplevel"])
         self.root = os.path.realpath(os.fsdecode(toplevel.strip()))
@@ -705,16 +716,16 @@ class _Analyzer(object):
             return self.select_all(path, "HwSKU topology")
         checkers = [checker for checker, topologies in PR_CHECKER_TOPOLOGIES.items()
                     if any(path in self.link_chain(TOPO_FILE.format(topology)) for topology in topologies)]
-        # Every test plan parses the topology of every testbed, so a broken topology goes unnoticed unless a job
-        # that can fail the build runs.
-        if not any(REQUIRED_PR_CHECKER_JOBS.get(checker) for checker in checkers):
+        # Every test plan parses the topology of every testbed, so a broken topology goes unnoticed unless an
+        # enabled job that can fail the build runs.
+        if not self.required_checkers.intersection(checkers):
             topologies = self.testbed_topologies()
             if topologies is None:
                 return self.select_all(path, "cannot read the topologies of {}".format(TESTBED_FILE))
             if path in topologies:
                 reason = "topology of a testbed in {}".format(TESTBED_FILE)
                 if checkers:
-                    reason += " that only optional jobs deploy"
+                    reason += " that no enabled required job deploys"
                 return self.select_all(path, reason)
         return self.select_checkers(checkers, "deploying the topology")
 
@@ -1036,7 +1047,7 @@ class _Analyzer(object):
             frontier = dependents
 
 
-def select_impacted_scripts(full_lists, diff_base, location):
+def select_impacted_scripts(full_lists, diff_base, location, include_jobs="all"):
     """
     Keep the scripts of full_lists that the changes from diff_base to HEAD can impact.
 
@@ -1044,12 +1055,13 @@ def select_impacted_scripts(full_lists, diff_base, location):
         full_lists: Every script of each checker, relative to location.
         diff_base: The commit the PR is diffed against.
         location: The tests folder of the repository.
+        include_jobs: The INCLUDE_JOBS of the pipeline, which enables the jobs of pr_test_template.yml.
 
     Returns:
         Dict: The impacted scripts of each checker, without the checkers that have none.
     """
     try:
-        impact = _Analyzer(full_lists, diff_base, location).run()
+        impact = _Analyzer(full_lists, diff_base, location, include_jobs).run()
     except Exception:
         logger.warning("Cannot classify the changes from %s, selecting every script", diff_base, exc_info=True)
         impact = Impact()

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Unit tests for impact_rules.py."""
 
+import base64
 import copy
+import gzip
 import json
 import logging
 import os
@@ -178,10 +180,11 @@ class _Repo(object):
         _git(self.root, "add", "-A")
         _git(self.root, "commit", "-q", "--no-verify", "--allow-empty", "-m", "change")
 
-    def select(self, full_lists=FULL, diff_base="HEAD~1", location="tests"):
+    def select(self, full_lists=FULL, diff_base="HEAD~1", location="tests", include_jobs="all"):
         """Commit the changes and select the scripts they impact."""
         self.commit()
-        return select_impacted_scripts(copy.deepcopy(full_lists), diff_base, os.path.join(self.root, location))
+        return select_impacted_scripts(copy.deepcopy(full_lists), diff_base, os.path.join(self.root, location),
+                                       include_jobs)
 
 
 @pytest.fixture(scope="module")
@@ -450,6 +453,28 @@ class TestDeployment:
         expected = full if in_testbed_file else {"dualtor-vpp_checker": ["arp/test_arp.py"]}
         assert repo.select(full_lists=full) == expected
 
+    @pytest.mark.parametrize("include_jobs, deploying_job_enabled", [
+        ("all", True),
+        ("t0_job", True),
+        # topo_t0-vpp.yml links to it.
+        ("T1_JOB, T0_VPP_JOB", True),
+        # cSONiC deploys it with continueOnError: true.
+        ("t0_csonic_job,t1_job", False),
+        ("t1_job", False),
+    ])
+    def test_testbed_topology_deployed_by_no_enabled_required_job(self, repo, include_jobs, deploying_job_enabled):
+        repo.append("ansible/vars/topo_t0.yml")
+        expected = _full(*T0) if deploying_job_enabled else FULL
+        assert repo.select(include_jobs=include_jobs) == expected
+
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_testbed_topology_of_checkers_without_scripts(self, repo, empty):
+        """A job does not run, and deploys nothing, when its checker has no scripts."""
+        others = {checker: scripts for checker, scripts in FULL.items() if checker not in T0}
+        full = {**others, **{checker: [] for checker in T0}} if empty else others
+        repo.append("ansible/vars/topo_t0.yml")
+        assert repo.select(full_lists=full) == others
+
     @pytest.mark.parametrize("content", [None, "{}\n"])
     def test_unreadable_testbed_file_selects_every_script(self, repo, content, caplog):
         if content is None:
@@ -527,8 +552,8 @@ def test_cli_prints_the_selection(repo):
     script = os.path.join(os.path.dirname(__file__), "get_test_scripts.py")
 
     result = subprocess.run(
-        [sys.executable, script, "--location", os.path.join(repo.root, "tests"), "--diff-base", "HEAD~1",
-         "--dedup-control-plane"],
+        [sys.executable, script, "--location", os.path.join(repo.root, "tests"), "--include-jobs", "all",
+         "--diff-base", "HEAD~1", "--dedup-control-plane"],
         check=True, capture_output=True, text=True)
 
     selected = json.loads(result.stdout)
@@ -587,6 +612,36 @@ class TestDiffBase:
 
         assert re.findall(r"##vso\[task\.setvariable variable=DIFF_BASE\](.*)", result.stdout) == \
             [commit.get(expected, expected)]
+
+
+# ── The selection of get-impacted-area.yml ────────────────
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="the step checks the selection with jq")
+@pytest.mark.parametrize("build_reason", ["Manual", "PullRequest"])
+def test_impacted_area_step_passes_include_jobs(repo, build_reason):
+    """Only the PR builds deduplicate, but INCLUDE_JOBS also reaches the rules in the others."""
+    with open(os.path.join(os.path.dirname(__file__), "get-impacted-area.yml")) as f:
+        steps = yaml.safe_load(f)["steps"]
+    script = next(step["script"] for step in steps if step.get("displayName") == "Get impacted area")
+    script = script.replace("${{ parameters.INCLUDE_JOBS }}", "t0_csonic_job,t1_job")
+    assert "${{" not in script
+    macros = {"VerifyParams.TEST_SCRIPTS": "", "VerifyParams.PR_CHECKERS": "", "Build.Reason": build_reason}
+    script = re.sub(r"\$\((\w+(?:\.\w+)+)\)", lambda match: macros[match.group(1)], script)
+    # Run get_test_scripts.py of this folder, without installing its packages.
+    stubs = 'sudo() { :; }\npython3() { shift; "%s" "%s" "$@"; }\n' % (
+        sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "get_test_scripts.py"))
+    repo.write("tests/bgp/test_bgp_fact.py", "import pytest\npytestmark = [pytest.mark.topology('t0', 't1')]\n")
+    repo.commit()
+    repo.append("ansible/vars/topo_t0.yml")
+    repo.commit()
+
+    result = subprocess.run(["bash", "-c", stubs + script], cwd=repo.root, check=True, capture_output=True, text=True,
+                            env=dict(os.environ, DIFF_BASE=_git(repo.root, "rev-parse", "HEAD~1")))
+
+    encoded = re.findall(r"##vso\[task\.setvariable variable=TEST_SCRIPTS;isOutput=true\](.*)", result.stdout)
+    selected = json.loads(gzip.decompress(base64.b64decode(encoded[0])))
+    # The cSONiC job, the only enabled job deploying t0, does not fail the build.
+    assert "t1_checker" in selected
 
 
 # ── The rules match the pipelines ─────────────────────────

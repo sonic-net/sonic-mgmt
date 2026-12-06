@@ -18,7 +18,7 @@ import functools
 from natsort import natsorted
 from constant import (PR_TOPOLOGY_TYPE, EXCLUDE_TEST_SCRIPTS, CONTROL_PLANE_DEDUP_RULES,
                       REQUIRED_PR_CHECKER_JOBS, MULTI_ASIC_T1_CHECKER)
-from impact_rules import select_impacted_scripts
+from impact_rules import job_enabled, select_impacted_scripts
 
 VPP_TOPOLOGY_CHECKERS = {
     "t0-vpp": "t0-vpp_checker",
@@ -179,12 +179,6 @@ def collect_scripts_by_topology_type(features: str, location: str) -> dict:
     return {k: v for k, v in test_scripts_per_topology_checker.items() if v}
 
 
-def _job_enabled(job, include_jobs):
-    """Mirror RUN_BY_INCLUDE_JOBS in pr_test_template.yml (ADO eq/contains ignore case)."""
-    include_jobs = include_jobs.lower()
-    return include_jobs == "all" or job.lower() in include_jobs
-
-
 def dedup_control_plane_tests(scripts_per_checker, location, include_jobs="all"):
     """
     Remove control-plane tests from checkers based on CONTROL_PLANE_DEDUP_RULES.
@@ -216,7 +210,7 @@ def dedup_control_plane_tests(scripts_per_checker, location, include_jobs="all")
         if keep_in == remove_from:
             logging.warning("Dedup rule has identical keep_in and remove_from '%s', skipping", keep_in)
             continue
-        if not any(_job_enabled(job, include_jobs) for job in REQUIRED_PR_CHECKER_JOBS.get(keep_in, [])):
+        if not any(job_enabled(job, include_jobs) for job in REQUIRED_PR_CHECKER_JOBS.get(keep_in, [])):
             logging.info(
                 "INCLUDE_JOBS '%s' runs no required job for %s, skipping dedup of %s",
                 include_jobs, keep_in, remove_from
@@ -510,7 +504,8 @@ def _detect_data_plane_tests(script_names, location):
 
 def main(features, location, dedup_control_plane=False, include_jobs="all", diff_base=""):
     if diff_base:
-        scripts_list = select_impacted_scripts(collect_scripts_by_topology_type("", location), diff_base, location)
+        scripts_list = select_impacted_scripts(collect_scripts_by_topology_type("", location), diff_base, location,
+                                               include_jobs)
     else:
         scripts_list = collect_scripts_by_topology_type(features, location)
     if dedup_control_plane:
@@ -530,8 +525,9 @@ if __name__ == '__main__':
     parser.add_argument("--dedup-control-plane", action="store_true",
                         help="Apply CONTROL_PLANE_DEDUP_RULES. PR builds use this; the baseline keeps every script.")
     parser.add_argument("--include-jobs", type=str, default="all",
-                        help="INCLUDE_JOBS of the pipeline. A dedup rule only applies when this enables a job "
-                             "of REQUIRED_PR_CHECKER_JOBS for the rule's keep_in checker.")
+                        help="INCLUDE_JOBS of the pipeline. A changed topology that no enabled job of "
+                             "REQUIRED_PR_CHECKER_JOBS deploys is checked against the testbed file, and a dedup "
+                             "rule only applies when this enables such a job for the rule's keep_in checker.")
     args = parser.parse_args()
 
     features = args.features
