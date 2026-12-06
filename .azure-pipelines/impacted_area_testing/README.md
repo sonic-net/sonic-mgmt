@@ -51,6 +51,8 @@ The rules are in `impact_rules.py`.
 
 We can determine the changed files using command `git diff`.
 In a PR build, the diff is taken against the first parent of the PR's merge commit, which is the target branch tip.
+A pipeline of another repository, such as sonic-buildimage, runs the PR tests on a checkout of sonic-mgmt whose diff has nothing to do with the change under test.
+`get-impacted-area.yml` passes no diff base when the checked-out commit is not the source version of the build, so such a build runs every script.
 The diff uses `--no-renames`, so it lists both the old path and the new path of a moved file.
 Files excluded from the PR trigger in `azure-pipelines.yml` (`.github`, `docs`, `sdn_tests`, `LICENSE` and `*.md`) cannot affect test results, so they are ignored (`EXCLUDED_PATHS`).
 Each other file is classified by the first matching rule:
@@ -61,7 +63,7 @@ Each other file is classified by the first matching rule:
 | Files that build and run the PR test plans, such as `azure-pipelines.yml`, `pr_test_template.yml`, `test_plan.py` and this folder | Every script |
 | `pr_test_scripts.yaml` | The scripts added to a test set, and the scripts of a changed `specific_param` entry, on the checkers whose jobs read the test set. `test_plan.py` reads the test set named by the job's topology (`PR_CHECKER_TOPOLOGIES`) |
 | Files that do not affect a test run, such as other pipelines, linter settings, `spytest`, `tools` and the unit tests of ansible modules | None |
-| `ansible/vars/topo_*.yml` | The full lists of the checkers deploying the topology, directly or through a symlink. A HwSKU topology file, which has no `topology` key, selects every script |
+| `ansible/vars/topo_*.yml` | The full lists of the checkers deploying the topology, directly or through a symlink. `tests/common/testbed.py` parses the topology of every testbed in `ansible/vtestbed.yaml`, so a topology of a testbed there, or any topology if that file cannot be read, selects every script. So does a HwSKU topology file, which has no `topology` key |
 | `ansible/roles/eos/templates/*` | The full lists of the cEOS neighbour checkers whose topologies render the template |
 | Other files of `ansible/roles/eos` or `ansible/roles/sonic` | The full lists of the cEOS or SONiC neighbour checkers |
 | `tests/common/plugins/conditional_mark/tests_mark_conditions*.yaml` | The scripts matched by the changed keys |
@@ -71,7 +73,14 @@ Each other file is classified by the first matching rule:
 | Any other file under `tests` | The scripts of its feature folder |
 | Any other file | Every script |
 
-A changed python file under `tests` also selects what its importers select, following imports and the `pytest_plugins` of conftest files transitively, so a helper imported by shared test code selects every script.
+A changed file under `tests` also selects what the files depending on it select, transitively, so a file that shared test code depends on selects every script:
+- The importers of a python file, following imports and the `pytest_plugins` of conftest files.
+- The callers of `importlib.import_module`, `__import__` and `pytest.importorskip` that may load a python file.
+  The module name is traced through str literals, f-strings, `+`, `%`, `str.format`, conditional expressions and the assignments of the names it uses.
+  A part that cannot be traced matches any name, a name that cannot be traced at all matches any module under the folder of the caller, and more than 16 possible names match any module.
+- The files that name the path relative to `tests` of a helper or data file of a feature folder, such as `tests/common/arp_utils.py` naming `arp/files/ferret.py`.
+  Only the str literals of a python file count, not its docstrings or comments. The conditional mark files only name the scripts they mark, so they do not count.
+
 A file that a symlink under `tests` points to is also classified as the symlink's path.
 For example, `tests/acl/templates/acltb_table.j2` also selects the `show_techsupport` scripts.
 
@@ -79,8 +88,11 @@ An empty diff, as in a build of the target branch, or a failure to classify the 
 If every changed file is ignored or has no impact, no checker runs.
 `get_test_scripts.py` logs the rule matched by each file to stderr, so the "Get impacted area" step shows why each script was selected.
 
-The rules cannot follow references that are not python imports, such as a file loaded by its path from another feature folder or a module imported dynamically.
+The rules cannot follow a path built from parts, a reference from outside `tests`, a module loaded from a computed file path, such as by `importlib.util.spec_from_file_location`, or a module name passed between functions.
+A bare import that only resolves with the folder of the running script on `sys.path`, such as `import proto_utils` in `tests/common/ha/smartswitch_ha_gnmi_utils.py`, loads a module of the feature folder of that script, which a change to the module selects.
 Baseline testing (see Safeguard) still runs every script.
+
+The `Pre_test` stage of `azure-pipelines.yml` runs the unit tests of this folder, so a change that breaks the rules fails before any test plan is created.
 
 ### Distribute scripts to PR checkers
 In our new PR test, we will have multiple PR checkers classified by topology type.

@@ -12,7 +12,10 @@
     3. Files that do not affect a test run, such as linter settings, other pipelines, spytest
        and the unit tests of ansible modules, select nothing.
     4. A topology file selects the full lists of the checkers deploying it, directly or through
-       a symlink. A HwSKU topology file, without a topology key, selects every script.
+       a symlink. A topology that no checker deploys selects every script if a testbed of
+       ansible/vtestbed.yaml uses it, or if that file cannot be read, since
+       tests/common/testbed.py parses the topology of every testbed. A HwSKU topology file,
+       without a topology key, selects every script.
     5. A template of the eos role selects the full lists of the cEOS neighbour checkers whose
        topologies render it. Other files of the role select all cEOS neighbour checkers.
     6. The sonic role selects the full lists of the SONiC neighbour checkers.
@@ -23,8 +26,10 @@
        d. Shared code, at the top of tests, under common* or scripts, or in a folder without
           test scripts, such as saitests, selects every script. Unit tests are not test scripts.
        e. Any other file selects the scripts of its feature folder.
-       A python file also selects what its importers select, following imports and the
-       pytest_plugins of conftest files transitively.
+       A file also selects what the files depending on it select, transitively: the python files
+       importing it, by an import statement, the pytest_plugins of a conftest file, or an
+       import_module, __import__ or importorskip call, and, for a file of a feature folder, the
+       files that have its path relative to tests, such as arp/files/ferret.py.
        A file that a symlink under tests points to is also classified as the symlink's path.
     8. Any other file selects every script.
 
@@ -51,6 +56,8 @@ EOS_ROLE = "ansible/roles/eos/"
 EOS_TEMPLATES = "ansible/roles/eos/templates"
 SONIC_ROLE = "ansible/roles/sonic/"
 TOPO_FILE = "ansible/vars/topo_{}.yml"
+# The testbed file of the PR test plans, which run pytest with --testbed_file ../ansible/vtestbed.yaml.
+TESTBED_FILE = "ansible/vtestbed.yaml"
 MAX_LINK_HOPS = 10
 
 # Unit tests of the pipeline scripts. test_plan.py is not one, it creates the test plans.
@@ -78,6 +85,14 @@ QUOTED_NAME = re.compile(r"""\s*(['"])([^'"]+)\1""")
 REGEX_LITERAL = re.compile(r"((?:[\w\-]+/)+[\w\-]*)")
 IMPORT_LINE = re.compile(r"^[ \t]*(?:from[ \t]+(\.*)([\w.]*)[ \t]+import[ \t]+\(?([\w \t,*]+)"
                          r"|import[ \t]+([\w. \t,]+))", re.MULTILINE)
+# The functions importing the module named by their first argument, and the keyword of that argument.
+DYNAMIC_IMPORTS = {"import_module": "name", "__import__": "name", "importorskip": "modname"}
+DYNAMIC_IMPORT_CALL = re.compile(rb"\b(?:import_module|__import__|importorskip)\s*\(")
+# The fields that the % operator and str.format fill in.
+PERCENT_FIELD = re.compile(r"%(?:\([^)]*\))?[-#0 +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[a-zA-Z%]")
+FORMAT_FIELD = re.compile(r"\{[^{}]*\}")
+MAX_TRACE_DEPTH = 4
+MAX_PATTERNS = 16
 
 
 class Impact(object):
@@ -144,14 +159,33 @@ def _split_alternatives(pattern):
     return branches
 
 
-def _parse_imports(source):
-    """Return (level, module, names) for each import in a python source."""
+def _parse_python(source):
+    """The syntax tree of a python source, or None for a python 2 module, such as some PTF tests."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            tree = ast.parse(source)
+            return ast.parse(source)
     except (SyntaxError, ValueError):
-        # Python 2 modules, such as some PTF tests.
+        return None
+
+
+def _str_literal(node):
+    """The value of a str literal node, or None."""
+    if type(node).__name__ not in ("Constant", "Str"):
+        return None
+    # ast.Constant has value, the ast.Str of python 3.7 has s.
+    value = node.value if hasattr(node, "value") else node.s
+    return value if isinstance(value, str) else None
+
+
+def _parse_imports(source):
+    """
+    Return the imports of a python source, as (level, module, names), and the modules that its dynamic import
+    calls name, as (level, pattern). A pattern has * for the parts the analysis cannot tell, or is None if it
+    may be any module.
+    """
+    tree = _parse_python(source)
+    if tree is None:
         imports = []
         for match in IMPORT_LINE.finditer(source.decode("utf-8", "replace")):
             if match.group(4) is not None:
@@ -159,7 +193,7 @@ def _parse_imports(source):
             else:
                 names = tuple(item.split()[0] for item in match.group(3).split(",") if item.split())
                 imports.append((len(match.group(1)), match.group(2), names))
-        return imports
+        return imports, [(0, "*")] if DYNAMIC_IMPORT_CALL.search(source) else []
 
     imports = []
     for node in ast.walk(tree):
@@ -168,7 +202,9 @@ def _parse_imports(source):
         elif isinstance(node, ast.ImportFrom):
             imports.append((node.level or 0, node.module or "", tuple(alias.name for alias in node.names)))
     imports.extend((0, name, ()) for name in _plugin_names(tree))
-    return imports
+    if not any(name.encode() in source for name in DYNAMIC_IMPORTS):
+        return imports, []
+    return imports, _DynamicImports(tree).patterns()
 
 
 def _plugin_names(tree):
@@ -184,12 +220,211 @@ def _plugin_names(tree):
         if not any(isinstance(target, ast.Name) and target.id == "pytest_plugins" for target in targets):
             continue
         values = node.value.elts if isinstance(node.value, (ast.Tuple, ast.List)) else [node.value]
-        for value in values:
-            # ast.Constant has value, the ast.Str of python 3.7 has s.
-            value = getattr(value, "value", getattr(value, "s", None))
-            if isinstance(value, str):
-                names.append(value)
+        names.extend(name for name in map(_str_literal, values) if name is not None)
     return names
+
+
+def _string_literals(tree):
+    """The str literals of a python module, without the strings of expression statements, such as docstrings."""
+    literals = []
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Expr) and (_str_literal(node.value) is not None
+                                           or isinstance(node.value, ast.JoinedStr)):
+            continue
+        value = _str_literal(node)
+        if value is not None:
+            literals.append(value)
+        pending.extend(ast.iter_child_nodes(node))
+    return literals
+
+
+def _limit(patterns):
+    patterns = set(re.sub(r"\*+", "*", pattern) for pattern in patterns)
+    return patterns if len(patterns) <= MAX_PATTERNS else None
+
+
+class _DynamicImports(ast.NodeVisitor):
+    """
+    The modules named by the dynamic import calls of a module.
+
+    A call's argument is traced through the assignments of the names it uses, in the scopes that python looks
+    them up in. A name bound otherwise, such as a parameter or the target of a for loop, is unknown.
+    """
+
+    def __init__(self, tree):
+        self.scopes = []
+        # The values assigned to each name of a scope, or None if the name is bound otherwise.
+        self.bindings = {}
+        self.calls = []
+        self.visit_scope(tree, tree.body)
+
+    def visit_scope(self, scope, body, parameters=None):
+        self.scopes.append(scope)
+        self.bindings[scope] = {}
+        if parameters is not None:
+            for arg in getattr(parameters, "posonlyargs", []) + parameters.args + parameters.kwonlyargs \
+                    + [parameters.vararg, parameters.kwarg]:
+                if arg is not None:
+                    self.unknown(arg.arg)
+        for node in body:
+            self.visit(node)
+        self.scopes.pop()
+
+    def bind(self, name, value):
+        values = self.bindings[self.scopes[-1]].setdefault(name, [])
+        if values is not None:
+            values.append(value)
+
+    def unknown(self, name):
+        self.bindings[self.scopes[-1]][name] = None
+
+    def visit_defaults(self, parameters):
+        for node in parameters.defaults + [default for default in parameters.kw_defaults if default is not None]:
+            self.visit(node)
+
+    def visit_FunctionDef(self, node):
+        self.unknown(node.name)
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        self.visit_defaults(node.args)
+        self.visit_scope(node, node.body, node.args)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Lambda(self, node):
+        self.visit_defaults(node.args)
+        self.visit_scope(node, [node.body], node.args)
+
+    def visit_ClassDef(self, node):
+        self.unknown(node.name)
+        for child in node.decorator_list + node.bases + [keyword.value for keyword in node.keywords]:
+            self.visit(child)
+        self.visit_scope(node, node.body)
+
+    def visit_Assign(self, node):
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self.bind(target.id, node.value)
+            else:
+                self.visit(target)
+        self.visit(node.value)
+
+    def visit_AnnAssign(self, node):
+        if not isinstance(node.target, ast.Name):
+            self.visit(node.target)
+        elif node.value is not None:
+            self.bind(node.target.id, node.value)
+        if node.value is not None:
+            self.visit(node.value)
+
+    def visit_Name(self, node):
+        # The targets of for loops, with statements, augmented assignments, walruses, comprehensions and del.
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            self.unknown(node.id)
+
+    def visit_Global(self, node):
+        # A function may assign the module's name.
+        for name in node.names:
+            self.unknown(name)
+            self.bindings[self.scopes[0]][name] = None
+
+    def visit_Nonlocal(self, node):
+        for name in node.names:
+            for scope in self.scopes[1:]:
+                self.bindings[scope][name] = None
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            self.unknown(alias.asname or alias.name.split(".")[0])
+
+    visit_ImportFrom = visit_Import
+
+    def visit_ExceptHandler(self, node):
+        if node.name:
+            self.unknown(node.name)
+        self.generic_visit(node)
+
+    def visit_MatchAs(self, node):
+        if node.name:
+            self.unknown(node.name)
+        self.generic_visit(node)
+
+    visit_MatchStar = visit_MatchAs
+
+    def visit_MatchMapping(self, node):
+        if node.rest:
+            self.unknown(node.rest)
+        self.generic_visit(node)
+
+    def visit_Call(self, node):
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+        if name in DYNAMIC_IMPORTS:
+            self.calls.append((node, DYNAMIC_IMPORTS[name], self.scopes[::-1]))
+        self.generic_visit(node)
+
+    def patterns(self):
+        """Return (level, pattern) for each module that the calls may import."""
+        found = set()
+        for call, keyword, scopes in self.calls:
+            arguments = call.args[:1] + [item.value for item in call.keywords if item.arg == keyword]
+            if arguments and not isinstance(arguments[0], ast.Starred):
+                patterns = self.str_patterns(arguments[0], scopes, 0)
+            elif arguments or any(item.arg is None for item in call.keywords):
+                # import_module(*args) or import_module(**kwargs)
+                patterns = {"*"}
+            else:
+                continue
+            if patterns is None:
+                found.add((0, None))
+                continue
+            for pattern in patterns:
+                name = pattern.lstrip(".")
+                found.add((len(pattern) - len(name), name))
+        return sorted(found, key=lambda item: (item[0], item[1] is None, item[1] or ""))
+
+    def str_patterns(self, node, scopes, depth):
+        """The patterns of the str values of node, or None if there are too many."""
+        value = _str_literal(node)
+        if value is not None:
+            return {value}
+        if isinstance(node, ast.JoinedStr):
+            parts = [_str_literal(part) for part in node.values]
+            return _limit(["".join("*" if part is None else part for part in parts)])
+        if isinstance(node, ast.IfExp):
+            body = self.str_patterns(node.body, scopes, depth)
+            orelse = self.str_patterns(node.orelse, scopes, depth)
+            return None if body is None or orelse is None else _limit(body | orelse)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = self.str_patterns(node.left, scopes, depth)
+            right = self.str_patterns(node.right, scopes, depth)
+            if left is None or right is None:
+                return None
+            return _limit(first + second for first in left for second in right)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            template = self.str_patterns(node.left, scopes, depth)
+            return None if template is None else _limit(PERCENT_FIELD.sub("*", item) for item in template)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+            template = self.str_patterns(node.func.value, scopes, depth)
+            return None if template is None else _limit(FORMAT_FIELD.sub("*", item) for item in template)
+        if isinstance(node, ast.Name) and depth < MAX_TRACE_DEPTH:
+            for index, scope in enumerate(scopes):
+                # The names of a class body are not visible in its methods.
+                if (index and isinstance(scope, ast.ClassDef)) or node.id not in self.bindings[scope]:
+                    continue
+                values = self.bindings[scope][node.id]
+                if values is None:
+                    return {"*"}
+                patterns = set()
+                for value in values:
+                    traced = self.str_patterns(value, scopes[index:], depth + 1)
+                    if traced is None:
+                        return None
+                    patterns.update(traced)
+                return _limit(patterns)
+        return {"*"}
 
 
 def _is_unit_test(rel):
@@ -215,6 +450,31 @@ def _module_files(base, module, names):
     return files
 
 
+def _is_under(path, folder):
+    """Whether path is the folder or under it. The root folder of the repository is ""."""
+    return not folder or path == folder or path.startswith(folder + "/")
+
+
+def _dynamic_bases(path, anchor, pattern, regex):
+    """
+    List the folders that a dynamic import of a module name matching pattern, by a file whose bare imports are
+    relative to the folder anchor, may load the python file path from. The root folder of the repository is "".
+    """
+    stem = path[:-len(".py")]
+    if stem.endswith("/__init__"):
+        stem = stem[:-len("/__init__")]
+    parts = stem.split("/")
+    bases = []
+    for index in range(len(parts)):
+        base = "/".join(parts[:index])
+        # A name that the analysis cannot tell at all is taken as a module under the anchor, such as a plugin
+        # in the folder of the file. A partly known one may also be relative to a folder above the anchor.
+        if (_is_under(base, anchor) or (pattern != "*" and _is_under(anchor, base))) \
+                and regex.fullmatch(".".join(parts[index:])):
+            bases.append(base)
+    return bases
+
+
 class _Analyzer(object):
 
     def __init__(self, full_lists, diff_base, location):
@@ -227,11 +487,16 @@ class _Analyzer(object):
         if self.tests == os.curdir or self.tests == os.pardir or self.tests.startswith(os.pardir + os.sep):
             raise ValueError("{} is not a folder in the repository {}".format(location, self.root))
         self.impact = Impact()
-        self.changed_modules = []
+        # The changed files under tests, and the paths of the changed files through the symlinks under tests,
+        # whose dependents may be impacted.
+        self.changed_files = []
         self._feature_folders = {}
         self._eos_templates = {}
         self._tests_links = None
         self._test_files = None
+        self._importers = None
+        self._dynamic_imports = None
+        self._python_files = None
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", self.root] + list(args))
@@ -264,7 +529,7 @@ class _Analyzer(object):
             for alias in self.tests_aliases(path):
                 logger.info("%s %s as %s: %s", status, path, alias,
                             self.classify_tests(status, path, alias[len(self.tests) + 1:]))
-        self.select_importers()
+        self.select_dependents()
         return self.impact
 
     def select_all(self, path, reason):
@@ -377,7 +642,23 @@ class _Analyzer(object):
             return self.select_all(path, "HwSKU topology")
         checkers = [checker for checker, topologies in PR_CHECKER_TOPOLOGIES.items()
                     if any(path in self.link_chain(TOPO_FILE.format(topology)) for topology in topologies)]
+        if not checkers:
+            # A full list parses the topology of every testbed. Without one, a broken topology goes unnoticed.
+            topologies = self.testbed_topologies()
+            if topologies is None:
+                return self.select_all(path, "cannot read the topologies of {}".format(TESTBED_FILE))
+            if path in topologies:
+                return self.select_all(path, "topology of a testbed in {}".format(TESTBED_FILE))
         return self.select_checkers(checkers, "deploying the topology")
+
+    def testbed_topologies(self):
+        """The topology files, and the files their symlinks point to, of the testbeds of TESTBED_FILE, or None."""
+        full = os.path.join(self.root, TESTBED_FILE)
+        testbeds = yaml.safe_load(_read_text(full)) if os.path.isfile(full) else None
+        if not isinstance(testbeds, list) \
+                or not all(isinstance(testbed, dict) and isinstance(testbed.get("topo"), str) for testbed in testbeds):
+            return None
+        return set(path for testbed in testbeds for path in self.link_chain(TOPO_FILE.format(testbed["topo"])))
 
     def eos_template_used(self, topology, path):
         """Whether the cEOS neighbours of a topology render the template path."""
@@ -479,8 +760,7 @@ class _Analyzer(object):
         kind = self.tests_kind(rel)
         if kind == "shared":
             return self.select_all(path, "shared test code")
-        if rel.endswith(".py"):
-            self.changed_modules.append("{}/{}".format(self.tests, rel))
+        self.changed_files.append("{}/{}".format(self.tests, rel))
         if kind == "script":
             self.impact.scripts.add(rel)
             return "the script"
@@ -554,27 +834,31 @@ class _Analyzer(object):
         self.impact.scripts.update(matched)
         return None
 
-    def import_index(self):
-        """Map each python file under tests, and each changed one, to the files that import it."""
+    def index_imports(self):
+        """
+        Map each python file under tests, and each changed one, to the files under tests that import it, and
+        list the dynamic imports of the files under tests as (module, anchor, pattern, regex).
+        """
         modules = set()
         for dirpath, dirnames, filenames in os.walk(os.path.join(self.root, self.tests)):
             dirnames[:] = [name for name in dirnames if name != "__pycache__"]
             modules.update(os.path.relpath(os.path.join(dirpath, name), self.root)
                            for name in filenames if name.endswith(".py"))
-        targets = modules.union(self.changed_modules)
+        self._python_files = modules.union(path for path in self.changed_files if path.endswith(".py"))
 
-        importers = {}
-        for module in modules:
+        self._importers = {}
+        self._dynamic_imports = []
+        for module in sorted(modules):
             folder = os.path.dirname(module)
+            parts = folder.split("/") if folder else []
             # Bare imports may resolve against any folder on sys.path, which pytest sets to an ancestor.
             ancestors = [folder]
             while ancestors[-1]:
                 ancestors.append(os.path.dirname(ancestors[-1]))
             with open(os.path.join(self.root, module), "rb") as f:
-                imports = _parse_imports(f.read())
+                imports, patterns = _parse_imports(f.read())
             for level, name, names in imports:
                 if level:
-                    parts = folder.split("/") if folder else []
                     if level - 1 > len(parts):
                         continue
                     bases = ["/".join(parts[:len(parts) - level + 1])]
@@ -582,34 +866,107 @@ class _Analyzer(object):
                     bases = ancestors
                 for base in bases:
                     for target in _module_files(base, name, names):
-                        if target in targets and target != module:
-                            importers.setdefault(target, set()).add(module)
+                        if target in self._python_files and target != module:
+                            self._importers.setdefault(target, set()).add(module)
+            for level, pattern in patterns:
+                if level - 1 > len(parts):
+                    continue
+                # A relative name is relative to a package of the module, a bare one to a folder on sys.path.
+                anchor = "/".join(parts[:len(parts) - level + 1]) if level else folder
+                regex = None if pattern is None else re.compile(".*".join(map(re.escape, pattern.split("*"))))
+                self._dynamic_imports.append((module, anchor, pattern, regex))
+
+    def dynamic_importers(self, target):
+        """The python files under tests whose dynamic imports may load the python file target."""
+        package = os.path.dirname(target) if os.path.basename(target) == "__init__.py" else None
+        importers = set()
+        for module, anchor, pattern, regex in self._dynamic_imports:
+            if module == target or module in importers:
+                continue
+            if pattern is None or _dynamic_bases(target, anchor, pattern, regex):
+                importers.add(module)
+            elif package is not None:
+                # Importing a module also runs the __init__.py of the packages between the sys.path folder and it.
+                if any(_is_under(package, base) and package != base
+                       for path in self._python_files if path.startswith(package + "/") and path != module
+                       for base in _dynamic_bases(path, anchor, pattern, regex)):
+                    importers.add(module)
         return importers
 
-    def select_importers(self):
-        """Select the scripts that the importers of the changed python files select."""
-        if self.impact.all_reasons or not self.changed_modules:
+    def path_referrers(self, paths):
+        """List (referrer, path) for the files under tests that name a path of paths relative to tests."""
+        names = [(path, path[len(self.tests) + 1:]) for path in sorted(set(paths))]
+        if not names:
+            return []
+        command = ["git", "-C", self.root, "grep", "-I", "-l", "-z", "-F"]
+        for _, rel in names:
+            command.extend(["-e", rel])
+        command.extend(["--", self.tests])
+        result = subprocess.run(command, stdout=subprocess.PIPE)
+        # git grep exits with 1 if no file matches.
+        if result.returncode not in (0, 1):
+            raise subprocess.CalledProcessError(result.returncode, command)
+
+        excluded = re.compile(EXCLUDED_PATHS)
+        boundaries = [(path, rel, re.compile(r"(?<![\w.-])" + re.escape(rel) + r"(?![\w-])")) for path, rel in names]
+        found = []
+        for referrer in sorted(os.fsdecode(item) for item in result.stdout.split(b"\0") if item):
+            # The conditional mark files name the scripts they mark. git grep searches the path a symlink
+            # points to, which tests_aliases follows.
+            if excluded.search(referrer) or NO_IMPACT.search(referrer) \
+                    or MARK_FILE.search(referrer[len(self.tests) + 1:]) \
+                    or os.path.islink(os.path.join(self.root, referrer)):
+                continue
+            texts = self.searchable_texts(referrer)
+            found.extend((referrer, path) for path, rel, boundary in boundaries
+                         if referrer != path and any(rel in text and boundary.search(text) for text in texts))
+        return found
+
+    def searchable_texts(self, path):
+        """The texts of a file that may name a path: the str literals of a python file, without docstrings."""
+        with open(os.path.join(self.root, path), "rb") as f:
+            source = f.read()
+        tree = _parse_python(source) if path.endswith(".py") else None
+        return [source.decode("utf-8", "replace")] if tree is None else _string_literals(tree)
+
+    def dependents(self, frontier):
+        """List (dependent, verb, path) for the files under tests that import or load a path of frontier."""
+        if self._importers is None:
+            self.index_imports()
+        found = []
+        for path in frontier:
+            if path.endswith(".py"):
+                importers = self._importers.get(path, set()).union(self.dynamic_importers(path))
+                found.extend((importer, "imports", path) for importer in sorted(importers))
+        # A file that is not in a feature folder selects every script, or nothing if it is a test module.
+        loaded = [path for path in frontier if self.tests_kind(path[len(self.tests) + 1:]) == "feature"]
+        found.extend((referrer, "loads", path) for referrer, path in self.path_referrers(loaded))
+        return found
+
+    def select_dependents(self):
+        """Select what the files depending on the changed files select, transitively."""
+        if self.impact.all_reasons or not self.changed_files:
             return
-        importers = self.import_index()
-        queue = list(self.changed_modules)
-        seen = set(queue)
-        while queue:
-            module = queue.pop(0)
-            for importer in sorted(importers.get(module, ())):
-                if importer in seen:
+        seen = set(self.changed_files)
+        frontier = sorted(seen)
+        while frontier:
+            dependents = []
+            for dependent, verb, path in self.dependents(frontier):
+                if dependent in seen:
                     continue
-                seen.add(importer)
-                rel = importer[len(self.tests) + 1:]
+                seen.add(dependent)
+                rel = dependent[len(self.tests) + 1:]
                 kind = self.tests_kind(rel)
-                logger.info("%s imports %s: %s", importer, module, kind)
+                logger.info("%s %s %s: %s", dependent, verb, path, kind)
                 if kind == "shared":
-                    self.select_all(importer, "shared test code importing {}".format(module))
+                    self.select_all(dependent, "shared test code that {} {}".format(verb, path))
                     return
                 if kind == "script":
                     self.impact.scripts.add(rel)
                 elif kind == "feature":
                     self.impact.features.add(rel.split("/", 1)[0])
-                queue.append(importer)
+                dependents.append(dependent)
+            frontier = dependents
 
 
 def select_impacted_scripts(full_lists, diff_base, location):

@@ -3,6 +3,7 @@
 
 import copy
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,10 +23,11 @@ from constant import (  # noqa: E402
     SONIC_NEIGHBOR_CHECKERS,
 )
 from get_test_scripts import VPP_TOPOLOGY_CHECKERS  # noqa: E402
-from impact_rules import select_impacted_scripts  # noqa: E402
+from impact_rules import _parse_imports, select_impacted_scripts  # noqa: E402
 
 PIPELINES = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MARK_FILE = "tests/common/plugins/conditional_mark/tests_mark_conditions.yaml"
+EXTRA_MARK_FILE = "tests/common/plugins/conditional_mark/tests_mark_conditions_extra.yaml"
 PR_TEST_SCRIPTS_FILE = ".azure-pipelines/pr_test_scripts.yaml"
 EOS = "ansible/roles/eos/templates/"
 LEAF = "topology: {}\nconfiguration_properties:\n  common:\n    swrole: leaf\n"
@@ -42,35 +44,62 @@ PR_TEST_SCRIPTS = {
     "t0-vpp": ["arp/test_arp.py", "bgp/test_bgp_fact.py"],
     "specific_param": {"t0-vpp": [{"name": "arp/test_arp.py", "param": "--foo"}]},
 }
+TECHSUPPORT = '''import importlib
+
+RULES = "acl/templates/acltb_test_rules.j2"
+
+
+def load_events(name):
+    module = "tests.acl.events.%s" % name
+    return importlib.import_module(module)
+'''
 
 # A repository with the parts of sonic-mgmt that the rules read.
 FILES = {
     "tests/conftest.py": 'pytest_plugins = ("tests.decap",)\n',
     "tests/test_pretest.py": "",
-    "tests/common/helpers.py": "from tests.acl import acl_utils\n",
+    # Mentions of a path that load nothing.
+    "tests/common/helpers.py": ('"""Helpers, such as for bgp/templates/bgp.j2."""\nfrom tests.acl import acl_utils\n\n'
+                                "# Renders bgp/templates/bgp.j2.\nVRF_TEMPLATE = 'vrf_bgp/templates/bgp.j2'\n"),
+    "tests/common/arp_utils.py": 'FERRET = "arp/files/ferret.py"\n',
+    "tests/common/plugins/loader.py": 'import importlib\n\nPLUGIN = importlib.import_module("tests.arp.arp_plugin")\n',
     MARK_FILE: yaml.safe_dump(MARKS, sort_keys=False),
+    EXTRA_MARK_FILE: yaml.safe_dump({"arp/arp_py2.py": {"skip": {"reason": "c"}}}),
     "tests/scripts/run.sh": "",
     "tests/templates/x.j2": "",
     "tests/acl/test_acl.py": "from tests.bgp.bgp_helpers import x\n",
     "tests/acl/acl_utils.py": "",
+    "tests/acl/events/__init__.py": "",
+    "tests/acl/events/acl_events.py": "",
     "tests/acl/templates/acltb_table.j2": "",
-    "tests/arp/test_arp.py": "",
+    "tests/acl/templates/acltb_test_rules.j2": "",
+    "tests/arp/test_arp.py": "from tests.bgp.plugins import loader\n",
+    "tests/arp/arp_plugin.py": "",
     "tests/arp/arp_py2.py": 'import tests.bgp.bgp_helpers\nprint "python 2"\n',
+    "tests/arp/files/ferret.py": "",
     "tests/bgp/test_bgp_fact.py": "",
     "tests/bgp/test_bgp_unlisted.py": "",
-    "tests/bgp/bgp_helpers.py": "",
+    "tests/bgp/bgp_base.py": "",
+    "tests/bgp/bgp_helpers.py": "from tests.bgp import bgp_base\n",
+    "tests/bgp/plugins/bgp_plugin.py": "",
+    # A name that the analysis cannot tell, taken as a module of the folder.
+    "tests/bgp/plugins/loader.py": "import importlib\n\n\ndef load(name):\n    return importlib.import_module(name)\n",
     "tests/bgp/templates/bgp.j2": "",
     "tests/bgp/unit_tests/unit_test_bgp.py": "",
     "tests/decap/__init__.py": "",
     "tests/decap/test_decap.py": "",
     "tests/saitests/py3/sai_base_test.py": "",
     "tests/saitests/mock/ut/test_mock.py": "",
-    "tests/show_techsupport/test_techsupport.py": "",
+    "tests/show_techsupport/test_techsupport.py": TECHSUPPORT,
+    "ansible/vtestbed.yaml": yaml.safe_dump([{"conf-name": "vms-kvm-" + topo, "topo": topo}
+                                             for topo in ("t0", "wan-pub", "wan-ecmp")]),
     "ansible/vars/topo_t0.yml": LEAF,
     "ansible/vars/topo_t0-64-32.yml": LEAF,
     "ansible/vars/topo_t1-lag.yml": SPINE,
     "ansible/vars/topo_t1-8-lag.yml": SPINE,
     "ansible/vars/topo_unused.yml": LEAF,
+    "ansible/vars/topo_wan-pub.yml": LEAF,
+    "ansible/vars/topo_wan-base.yml": LEAF,
     "ansible/vars/topo_msft_four_asic_vs.yml": HWSKU,
     EOS + "t0-leaf.j2": "{% include 'ceos_converged.j2' %}\n",
     EOS + "ceos_converged.j2": "",
@@ -89,6 +118,7 @@ LINKS = {
     "tests/show_techsupport/templates/acltb_table.j2": "../../acl/templates/acltb_table.j2",
     "ansible/vars/topo_t0-vpp.yml": "topo_t0.yml",
     "ansible/vars/topo_t1-lag-vpp.yml": "topo_t1-lag.yml",
+    "ansible/vars/topo_wan-ecmp.yml": "topo_wan-base.yml",
     EOS + "t0-vpp-leaf.j2": "t0-leaf.j2",
     EOS + "t1-lag-vpp-spine.j2": "t1-lag-spine.j2",
     EOS + "t1-8-lag-spine.j2": "t1-lag-spine.j2",
@@ -118,8 +148,8 @@ def _full(*checkers):
 
 
 def _git(root, *args):
-    subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
-                   + list(args), check=True, capture_output=True)
+    return subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+                          + list(args), check=True, capture_output=True).stdout.decode().strip()
 
 
 class _Repo(object):
@@ -184,8 +214,19 @@ class TestTestsFiles:
         ("tests/bgp/templates/bgp.j2", ["bgp/test_bgp_fact.py"]),
         # Imported by a script of acl, and by a python 2 module of arp.
         ("tests/bgp/bgp_helpers.py", ["acl/test_acl.py", "arp/test_arp.py", "bgp/test_bgp_fact.py"]),
+        # Imported by bgp_helpers.py.
+        ("tests/bgp/bgp_base.py", ["acl/test_acl.py", "arp/test_arp.py", "bgp/test_bgp_fact.py"]),
         # A symlink of show_techsupport points to it.
         ("tests/acl/templates/acltb_table.j2", ["acl/test_acl.py", "show_techsupport/test_techsupport.py"]),
+        # show_techsupport has its path.
+        ("tests/acl/templates/acltb_test_rules.j2", ["acl/test_acl.py", "show_techsupport/test_techsupport.py"]),
+        # show_techsupport imports tests.acl.events.<name>, which runs tests/acl/events/__init__.py.
+        ("tests/acl/events/acl_events.py", ["acl/test_acl.py", "show_techsupport/test_techsupport.py"]),
+        ("tests/acl/events/__init__.py", ["acl/test_acl.py", "show_techsupport/test_techsupport.py"]),
+        # Imported by bgp/plugins/loader.py, which arp imports.
+        ("tests/bgp/plugins/bgp_plugin.py", ["arp/test_arp.py", "bgp/test_bgp_fact.py"]),
+        # A conditional mark file names it, without loading it.
+        ("tests/arp/arp_py2.py", ["arp/test_arp.py"]),
         ("tests/bgp/test_bgp_unlisted.py", []),
         ("tests/bgp/unit_tests/unit_test_bgp.py", []),
         ("tests/saitests/mock/ut/test_mock.py", []),
@@ -206,6 +247,10 @@ class TestTestsFiles:
         "tests/decap/__init__.py",
         # Imported by tests/common.
         "tests/acl/acl_utils.py",
+        # Imported by tests/common by an import_module call.
+        "tests/arp/arp_plugin.py",
+        # tests/common has its path.
+        "tests/arp/files/ferret.py",
         # A folder without test scripts.
         "tests/newfeat/helper.py",
     ])
@@ -220,10 +265,34 @@ class TestTestsFiles:
         assert repo.select(full_lists) == {"t1_checker": ["newfeat/test_new.py"]}
 
     def test_removed_feature_selects_nothing(self, repo):
-        repo.remove("tests/arp")
-        full_lists = {checker: [script for script in scripts if not script.startswith("arp/")]
+        repo.remove("tests/show_techsupport")
+        full_lists = {checker: [script for script in scripts if not script.startswith("show_techsupport/")]
                       for checker, scripts in FULL.items()}
         assert repo.select(full_lists) == {}
+
+
+@pytest.mark.parametrize("source, patterns", [
+    ('import pytest\npytest.importorskip(modname="scapy.all")\n', [(0, "scapy.all")]),
+    ('from importlib import import_module\nimport_module(".x", package=__package__)\n', [(1, "x")]),
+    ('def load(kind):\n    return __import__(f"saitests.probe.{kind}_probing_executor")\n',
+     [(0, "saitests.probe.*_probing_executor")]),
+    ('PREFIX = "tests.acl."\n\n\ndef load(name, v6):\n'
+     '    module = PREFIX + ("%s_v6" % name if v6 else "{}_v4".format(name))\n'
+     '    return importlib.import_module(module)\n', [(0, "tests.acl.*_v4"), (0, "tests.acl.*_v6")]),
+    # The names of a class body are not visible in its methods.
+    ('MODULE = "tests.a"\n\n\nclass Loader:\n    MODULE = "tests.b"\n\n'
+     '    def load(self):\n        return importlib.import_module(MODULE)\n', [(0, "tests.a")]),
+    ('def load(name):\n    return importlib.import_module(name)\n', [(0, "*")]),
+    ('module = "tests.a"\nfor module in modules:\n    importlib.import_module(module)\n', [(0, "*")]),
+    ('MODULE = "tests.a"\n\n\ndef select(name):\n    global MODULE\n    MODULE = name\n\n\n'
+     'def load():\n    return importlib.import_module(MODULE)\n', [(0, "*")]),
+    ("importlib.import_module(*names)\n", [(0, "*")]),
+    # Too many names to list, so it may be any module.
+    ('name = "a" if x else "b"\nimportlib.import_module(name + name + name + name + name)\n', [(0, None)]),
+    ('import importlib\nprint "python 2"\nimportlib.import_module("tests.a")\n', [(0, "*")]),
+])
+def test_dynamic_import_patterns(source, patterns):
+    assert _parse_imports(source.encode())[1] == patterns
 
 
 # ── tests_mark_conditions.yaml ────────────────────────────
@@ -337,6 +406,29 @@ class TestDeployment:
         repo.append(EOS + "unused-leaf.j2")
         assert repo.select() == _full(*T0)
 
+    @pytest.mark.parametrize("path", [
+        "ansible/vars/topo_wan-pub.yml",
+        # topo_wan-ecmp.yml links to it.
+        "ansible/vars/topo_wan-base.yml",
+    ])
+    def test_testbed_topology_selects_every_script(self, repo, path):
+        """tests/common/testbed.py parses the topology of every testbed in the testbed file."""
+        repo.append(path)
+        assert repo.select() == FULL
+
+    @pytest.mark.parametrize("content", [None, "{}\n"])
+    def test_unreadable_testbed_file_selects_every_script(self, repo, content, caplog):
+        if content is None:
+            repo.remove("ansible/vtestbed.yaml")
+        else:
+            repo.write("ansible/vtestbed.yaml", content)
+        repo.commit()
+        repo.append("ansible/vars/topo_unused.yml")
+        with caplog.at_level(logging.INFO):
+            assert repo.select() == FULL
+        # Not by a failure to classify the change.
+        assert "topo_unused.yml: cannot read the topologies of ansible/vtestbed.yaml" in caplog.text
+
     @pytest.mark.parametrize("content", [None, "- leaf\n"])
     def test_removed_or_invalid_topology_selects_every_script(self, repo, content):
         if content is None:
@@ -409,6 +501,58 @@ def test_cli_prints_the_selection(repo):
     assert selected["t0_checker"] == ["bgp/test_bgp_fact.py"]
     assert all(scripts == ["bgp/test_bgp_fact.py"] for scripts in selected.values())
     assert "M tests/bgp/test_bgp_fact.py: the script" in result.stderr
+
+
+# ── The diff base of get-impacted-area.yml ────────────────
+
+class TestDiffBase:
+
+    @pytest.fixture
+    def script(self):
+        with open(os.path.join(os.path.dirname(__file__), "get-impacted-area.yml")) as f:
+            steps = yaml.safe_load(f)["steps"]
+        script = next(step["script"] for step in steps if step.get("displayName") == "Get diff base")
+        script = script.replace("${{ parameters.BUILD_BRANCH }}", "master")
+        assert "${{" not in script
+        return script
+
+    @pytest.fixture
+    def commits(self, tmp_path):
+        """A PR merge commit, checked out, whose first parent is the target branch tip, master."""
+        root = str(tmp_path)
+        _git(root, "init", "-q")
+        _git(root, "commit", "-q", "--allow-empty", "-m", "base")
+        base = _git(root, "rev-parse", "HEAD")
+        tree = _git(root, "rev-parse", "HEAD^{tree}")
+        tip = _git(root, "commit-tree", "-p", base, "-m", "tip", tree)
+        pr = _git(root, "commit-tree", "-p", base, "-m", "pr", tree)
+        merge = _git(root, "commit-tree", "-p", tip, "-p", pr, "-m", "merge", tree)
+        _git(root, "checkout", "-q", "--detach", merge)
+        # A checkout whose origin/master is behind the target branch tip.
+        _git(root, "update-ref", "refs/remotes/origin/master", base)
+        return root, {"base": base, "tip": tip, "merge": merge}
+
+    @pytest.mark.parametrize("source_branch, source_version, expected", [
+        ("refs/pull/1/merge", "merge", "tip"),
+        ("refs/heads/gh-readonly-queue/master/pr-1", "merge", "base"),
+        # sonic-buildimage runs the PR tests on a sonic-mgmt checkout, whatever its diff is.
+        ("refs/pull/1/merge", "0" * 40, ""),
+    ])
+    def test_diff_base(self, script, commits, source_branch, source_version, expected):
+        root, commit = commits
+        macros = {
+            "VerifyParams.TEST_SCRIPTS": "",
+            "VerifyParams.PR_CHECKERS": "",
+            "Build.Repository.Name": "sonic-net/sonic-buildimage",
+            "Build.SourceBranch": source_branch,
+            "Build.SourceVersion": commit.get(source_version, source_version),
+        }
+        script = re.sub(r"\$\((\w+(?:\.\w+)+)\)", lambda match: macros[match.group(1)], script)
+
+        result = subprocess.run(["bash", "-c", script], cwd=root, check=True, capture_output=True, text=True)
+
+        assert re.findall(r"##vso\[task\.setvariable variable=DIFF_BASE\](.*)", result.stdout) == \
+            [commit.get(expected, expected)]
 
 
 # ── The rules match the pipelines ─────────────────────────
