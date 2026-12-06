@@ -7,6 +7,7 @@
 | 0.1 | 12/02/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/03/2026 | Khozema Miyaji | Address review comments: OVS flows, caclmgrd BFD rule, timers by neighbor type, FRR configuration modes, COPP `always_enabled`, expected values, and run time |
 | 0.3 | 12/05/2026 | Khozema Miyaji | TC-6.4: correct the default warm-reboot data plane limit (0 seconds on physical testbeds) |
+| 0.4 | 12/06/2026 | Khozema Miyaji | Self-review against master: `bfd_cacl_allow` used by every test case, TC-3.3 COPP policer rates, TC-7.4 echo interval and IPv6 echo peers, TC-1.2 timers by neighbor type, TC-7.1 `bfdd` memory sampling |
 
 ## Table of Contents
 
@@ -130,7 +131,7 @@ The tests run on these `sonic-mgmt` topologies:
 The neighbor devices must meet these requirements:
 
 - SONiC neighbors (`--neighbor_type` is `sonic`, `csonic`, or `vsonic`) are the reference neighbors. They run the same FRR as the DUT and support every option used in this plan.
-- EOS neighbors (`--neighbor_type` is `eos` or `ceos`) may be used for the single-hop and multi-hop cases where the neighbor platform supports BFD for BGP. Cases that configure FRR-only options on the neighbor are skipped: TC-2.5, TC-2.9, TC-4.4, and TC-6.4.
+- EOS neighbors (`--neighbor_type` is `eos` or `ceos`) may be used for the single-hop and multi-hop cases where the neighbor platform supports BFD for BGP. Cases that configure FRR-only options on the neighbor are skipped: TC-2.5, TC-2.9, TC-4.4, and TC-6.4. The IPv6 variant of TC-7.4 is also skipped, because only FRR reflects FRR IPv6 echo packets.
 - PTF emulates additional BFD peers for the VLAN interface case, scale, and negative cases. ExaBGP on PTF provides BGP for the VLAN interface peer.
 
 The data path and configuration of `sonic-mgmt` testbeds affect how the test cases are run:
@@ -171,6 +172,7 @@ On both physical and KVM testbeds, the VM and container neighbors run on the sha
 
 - An unexpected flap is a `session-down` increase on a session that the test step does not target. Any unexpected flap fails the test. The test then collects the CPU load of the test server and the neighbor, for triage.
 - With 1000 ms x 3, DetectTime is 3 seconds, which is still well below the 10-second BGP hold time. The detection checks therefore still show that BFD, not the BGP hold timer, brings BGP down.
+- Echo mode (TC-7.4) uses an echo interval equal to the default timer for the neighbor type. The FRR default echo interval is 50 ms, so the test sets the echo interval explicitly on both ends. See TC-7.4.
 
 ## FRR Configuration Modes and Version Dependencies
 
@@ -230,14 +232,16 @@ The following behavior was observed on FRR 10.4.1 and does not depend on the ver
    - In default mode, the fixture also runs `vtysh -c "configure terminal" -c "log syslog informational"`, so that `bfdd` sends its log messages to syslog. A manually started `bfdd` has no logging configuration of its own.
    - In default mode, the `bfd` configuration (profiles and static peers) exists only in the running `bfdd`. The fixture re-applies it whenever it restarts `bfdd`.
 2. Do not create HW BFD sessions, except in TC-9.1. This makes sure that only FRR `bfdd` is under test.
-3. Restart `caclmgrd` at module setup, so that the CACL state does not depend on the test modules that ran before. A HW BFD session created by an earlier module makes `caclmgrd` add the BFD rule (see TC-3.1). After TC-3.1, the `bfd_cacl_allow` fixture adds the BFD ACCEPT rule for the rest of the module:
+3. Restart `caclmgrd` at module setup, so that the CACL state does not depend on the test modules that ran before. A HW BFD session created by an earlier module makes `caclmgrd` add the BFD rule (see TC-3.1). Then the `bfd_cacl_allow` fixture adds the BFD ACCEPT rule:
    ```
    iptables -I INPUT 2 -p udp -m multiport --dports 3784,4784 -j ACCEPT
    ip6tables -I INPUT 2 -p udp -m multiport --dports 3784,4784 -j ACCEPT
    ```
+   - Every test case uses this fixture. Before each test case, the fixture checks that the rule is present, and adds it if it is not. The result of a test case therefore does not depend on the test order, and a test case can run alone.
+   - TC-3.1 removes the rule in its first step to check the behavior without it, and adds it back in its last step. TC-3.2 checks how `caclmgrd` removes the rule. In these two test cases, the fixture re-adds the rule only in the steps that say so.
    - For echo mode cases, the rule also includes port 3785.
    - The fixture re-adds the rule after any event that makes `caclmgrd` re-render the iptables rules, such as a `caclmgrd` restart, a `CTRLPLANE` ACL change, a config reload, or a reboot.
-   - The fixture removes the rule on teardown.
+   - The fixture removes the rule at module teardown.
    - On multi-ASIC devices, the fixture applies the rule in each ASIC namespace.
 4. Add the OVS flows described in [Testbed](#testbed) with the `bfd_ovs_flows` fixture, for the test cases that need them.
 5. Enable BFD on the selected BGP neighbors on the DUT:
@@ -315,6 +319,7 @@ Unless a test case says otherwise:
 
 - Run each test case for both `ipv4` and `ipv6`.
 - Use the default timers for the neighbor type (see [BFD timers by neighbor type](#bfd-timers-by-neighbor-type)).
+- Use the BFD ACCEPT rule of the `bfd_cacl_allow` fixture (see [Setup Configuration](#setup-configuration), step 3).
 - Read session fields from `show bfd peers json` and BGP fields from `show bgp neighbors <peer> json`.
 - Compare `session-up` and `session-down` as deltas taken before and after a step. `session-down` also counts transitions from Init to Down during session bring-up.
 
@@ -336,7 +341,7 @@ Unless a test case says otherwise:
 #### TC-1.2 BFD configuration through CONFIG_DB
 
 - **Precondition:** frrcfgd mode. Otherwise, skip this test case. With VM or container neighbors, the static multi-hop peer needs the OVS flow prerequisite in [Testbed](#testbed).
-- **Sample configuration:** The following `config load` file adds BFD to two existing BGP neighbors and creates one static single-hop peer and one static multi-hop peer. The other `BGP_NEIGHBOR` fields, such as `asn` and `local_addr`, and the `BGP_GLOBALS` and `BGP_NEIGHBOR_AF` entries are not changed. Key fields that are not used are set to `null`. Timer values are in milliseconds.
+- **Sample configuration:** The following `config load` file adds BFD to two existing BGP neighbors and creates one static single-hop peer and one static multi-hop peer. The other `BGP_NEIGHBOR` fields, such as `asn` and `local_addr`, and the `BGP_GLOBALS` and `BGP_NEIGHBOR_AF` entries are not changed. Key fields that are not used are set to `null`. Timer values are in milliseconds. `<T>` is the default timer for the neighbor type (see [BFD timers by neighbor type](#bfd-timers-by-neighbor-type)): 1000 with VM or container neighbors, and 300 with hardware neighbors.
   ```json
   {
       "BGP_NEIGHBOR": {
@@ -351,16 +356,16 @@ Unless a test case says otherwise:
       "BFD_PEER_SINGLE_HOP": {
           "10.0.0.61|PortChannel103|default|10.0.0.60": {
               "enabled": "true",
-              "desired-minimum-tx-interval": "200",
-              "required-minimum-receive": "200",
+              "desired-minimum-tx-interval": "<T>",
+              "required-minimum-receive": "<T>",
               "detection-multiplier": "5"
           }
       },
       "BFD_PEER_MULTI_HOP": {
           "10.1.0.33|null|default|10.1.0.32": {
               "enabled": "true",
-              "desired-minimum-tx-interval": "400",
-              "required-minimum-receive": "400",
+              "desired-minimum-tx-interval": "<T>",
+              "required-minimum-receive": "<T>",
               "detection-multiplier": "4"
           }
       }
@@ -376,16 +381,17 @@ Unless a test case says otherwise:
   bfd
    peer 10.0.0.61 local-address 10.0.0.60 interface PortChannel103
     detect-multiplier 5
-    transmit-interval 200
-    receive-interval 200
+    transmit-interval <T>
+    receive-interval <T>
    exit
    !
    peer 10.1.0.33 multihop local-address 10.1.0.32
     detect-multiplier 4
-    transmit-interval 400
-    receive-interval 400
+    transmit-interval <T>
+    receive-interval <T>
    exit
   ```
+  When `<T>` is 300, it is the FRR default (`desired-transmission-interval` and `required-receive-interval` default to 300000 microseconds, lines 193-207 of [FRRouting/frr `yang/frr-bfdd.yang` at frr-10.7.1](https://github.com/FRRouting/frr/blob/frr-10.7.1/yang/frr-bfdd.yang)). `show running-config` then omits `transmit-interval` and `receive-interval`, and the test checks these timers only in `show bfd peers json`.
   The key formats are:
   - `BGP_NEIGHBOR|<vrf>|<peer>`
   - `BFD_PEER_SINGLE_HOP|<peer>|<interface>|<vrf>|<local-address>`
@@ -566,15 +572,15 @@ Unless a test case says otherwise:
   - routed port address
   - PortChannel address
 - **Steps:**
-  1. Restart `caclmgrd`, and make sure that no HW BFD session exists.
-  2. Bring up a BGP session with BFD for each local address type, without the `bfd_cacl_allow` fixture.
+  1. Remove the BFD ACCEPT rule that the `bfd_cacl_allow` fixture added. Restart `caclmgrd`, and make sure that no HW BFD session exists.
+  2. Bring up a BGP session with BFD for each local address type, without the rule.
   3. Capture `iptables -S INPUT` and `ip6tables -S INPUT`, and check the session state and `control-packet-input`.
-  4. Apply the `bfd_cacl_allow` fixture, and repeat step 3.
+  4. Add the rule again with the `bfd_cacl_allow` fixture, and repeat step 3.
 - **Expected:**
   - After step 3 (master behavior):
     - There is no BFD ACCEPT rule.
     - Sessions whose DUT address matches an ip2me DROP rule stay Down, and their `control-packet-input` does not increase.
-    - The target behavior is that all sessions are Up without the fixture. The automation marks this check as an expected failure with [sonic-net/sonic-host-services#538](https://github.com/sonic-net/sonic-host-services/issues/538), and removes the mark when the issue is fixed.
+    - The target behavior is that all sessions are Up without the rule. The automation marks this check as an expected failure with [sonic-net/sonic-host-services#538](https://github.com/sonic-net/sonic-host-services/issues/538), and removes the mark when the issue is fixed.
   - After step 4:
     - The ACCEPT rule is present before the ip2me DROP rules, for IPv4 and IPv6.
     - All sessions are Up, and `control-packet-input` increases for every session.
@@ -592,18 +598,59 @@ Unless a test case says otherwise:
 
 #### TC-3.3 COPP handling of BFD packets
 
-- **Background:** The default COPP configuration has no BFD trap. BFD packets addressed to the DUT reach the CPU through the `ip2me` trap.
+- **Background:**
+  - The default COPP configuration has no BFD trap. BFD packets addressed to the DUT reach the CPU through the `ip2me` trap, in trap group `queue1_group1` with CIR 6000 pps and CBS 6000 packets. Source: lines 63-72 and 135-139 of [sonic-net/sonic-buildimage `files/image_config/copp/copp_cfg.j2`](https://github.com/sonic-net/sonic-buildimage/blob/master/files/image_config/copp/copp_cfg.j2).
+  - Each trap group has one policer. `CoppOrch::getAttribsFromTrapGroup()` (lines 1207-1348) reads `cir` and `cbs` from the trap group, and `CoppOrch::createPolicer()` (lines 621-682) binds the policer to the trap group. Source: [sonic-net/sonic-swss `orchagent/copporch.cpp`](https://github.com/sonic-net/sonic-swss/blob/master/orchagent/copporch.cpp).
+  - All traps in a group share the policer. A BFD flood above CIR is therefore policed together with the BFD packets of the real sessions, and the real sessions can go Down.
+- **Configuration:** Step 2 applies this `config load` file. CIR 600 pps and CBS 600 packets are the values of `queue4_group2` in `copp_cfg.j2`, and of `PPS_LIMIT` in `ansible/roles/test/files/ptftests/py3/copp_tests.py` (lines 49-51).
+  ```json
+  {
+      "COPP_GROUP": {
+          "queue4_group_bfd": {
+              "trap_action": "trap",
+              "trap_priority": "4",
+              "queue": "4",
+              "meter_type": "packets",
+              "mode": "sr_tcm",
+              "cir": "600",
+              "cbs": "600",
+              "red_action": "drop"
+          }
+      },
+      "COPP_TRAP": {
+          "bfd": {
+              "trap_ids": "bfd,bfdv6",
+              "trap_group": "queue4_group_bfd",
+              "always_enabled": "true"
+          }
+      }
+  }
+  ```
+- **Measurements:**
+  - R is the rate of the real BFD sessions: the sum of the `control-packet-input` deltas of all sessions over 30 seconds, divided by 30.
+  - D is the BFD rate delivered to the CPU: the delta of the packet counter of the `bfd_cacl_allow` ACCEPT rule (`iptables -L INPUT -v -x -n`, or `ip6tables` for IPv6), divided by the measurement time.
+  - The flood is BFD control packets from PTF: UDP destination port 3784, TTL 255, sent to the DUT address of the interface under test. The source is a PTF address that has no BFD session on the DUT, so `bfdd` discards the packets.
+  - D during a flood is measured from 5 seconds after the flood starts to 5 seconds before it stops. This excludes the CBS burst, and is the same window as `copp_test()` in `copp_tests.py`.
+- **Precondition:** R is no more than 60 pps, which is 10 percent of CIR. Otherwise, the test uses fewer sessions.
 - **Steps:**
-  1. With the default COPP configuration, bring up sessions as described in TC-2.1 and TC-4.1.
-  2. Add `COPP_TRAP|bfd` with `trap_ids` set to `bfd,bfdv6`, `always_enabled` set to `true`, and bound to a dedicated trap group. Apply it with `config load`, using the same method as the OSPF BFD fixture (`tests/ospf/conftest.py`). `always_enabled` is required, because `coppmgrd` installs a trap only when `always_enabled` is `true` or when a `FEATURE` entry with the same name is enabled, and there is no `bfd` feature.
-  3. On testbeds with hardware neighbors or a traffic generator, send BFD from PTF at a rate higher than the trap group CIR.
+  1. With the default COPP configuration, bring up sessions as described in TC-2.1 and TC-4.1. Measure R.
+  2. Apply the configuration above with `config load`, using the same method as the OSPF BFD fixture (`tests/ospf/conftest.py`). `always_enabled` is required, because `coppmgrd` installs a trap only when `always_enabled` is `true` or when a `FEATURE` entry with the same name is enabled, and there is no `bfd` feature.
+  3. Below-CIR baseline: send the flood at 300 pps, which is half of CIR, for 60 seconds.
+  4. Overload: on testbeds with hardware neighbors or a traffic generator, send the flood at 2000 pps for 30 seconds, then stop it. 2000 pps is the default `send_rate_limit` in `copp_tests.py` (lines 76-77).
 - **Expected:**
   - After step 1, all sessions are Up.
   - After step 2:
     - `show copp configuration` reports the `bfd` and `bfdv6` traps with `HW Status` set to `installed`. If the platform does not install the traps, skip the rest of this test case.
-    - BFD packets are counted on the configured CPU queue.
+    - BFD packets are counted on CPU queue 4.
     - The sessions remain Up.
-  - After step 3, the flood is policed, and the existing sessions remain Up.
+  - After step 3:
+    - No BFD packet is policed. Over the 60 seconds, the ACCEPT rule counter increases by the number of flood packets sent plus the sum of the `control-packet-input` deltas, within 1 percent. This tolerance is a choice of this plan.
+    - `session-down` does not change on any session.
+  - After step 4:
+    - During the flood, D is between 540 and 780 pps, which is 0.9 to 1.3 times CIR. This is the range of `PPS_LIMIT_MIN` and `PPS_LIMIT_MAX` in `copp_tests.py`. It shows that the flood and the real BFD packets are policed together.
+    - Sessions can go Down during the flood, because the real BFD packets share the policer. The test records the `session-down` deltas, and does not count them as unexpected flaps.
+    - `bfdd` keeps running, and no core file is produced.
+    - Within 30 seconds after the flood stops, all sessions are Up and all BGP sessions are Established. After that, `session-down` does not change for 60 seconds.
 
 #### TC-3.4 Single-hop TTL check
 
@@ -762,11 +809,16 @@ In default mode, `bfdd` and the BFD configuration are not restored after a `bgp`
 #### TC-7.1 64 single-hop sessions at 100 ms x 3
 
 - **Precondition:** Hardware neighbors or a hardware traffic generator that can keep 100 ms timers (see [BFD timers by neighbor type](#bfd-timers-by-neighbor-type)). Otherwise, skip this test case.
-- **Steps:** Bring up 64 IPv4 and 64 IPv6 single-hop BGP-BFD sessions.
+- **Steps:**
+  1. Bring up 64 IPv4 and 64 IPv6 single-hop BGP-BFD sessions.
+  2. Soak for 30 minutes. During the soak, sample `vtysh -c "show memory bfdd"` every 60 seconds. Take the first sample when all sessions are Up.
 - **Expected:**
   - All sessions are Up within 60 seconds.
-  - No session flaps during a 30-minute soak: `session-down` does not change.
-  - `bgpd` and `bfdd` memory stays within the thresholds of the `frr_bgp` monitor of the `memory_utilization` plugin (`tests/common/plugins/memory_utilization`).
+  - No session flaps during the soak: `session-down` does not change.
+  - `bgpd` memory passes the `frr_bgp` monitor of the `memory_utilization` plugin. The monitor runs `vtysh -c "show memory bgp"` only before and after the test case (`pytest_runtest_setup()` and `pytest_runtest_teardown()` in `tests/common/plugins/memory_utilization/__init__.py`). The `used` value must not increase by more than the larger of 50 percent and 64 MB, and must stay below 256 MB (`frr_bgp` in `memory_utilization_dependence.json`, lines 176-193).
+  - `bfdd` memory: the plugin does not monitor `bfdd`, so the test checks the samples from step 2. The test parses the `used` value in MB with `parse_frr_memory_output()` (`memory_utilization.py`, lines 760-834).
+    - Every sample is below 256 MB, the same high threshold as `frr_bgp`.
+    - The last sample is no more than the larger of 10 percent and 1 MB above the first sample. This limit is a choice of this plan: the session count does not change during the soak, so `bfdd` memory should stay flat.
   - The average CPU of the `bgp` container during the soak is reported. The limit is an open question (Q5).
 
 #### TC-7.2 64 multi-hop sessions at 200 ms x 3
@@ -787,11 +839,42 @@ In default mode, `bfdd` and the BFD configuration are not restored after a `bgp`
 
 #### TC-7.4 Echo mode at scale
 
-- **Precondition:** The `bfd_cacl_allow` rule includes UDP 3785. With VM or container neighbors, the OVS flow prerequisite is needed for IPv4 echo.
-- **Steps:** Bring up 64 single-hop sessions with `echo-mode` enabled.
+- **Background:** The FRR sources are at tag frr-10.7.1.
+  - FRR sends an IPv4 echo packet to its own local address, with the MAC address of the peer and TTL 255. The peer routes the packet back, and `bfdd` accepts only a returned packet with TTL 254. Any peer that routes the packet back can loop IPv4 echo. Source: `ptm_bfd_echo_fp_snd()` (lines 215-297) and `bfd_recv_ipv4_fp()` (lines 557-634) in [FRRouting/frr `bfdd/bfd_packet.c`](https://github.com/FRRouting/frr/blob/frr-10.7.1/bfdd/bfd_packet.c).
+  - FRR sends an IPv6 echo packet to the peer address, so the peer must reflect it. `bp_bfd_echo_in()` (lines 1463-1571 of the same file) reflects an IPv6 echo packet with hop limit 254, and only for a known session. The `echo-mode` command warns that IPv6 echo works only when the peer is also FRR (`bfd_peer_echo`, lines 880-905 of [FRRouting/frr `bfdd/bfdd_cli.c`](https://github.com/FRRouting/frr/blob/frr-10.7.1/bfdd/bfdd_cli.c)).
+  - `bfdd` sends echo packets only while the peer advertises a non-zero Required Min Echo RX Interval. The echo transmit interval is the larger of the local echo transmit interval and the remote echo receive interval. The echo detection time is `remote-detect-multiplier` multiplied by the echo transmit interval. Source: `bs_echo_timer_handler()` (lines 1613-1655) and `ptm_bfd_echo_start()` (lines 726-734) in [FRRouting/frr `bfdd/bfd.c`](https://github.com/FRRouting/frr/blob/frr-10.7.1/bfdd/bfd.c).
+  - The default echo transmit and receive intervals are 50 ms (`BFD_DEF_DES_MIN_ECHO_TX` and `BFD_DEF_REQ_MIN_ECHO_RX`, lines 502-503 of [FRRouting/frr `bfdd/bfd.h`](https://github.com/FRRouting/frr/blob/frr-10.7.1/bfdd/bfd.h)). With multiplier 3, the echo detection time is then 150 ms. This is below the timer policy for VM and container neighbors, so the test sets the echo interval explicitly.
+- **Precondition:**
+  - The `bfd_cacl_allow` rule includes UDP 3785.
+  - With VM or container neighbors, the OVS flow prerequisite is needed for IPv4 echo.
+  - IPv6 echo needs SONiC neighbors, or PTF-emulated peers with the echo reflector described in [Automation Notes](#automation-notes). With EOS neighbors (`eos` or `ceos`), skip the IPv6 variant.
+- **Configuration:** Apply this profile on the DUT and on SONiC neighbors. `<T>` and `<E>` are the default timer for the neighbor type (see [BFD timers by neighbor type](#bfd-timers-by-neighbor-type)): 1000 with VM, container, and PTF-emulated peers, and 300 with hardware neighbors. `echo-interval` sets both the echo transmit interval and the echo receive interval (`bfd_peer_echo_interval`, lines 914-936 of `bfdd/bfdd_cli.c`).
+  ```
+  bfd
+   profile ECHO
+    transmit-interval <T>
+    receive-interval <T>
+    detect-multiplier 3
+    echo-mode
+    echo-interval <E>
+  ```
+  With EOS neighbors, only the DUT profile sets `<E>`. The DUT echo transmit interval is still at least `<E>`, because it is the larger of the local and remote values.
+- **Steps:**
+  1. Bring up 64 single-hop sessions with the `ECHO` profile. When the testbed has fewer neighbors, add PTF-emulated peers.
+  2. While the sessions are Up, read `show bfd peers json`.
+  3. Measure `echo-packet-output` and `echo-packet-input` in `show bfd peers counters json` over 30 seconds.
+  4. Soak for 30 minutes.
 - **Expected:**
-  - `echo-packet-input` and `echo-packet-output` increase.
-  - No session flaps during the soak.
+  - After step 2, for each session:
+    - `echo-transmit-interval` and `echo-receive-interval` are `<E>`.
+    - `remote-echo-receive-interval` is `<E>` for SONiC neighbors and PTF-emulated peers.
+    - If `remote-echo-receive-interval` is `0` for an EOS neighbor, the DUT does not send echo to it. The test skips the echo checks for that neighbor.
+  - After step 3, for each session:
+    - `echo-packet-output` increases by 30 to 40 with `<E>` 1000, and by 100 to 133 with `<E>` 300. Each interval is jittered to 75 to 100 percent of the nominal value (`ptm_bfd_start_xmt_timer()`, lines 545-575 of `bfdd/bfd.c`; RFC 5880 section 6.8.7). When an EOS neighbor advertises a larger `remote-echo-receive-interval`, the nominal value is that interval.
+    - `echo-packet-input` increases by the same number, plus or minus 1 packet in flight.
+  - During the soak:
+    - `session-down` does not change on any session.
+    - No session reports `diagnostic` as `echo function failed` (`diag2str()`, line 1928 of `bfdd/bfd.c`).
 
 ### 8. Static BFD Peers and Negative Cases
 
@@ -888,7 +971,7 @@ This table maps the requirements in the [SONiC BFD HLD](https://github.com/sonic
 | 4 Multi-hop | Y | Y | Y | OVS flow prerequisite with VM or container neighbors |
 | 5 LAG | Y | t1-lag | Y | Skipped on topologies without PortChannels |
 | 6 Resiliency | Y | Y | Y | TC-6.3 requires frrcfgd mode; TC-6.4 runs on t0 only; TC-6.6 runs on t2 only |
-| 7 Scale | Y | Y | Y | TC-7.1 and TC-7.2 need hardware neighbors or a traffic generator |
+| 7 Scale | Y | Y | Y | TC-7.1 and TC-7.2 need hardware neighbors or a traffic generator; the IPv6 variant of TC-7.4 needs SONiC neighbors or PTF-emulated peers |
 | 8 Static and negative | Y | Y | Optional | Requires PTF |
 | 9 Coexistence | Optional | Y | Optional | Requires HW BFD support; skipped when `software_bfd` is enabled |
 | 10 Observability | Y | Y | Y | |
@@ -910,7 +993,7 @@ The estimates are for one DUT on a `t1-lag` testbed, for both address families, 
 | --------------- | ------------------ | ------------ |
 | 1 Enablement and configuration | 10 minutes | No |
 | 2 Single-hop | 40 minutes | No |
-| 3 Control plane | 15 minutes | No |
+| 3 Control plane | 20 minutes | No |
 | 4 Multi-hop | 20 minutes | No |
 | 5 LAG | 15 minutes | No |
 | 6 Resiliency | 90 minutes (reboots and T2 chassis events) | Yes |
@@ -926,13 +1009,15 @@ The estimates are for one DUT on a `t1-lag` testbed, for both address families, 
   - `enable_bfdd`, which detects the FRR configuration mode, skips the test in unsupported modes, checks that `bfdd` is not already running in default mode, and starts `bfdd` when needed
   - `bgp_bfd_peers`
   - `bfd_packet_drop`, which implements F1 as a context manager
-  - `bfd_cacl_allow`, which adds the BFD ACCEPT rule and re-adds it after `caclmgrd` re-renders the iptables rules
+  - `bfd_cacl_allow`, a function-scoped fixture used by every test case. It adds the BFD ACCEPT rule when the rule is not present, and re-adds it after `caclmgrd` re-renders the iptables rules. TC-3.1 removes the rule for its own baseline.
   - `bfd_ovs_flows`, which adds the OVS flows for UDP 4784 and IPv4 UDP 3785 on the test server, and removes them on teardown
   - `restore_bgp_bfd_config`
-- Extend the PTF `bfd_responder.py` for TC-3.4, TC-4.4, TC-8.2, and PTF-emulated scale peers. The current responder handles only multi-hop packets (UDP 4784) and always sends TTL 255. It needs:
+- Extend the PTF `bfd_responder.py` for TC-3.3, TC-3.4, TC-4.4, TC-7.4, TC-8.2, and PTF-emulated scale peers. The current responder handles only multi-hop packets (UDP 4784) and always sends TTL 255. It needs:
   - single-hop support (UDP 3784)
   - a configurable TTL
   - the ability to send invalid packets
+  - a BFD control packet flood at a fixed rate, for TC-3.3
+  - an echo reflector, for TC-7.4. The responder advertises Required Min Echo RX Interval `<E>` in its control packets. It sends each IPv4 echo packet from the DUT back with the MAC addresses swapped and TTL 254. It sends each IPv6 echo packet back with the addresses swapped and hop limit 254, as `bp_bfd_echo_in()` does in FRR.
 - When configuring a `bfd` / `peer` node for a session created by BGP, use the exact key from `show bfd peers json`: `peer`, `local`, `interface`, `vrf`, and `multihop`.
 - Use `get_vtysh_cmd_for_namespace()` on multi-ASIC devices.
 - Configure neighbors through `nbrhosts`.
@@ -956,7 +1041,7 @@ The estimates are for one DUT on a `t1-lag` testbed, for both address families, 
 2. Without `neighbor <peer> bfd strict`, BGP re-establishes while BFD is still down. Should the BFD for BGP tests always configure `bfd strict`, or should they test both modes?
 3. On FRR versions earlier than 10.7.0, a neighbor without explicit `timers` waits 30 seconds before BGP is reset on BFD Down. Should the tests require explicit timers on those branches?
 4. Should the default COPP configuration include a dedicated `bfd` trap, or should the trap be added only by tests that need it?
-5. TC-7.1 uses the `memory_utilization` plugin thresholds for `bgpd` and `bfdd` memory. What CPU limit should the scale soak use for the `bgp` container?
+5. TC-7.1 checks `bgpd` memory with the `frr_bgp` monitor of the `memory_utilization` plugin, and `bfdd` memory with samples taken during the soak. What CPU limit should the scale soak use for the `bgp` container?
 6. For TC-6.4, should the plan also define the expected behavior when the neighbors do not configure `check-control-plane-failure`? In that case, BFD Down during warm reboot resets BGP on the neighbors, and route retention depends on the GR and BGP notification handling of the neighbor.
 
 ## References
