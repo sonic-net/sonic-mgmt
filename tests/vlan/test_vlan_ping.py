@@ -106,7 +106,20 @@ def vlan_ping_setup(duthosts, rand_one_dut_hostname, ptfhost, nbrhosts, tbinfo, 
     py_assert('ipv4' in vm_host_info or 'ipv6' in vm_host_info,
               "VM interface {} has neither IPv4 nor IPv6 address".format(interface_name))
 
-    output = vm_info['host'].command("ip addr show dev {}".format(dev_name))
+    netns_prefix = ""
+    if vm_info.get('is_multi_vrf_peer') and vm_info.get('multi_vrf_data'):
+        multi_vrf_data = vm_info['multi_vrf_data']
+        orig_intf_map = multi_vrf_data.get('orig_intf_map', {})
+        mapped_intf = orig_intf_map.get(interface_name, interface_name)
+        if mapped_intf.startswith('Port-Channel'):
+            dev_name = _portchannel_netdev_name(vm_info['host'], mapped_intf[len('Port-Channel'):])
+        elif mapped_intf.startswith('Ethernet'):
+            dev_name = 'eth' + mapped_intf[len('Ethernet'):]
+        vrf = multi_vrf_data.get('vrf')
+        if vrf and isinstance(vm_info['host'], EosHost):
+            netns_prefix = "sudo ip netns exec ns-{} ".format(vrf)
+
+    output = vm_info['host'].command("{}ip addr show dev {}".format(netns_prefix, dev_name))
     vm_host_info["mac"] = output['stdout_lines'][1].split()[1]
     duthost = duthosts[rand_one_dut_hostname]
     mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
@@ -155,6 +168,10 @@ def vlan_ping_setup(duthosts, rand_one_dut_hostname, ptfhost, nbrhosts, tbinfo, 
                                 portchannel = intf['attachto']
                                 for iface in mg_facts['minigraph_portchannels'][portchannel]['members']:
                                     ifaces_list.append(mg_facts['minigraph_ptf_indices'][iface])
+                    elif mg_facts['minigraph_interfaces']:
+                        for intf in mg_facts['minigraph_interfaces']:
+                            if intf['peer_addr'].lower() == str(vm_addr).lower():
+                                ifaces_list.append(mg_facts['minigraph_ptf_indices'][intf['attachto']])
                     else:
                         for intf in mg_facts['minigraph_neighbors']:
                             if 'T1' in mg_facts['minigraph_neighbors'][intf]['name']:
