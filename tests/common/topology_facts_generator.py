@@ -14,6 +14,7 @@ plain (the default for existing IPv4 assignments) or ipv6-only. Supply the selec
 management prefix and service lists, not the address used to reach the DUT.
 The result contains metadata.ptf_map and hosts[dut].default.ansible_facts. The
 minigraph_* keys are compatibility names; minigraph_as_xml is intentionally absent.
+For routed links, peer_addr is the configured neighbor, not an assumed adjacent address.
 No live CONFIG_DB, captured facts or XML is an input. The CLI creates a new file
 and never overwrites an existing output.
 """
@@ -70,17 +71,21 @@ def port_maps(port_config):
     return names, aliases
 
 
-def interface(name, prefix):
+def interface(name, prefix, peer_addr=None):
     addr = ipaddress.ip_interface(prefix)
-    bits, length, value = addr.max_prefixlen, addr.network.prefixlen, int(addr.ip)
-    if length == bits - 2:
-        peer = value + (1 if value % 4 == 1 else -1)
-    elif length == bits - 1:
-        peer = value ^ 1
-    else:
-        peer = value + 1
+    length = addr.network.prefixlen
+    if peer_addr is None:
+        # VLAN interfaces have no single configured neighbor; preserve the legacy peer value.
+        bits, value = addr.max_prefixlen, int(addr.ip)
+        if length == bits - 2:
+            peer = value + (1 if value % 4 == 1 else -1)
+        elif length == bits - 1:
+            peer = value ^ 1
+        else:
+            peer = value + 1
+        peer_addr = type(addr.ip)(peer)
     return {"attachto": name, "addr": str(addr.ip), "prefixlen": length, "subnet": str(addr.network),
-            "mask": str(addr.netmask) if addr.version == 4 else str(length), "peer_addr": str(type(addr.ip)(peer))}
+            "mask": str(addr.netmask) if addr.version == 4 else str(length), "peer_addr": str(peer_addr)}
 
 
 def management_intent(assignment):
@@ -201,7 +206,8 @@ def build_bundle(assignment, doc, port_config):
             seen_addrs.update((local, neighbor.ip))
             bgp.append({"name": label, "addr": str(neighbor.ip).upper(), "peer_addr": str(local).upper(),
                         "asn": int(conf["bgp"]["asn"])})
-            (channel_ips if is_lag else phy_ips).append(interface(attach, f"{local}/{neighbor.network.prefixlen}"))
+            (channel_ips if is_lag else phy_ips).append(
+                interface(attach, f"{local}/{neighbor.network.prefixlen}", peer_addr=neighbor.ip))
 
     all_host = topo.get("host_interfaces", [])
     disabled = topo.get("disabled_host_interfaces", [])

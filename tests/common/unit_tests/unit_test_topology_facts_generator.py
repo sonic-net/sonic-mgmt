@@ -74,10 +74,31 @@ def test_expected_ports_peers_and_bindings(inputs):
     assert facts["minigraph_port_indices"]["Ethernet12"] == 3
     assert facts["minigraph_port_indices"]["Ethernet20"] == 5 and "5" not in bundle["metadata"]["ptf_map"]
     assert facts["minigraph_vlans"]["Vlan20"]["members"] == ["Ethernet4"]
+    assert facts["minigraph_vlan_interfaces"][0]["peer_addr"] == "198.51.100.2"
     assert "Ethernet0" not in facts["minigraph_neighbors"]
     assert {(p["addr"], p["peer_addr"]) for p in facts["minigraph_bgp"]} == {
         ("203.0.113.1", "203.0.113.0"), ("2001:DB8::2", "2001:DB8::1")}
     assert facts["dhcp_servers"] == ["192.0.2.11"]
+
+
+@pytest.mark.parametrize("routed,fact", [
+    ("Ethernet1", "minigraph_interfaces"),
+    ("Port-Channel1", "minigraph_portchannel_interfaces"),
+])
+def test_routed_peer_is_the_configured_neighbor(inputs, routed, fact):
+    """A routed interface and its BGP session must identify the same configured neighbor."""
+    assignment, topology = inputs
+    neighbor = topology["configuration"]["R01T1"]
+    if routed == "Ethernet1":
+        topology["topology"]["VMs"]["R01T1"]["vlans"] = [2]
+        neighbor["interfaces"] = {}
+    neighbor["interfaces"][routed] = {"ipv4": "203.0.113.5/29", "ipv6": "2001:db8::3/126"}
+    neighbor["bgp"]["peers"][64512] = ["203.0.113.1", "2001:db8::1"]
+
+    facts = generator.build_bundle(assignment, topology, PORT_CONFIG)["hosts"]["leaf"]["default"]["ansible_facts"]
+    expected = {"203.0.113.1": "203.0.113.5", "2001:db8::1": "2001:db8::3"}
+    assert {row["addr"]: row["peer_addr"] for row in facts[fact]} == expected
+    assert {row["peer_addr"].lower(): row["addr"].lower() for row in facts["minigraph_bgp"]} == expected
 
 
 def test_t1_lag_with_routed_and_bundled_ports(inputs):
