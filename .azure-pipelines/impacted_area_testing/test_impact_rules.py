@@ -416,6 +416,20 @@ class TestDeployment:
         repo.append(path)
         assert repo.select() == FULL
 
+    @pytest.mark.parametrize("in_testbed_file", [True, False])
+    def test_topology_deployed_only_by_optional_jobs(self, repo, in_testbed_file):
+        """dualtor_vpp_job, the only job of dualtor-vpp_checker, runs with continueOnError: true."""
+        full = dict(FULL)
+        full["dualtor-vpp_checker"] = ["arp/test_arp.py"]
+        repo.write("ansible/vars/topo_dualtor-vpp.yml", LEAF)
+        if in_testbed_file:
+            repo.write("ansible/vtestbed.yaml", yaml.safe_dump([{"conf-name": "vms-kvm-dualtor-vpp",
+                                                                 "topo": "dualtor-vpp"}]))
+        repo.commit()
+        repo.append("ansible/vars/topo_dualtor-vpp.yml")
+        expected = full if in_testbed_file else {"dualtor-vpp_checker": ["arp/test_arp.py"]}
+        assert repo.select(full_lists=full) == expected
+
     @pytest.mark.parametrize("content", [None, "{}\n"])
     def test_unreadable_testbed_file_selects_every_script(self, repo, content, caplog):
         if content is None:

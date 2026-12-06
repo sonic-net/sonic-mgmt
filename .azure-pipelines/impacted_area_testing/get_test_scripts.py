@@ -17,7 +17,7 @@ import argparse
 import functools
 from natsort import natsorted
 from constant import (PR_TOPOLOGY_TYPE, EXCLUDE_TEST_SCRIPTS, CONTROL_PLANE_DEDUP_RULES,
-                      PR_CHECKER_JOBS, OPTIONAL_PR_JOBS, MULTI_ASIC_T1_CHECKER)
+                      REQUIRED_PR_CHECKER_JOBS, MULTI_ASIC_T1_CHECKER)
 from impact_rules import select_impacted_scripts
 
 VPP_TOPOLOGY_CHECKERS = {
@@ -194,9 +194,8 @@ def dedup_control_plane_tests(scripts_per_checker, location, include_jobs="all")
     are always kept in both because forwarding behavior differs across topologies.
 
     A rule only applies when *include_jobs* (the pipeline's INCLUDE_JOBS) enables
-    a job that runs 'keep_in' and is not in OPTIONAL_PR_JOBS, so a script is never
-    dropped in favour of a job that will not run or whose failures do not fail
-    the build.
+    a job of REQUIRED_PR_CHECKER_JOBS for 'keep_in', so a script is never dropped
+    in favour of a job that will not run or whose failures do not fail the build.
 
     The multi-asic-t1 job also reads t1_checker. If the dedup changes t1_checker,
     its original list is kept under MULTI_ASIC_T1_CHECKER for that job, so only
@@ -217,8 +216,7 @@ def dedup_control_plane_tests(scripts_per_checker, location, include_jobs="all")
         if keep_in == remove_from:
             logging.warning("Dedup rule has identical keep_in and remove_from '%s', skipping", keep_in)
             continue
-        required_jobs = [job for job in PR_CHECKER_JOBS.get(keep_in, []) if job not in OPTIONAL_PR_JOBS]
-        if not any(_job_enabled(job, include_jobs) for job in required_jobs):
+        if not any(_job_enabled(job, include_jobs) for job in REQUIRED_PR_CHECKER_JOBS.get(keep_in, [])):
             logging.info(
                 "INCLUDE_JOBS '%s' runs no required job for %s, skipping dedup of %s",
                 include_jobs, keep_in, remove_from
@@ -533,7 +531,7 @@ if __name__ == '__main__':
                         help="Apply CONTROL_PLANE_DEDUP_RULES. PR builds use this; the baseline keeps every script.")
     parser.add_argument("--include-jobs", type=str, default="all",
                         help="INCLUDE_JOBS of the pipeline. A dedup rule only applies when this enables a job "
-                             "that runs the rule's keep_in checker and is not in OPTIONAL_PR_JOBS.")
+                             "of REQUIRED_PR_CHECKER_JOBS for the rule's keep_in checker.")
     args = parser.parse_args()
 
     features = args.features

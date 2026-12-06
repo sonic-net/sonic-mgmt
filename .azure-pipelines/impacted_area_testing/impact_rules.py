@@ -12,10 +12,10 @@
     3. Files that do not affect a test run, such as linter settings, other pipelines, spytest
        and the unit tests of ansible modules, select nothing.
     4. A topology file selects the full lists of the checkers deploying it, directly or through
-       a symlink. A topology that no checker deploys selects every script if a testbed of
-       ansible/vtestbed.yaml uses it, or if that file cannot be read, since
-       tests/common/testbed.py parses the topology of every testbed. A HwSKU topology file,
-       without a topology key, selects every script.
+       a symlink. A topology that no required job deploys (REQUIRED_PR_CHECKER_JOBS) selects
+       every script if a testbed of ansible/vtestbed.yaml uses it, or if that file cannot be
+       read, since tests/common/testbed.py parses the topology of every testbed. A HwSKU
+       topology file, without a topology key, selects every script.
     5. A template of the eos role selects the full lists of the cEOS neighbour checkers whose
        topologies render it. Other files of the role select all cEOS neighbour checkers.
     6. The sonic role selects the full lists of the SONiC neighbour checkers.
@@ -46,7 +46,7 @@ import warnings
 import yaml
 
 from constant import (CEOS_NEIGHBOR_CHECKERS, EXCLUDE_TEST_SCRIPTS, EXCLUDED_PATHS, PR_CHECKER_TOPOLOGIES,
-                      SONIC_NEIGHBOR_CHECKERS)
+                      REQUIRED_PR_CHECKER_JOBS, SONIC_NEIGHBOR_CHECKERS)
 
 logger = logging.getLogger(__name__)
 
@@ -642,13 +642,17 @@ class _Analyzer(object):
             return self.select_all(path, "HwSKU topology")
         checkers = [checker for checker, topologies in PR_CHECKER_TOPOLOGIES.items()
                     if any(path in self.link_chain(TOPO_FILE.format(topology)) for topology in topologies)]
-        if not checkers:
-            # A full list parses the topology of every testbed. Without one, a broken topology goes unnoticed.
+        # Every test plan parses the topology of every testbed, so a broken topology goes unnoticed unless a job
+        # that can fail the build runs.
+        if not any(REQUIRED_PR_CHECKER_JOBS.get(checker) for checker in checkers):
             topologies = self.testbed_topologies()
             if topologies is None:
                 return self.select_all(path, "cannot read the topologies of {}".format(TESTBED_FILE))
             if path in topologies:
-                return self.select_all(path, "topology of a testbed in {}".format(TESTBED_FILE))
+                reason = "topology of a testbed in {}".format(TESTBED_FILE)
+                if checkers:
+                    reason += " that only optional jobs deploy"
+                return self.select_all(path, reason)
         return self.select_checkers(checkers, "deploying the topology")
 
     def testbed_topologies(self):

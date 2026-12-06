@@ -22,6 +22,7 @@ from constant import (  # noqa: E402
     OPTIONAL_PR_JOBS,
     PR_CHECKER_JOBS,
     PR_TOPOLOGY_TYPE,
+    REQUIRED_PR_CHECKER_JOBS,
 )
 from get_test_scripts import (  # noqa: E402
     VPP_TOPOLOGY_CHECKERS,
@@ -804,8 +805,7 @@ class TestPrCheckerJobs:
 
     def test_every_keep_in_checker_has_a_required_job(self):
         for keep_in, _ in CONTROL_PLANE_DEDUP_RULES:
-            jobs = PR_CHECKER_JOBS.get(keep_in, [])
-            assert set(jobs) - set(OPTIONAL_PR_JOBS), keep_in
+            assert REQUIRED_PR_CHECKER_JOBS.get(keep_in), keep_in
 
     def test_checker_names_are_not_substrings(self):
         """Job conditions match checkers with contains() on PR_CHECKERS."""
