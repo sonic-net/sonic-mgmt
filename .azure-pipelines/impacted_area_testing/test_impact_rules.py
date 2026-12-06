@@ -235,6 +235,17 @@ class TestTestsFiles:
         repo.append(path)
         assert repo.select() == _only(*expected)
 
+    @pytest.mark.parametrize("call", [
+        'importlib.import_module(".acl_events", package="tests.acl.events")',
+        # A package that the analysis cannot tell.
+        'importlib.import_module(".acl_events", PACKAGES[0])',
+    ])
+    def test_relative_import_of_another_package(self, repo, call):
+        repo.write("tests/decap/test_decap.py", "import importlib\n\nEVENTS = {}\n".format(call))
+        repo.commit()
+        repo.append("tests/acl/events/acl_events.py")
+        assert repo.select() == _only("acl/test_acl.py", "decap/test_decap.py", "show_techsupport/test_techsupport.py")
+
     @pytest.mark.parametrize("path", [
         "tests/test_pretest.py",
         "tests/conftest.py",
@@ -274,6 +285,14 @@ class TestTestsFiles:
 @pytest.mark.parametrize("source, patterns", [
     ('import pytest\npytest.importorskip(modname="scapy.all")\n', [(0, "scapy.all")]),
     ('from importlib import import_module\nimport_module(".x", package=__package__)\n', [(1, "x")]),
+    # import_module resolves a relative name against the package it gets.
+    ('importlib.import_module(".arp_plugin", package="tests.arp")\n', [(0, "tests.arp.arp_plugin")]),
+    ('PACKAGE = "tests.acl.events"\nimportlib.import_module("..acl_utils", PACKAGE)\n', [(0, "tests.acl.acl_utils")]),
+    ('def load(package):\n    return importlib.import_module(".x", package)\n', [(0, "*.x")]),
+    ('def load(name):\n    return importlib.import_module(name, "tests.arp")\n', [(0, None)]),
+    # __import__ resolves the name against the package of the globals it gets.
+    ('__import__("x", globals(), locals(), [], 1)\n', [(0, None)]),
+    ('__import__("tests.a", globals(), locals(), [], 0)\n', [(0, "tests.a")]),
     ('def load(kind):\n    return __import__(f"saitests.probe.{kind}_probing_executor")\n',
      [(0, "saitests.probe.*_probing_executor")]),
     ('PREFIX = "tests.acl."\n\n\ndef load(name, v6):\n'
@@ -286,7 +305,8 @@ class TestTestsFiles:
     ('module = "tests.a"\nfor module in modules:\n    importlib.import_module(module)\n', [(0, "*")]),
     ('MODULE = "tests.a"\n\n\ndef select(name):\n    global MODULE\n    MODULE = name\n\n\n'
      'def load():\n    return importlib.import_module(MODULE)\n', [(0, "*")]),
-    ("importlib.import_module(*names)\n", [(0, "*")]),
+    # *names may give a package that makes the name relative.
+    ("importlib.import_module(*names)\n", [(0, None)]),
     # Too many names to list, so it may be any module.
     ('name = "a" if x else "b"\nimportlib.import_module(name + name + name + name + name)\n', [(0, None)]),
     ('import importlib\nprint "python 2"\nimportlib.import_module("tests.a")\n', [(0, "*")]),

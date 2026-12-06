@@ -178,6 +178,31 @@ def _str_literal(node):
     return value if isinstance(value, str) else None
 
 
+def _int_literal(node):
+    """The value of an int literal node, or None."""
+    if type(node).__name__ not in ("Constant", "Num"):
+        return None
+    # ast.Constant has value, the ast.Num of python 3.7 has n.
+    value = node.value if hasattr(node, "value") else node.n
+    return value if type(value) is int else None
+
+
+def _argument(call, position, keyword):
+    """
+    The node of a call's argument, given by position or keyword, or of the *args or **kwargs that may give it.
+    None if the call does not give it.
+    """
+    for node in call.args[:position + 1]:
+        if isinstance(node, ast.Starred):
+            return node
+    if position < len(call.args):
+        return call.args[position]
+    nodes = [item.value for item in call.keywords if item.arg == keyword]
+    # The keyword node of **kwargs, whose values the analysis cannot trace.
+    nodes.extend(item for item in call.keywords if item.arg is None)
+    return nodes[0] if nodes else None
+
+
 def _parse_imports(source):
     """
     Return the imports of a python source, as (level, module, names), and the modules that its dynamic import
@@ -243,6 +268,40 @@ def _string_literals(tree):
 def _limit(patterns):
     patterns = set(re.sub(r"\*+", "*", pattern) for pattern in patterns)
     return patterns if len(patterns) <= MAX_PATTERNS else None
+
+
+def _resolve_names(patterns, packages):
+    """
+    Make the relative names of the module name patterns that import_module gets absolute, against the patterns
+    of the package it gets. Return None if they may be any module.
+    """
+    if patterns is None:
+        return None
+    resolved = set()
+    for pattern in patterns:
+        name = pattern.lstrip(".")
+        level = len(pattern) - len(name)
+        if not level and pattern != "*":
+            resolved.add(pattern)
+            continue
+        # A name that the analysis cannot tell at all may be relative.
+        if pattern == "*" or packages is None:
+            return None
+        for package in packages:
+            parts = package.split(".")
+            if level > 1 and "*" in package:
+                # The * may stand for any number of parts.
+                base = "*"
+            elif len(parts) < level:
+                # A relative import beyond the top-level package fails.
+                continue
+            else:
+                base = ".".join(parts[:len(parts) - level + 1])
+            absolute = base + "." + name if name else base
+            if absolute == "*":
+                return None
+            resolved.add(absolute)
+    return _limit(resolved)
 
 
 class _DynamicImports(ast.NodeVisitor):
@@ -362,21 +421,25 @@ class _DynamicImports(ast.NodeVisitor):
         func = node.func
         name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
         if name in DYNAMIC_IMPORTS:
-            self.calls.append((node, DYNAMIC_IMPORTS[name], self.scopes[::-1]))
+            self.calls.append((node, name, self.scopes[::-1]))
         self.generic_visit(node)
 
     def patterns(self):
         """Return (level, pattern) for each module that the calls may import."""
         found = set()
-        for call, keyword, scopes in self.calls:
-            arguments = call.args[:1] + [item.value for item in call.keywords if item.arg == keyword]
-            if arguments and not isinstance(arguments[0], ast.Starred):
-                patterns = self.str_patterns(arguments[0], scopes, 0)
-            elif arguments or any(item.arg is None for item in call.keywords):
-                # import_module(*args) or import_module(**kwargs)
-                patterns = {"*"}
-            else:
+        for call, function, scopes in self.calls:
+            argument = _argument(call, 0, DYNAMIC_IMPORTS[function])
+            if argument is None:
                 continue
+            patterns = self.str_patterns(argument, scopes, 0)
+            level = _argument(call, 4, "level") if function == "__import__" else None
+            package = _argument(call, 1, "package") if function == "import_module" else None
+            if level is not None and _int_literal(level) != 0:
+                # __import__ resolves the name against the package of the globals it gets, which may be any.
+                patterns = None
+            elif package is not None and not (isinstance(package, ast.Name) and package.id == "__package__"):
+                # import_module resolves a relative name against the package it gets, not the module's.
+                patterns = _resolve_names(patterns, self.str_patterns(package, scopes, 0))
             if patterns is None:
                 found.add((0, None))
                 continue
