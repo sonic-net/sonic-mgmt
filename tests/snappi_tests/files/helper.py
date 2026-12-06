@@ -40,7 +40,7 @@ def skip_warm_reboot(duthost, reboot_type):
     # Each branch states the check it actually applied, so the skip log points at
     # the real gate instead of a generic vendor-wide claim.
     skip_reason = None
-    if (reboot_type == "fast") and asic_type in ["jr2", "j2c+"]:
+    if (reboot_type == "fast") and asic_type in ["jr2", "j2c+", "th5"]:
         skip_reason = "Reboot type {} is not supported on {} asics".format(reboot_type, asic_type)
     elif (reboot_type == "warm" or reboot_type == "fast") and is_cisco_device(duthost):
         skip_reason = "Reboot type {} is not supported on Cisco switches".format(reboot_type)
