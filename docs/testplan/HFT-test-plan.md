@@ -10,6 +10,7 @@
 - [Test Cases](#test-cases)
   - [Basic Functionality Tests](#basic-functionality-tests)
     - [Test HFT Full Queue Counters](#test-case-test-hft-full-queue-counters)
+    - [Test HFT Full Counters](#test-case-test-hft-full-counters)
     - [Test HFT Full Ingress Priority Group Counters](#test-case-test-hft-full-ingress-priority-group-counters)
     - [Test HFT Full Buffer Pool Counters](#test-case-test-hft-full-buffer-pool-counters)
     - [Test HFT Full Port Counters](#test-case-test-hft-full-port-counters)
@@ -175,6 +176,29 @@ boundary.
 **Expected Results**
 - Every configured queue/counter combination is present with nonnegative values.
 - Every series reports an average interval and CPS within 10% of the configured 10ms cadence; counter values are not required to increase.
+
+---
+
+#### Test Case: Test HFT Full Counters
+
+| Item | Description |
+|---|---|
+| **Test Name** | `test_hft_full_counters` |
+| **Objective** | Verify that one HFT profile streams the counters of several object types at the same time. |
+| **Fixtures** | `skip_unsupported_hft_test`, `hft_influxdb` |
+| **Topology** | `any` |
+
+**Test Steps**
+1. Get up to four objects and the supported counters of each object type (port, queue, ingress priority group, buffer pool); the single-type cases cover every object. Leave out a type without objects or counters. Skip if fewer than two types remain.
+2. Create a disabled profile (`full_hft_profile`) with the PORT group and poll interval 10ms.
+3. Read `SAI_TAM_TEL_TYPE_ATTR_MODE` of the telemetry type from ASIC_DB. Skip unless it is `SAI_TAM_TEL_TYPE_MODE_MIXED_TYPE`.
+4. Add the groups of the other object types to the profile, wait until every group has a session in `STATE_DB`, then enable the stream.
+5. Wait for and validate every object/counter series of all the types in InfluxDB. Cadence is not enforced.
+6. Clean up HFT configuration.
+
+**Expected Results**
+- Every configured object/counter combination of every object type is present with exact SAI tags.
+- Counter values ≥ 0 are reported.
 
 ---
 
@@ -408,5 +432,4 @@ Pipeline:   metrics → [otlp] → [batch] → [influxdb]
 
 | Item | Notes |
 |---|---|
-| Mixed-object sessions | Add coverage when a target platform supports multiple object types in a single HFT session. |
 | Arista 7060X6 support | Platform is listed in conditional marks but has empty counter definitions — HFT tests not yet functional. |
