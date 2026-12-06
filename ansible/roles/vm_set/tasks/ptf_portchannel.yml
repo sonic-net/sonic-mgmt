@@ -10,9 +10,13 @@
     groups:
       - ptf
 
+# With ptf_emulated_lacp_hosts, the simulator owns the PTF LAGs and DUT.portchannel_config only describes DUT-side LAGs.
+# Otherwise the PTF LAG members come from DUT.ptf_portchannel_config, falling back to DUT.portchannel_config.
 - name: find downlink portchannel configuration
   set_fact:
-    portchannel_config: "{{ topology['DUT']['portchannel_config'] | default({})}}"
+    portchannel_config: >-
+      {{ {} if (topology['ptf_emulated_lacp_hosts'] | default([]) | length > 0)
+         else (topology['DUT']['ptf_portchannel_config'] | default(topology['DUT']['portchannel_config'] | default({}))) }}
 
 - name: find portchannel mode
   set_fact:
@@ -23,6 +27,7 @@
     cmd: start
     portchannel_config: "{{ portchannel_config }}"
     mode: "{{ portchannel_mode }}"
+    ptf_emulated_lacp_hosts: "{{ topology['ptf_emulated_lacp_hosts'] | default([]) }}"
   delegate_to: "{{ ptf_host }}"
   when: ptf_portchannel_action == 'start'
 
@@ -31,6 +36,7 @@
     cmd: stop
     portchannel_config: "{{ portchannel_config }}"
     mode: "{{ portchannel_mode }}"
+    ptf_emulated_lacp_hosts: "{{ topology['ptf_emulated_lacp_hosts'] | default([]) }}"
   delegate_to: "{{ ptf_host }}"
   ignore_unreachable: yes
   when: ptf_portchannel_action == 'stop'
