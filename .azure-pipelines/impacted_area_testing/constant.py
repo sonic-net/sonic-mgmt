@@ -44,8 +44,8 @@ PR_CHECKER_TOPOLOGY_NAME = {
 # Only PR builds apply these rules (get_test_scripts.py --dedup-control-plane);
 # the baseline keeps every script.
 # A rule is skipped unless INCLUDE_JOBS enables a job in PR_CHECKER_JOBS for
-# its keep_in checker, so a script is never dropped in favour of a job that
-# will not run.
+# its keep_in checker that is not in OPTIONAL_PR_JOBS, so a script is never
+# dropped in favour of a job that will not run or cannot fail the build.
 #
 # To extend: add more pairs to cover additional topology overlaps,
 # e.g. ("t1_checker", "t2_checker") once t2 tests are stable.
@@ -74,6 +74,10 @@ PR_CHECKER_JOBS = {
     "dualtor-vpp_checker": ["dualtor_vpp_job"],
     "t2_checker": ["t2_job"],
 }
+
+# Jobs in pr_test_template.yml with continueOnError: true. Their failures do
+# not fail the build, so the dedup never drops a script in favour of them.
+OPTIONAL_PR_JOBS = ["t0_csonic_job", "dualtor_vpp_job"]
 
 MAX_INSTANCE_NUMBER = 40
 MAX_GET_TOKEN_RETRY_TIMES = 3

@@ -108,7 +108,7 @@ steps:
     # Drop control-plane tests duplicated between checkers only in PR builds,
     # so the scheduled baseline keeps running every script on every topology.
     # INCLUDE_JOBS tells the dedup which jobs will run, so a script is only
-    # dropped when the job that keeps it is enabled.
+    # dropped when a required job that keeps it is enabled.
     DEDUP_ARGS=()
     if [[ "$(Build.Reason)" == "PullRequest" ]]; then
       DEDUP_ARGS=(--dedup-control-plane --include-jobs '${{ parameters.INCLUDE_JOBS }}')
