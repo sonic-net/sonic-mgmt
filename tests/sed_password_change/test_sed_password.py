@@ -3,7 +3,11 @@ import logging
 import pytest
 
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.helpers.sed_password_helper import SED_RECOVERY_SERVICE
+from tests.common.helpers.sed_password_helper import (
+    SED_RECOVERY_SERVICE,
+    sed_mgmt_is_none,
+    snapshot_sed_platform_state,
+)
 from tests.common.reboot import reboot
 from tests.common.utilities import wait_until
 
@@ -15,7 +19,9 @@ pytestmark = [
 
 PASS_LENGTH_ERROR = "SED password length is not valid: {}."
 RECOVERY_BANK_A_MESSAGE = "Stored PW from Bank 2 to Bank 1 succeed"
+RECOVERY_BANK_B_MESSAGE = "Stored PW from Bank 1 to Bank 2 succeed"
 RECOVERY_SERVICE_TIMEOUT = 300
+NOT_SUPPORTED_MSG = "Error: SED management not supported on this platform"
 
 
 @pytest.mark.parametrize("pass_len_type", ["min", "max", "random"])
@@ -188,3 +194,99 @@ def test_recovery_service_configured(duthosts, enum_rand_one_per_hwsku_hostname,
         for tpm_bank in (vendor_sed_class.get_primary_sed_tpm_bank(duthost),
                          vendor_sed_class.get_secondary_sed_tpm_bank(duthost)):
             pytest_assert(tpm_bank.lower() in handles, f"TPM bank {tpm_bank} from the SED config is not defined")
+
+
+def test_sed_not_supported_on_platform(duthosts, enum_rand_one_per_hwsku_hostname):
+    """
+    On a DUT where chassis.get_sed_mgmt() is None, both SED CLI commands must report
+    that SED management is not supported and must not change TPM or config state.
+    """
+    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    if not sed_mgmt_is_none(duthost):
+        pytest.skip("DUT has SED management; this test covers the unsupported-platform CLI path")
+
+    help_res = duthost.shell("config sed --help", module_ignore_errors=True)
+    if help_res['rc'] != 0:
+        pytest.skip("config sed is not available on this image")
+
+    before = snapshot_sed_platform_state(duthost)
+    for cmd in ("sudo config sed change-password", "sudo config sed reset-password"):
+        with allure.step(f"Running {cmd} on a platform without SED management"):
+            result = duthost.shell(cmd, module_ignore_errors=True)
+            output = (result.get("stdout") or "") + (result.get("stderr") or "")
+            pytest_assert(
+                NOT_SUPPORTED_MSG in output,
+                f"{cmd} did not report that SED management is unsupported: {output}"
+            )
+            pytest_assert(
+                "completed successfully" not in output.lower(),
+                f"{cmd} reported success on a platform without SED management: {output}"
+            )
+    after = snapshot_sed_platform_state(duthost)
+    pytest_assert(before == after, "SED CLI changed TPM handles or sed_config.conf on an unsupported platform")
+
+
+@pytest.mark.disable_loganalyzer
+@pytest.mark.parametrize("disk_holds", ["old", "new"])
+def test_reboot_recovery_interrupted_change(duthosts, enum_rand_one_per_hwsku_hostname, localhost,
+                                            vendor_sed_class, disk_holds):
+    """
+    Reproduce the TPM/disk split of a password change interrupted between the bank A and
+    bank B writes, then check that boot recovery brings the banks back to the password
+    that still unlocks the disk.
+
+    sed_pw_change.sh writes bank A, then the disk, then bank B. The two reachable splits:
+    - disk_holds=old: bank A=new, bank B=old, disk=old (killed after the first TPM write)
+    - disk_holds=new: bank A=new, bank B=old, disk=new (killed after the disk write)
+    """
+    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    min_len, max_len = vendor_sed_class.get_min_and_max_pass_len(duthost)
+    old_pass = vendor_sed_class.generate_pass_with_len(min_len=min_len, max_len=max_len)
+    new_pass = vendor_sed_class.generate_pass_with_len(
+        min_len=min_len, max_len=max_len, exclude_passwords=[old_pass])
+    primary_bank = vendor_sed_class.get_primary_sed_tpm_bank(duthost)
+    secondary_bank = vendor_sed_class.get_secondary_sed_tpm_bank(duthost)
+    expected_pass = new_pass if disk_holds == "new" else old_pass
+    expected_log = RECOVERY_BANK_B_MESSAGE if disk_holds == "new" else RECOVERY_BANK_A_MESSAGE
+
+    with allure.step(f"Setting a {len(old_pass)}-character starting SED password"):
+        vendor_sed_class.change_sed_pass_via_cli(duthost, old_pass)
+        vendor_sed_class.verify_pass_saved(duthost, old_pass)
+
+    reboot_started = False
+    disk_updated = False
+    try:
+        with allure.step(f"Writing the new password to primary TPM bank {primary_bank} only"):
+            vendor_sed_class.set_sed_pass_in_tpm_bank(duthost, primary_bank, new_pass)
+
+        if disk_holds == "new":
+            with allure.step("Setting the disk password to the new value, leaving bank B on the old value"):
+                vendor_sed_class.set_disk_sed_password(duthost, old_pass, new_pass)
+                disk_updated = True
+
+        with allure.step("Rebooting the system"):
+            reboot_started = True
+            reboot(duthost, localhost, reboot_type='cold', safe_reboot=True)
+    finally:
+        if not reboot_started:
+            restore_pass = new_pass if disk_updated else old_pass
+            logger.info("Restoring both TPM banks to the password that still unlocks the disk")
+            vendor_sed_class.set_sed_pass_in_tpm_bank(duthost, primary_bank, restore_pass)
+            vendor_sed_class.set_sed_pass_in_tpm_bank(duthost, secondary_bank, restore_pass)
+
+    with allure.step(f"Verifying {SED_RECOVERY_SERVICE} repaired the banks"):
+        pytest_assert(
+            wait_until(RECOVERY_SERVICE_TIMEOUT, 10, 0, vendor_sed_class.is_recovery_service_done, duthost),
+            f"{SED_RECOVERY_SERVICE} did not finish with Result=success"
+        )
+        pytest_assert(
+            vendor_sed_class.recovery_service_logged(duthost, expected_log),
+            f"{SED_RECOVERY_SERVICE} did not log '{expected_log}'"
+        )
+
+    with allure.step("Verifying both TPM banks hold the password that unlocks the disk"):
+        vendor_sed_class.verify_pass_saved(duthost, expected_pass)
+        pytest_assert(
+            vendor_sed_class.verify_sed_pass_works(duthost, expected_pass),
+            "SED password verification failed after interrupted-change recovery"
+        )

@@ -58,6 +58,36 @@ def run_as_root(duthost, script):
     return duthost.shell(f"sudo bash -c {shlex.quote(script)}", module_ignore_errors=True, verbose=False)
 
 
+def sed_mgmt_is_none(duthost):
+    """
+    Return True when chassis.get_sed_mgmt() is None, or when the platform has no SED mgmt API.
+    That is the CLI path that prints "Error: SED management not supported on this platform".
+    """
+    cmd = (
+        "python3 -c \"from sonic_platform import platform; "
+        "print('none' if platform.Platform().get_chassis().get_sed_mgmt() is None else 'yes')\""
+    )
+    result = duthost.shell(cmd, module_ignore_errors=True)
+    if result['rc'] != 0:
+        return True
+    return result['stdout'].strip() == 'none'
+
+
+def snapshot_sed_platform_state(duthost):
+    """
+    Capture SED config and TPM persistent handles so a CLI call can be checked for side effects.
+    Does not unseal any password.
+    """
+    cfg = duthost.shell(f"cat {SED_CONFIG_PATH}", module_ignore_errors=True)
+    tpm = duthost.shell("tpm2_getcap handles-persistent", module_ignore_errors=True)
+    return (
+        cfg.get('rc'),
+        cfg.get('stdout') or '',
+        tpm.get('rc'),
+        tpm.get('stdout') or '',
+    )
+
+
 class SED_Change_Password_General:
     """
     Base class for vendor-specific SED password change implementations.
@@ -124,6 +154,24 @@ class SED_Change_Password_General:
 
         logger.warning(f"SED password verification failed: {redact(result['stderr'], password)}")
         return False
+
+    def set_disk_sed_password(self, duthost, old_pass, new_pass):
+        """
+        Set the disk Admin1 password with sedutil-cli, without going through the SONiC CLI.
+        Used to reproduce the TPM/disk split that a password change interrupted after the
+        first bank write (and optionally after the disk write) would leave.
+        """
+        disk_name = self.get_disk_name(duthost)
+        script = (
+            f"sedutil-cli --setadmin1pwd {shlex.quote(old_pass)} "
+            f"{shlex.quote(new_pass)} {shlex.quote(disk_name)}"
+        )
+        result = run_as_root(duthost, script)
+        pytest_assert(
+            result['rc'] == 0,
+            f"Failed to set the disk SED password on {disk_name}: "
+            f"{redact(result.get('stderr'), old_pass, new_pass)}"
+        )
 
     def change_sed_pass_via_cli(self, duthost, new_pass, expect_success=True):
         """

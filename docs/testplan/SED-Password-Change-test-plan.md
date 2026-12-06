@@ -18,7 +18,7 @@ The SED password change feature on SONiC provides:
 - Persistence of the password in two TPM persistent handles, bank A (primary) and bank B (secondary)
 - Recovery at boot by `sed-pw-tpm-recovery.service`: when one bank does not unlock the disk, the service copies the other bank into it
 
-The sonic-mgmt tests under `tests/sed_password_change/` validate CLI change and reset, password verification against the drive, length validation, TPM persistence checks, the recovery service, and reboot recovery. A **vendor abstraction** (`SED_Change_Password_General` plus per-vendor subclasses) supplies the vendor-specific parts. Tests run only when the module fixture selects a vendor implementation for the DUT; otherwise the run is skipped.
+The sonic-mgmt tests under `tests/sed_password_change/` validate CLI change and reset, password verification against the drive, length validation, TPM persistence checks, the recovery service, reboot recovery after a wrong primary bank or an interrupted change, and the unsupported-platform CLI path. A **vendor abstraction** (`SED_Change_Password_General` plus per-vendor subclasses) supplies the vendor-specific parts. Tests that need a vendor implementation skip when none is registered for the DUT. `test_sed_not_supported_on_platform` runs on the opposite set: DUTs where `chassis.get_sed_mgmt()` is `None`.
 
 ## 2. Prerequisites
 
@@ -47,6 +47,8 @@ The tests change the disk password and corrupt a TPM bank on purpose. Run them o
 | R4 | A changed password survives a reboot and still unlocks the disk | §4, §7.5 |
 | R5 | At boot, `sed-pw-tpm-recovery.service` repairs a bank that does not unlock the disk | §5, §7.2, §7.5 |
 | R6 | A password with an invalid length is rejected, and the current password stays in place | §7.3 |
+| R7 | After a password change interrupted between the bank A and bank B writes, boot recovery restores one password that still unlocks the disk | §6, §7.3, §7.5 |
+| R8 | When `chassis.get_sed_mgmt()` is `None`, `config sed change-password` and `config sed reset-password` report that SED management is not supported and do not change state | §6, §7.1 |
 
 ### 3.2 CLI (as used in automation)
 
@@ -101,18 +103,17 @@ SED password reset process completed successfully
 
 **Vendor subclass must implement:** `get_default_sed_pass_cmd()` — a DUT-side command that prints the default password. The NVIDIA implementation unseals TPM handle `0x81010003`. Vendors that need TPM authorization also override `get_tpm_auth_pass()` and pass it to the TPM helpers.
 
-**Test selection:** Module-scoped fixture `vendor_sed_class` returns an instance of the vendor class for the DUT or skips if no implementation is registered for that device.
+**Test selection:** Module-scoped fixture `vendor_sed_class` returns an instance of the vendor class for the DUT or skips if no implementation is registered for that device. `test_sed_not_supported_on_platform` does not use that fixture; it runs when `chassis.get_sed_mgmt()` is `None`.
 
 ### 4.2 Topology and marks
 
 - `pytest.mark.topology('any')`
-- `pytest.mark.disable_loganalyzer` only on `test_reboot_recovery_password`. `test_password_length_negative` keeps the log analyzer and ignores the expected length error.
+- `pytest.mark.disable_loganalyzer` only on `test_reboot_recovery_password` and `test_reboot_recovery_interrupted_change`. `test_password_length_negative` keeps the log analyzer and ignores the expected length error.
 
 ### 4.3 Out of scope
 
-- Platforms without SED management (`chassis.get_sed_mgmt()` is `None`), where the CLI prints `Error: SED management not supported on this platform`
-- A password change interrupted between the bank A and bank B writes
 - A missing or malformed `/etc/sonic/sed_config.conf`
+- Injecting a fault into the live `sed_pw_change.sh` process. The interrupted-change test reproduces the TPM/disk split that script would leave (bank A written, bank B not, disk old or new) instead of killing the platform script mid-write.
 
 ## 5. Test cases
 
@@ -128,6 +129,8 @@ SED password reset process completed successfully
 | 5.3 | `test_password_length_negative` | R6 |
 | 5.4 | `test_reboot_recovery_password` | R4, R5 |
 | 5.5 | `test_recovery_service_configured` | R5 |
+| 5.6 | `test_reboot_recovery_interrupted_change[old/new]` | R7, R5 |
+| 5.7 | `test_sed_not_supported_on_platform` | R8 |
 
 ### 5.1 `test_change_sed_password`
 
@@ -166,4 +169,23 @@ SED password reset process completed successfully
 - **Setup:** None.
 - **Procedure:** Read the unit state and the TPM handles.
 - **Expected:** `sed-pw-tpm-recovery.service` is enabled, and the banks in `/etc/sonic/sed_config.conf` are defined TPM handles.
+- **Teardown:** None.
+
+### 5.6 `test_reboot_recovery_interrupted_change`
+
+- **Setup:** Set a starting (old) password with `change_sed_pass_via_cli` and `verify_pass_saved`.
+- **Procedure:** Write the new password to bank A only (`set_sed_pass_in_tpm_bank`). That is the state after `sed_pw_change.sh` has stored bank A and has not yet stored bank B.
+  - `disk_holds=old`: leave the disk on the old password (killed after the first TPM write).
+  - `disk_holds=new`: set the disk to the new password with `sedutil-cli --setadmin1pwd` (killed after the disk write). Bank B still holds the old password.
+  - Cold reboot with `safe_reboot=True`.
+- **Expected:** `sed-pw-tpm-recovery.service` ran in this boot with `Result=success`.
+  - `disk_holds=old`: it logged `Stored PW from Bank 2 to Bank 1 succeed`. Both banks hold the old password, and it unlocks the disk.
+  - `disk_holds=new`: it logged `Stored PW from Bank 1 to Bank 2 succeed`. Both banks hold the new password, and it unlocks the disk.
+- **Teardown:** If the test fails before the reboot, both banks are restored to the password that still unlocks the disk. Module teardown resets to default.
+
+### 5.7 `test_sed_not_supported_on_platform`
+
+- **Setup:** Skip when `chassis.get_sed_mgmt()` is not `None`, or when `config sed` is not on the image.
+- **Procedure:** Snapshot `/etc/sonic/sed_config.conf` and `tpm2_getcap handles-persistent`. Run `sudo config sed change-password` and `sudo config sed reset-password` (no password prompt: the CLI returns before prompting when `get_sed_mgmt()` is `None`).
+- **Expected:** Each command prints `Error: SED management not supported on this platform` and does not print `completed successfully`. The snapshot is unchanged.
 - **Teardown:** None.
