@@ -520,7 +520,8 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % i
             for i in range(49, 53):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % (49 + (i - 49) * 4)
-        elif hwsku in ["Cisco-8101-O32", "Cisco-8111-C32", "Cisco-8111-O32", "Cisco-8201-32FH-O"]:
+        elif hwsku in ["Cisco-8101-O32", "Cisco-8111-C32", "Cisco-8111-O32", "Cisco-8201-32FH-O",
+                       "Cisco-8101-32FH-O", "Cisco-8101-32FH-O-C01", "Cisco-8101O2-O32"]:
             for i in range(0, 32):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % (i * 8)
         elif hwsku in ["Cisco-8111-O64"]:
@@ -551,7 +552,7 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
                        "Cisco-8122-64x800G", "Cisco-8133-M64-S2"]:
             for i in range(0, 64):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % (i * 8)
-        elif hwsku in ["Cisco-8122-O128", "Cisco-8122-O128S2", "Cisco-N9164E-NS4-O"]:
+        elif hwsku in ["Cisco-8122-O128", "Cisco-8122-O128S2", "Cisco-N9164E-NS4-O", "Cisco-8122X-O128S2"]:
             for i in range(0, 64):
                 port_alias_to_name_map["etp%da" % i] = "Ethernet%d" % (i * 4 * 2)
                 port_alias_to_name_map["etp%db" % i] = "Ethernet%d" % ((i * 4 * 2) + 4)
