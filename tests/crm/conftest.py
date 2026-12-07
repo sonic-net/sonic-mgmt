@@ -26,7 +26,7 @@ def pytest_runtest_teardown(item, nextitem):
     """
     failures = []
     crm_threshold_name = RESTORE_CMDS.get("crm_threshold_name")
-    restore_cmd = "sonic-db-cli CONFIG_DB hmset 'CRM|Config' \
+    restore_cmd = "{db_cli} CONFIG_DB hmset 'CRM|Config' \
     {threshold_name}_high_threshold {high} \
     {threshold_name}_low_threshold {low} \
     {threshold_name}_threshold_type percentage"
@@ -46,11 +46,15 @@ def pytest_runtest_teardown(item, nextitem):
         # Restore CRM thresholds on the correct DUT
         if crm_threshold_name:
             crm_thresholds = item.funcargs["crm_thresholds"]
-            cmd = restore_cmd.format(threshold_name=crm_threshold_name, high=crm_thresholds[crm_threshold_name]["high"],
-                                     low=crm_thresholds[crm_threshold_name]["low"])
-            logger.info("Restore CRM thresholds on {}. Execute: {}".format(hostname, cmd))
-            # Restore default CRM thresholds
-            dut.command(cmd)
+            # 'crm config thresholds' updates the CONFIG_DB of every ASIC namespace on multi-ASIC DUTs
+            db_clis = [asic.sonic_db_cli for asic in dut.frontend_asics] if dut.is_multi_asic else ["sonic-db-cli"]
+            for db_cli in db_clis:
+                cmd = restore_cmd.format(db_cli=db_cli, threshold_name=crm_threshold_name,
+                                         high=crm_thresholds[crm_threshold_name]["high"],
+                                         low=crm_thresholds[crm_threshold_name]["low"])
+                logger.info("Restore CRM thresholds on {}. Execute: {}".format(hostname, cmd))
+                # Restore default CRM thresholds
+                dut.command(cmd)
 
         logger.info("Execute test cleanup: dut {} {}".format(hostname, json.dumps(RESTORE_CMDS, indent=4)))
         # Restore DUT after specific test steps
@@ -82,9 +86,13 @@ def pytest_runtest_teardown(item, nextitem):
 
 
 @pytest.fixture(scope="module", autouse=True)
-def crm_thresholds(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
+def crm_thresholds(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_frontend_asic_index):
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-    cmd = "sonic-db-cli CONFIG_DB hget \"CRM|Config\" {threshold_name}_{type}_threshold"
+    db_cli = "sonic-db-cli"
+    if duthost.is_multi_asic:
+        # The host CONFIG_DB is not used by CRM on multi-ASIC DUTs, read the thresholds of the tested ASIC
+        db_cli = duthost.asic_instance(enum_frontend_asic_index).sonic_db_cli
+    cmd = db_cli + " CONFIG_DB hget \"CRM|Config\" {threshold_name}_{type}_threshold"
     crm_res_list = ["ipv4_route", "ipv6_route", "ipv4_nexthop", "ipv6_nexthop", "ipv4_neighbor", "ipv6_neighbor",
                     "nexthop_group_member", "nexthop_group", "acl_counter", "acl_entry", "fdb_entry"]
     res = {}
@@ -268,7 +276,11 @@ def shutdown_unnecessary_intf(
             del_dump_route_with_same_prefix_as_vlan_interface_cmd = configure_a_route_with_same_prefix_as_vlan_for_mlnx(
                 duthost, asichost, tbinfo, crm_interface, ip_ver)
         logger.info("Shutdown interfaces: {}".format(intfs_connect_with_ptf))
-        duthost.shutdown_multiple(intfs_connect_with_ptf)
+        if duthost.is_multi_asic:
+            # 'config interface' needs the ASIC namespace on multi-ASIC DUTs
+            asichost.shutdown_interface(",".join(intfs_connect_with_ptf))
+        else:
+            duthost.shutdown_multiple(intfs_connect_with_ptf)
         assert wait_until(300, 20, 0, check_interface_status, duthost, intfs_connect_with_ptf, 'down'), \
             "All interfaces should be down!"
 
@@ -280,7 +292,10 @@ def shutdown_unnecessary_intf(
 
     if intfs_connect_with_ptf:
         logger.info("Startup interfaces: {}".format(intfs_connect_with_ptf))
-        duthost.no_shutdown_multiple(intfs_connect_with_ptf)
+        if duthost.is_multi_asic:
+            asichost.startup_interface(",".join(intfs_connect_with_ptf))
+        else:
+            duthost.no_shutdown_multiple(intfs_connect_with_ptf)
         assert wait_until(300, 20, 0, check_interface_status, duthost, intfs_connect_with_ptf), \
             "All interfaces should be up!"
         if is_mellanox_device(duthost) and del_dump_route_with_same_prefix_as_vlan_interface_cmd:
@@ -322,10 +337,11 @@ def cleanup_ptf_interface(duthosts, ip_ver, enum_rand_one_per_hwsku_frontend_hos
 
 
 @pytest.fixture(scope="module", autouse=True)
-def crm_resources(duthosts, enum_rand_one_per_hwsku_frontend_hostname, set_polling_interval):
+def crm_resources(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_frontend_asic_index,
+                  set_polling_interval):
     """
     Parse the CRM resource table from the 'crm show resources all' command output,
-    retrying if CRM counters are not ready.
+    retrying if CRM counters are not ready. On multi-ASIC DUTs the table of the tested ASIC is parsed.
     Returns a dictionary of the form:
     {
         "ipv4_route": {"used": 6475, "available": 140981},
@@ -333,6 +349,8 @@ def crm_resources(duthosts, enum_rand_one_per_hwsku_frontend_hostname, set_polli
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     resources = {}
+    # On multi-ASIC DUTs every table is preceded by an 'ASIC<index>' line
+    asic_str = "ASIC{}".format(enum_frontend_asic_index) if duthost.is_multi_asic else None
 
     def get_crm_resources(resources_dict):
         cmd_output = duthost.shell("crm show resources all")["stdout"]
@@ -341,8 +359,12 @@ def crm_resources(duthosts, enum_rand_one_per_hwsku_frontend_hostname, set_polli
 
         lines = cmd_output.splitlines()
         started = False
+        asic_matched = asic_str is None
 
         for line in lines:
+            if not asic_matched:
+                asic_matched = line.strip() == asic_str
+                continue
             # Detect the start of the first resource table
             if re.search(r"^Resource Name\s+Used Count\s+Available Count", line):
                 started = True
