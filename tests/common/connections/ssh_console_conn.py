@@ -1,11 +1,19 @@
 import time
 import re
-from .base_console_conn import CONSOLE_SSH_DIGI_CONFIG, BaseConsoleConn, CONSOLE_SSH
+from .base_console_conn import (
+    CONSOLE_SSH_DIGI_CONFIG,
+    CONSOLE_SSH_RARITAN_CONFIG,
+    BaseConsoleConn,
+    CONSOLE_SSH,
+    CONSOLE_SSH_TO_PORT,
+    CONSOLE_SSH_CISCO_CONFIG,
+    CONSOLE_SSH_SONIC_CONFIG,
+)
 try:
     from netmiko.ssh_exception import NetMikoAuthenticationException
 except ImportError:
     from netmiko.exceptions import NetMikoAuthenticationException
-from paramiko.ssh_exception import SSHException
+from netmiko.exceptions import ReadException, ReadTimeout, WriteException
 
 
 # Bootloader / autoboot prompts seen on the serial console across SONiC platforms.
@@ -54,11 +62,14 @@ class ConsoleRebootStartedError(Exception):
 
 class SSHConsoleConn(BaseConsoleConn):
     def __init__(self, **kwargs):
+        self.menu_port = None
+
         # A threading.Event the reboot flow sets right before it reboots the DUT.
         # Popped here so it never reaches netmiko's BaseConnection. Once set,
         # every write to the DUT serial line is refused (see write_channel) so a
         # late login/wake-up CR cannot abort bootloader autoboot.
         self._cancel_event = kwargs.pop("cancel_event", None)
+
         if "console_username" not in kwargs \
                 or "console_password" not in kwargs:
             raise ValueError("Either console_username or console_password is not set")
@@ -73,10 +84,24 @@ class SSHConsoleConn(BaseConsoleConn):
         if self.console_type == CONSOLE_SSH:
             # Login requires port to be provided
             kwargs['username'] = kwargs['console_username'] + r':' + str(kwargs['console_port'])
-            self.menu_port = None
-        elif self.console_type.endswith("config"):
+        elif self.console_type == CONSOLE_SSH_TO_PORT:
+            # Login to the per-line SSH/TCP port
+            kwargs["username"] = kwargs["console_username"]
+            direct_ssh_port = kwargs.get("direct_ssh_port")
+            if not direct_ssh_port:
+                raise ValueError(
+                    "console_ssh_to_port requires direct_ssh_port to be set "
+                    "(console_host={})".format(kwargs.get("console_host"))
+                )
+            kwargs["port"] = direct_ssh_port
+        elif self.console_type in (
+            CONSOLE_SSH_DIGI_CONFIG,
+            CONSOLE_SSH_RARITAN_CONFIG,
+            CONSOLE_SSH_SONIC_CONFIG,
+            CONSOLE_SSH_CISCO_CONFIG,
+        ):
             # Login to config menu only requires username
-            kwargs['username'] = kwargs['console_username']
+            kwargs["username"] = kwargs["console_username"]
         else:
             # Login requires menu port
             kwargs['username'] = kwargs['console_username']
@@ -177,18 +202,29 @@ class SSHConsoleConn(BaseConsoleConn):
         # (e.g. the reboot collector) could detect a deferred boot-stage login if needed.
         self._bootloader_deferred = False
 
-        if re.search(
-            r"(Port is in use. Closing connection...|Cannot connect: line \[\d{2}\] is busy)",
-            session_init_msg,
-            flags=re.M
-        ):
-            console_port = self.username.split(':')[-1]
-            raise PortInUseException(f"Host closed connection, as console port '{console_port}' is currently occupied.")
-
         if self.console_type.endswith("config"):
             # We can skip stage 2 login for config menu connections
             self.session_preparation_finalise()
             return
+
+        # Raritan and similar console servers show a "You are now master for the port" banner before
+        # handing off to the DUT serial line. Send a newline to trigger the DUT login prompt, then wait
+        # for it — don't use a fixed sleep, because console servers can buffer large amounts of
+        # prior serial output and replay it at baud rate, which can take much longer than any
+        # reasonable fixed delay before the login prompt appears.
+        if self.console_type == CONSOLE_SSH_TO_PORT and re.search(
+            r"(You are now master for the port|Escape Sequence is:)", session_init_msg, flags=re.M
+        ):
+            self.logger.debug("Detected Raritan console server, sending newline to trigger login prompt")
+            self.write_channel(self.RETURN)
+            try:
+                response = self.read_until_pattern(
+                    pattern=r"(?:user:|username|login|user name)",
+                    read_timeout=60
+                )
+                self.logger.debug(f"Got login prompt after newline: {response[-200:]}")
+            except ReadTimeout as e:
+                self.logger.warning(f"No login prompt within 60s: {e}")
 
         if (self.menu_port):
             # For devices logining via menu port, 2 additional login are needed
@@ -276,9 +312,16 @@ class SSHConsoleConn(BaseConsoleConn):
         """
         Helper function to handle final stages of session preparation.
         """
-        # Digi config menu has a unique prompt terminator (----->)
-        if self.console_type == CONSOLE_SSH_DIGI_CONFIG:
+        # > as prompt terminator
+        if self.console_type in [CONSOLE_SSH_DIGI_CONFIG, CONSOLE_SSH_RARITAN_CONFIG]:
             self.set_base_prompt(">")
+        elif self.console_type == CONSOLE_SSH_CISCO_CONFIG:
+            # Cisco IOS lands at '>' after login but may already be at '#'
+            # (leftover privileged session). set_base_prompt() only supports
+            # a single fixed terminator, so detect either here; elevation to
+            # '#' happens later in duthost_clear_console_port() if needed.
+            prompt = self.find_prompt(pattern=r"(?:>|\#|\$)")
+            self.base_prompt = prompt[:-1] if len(prompt) > 1 else prompt
         else:
             self.set_base_prompt()
 
@@ -341,7 +384,8 @@ class SSHConsoleConn(BaseConsoleConn):
                     for _ in range(4):
                         time.sleep(0.5 * delay_factor)
                         output += self.read_channel()
-            except Exception as e:
+            except (OSError, EOFError, ReadException, WriteException) as e:
+                # Only a dropped channel ends the probe; a busy line or the reboot guard goes to the caller.
                 self.logger.warning(f"Error probing console state: {e}")
                 return False
             # Never send Ctrl-C / keys while the DUT is in a bootloader or boot
@@ -635,8 +679,3 @@ class SSHConsoleConn(BaseConsoleConn):
         # and any other login is prevented
         self.remote_conn.close()
         del self.remote_conn
-
-
-class PortInUseException(SSHException):
-    '''Exception to denote a console port is in use.'''
-    pass
