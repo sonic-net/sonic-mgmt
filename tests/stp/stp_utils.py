@@ -143,6 +143,39 @@ def get_port_admin_state(duthost, port):
                          module_ignore_errors=True).get("stdout", "").strip()
 
 
+# Reads the STP port state the switch was told for one port in one VLAN,
+# straight from ASIC_DB: VLAN -> its STP instance, port -> its bridge port,
+# then the STP_PORT object joining the two.
+_ASIC_STP_PORT_STATE_LUA = (
+    'local function find(pat, attr, val) '
+    'for _, k in ipairs(redis.call("KEYS", pat)) do '
+    'if redis.call("HGET", k, attr) == val then return k end end end '
+    'local function oid(k) return string.match(k, "(oid:0x%x+)$") end '
+    'local vlan = find("ASIC_STATE:SAI_OBJECT_TYPE_VLAN:*", "SAI_VLAN_ATTR_VLAN_ID", ARGV[2]) '
+    'if not vlan then return "" end '
+    'local stp = redis.call("HGET", vlan, "SAI_VLAN_ATTR_STP_INSTANCE") '
+    'local bp = find("ASIC_STATE:SAI_OBJECT_TYPE_BRIDGE_PORT:*", "SAI_BRIDGE_PORT_ATTR_PORT_ID", ARGV[1]) '
+    'if not stp or not bp then return "" end '
+    'for _, k in ipairs(redis.call("KEYS", "ASIC_STATE:SAI_OBJECT_TYPE_STP_PORT:*")) do '
+    'if redis.call("HGET", k, "SAI_STP_PORT_ATTR_STP") == stp and '
+    'redis.call("HGET", k, "SAI_STP_PORT_ATTR_BRIDGE_PORT") == oid(bp) then '
+    'return redis.call("HGET", k, "SAI_STP_PORT_ATTR_STATE") or "" end end '
+    'return ""'
+)
+
+
+def get_asic_stp_port_state(duthost, vlan_id, port):
+    """The state ASIC_DB holds for `port` in `vlan_id`'s STP instance, as
+    FORWARDING, LEARNING or BLOCKING, or "" when there is no such object."""
+    port_oid = duthost.shell("redis-cli -n 2 HGET COUNTERS_PORT_NAME_MAP {}".format(port),
+                             module_ignore_errors=True).get("stdout", "").strip()
+    if not port_oid:
+        return ""
+    out = duthost.shell("redis-cli -n 1 EVAL '{}' 0 {} {}".format(
+        _ASIC_STP_PORT_STATE_LUA, port_oid, vlan_id), module_ignore_errors=True)
+    return out.get("stdout", "").strip().replace("SAI_STP_PORT_STATE_", "")
+
+
 def fdb_has_mac_for_interface(duthost, interface, mac_prefix=""):
     res = duthost.command('fdbshow')
     for line in res['stdout_lines']:

@@ -18,6 +18,7 @@ back up.
 """
 import json
 import logging
+import time
 
 import pytest
 
@@ -59,6 +60,11 @@ PORT_PRIORITY = 64
 def _lag_oper(duthost, pc):
     return duthost.shell("redis-cli -n 0 hget 'LAG_TABLE:{}' oper_status".format(pc),
                          module_ignore_errors=True).get("stdout", "").strip()
+
+
+def _members_oper(duthost, members):
+    """Each member's oper status as PortsOrch reports it, from APPL_DB."""
+    return {m: stp_utils.get_port_oper_state(duthost, m).lower() for m in members}
 
 
 def _run(duthost, cmd):
@@ -169,6 +175,44 @@ def _lacpdus_sent(duthost, port):
                          .format(LACPDU_CAPTURE_SECONDS, port), module_ignore_errors=True)["stdout"].strip()
 
 
+# Allowed shortfall of the DUT's uptime against the time elapsed since setup.
+UPTIME_SLACK_SECONDS = 30
+UNREACHABLE_RETRY_SECONDS = 10
+
+
+def _read_uptime(duthost):
+    """Return the DUT's uptime in seconds, trying once more after a short
+    wait so a single SSH failure does not count as an unreachable DUT."""
+    try:
+        return duthost.get_uptime().total_seconds()
+    except Exception as err:   # noqa: BLE001
+        logger.warning("uptime read on %s failed (%s), retrying in %ss",
+                       duthost.hostname, err, UNREACHABLE_RETRY_SECONDS)
+        time.sleep(UNREACHABLE_RETRY_SECONDS)
+        return duthost.get_uptime().total_seconds()
+
+
+def _fail_if_rebooted(duthost, lag):
+    """Fail at once if the DUT rebooted or is unreachable after the
+    PortChannel was set up: the reboot loads the saved config, which has
+    neither the PortChannel nor the STP settings. A reboot is kept in lag
+    so later cases fail without probing the DUT again."""
+    if lag.get("rebooted"):
+        pytest.fail(lag["rebooted"])
+    try:
+        uptime = _read_uptime(duthost)
+    except Exception as err:   # noqa: BLE001
+        pytest.fail("{} is unreachable, so {} cannot be used: {}".format(
+            duthost.hostname, lag["pc"], str(err).splitlines()[0][:160] if str(err) else type(err).__name__))
+    expected = lag["uptime"] + (time.monotonic() - lag["checked_at"])
+    if uptime >= expected - UPTIME_SLACK_SECONDS:
+        return
+    cause = duthost.shell("show reboot-cause", module_ignore_errors=True).get("stdout", "").strip()
+    lag["rebooted"] = "{} rebooted {:.0f}s ago, after {} was set up, so it is gone; reboot cause: {}".format(
+        duthost.hostname, uptime, lag["pc"], cause or "unknown")
+    pytest.fail(lag["rebooted"])
+
+
 def _stp_keys_for(duthost, pc):
     keys = []
     for pattern in ("STP_PORT|{}", "STP_VLAN_PORT|*|{}", "STP_MST_PORT|*|{}"):
@@ -247,7 +291,8 @@ class _PortChannelStp(StpTestBase):
             scope = self.scope(d)
             pytest_assert(self.wait_enrolled(duthost, scope, pc),
                           "{} did not join the spanning tree".format(pc))
-            yield {"pc": pc, "members": list(members), "ptf_ports": list(ptf_ports)}
+            yield {"pc": pc, "members": list(members), "ptf_ports": list(ptf_ports),
+                   "uptime": _read_uptime(duthost), "checked_at": time.monotonic()}
         finally:
             _run(duthost, "config vlan member del {} {}".format(vlan_id, pc))
             for member in members:
@@ -268,6 +313,7 @@ class _PortChannelStp(StpTestBase):
         """Every case starts with the lone DUT as root and the PortChannel up
         with all of its members."""
         duthost = duthosts[rand_one_dut_hostname]
+        _fail_if_rebooted(duthost, lag)
         scope = self.scope(setup_stp_test_data)
         for member in lag["members"]:
             _run(duthost, "config interface startup {}".format(member))
@@ -374,28 +420,37 @@ class _PortChannelStp(StpTestBase):
         scope, pc = self.scope(d), lag["pc"]
         ptf_1 = d["dut_ports"]["ptf_port_1"]
 
+        # The err-disable admin-downs the members through SAI only. On VS the
+        # members' kernel netdevs keep their carrier, so teamd keeps the LAG up
+        # and stpd never sees it go down; PortsOrch's member oper status is
+        # the signal both platforms share.
         def _tripped():
             state = stp_utils.get_port_data(duthost, self.STP_MODE, scope, pc).get("port_state", "")
-            return state in ("BPDU-DIS", "DISCARDING", "BLOCKING") or _lag_oper(duthost, pc) == "down"
+            return (state in ("BPDU-DIS", "DISCARDING", "BLOCKING") or _lag_oper(duthost, pc) == "down"
+                    or set(_members_oper(duthost, lag["members"]).values()) == {"down"})
 
         try:
             _run(duthost, "config spanning-tree interface bpdu-guard enable {} --shutdown".format(pc))
             self.run_bpdu(ptfhost, duthost, "config", self.superior_params(d, [ptf_1]),
                           "/tmp/stp_pc_bpdu_guard.log")
             pytest_assert(wait_until(30, 2, 0, _tripped),
-                          "{} did not trip on a BPDU; state={!r}, oper={!r}".format(
+                          "{} did not trip on a BPDU; state={!r}, oper={!r}, members={}".format(
                               pc, stp_utils.get_port_data(duthost, self.STP_MODE, scope, pc).get("port_state"),
-                              _lag_oper(duthost, pc)))
+                              _lag_oper(duthost, pc), _members_oper(duthost, lag["members"])))
 
             _run(duthost, "config spanning-tree interface bpdu-guard disable {}".format(pc))
             _run(duthost, "config interface shutdown {}".format(pc))
             _run(duthost, "config interface startup {}".format(pc))
-            pytest_assert(wait_until(60, 2, 0, lambda: _lag_oper(duthost, pc) == "up"),
-                          "{} did not come back up after the guard was disabled".format(pc))
+            pytest_assert(wait_until(60, 2, 0, lambda: _lag_oper(duthost, pc) == "up"
+                                     and set(_members_oper(duthost, lag["members"]).values()) == {"up"}),
+                          "{} did not come back up after the guard was disabled; members={}".format(
+                              pc, _members_oper(duthost, lag["members"])))
             self.run_bpdu(ptfhost, duthost, "config", self.superior_params(d, [ptf_1]),
                           "/tmp/stp_pc_bpdu_guard_off.log")
-            pytest_assert(not wait_until(6, 2, 0, lambda: _lag_oper(duthost, pc) == "down"),
-                          "{} went down with the guard disabled".format(pc))
+            pytest_assert(not wait_until(6, 2, 0, lambda: _lag_oper(duthost, pc) == "down"
+                                         or "down" in _members_oper(duthost, lag["members"]).values()),
+                          "{} went down with the guard disabled; members={}".format(
+                              pc, _members_oper(duthost, lag["members"])))
         finally:
             _run(duthost, "config spanning-tree interface bpdu-guard disable {}".format(pc))
             _run(duthost, "config interface startup {}".format(pc))

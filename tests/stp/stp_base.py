@@ -13,6 +13,8 @@ import json
 import logging
 import shlex
 import threading
+import time
+import uuid
 
 import pytest
 
@@ -326,6 +328,52 @@ def set_timers(duthost, mode, scope, hello=None, max_age=None, fwd_delay=None):
          "config spanning-tree forward_delay {v}", fwd_delay)
 
 
+# ---- root port ----
+# A bridge-row read takes well under a second. One slower than this is the
+# management session to the DUT stalling, not the switch.
+SLOW_READ = 30
+
+
+def wait_root_port(duthost, mode, scope, expected, timeout=60, interval=2):
+    """Wait for the elected root port of `scope` to settle on `expected`.
+
+    Losing self-root and electing the new root port are not atomic, so this
+    polls rather than reading once. Time a single read spends past SLOW_READ
+    is added back to the window, at most one more `timeout` in total, so one
+    stalled ssh read cannot use the whole window up without the row being read
+    again. If the row still cannot be read when the window ends, fail naming
+    the unreadable DUT rather than an election fault. Reads the row directly:
+    get_root_port() asserts when the row is still empty.
+    """
+    start = time.time()
+    deadline = start + timeout
+    credit = 0.0
+    seen, error = None, None
+    while True:
+        began = time.time()
+        try:
+            seen, error = stp_utils.get_bridge_data(duthost, mode, scope).get("root_port"), None
+        except Exception as e:
+            error = e
+        took = time.time() - began
+        if error is None and seen == expected:
+            return True
+        if took > SLOW_READ and credit < timeout:
+            given = min(took - SLOW_READ, timeout - credit)
+            credit += given
+            deadline += given
+            logger.warning("reading the root port of %s took %.0f s; the wait now ends %.0f s after it began",
+                           scope, took, deadline - start)
+        if time.time() >= deadline:
+            break
+        time.sleep(min(interval, deadline - time.time()))
+    if error is not None:
+        pytest.fail("could not read the root port of {} from {} within {:.0f} s: {}".format(
+            scope, duthost.hostname, time.time() - start, error))
+    logger.warning("root port of %s is %r, not %s, after %.0f s", scope, seen, expected, time.time() - start)
+    return False
+
+
 # ---- PTF ----
 def run_bpdu(ptfhost, duthost, mode, scenario, params, log_file):
     """Invoke the mode's PTF BPDU test with `scenario`/`params`. Fills in the
@@ -409,21 +457,7 @@ class StpTestBase:
         return wait_until(timeout, 2, 0, lambda: self.is_self_root(duthost, scope))
 
     def wait_root_port(self, duthost, scope, expected, timeout=60):
-        """Wait for the elected root port to settle on `expected`.
-
-        Losing self-root and electing the new root port are not atomic:
-        `is_self_root` goes false the instant `root_port` stops reading "Root",
-        but the final port may not be recorded yet. A one-shot read straight
-        after `wait_until(... not is_self_root ...)` races that window and fails
-        intermittently with "root port is not <X>".
-
-        Reads the bridge row directly rather than via `get_root_port()`, whose
-        internal assert would fire inside the poll before the row is populated.
-        """
-        return wait_until(
-            timeout, 2, 0,
-            lambda: stp_utils.get_bridge_data(
-                duthost, self.STP_MODE, scope).get("root_port") == expected)
+        return wait_root_port(duthost, self.STP_MODE, scope, expected, timeout)
 
     # --- config / enrolment-test helpers (shared by test_*_config.py) --------
     # `scope` is CIST instance 0 for MST and the VLAN id for PVST.
@@ -521,11 +555,18 @@ class StpTestBase:
         alternating between them leaves each port silent for a whole PTF run,
         longer than the daemon holds a neighbour's information, so the roles
         flap and age out instead of settling.
+
+        On exit a stop file on the PTF host ends the running send within one
+        interval, so the block does not wait out the rest of the stream.
         """
         stop = [False]
+        stop_file = "/tmp/stp_bpdu_stream_{}.stop".format(uuid.uuid4().hex)
+        control = self._new_ptfhost()
+        control.shell("rm -f {}".format(stop_file), module_ignore_errors=True)
 
         def _loop(host, params, log_file):
-            merged = dict(params, send_count=self.STREAM_COUNT, send_interval=self.STREAM_INTERVAL)
+            merged = dict(params, send_count=self.STREAM_COUNT, send_interval=self.STREAM_INTERVAL,
+                          stop_file=stop_file)
             while not stop[0]:
                 try:
                     self.run_bpdu(host, duthost, scenario, merged, log_file)
@@ -540,38 +581,21 @@ class StpTestBase:
             yield
         finally:
             stop[0] = True
+            control.shell("touch {}".format(stop_file), module_ignore_errors=True)
             for t in threads:
                 t.join(timeout=self.STREAM_COUNT * self.STREAM_INTERVAL + 30)
                 if t.is_alive():
                     logger.warning("BPDU stream still alive after its send window; "
                                    "its last frames may leak into the next test")
+            control.shell("rm -f {}".format(stop_file), module_ignore_errors=True)
 
     @contextlib.contextmanager
     def periodic_superior_sender(self, ptfhost, duthost, params, log_file, scenario="config"):
-        """Background thread that repeatedly injects a superior BPDU (scenario
-        `config`) until the `with` block exits — mirrors the PVST tests' periodic
-        sender so the DUT keeps yielding root while assertions run."""
-        stop = [False]
-        host = self._new_ptfhost()
+        """Keep a superior neighbour talking at hello cadence until the `with`
+        block exits, so the DUT keeps yielding root while assertions run.
 
-        def _loop():
-            while not stop[0]:
-                try:
-                    self.run_bpdu(host, duthost, scenario, params, log_file)
-                except Exception as e:   # noqa: BLE001 — a dropped send must not kill the test
-                    logger.warning("periodic superior BPDU send failed: %s", e)
-
-        thread = threading.Thread(target=_loop, daemon=True)
-        thread.start()
-        try:
+        One BPDU per PTF run is not enough: on a slow test server the runs come
+        5 to 6 s apart, and MSTP drops received information after 3 hellos (6 s),
+        so the DUT reclaims root between sends."""
+        with self.bpdu_streams(ptfhost, duthost, [(params, log_file)], scenario=scenario):
             yield
-        finally:
-            stop[0] = True
-            # Each loop iteration is a blocking PTF invocation that can run for
-            # tens of seconds; a short join lets the thread outlive its test and
-            # keep injecting into the next one, which shows up as order-dependent
-            # failures. Wait the send out.
-            thread.join(timeout=60)
-            if thread.is_alive():
-                logger.warning("periodic superior sender still alive after 60s; "
-                               "its last send may leak into the next test")

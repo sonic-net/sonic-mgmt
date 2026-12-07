@@ -44,6 +44,12 @@ DUMMY_MAC_PREFIX = "00:11:22:33:55"
 # point took the slow one.
 FAST_TRANSITION_LIMIT = 10
 SLOW_TRANSITION_LIMIT = 60
+# How long a link may take to come up after `config interface startup`, and
+# how long it must then stay up before a BPDU is sent to it.
+LINK_UP_LIMIT = 60
+LINK_STEADY_HOLD = 5
+# A link that drops while a BPDU is in flight re-arms portfast; try again.
+PORTFAST_BPDU_ATTEMPTS = 3
 
 
 def _config_port_field(duthost, port, field):
@@ -81,6 +87,25 @@ class TestPvst(StpTestBase):
         params = {"vlan_id": data["vlan"]["id"], "send_port": list(send_ptf_ports)}
         params.update(overrides)
         return params
+
+    @staticmethod
+    def wait_asic_state(duthost, vlan_id, port, state, timeout=30):
+        """Wait for ASIC_DB to hold `state` for `port`, and log how many checks
+        it took, since one check is itself two round trips to the switch."""
+        checks = []
+
+        def _held():
+            checks.append(stp_utils.get_asic_stp_port_state(duthost, vlan_id, port))
+            return checks[-1] == state
+
+        ok = wait_until(timeout, 0.5, 0, _held)
+        pytest_assert(ok, "the daemon reports {} {} but ASIC_DB still holds {!r} after {} s".format(
+            port, state, checks[-1] if checks else "", timeout))
+        if len(checks) == 1:
+            logger.info("ASIC_DB already held %s %s at the first check", port, state)
+        else:
+            logger.info("ASIC_DB held %s %s after %d checks (earlier: %s)",
+                        port, state, len(checks), ", ".join(c or "none" for c in checks[:-1]))
 
     @staticmethod
     def _bridge_cfg(duthost, vlan_id):
@@ -167,6 +192,11 @@ class TestPvst(StpTestBase):
                           "root port is not {}".format(dut_port_1))
             self.verify_stp_state(duthost, vlan_id, [dut_port_1], "FORWARDING")
             self.verify_stp_state(duthost, vlan_id, [dut_port_2], self.BLOCK_STATE)
+            # The daemon's table moves before the switch does. Probe only once
+            # the switch has been told, so a frame on the blocked port is a
+            # forwarding fault and not the gap between the two.
+            self.wait_asic_state(duthost, vlan_id, dut_port_1, "FORWARDING")
+            self.wait_asic_state(duthost, vlan_id, dut_port_2, "BLOCKING")
 
             # Frame from the forwarding port -> its source MAC is learned on it.
             self.run_bpdu(
@@ -562,14 +592,57 @@ class TestPvst(StpTestBase):
 
     # ------------------------------------------------ portfast / uplink fast
     def _bounce_link(self, duthost, vlan_id, port):
-        """Shut the port, wait for the daemon to see it down, bring it back and
-        return the moment it came back, for timing the transition."""
+        """Shut the port, wait for the daemon to see it down and bring it back."""
         duthost.shell("config interface shutdown {}".format(port))
         pytest_assert(
             wait_until(30, 1, 0, lambda: self.get_port_state(duthost, vlan_id, port) == "DISABLED"),
             "{} did not read DISABLED after shutdown".format(port))
         duthost.shell("config interface startup {}".format(port))
-        return time.time()
+
+    def _seconds_to_forwarding_after_link_up(self, duthost, vlan_id, port, limit):
+        """Seconds from the moment the daemon sees the link up until `port`
+        reads FORWARDING, or None if it takes longer than `limit`.
+
+        The clock starts when the port leaves DISABLED, not at the startup
+        command, because link negotiation is not spanning tree. A link that
+        drops again restarts the clock from its next up. Once the link is up
+        the loop runs until FORWARDING or `limit`, past the overall deadline.
+        """
+        deadline = time.time() + LINK_UP_LIMIT + limit
+        since, flaps = None, 0
+        while since is not None or time.time() < deadline:
+            state = self.get_port_state(duthost, vlan_id, port)
+            now = time.time()
+            if state == "DISABLED":
+                if since is not None:
+                    flaps += 1
+                    logger.warning("%s went down again %.1f s after link up", port, now - since)
+                since = None
+            elif since is None:
+                since = now
+            if since is not None and state == "FORWARDING":
+                return now - since
+            if since is not None and now - since > limit:
+                return None
+            time.sleep(0.5)
+        pytest_assert(since is not None,
+                      "{} did not stay up after startup ({} flaps in {} s); the link, not spanning "
+                      "tree, failed".format(port, flaps, LINK_UP_LIMIT + limit))
+        return None
+
+    def _wait_link_steady(self, duthost, vlan_id, port, hold=LINK_STEADY_HOLD):
+        """Wait until `port` has read FORWARDING for `hold` seconds in a row."""
+        steady = {"since": None}
+
+        def _steady():
+            if self.get_port_state(duthost, vlan_id, port) != "FORWARDING":
+                steady["since"] = None
+                return False
+            steady["since"] = steady["since"] or time.time()
+            return time.time() - steady["since"] >= hold
+
+        pytest_assert(wait_until(LINK_UP_LIMIT + SLOW_TRANSITION_LIMIT, 1, 0, _steady),
+                      "{} never held FORWARDING for {} s".format(port, hold))
 
     def _seconds_to_state(self, duthost, vlan_id, port, state, timeout, since):
         """Seconds from `since` until `port` reads `state`, or None."""
@@ -597,9 +670,9 @@ class TestPvst(StpTestBase):
             pytest_assert(wait_until(30, 2, 0, lambda: _port_fast_flag(duthost, dut_port_2) == "yes"),
                           "the daemon did not report portfast on {}".format(dut_port_2))
 
-            since = self._bounce_link(duthost, vlan_id, dut_port_2)
-            took = self._seconds_to_state(duthost, vlan_id, dut_port_2, "FORWARDING",
-                                          FAST_TRANSITION_LIMIT, since)
+            self._bounce_link(duthost, vlan_id, dut_port_2)
+            took = self._seconds_to_forwarding_after_link_up(duthost, vlan_id, dut_port_2,
+                                                             FAST_TRANSITION_LIMIT)
             pytest_assert(took is not None,
                           "portfast port {} was not FORWARDING {} s after link up (state {})".format(
                               dut_port_2, FAST_TRANSITION_LIMIT,
@@ -608,9 +681,30 @@ class TestPvst(StpTestBase):
 
             # A BPDU on a portfast port means a bridge is there, so portfast
             # comes off. A TCN leaves the DUT root, so nothing else moves.
-            self.run_bpdu(ptfhost, duthost, "tcn", {"vlan_id": vlan_id, "send_port": [ptf_port_2]},
-                          "/tmp/pvst_portfast_tcn.log")
-            pytest_assert(wait_until(30, 2, 0, lambda: _port_fast_flag(duthost, dut_port_2) == "no"),
+            # A link that drops meanwhile loses the BPDU and re-arms portfast,
+            # which says nothing about the BPDU, so that attempt is repeated.
+            dropped = {"seen": False}
+            for attempt in range(1, PORTFAST_BPDU_ATTEMPTS + 1):
+                self._wait_link_steady(duthost, vlan_id, dut_port_2)
+                dropped["seen"] = False
+
+                def _cleared():
+                    if self.get_port_state(duthost, vlan_id, dut_port_2) == "DISABLED":
+                        dropped["seen"] = True
+                        return True
+                    return _port_fast_flag(duthost, dut_port_2) == "no"
+
+                self.run_bpdu(ptfhost, duthost, "tcn", {"vlan_id": vlan_id, "send_port": [ptf_port_2]},
+                              "/tmp/pvst_portfast_tcn.log")
+                wait_until(30, 1, 0, _cleared)
+                if not dropped["seen"]:
+                    break
+                logger.warning("%s went down while the BPDU was in flight (attempt %d of %d)",
+                               dut_port_2, attempt, PORTFAST_BPDU_ATTEMPTS)
+            pytest_assert(not dropped["seen"],
+                          "{} went down during each of {} BPDU attempts; the link, not spanning "
+                          "tree, failed".format(dut_port_2, PORTFAST_BPDU_ATTEMPTS))
+            pytest_assert(_port_fast_flag(duthost, dut_port_2) == "no",
                           "portfast stayed on {} after it received a BPDU".format(dut_port_2))
 
             # Configured portfast is re-armed by a link down.
@@ -625,17 +719,15 @@ class TestPvst(StpTestBase):
             duthost.shell("config spanning-tree interface portfast disable {}".format(dut_port_2))
             pytest_assert(wait_until(30, 2, 0, lambda: _port_fast_flag(duthost, dut_port_2) == "no"),
                           "the daemon still reports portfast on {} after it was disabled".format(dut_port_2))
-            since = self._bounce_link(duthost, vlan_id, dut_port_2)
-            took = self._seconds_to_state(duthost, vlan_id, dut_port_2, "FORWARDING",
-                                          FAST_TRANSITION_LIMIT, since)
-            pytest_assert(took is None,
-                          "{} reached FORWARDING in {} s with portfast disabled; the forward "
-                          "delay was not applied".format(dut_port_2, took))
-            took = self._seconds_to_state(duthost, vlan_id, dut_port_2, "FORWARDING",
-                                          SLOW_TRANSITION_LIMIT, since)
+            self._bounce_link(duthost, vlan_id, dut_port_2)
+            took = self._seconds_to_forwarding_after_link_up(duthost, vlan_id, dut_port_2,
+                                                             SLOW_TRANSITION_LIMIT)
             pytest_assert(took is not None,
                           "{} never reached FORWARDING after link up (state {})".format(
                               dut_port_2, self.get_port_state(duthost, vlan_id, dut_port_2)))
+            pytest_assert(took > FAST_TRANSITION_LIMIT,
+                          "{} reached FORWARDING in {:.1f} s with portfast disabled; the forward "
+                          "delay was not applied".format(dut_port_2, took))
             logger.info("no portfast: %s reached FORWARDING %.1f s after link up", dut_port_2, took)
         finally:
             duthost.shell("config interface startup {}".format(dut_port_2), module_ignore_errors=True)

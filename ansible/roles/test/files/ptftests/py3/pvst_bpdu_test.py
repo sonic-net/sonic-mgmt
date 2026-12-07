@@ -53,6 +53,7 @@ Usage:
 """
 
 import logging
+import os
 import time
 import struct
 import random   # noqa: F401
@@ -302,9 +303,13 @@ class PvstBpduTest(BaseTest):
 
         # One PTF run can stand in for a neighbour with a real hello cadence:
         # send_count frames send_interval seconds apart on every send port.
+        # The run ends early once stop_file exists on the PTF host.
         count = int(self.test_params.get('send_count', 1))
         interval = float(self.test_params.get('send_interval', 0))
+        stop_file = self.test_params.get('stop_file')
         for i in range(count):
+            if stop_file and os.path.exists(stop_file):
+                break
             for src_port in self.test_params['send_port']:
                 self.port_id = src_port
 
@@ -1169,13 +1174,13 @@ class PvstBpduTest(BaseTest):
         """
         self.dataplane.flush()
         return Ether(dst="ff:ff:ff:ff:ff:ff",
-                     src=f"00:11:22:33:55:{send_port}",
+                     src=f"00:11:22:33:55:{send_port & 0xff:02x}",
                      type=self.L2_PAYLOAD_LEN) / self._l2_payload(vlan_id)
 
     def verify_l2_expected_packet(self, vlan_id, send_port):
         return Ether(
             dst="ff:ff:ff:ff:ff:ff",
-            src=f"00:11:22:33:55:{send_port}",
+            src=f"00:11:22:33:55:{send_port & 0xff:02x}",
             type=self.L2_PAYLOAD_LEN
         ) / self._l2_payload(vlan_id)
 

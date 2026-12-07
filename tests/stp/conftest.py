@@ -72,6 +72,9 @@ def setup_stp_test_data(duthosts, rand_one_dut_hostname, tbinfo):
     _vlan_name, vlan_info = list(mg_facts["minigraph_vlans"].items())[0]
     vlan_members = sorted((p for p in vlan_info["members"] if "Ethernet" in p),
                           key=lambda x: int(x.replace("Ethernet", "")))
+    if len(vlan_members) < 2:
+        pytest.skip("STP tests need 2 Ethernet members on {}, topology {} has {}".format(
+            _vlan_name, tbinfo["topo"]["name"], vlan_members))
     dut_port_1, dut_port_2 = vlan_members[0], vlan_members[1]
 
     ptf_indices = mg_facts["minigraph_ptf_indices"]

@@ -25,6 +25,7 @@ Params (via ptf_runner `-t`):
   expected_*       expected values for the validate_* scenarios
 """
 import json
+import os
 import time
 
 from scapy.all import Dot3, LLC, Raw   # noqa: F401
@@ -151,10 +152,14 @@ class MstpBpduTest(StpBpduBase):
     def _send_repeatedly(self, pkt):
         """Send `pkt` on every send_port, `send_count` times `send_interval`
         seconds apart. One PTF run then behaves like a neighbour with a real
-        hello cadence, instead of a single frame that ages out between runs."""
+        hello cadence, instead of a single frame that ages out between runs.
+        The run ends early once `stop_file` exists on the PTF host."""
         count = int(self.param('send_count', 1))
         interval = float(self.param('send_interval', 0))
+        stop_file = self.param('stop_file')
         for i in range(count):
+            if stop_file and os.path.exists(stop_file):
+                break
             for port in self._send_ports():
                 self.send_bpdu(port, pkt)
             if interval and i < count - 1:
