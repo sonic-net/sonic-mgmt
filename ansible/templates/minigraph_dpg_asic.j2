@@ -8,6 +8,22 @@
 {% for asic,asic_config in asic_topo_config[slot_num|default('slot0')].items() %}
 {% set asic_index = asic.split('ASIC')[1]|int %}
 {% set asic_name = "ASIC" + asic_index|string %}
+{# ToR VLANs whose host ports live on this ASIC, as {vlan: [asic port names]} #}
+{% set asic_vlans = {} %}
+{% if (is_tor_dut | default(false) | bool) and vlan_configs is defined and (card_type is not defined or card_type != 'supervisor') %}
+{% for vlan, vlan_param in vlan_configs.items() %}
+{% set members = [] %}
+{% for alias in vlan_param['intfs'] %}
+{% set port_idx = port_alias.index(alias) %}
+{% if port_idx < front_panel_asic_ifs_asic_id | length and front_panel_asic_ifs_asic_id[port_idx] == asic_name %}
+{% set _ = members.append(front_panel_asic_ifnames[port_idx]) %}
+{% endif %}
+{% endfor %}
+{% if members %}
+{% set _ = asic_vlans.update({vlan: members}) %}
+{% endif %}
+{% endfor %}
+{% endif %}
     <DeviceDataPlaneInfo>
       <IPSecTunnels/>
       <LoopbackIPInterfaces xmlns:a="http://schemas.datacontract.org/2004/07/Microsoft.Search.Autopilot.Evolution">
@@ -137,6 +153,40 @@
           <VlanID>2</VlanID>
         </VlanInterface>
       </VlanInterfaces>
+{% elif asic_vlans %}
+      <VlanInterfaces>
+{% for vlan, members in asic_vlans.items() %}
+{% set vlan_param = vlan_configs[vlan] %}
+        <VlanInterface>
+          <Name>{{ vlan }}</Name>
+          <AttachTo>{{ members | join(';') }}</AttachTo>
+          <NoDhcpRelay>False</NoDhcpRelay>
+          <StaticDHCPRelay>0.0.0.0/0</StaticDHCPRelay>
+{% if 'type' in vlan_param %}
+{% if vlan_param['type']|lower == 'tagged' %}
+          <Type>Tagged</Type>
+{% else %}
+          <Type i:nil="true"/>
+{% endif %}
+{% endif %}
+          <DhcpRelays>{{ dhcp_servers | default([]) | join(';') }}</DhcpRelays>
+{% if dhcpv6_servers is defined %}
+          <Dhcpv6Relays>{{ dhcpv6_servers | join(';') }}</Dhcpv6Relays>
+{% endif %}
+          <VlanID>{{ vlan_param['id'] }}</VlanID>
+          <Tag>{{ vlan_param['tag'] }}</Tag>
+{% if 'prefix' in vlan_param %}
+          <Subnets>{{ vlan_param['prefix'] | ansible.utils.ipaddr('network') }}/{{ vlan_param['prefix'] | ansible.utils.ipaddr('prefix') }}</Subnets>
+{% endif %}
+{% if 'secondary_subnet' in vlan_param %}
+          <SecondarySubnets>{{ vlan_param['secondary_subnet'] | ansible.utils.ipaddr('network') }}/{{ vlan_param['secondary_subnet'] | ansible.utils.ipaddr('prefix') }}</SecondarySubnets>
+{% endif %}
+{% if 'mac' in vlan_param %}
+          <MacAddress>{{ vlan_param['mac'] }}</MacAddress>
+{% endif %}
+        </VlanInterface>
+{% endfor %}
+      </VlanInterfaces>
 {% else %}
       <VlanInterfaces/>
 {% endif %}
@@ -167,6 +217,17 @@
 {% endfor %}
 {% endif %}
 {% endif %}
+{% endfor %}
+{% for vlan in asic_vlans %}
+{% for key in ['prefix', 'secondary_subnet', 'prefix_v6'] %}
+{% if key in vlan_configs[vlan] %}
+        <IPInterface>
+          <Name i:nil="true"/>
+          <AttachTo>{{ vlan }}</AttachTo>
+          <Prefix>{{ vlan_configs[vlan][key] }}</Prefix>
+        </IPInterface>
+{% endif %}
+{% endfor %}
 {% endfor %}
 {% if switch_type is defined and switch_type == 'chassis-packet' %}
 {% for neigh_asic in  asic_config['neigh_asic'] %}
