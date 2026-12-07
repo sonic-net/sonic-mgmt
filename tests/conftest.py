@@ -57,7 +57,7 @@ from tests.common.helpers.dut_ports import encode_dut_port_name
 from tests.common.helpers.dut_utils import encode_dut_and_container_name
 from tests.common.helpers.parallel_utils import ParallelCoordinator, ParallelStatus, ParallelRunContext
 from tests.common.helpers.pfcwd_helper import TrafficPorts, select_test_ports, set_pfc_timers, \
-    is_pfcwd_hw_recovery_enabled
+    is_pfcwd_hw_recovery_enabled, is_multi_asic_isolated
 from tests.common import constants
 from tests.common.system_utils import docker
 from tests.common.testbed import TestbedInfo
@@ -4030,10 +4030,16 @@ def setup_pfc_test(
     """
     SUPPORTED_T1_TOPOS = {"t1-lag", "t1-64-lag", "t1-56-lag", "t1-28-lag", "t1-32-lag"}
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-    mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
+    # The ASICs of an isolated multi-ASIC DUT are not connected to each other: keep the test ports,
+    # their Rx ports and the VLAN on one ASIC, using that ASIC's minigraph and running config.
+    pfc_asic = random.choice(duthost.frontend_asics) if is_multi_asic_isolated(duthost) else None
+    facts_host = pfc_asic if pfc_asic else duthost
+    if pfc_asic:
+        logger.info("setup_pfc_test: isolated multi-ASIC DUT, using ports of {}".format(pfc_asic.namespace))
+    mg_facts = facts_host.get_extended_minigraph_facts(tbinfo)
     port_list = list(mg_facts['minigraph_ports'].keys())
     neighbors = conn_graph_facts['device_conn'].get(duthost.hostname, {})
-    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+    config_facts = facts_host.config_facts(host=duthost.hostname, source="running")['ansible_facts']
     dut_eth0_ip = duthost.mgmt_ip
     vlan_nw = None
 
@@ -4079,7 +4085,7 @@ def setup_pfc_test(
 
     topo = tbinfo["topo"]["name"]
     # build the port list for the test
-    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+    config_facts = facts_host.config_facts(host=duthost.hostname, source="running")['ansible_facts']
     if ip_version == "IPv4":
         ip_version_num = 4
     elif ip_version == "IPv6":
@@ -4141,8 +4147,14 @@ def setup_pfc_test(
 
     # set bulk counter chunk size
     logger.info("--- Setting bulk counter polling chunk size ---")
-    duthost.command('redis-cli -n 4 hset "FLEX_COUNTER_TABLE|PORT" BULK_CHUNK_SIZE 64'
-                    ' BULK_CHUNK_SIZE_PER_PREFIX "SAI_PORT_STAT_IF_OUT_QLEN:0;SAI_PORT_STAT_IF_IN_FEC:32"')
+    if pfc_asic:
+        # The ASIC's CONFIG_DB is only reachable through sonic-db-cli -n, not redis-cli in its netns
+        pfc_asic.run_sonic_db_cli_cmd(
+            'CONFIG_DB hset "FLEX_COUNTER_TABLE|PORT" BULK_CHUNK_SIZE 64'
+            ' BULK_CHUNK_SIZE_PER_PREFIX "SAI_PORT_STAT_IF_OUT_QLEN:0;SAI_PORT_STAT_IF_IN_FEC:32"')
+    else:
+        duthost.command('redis-cli -n 4 hset "FLEX_COUNTER_TABLE|PORT" BULK_CHUNK_SIZE 64'
+                        ' BULK_CHUNK_SIZE_PER_PREFIX "SAI_PORT_STAT_IF_OUT_QLEN:0;SAI_PORT_STAT_IF_IN_FEC:32"')
 
     logger.info("setup_info : {}".format(setup_info))
     yield setup_info

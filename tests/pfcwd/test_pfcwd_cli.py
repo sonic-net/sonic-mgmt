@@ -9,7 +9,7 @@ from tests.common.helpers.pfc_storm import PFCStorm
 from tests.common.helpers.pfcwd_helper import start_wd_on_ports, send_tx_egress, \
     shutdown_lag_members, restore_original_config
 from tests.common.helpers.pfcwd_helper import has_neighbor_device, is_pfcwd_hw_recovery_enabled, \
-    get_pfcwd_hw_timers
+    get_pfcwd_hw_timers, get_port_asic
 from tests.ptf_runner import ptf_runner
 from tests.common import constants
 from tests.common.dualtor.dual_tor_utils import is_tunnel_qos_remap_enabled, dualtor_ports  # noqa: F401
@@ -166,14 +166,17 @@ class SetupPfcwdFunc(object):
             vlan(dict) : DUT vlan info
         """
         if self.pfc_wd['port_type'] == "vlan":
+            # Neighbor table and swss container of the test port's ASIC
+            asic = get_port_asic(self.dut, self.pfc_wd['test_port'])
+            swss = asic.get_docker_name("swss")
             self.ptf.script("./scripts/remove_ip.sh")
             ptf_port = 'eth%s' % self.pfc_wd['test_port_id']
             if self.pfc_wd['test_port_vlan_id'] is not None:
                 ptf_port += (constants.VLAN_SUB_INTERFACE_SEPARATOR + self.pfc_wd['test_port_vlan_id'])
             self.ptf.command("ip neigh flush all")
             self.ptf.command("ip -6 neigh flush all")
-            self.dut.command("ip neigh flush all")
-            self.dut.command("ip -6 neigh flush all")
+            self.dut.command("{}ip neigh flush all".format(asic.ns_arg))
+            self.dut.command("{}ip -6 neigh flush all".format(asic.ns_arg))
             # Prevent ARP replies from PTF interfaces that don't own the target IP.
             # All vlan member ports share the same neighbor IP (e.g. 192.168.0.2).
             # Without arp_ignore=1, the PTF kernel responds to ARP on every interface
@@ -183,13 +186,13 @@ class SetupPfcwdFunc(object):
             if ip_version == "IPv4":
                 self.ptf.command("ifconfig {} {}".format(ptf_port, self.pfc_wd['test_neighbor_addr']))
                 self.ptf.command("ping {} -c 10".format(vlan['addr']))
-                self.dut.command("docker exec -i swss arping {} -c 5".format(self.pfc_wd['test_neighbor_addr']),
+                self.dut.command("docker exec -i {} arping {} -c 5".format(swss, self.pfc_wd['test_neighbor_addr']),
                                  module_ignore_errors=is_dualtor)  # noqa: E501
             else:
                 self.ptf.command("ip -6 addr add {}/{} dev {}".format(self.pfc_wd['test_neighbor_addr'],
                                                                       vlan['prefix'], ptf_port))
                 self.ptf.command("ping {} -6 -c 10".format(vlan['addr']))
-                self.dut.command("docker exec -i swss ping -6 -c 5 {}".format(self.pfc_wd['test_neighbor_addr']),
+                self.dut.command("docker exec -i {} ping -6 -c 5 {}".format(swss, self.pfc_wd['test_neighbor_addr']),
                                  module_ignore_errors=is_dualtor)
 
     def storm_setup(self, init=False, detect=True):

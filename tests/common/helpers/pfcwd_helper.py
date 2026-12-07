@@ -452,6 +452,32 @@ def fetch_vendor_specific_diagnosis_re(duthost):
     return VENDOR_SPEC_ADDITIONAL_INFO_RE.get(duthost.facts["asic_type"], "")
 
 
+def is_multi_asic_isolated(duthost):
+    """
+    Check if the DUT has multiple ASICs that are not connected to each other (isolated topologies).
+
+    Each ASIC of such a DUT is an independent router with its own ports, VLAN and neighbors: there is
+    no backend ASIC, no internal (backplane) port and no chassis fabric, so a packet can only leave on
+    a port of the ASIC it entered.
+    """
+    if not getattr(duthost, "is_multi_asic", False) or len(duthost.frontend_asics) < 2:
+        return False
+    if duthost.facts.get('switch_type') in ['voq', 'chassis-packet'] or duthost.get_backend_asic_ids():
+        return False
+    for asic in duthost.frontend_asics:
+        ports = asic.config_facts(source='running')['ansible_facts'].get('PORT', {})
+        if any(port_info.get('role') == 'Int' for port_info in ports.values()):
+            return False
+    return True
+
+
+def get_port_asic(duthost, port):
+    """ASIC instance a DUT port belongs to; the only ASIC instance on a single-ASIC DUT"""
+    if not getattr(duthost, "is_multi_asic", False):
+        return duthost.asic_instance()
+    return duthost.get_port_asic_instance(port)
+
+
 def _pfcwd_state_db_host(duthost, port=None):
     """Host to read the watchdog's STATE_DB from: on multi-ASIC, the port's ASIC or the first frontend ASIC"""
     if not getattr(duthost, "is_multi_asic", False):

@@ -253,6 +253,10 @@ def save_and_restore_pfcwd_config(duthosts, enum_rand_one_per_hwsku_frontend_hos
 
     # Get current PFCWD configuration from config_db.json
     cmd = "jq '.PFC_WD' /etc/sonic/config_db.json"
+    if duthost.is_multi_asic:
+        # PFC_WD is saved per ASIC namespace in config_db<N>.json
+        cmd = "jq -s 'map(.PFC_WD // {{}}) | add' {}".format(" ".join(
+            "/etc/sonic/config_db{}.json".format(asic.asic_index) for asic in duthost.frontend_asics))
     result = duthost.shell(cmd, module_ignore_errors=True)
     original_config = result.get("stdout", "{}")
     logger.info("Original PFCWD config before test: {}".format(original_config))
