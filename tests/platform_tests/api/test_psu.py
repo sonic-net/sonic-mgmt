@@ -87,10 +87,7 @@ class TestPsuApi(TestPowerApi):
     def test_fans(self, duthosts, enum_rand_one_per_hwsku_hostname, localhost, platform_api_conn):    # noqa: F811
         ''' PSU fan test '''
         for psu_id in range(self.num_power_units):
-            try:
-                num_fans = int(psu.get_num_fans(platform_api_conn, psu_id))
-            except Exception:
-                pytest.fail("num_fans is not an integer!")
+            num_fans = self.get_api_int(psu.get_num_fans, platform_api_conn, psu_id)
 
             fan_list = psu.get_all_fans(platform_api_conn, psu_id)
             if self.expect(fan_list is not None, f"Failed to retrieve fans of PSU {psu_id}"):

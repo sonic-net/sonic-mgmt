@@ -330,13 +330,9 @@ class TestChassisApi(PlatformApiTestBase):
     def test_components(self, duthosts, enum_rand_one_per_hwsku_hostname, localhost, platform_api_conn):  # noqa: F811
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
 
-        try:
-            num_components = int(chassis.get_num_components(platform_api_conn))
-        except Exception:
-            pytest.fail("num_components is not an integer")
-        else:
-            if num_components == 0:
-                pytest.skip("No components found on device")
+        num_components = self.get_api_int(chassis.get_num_components, platform_api_conn)
+        if num_components == 0:
+            pytest.skip("No components found on device")
 
         if duthost.facts.get("chassis"):
             components = duthost.facts.get("chassis").get('components')
@@ -357,13 +353,9 @@ class TestChassisApi(PlatformApiTestBase):
         self.assert_expectations()
 
     def test_modules(self, duthosts, enum_rand_one_per_hwsku_hostname, localhost, platform_api_conn):     # noqa: F811
-        try:
-            num_modules = int(chassis.get_num_modules(platform_api_conn))
-        except Exception:
-            pytest.fail("num_modules is not an integer")
-        else:
-            if num_modules == 0:
-                pytest.skip("No modules found on device")
+        num_modules = self.get_api_int(chassis.get_num_modules, platform_api_conn)
+        if num_modules == 0:
+            pytest.skip("No modules found on device")
 
         module_list = chassis.get_all_modules(platform_api_conn)
         pytest_assert(module_list is not None, "Failed to retrieve modules")
@@ -380,13 +372,9 @@ class TestChassisApi(PlatformApiTestBase):
 
     def test_fans(self, duthosts, enum_rand_one_per_hwsku_hostname, localhost, platform_api_conn):    # noqa: F811
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-        try:
-            num_fans = int(chassis.get_num_fans(platform_api_conn))
-        except Exception:
-            pytest.fail("num_fans is not an integer")
-        else:
-            if num_fans == 0:
-                pytest.skip("No fans found on device")
+        num_fans = self.get_api_int(chassis.get_num_fans, platform_api_conn)
+        if num_fans == 0:
+            pytest.skip("No fans found on device")
 
         if duthost.facts.get("chassis"):
             fans = duthost.facts.get("chassis").get('fans')
@@ -408,13 +396,9 @@ class TestChassisApi(PlatformApiTestBase):
 
     def test_fan_drawers(self, duthosts, enum_rand_one_per_hwsku_hostname, localhost, platform_api_conn):   # noqa: F811
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-        try:
-            num_fan_drawers = int(chassis.get_num_fan_drawers(platform_api_conn))
-        except Exception:
-            pytest.fail("num_fan_drawers is not an integer")
-        else:
-            if num_fan_drawers == 0:
-                pytest.skip("No fan drawers found on device")
+        num_fan_drawers = self.get_api_int(chassis.get_num_fan_drawers, platform_api_conn)
+        if num_fan_drawers == 0:
+            pytest.skip("No fan drawers found on device")
 
         if duthost.facts.get("chassis"):
             expected_num_fan_drawers = len(duthost.facts.get("chassis").get('fan_drawers'))
@@ -435,13 +419,9 @@ class TestChassisApi(PlatformApiTestBase):
 
     def test_psus(self, duthosts, enum_rand_one_per_hwsku_hostname, localhost, platform_api_conn):    # noqa: F811
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-        try:
-            num_psus = int(chassis.get_num_psus(platform_api_conn))
-        except Exception:
-            pytest.fail("num_psus is not an integer")
-        else:
-            if num_psus == 0:
-                pytest.skip("No psus found on device")
+        num_psus = self.get_api_int(chassis.get_num_psus, platform_api_conn)
+        if num_psus == 0:
+            pytest.skip("No psus found on device")
 
         if duthost.facts.get("chassis"):
             expected_num_psus = len(duthost.facts.get("chassis").get('psus'))
@@ -462,21 +442,14 @@ class TestChassisApi(PlatformApiTestBase):
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
         platform_expects_pdbs = (duthost.facts.get("chassis") and
                                  duthost.facts["chassis"].get("pdbs"))
-        num_pdbs = None
+        num_pdbs_raw = chassis.get_num_pdbs(platform_api_conn)
         try:
-            num_pdbs_raw = chassis.get_num_pdbs(platform_api_conn)
-            if num_pdbs_raw is None:
-                if platform_expects_pdbs:
-                    pytest.fail("get_num_pdbs returned None but platform.json has pdbs defined")
-                pytest.skip("get_num_pdbs API not supported on this platform")
             num_pdbs = int(num_pdbs_raw)
-        except Exception:
+        except (TypeError, ValueError):
             if platform_expects_pdbs:
-                pytest.fail("num_pdbs is not an integer")
+                pytest.fail(f"{self.api_int_failure_message(num_pdbs_raw, 'chassis.get_num_pdbs', platform_api_conn)}"
+                            ", but platform.json has pdbs defined")
             pytest.skip("get_num_pdbs API not supported on this platform")
-
-        if num_pdbs is None:
-            pytest.fail("num_pdbs should have been initialized")
 
         if duthost.facts.get("chassis") and duthost.facts["chassis"].get("pdbs"):
             expected_num_pdbs = len(duthost.facts["chassis"]["pdbs"])
@@ -501,13 +474,9 @@ class TestChassisApi(PlatformApiTestBase):
 
     def test_thermals(self, duthosts, enum_rand_one_per_hwsku_hostname, localhost, platform_api_conn):    # noqa: F811
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-        try:
-            num_thermals = int(chassis.get_num_thermals(platform_api_conn))
-        except Exception:
-            pytest.fail("num_thermals is not an integer")
-        else:
-            if num_thermals == 0:
-                pytest.skip("No thermals found on device")
+        num_thermals = self.get_api_int(chassis.get_num_thermals, platform_api_conn)
+        if num_thermals == 0:
+            pytest.skip("No thermals found on device")
 
         if duthost.facts.get("chassis"):
             thermal_skip_list = get_skip_mod_list(duthost, ['thermals'])
@@ -531,13 +500,9 @@ class TestChassisApi(PlatformApiTestBase):
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
         if duthost.is_supervisor_node():
             pytest.skip("skipping for supervisor node")
-        try:
-            num_sfps = int(chassis.get_num_sfps(platform_api_conn))
-        except Exception:
-            pytest.fail("num_sfps is not an integer")
-        else:
-            if num_sfps == 0:
-                pytest.skip("No sfps found on device")
+        num_sfps = self.get_api_int(chassis.get_num_sfps, platform_api_conn)
+        if num_sfps == 0:
+            pytest.skip("No sfps found on device")
 
         list_sfps = physical_port_indices
 

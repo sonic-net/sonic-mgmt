@@ -17,7 +17,9 @@ def liquid_cooling_leakage_api(conn, name, args=None):
         f'/platform/chassis/liquid_cooling/{name}',
         json.dumps({'args': args}))
     resp = conn.getresponse()
-    res = json.loads(resp.read())['res']
+    body = json.loads(resp.read())
+    res = body['res']
+    conn.platform_api_last_error = body.get('err')
     logger.info(f'Executing liquid cooling leakage API: "{name}", arguments: "{args}", result: "{res}"')
     return res
 
@@ -30,7 +32,9 @@ def single_liquid_cooling_leakage_api(conn, leak_sensor_id, name, args=None):
         f'/platform/chassis/liquid_cooling/leak_sensor/{leak_sensor_id}/{name}',
         json.dumps({'args': args}))
     resp = conn.getresponse()
-    res = json.loads(resp.read())['res']
+    body = json.loads(resp.read())
+    res = body['res']
+    conn.platform_api_last_error = body.get('err')
     logger.info(f'Executing liquid cooling leakage API: "{name}", \
         leak_sensor_id: "{leak_sensor_id}", arguments: "{args}", result: "{res}"')
     return res

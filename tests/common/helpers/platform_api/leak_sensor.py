@@ -23,7 +23,9 @@ def leak_sensor_api(conn, index, name, args=None):
     conn.request('POST', '/platform/chassis/liquid_cooling/leak_sensor/{}/{}'.format(index, name),
                  json.dumps({'args': args}))
     resp = conn.getresponse()
-    res = json.loads(resp.read())['res']
+    body = json.loads(resp.read())
+    res = body['res']
+    conn.platform_api_last_error = body.get('err')
     logger.info('Executing leak_sensor API: "{}", index: {}, arguments: "{}", result: "{}"'.format(
         name, index, args, res))
     return res
@@ -37,7 +39,9 @@ def leak_sensor_profile_api(conn, index, name, args=None):
                  '/platform/chassis/liquid_cooling/leak_sensor/{}/leak_profile/{}'.format(index, name),
                  json.dumps({'args': args}))
     resp = conn.getresponse()
-    res = json.loads(resp.read())['res']
+    body = json.loads(resp.read())
+    res = body['res']
+    conn.platform_api_last_error = body.get('err')
     logger.info('Executing leak_sensor_profile API: "{}", sensor_index: {}, result: "{}"'.format(
         name, index, res))
     return res

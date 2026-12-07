@@ -31,9 +31,10 @@ class TestPdbApi(TestPowerApi):
     def _get_num_power_units(self, conn):
         return chassis.get_num_pdbs(conn)
 
-    def _handle_num_power_units_exception(self, duthost):
+    def _handle_num_power_units_exception(self, duthost, res, conn):
         if check_pdb_support(duthost):
-            pytest.fail("get_num_pdbs returned non-integer but STATE_DB shows PDB is supported")
+            pytest.fail(f"{self.api_int_failure_message(res, 'chassis.get_num_pdbs', conn)}, "
+                        "but STATE_DB shows PDB is supported")
         pytest.skip("get_num_pdbs API not supported on this platform")
 
     def _handle_no_power_units(self, duthost):

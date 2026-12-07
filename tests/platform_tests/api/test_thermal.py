@@ -37,13 +37,9 @@ class TestThermalApi(PlatformApiTestBase):
     @pytest.fixture(scope="function", autouse=True)
     def setup(self, platform_api_conn):     # noqa: F811
         if self.num_thermals is None:
-            try:
-                self.num_thermals = int(chassis.get_num_thermals(platform_api_conn))
-            except Exception:
-                pytest.fail("num_thermals is not an integer")
-            else:
-                if self.num_thermals == 0:
-                    pytest.skip("No thermals found on device")
+            self.num_thermals = self.get_api_int(chassis.get_num_thermals, platform_api_conn)
+            if self.num_thermals == 0:
+                pytest.skip("No thermals found on device")
 
     #
     # Helper functions

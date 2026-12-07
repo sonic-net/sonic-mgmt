@@ -36,21 +36,21 @@ class TestPowerApi(PlatformApiTestBase):
     def setup(self, platform_api_conn, duthosts, enum_rand_one_per_hwsku_hostname):  # noqa: F811
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
         if self.num_power_units is None:
+            num_power_units = self._get_num_power_units(platform_api_conn)
             try:
-                self.num_power_units = int(self._get_num_power_units(platform_api_conn))
-            except Exception:
-                self._handle_num_power_units_exception(duthost)
-            else:
-                if self.num_power_units == 0:
-                    self._handle_no_power_units(duthost)
+                self.num_power_units = int(num_power_units)
+            except (TypeError, ValueError):
+                self._handle_num_power_units_exception(duthost, num_power_units, platform_api_conn)
+            if self.num_power_units == 0:
+                self._handle_no_power_units(duthost)
 
         self.power_unit_skip_list = get_skip_mod_list(duthost, [self.facts_key])
 
     def _get_num_power_units(self, conn):
         return chassis.get_num_psus(conn)
 
-    def _handle_num_power_units_exception(self, duthost):
-        pytest.fail(f"num_{self.facts_key} is not an integer")
+    def _handle_num_power_units_exception(self, duthost, res, conn):
+        pytest.fail(self.api_int_failure_message(res, f"chassis.get_num_{self.facts_key}", conn))
 
     def _handle_no_power_units(self, duthost):
         pytest.skip(f"No {self.facts_key} found on device")
@@ -161,10 +161,7 @@ class TestPowerApi(PlatformApiTestBase):
         for device_id in range(self.num_power_units):
             if self._skip_absent_power_unit(device_id, platform_api_conn):
                 continue
-            try:
-                num_thermals = int(self.power_unit_api.get_num_thermals(platform_api_conn, device_id))
-            except Exception:
-                pytest.fail(f"{self.power_unit_label} {device_id}: num_thermals is not an integer")
+            num_thermals = self.get_api_int(self.power_unit_api.get_num_thermals, platform_api_conn, device_id)
 
             thermal_list = self.power_unit_api.get_all_thermals(platform_api_conn, device_id)
             pytest_assert(thermal_list is not None,
