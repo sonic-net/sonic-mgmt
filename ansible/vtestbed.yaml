@@ -145,6 +145,22 @@
   use_converged_peers: True
   comment: Tests multi-asic virtual switch vm
 
+- conf-name: vms-kvm-two-asic-t0-isolated
+  group-name: vms6-11
+  topo: t0-isolated-d48u8s8-2asic
+  ptf_image_name: docker-ptf
+  ptf: ptf-11
+  ptf_ip: 10.250.0.138/24
+  ptf_ipv6: fec0::ffff:afa:8a/64
+  server: server_1
+  vm_base: VM0136
+  dut:
+    - vlab-13
+  inv_name: veos_vtb
+  auto_recover: 'False'
+  use_converged_peers: True
+  comment: Tests multi-asic virtual switch vm with 2 isolated front-end ASICs, each an independent T0
+
 - conf-name: vms-kvm-t2
   group-name: vms6-4-m
   topo: t2_2lc_min_ports-masic

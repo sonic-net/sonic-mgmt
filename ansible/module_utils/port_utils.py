@@ -549,7 +549,7 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
         elif hwsku in ["Cisco-88-LC0-36FH-M-O36", "Cisco-88-LC0-36FH-O36"]:
             for i in range(0, 36, 1):
                 port_alias_to_name_map["Ethernet%d" % i] = "Ethernet%d" % (i * 8)
-        elif hwsku in ["msft_multi_asic_vs", "Nexus-3164"]:
+        elif hwsku in ["msft_multi_asic_vs", "msft_two_asic_isolated_vs", "Nexus-3164"]:
             for i in range(1, 65):
                 port_alias_to_name_map["Ethernet1/%d" % i] = "Ethernet%d" % ((i - 1) * 4)
         elif hwsku in ["Nexus-3132-GE-Q32", "Nexus-3132-GX-Q32"]:
