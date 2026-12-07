@@ -5,7 +5,7 @@ import pytest
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.sed_password_helper import (
     SED_RECOVERY_SERVICE,
-    sed_mgmt_is_none,
+    get_sed_mgmt_support,
     snapshot_sed_platform_state,
 )
 from tests.common.reboot import reboot
@@ -202,8 +202,11 @@ def test_sed_not_supported_on_platform(duthosts, enum_rand_one_per_hwsku_hostnam
     that SED management is not supported and must not change TPM or config state.
     """
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-    if not sed_mgmt_is_none(duthost):
+    sed_support = get_sed_mgmt_support(duthost)
+    if sed_support == 'present':
         pytest.skip("DUT has SED management; this test covers the unsupported-platform CLI path")
+    if sed_support == 'unavailable':
+        pytest.skip("Platform API cannot build the chassis, so the CLI never reaches the SED support check")
 
     help_res = duthost.shell("config sed --help", module_ignore_errors=True)
     if help_res['rc'] != 0:

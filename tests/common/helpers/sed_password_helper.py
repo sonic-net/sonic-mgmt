@@ -58,19 +58,26 @@ def run_as_root(duthost, script):
     return duthost.shell(f"sudo bash -c {shlex.quote(script)}", module_ignore_errors=True, verbose=False)
 
 
-def sed_mgmt_is_none(duthost):
+SED_MGMT_PROBE = (
+    "from sonic_platform import platform\n"
+    "sed_mgmt = platform.Platform().get_chassis().get_sed_mgmt()\n"
+    "print('none' if sed_mgmt is None else 'present')\n"
+)
+
+
+def get_sed_mgmt_support(duthost):
     """
-    Return True when chassis.get_sed_mgmt() is None, or when the platform has no SED mgmt API.
-    That is the CLI path that prints "Error: SED management not supported on this platform".
+    Probe the platform API the same way `config sed` does.
+
+    Returns 'none' when chassis.get_sed_mgmt() is None (the CLI prints
+    "Error: SED management not supported on this platform"), 'present' when it returns an object,
+    or 'unavailable' when the chassis cannot be built (the CLI fails before it checks SED support).
     """
-    cmd = (
-        "python3 -c \"from sonic_platform import platform; "
-        "print('none' if platform.Platform().get_chassis().get_sed_mgmt() is None else 'yes')\""
-    )
-    result = duthost.shell(cmd, module_ignore_errors=True)
-    if result['rc'] != 0:
-        return True
-    return result['stdout'].strip() == 'none'
+    result = duthost.shell(f"sudo python3 -c {shlex.quote(SED_MGMT_PROBE)}", module_ignore_errors=True)
+    lines = (result.get('stdout') or '').strip().splitlines()
+    if result['rc'] != 0 or not lines or lines[-1] not in ('none', 'present'):
+        return 'unavailable'
+    return lines[-1]
 
 
 def snapshot_sed_platform_state(duthost):

@@ -88,7 +88,7 @@ SED password reset process completed successfully
 |----------|----------------|
 | Base vendor API, shared SED/TPM steps, NVIDIA implementation | `tests/common/helpers/sed_password_helper.py` — classes `SED_Change_Password_General`, `SED_Change_Password_Mellanox` |
 | Test cases | `tests/sed_password_change/test_sed_password.py` |
-| Vendor fixture, module autouse setup/teardown | `tests/sed_password_change/conftest.py` |
+| Vendor fixture with module setup/teardown | `tests/sed_password_change/conftest.py` |
 
 **Base class** (`SED_Change_Password_General`) provides:
 
@@ -103,7 +103,7 @@ SED password reset process completed successfully
 
 **Vendor subclass must implement:** `get_default_sed_pass_cmd()` — a DUT-side command that prints the default password. The NVIDIA implementation unseals TPM handle `0x81010003`. Vendors that need TPM authorization also override `get_tpm_auth_pass()` and pass it to the TPM helpers.
 
-**Test selection:** Module-scoped fixture `vendor_sed_class` returns an instance of the vendor class for the DUT or skips if no implementation is registered for that device. `test_sed_not_supported_on_platform` does not use that fixture; it runs when `chassis.get_sed_mgmt()` is `None`.
+**Test selection:** Module-scoped fixture `vendor_sed_class` returns an instance of the vendor class for the DUT or skips if no implementation is registered for that device. It also runs the feature checks and resets the password to default before and after the tests that use it. `test_sed_not_supported_on_platform` does not use that fixture; it runs when `chassis.get_sed_mgmt()` is `None`.
 
 ### 4.2 Topology and marks
 
@@ -185,7 +185,7 @@ SED password reset process completed successfully
 
 ### 5.7 `test_sed_not_supported_on_platform`
 
-- **Setup:** Skip when `chassis.get_sed_mgmt()` is not `None`, or when `config sed` is not on the image.
+- **Setup:** Skip when `chassis.get_sed_mgmt()` is not `None`, when the platform API cannot build the chassis (the CLI then fails before its SED support check, for example on a KVM testbed without VS chassis metadata), or when `config sed` is not on the image.
 - **Procedure:** Snapshot `/etc/sonic/sed_config.conf` and `tpm2_getcap handles-persistent`. Run `sudo config sed change-password` and `sudo config sed reset-password` (no password prompt: the CLI returns before prompting when `get_sed_mgmt()` is `None`).
 - **Expected:** Each command prints `Error: SED management not supported on this platform` and does not print `completed successfully`. The snapshot is unchanged.
 - **Teardown:** None.
