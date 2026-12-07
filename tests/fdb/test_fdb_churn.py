@@ -6,7 +6,7 @@ import time
 import pytest
 
 from tests.common.utilities import wait_until
-from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.assertions import pytest_assert, pytest_require
 from .utils import fdb_cleanup, send_arp_request, simple_eth_packet
 
 import ptf.testutils as testutils
@@ -65,8 +65,33 @@ def wait_for_fanout_cleanup(fanouthosts):
         )
 
 
+@pytest.fixture(scope="module")
+def fdb_asic(duthosts, rand_one_dut_hostname):
+    """
+    ASIC under test.  On multi-ASIC DUTs every ASIC has its own VLAN,
+    FDB, orchagent and COUNTERS_DB, and the ASICs may not be connected to
+    each other (isolated topologies), so the tests use the VLAN of one
+    ASIC and read the state of that ASIC.
+    """
+    duthost = duthosts[rand_one_dut_hostname]
+    if not duthost.is_multi_asic:
+        return duthost.asic_instance()
+    vlan_asics = [asic for asic in duthost.frontend_asics
+                  if asic.config_facts(source="persistent")["ansible_facts"].get("VLAN")]
+    pytest_require(vlan_asics, "test_fdb_churn requires a VLAN-bearing topology (t0); "
+                               "no ASIC of the DUT has a VLAN table")
+    return vlan_asics[0]
+
+
+def _redis_cli(asic):
+    """redis-cli for the DB of the ASIC (that of the database container of the ASIC on multi-ASIC DUTs)."""
+    if asic.sonichost.is_multi_asic:
+        return "docker exec {} redis-cli".format(asic.get_docker_name("database"))
+    return "redis-cli"
+
+
 @pytest.fixture(scope="module", autouse=True)
-def require_notification_consumer_stats(duthosts, rand_one_dut_hostname):
+def require_notification_consumer_stats(fdb_asic):
     """
     Skip the module when COUNTERS_DB doesn't expose the per-consumer
     NOTIFICATION_CONSUMER_STATS hashes.  Five of the tests in this
@@ -78,11 +103,9 @@ def require_notification_consumer_stats(duthosts, rand_one_dut_hostname):
     The publisher pushes on a 10 s SelectableTimer, so we poll for
     up to 30 s before deciding the key is genuinely absent.
     """
-    duthost = duthosts[rand_one_dut_hostname]
-
     def stats_published():
-        out = duthost.command(
-            "redis-cli -n {} keys '{}:*'".format(COUNTERS_DB, STATS_TABLE_PREFIX),
+        out = fdb_asic.sonichost.command(
+            "{} -n {} keys '{}:*'".format(_redis_cli(fdb_asic), COUNTERS_DB, STATS_TABLE_PREFIX),
             module_ignore_errors=True,
         )
         return out.get("rc") == 0 and FDBORCH_STATS_KEY in out.get("stdout", "")
@@ -94,7 +117,7 @@ def require_notification_consumer_stats(duthosts, rand_one_dut_hostname):
 
 
 @pytest.fixture(scope="module", autouse=True)
-def flush_fdb_before_tests(duthosts, rand_one_dut_hostname,
+def flush_fdb_before_tests(duthosts, rand_one_dut_hostname, fdb_asic,
                            require_notification_consumer_stats):
     """
     Flush the DUT's FDB once, before the tests: a frame from a MAC the DUT
@@ -105,7 +128,7 @@ def flush_fdb_before_tests(duthosts, rand_one_dut_hostname,
     """
     duthost = duthosts[rand_one_dut_hostname]
     duthost.command("sonic-clear fdb all")
-    wait_for_stat_stable(duthost, FDBORCH_STATS_KEY, "lru_pushed")
+    wait_for_stat_stable(fdb_asic, FDBORCH_STATS_KEY, "lru_pushed")
 
 
 @pytest.fixture(scope="function")
@@ -122,16 +145,22 @@ def clean_fdb(duthosts, rand_one_dut_hostname, fanouthosts):
 
 
 @pytest.fixture(scope="module")
-def vlan_topology(duthosts, rand_one_dut_hostname, ptfhost):
+def vlan_topology(duthosts, rand_one_dut_hostname, ptfhost, fdb_asic, tbinfo):
     """
     Resolve a VLAN + two PTF ports on it to use across all tests.
     Returns a dict with keys: vlan_id, port_a, port_b, ptf_port_a,
-    ptf_port_b, router_mac.
+    ptf_port_b, router_mac, asic.
     """
     duthost = duthosts[rand_one_dut_hostname]
-    conf = duthost.config_facts(
-        host=duthost.hostname, source="persistent"
-    )["ansible_facts"]
+    if duthost.is_multi_asic:
+        conf = fdb_asic.config_facts(source="persistent")["ansible_facts"]
+        # port_index_map of an ASIC namespace may not match the PTF port indices
+        port_index_map = fdb_asic.get_extended_minigraph_facts(tbinfo)["minigraph_ptf_indices"]
+    else:
+        conf = duthost.config_facts(
+            host=duthost.hostname, source="persistent"
+        )["ansible_facts"]
+        port_index_map = conf["port_index_map"]
 
     # The 'any' marker in pytestmark lets the suite run on any topology
     # that the test framework dispatches; only t0-style topologies have
@@ -154,7 +183,7 @@ def vlan_topology(duthosts, rand_one_dut_hostname, ptfhost):
     for ifname, attrs in conf.get("VLAN_MEMBER", {}).get(name, {}).items():
         if "tagging_mode" not in attrs:
             continue
-        idx = conf["port_index_map"].get(ifname)
+        idx = port_index_map.get(ifname)
         if idx is None or idx not in ifaces_map:
             continue
         if conf["PORT"].get(ifname, {}).get("admin_status", "down") != "up":
@@ -181,7 +210,8 @@ def vlan_topology(duthosts, rand_one_dut_hostname, ptfhost):
         "ptf_port_b": int(idx_b),
         "inject_vlan_a": inj_a,
         "inject_vlan_b": inj_b,
-        "router_mac": duthost.facts["router_mac"],
+        "router_mac": fdb_asic.get_router_mac() if duthost.is_multi_asic else duthost.facts["router_mac"],
+        "asic": fdb_asic,
     }
 
 
@@ -195,10 +225,10 @@ STORM_MAC_COUNT = int(os.environ.get("FDB_CHURN_STORM_MAC_COUNT", "1000"))
 # -- Helpers -----------------------------------------------------------
 
 
-def _redis_hgetall(duthost, key):
+def _redis_hgetall(asic, key):
     """Return the COUNTERS_DB hash at key as a dict, or {} if missing."""
-    out = duthost.command(
-        "redis-cli -n {} hgetall '{}'".format(COUNTERS_DB, key),
+    out = asic.sonichost.command(
+        "{} -n {} hgetall '{}'".format(_redis_cli(asic), COUNTERS_DB, key),
         module_ignore_errors=True,
     )
     if out.get("rc") != 0:
@@ -207,12 +237,12 @@ def _redis_hgetall(duthost, key):
     return {lines[i]: lines[i + 1] for i in range(0, len(lines) - 1, 2)}
 
 
-def get_consumer_stats(duthost, key=FDBORCH_STATS_KEY):
+def get_consumer_stats(asic, key=FDBORCH_STATS_KEY):
     """
     Snapshot of a registered consumer's stats.  Numeric fields are
     coerced to int; missing fields return as 0.
     """
-    raw = _redis_hgetall(duthost, "{}:{}".format(STATS_TABLE_PREFIX, key))
+    raw = _redis_hgetall(asic, "{}:{}".format(STATS_TABLE_PREFIX, key))
     return {
         "channel": raw.get("channel", ""),
         "received": int(raw.get("received", 0)),
@@ -235,18 +265,18 @@ def get_consumer_stats(duthost, key=FDBORCH_STATS_KEY):
 STATS_PUBLISH_SEC = 12
 
 
-def wait_for_drain(duthost, key=FDBORCH_STATS_KEY, timeout=30):
+def wait_for_drain(asic, key=FDBORCH_STATS_KEY, timeout=30):
     """Block until the consumer's LRU queue depth published to
     COUNTERS_DB reaches 0.  The published value lags actual activity
     by up to STATS_PUBLISH_SEC, so callers that need a stronger
     guarantee should follow up with a STATE_DB-level check."""
     def drained():
-        return get_consumer_stats(duthost, key)["lru_current_depth"] == 0
+        return get_consumer_stats(asic, key)["lru_current_depth"] == 0
 
     return wait_until(timeout, 2, 0, drained)
 
 
-def wait_for_stat_stable(duthost, key, field,
+def wait_for_stat_stable(asic, key, field,
                          poll_interval=STATS_PUBLISH_SEC + 2,
                          confirm_iters=1,
                          timeout=STATS_PUBLISH_SEC * 4 + 60):
@@ -262,10 +292,10 @@ def wait_for_stat_stable(duthost, key, field,
     end = time.time() + timeout
     prev = None
     confirmed = 0
-    last = get_consumer_stats(duthost, key)
+    last = get_consumer_stats(asic, key)
     while time.time() < end:
         time.sleep(poll_interval)   # sleep first so every sample is post-tick
-        last = get_consumer_stats(duthost, key)
+        last = get_consumer_stats(asic, key)
         v = last[field]
         if prev is not None and v == prev:
             confirmed += 1
@@ -277,34 +307,35 @@ def wait_for_stat_stable(duthost, key, field,
     return last
 
 
-def orchagent_rss_kb(duthost):
+def orchagent_rss_kb(asic):
     """VmRSS of the orchagent process in KB.  Returns 0 if missing."""
-    out = duthost.command(
-        "bash -c 'cat /proc/$(pidof orchagent)/status | grep VmRSS'",
-        module_ignore_errors=True,
-    )
+    cmd = "bash -c 'cat /proc/$(pidof orchagent)/status | grep VmRSS'"
+    if asic.sonichost.is_multi_asic:
+        # Every ASIC has its own orchagent: read the one in the swss container of the ASIC
+        cmd = "docker exec {} {}".format(asic.get_docker_name("swss"), cmd)
+    out = asic.sonichost.command(cmd, module_ignore_errors=True)
     if out.get("rc") != 0:
         return 0
     m = re.search(r"VmRSS:\s+(\d+)", out.get("stdout", ""))
     return int(m.group(1)) if m else 0
 
 
-def orchagent_is_running(duthost):
-    out = duthost.command(
-        "docker exec swss supervisorctl status orchagent",
+def orchagent_is_running(asic):
+    out = asic.sonichost.command(
+        "docker exec {} supervisorctl status orchagent".format(asic.get_docker_name("swss")),
         module_ignore_errors=True,
     )
     return "RUNNING" in out.get("stdout", "")
 
 
-def fdb_table_has_mac_on_port(duthost, vlan_id, mac, port):
+def fdb_table_has_mac_on_port(asic, vlan_id, mac, port):
     """
     True iff `redis-cli -n 6 hgetall FDB_TABLE:Vlan<id>:<mac>` shows
     type=dynamic and port=<port>.
     """
     key = "FDB_TABLE|Vlan{}:{}".format(vlan_id, mac.lower())
-    out = duthost.command(
-        "redis-cli -n 6 hgetall '{}'".format(key),
+    out = asic.sonichost.command(
+        "{} -n 6 hgetall '{}'".format(_redis_cli(asic), key),
         module_ignore_errors=True,
     )
     if out.get("rc") != 0:
@@ -337,11 +368,11 @@ def test_fdb_repeated_learn_dedup(
     Five identical LEARN frames -> STATE_DB has the MAC on the right
     port, and the LRU queue collapses at least four of the five.
     """
-    duthost = duthosts[rand_one_dut_hostname]
     topo = vlan_topology
+    asic = topo["asic"]
     mac = "00:11:22:33:44:01"
 
-    before = get_consumer_stats(duthost)
+    before = get_consumer_stats(asic)
 
     ptfadapter.reinit()
     inject_learn_frames(
@@ -355,7 +386,7 @@ def test_fdb_repeated_learn_dedup(
         wait_until(
             STATS_PUBLISH_SEC + 60, 1, 0,
             lambda: fdb_table_has_mac_on_port(
-                duthost, topo["vlan_id"], mac, topo["port_a"]
+                asic, topo["vlan_id"], mac, topo["port_a"]
             ),
         ),
         "MAC {} not learned on {} in STATE_DB".format(mac, topo["port_a"]),
@@ -366,7 +397,7 @@ def test_fdb_repeated_learn_dedup(
     # races) but every push should be counted.  Stability (not first
     # increase) is required because the publisher's 10s tick can land
     # mid-burst and capture only a partial count.
-    after = wait_for_stat_stable(duthost, FDBORCH_STATS_KEY, "lru_pushed")
+    after = wait_for_stat_stable(asic, FDBORCH_STATS_KEY, "lru_pushed")
     pushed = after["lru_pushed"] - before["lru_pushed"]
     hits = after["lru_dedup_hits"] - before["lru_dedup_hits"]
     logger.info("repeated-learn-dedup: pushed=%d, hits=%d", pushed, hits)
@@ -381,7 +412,7 @@ def test_fdb_repeated_learn_dedup(
             pushed, hits
         ),
     )
-    pytest_assert(orchagent_is_running(duthost), "orchagent crashed")
+    pytest_assert(orchagent_is_running(asic), "orchagent crashed")
 
 
 # ---------------------------------------------------------------------
@@ -412,6 +443,7 @@ def test_fdb_learn_delete_relearn(
     """
     duthost = duthosts[rand_one_dut_hostname]
     topo = vlan_topology
+    asic = topo["asic"]
     mac = "00:11:22:33:44:02"
 
     ptfadapter.reinit()
@@ -423,7 +455,7 @@ def test_fdb_learn_delete_relearn(
     pytest_assert(
         wait_until(
             60, 1, 0,
-            lambda: fdb_table_has_mac_on_port(duthost, topo["vlan_id"], mac, topo["port_a"]),
+            lambda: fdb_table_has_mac_on_port(asic, topo["vlan_id"], mac, topo["port_a"]),
         ),
         "MAC didn't appear in STATE_DB after LEARN #1",
     )
@@ -434,7 +466,7 @@ def test_fdb_learn_delete_relearn(
         wait_until(
             60, 1, 0,
             lambda: not fdb_table_has_mac_on_port(
-                duthost, topo["vlan_id"], mac, topo["port_a"]
+                asic, topo["vlan_id"], mac, topo["port_a"]
             ),
         ),
         "MAC didn't clear from STATE_DB after sonic-clear fdb all",
@@ -447,11 +479,11 @@ def test_fdb_learn_delete_relearn(
     pytest_assert(
         wait_until(
             60, 1, 0,
-            lambda: fdb_table_has_mac_on_port(duthost, topo["vlan_id"], mac, topo["port_a"]),
+            lambda: fdb_table_has_mac_on_port(asic, topo["vlan_id"], mac, topo["port_a"]),
         ),
         "MAC didn't re-LEARN after AGE; possible dedup bug",
     )
-    pytest_assert(orchagent_is_running(duthost), "orchagent crashed")
+    pytest_assert(orchagent_is_running(asic), "orchagent crashed")
 
 
 # ---------------------------------------------------------------------
@@ -473,6 +505,7 @@ def test_fdb_port_move_not_deduped(
         pytest.skip("MAC MOVE through SAI fdb_event is not reliably "
                     "exercised on libsaivs/KVM; test runs on real ASICs")
     topo = vlan_topology
+    asic = topo["asic"]
     mac = "00:11:22:33:44:03"
 
     ptfadapter.reinit()
@@ -482,7 +515,7 @@ def test_fdb_port_move_not_deduped(
     pytest_assert(
         wait_until(
             60, 1, 0,
-            lambda: fdb_table_has_mac_on_port(duthost, topo["vlan_id"], mac, topo["port_a"]),
+            lambda: fdb_table_has_mac_on_port(asic, topo["vlan_id"], mac, topo["port_a"]),
         ),
         "MAC didn't LEARN on port A",
     )
@@ -494,11 +527,11 @@ def test_fdb_port_move_not_deduped(
     pytest_assert(
         wait_until(
             60, 1, 0,
-            lambda: fdb_table_has_mac_on_port(duthost, topo["vlan_id"], mac, topo["port_b"]),
+            lambda: fdb_table_has_mac_on_port(asic, topo["vlan_id"], mac, topo["port_b"]),
         ),
         "MAC didn't MOVE to port B",
     )
-    pytest_assert(orchagent_is_running(duthost), "orchagent crashed")
+    pytest_assert(orchagent_is_running(asic), "orchagent crashed")
 
 
 # ---------------------------------------------------------------------
@@ -519,10 +552,11 @@ def test_fdb_mac_ping_pong(
         pytest.skip("MAC MOVE through SAI fdb_event is not reliably "
                     "exercised on libsaivs/KVM; test runs on real ASICs")
     topo = vlan_topology
+    asic = topo["asic"]
     mac = "00:11:22:33:44:04"
     cycles = 50
 
-    before = get_consumer_stats(duthost)
+    before = get_consumer_stats(asic)
     ptfadapter.reinit()
 
     last_port = topo["ptf_port_a"]
@@ -555,13 +589,13 @@ def test_fdb_mac_ping_pong(
         wait_until(
             STATS_PUBLISH_SEC + 60, 1, 0,
             lambda: fdb_table_has_mac_on_port(
-                duthost, topo["vlan_id"], mac, last_port_name
+                asic, topo["vlan_id"], mac, last_port_name
             ),
         ),
         "MAC didn't end on the last-LEARNed port {}".format(last_port_name),
     )
 
-    after = wait_for_stat_stable(duthost, FDBORCH_STATS_KEY, "lru_pushed")
+    after = wait_for_stat_stable(asic, FDBORCH_STATS_KEY, "lru_pushed")
     pushed = after["lru_pushed"] - before["lru_pushed"]
     hits = after["lru_dedup_hits"] - before["lru_dedup_hits"]
     logger.info("ping-pong: pushed=%d, hits=%d", pushed, hits)
@@ -585,7 +619,7 @@ def test_fdb_mac_ping_pong(
             min_pushed, pushed, hits
         ),
     )
-    pytest_assert(orchagent_is_running(duthost), "orchagent crashed")
+    pytest_assert(orchagent_is_running(asic), "orchagent crashed")
 
 
 # ---------------------------------------------------------------------
@@ -601,8 +635,8 @@ def test_fdb_distinct_macs_bulk_learn(
     1000 must show up in STATE_DB.  Dedup hit ratio should be near 0
     because every payload is unique.
     """
-    duthost = duthosts[rand_one_dut_hostname]
     topo = vlan_topology
+    asic = topo["asic"]
     base = 0x021122334000
     count = 1000
 
@@ -620,7 +654,7 @@ def test_fdb_distinct_macs_bulk_learn(
             )
         )
 
-    before = get_consumer_stats(duthost)
+    before = get_consumer_stats(asic)
     ptfadapter.reinit()
 
     # Two passes through the MAC list.  On KVM/libsaivs a single ARP
@@ -642,13 +676,13 @@ def test_fdb_distinct_macs_bulk_learn(
             wait_until(
                 STATS_PUBLISH_SEC + 60, 1, 0,
                 lambda mac=mac: fdb_table_has_mac_on_port(
-                    duthost, topo["vlan_id"], mac, topo["port_a"]
+                    asic, topo["vlan_id"], mac, topo["port_a"]
                 ),
             ),
             "Sample MAC {} not present in STATE_DB".format(mac),
         )
 
-    after = wait_for_stat_stable(duthost, FDBORCH_STATS_KEY, "lru_pushed")
+    after = wait_for_stat_stable(asic, FDBORCH_STATS_KEY, "lru_pushed")
     pushed = after["lru_pushed"] - before["lru_pushed"]
     hits = after["lru_dedup_hits"] - before["lru_dedup_hits"]
     logger.info("bulk-distinct: pushed=%d, hits=%d, injected=%d", pushed, hits, count)
@@ -671,7 +705,7 @@ def test_fdb_distinct_macs_bulk_learn(
         "Expected some distinct pushes to survive dedup; "
         "got hits={} pushed={}".format(hits, pushed),
     )
-    pytest_assert(orchagent_is_running(duthost), "orchagent crashed")
+    pytest_assert(orchagent_is_running(asic), "orchagent crashed")
 
 
 # ---------------------------------------------------------------------
@@ -690,6 +724,7 @@ def test_fdb_flush_during_learn(
     """
     duthost = duthosts[rand_one_dut_hostname]
     topo = vlan_topology
+    asic = topo["asic"]
     count = 100
 
     macs = ["00:11:22:33:55:{:02x}".format(i) for i in range(count)]
@@ -708,13 +743,13 @@ def test_fdb_flush_during_learn(
         wait_until(
             STATS_PUBLISH_SEC + 60, 1, 0,
             lambda: fdb_table_has_mac_on_port(
-                duthost, topo["vlan_id"], macs[0], topo["port_a"]
+                asic, topo["vlan_id"], macs[0], topo["port_a"]
             ),
         ),
         "Pre-flush LEARN sanity failed",
     )
 
-    flush_before = get_consumer_stats(duthost, FDBORCH_FLUSH_STATS_KEY)
+    flush_before = get_consumer_stats(asic, FDBORCH_FLUSH_STATS_KEY)
     duthost.command("sonic-clear fdb all")
 
     # FDB should be cleared (synchronous STATE_DB-side check).
@@ -722,12 +757,12 @@ def test_fdb_flush_during_learn(
         wait_until(
             60, 1, 0,
             lambda: not fdb_table_has_mac_on_port(
-                duthost, topo["vlan_id"], macs[0], topo["port_a"]
+                asic, topo["vlan_id"], macs[0], topo["port_a"]
             ),
         ),
         "FDB not cleared after sonic-clear fdb all",
     )
-    flush_after = wait_for_stat_stable(duthost, FDBORCH_FLUSH_STATS_KEY, "received")
+    flush_after = wait_for_stat_stable(asic, FDBORCH_FLUSH_STATS_KEY, "received")
     pytest_assert(
         flush_after["received"] > flush_before["received"],
         "FdbOrch:flush consumer did not receive the flush command",
@@ -741,12 +776,12 @@ def test_fdb_flush_during_learn(
         wait_until(
             60, 1, 0,
             lambda: fdb_table_has_mac_on_port(
-                duthost, topo["vlan_id"], macs[0], topo["port_a"]
+                asic, topo["vlan_id"], macs[0], topo["port_a"]
             ),
         ),
         "MAC didn't re-LEARN after flush",
     )
-    pytest_assert(orchagent_is_running(duthost), "orchagent crashed")
+    pytest_assert(orchagent_is_running(asic), "orchagent crashed")
 
 
 # ---------------------------------------------------------------------
@@ -792,10 +827,11 @@ def test_fdb_churn_storm(
     mac_count = STORM_MAC_COUNT
     duthost = duthosts[rand_one_dut_hostname]
     topo = vlan_topology
+    asic = topo["asic"]
 
     # Baseline before the storm.
-    baseline_rss_kb = orchagent_rss_kb(duthost)
-    before = get_consumer_stats(duthost)
+    baseline_rss_kb = orchagent_rss_kb(asic)
+    before = get_consumer_stats(asic)
     logger.info(
         "storm baseline: rss=%d kB, lru_pushed=%d, hwm=%d",
         baseline_rss_kb, before["lru_pushed"], before["lru_high_watermark"],
@@ -838,8 +874,8 @@ def test_fdb_churn_storm(
 
         # Sample stats every 5 s.
         if iteration % 5 == 0:
-            stats = get_consumer_stats(duthost)
-            rss = orchagent_rss_kb(duthost)
+            stats = get_consumer_stats(asic)
+            rss = orchagent_rss_kb(asic)
             samples.append((time.time(), rss, dict(stats)))
             logger.info(
                 "storm sample t=%.0f rss=%dkB depth=%d hwm=%d ratio=%d%%",
@@ -852,15 +888,15 @@ def test_fdb_churn_storm(
 
     logger.info("storm done; draining queue...")
     pytest_assert(
-        wait_for_drain(duthost, timeout=60),
+        wait_for_drain(asic, timeout=60),
         "Queue did not drain within 60 s after storm",
     )
 
-    after = get_consumer_stats(duthost)
-    final_rss_kb = orchagent_rss_kb(duthost)
+    after = get_consumer_stats(asic)
+    final_rss_kb = orchagent_rss_kb(asic)
 
     # 1. Process alive.
-    pytest_assert(orchagent_is_running(duthost), "orchagent crashed during storm")
+    pytest_assert(orchagent_is_running(asic), "orchagent crashed during storm")
 
     # 2. Memory bound.
     rss_growth_kb = final_rss_kb - baseline_rss_kb
@@ -893,7 +929,7 @@ def test_fdb_churn_storm(
         expected_port = last_port_for_mac.get(mac)
         pytest_assert(
             expected_port and
-            fdb_table_has_mac_on_port(duthost, topo["vlan_id"], mac, expected_port),
+            fdb_table_has_mac_on_port(asic, topo["vlan_id"], mac, expected_port),
             "End state for {} expected port {} not reflected in STATE_DB".format(
                 mac, expected_port
             ),
