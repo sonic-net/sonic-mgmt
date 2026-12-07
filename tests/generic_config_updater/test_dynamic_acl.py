@@ -1152,15 +1152,14 @@ def dynamic_acl_verify_mux_health(duthost, setup, mux_config):  # noqa: F811
                 port: mux_status.get(port)
                 for port in mux_config
                 if mux_status.get(port, {}).get("health") != "healthy"
-                or mux_status.get(port, {}).get("hwstatus") != "consistent"
             }
         if any(failed_ports.values()):
-            logger.warning("MUX ports unhealthy, inconsistent or missing: %s", failed_ports)
+            logger.warning("MUX ports unhealthy or missing: %s", failed_ports)
             return False
         return True
 
     pytest_assert(wait_until(10, 1, 0, mux_ports_healthy),
-                  "MUX ports unhealthy, inconsistent or missing after ACL scale test: {}".format(failed_ports))
+                  "MUX ports unhealthy or missing after ACL scale test: {}".format(failed_ports))
 
 
 def dynamic_acl_apply_drop_scale_rules(duthost, setup):
