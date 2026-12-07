@@ -115,7 +115,7 @@
       {% endif %}
       set protocols lldp interface {{ linux_ifname }};
       set protocols lldp chassis-id chassis-id-type mac-address;
-      set protocols lldp chassis-id chassis-id-type mac-address chassis-id-value {{ node_cfg.chassis_id_value }};
+      set protocols lldp chassis-id chassis-id-value {{ node_cfg.chassis_id_value }};
       commit and-quit
   command:
     argv:
@@ -137,6 +137,7 @@
   command: docker exec {{ container_name }} cli -c "show bgp summary"
   delegate_to: "{{ VM_host[0] }}"
   register: bgp_summary
+  failed_when: bgp_summary.rc != 0
   changed_when: false
 
 - name: Display BGP summary

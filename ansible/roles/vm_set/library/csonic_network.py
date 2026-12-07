@@ -292,20 +292,26 @@ class CsonicNetwork(object):
 
     def validate_int_names(self):
         """Check the explicitly requested interface names, if any."""
-        if self.fp_int_names is None and self.bp_int_name is None:
-            return
-
         if self.fp_int_names is not None and len(self.fp_int_names) != self.num_fp_links:
             raise Exception("%s: got %d front panel interface name(s) %s for %d front panel link(s)" %
                             (self.vm_name, len(self.fp_int_names), self.fp_int_names, self.num_fp_links))
 
-        names = [INT_TAP_TEMPLATE % 0] + (self.fp_int_names or [])
-        if self.bp_int_name:
-            names.append(self.bp_int_name)
+        names = [INT_TAP_TEMPLATE % 0]
+        for i in range(self.num_fp_links):
+            if self.fp_int_names:
+                names.append(self.fp_int_names[i])
+            elif self.sonic_naming:
+                names.append(SONIC_INT_TEMPLATE % (i * 4))
+            else:
+                names.append(INT_TAP_TEMPLATE % (i + 1))
+
+        names.append(self.bp_int_name or (
+            SONIC_BP_TEMPLATE if self.sonic_naming else INT_TAP_TEMPLATE % (self.num_fp_links + 1)
+        ))
         duplicates = sorted(set(name for name in names if names.count(name) > 1))
         if duplicates:
-            raise Exception("%s: interface name(s) %s used more than once (%s is the management interface)" %
-                            (self.vm_name, duplicates, INT_TAP_TEMPLATE % 0))
+            raise Exception("%s: interface name(s) %s used more than once" %
+                            (self.vm_name, duplicates))
 
     def init_network(self):
         """Create SONiC network interfaces
@@ -348,7 +354,7 @@ class CsonicNetwork(object):
             if self.fp_int_names:
                 int_if_name = self.fp_int_names[i]
             elif self.sonic_naming:
-                int_if_name = SONIC_INT_TEMPLATE % i
+                int_if_name = SONIC_INT_TEMPLATE % (i * 4)
             else:
                 int_if_name = INT_TAP_TEMPLATE % (i + 1)  # eth1..ethK
 
