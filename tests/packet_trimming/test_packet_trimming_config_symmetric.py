@@ -54,6 +54,8 @@ def setup_env(duthost):
         th5_queue = {
             'Arista-7060X6-64PE-B-C448O16': 4,
             'Arista-7060X6-64PE-B-C512S2': 4,
+            'Arista-7060X6-16PE-384C-B-O128S2': 7,
+            'Arista-7060X6-64PE-B-O128': 7,
             'Arista-7060X6-64PE-B-P32V128': 7,
             'Arista-7060X6-64PE-B-P32O64': 7,
         }
