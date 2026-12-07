@@ -1,6 +1,7 @@
 import pytest
 import logging
 import random
+import shlex
 
 from tests.common.utilities import wait_until
 from tests.common.helpers.assertions import pytest_assert
@@ -28,9 +29,9 @@ def save_reload_config(duthost):
     orchagent_pid = get_pid(duthost, "orchagent")
     telemetry_pid = get_pid(duthost, "telemetry")
 
-    result = duthost.shell("sudo config save -y", module_ignore_errors=True)
+    result = duthost.shell("sudo config save -y")
     logger.debug("Save config: {}".format(result))
-    result = duthost.shell("sudo config reload -y -f", module_ignore_errors=True)
+    result = duthost.shell("sudo config reload -y -f")
     logger.debug("Reload config: {}".format(result))
 
     pytest_assert(wait_until(360, 2, 0, _check_process_ready, duthost, "orchagent", orchagent_pid),
@@ -42,8 +43,8 @@ def save_reload_config(duthost):
 
 @pytest.fixture
 def enable_zmq(duthost):
-    command = 'sonic-db-cli CONFIG_DB hget "DEVICE_METADATA|localhost" subtype'
-    subtype = duthost.shell(command, module_ignore_errors=True)["stdout"]
+    metadata = 'sonic-db-cli CONFIG_DB {} "DEVICE_METADATA|localhost" subtype'
+    subtype = duthost.command(metadata.format("hget"))["stdout"].strip()
     logger.debug("subtype: {}".format(subtype))
 
     # the device already enable SmartSwitch
@@ -51,29 +52,76 @@ def enable_zmq(duthost):
         yield
         return
 
-    # enable ZMQ
-    command = 'sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" subtype SmartSwitch'
-    result = duthost.shell(command, module_ignore_errors=True)
-    logger.debug("set subtype subtype: {}".format(result))
-    save_reload_config(duthost)
+    relay_processes = set()
+    if "dhcp_relay" in duthost.critical_services:
+        status = dhcp_relay_status(duthost)
+        relay_processes.update(status["running_critical_process"] + status["exited_critical_process"])
+        pytest_assert(
+            any(name in relay_processes for name in ("dhcp-relay:dhcprelayd", "dhcprelayd")),
+            f"DHCP relay coordinator not reported before enabling ZMQ: {status}",
+        )
 
-    pytest_assert(wait_until(360, 10, 120, duthost.critical_services_fully_started),
-                  "Not all critical services are fully started")
+    try:
+        duthost.command(metadata.format("hset") + " SmartSwitch")
+        save_reload_config(duthost)
+        pytest_assert(
+            wait_until(360, 10, 120, duthost.critical_services_fully_started),
+            "Not all critical services are fully started"
+        )
 
-    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
-    bgp_neighbors = config_facts.get('BGP_NEIGHBOR', {})
-    pytest_assert(
-        wait_until(360, 10, 0, duthost.check_bgp_session_state, bgp_neighbors),
-        "bgp sessions {} are not up".format(bgp_neighbors)
+        config_facts = duthost.config_facts(
+            host=duthost.hostname, source="running"
+        )["ansible_facts"]
+        bgp_neighbors = config_facts.get('BGP_NEIGHBOR', {})
+        pytest_assert(
+            wait_until(360, 10, 0, duthost.check_bgp_session_state,
+                       bgp_neighbors),
+            "bgp sessions {} are not up".format(bgp_neighbors)
+        )
+        yield
+    finally:
+        if subtype:
+            duthost.command(
+                f'{metadata.format("hset")} {shlex.quote(subtype)}'
+            )
+        else:
+            duthost.command(metadata.format("hdel"))
+        save_reload_config(duthost)
+
+        if relay_processes:
+            wait_for_dhcp_relay(duthost, relay_processes)
+
+
+def dhcp_relay_status(duthost):
+    status = duthost.critical_process_status("dhcp_relay")
+    if status["status"] and not status["running_critical_process"]:
+        # Without a relay group, supervisord exposes the coordinator by its bare name.
+        coordinator = duthost.command(
+            "docker exec dhcp_relay supervisorctl status dhcprelayd", module_ignore_errors=True
+        )
+        if coordinator["rc"] == 0 and coordinator["stdout"].split()[:2] == ["dhcprelayd", "RUNNING"]:
+            return {**status, "running_critical_process": ["dhcprelayd"]}
+    return status
+
+
+def wait_for_dhcp_relay(duthost, expected_processes):
+    # The relay container can run before its workers finish waiting for ports.
+    service = "dhcp_relay"
+    status = None
+
+    def relay_ready():
+        nonlocal status
+        status = dhcp_relay_status(duthost)
+        return status["status"] and expected_processes.issubset(status["running_critical_process"])
+
+    if wait_until(180, 5, 0, relay_ready) or relay_ready():
+        return
+
+    unit = duthost.get_service_props(service, props=["ActiveState", "Result"])
+    pytest.fail(
+        "DHCP relay did not recover after restoring the subtype: "
+        f"expected {sorted(expected_processes)}, status {status}, systemd {unit}"
     )
-
-    yield
-
-    # revert change
-    command = 'sonic-db-cli CONFIG_DB hdel "DEVICE_METADATA|localhost" subtype'
-    result = duthost.shell(command, module_ignore_errors=True)
-    logger.debug("revert subtype subtype: {}".format(result))
-    save_reload_config(duthost)
 
 
 def gnmi_set(duthost, ptfhost, delete_list, update_list, replace_list):
