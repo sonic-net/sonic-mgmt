@@ -752,6 +752,7 @@ t1-lag-vpp:
   - ssh/test_ssh_stress.py
   - srv6/test_srv6_dataplane.py
   - srv6/test_srv6_static_config.py
+  - stress/test_stress_routes.py
   - sub_port_interfaces/test_show_subinterface.py
   - sub_port_interfaces/test_sub_port_interfaces.py
   - vxlan/test_vxlan_ecmp.py
@@ -892,6 +893,7 @@ t0-vpp:
   - srv6/test_srv6_dataplane.py
   - srv6/test_srv6_static_config.py
   - srv6/test_srv6_vlan_forwarding.py
+  - stress/test_stress_routes.py
   - sub_port_interfaces/test_show_subinterface.py
   - sub_port_interfaces/test_sub_port_interfaces.py
   - sub_port_interfaces/test_sub_port_l2_forwarding.py

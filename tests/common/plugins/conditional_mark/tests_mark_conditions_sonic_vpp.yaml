@@ -562,17 +562,6 @@ ssh/test_ssh_stress.py:
       - "https://github.com/sonic-net/sonic-mgmt/issues/29651 and asic_type in ['vpp'] and topo_name == 't1-lag'"
 
 #######################################
-#####          Stress             #####
-#######################################
-stress/test_stress_routes.py::test_announce_withdraw_route:
-  skip:
-    reason: >
-            Failed/Errored: To be included
-    conditions_logical_operator: or
-    conditions:
-      - "asic_type in ['vpp']"
-
-#######################################
 #####          Syslog             #####
 #######################################
 syslog/test_logrotate.py:
