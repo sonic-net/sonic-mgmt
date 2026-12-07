@@ -58,4 +58,45 @@ def test_cleanup_keeps_hash_key_and_field_separate(filename):
 def test_local_config_commands_do_not_request_cluster_mode(path):
     text = (ROOT / path).read_text()
     assert "redis-cli -n 4 -c " not in text
-    assert "sonic-db-cli -s CONFIG_DB " in text
+    assert ("sonic-db-cli -s CONFIG_DB " in text or
+            "sonic-db-cli -s --authenticate CONFIG_DB " in text)
+
+
+def test_bgp_monitor_cleanup_authenticates_the_delete():
+    name = 'bgpmon_cleanup_config'
+    namespace = load_definitions('tests/generic_config_updater/test_bgpl.py', {name},
+                                 {'pytest_assert': Mock()})
+    dut = Mock()
+    dut.shell.return_value = {'rc': 0}
+    namespace[name](dut, '')
+
+    reader, writer = dut.shell.call_args.args[0].split(' | ')
+    assert shlex.split(reader) == ['sonic-db-cli', '-s', 'CONFIG_DB', 'keys', 'BGP_MONITORS|*']
+    assert shlex.split(writer) == ['xargs', '-r', 'sonic-db-cli', '-s', '--authenticate', 'CONFIG_DB', 'del']
+
+
+@pytest.mark.parametrize('exists,restores', [('True', True), ('1', True), ('False', False), ('0', False)])
+def test_gnmi_vrf_cleanup_preserves_presence_and_saved_value(exists, restores):
+    name = 'setup_vrf_configuration'
+    namespace = load_definitions('tests/gnmi/test_gnmi_configdb.py', {name},
+                                 {'shlex': shlex, 'MGMT_VRF_NAME': 'mgmt',
+                                  'is_mgmt_vrf_enabled': lambda dut: True})
+
+    def run_command(command):
+        replies = {'hget': 'saved-vrf', 'hexists': exists}
+        argv = shlex.split(command)
+        operation = argv[3] if argv[:3] == ['sonic-db-cli', '-s', 'CONFIG_DB'] else None
+        return {'stdout': replies.get(operation, '1')}
+
+    dut = Mock()
+    dut.shell.side_effect = run_command
+    fixture = namespace[name]({'dut': dut}, 'dut', {'vrf': 'updated-vrf'})
+    assert next(fixture) == {'vrf': 'updated-vrf'}
+    with pytest.raises(StopIteration):
+        next(fixture)
+
+    commands = [c.args[0] for c in dut.shell.call_args_list]
+    assert shlex.split(commands[1]) == ['sonic-db-cli', '-s', 'CONFIG_DB', 'hexists', 'GNMI|gnmi', 'vrf']
+    expected = ['hset', 'GNMI|gnmi', 'vrf', 'saved-vrf'] if restores else ['hdel', 'GNMI|gnmi', 'vrf']
+    mutations = [command for command in commands if '--authenticate' in command]
+    assert shlex.split(mutations[-1]) == ['sonic-db-cli', '-s', '--authenticate', 'CONFIG_DB', *expected]

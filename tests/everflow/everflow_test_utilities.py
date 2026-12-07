@@ -1065,7 +1065,7 @@ class BaseEverflowTest(object):
             str: The ASIC command string.
         """
         per_asic_index = f"-n asic{asic_index} " if asic_index is not None else ""
-        command = (f"sonic-db-cli -s {per_asic_index}CONFIG_DB HSET "
+        command = (f"sonic-db-cli -s --authenticate {per_asic_index}CONFIG_DB HSET "
                    f"'MIRROR_SESSION|{session_info['session_name']}' "
                    f"'dscp' '{session_info['session_dscp']}' "
                    f"'dst_ip' '{session_info['session_dst_ipv6']}' "
@@ -1207,8 +1207,8 @@ class BaseEverflowTest(object):
             rate_limit = rate_limit * 1.25
         for namespace in duthost.get_frontend_asic_namespace_list():
             if config_method == CONFIG_MODE_CLI:
-                sonic_db_cmd = "sonic-db-cli {}".format("-n " + namespace if namespace else "")
-                command = ("{} CONFIG_DB hmset \"POLICER|{}\" "
+                sonic_db_cmd = "sonic-db-cli -s {}".format("-n " + namespace if namespace else "")
+                command = ("{} --authenticate CONFIG_DB hmset \"POLICER|{}\" "
                            "meter_type packets mode sr_tcm cir {} cbs {} "
                            "red_packet_action drop").format(sonic_db_cmd, policer_name, rate_limit, rate_limit)
             elif config_method == CONFIG_MODE_CONFIGLET:
@@ -1218,8 +1218,8 @@ class BaseEverflowTest(object):
     def remove_policer_config(self, duthost, policer_name, config_method):
         for namespace in duthost.get_frontend_asic_namespace_list():
             if config_method == CONFIG_MODE_CLI:
-                sonic_db_cmd = "sonic-db-cli {}".format("-n " + namespace if namespace else "")
-                command = "{} CONFIG_DB del \"POLICER|{}\"".format(sonic_db_cmd, policer_name)
+                sonic_db_cmd = "sonic-db-cli -s {}".format("-n " + namespace if namespace else "")
+                command = "{} --authenticate CONFIG_DB del \"POLICER|{}\"".format(sonic_db_cmd, policer_name)
             elif config_method == CONFIG_MODE_CONFIGLET:
                 pass
 
