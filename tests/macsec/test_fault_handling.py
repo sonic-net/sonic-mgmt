@@ -108,7 +108,9 @@ def teamd_member_view(duthost, pc_name, port_name):
 
     macsec_gate is teamd's runner.macsec_gate (False = teammgrd closed the gate; None if
     this teamd has no such item). It shows directly why the member is out, independent
-    of LACP timing. lacp_state is informational only: once the last SA is gone the
+    of LACP timing. Closing the gate does not change selected: lacp_port_selected() is
+    aggregator selection, and the gate only clears the member's enable predicate and the
+    advertised IN_SYNC bit. lacp_state is informational only: once the last SA is gone the
     MACsec ACL forwards only EAPOL, so LACPDUs stop and lacp_state leaves "current"
     after the LACP timeout (~90s slow rate, ~3s fast rate) even when the gate works.
     """
@@ -123,9 +125,29 @@ def teamd_member_view(duthost, pc_name, port_name):
 
 
 def teamd_member_selected(duthost, pc_name, port_name):
-    """teamd's view: is `port_name` currently a selected member of `pc_name`?"""
+    """teamd's view: is `port_name` currently a selected member of `pc_name`?
+
+    This is LACP aggregator selection only. Closing macsec_gate does not change it.
+    Use teamd_member_forwarding() to ask whether the member carries traffic.
+    """
     view = teamd_member_view(duthost, pc_name, port_name)
     return bool(view and view[0])
+
+
+def teamd_member_forwarding(duthost, pc_name, port_name):
+    """teamd's view: does `port_name` carry traffic in `pc_name`?
+
+    True when the member is selected and its macsec_gate is open. selected alone is not
+    enough: a closed gate holds the member out without deselecting it.
+    """
+    view = teamd_member_view(duthost, pc_name, port_name)
+    return bool(view and view[0] and view[1] is True)
+
+
+def teamd_member_gated_out(view):
+    """True when a teamd_member_view() shows macsec_gate holding the member out with the
+    link up."""
+    return view is not None and view[1] is False and view[2] is True
 
 
 def portchannel_status(duthost, port_name):
@@ -157,17 +179,28 @@ def bgp_session_established(duthost, port_name, upstream_links):
     return duthost.shell(cmd)["stdout"].strip() == "Established"
 
 
-def macsec_lag_disable_log_count(duthost, port_name):
-    """Count teammgrd lines that moved `port_name`'s macsec_gate.
+def macsec_gate_log_lines(duthost, port_name):
+    """Return the teammgrd syslog lines that moved `port_name`'s macsec_gate.
 
-    A healthy rekey must not add any. The gate closes only when the last ingress SA
-    is gone, and opens when an SA returns. ASIC_DB disable state sampled during the
-    rekey window is still the primary gate; this count is the matching log signal.
+    teammgrd logs one line per gate push it made to teamd ("pulled from" closes the
+    gate, "returned to" opens it). A healthy rekey must not add any: the gate closes
+    only when the last ingress SA is gone, and opens when an SA returns. ASIC_DB
+    disable state sampled during the rekey window is still the primary check; these
+    lines are the matching log signal. Each line has a microsecond timestamp, so
+    callers diff two snapshots to get the new lines. A diff is not thrown off by log
+    rotation, which a count is.
+
+    Only lines that teammgrd wrote are kept. Ansible logs each module call to syslog
+    with the full command, so this grep also matches the "Invoked with
+    _raw_params=show logging | grep ..." line of its own earlier call. Without the
+    filter every second snapshot has one extra line.
     """
     cmd = ("show logging | grep -E "
-           "'MACsec: member {p} pulled from|MACsec: member {p} returned to' | wc -l"
+           "'MACsec: member {p} pulled from|MACsec: member {p} returned to'"
            .format(p=port_name))
-    return int(duthost.shell(cmd, module_ignore_errors=True)["stdout"].strip() or 0)
+    out = duthost.shell(cmd, module_ignore_errors=True)["stdout"]
+    return [line for line in out.splitlines()
+            if "teammgrd" in line and "setLagMemberMacsecGate" in line]
 
 
 def _valid_appl_db_entry(entry):
@@ -266,8 +299,8 @@ def require_macsec_gate(duthost, ctrl_links, wait_mka_establish):
 class TestFaultHandling():
     MKA_TIMEOUT = 6
     LACP_TIMEOUT = 90
-    # One deadline for the whole recovery: ASIC re-enable, teamd selected, and
-    # the PortChannel Up. A second wait_until would start a new 15s window.
+    # One deadline for the whole recovery: ASIC re-enable, teamd forwarding (selected,
+    # macsec_gate open), and the PortChannel Up. A second wait_until would start a new 15s window.
     MEMBER_RECOVERY_TIMEOUT = 15
 
     @pytest.mark.disable_loganalyzer
@@ -395,8 +428,9 @@ class TestFaultHandling():
         ingress expires the MKA session within MKA_TIMEOUT (~6s) while the link stays
         physically up. The DUT can no longer receive peer MKA hellos, so its session times
         out without depending on the neighbor OS.
-        teammgrd closes teamd's macsec_gate, so teamd drops the member immediately
-        instead of waiting for the 90s LACP timeout. The physical link stays up,
+        teammgrd closes teamd's macsec_gate, so teamd disables the member immediately
+        instead of waiting for the 90s LACP timeout. The gate does not deselect the
+        member: LACP selection is left to LACP. The physical link stays up,
         runner.macsec_gate stays False, and teamsyncd keeps publishing status=disabled
         until the session returns. LACP state is not asserted while MACsec is down:
         with no SA only EAPOL is forwarded, so LACPDUs stop and LACP times out on its
@@ -446,8 +480,11 @@ class TestFaultHandling():
         logger.info("PortChannel %s members=%s min_links=%s lag_survives_one_member_down=%s",
                     pc_name, member_count, min_links, lag_survives_one_member_down)
 
-        def member_selected():
-            return teamd_member_selected(duthost, pc_name, port_name)
+        def member_forwarding():
+            return teamd_member_forwarding(duthost, pc_name, port_name)
+
+        def teamd_view():
+            return teamd_member_view(duthost, pc_name, port_name)
 
         def lag_status():
             return portchannel_status(duthost, port_name)
@@ -481,7 +518,7 @@ class TestFaultHandling():
         if not check_bgp:
             logger.info("PortChannel %s has no upstream BGP link; skipping BGP checks.", pc_name)
 
-        # --- Preconditions: MACsec up, member selected, LAG up, (BGP up). ---
+        # --- Preconditions: MACsec up, member forwarding (gate open), LAG up, (BGP up). ---
         assert duthost.iface_macsec_ok(port_name), (
             "MACsec session on {} is not up before the test.".format(port_name))
         # Multi-member LAGs on LT2 links can take up to LACP_TIMEOUT to converge after a
@@ -489,9 +526,10 @@ class TestFaultHandling():
         # is still forming the LAG).
         lag_precond_timeout = 30 if want_single else TestFaultHandling.LACP_TIMEOUT
         assert wait_until(lag_precond_timeout, 2, 0,
-                          lambda: member_selected() and lag_status() == "Up"), (
-            "PortChannel {} member {} not Up/selected before the test (waited {}s).".format(
-                pc_name, port_name, lag_precond_timeout))
+                          lambda: member_forwarding() and lag_status() == "Up"), (
+            "PortChannel {} member {} not Up/forwarding before the test (waited {}s). "
+            "teamd view (selected, macsec_gate, link_up, lacp_state): {}".format(
+                pc_name, port_name, lag_precond_timeout, teamd_view()))
         if check_bgp:
             assert wait_until(90, 5, 0, bgp_established), (
                 "BGP over {} not Established before the test.".format(pc_name))
@@ -527,15 +565,18 @@ class TestFaultHandling():
                 "MACsec session on {} did not go down after EAPOL was blocked.".format(port_name))
             logger.info("MACsec on %s went down in %.1fs", port_name, time.time() - t0)
 
-            # (2) teamd must drop the member fast -- well under the 90s LACP timeout.
+            # (2) teamd must take the member out fast -- well under the 90s LACP timeout.
+            #     teammgrd closes macsec_gate. The gate does not deselect the member, so
+            #     wait for the gate, not for runner.selected.
             t0 = time.time()
             assert wait_until(2 * TestFaultHandling.MKA_TIMEOUT + 20, 1, 0,
-                              lambda: not member_selected()), (
-                "LAG member {} was not deselected by teamd after the MACsec session expired. "
-                "It must be dropped shortly after the ~{}s MKA timeout, not wait for the {}s "
-                "LACP timeout.".format(port_name, TestFaultHandling.MKA_TIMEOUT,
-                                       TestFaultHandling.LACP_TIMEOUT))
-            logger.info("teamd deselected %s in %.1fs", port_name, time.time() - t0)
+                              lambda: teamd_member_gated_out(teamd_view())), (
+                "teamd did not close macsec_gate on LAG member {} after the MACsec session "
+                "expired. It must be taken out shortly after the ~{}s MKA timeout, not wait "
+                "for the {}s LACP timeout. teamd view (selected, macsec_gate, link_up, "
+                "lacp_state): {}".format(port_name, TestFaultHandling.MKA_TIMEOUT,
+                                         TestFaultHandling.LACP_TIMEOUT, teamd_view()))
+            logger.info("teamd closed macsec_gate on %s in %.1fs", port_name, time.time() - t0)
 
             # (3) Single-member LAG: the whole PortChannel goes Down (this is what withdraws
             #     BGP in production). Multi-member below min_links after one loss: same.
@@ -546,7 +587,7 @@ class TestFaultHandling():
                     "(members={}, min_links={}).".format(pc_name, member_count, min_links))
 
             # (4) orchagent disables collection and distribution because teamsyncd
-            #     published teamd's deselected state. ASIC_DB is that hardware result.
+            #     published teamd's disabled member. ASIC_DB is that hardware result.
             assert wait_until(2 * TestFaultHandling.MKA_TIMEOUT + 20, 1, 0,
                               lambda: asic_disable_state() == (True, True)), (
                 "LAG member {} was not disabled at the ASIC (EGRESS/INGRESS_DISABLE) "
@@ -554,7 +595,9 @@ class TestFaultHandling():
                     port_name, asic_disable_state()))
 
             # (5) teamd holds the member out because teammgrd closed macsec_gate, with
-            #     the link up. LACP state is not checked: with no SA the MACsec ACL
+            #     the link up. selected is not checked: the gate does not change it,
+            #     and LACP may deselect the member on its own timeout. LACP state is
+            #     not checked either: with no SA the MACsec ACL
             #     forwards only EAPOL, so LACPDUs stop and LACP leaves "current" after
             #     its timeout (~3s on fast rate) even though the gate works.
             #     teamsyncd keeps status=disabled on its own. Do not inject APPL_DB:
@@ -563,20 +606,18 @@ class TestFaultHandling():
             assert wait_until(15, 1, 0, lambda: appl_lag_member_status(
                 duthost, pc_name, port_name) == "disabled"), (
                 "APPL_DB LAG_MEMBER_TABLE {}:{} did not go status=disabled after teamd "
-                "deselected {} (got {!r}).".format(
+                "closed macsec_gate on {} (got {!r}).".format(
                     pc_name, port_name, port_name,
                     appl_lag_member_status(duthost, pc_name, port_name)))
 
             def held_out_cleanly():
-                view = teamd_member_view(duthost, pc_name, port_name)
-                return (view is not None and view[0] is False
-                        and view[1] is False and view[2] is True)
+                return teamd_member_gated_out(teamd_view())
             assert held_out_cleanly(), (
                 "LAG member {} is not held out by a closed macsec_gate with the link up. "
                 "teamd view (selected, macsec_gate, link_up, lacp_state): {}".format(
-                    port_name, teamd_member_view(duthost, pc_name, port_name)))
+                    port_name, teamd_view()))
             logger.info("teamd holds %s out: (selected, macsec_gate, link_up, lacp_state) = %s",
-                        port_name, teamd_member_view(duthost, pc_name, port_name))
+                        port_name, teamd_view())
 
             def member_left_hold():
                 st = asic_disable_state()
@@ -588,7 +629,7 @@ class TestFaultHandling():
                 "ASIC state: {}, APPL_DB status: {!r}, teamd view: {}".format(
                     port_name, asic_disable_state(),
                     appl_lag_member_status(duthost, pc_name, port_name),
-                    teamd_member_view(duthost, pc_name, port_name)))
+                    teamd_view()))
 
             # (6) BGP behaviour depends on LAG cardinality and min_links:
             if check_bgp and (want_single or not lag_survives_one_member_down):
@@ -626,14 +667,9 @@ class TestFaultHandling():
         # whether or not LACP timed out while MACsec was down.
         t0 = time.time()
 
-        def gate_open():
-            view = teamd_member_view(duthost, pc_name, port_name)
-            return view is not None and view[1] is True
-
         def member_recovered():
-            return (gate_open()
+            return (member_forwarding()
                     and asic_disable_state() == (False, False)
-                    and member_selected()
                     and lag_status() == "Up")
 
         assert wait_until(TestFaultHandling.MEMBER_RECOVERY_TIMEOUT, 1, 0, member_recovered), (
@@ -641,8 +677,7 @@ class TestFaultHandling():
             "ASIC state: {}, teamd view (selected, macsec_gate, link_up, lacp_state): {}, "
             "LAG status: {}".format(
                 pc_name, port_name, TestFaultHandling.MEMBER_RECOVERY_TIMEOUT,
-                asic_disable_state(), teamd_member_view(duthost, pc_name, port_name),
-                lag_status()))
+                asic_disable_state(), teamd_view(), lag_status()))
         logger.info("LAG member %s recovered in %.1fs", port_name, time.time() - t0)
 
         if check_bgp and (want_single or not lag_survives_one_member_down):
@@ -666,7 +701,7 @@ class TestFaultHandling():
         and that the member, LAG and BGP stay up.
 
         Primary gate is ASIC_DB disable state sampled during the window. The teammgrd
-        macsec_gate log count is checked as well.
+        macsec_gate log lines are checked as well.
         """
         if rekey_period == 0:
             pytest.skip("Rekey-by-period is not active for this profile (rekey_period == 0).")
@@ -691,11 +726,11 @@ class TestFaultHandling():
         port_name, pc_name, nbr = selected
         check_bgp = upstream_links.get(port_name) is not None
 
-        # Preconditions: session up, member enabled at the ASIC, selected, LAG up, (BGP up).
+        # Preconditions: session up, member enabled at the ASIC, forwarding, LAG up, (BGP up).
         assert duthost.iface_macsec_ok(port_name), (
             "MACsec session on {} is not up before the test.".format(port_name))
         assert wait_until(30, 2, 0, lambda: lag_member_disabled(duthost, port_name) == (False, False)
-                          and teamd_member_selected(duthost, pc_name, port_name)
+                          and teamd_member_forwarding(duthost, pc_name, port_name)
                           and portchannel_status(duthost, port_name) == "Up"), (
             "PortChannel {} member {} not enabled/Up before the test.".format(pc_name, port_name))
         if check_bgp:
@@ -703,10 +738,12 @@ class TestFaultHandling():
                               lambda: bgp_session_established(duthost, port_name, upstream_links)), (
                 "BGP over {} not Established before the test.".format(pc_name))
 
-        # Snapshot the SA tables (to confirm a rekey occurs) and the macsec_gate log count.
+        # Snapshot the SA tables (to confirm a rekey occurs) and the macsec_gate log lines.
         _, _, _, egress_sa_before, ingress_sa_before = get_appl_db(
             duthost, port_name, nbr["host"], nbr["port"])
-        disable_logs_before = macsec_lag_disable_log_count(duthost, port_name)
+        gate_lines_before = set(macsec_gate_log_lines(duthost, port_name))
+        logger.info("teamd view of %s before the rekey window: %s", port_name,
+                    teamd_member_view(duthost, pc_name, port_name))
 
         # Observe across ~2 rekey periods so at least one rekey rotates the SAs, sampling
         # the ASIC member state so a *persistent* disable also fails fast.
@@ -728,16 +765,20 @@ class TestFaultHandling():
             "rekey.".format(2 * rekey_period, port_name))
 
         # A healthy rekey must not move macsec_gate. ASIC_DB sampling above is the
-        # primary gate; this count matches the teammgrd notices for the same event.
-        disable_logs_after = macsec_lag_disable_log_count(duthost, port_name)
-        assert disable_logs_after == disable_logs_before, (
+        # primary check; these lines are the teammgrd notices for the same event.
+        new_gate_lines = [line for line in macsec_gate_log_lines(duthost, port_name)
+                          if line not in gate_lines_before]
+        assert not new_gate_lines, (
             "teammgrd moved macsec_gate for {} during a MACsec rekey (the session stayed "
-            "up). Gate log line count went {} -> {}.".format(
-                port_name, disable_logs_before, disable_logs_after))
+            "up). New gate log lines:\n{}\nteamd view now: {}".format(
+                port_name, "\n".join(new_gate_lines),
+                teamd_member_view(duthost, pc_name, port_name)))
 
         # End state: everything still up after the rekey.
-        assert teamd_member_selected(duthost, pc_name, port_name), (
-            "teamd deselected {} after the rekey.".format(port_name))
+        assert teamd_member_forwarding(duthost, pc_name, port_name), (
+            "teamd is not forwarding on {} after the rekey. teamd view (selected, "
+            "macsec_gate, link_up, lacp_state): {}".format(
+                port_name, teamd_member_view(duthost, pc_name, port_name)))
         assert portchannel_status(duthost, port_name) == "Up", (
             "PortChannel {} is not Up after the rekey.".format(pc_name))
         if check_bgp:
