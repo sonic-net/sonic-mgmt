@@ -42,19 +42,20 @@ def log_icmp_updates(duthost, iface, save_path, ns_arg=""):
 
 
 @pytest.fixture(scope="module")
-def vlan_asic(duthosts, rand_one_dut_hostname, tbinfo):
+def vlan_asic(duthosts, rand_one_dut_hostname, enum_frontend_asic_index, tbinfo):
     """
-    On multi-ASIC DUTs, return the first front-end ASIC with a VLAN: the VLAN, its member ports and its
+    On multi-ASIC DUTs, return the tested front-end ASIC: the VLAN, its member ports and its
     CONFIG_DB entry are in the namespace of that ASIC, not in the host namespace.
+    The test runs once per front-end ASIC; ASICs without a VLAN are skipped.
     Return None on single-ASIC DUTs.
     """
     duthost = duthosts[rand_one_dut_hostname]
     if not duthost.is_multi_asic:
         return None
-    vlan_asics = [asic for asic in duthost.frontend_asics
-                  if asic.get_extended_minigraph_facts(tbinfo)["minigraph_vlans"]]
-    pytest_assert(vlan_asics, "No front-end ASIC with a VLAN on %s" % duthost.hostname)
-    return vlan_asics[0]
+    asic = duthost.asic_instance(enum_frontend_asic_index)
+    if not asic.get_extended_minigraph_facts(tbinfo)["minigraph_vlans"]:
+        pytest.skip("No VLAN on front-end ASIC %s of %s" % (enum_frontend_asic_index, duthost.hostname))
+    return asic
 
 
 @pytest.fixture(scope="module")
