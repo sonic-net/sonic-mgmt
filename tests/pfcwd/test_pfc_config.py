@@ -237,7 +237,9 @@ class TestPfcConfig(object):
                 # An invalid PFC_WD entry fails the YANG validation done before every later test, so
                 # remove it in the same DUT-side command: it must not survive pytest being killed
                 # mid-test. The sleep lets orchagent consume the SET (and log the error) before the DEL.
-                cmd = ("{}; rc=$?; sleep {}; sonic-db-cli CONFIG_DB DEL 'PFC_WD|{}' >/dev/null; exit $rc"
+                # A failed write keeps its exit status; otherwise a failed cleanup fails the command.
+                cmd = ("{}; rc=$?; sleep {}; sonic-db-cli CONFIG_DB DEL 'PFC_WD|{}' >/dev/null; del_rc=$?; "
+                       "[ $rc -eq 0 ] && rc=$del_rc; exit $rc"
                        .format(cmd, INVALID_CFG_HOLD_SEC, self.pfc_wd_test_port))
             out = duthost.shell(cmd, module_ignore_errors=True)
             pytest_assert(out["rc"] == 0, "Failed to execute cmd {}: Error: {}".format(cmd, out["stderr"]))
