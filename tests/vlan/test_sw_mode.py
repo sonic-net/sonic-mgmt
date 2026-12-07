@@ -16,7 +16,13 @@ def skip_if_switchport_mode_unsupported(duthost):
     made the VLAN column of 'show interfaces status' reflect the configured
     switchport mode (access/trunk/routed). Without it these tests cannot pass,
     so skip cleanly instead of reporting a failure.
+
+    Also skip on multi-ASIC DUTs: 'config switchport mode' and 'show interfaces switchport status'
+    only use the CONFIG_DB of the host namespace, which has no front-panel ports or PortChannels there.
     """
+    if duthost.is_multi_asic:
+        pytest.skip("'config switchport mode' and 'show interfaces switchport status' do not support "
+                    "multi-ASIC namespaces")
     result = duthost.shell("show interfaces switchport status", module_ignore_errors=True)
     if result['rc'] != 0:
         pytest.skip("'show interfaces switchport status' is not supported on this image "
