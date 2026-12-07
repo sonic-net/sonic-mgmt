@@ -861,6 +861,11 @@ def pytest_addoption(parser):
         help="Second inventory neighbor; numbered or unnumbered according to the selected test scenario",
     )
     parser.addoption(
+        "--bgp-unnumbered-ceos-docker",
+        action="store_true",
+        help="Run preconfigured cEOS verification through docker exec on the inventory VM host",
+    )
+    parser.addoption(
         "--bgp-unnumbered-configure",
         action="store_true",
         default=False,
@@ -871,6 +876,11 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help="Acknowledge exclusive lab use and full EOS/SONiC configuration restoration with config reload",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-no-rollback",
+        action="store_true",
+        help="Convert for manual inspection without automatic rollback, even if conversion fails midway",
     )
     parser.addoption(
         "--bgp-unnumbered-keep-config",

@@ -25,6 +25,7 @@ from tests.bgp.bgp_unnumbered_helpers import (
     _vtysh_json,
     check_loopback_reachability,
 )
+from tests.bgp.bgp_unnumbered_ceos import CeosDockerHost
 from tests.common.devices.eos import EosHost
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
@@ -61,7 +62,7 @@ def _canonical_config(text):
 
 
 def _numbered_peer(facts, name, neighbor):
-    pytest_assert(isinstance(neighbor["host"], EosHost), "Conversion requires EOS/cEOS peers")
+    pytest_assert(isinstance(neighbor["host"], (EosHost, CeosDockerHost)), "Conversion requires EOS/cEOS peers")
     pytest_assert(not neighbor.get("is_multi_vrf_peer", False), "Conversion does not support converged/multi-VRF peers")
     entries = {
         key: entry for key, entry in facts.get("BGP_NEIGHBOR", {}).items()
@@ -214,9 +215,10 @@ def _baseline_restored(duthost, plan):
 
 
 def configure_numbered_link(request, duthost, nbrhosts, names):
-    """Convert peer A only; register restoration before any live config mutation."""
+    """Convert peer A only; register cleanup before any live config mutation."""
+    no_rollback = request.config.getoption("--bgp-unnumbered-no-rollback", default=False)
     pytest_assert(
-        request.config.getoption("--bgp-unnumbered-allow-disruptive-restore"),
+        no_rollback or request.config.getoption("--bgp-unnumbered-allow-disruptive-restore"),
         "Conversion requires --bgp-unnumbered-allow-disruptive-restore and an exclusive test window",
     )
     workers = request.config.getoption("numprocesses", default=0)
@@ -235,6 +237,17 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
         complete = False
         try:
             plan = state["plan"]
+            if no_rollback:
+                complete = not state["modified"]
+                if not complete:
+                    logger.warning(
+                        "No rollback: retaining %s configuration, lock %s and backups %s / %s",
+                        "converted" if state["converted"] else "partially converted",
+                        LOCK, backup, eos_backup,
+                    )
+                elif state["dut_backup"] or state["eos_backup"]:
+                    logger.warning("No conversion started; retaining any snapshots at %s / %s", backup, eos_backup)
+                return
             if keep_config and state["converted"]:
                 logger.warning(
                     "Retaining converted running configuration for inspection: %s on DUT %s / EOS %s. "
@@ -278,7 +291,7 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
                 )
                 result = duthost.shell(release, module_ignore_errors=True)
                 pytest_assert(result["rc"] == 0, "Could not release owned lab lock " + LOCK)
-            else:
+            elif not no_rollback:
                 logger.error("Recovery incomplete. Preserve lock %s and backups %s / %s", LOCK, backup, eos_backup)
 
     request.addfinalizer(restore)
@@ -349,11 +362,12 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
 
     pytest_assert(
         wait_until(TIMEOUT, INTERVAL, 0, conversion_ready),
-        "Converted interface and both selected dual-stack sessions did not become ready; restoring numbered baseline",
+        "Converted interface and both selected dual-stack sessions did not become ready",
     )
     state["converted"] = True
     logger.info(
         "Conversion completed on %s / %s; %s after verification",
         plan["interface"], plan["eos_interface"],
-        "retain running configuration and backups" if keep_config else "restore original running configuration",
+        "retain running configuration and backups"
+        if keep_config or no_rollback else "restore original running configuration",
     )

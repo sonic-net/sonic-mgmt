@@ -1,6 +1,8 @@
 """Focused regressions for selected-peer initialization before configuration."""
 import ast
 import copy
+import ipaddress
+import json
 import logging
 from pathlib import Path
 import re
@@ -40,7 +42,7 @@ def neighbors():
         device["inventory_hostname"] = hostname
         devices[name] = device
 
-    names = {"_selected_neighbor_names", "_selected_neighbor_specs", "unnumbered_neighbors"}
+    names = {"_selected_neighbor_names", "_selected_neighbor_specs", "_ceos_server_name", "unnumbered_neighbors"}
     tree = ast.parse(MODULE.read_text())
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in nodes} == names
@@ -67,23 +69,24 @@ def neighbors():
         "--bgp-unnumbered-transit-neighbor": "peer-b",
         "--bgp-unnumbered-configure": False,
         "--bgp-unnumbered-keep-config": False,
+        "--bgp-unnumbered-ceos-docker": False,
         "--neighbor_type": "eos",
     }
     marker = Mock(return_value=None)
     request = SimpleNamespace(
         config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default)),
         node=SimpleNamespace(get_closest_marker=marker),
+        getfixturevalue=Mock(return_value={"eos_login": "user", "eos_password": "test-only"}),
     )
-    creds = {"eos_login": "user", "eos_password": "test-only"}
     return SimpleNamespace(
         functions=namespace, created=created, tbinfo=tbinfo, options=options,
-        request=request, creds=creds, mapper=mapper, marker=marker,
+        request=request, mapper=mapper, marker=marker,
     )
 
 
 def _initialize(neighbors):
     return neighbors.functions["unnumbered_neighbors"].__wrapped__(
-        neighbors.request, Mock(), neighbors.tbinfo, neighbors.creds, None,
+        neighbors.request, Mock(), neighbors.tbinfo, None,
     )
 
 
@@ -179,3 +182,84 @@ def test_keep_config_rejects_incompatible_modes_before_initialization(neighbors,
     with pytest.raises(pytest.fail.Exception, match="requires|allow_recover"):
         _initialize(neighbors)
     assert not neighbors.created
+
+
+@pytest.fixture
+def docker_host_class():
+    source = MODULE.with_name("bgp_unnumbered_ceos.py")
+    cls = next(node for node in ast.parse(source.read_text()).body if isinstance(node, ast.ClassDef))
+    namespace = {"pytest_assert": _assert, "ipaddress": ipaddress, "json": json, "re": re}
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(source), "exec"), namespace)
+    return namespace["CeosDockerHost"]
+
+
+def test_docker_transport_uses_inventory_host_not_vm_ssh_credentials(neighbors, docker_host_class):
+    neighbors.options["--bgp-unnumbered-ceos-docker"] = True
+    neighbors.tbinfo["group-name"] = "lab-set"
+    mapping = SimpleNamespace(groups={
+        "server": SimpleNamespace(get_hosts=lambda: [
+            SimpleNamespace(name=name) for name in ("vm-hypervisor", "VM01126", "VM01127")
+        ]),
+    })
+    server = SimpleNamespace(hostname="vm-hypervisor",
+                             command=Mock(return_value={"rc": 0, "stdout": "EOS version"}))
+    vm_factory = Mock(return_value=server)
+    neighbors.functions.update(
+        CeosDockerHost=docker_host_class, VMHost=vm_factory, get_inventory_files=Mock(return_value=["inventory"]),
+        get_variable_manager=Mock(return_value=SimpleNamespace(_inventory=mapping)),
+    )
+    devices = _initialize(neighbors)
+
+    assert list(devices) == ["peer-a", "peer-b"]
+    assert vm_factory.call_args.args[1] == "vm-hypervisor"
+    vm_factory.assert_called_once()
+    assert [call.kwargs["argv"] for call in server.command.call_args_list] == [
+        ["docker", "exec", f"ceos_lab-set_{vm}", "FastCli", "-p", "15", "-c", "show version"]
+        for vm in ("VM01126", "VM01127")
+    ]
+    neighbors.request.getfixturevalue.assert_not_called()
+    assert not neighbors.created
+
+
+@pytest.mark.parametrize("hosts", [("vm-hypervisor", "VM01127"), ("a", "b", "VM01126")])
+def test_docker_transport_refuses_missing_vm_or_ambiguous_host(neighbors, hosts):
+    inventory = SimpleNamespace(groups={
+        "server": SimpleNamespace(get_hosts=lambda: [SimpleNamespace(name=name) for name in hosts]),
+    })
+    with pytest.raises(pytest.fail.Exception, match="not in inventory|Expected one VM server"):
+        neighbors.functions["_ceos_server_name"](inventory, "server", "VM01126")
+
+
+def test_docker_transport_rejects_conversion_without_no_rollback(neighbors):
+    neighbors.options["--bgp-unnumbered-ceos-docker"] = True
+    neighbors.options["--bgp-unnumbered-configure"] = True
+    with pytest.raises(pytest.fail.Exception, match="requires --bgp-unnumbered-no-rollback"):
+        _initialize(neighbors)
+    assert not neighbors.created
+
+
+def test_docker_transport_parses_route_json_and_rejects_cli_failure(docker_host_class):
+    server = SimpleNamespace(hostname="vm-hypervisor", command=Mock(
+        side_effect=[{"rc": 0, "stdout": '{"vrfs": {}}'}, {"rc": 0, "stdout": "% Invalid input"}],
+    ))
+    host = docker_host_class(server, "lab-set", "VM01126")
+    assert host.get_route("2001:db8::1/128") == {"vrfs": {}}
+    assert server.command.call_args.kwargs["argv"][-1] == "show ipv6 bgp 2001:db8::1/128 | json"
+    with pytest.raises(pytest.fail.Exception, match="Invalid input"):
+        host.eos_command(["show version"])
+    with pytest.raises(pytest.fail.Exception, match="only show"):
+        host.eos_command(["show version; configure terminal"])
+    assert server.command.call_count == 2
+
+
+def test_docker_config_stops_on_cli_error_even_when_process_succeeds(docker_host_class):
+    server = SimpleNamespace(hostname="vm-hypervisor", command=Mock(
+        side_effect=[{"rc": 0, "stdout": ""}, {"rc": 0, "stdout": "% Invalid input"}],
+    ))
+    host = docker_host_class(server, "lab-set", "VM01126", allow_config=True)
+    with pytest.raises(pytest.fail.Exception, match="Invalid input"):
+        host.eos_config(["first", "second", "third"], parents=["router bgp 65000", "address-family ipv6"])
+    assert [call.kwargs["argv"][-1] for call in server.command.call_args_list] == [
+        "configure terminal\nrouter bgp 65000\naddress-family ipv6\nfirst",
+        "configure terminal\nrouter bgp 65000\naddress-family ipv6\nsecond",
+    ]

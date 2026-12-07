@@ -278,6 +278,17 @@ message; if supplied but incorrect or unhealthy, setup fails.
 
 No IP addresses, credentials or fixed lab hostnames are required in test code.
 
+For preconfigured cEOS endpoints that cannot be reached over SSH, add
+`--bgp-unnumbered-ceos-docker`. The selected neighbors are mapped to their
+testbed server groups, then to the VM hosts in the supplied inventory.
+The fixture executes the EOS CLI via `docker exec` on those hosts, using
+container names `ceos_<group-name>_<VM-name>`. The VM hosts must be reachable
+through Ansible and the configured host account must be authorized to run
+Docker. This transport does not use EOS SSH credentials or fall back to EOS SSH.
+For conversion over Docker, use `--bgp-unnumbered-configure` together with
+`--bgp-unnumbered-no-rollback`. Only peer A is writable. SSH remains the default
+transport, and is required for automatic rollback.
+
 ### Authentication
 
 The tests reuse the standard `duthost` and `creds` fixtures from
@@ -420,6 +431,24 @@ configuration flags. To restore manually in a reserved window, use EOS
 `configure replace <logged-flash-backup>` and SONiC
 `sudo config reload -y <logged-running-json-backup>`, then verify the numbered
 baseline and unrelated configuration before deleting any backup.
+
+### Lab inspection without automatic rollback
+
+In a reserved lab with out-of-band access, use the ordinary M1 test with
+`--bgp-unnumbered-configure --bgp-unnumbered-no-rollback -n 0`. Add
+`--bgp-unnumbered-ceos-docker` to use the VM host transport. Do not combine
+no-rollback with `--bgp-unnumbered-keep-config` or framework `allow_recover`.
+
+The fixture first checks numbered dual-stack routes and bidirectional Loopback
+ping. A failed baseline prevents conversion. It snapshots the DUT and peer A
+running configuration before changing their link, then runs the six ordinary
+cases once the converted sessions are established. Once mutation starts,
+success, verification failure, or partial conversion all leave the running
+state, backups and reservation lock in place for manual inspection. If no
+mutation starts, the lock is released and any snapshots are kept. Sanity still
+reports failures, but BGP sanity does not restart the service in this mode.
+Do not rerun a conversion or remove the reservation before inspecting the state.
+No startup configuration is saved.
 
 ## Convergence and reporting
 

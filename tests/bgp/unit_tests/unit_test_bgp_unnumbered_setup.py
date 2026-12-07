@@ -27,7 +27,7 @@ def setup_functions():
     namespace = {
         "copy": copy, "ipaddress": ipaddress, "json": json, "logger": logging.getLogger(__name__),
         "re": re, "shlex": shlex, "uuid": uuid, "pytest_assert": _assert,
-        "TIMEOUT": 180, "INTERVAL": 10, "EosHost": SimpleNamespace,
+        "TIMEOUT": 180, "INTERVAL": 10, "EosHost": SimpleNamespace, "CeosDockerHost": Mock,
         "wait_until": lambda timeout, interval, delay, function, *args: function(*args),
         "_address": ipaddress.ip_address,
         "_is_address": lambda value: re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", value) is not None,
@@ -221,6 +221,35 @@ def test_unready_conversion_rolls_back_even_with_keep_config(lab, failure):
     assert any(event[0] == "eos-config" and event[1][0].startswith("configure replace") for event in lab.events)
 
 
+@pytest.mark.parametrize("outcome", ["baseline-fails", "partial", "unready", "complete"])
+def test_no_rollback_preserves_changed_state_and_backups(lab, outcome, caplog):
+    lab.options["--bgp-unnumbered-no-rollback"] = True
+    lab.options["--bgp-unnumbered-allow-disruptive-restore"] = False
+    if outcome == "baseline-fails":
+        lab.functions["_conversion_plan"].side_effect = RuntimeError("baseline failed")
+        with pytest.raises(RuntimeError, match="baseline failed"):
+            _convert(lab)
+    elif outcome == "partial":
+        lab.fault["at"] = "conversion"
+        with pytest.raises(RuntimeError, match="partial conversion"):
+            _convert(lab)
+    elif outcome == "unready":
+        lab.functions["_sessions_ready"].return_value = False
+        with pytest.raises(pytest.fail.Exception, match="did not become ready"):
+            _convert(lab)
+    else:
+        _convert(lab)
+    lab.finalizers[0]()
+
+    commands = _dut_commands(lab)
+    assert not any("config reload" in cmd or cmd.startswith("sudo rm") for cmd in commands)
+    assert not any(event[0] == "eos-config" and event[1][0].startswith("configure replace") for event in lab.events)
+    assert not any(event[0] == "eos-command" and event[1].startswith("delete ") for event in lab.events)
+    assert any("rmdir" in cmd for cmd in commands) == (outcome == "baseline-fails")
+    assert any("CONFIG_DB DEL" in cmd for cmd in commands) == (outcome != "baseline-fails")
+    assert ("No rollback: retaining" in caplog.text) == (outcome != "baseline-fails")
+
+
 @pytest.mark.parametrize("fault", ["eos-restore", "dut-restore"])
 def test_restore_failure_attempts_both_devices_and_retains_recovery_material(lab, fault, caplog):
     _convert(lab)
@@ -352,6 +381,6 @@ def test_automatic_conversion_rejects_unimplemented_confed_scenarios(scenario):
         "--bgp-unnumbered-configure": True,
         "--bgp-unnumbered-keep-config": False,
     }
-    request = SimpleNamespace(config=SimpleNamespace(getoption=lambda name: options[name]))
+    request = SimpleNamespace(config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default)))
     with pytest.raises(pytest.fail.Exception, match="ordinary scenario only"):
         namespace["unnumbered_transit"].__wrapped__(request, None, {}, scenario)

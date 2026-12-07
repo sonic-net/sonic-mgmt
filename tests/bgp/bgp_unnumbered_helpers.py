@@ -16,12 +16,14 @@ import shlex
 
 import pytest
 
+from tests.bgp.bgp_unnumbered_ceos import CeosDockerHost
 from tests.common.devices.base import NeighborDevice
 from tests.common.devices.eos import EosHost
+from tests.common.devices.vmhost import VMHost
 from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.multi_servers_utils import MultiServersUtils
 from tests.common.sonic_inventory import register_neighbor_inventory_host
-from tests.common.utilities import wait_until
+from tests.common.utilities import get_inventory_files, get_variable_manager, wait_until
 
 
 logger = logging.getLogger(__name__)
@@ -271,13 +273,16 @@ def _selected_neighbor_names(request):
         request.config.getoption("--bgp-unnumbered-transit-neighbor"),
     ]
     configure = request.config.getoption("--bgp-unnumbered-configure")
-    if request.config.getoption("--bgp-unnumbered-keep-config"):
-        pytest_assert(configure, "--bgp-unnumbered-keep-config requires --bgp-unnumbered-configure")
+    keep_config = request.config.getoption("--bgp-unnumbered-keep-config")
+    no_rollback = request.config.getoption("--bgp-unnumbered-no-rollback", default=False)
+    if keep_config or no_rollback:
+        pytest_assert(configure, "Configuration retention requires --bgp-unnumbered-configure")
+        pytest_assert(not (keep_config and no_rollback), "Choose only one configuration retention mode")
         marker = request.node.get_closest_marker("sanity_check")
         pytest_assert(
             not request.config.getoption("allow_recover", default=False)
             and not (marker and marker.kwargs.get("allow_recover", False)),
-            "--bgp-unnumbered-keep-config cannot be combined with framework allow_recover",
+            "Configuration retention cannot be combined with framework allow_recover",
         )
     if configure:
         pytest_assert(all(names), "Automatic conversion requires both neighbor-selection options")
@@ -300,12 +305,12 @@ def _selected_neighbor_specs(tbinfo, names):
     configuration = properties["configuration"]
     pytest_assert(all(name in configuration for name in names), "Selected peer configuration is missing")
     if "servers" in tbinfo:
-        servers = list(tbinfo["servers"].values())
+        servers = tbinfo["servers"].items()
     else:
         pytest_assert("server" in tbinfo, "Cannot resolve the selected peers without testbed server information")
-        servers = [tbinfo]
+        servers = [(tbinfo["server"], tbinfo)]
     specs = {}
-    for server in servers:
+    for server_group, server in servers:
         vm_base = server.get("vm_base")
         pytest_assert(
             isinstance(vm_base, str) and re.fullmatch(r"VM\d+", vm_base),
@@ -321,23 +326,57 @@ def _selected_neighbor_specs(tbinfo, names):
             offset = vms[name].get("vm_offset")
             pytest_assert(isinstance(offset, int), "{} requires a VM offset".format(name))
             vm_name = "VM{0:0{1}d}".format(int(vm_base[2:]) + offset, len(vm_base) - 2)
-            specs[name] = (vm_name, configuration[name])
+            specs[name] = (vm_name, configuration[name], server_group)
     pytest_assert(all(name in specs for name in names), "Selected peer is missing from the VM topology")
     return [(name, *specs[name]) for name in names]
 
 
+def _ceos_server_name(inventory, server_group, vm_name):
+    group = inventory.groups.get(server_group)
+    names = {host.name for host in group.get_hosts()} if group else set()
+    pytest_assert(vm_name in names, "{} is not in inventory server group {}".format(vm_name, server_group))
+    servers = sorted(name for name in names if not re.fullmatch(r"VM\d+", name))
+    pytest_assert(len(servers) == 1, "Expected one VM server in {}, found {}".format(server_group, servers))
+    return servers[0]
+
+
 @pytest.fixture(scope="module")
-def unnumbered_neighbors(request, ansible_adhoc, tbinfo, creds, enhance_inventory):
+def unnumbered_neighbors(request, ansible_adhoc, tbinfo, enhance_inventory):
     names = _selected_neighbor_names(request)
-    pytest_require(request.config.getoption("--neighbor_type") == "eos", "Use --neighbor_type=eos for EOS/cEOS peers")
-    specs = _selected_neighbor_specs(tbinfo, names)
-    devices = {}
-    for name, vm_name, configuration in specs:
-        logger.info("Initializing selected neighbor %s (%s)", name, vm_name)
-        host = EosHost(
-            ansible_adhoc, vm_name, creds["eos_login"], creds["eos_password"],
-            shell_user=creds.get("eos_root_user"), shell_passwd=creds.get("eos_root_password"),
+    docker = request.config.getoption("--bgp-unnumbered-ceos-docker")
+    configure = request.config.getoption("--bgp-unnumbered-configure")
+    if docker:
+        pytest_assert(
+            not configure or request.config.getoption("--bgp-unnumbered-no-rollback", default=False),
+            "cEOS Docker conversion requires --bgp-unnumbered-no-rollback",
         )
+    else:
+        pytest_require(
+            request.config.getoption("--neighbor_type") == "eos", "Use --neighbor_type=eos for EOS/cEOS peers",
+        )
+    specs = _selected_neighbor_specs(tbinfo, names)
+    if docker:
+        inventory = get_variable_manager(get_inventory_files(request))._inventory
+        server_names = {
+            name: _ceos_server_name(inventory, group, vm_name) for name, vm_name, _, group in specs
+        }
+        servers = {name: VMHost(ansible_adhoc, name) for name in sorted(set(server_names.values()))}
+    else:
+        creds = request.getfixturevalue("creds")
+    devices = {}
+    for index, (name, vm_name, configuration, _) in enumerate(specs):
+        if docker:
+            host = CeosDockerHost(
+                servers[server_names[name]], tbinfo.get("group-name"), vm_name,
+                allow_config=configure and index == 0,
+            )
+            logger.info("Initializing %s via %s / %s", name, host.server.hostname, host.container)
+        else:
+            logger.info("Initializing selected neighbor %s (%s)", name, vm_name)
+            host = EosHost(
+                ansible_adhoc, vm_name, creds["eos_login"], creds["eos_password"],
+                shell_user=creds.get("eos_root_user"), shell_passwd=creds.get("eos_root_password"),
+            )
         result = host.eos_command(commands=[{"command": "show version", "output": "text"}])
         output = result.get("stdout")
         pytest_assert(
@@ -364,7 +403,7 @@ def unnumbered_transit(request, duthost, unnumbered_neighbors, bgp_scenario):
     for index, name in enumerate(names):
         pytest_assert(name in unnumbered_neighbors, "{} is not in the neighbor inventory".format(name))
         neighbor = unnumbered_neighbors[name]
-        pytest_require(isinstance(neighbor["host"], EosHost), "This test requires EOS/cEOS peers")
+        pytest_require(isinstance(neighbor["host"], (EosHost, CeosDockerHost)), "This test requires EOS/cEOS peers")
         pytest_require(
             not neighbor.get("is_multi_vrf_peer", False),
             "Converged/multi-VRF neighbor support is not covered by this test",
