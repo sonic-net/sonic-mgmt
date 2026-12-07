@@ -11,6 +11,7 @@ Parameters:
     --enable_qos_ptf_pdb (bool): Enable pdb debugger in PTF tests. Default is False.
 """
 
+import ipaddress
 import logging
 import pytest
 from collections import defaultdict
@@ -256,6 +257,7 @@ class TestQosProbe(QosSaiBase):
                 "Additional DSCPs are not supported on non-dual ToR ports")
 
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
         if dutTestParams['hwsku'] in self.BREAKOUT_SKUS and 'backend' not in dutTestParams['topo']:
             qosConfig = dutQosConfig["param"][portSpeedCableLength]["breakout"]
         else:
@@ -362,6 +364,7 @@ class TestQosProbe(QosSaiBase):
                 "Additional DSCPs are not supported on non-dual ToR ports")
 
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
         if dutTestParams['hwsku'] in self.BREAKOUT_SKUS and 'backend' not in dutTestParams['topo']:
             qosConfig = dutQosConfig["param"][portSpeedCableLength]["breakout"]
         else:
@@ -480,6 +483,7 @@ class TestQosProbe(QosSaiBase):
                 "Additional DSCPs are not supported on non-dual ToR ports")
 
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
         if dutTestParams['hwsku'] in self.BREAKOUT_SKUS and 'backend' not in dutTestParams['topo']:
             qosConfig = dutQosConfig["param"][portSpeedCableLength]["breakout"]
         elif xonProfile in dutQosConfig["param"][portSpeedCableLength]:
@@ -685,6 +689,7 @@ class TestQosProbe(QosSaiBase):
         testParams.update({
             "dscp": qosConfig[lossyProfile]["dscp"],
             "ecn": qosConfig[lossyProfile]["ecn"],
+            "dst_asic_type": get_src_dst_asic_and_duts["dst_dut"].facts["asic_type"],
             # EgressDrop probes a dst-port egress queue, not a priority group.
             # The qos.yml field is named `pg` (legacy LossyQueueTest naming),
             # but at the test entry layer we rename to `queue` so PTF code reads
@@ -770,7 +775,7 @@ class TestQosProbe(QosSaiBase):
     def testQosHeadroomPoolProbe(
             self, duthosts, get_src_dst_asic_and_duts, ptfhost, dutTestParams,
             dutConfig, dutQosConfig, ingressLosslessProfile, iptables_drop_ipv6_tx,  # noqa: F811
-            change_lag_lacp_timer, tbinfo, request):
+            change_lag_lacp_timer, tbinfo, request, sharedHeadroomPoolSize):
         # NOTE: cisco-8800 will skip this test since there are no headroom pool
         """
             Test QoS Headroom pool size using advanced probing
@@ -791,8 +796,15 @@ class TestQosProbe(QosSaiBase):
             Raises:
                 RunAnsibleModuleFail if ptf test fails
         """
-
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
+        if dutTestParams["basicParams"].get("platform_asic") == "mellanox":
+            if int(sharedHeadroomPoolSize or 0) <= 0:
+                pytest.skip("Shared headroom pool is not enabled")
+            self._run_mellanox_headroom_probe(
+                get_src_dst_asic_and_duts, ptfhost, dutTestParams, dutConfig, dutQosConfig, request)
+            return
+
         qosConfig = dutQosConfig["param"][portSpeedCableLength]
         testPortIps = dutConfig["testPortIps"]
 
@@ -1041,3 +1053,52 @@ class TestQosProbe(QosSaiBase):
         self.runPtfTest(
             ptfhost, testCase="headroom_pool_probing.HeadroomPoolProbing",
             testParams=testParams, pdb=enable_qos_ptf_pdb, test_subdir='probe')
+
+    def _run_mellanox_headroom_probe(self, selection, ptfhost, dutTestParams, dutConfig, dutQosConfig, request):
+        """Probe XOFF for all selected PGs before measuring ingress-drop thresholds."""
+        dut_index, asic_index = selection["src_dut_index"], selection["src_asic_index"]
+        if (dut_index, asic_index) != (selection["dst_dut_index"], selection["dst_asic_index"]):
+            pytest.skip("This scenario requires source and destination on the same ASIC")
+
+        speed = dutQosConfig["portSpeedCableLength"]
+        qos = dutQosConfig["param"][speed]
+        headroom = qos.get("hdrm_pool_size", {})
+        if not headroom.get("src_port_ids"):
+            pytest.skip("No test ports are available for shared headroom probing")
+        profile = dict(qos.get("xoff_1", {}), **headroom)
+        expected_keys = ("pkts_num_hdrm_full", "pkts_num_hdrm_partial", "pgs_num")
+        profile["src_port_ids"] = list(profile["src_port_ids"])
+        pgs_per_port, remainder = divmod(profile["pgs_num"], len(profile["src_port_ids"]))
+        pgs, dscps = profile["pgs"], profile["dscps"]
+        assert remainder == 0 and 2 <= pgs_per_port <= min(len(pgs), len(dscps)), (
+            "Generator port/PG count mismatch")
+        pgs, dscps = pgs[:pgs_per_port], dscps[:pgs_per_port]
+        assert len(set(pgs)) == len(pgs), "Generator selected duplicate lossless PGs"
+        # Match the profile lookup used by the Mellanox QoS generator without narrowing traffic PGs.
+        port_profile = dict(profile, pgs=[3, 4])
+        self.updateTestPortIdIp(dutConfig, selection, speed, port_profile)
+        source_ports, destination = port_profile["src_port_ids"], port_profile["dst_port_id"]
+        assert len(source_ports) * len(pgs) == profile["pgs_num"], "Generator port/PG count mismatch"
+        assert len(source_ports) == len(set(source_ports)) and destination not in source_ports, (
+            "Generator source/destination ports overlap")
+        port_ips = dutConfig["testPortIps"][dut_index][asic_index]
+        if any(ipaddress.ip_address(port_ips[port]["peer_addr"]).version != 4
+               for port in source_ports + [destination]):
+            pytest.skip("The shared headroom probe requires IPv4 peers")
+        pool = dutQosConfig["bufferConfig"]["BUFFER_POOL"]["ingress_lossless_pool"]
+        params = dict(dutTestParams["basicParams"])
+        params.update({
+            "probing_port_ids": source_ports + [destination],
+            "test_port_ips": {dut_index: {asic_index: port_ips}},
+            "pgs": pgs, "dscps": dscps, "ecn": profile["ecn"],
+            "ingress_lossless_pool_size": pool["size"],
+            **{key: profile[key] for key in expected_keys},
+            "cell_size": profile["cell_size"],
+            "ingress_drop_counter_mode": self.get_ingress_drop_counter_mode(dutTestParams),
+        })
+        params.update(self.get_probe_params("mellanox", profile, dutQosConfig))
+        for key in ("pkts_num_hdrm_full", "pkts_num_hdrm_partial"):
+            params[key] //= params["probe_cells_per_packet"]
+        self.runPtfTest(
+            ptfhost, testCase="shp_interleaved_probing.ShpInterleavedProbing", testParams=params,
+            pdb=request.config.getoption("--enable_qos_ptf_pdb", default=False), test_subdir='probe', timeout=7200)

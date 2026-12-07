@@ -23,7 +23,7 @@ and test_ingress_drop_probing.py, using order values in the 4000+ range.
 import os
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 import pytest
 
 
@@ -125,6 +125,54 @@ class TestHeadroomPoolProbingInstance:
 # Now import the class under test
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../probe"))
 from headroom_pool_probing import HeadroomPoolProbing  # noqa: E402
+from shp_interleaved_probing import ShpInterleavedProbing, _TwoStageExecutor  # noqa: E402
+
+
+@pytest.mark.parametrize("missing_drop", [False, True])
+def test_mellanox_probe_schedules_all_xoff_before_drop(monkeypatch, missing_drop):
+    monkeypatch.delenv("pgnumlmt", raising=False)
+    probe = object.__new__(ShpInterleavedProbing)
+    probe.probe_cells_per_packet = 2
+    probe.ingress_drop_counter_mode = "pg_drop"
+    probe.get_pool_size = lambda: 1000
+    probe.buffer_ctrl = MagicMock()
+    probe.stream_mgr = MagicMock()
+    flow = MagicMock(dscp=3)
+    flow.dst_port.port_id = 9
+    probe.stream_mgr.flows = {(1, dst, frozenset({("pg", pg)})): flow for pg in (3, 4) for dst in (8, 9)}
+    probe.stream_mgr.get_port_ids.return_value = [9]
+    probe._probe_threshold = MagicMock(side_effect=[
+        (100, 0, None), (80, 0, None), (112, 0, None),
+        (None, 0, "drop failure") if missing_drop else (90, 0, None),
+    ])
+
+    result = probe.probe()
+
+    calls = [(args[0], args[4]["pg"], kwargs["lower_start"]) for args, kwargs in probe._probe_threshold.call_args_list]
+    assert calls == [("pfc_xoff", 3, None), ("pfc_xoff", 4, None), ("ingress_drop", 3, 99), ("ingress_drop", 4, 79)]
+    assert (result.lower_bound, result.upper_bound) == ((None, None) if missing_drop else (22, 22))
+    assert probe.buffer_ctrl.drain_buffer.call_args == call([9])
+
+
+def test_mellanox_probe_replays_xoff_before_extra_headroom():
+    probe = MagicMock(xoff_packets={(1, 3): 100, (2, 4): 80}, extra_packets={(1, 3): 12})
+    executor = MagicMock()
+    executor.check.return_value = (True, False)
+    adapter = _TwoStageExecutor(probe, executor, xoff=80)
+
+    adapter.prepare(2, 9)
+    adapter.check(2, 9, 79, iteration=1, pg=4)
+    adapter.check(2, 9, 2, drain_buffer=False, iteration=2, pg=4)
+
+    executor.prepare.assert_called_once_with(2, 9)
+    assert probe.buffer_ctrl.send_traffic.call_args_list == [
+        call(1, 9, 100, auto_restore=False, pg=3), call(2, 9, 80, auto_restore=False, pg=4),
+        call(1, 9, 12, auto_restore=False, pg=3),
+    ]
+    assert executor.check.call_args_list == [
+        call(2, 9, 0, attempts=1, drain_buffer=False, iteration=1, pg=4),
+        call(2, 9, 1, attempts=1, drain_buffer=False, iteration=2, pg=4),
+    ]
 
 
 #
