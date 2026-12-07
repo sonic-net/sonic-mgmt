@@ -429,7 +429,9 @@ class TestBmcctldDaemon:
                         "Switch-Host did not power OFF after CRITICAL system leak (power_off action)"
                     )
                     trigger_results['SYSTEM_LEAK_STATUS_CRITICAL'] = True
-                verify_bmc_initiated_reboot(host, critical_pre_boot, CAUSE_POWER_DOWN_FROM_BMC)
+                # A hard BMC power cut can be reported as power loss by the platform.
+                verify_bmc_initiated_reboot(
+                    host, critical_pre_boot, (CAUSE_POWER_DOWN_FROM_BMC, CAUSE_POWER_LOSS))
 
         elif event == 'rack_alert':
             # --- Trigger 3: STATE_DB RACK_MANAGER_ALERT MINOR / MAJOR severity ---
@@ -528,14 +530,17 @@ class TestBmcctldDaemon:
         pre_boot = get_host_uptime(host)
         try:
             hset_cmd(off_key, 'POWER_OFF')
-            wait_host_off(self.duthost, host)
+            pytest_assert(wait_host_off(self.duthost, host),
+                          "Switch-Host did not power OFF after POWER_OFF")
             pytest_assert(hget_status(off_key) == 'DONE',
                           f"POWER_OFF status expected DONE, got {hget_status(off_key)!r}")
             hset_cmd(on_key, 'POWER_ON')
-            wait_host_on(host)
+            pytest_assert(wait_host_on(host),
+                          "Switch-Host did not power on after POWER_ON")
             pytest_assert(hget_status(on_key) == 'DONE',
                           f"POWER_ON status expected DONE, got {hget_status(on_key)!r}")
-            verify_bmc_initiated_reboot(host, pre_boot, CAUSE_POWER_DOWN_FROM_BMC)
+            verify_bmc_initiated_reboot(
+                host, pre_boot, (CAUSE_POWER_DOWN_FROM_BMC, CAUSE_POWER_LOSS))
         finally:
             del_cmd(off_key, on_key)
             self.duthost.shell("config chassis modules startup SWITCH-HOST",
@@ -546,18 +551,20 @@ class TestBmcctldDaemon:
         pre_boot = get_host_uptime(host)
         try:
             hset_cmd(gs_key, 'GRACEFUL_SHUT')
-            wait_host_off(self.duthost, host)
+            pytest_assert(wait_host_off(self.duthost, host),
+                          "Switch-Host did not power OFF after GRACEFUL_SHUT")
             pytest_assert(hget_status(gs_key) == 'DONE',
                           f"GRACEFUL_SHUT status expected DONE, got {hget_status(gs_key)!r}")
             hset_cmd(on2_key, 'POWER_ON')
-            wait_host_on(host)
+            pytest_assert(wait_host_on(host),
+                          "Switch-Host did not power on after POWER_ON")
             pytest_assert(hget_status(on2_key) == 'DONE',
                           f"POWER_ON status expected DONE, got {hget_status(on2_key)!r}")
             # Graceful path always falls back to power_off() if GNOI times out/fails,
-            # so accept either the graceful or the hard power-down cause.
+            # so accept the graceful cause or either platform hard power-down cause.
             verify_bmc_initiated_reboot(
                 host, pre_boot,
-                (CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC, CAUSE_POWER_DOWN_FROM_BMC))
+                (CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC, CAUSE_POWER_DOWN_FROM_BMC, CAUSE_POWER_LOSS))
         finally:
             del_cmd(gs_key, on2_key)
             self.duthost.shell("config chassis modules startup SWITCH-HOST",
