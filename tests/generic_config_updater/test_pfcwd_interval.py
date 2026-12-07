@@ -118,28 +118,30 @@ def ensure_application_of_updated_config(duthost, value, cli_namespace_prefix):
     )
 
 
-def prepare_pfcwd_interval_config(duthost, value, ip_netns_namespace_prefix,
+def prepare_pfcwd_interval_config(duthost, value, keep_field,
+                                  ip_netns_namespace_prefix,
                                   cli_namespace_prefix):
     """
     Prepares config db by setting pfcwd poll interval to specified value.
-    If value is empty string, delete the current entry.
+    If keep_field is False, then delete POLL_INTERVAL.
 
     Args:
         duthost: DUT host object
         value: poll interval value to be set
+        keep_field: if False, delete POLL_INTERVAL after setting it
         ip_netns_namespace_prefix: fixture for the formatted ip netns namespace
         cli_namespace_prefix: fixture for the formatted cli namespace
     """
     logger.info("Setting configdb entry pfcwd poll interval to value: "
                 "{}".format(value))
-
-    if value:
-        cmd = "{} pfcwd interval {}".format(ip_netns_namespace_prefix, value)
-    else:
-        cmd = r"sonic-db-cli {} CONFIG_DB del \PFC_WD\GLOBAL\POLL_INTERVAL"
-        cmd = cmd.format(cli_namespace_prefix)
-
-    duthost.shell(cmd)
+    duthost.shell("{} pfcwd interval {}".format(
+        ip_netns_namespace_prefix, value))
+    if not keep_field:
+        # Let orchagent apply value first, so a later add is seen to change it
+        ensure_application_of_updated_config(duthost, value,
+                                             cli_namespace_prefix)
+        duthost.shell("sonic-db-cli {} CONFIG_DB hdel 'PFC_WD|GLOBAL' "
+                      "POLL_INTERVAL".format(cli_namespace_prefix))
 
 
 def get_detection_restoration_times(duthost, ip_netns_namespace_prefix,
@@ -239,14 +241,22 @@ def test_pfcwd_interval_config_updates(
     detection_time, restoration_time = get_detection_restoration_times(
         duthost, ip_netns_namespace_prefix, cli_namespace_prefix)
     pre_status = max(detection_time, restoration_time)
-    field_pre_status_to_value_map = {
-        "existing": "{}".format(pre_status),
-        "nonexistent": ""
-    }
 
     prepare_pfcwd_interval_config(
-        duthost, field_pre_status_to_value_map[field_pre_status],
+        duthost, "{}".format(pre_status), field_pre_status == "existing",
         ip_netns_namespace_prefix, cli_namespace_prefix)
+
+    field_exists = duthost.shell(
+        "sonic-db-cli {} CONFIG_DB hexists 'PFC_WD|GLOBAL' POLL_INTERVAL".format(
+            cli_namespace_prefix))["stdout"].strip() in ("1", "True")
+    row_exists = duthost.shell(
+        "sonic-db-cli {} CONFIG_DB exists 'PFC_WD|GLOBAL'".format(
+            cli_namespace_prefix))["stdout"].strip() in ("1", "True")
+    logger.info("PFC_WD|GLOBAL exists: {}, POLL_INTERVAL exists: {}".format(
+        row_exists, field_exists))
+    pytest_assert(field_exists == (field_pre_status == "existing"),
+                  "POLL_INTERVAL presence {} does not match {}".format(
+                      field_exists, field_pre_status))
 
     tmpfile = generate_tmpfile(duthost)
     logger.info("tmpfile {} created for json patch of pfcwd poll interval "
@@ -254,12 +264,12 @@ def test_pfcwd_interval_config_updates(
     value = operation_to_new_value_map[oper]
     logger.info("value to be added to json patch: {}".format(value))
 
-    json_patch = [
-        {
-            "op": "{}".format(oper),
-            "path": "/PFC_WD/GLOBAL/POLL_INTERVAL",
-            "value": "{}".format(value)
-        }]
+    if oper == "add" and not row_exists:
+        json_patch = [{"op": "add", "path": "/PFC_WD/GLOBAL",
+                       "value": {"POLL_INTERVAL": value}}]
+    else:
+        json_patch = [{"op": oper, "path": "/PFC_WD/GLOBAL/POLL_INTERVAL",
+                       "value": value}]
     json_patch = format_json_patch_for_multiasic(
         duthost=duthost, json_data=json_patch,
         is_asic_specific=True, asic_namespaces=[asic_namespace])
@@ -267,8 +277,11 @@ def test_pfcwd_interval_config_updates(
     try:
         output = apply_patch(duthost, json_data=json_patch, dest_file=tmpfile)
 
-        if is_valid_config_update and is_valid_platform_and_version(
-                duthost, "PFC_WD", "PFCWD enable/disable", oper):
+        # A replace of a missing field fails, whatever its value
+        if is_valid_config_update \
+                and (oper == "add" or field_pre_status == "existing") \
+                and is_valid_platform_and_version(
+                    duthost, "PFC_WD", "PFCWD enable/disable", oper):
             expect_op_success(duthost, output)
             ensure_application_of_updated_config(duthost, value,
                                                  cli_namespace_prefix)

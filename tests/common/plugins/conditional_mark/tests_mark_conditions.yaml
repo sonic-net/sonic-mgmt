@@ -2914,6 +2914,13 @@ generic_config_updater/test_pfcwd_interval.py:
                    'Arista-7060X6-64PE-C256S2', 'Arista-7060X6-64PE-C224O8', 'Arista-7060X6-64PE-B-C512S2', 'Arista-7060X6-64PE-B-C448O16']
       - "'bmc' in topo_type"
 
+generic_config_updater/test_pfcwd_interval.py::test_pfcwd_interval_config_updates\[.*-nonexistent-:
+  regex: true
+  skip:
+    reason: "Deleting the last PFC_WD|GLOBAL field crashes orchagent without sonic-net/sonic-swss#4760 (202611/master onward)."
+    conditions:
+      - "release != 'master' and release < '202611'"
+
 generic_config_updater/test_pfcwd_status.py:
   skip:
     reason: "This test is not run on this topo type or version or topology or hwsku currently"
