@@ -2891,7 +2891,7 @@ class QosSaiBase(QosBase):
             """
             for a_asic in get_src_dst_asic_and_duts['all_asics']:
                 a_asic.run_redis_cmd(
-                    argv=["sonic-db-cli", '-s', 'CONFIG_DB', "HSET",
+                    argv=["sonic-db-cli", '-s', '--authenticate', 'CONFIG_DB', "HSET",
                           schedParam["profile"],
                           "weight",
                           schedParam["qosConfig"]

@@ -71,7 +71,7 @@ def enable_default_pfcwd_configuration(ensure_dut_readiness):
         "default_pfcwd_status", "")
     if pfc_status == 'disable':
         duthost.shell(
-            'sonic-db-cli -s CONFIG_DB hset \"DEVICE_METADATA|localhost\" '
+            'sonic-db-cli -s --authenticate CONFIG_DB hset \"DEVICE_METADATA|localhost\" '
             'default_pfcwd_status enable')
         # apply cofig to all namespaces also for multi-asic platforms
         for asic_id in duthost.get_asic_ids():

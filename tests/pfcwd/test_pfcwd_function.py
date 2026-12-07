@@ -155,7 +155,7 @@ class PfcCmd(object):
         asic = dut.get_queue_oid_asic_instance(queue_oid)
         asic.run_redis_cmd(
             argv=[
-                "sonic-db-cli", '-s', "COUNTERS_DB", "HSET",
+                "sonic-db-cli", '-s', '--authenticate', "COUNTERS_DB", "HSET",
                 "COUNTERS:{}".format(queue_oid),
                 "DEBUG_STORM", storm_status
             ]
@@ -185,13 +185,15 @@ class PfcCmd(object):
         if is_static_profile(asic, profile):
             asic.run_redis_cmd(
                 argv=[
-                    "sonic-db-cli", '-s', db, "HSET", table_template.format(profile), "static_th", static_th
+                    "sonic-db-cli", '-s', '--authenticate', db, "HSET",
+                    table_template.format(profile), "static_th", static_th
                 ]
             )
         else:
             asic.run_redis_cmd(
                 argv=[
-                    "sonic-db-cli", '-s', db, "HSET", table_template.format(profile), "dynamic_th", value
+                    "sonic-db-cli", '-s', '--authenticate', '--', db, "HSET",
+                    table_template.format(profile), "dynamic_th", value
                 ]
             )
 

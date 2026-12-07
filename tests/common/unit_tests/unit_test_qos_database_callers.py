@@ -34,20 +34,23 @@ def pfc():
 
 
 @pytest.mark.parametrize('database', ['APPL_DB', 'CONFIG_DB'])
-@pytest.mark.parametrize('static', [False, True])
-def test_buffer_updates_keep_database_and_threshold(pfc, database, static):
+@pytest.mark.parametrize('static,alpha', [(True, '3'), (False, '3'), (False, '-7')])
+def test_buffer_updates_keep_database_and_threshold(pfc, database, static, alpha):
     asic = Mock()
     asic.run_redis_cmd.return_value = ['4096'] if static else ['']
     dut = Mock()
     dut.get_port_asic_instance.return_value = asic
     pfc['PfcCmd'].isBufferInApplDb = staticmethod(lambda _: database == 'APPL_DB')
-    pfc['PfcCmd'].update_alpha(dut, 'Ethernet0', 'profile', '3', '4096')
+    pfc['PfcCmd'].update_alpha(dut, 'Ethernet0', 'profile', alpha, '4096')
     template = pfc['BF_PROFILE_TABLE'] if database == 'APPL_DB' else pfc['BF_PROFILE']
     assert asic.run_redis_cmd.call_args_list[0].kwargs['argv'] == [
         'sonic-db-cli', '-s', database, 'HGET', template.format('profile'), 'static_th']
+    writer = ['sonic-db-cli', '-s', '--authenticate']
+    if not static:
+        writer.append('--')
     assert asic.run_redis_cmd.call_args.kwargs['argv'] == [
-        'sonic-db-cli', '-s', database, 'HSET', template.format('profile'),
-        'static_th' if static else 'dynamic_th', '4096' if static else '3']
+        *writer, database, 'HSET', template.format('profile'),
+        'static_th' if static else 'dynamic_th', '4096' if static else alpha]
 
 
 @pytest.mark.parametrize('database', ['APPL_DB', 'CONFIG_DB'])
@@ -79,7 +82,7 @@ def test_storm_write_stays_on_queue_asic_and_counters_database(pfc):
     dut.get_queue_oid_asic_instance.return_value = asic
     pfc['PfcCmd'].set_storm_status(dut, 'oid:0x123', 'enabled')
     asic.run_redis_cmd.assert_called_once_with(argv=[
-        'sonic-db-cli', '-s', 'COUNTERS_DB', 'HSET', 'COUNTERS:oid:0x123', 'DEBUG_STORM', 'enabled'])
+        'sonic-db-cli', '-s', '--authenticate', 'COUNTERS_DB', 'HSET', 'COUNTERS:oid:0x123', 'DEBUG_STORM', 'enabled'])
 
 
 @pytest.mark.parametrize('status', ['enable', 'disable'])
@@ -108,4 +111,4 @@ def test_pfcwd_setup_uses_namespace_database_helper(status):
 def test_local_config_commands_do_not_request_cluster_mode(path):
     text = (ROOT / path).read_text()
     assert "redis-cli -n 4 -c " not in text
-    assert "sonic-db-cli -s CONFIG_DB " in text
+    assert "sonic-db-cli -s --authenticate CONFIG_DB " in text
