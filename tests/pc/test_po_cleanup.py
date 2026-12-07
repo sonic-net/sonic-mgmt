@@ -223,6 +223,8 @@ def test_po_cleanup_after_reload(duthosts, enum_rand_one_per_hwsku_frontend_host
     lag_facts = duthost.lag_facts(host=duthost.hostname)['ansible_facts']['lag_facts']
     port_channel_intfs = list(lag_facts['names'].keys())
     n_pc = len(port_channel_intfs)
+    if n_pc == 0:
+        pytest.skip("No PortChannel configured on {}, nothing to clean up after reload".format(duthost.hostname))
     pcs_sorted = sorted(port_channel_intfs, key=lag_numeric_key)
 
     # Add start marker to the DUT syslog
