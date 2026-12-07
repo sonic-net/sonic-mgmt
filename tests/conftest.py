@@ -333,6 +333,8 @@ def pytest_addoption(parser):
     ############################
     parser.addoption("--snappi_macsec", action="store_true", default=False,
                      help="Enable macsec on tgen links of testbed")
+    parser.addoption("--snappi_macsec_hw", action="store_true", default=False,
+                     help="Use the hardware (inline_crypto) TGEN MACsec engine; use with --snappi_macsec")
     parser.addoption("--enable_macsec", action="store_true", default=False,
                      help="Enable macsec on some links of testbed")
     parser.addoption("--macsec_profile", action="store", default="all",

@@ -1,6 +1,8 @@
 import pytest
 import logging
 import sys
+from importlib.metadata import version
+from packaging.version import Version
 from tests.common.helpers.assertions import pytest_require, pytest_assert                               # noqa: F401
 from tests.common.fixtures.conn_graph_facts import conn_graph_facts, fanout_graph_facts, \
     fanout_graph_facts_multidut                                                                         # noqa: F401
@@ -20,6 +22,14 @@ pytestmark = [
 ]
 if "--snappi_macsec" in sys.argv:
     pytestmark.append(pytest.mark.use_running_config_baseline)
+# HW (inline_crypto) TGEN MACsec engine needs the snappi model (hardware_acceleration) and snappi-ixnetwork 1.65.1.
+# snappi-ixnetwork does not pin snappi, so both are checked.
+MIN_MACSEC_HW_VERSIONS = {"snappi": "1.65.0", "snappi_ixnetwork": "1.65.1"}
+if "--snappi_macsec_hw" in sys.argv:
+    for _pkg, _min_version in MIN_MACSEC_HW_VERSIONS.items():
+        pytestmark.append(pytest.mark.skipif(
+            Version(version(_pkg)) < Version(_min_version),
+            reason="--snappi_macsec_hw needs {} >= {} (found {})".format(_pkg, _min_version, version(_pkg))))
 
 
 @pytest.fixture(autouse=True, scope='module')

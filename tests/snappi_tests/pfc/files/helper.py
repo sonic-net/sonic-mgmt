@@ -82,7 +82,8 @@ def run_pfc_test(api,
     Returns:
         N/A
     """
-    ptype = "--snappi_macsec" in sys.argv
+    # SW (encrypt_only) MACsec needs the IxNetwork Flow Statistics verifiers; HW MACsec uses the standard ones
+    ptype = "--snappi_macsec" in sys.argv and "--snappi_macsec_hw" not in sys.argv
     if snappi_extra_params is None:
         snappi_extra_params = SnappiTestParams()
 
