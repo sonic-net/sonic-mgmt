@@ -98,17 +98,17 @@ The test requires the following testbed configuration:
 3. **Configure drop monitor limit:**
    ```bash
    config sflow drop-monitor-limit <packets_per_second>
-  
+
    | `drop_monitor_limit` | Behavior |
    |----------------------|----------|
    | `0` | Drop monitoring disabled |
    | `1`-`500` | Drop monitoring enabled; rate limit in packets per second |
-   | any other value | Rejected (YANG range `0\|1..500`) | 
+   | any other value | Rejected (YANG range `0\|1..500`) |
    ```
 
 ### CONFIG_DB Schema
 
-The drop monitor feature adds one field, `drop_monitor_limit`, to the existing `SFLOW|global` entry. 
+The drop monitor feature adds one field, `drop_monitor_limit`, to the existing `SFLOW|global` entry.
 
 ```json
 {
@@ -192,8 +192,8 @@ The drop monitor feature adds one field, `drop_monitor_limit`, to the existing `
 
 **Expected Results:**
 - CONFIG_DB contains `SFLOW|global` has `drop_monitor_limit: 500`
-- APPL_DB contains `SFLOW_TABLE:global` has `drop_monitor_limit: 500` 
-- Show command displays `drop monitor limit 500` 
+- APPL_DB contains `SFLOW_TABLE:global` has `drop_monitor_limit: 500`
+- Show command displays `drop monitor limit 500`
 
 ---
 
@@ -769,15 +769,15 @@ def setup_sflow_drop_monitor(duthost, sflow_collector):
     """Setup sFlow with drop monitoring enabled"""
     # Enable sFlow
     duthost.shell("config sflow enable")
-    
+
     # Add collector
     duthost.shell(f"config sflow collector add test_collector {sflow_collector.ip}")
-    
+
     # Enable drop monitor
     duthost.shell("config sflow drop-monitor-limit 500")
-    
+
     yield
-    
+
     # Cleanup
     duthost.shell("config sflow drop-monitor-limit 0")
     duthost.shell("config sflow collector del test_collector")
@@ -785,7 +785,7 @@ def setup_sflow_drop_monitor(duthost, sflow_collector):
 
 
 class TestSflowDropNotification:
-    
+
     def test_drop_monitor_config(self, duthost, setup_sflow_drop_monitor):
         """Test Case 1: Verify drop monitor configuration"""
         # Verify CONFIG_DB
@@ -798,18 +798,18 @@ class TestSflowDropNotification:
 
         # No separate drop session table
         result = duthost.shell('redis-cli -n 4 keys "*DROP_SESSION*"')
-        assert result['stdout'].strip() == ''        
-    
+        assert result['stdout'].strip() == ''
+
     def test_acl_drop_notification(self, duthost, ptfadapter, setup_sflow_drop_monitor, sflow_collector):
         """Test Case 4: Verify ACL drop generates notification"""
         # Configure ACL drop rule
         acl_config = {...}  # ACL configuration
         duthost.copy(content=json.dumps(acl_config), dest="/tmp/acl.json")
         duthost.shell("config acl update full /tmp/acl.json")
-        
+
         # Start collector capture
         sflow_collector.start_capture()
-        
+
         # Send traffic matching ACL
         pkt = testutils.simple_tcp_packet(
             eth_dst=duthost.facts['router_mac'],
@@ -817,11 +817,11 @@ class TestSflowDropNotification:
             ip_dst="20.20.20.5"
         )
         ptfadapter.dataplane.send(ptf_port, str(pkt))
-        
+
         # Wait and verify
         time.sleep(2)
         drops = sflow_collector.get_drop_notifications()
-        
+
         assert len(drops) > 0, "No drop notifications received"
         assert drops[0]['reason'] == 258, "Drop reason should be ACL (258)"
 ```
