@@ -6521,9 +6521,25 @@ wol:
 #######################################
 wred/test_wred_counters.py:
   skip:
-    reason: "WRED/ECN is not supported on KVM switches."
+    reason: "WRED/ECN is not supported on KVM switches. The test does not support dualtor topologies."
+    conditions_logical_operator: or
     conditions:
       - "asic_type in ['vs']"
+      - "'dualtor' in topo_name"
+
+wred/test_wred_counters.py::test_wred_counters\[.*-ecn-.*-ect_enabled\]:
+  regex: true
+  skip:
+    reason: "The WRED ECN marked packets queue counter is not available on Mellanox SPC1."
+    conditions:
+      - "asic_type == 'mellanox' and asic_gen == 'spc1'"
+
+wred/test_wred_counters.py::test_wred_counters\[SRv6_.*\]:
+  regex: true
+  skip:
+    reason: "SRv6 is not supported on Mellanox SPC1-3."
+    conditions:
+      - "asic_type == 'mellanox' and asic_gen in ['spc1', 'spc2', 'spc3']"
 
 #######################################
 #####             zmq             #####
