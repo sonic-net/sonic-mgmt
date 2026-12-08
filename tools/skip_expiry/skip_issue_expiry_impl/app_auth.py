@@ -44,5 +44,5 @@ class GitHubAppTokenProvider:
             print(f"::add-mask::{token}", flush=True)
         self._token = token
         self._expires_at = expires_at
-        logger.info("Renewed GitHub App reporting token; expires at %s", expires_at.isoformat())
+        logger.info("GitHub App authentication renewed; expires at %s", expires_at.isoformat())
         return token
