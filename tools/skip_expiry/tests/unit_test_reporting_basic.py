@@ -14,6 +14,7 @@ from tools.skip_expiry.skip_issue_expiry_impl.reporting import (
 def _make_reporter() -> ProjectV2Reporter:
     reporter = ProjectV2Reporter.__new__(ProjectV2Reporter)
     reporter.token = "token"
+    reporter.token_provider = None
     reporter.project_id = "project"
     reporter.dry_run = False
     reporter.existing_items = {}
