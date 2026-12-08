@@ -1,3 +1,4 @@
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -5,6 +6,8 @@ from typing import Optional
 import jwt
 
 from .github_api import GitHubApiClient
+
+logger = logging.getLogger(__name__)
 
 
 class GitHubAppTokenProvider:
@@ -41,4 +44,5 @@ class GitHubAppTokenProvider:
             print(f"::add-mask::{token}", flush=True)
         self._token = token
         self._expires_at = expires_at
+        logger.info("Renewal complete")
         return token
