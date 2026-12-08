@@ -2,6 +2,7 @@ import ipaddress
 import logging
 import sys
 import re
+import random
 import pytest
 
 from tests.common.helpers.assertions import pytest_assert
@@ -60,6 +61,22 @@ def get_vlan_info(intf):
     return info
 
 
+def get_vlan_v4_v6_info(mg_facts):
+    """
+    Get the first ipv4 and the first ipv6 vlan info from minigraph facts
+    """
+    vlan_v4_info = None
+    vlan_v6_info = None
+    for intf in mg_facts['minigraph_vlan_interfaces']:
+        if vlan_v4_info is None and ipaddress.ip_address(intf["addr"]).version == 4:
+            vlan_v4_info = get_vlan_info(intf)
+
+        if vlan_v6_info is None and ipaddress.ip_address(intf["addr"]).version == 6:
+            vlan_v6_info = get_vlan_info(intf)
+
+    return vlan_v4_info, vlan_v6_info
+
+
 @pytest.fixture()
 def vlan_info(rand_selected_dut, tbinfo):
     """
@@ -68,7 +85,7 @@ def vlan_info(rand_selected_dut, tbinfo):
         rand_selected_dut: rand DUT host
         tbinfo: fixture provides information about testbed
     Return:
-        Name and prefix of ipv4/ipv6 vlans
+        Name and prefix of ipv4/ipv6 vlans, and the ASIC namespace owning them (None on single-ASIC)
         Sample output
         {
             "v4": {
@@ -81,23 +98,27 @@ def vlan_info(rand_selected_dut, tbinfo):
             }
         }
     """
-    mg_facts = rand_selected_dut.get_extended_minigraph_facts(tbinfo)
-    vlan_intf = mg_facts['minigraph_vlan_interfaces']
-    vlan_v4_info = None
-    vlan_v6_info = None
-    for intf in vlan_intf:
-        if vlan_v4_info is None and ipaddress.ip_address(intf["addr"]).version == 4:
-            vlan_v4_info = get_vlan_info(intf)
-
-        if vlan_v6_info is None and ipaddress.ip_address(intf["addr"]).version == 6:
-            vlan_v6_info = get_vlan_info(intf)
+    namespace = None
+    if rand_selected_dut.is_multi_asic:
+        # Each frontend ASIC owns its own VLANs (if any), so test the VLAN of one ASIC that has it
+        asic_vlan_infos = []
+        for asic in rand_selected_dut.frontend_asics:
+            asic_v4_info, asic_v6_info = get_vlan_v4_v6_info(asic.get_extended_minigraph_facts(tbinfo))
+            if asic_v4_info is not None and asic_v6_info is not None:
+                asic_vlan_infos.append((asic.namespace, asic_v4_info, asic_v6_info))
+        pytest_assert(asic_vlan_infos, "No frontend ASIC with ipv4 and ipv6 vlan")
+        namespace, vlan_v4_info, vlan_v6_info = random.choice(asic_vlan_infos)
+        logger.info("Selected namespace {} for VLAN interface test".format(namespace))
+    else:
+        vlan_v4_info, vlan_v6_info = get_vlan_v4_v6_info(rand_selected_dut.get_extended_minigraph_facts(tbinfo))
 
     pytest_assert(vlan_v4_info is not None, "Not ipv4 vlan")
     pytest_assert(vlan_v6_info is not None, "Not ipv6 vlan")
 
     yield {
         "v4": vlan_v4_info,
-        "v6": vlan_v6_info
+        "v6": vlan_v6_info,
+        "namespace": namespace
     }
 
 
@@ -149,7 +170,8 @@ def vlan_interface_tc1_add_duplicate(duthost, vlan_info):
             "value": {}
         }
     ]
-    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True)
+    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True,
+                                                 asic_namespaces=[vlan_info["namespace"]])
 
     logger.info("json patch {}".format(json_patch))
 
@@ -235,7 +257,8 @@ def vlan_interface_tc1_xfail(duthost, vlan_info):
                 "value": {}
             }
         ]
-        json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True)
+        json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True,
+                                                     asic_namespaces=[vlan_info["namespace"]])
 
         tmpfile = generate_tmpfile(duthost)
         logger.info("tmpfile {}".format(tmpfile))
@@ -247,7 +270,7 @@ def vlan_interface_tc1_xfail(duthost, vlan_info):
             delete_tmpfile(duthost, tmpfile)
 
 
-def vlan_interface_tc1_add_new(duthost):
+def vlan_interface_tc1_add_new(duthost, vlan_info):
     """ Add an brand new vlan interface Vlan1001
 
     Sample output:
@@ -307,7 +330,8 @@ def vlan_interface_tc1_add_new(duthost):
             }
         }
     ]
-    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True)
+    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True,
+                                                 asic_namespaces=[vlan_info["namespace"]])
 
     tmpfile = generate_tmpfile(duthost)
     logger.info("tmpfile {}".format(tmpfile))
@@ -366,7 +390,8 @@ def vlan_interface_tc1_replace(duthost, vlan_info):
             "value": {}
         }
     ]
-    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True)
+    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True,
+                                                 asic_namespaces=[vlan_info["namespace"]])
 
     tmpfile = generate_tmpfile(duthost)
     logger.info("tmpfile {}".format(tmpfile))
@@ -386,12 +411,14 @@ def vlan_interface_tc1_replace(duthost, vlan_info):
 def vlan_interface_tc1_remove(duthost, vlan_info):
     """ Remove all VLAN intf, together with the DHCP servers that depend on them
     """
-    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+    config_facts = duthost.config_facts(host=duthost.hostname, source="running",
+                                        namespace=vlan_info["namespace"])['ansible_facts']
     json_patch = [{"op": "remove", "path": "/VLAN_INTERFACE"}]
     json_patch += [{"op": "remove", "path": "/VLAN/{}/{}".format(vlan, field)}
                    for vlan, entry in config_facts.get('VLAN', {}).items()
                    for field in ("dhcp_servers", "dhcpv6_servers") if field in entry]
-    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True)
+    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True,
+                                                 asic_namespaces=[vlan_info["namespace"]])
 
     tmpfile = generate_tmpfile(duthost)
     logger.info("tmpfile {}".format(tmpfile))
@@ -423,25 +450,28 @@ def test_vlan_interface_tc1_suite(rand_selected_dut, vlan_info, loganalyzer, tbi
         ])
     vlan_interface_tc1_add_duplicate(rand_selected_dut, vlan_info)
     vlan_interface_tc1_xfail(rand_selected_dut, vlan_info)
-    vlan_interface_tc1_add_new(rand_selected_dut)
+    vlan_interface_tc1_add_new(rand_selected_dut, vlan_info)
     vlan_interface_tc1_replace(rand_selected_dut, vlan_info)
     vlan_interface_tc1_remove(rand_selected_dut, vlan_info)
 
 
-def test_vlan_interface_tc2_incremental_change(rand_selected_dut):
+def test_vlan_interface_tc2_incremental_change(rand_selected_dut, vlan_info):
     """ Incremental test for VLAN interface
 
     Note: Current topo doesn't contain those change.
     MTU and admin_status incremental change is not support as of 12/10/2021
     """
+    # On multi-ASIC, each ASIC has its own VLAN, so use the VLAN of the selected ASIC
+    vlan_name = vlan_info["v4"]["name"] if rand_selected_dut.is_multi_asic else "Vlan{}".format(EXIST_VLAN_ID)
     json_patch = [
         {
             "op": "add",
-            "path": "/VLAN/Vlan{}/description".format(EXIST_VLAN_ID),
-            "value": "incremental test for Vlan{}".format(EXIST_VLAN_ID)
+            "path": "/VLAN/{}/description".format(vlan_name),
+            "value": "incremental test for {}".format(vlan_name)
         }
     ]
-    json_patch = format_json_patch_for_multiasic(duthost=rand_selected_dut, json_data=json_patch, is_asic_specific=True)
+    json_patch = format_json_patch_for_multiasic(duthost=rand_selected_dut, json_data=json_patch, is_asic_specific=True,
+                                                 asic_namespaces=[vlan_info["namespace"]])
 
     tmpfile = generate_tmpfile(rand_selected_dut)
     logger.info("tmpfile {}".format(tmpfile))

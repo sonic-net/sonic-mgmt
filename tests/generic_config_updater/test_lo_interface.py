@@ -324,6 +324,27 @@ def lo_interface_tc1_remove(duthost, lo_intf):
         delete_tmpfile(duthost, tmpfile)
 
 
+def check_lo_vrf(duthost, lo_intf, vrf_name):
+    """Check that Loopback0 keeps its addresses and is bound to vrf_name"""
+    if not duthost.is_multi_asic:
+        check_show_ip_intf(
+            duthost, DEFAULT_LOOPBACK,
+            [lo_intf["ip"], vrf_name], [], is_ipv4=True)
+        check_show_ip_intf(
+            duthost, DEFAULT_LOOPBACK,
+            [lo_intf["ipv6"].lower(), vrf_name], [], is_ipv4=False)
+        return
+    # 'show ip interfaces' reads the interface master from the host namespace only, so on multi-ASIC
+    # DUTs it reports no VRF for ASIC interfaces: check the VRF binding in each ASIC namespace instead
+    check_show_ip_intf(duthost, DEFAULT_LOOPBACK, [lo_intf["ip"]], [], is_ipv4=True)
+    check_show_ip_intf(duthost, DEFAULT_LOOPBACK, [lo_intf["ipv6"].lower()], [], is_ipv4=False)
+    for asic in duthost.frontend_asics:
+        link = duthost.shell("{}ip -o link show {}".format(asic.ns_arg, DEFAULT_LOOPBACK))["stdout"].split()
+        master = link[link.index("master") + 1] if "master" in link else None
+        pytest_assert(master == vrf_name, "{} is not bound to {} in {}: master {}".format(
+            DEFAULT_LOOPBACK, vrf_name, asic.namespace, master))
+
+
 def setup_vrf_config(duthost, lo_intf):
     """Create two vrf and bind Loopback0 to Vrf_01
 
@@ -337,11 +358,35 @@ def setup_vrf_config(duthost, lo_intf):
     C>* 10.1.0.32/32 is directly connected, Loopback0, 00:00:13
 
     """
-    cmds = []
-    cmds.append("config vrf add Vrf_01")
-    cmds.append("config vrf add Vrf_02")
+    if duthost.is_multi_asic:
+        # 'config vrf add' only writes the host CONFIG_DB, but Loopback0 vrf_name is patched in
+        # localhost and every ASIC namespace, so create the VRFs in all of them
+        json_patch = [
+            {
+                "op": "add",
+                "path": "/VRF",
+                "value": {
+                    "Vrf_01": {},
+                    "Vrf_02": {}
+                }
+            }
+        ]
+        json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch)
 
-    output = duthost.shell_cmds(cmds=cmds)
+        tmpfile = generate_tmpfile(duthost)
+        logger.info("tmpfile {}".format(tmpfile))
+
+        try:
+            output = apply_patch(duthost, json_data=json_patch, dest_file=tmpfile)
+            expect_op_success(duthost, output)
+        finally:
+            delete_tmpfile(duthost, tmpfile)
+    else:
+        cmds = []
+        cmds.append("config vrf add Vrf_01")
+        cmds.append("config vrf add Vrf_02")
+
+        output = duthost.shell_cmds(cmds=cmds)
 
     json_patch = [
         {
@@ -359,12 +404,7 @@ def setup_vrf_config(duthost, lo_intf):
         output = apply_patch(duthost, json_data=json_patch, dest_file=tmpfile)
         expect_op_success(duthost, output)
 
-        check_show_ip_intf(
-            duthost, DEFAULT_LOOPBACK,
-            [lo_intf["ip"], "Vrf_01"], [], is_ipv4=True)
-        check_show_ip_intf(
-            duthost, DEFAULT_LOOPBACK,
-            [lo_intf["ipv6"].lower(), "Vrf_01"], [], is_ipv4=False)
+        check_lo_vrf(duthost, lo_intf, "Vrf_01")
 
         check_vrf_route_for_intf(duthost, "Vrf_01",
                                  DEFAULT_LOOPBACK, is_ipv4=True)
@@ -416,12 +456,7 @@ def test_lo_interface_tc2_vrf_change(duthosts, rand_one_dut_front_end_hostname, 
         output = apply_patch(duthost, json_data=json_patch, dest_file=tmpfile)
         expect_op_success(duthost, output)
 
-        check_show_ip_intf(
-            duthost, DEFAULT_LOOPBACK,
-            [lo_intf["ip"], "Vrf_02"], [], is_ipv4=True)
-        check_show_ip_intf(
-            duthost, DEFAULT_LOOPBACK,
-            [lo_intf["ipv6"].lower(), "Vrf_02"], [], is_ipv4=False)
+        check_lo_vrf(duthost, lo_intf, "Vrf_02")
 
         check_vrf_route_for_intf(
             duthost, "Vrf_02", DEFAULT_LOOPBACK, is_ipv4=True)
