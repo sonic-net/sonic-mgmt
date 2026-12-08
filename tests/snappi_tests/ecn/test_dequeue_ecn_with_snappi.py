@@ -14,6 +14,11 @@ logger = logging.getLogger(__name__)
 pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
 
 
+@pytest.fixture(autouse=True, scope="module")
+def number_of_tx_rx_ports():
+    yield (1, 1)
+
+
 # Per-ASIC ECN dequeue test parameters.
 # Broadcom devices have a different queue kmin and require more packets to be
 # sent to see the marked packets at the end of the flow.
