@@ -451,6 +451,12 @@ def parse_dpg(dpg, hname):
                 # Skip PortChannel inside Vlan
                 if member in pcs:
                     continue
+                if member not in port_alias_to_name_map and member in port_alias_asic_map:
+                    # ASIC minigraphs may list VLAN members by ASIC port name
+                    vmbr_list[i] = port_alias_asic_map[member]
+                    ports[vmbr_list[i]] = {
+                        'name': vmbr_list[i], 'alias': port_name_to_alias_map[vmbr_list[i]]}
+                    continue
                 vmbr_list[i] = port_alias_to_name_map[member]
                 ports[port_alias_to_name_map[member]] = {
                     'name': port_alias_to_name_map[member], 'alias': member}
