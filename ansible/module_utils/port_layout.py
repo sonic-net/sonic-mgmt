@@ -310,30 +310,6 @@ def _add_fanout_baseline(target, fanout, peer_cage, baseline, is_data, dut_name)
     return neighbors
 
 
-def generate_fanout_baseline(cages, base_ports, connections, fanouts, dut_name):
-    """Resolve original peer layouts from the unmodified physical connection graph."""
-    if not dut_name:
-        raise ValueError("DUT name is required for physical fanout ownership")
-    data_cages = _data_cages(cages)
-    peers = {}
-    for cage, choices in cages.items():
-        name, peer_cage, _, baseline, _, _ = _fanout_wiring(
-            cage, choices, base_ports, connections, fanouts, dut_name)
-        peer = peers.setdefault(name, {
-            "hwsku": fanouts[name]["hwsku"], "dut_name": dut_name, "cages": {}, "ports": {},
-            "port_vlans": {}, "device_neighbors": {},
-        })
-        if peer_cage in peer["cages"]:
-            raise ValueError("Multiple DUT cages share fanout cage " + peer_cage)
-        _add_fanout_baseline(peer, fanouts[name], peer_cage, baseline, cage in data_cages, dut_name)
-    for name, peer in peers.items():
-        if "cable_lengths" in fanouts[name]:
-            peer["cable_lengths"] = remap_cable_lengths(
-                fanouts[name].get("current_ports", fanouts[name]["base_ports"]),
-                peer["ports"], fanouts[name]["cable_lengths"])
-    return peers
-
-
 def select_modes(cages, cables, connections, base_ports, vlans, min_subports=0, max_nodes=100000,
                  current_ports=None, fanouts=None, dut_name=None):
     """Cover configured data-port modes independently of compatible PTF links.
@@ -494,6 +470,7 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
             "BREAKOUT_CFG": {cage: {"brkout_mode": choice["mode"]} for cage, choice in selected.items()},
             "INTERFACE": interfaces,
         },
+        "min_subports": min_subports,
         "port_vlan_map": port_vlans,
         "service_ports": sorted(service_ports, key=natural_key),
         "routed_port_indices": routed_indices,
@@ -518,10 +495,14 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
         peers = {}
         for choice in selected.values():
             pair = choice["fanout"]
+            peer_hwsku = fanouts[pair["name"]]["hwsku"]
             peer = peers.setdefault(pair["name"], {
-                "hwsku": fanouts[pair["name"]]["hwsku"], "dut_name": dut_name,
+                "hwsku": peer_hwsku, "dut_name": dut_name,
                 "cages": {}, "ports": {}, "port_vlans": {}, "device_neighbors": {},
-                "baseline": {"cages": {}, "ports": {}, "port_vlans": {}, "device_neighbors": {}},
+                "baseline": {
+                    "hwsku": peer_hwsku, "dut_name": dut_name,
+                    "cages": {}, "ports": {}, "port_vlans": {}, "device_neighbors": {},
+                },
             })
             if pair["cage"] in peer["cages"]:
                 raise ValueError("Multiple DUT cages share fanout cage " + pair["cage"])
@@ -712,3 +693,28 @@ def generate_fanout_config(config, layout, cages):
                 raise ValueError("Fanout cable annotations contain unrelated ports")
             generated["CABLE_LENGTH"].setdefault(group, {}).update(rows)
     return generated
+
+
+def fanout_running_matches(running, desired, layout, cages):
+    """Return True when the fanout's running CONFIG_DB already matches the owned cage layout."""
+    if not isinstance(running, dict) or not isinstance(running.get("PORT"), dict):
+        return False
+    owned = {name for cage in layout["cages"] for choice in cages[cage] for name in choice["ports"]}
+    running_ports = {name: row for name, row in running["PORT"].items() if name in owned}
+    if set(running_ports) != set(layout["ports"]):
+        return False
+    for name, row in layout["ports"].items():
+        current = running_ports[name]
+        if any(field not in current or port_field_value(field, current[field]) != port_field_value(field, value)
+               for field, value in row.items()):
+            return False
+    for table in ("VLAN_MEMBER", "DEVICE_NEIGHBOR"):
+        port_key = (lambda k: k.split("|")[-1]) if table == "VLAN_MEMBER" else (lambda k: k)
+        if ({k: v for k, v in running.get(table, {}).items() if port_key(k) in owned}
+                != {k: v for k, v in desired.get(table, {}).items() if port_key(k) in owned}):
+            return False
+    for group, rows in desired.get("CABLE_LENGTH", {}).items():
+        if ({k: v for k, v in running.get("CABLE_LENGTH", {}).get(group, {}).items() if k in owned}
+                != {k: v for k, v in rows.items() if k in owned}):
+            return False
+    return True

@@ -984,10 +984,12 @@ def main():
             rc, output, error = module.run_command(["sonic-cfggen", "-d", "--print-data"])
             if rc:
                 module.fail_json(msg="Failed to read Generic CONFIG_DB facts: " + error)
-            config = json.loads(output)
-            if (layout.get("profile") != "generic" or layout.get("deployment") != "active"
-                    or layout.get("hwsku") != config.get("DEVICE_METADATA", {}).get("localhost", {}).get("hwsku")):
-                module.fail_json(msg="Generic layout is not active for the running HWSKU")
+            loaded = json.loads(output)
+            metadata = loaded.get("DEVICE_METADATA", {}).get("localhost", {})
+            if layout.get("profile") != "generic" or layout.get("hwsku") != metadata.get("hwsku"):
+                module.fail_json(msg="Generic layout does not match the running HWSKU")
+            if not metadata.get("bgp_asn"):
+                config = loaded
         results = parse_xml(filename, m_args['host'], namespace, config)
         results_clean = json.loads(json.dumps(results, cls=minigraph_encoder))
         module.exit_json(ansible_facts=results_clean)

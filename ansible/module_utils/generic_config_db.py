@@ -9,19 +9,13 @@ import tempfile
 GENERIC_PORT_CONFIG_FILE = "/etc/sonic/port_config_generic.json"
 
 
-def generic_port_config_state(hwsku, dut_name=None, testbed_name=None):
-    """Read the deployment marker; named inspection requires an active pytest layout."""
-    if testbed_name is not None and (not testbed_name or not dut_name):
-        raise ValueError("Named Generic inspection requires testbed_name and dut_name")
-
+def generic_port_config_state(hwsku, dut_name=None):
+    """Read the saved Generic layout and peer baseline marker on the DUT."""
     try:
         with open(GENERIC_PORT_CONFIG_FILE, encoding="utf-8") as source:
             layout = json.load(source)
     except FileNotFoundError:
-        if testbed_name is None:
-            return {"config": None, "needs_restore": False}
-        raise ValueError("Generic layout marker is missing for {}; run add-topo and deploy-mg first".format(
-            testbed_name)) from None
+        return {"config": None, "needs_restore": False}
     except (OSError, ValueError) as error:
         raise ValueError("Cannot read {}: {}".format(GENERIC_PORT_CONFIG_FILE, error)) from error
 
@@ -34,35 +28,11 @@ def generic_port_config_state(hwsku, dut_name=None, testbed_name=None):
     if any(not isinstance(row, dict) or not row.get("lanes") or not str(row.get("speed", "")).isdigit()
            for row in ports.values()):
         raise ValueError("Invalid Generic PORT expectations")
-    if testbed_name is not None:
-        _validate_deployed_generic_layout(layout, testbed_name)
+    for peer in (layout.get("fanout_config") or {}).values():
+        if isinstance(peer, dict) and isinstance(peer.get("baseline"), dict):
+            peer["baseline"].setdefault("hwsku", peer.get("hwsku"))
+            peer["baseline"].setdefault("dut_name", peer.get("dut_name") or layout.get("dut_name"))
     return {"config": layout, "needs_restore": True}
-
-
-def _validate_deployed_generic_layout(layout, testbed_name):
-    if layout.get("deployment") != "active" or layout.get("testbed") != testbed_name:
-        raise ValueError("Generic layout is not active for {}; run add-topo and deploy-mg first".format(testbed_name))
-    for field in ("hwsku", "dut_type"):
-        if not isinstance(layout.get(field), str) or not layout[field]:
-            raise ValueError("Missing or invalid Generic layout {}".format(field))
-
-    config = layout["config"]
-    mapping = layout.get("port_vlan_map")
-    if not isinstance(mapping, dict) or not mapping or any(
-            not re.fullmatch(r"0|[1-9][0-9]*", index) or int(index) >= len(config["PORT"]) for index in mapping):
-        raise ValueError("Invalid Generic port_vlan_map")
-    routed = layout.get("routed_port_indices")
-    if not isinstance(routed, list) or any(type(index) is not int or str(index) not in mapping for index in routed):
-        raise ValueError("Invalid Generic routed_port_indices")
-
-    vlans = config.get("VLAN")
-    interfaces = config.get("VLAN_INTERFACE")
-    if not isinstance(vlans, dict) or len(vlans) != 1 or not isinstance(interfaces, dict):
-        raise ValueError("Generic layout must contain one VLAN and its VLAN_INTERFACE")
-    vlan, row = next(iter(vlans.items()))
-    vlanid = str(row.get("vlanid", "")) if isinstance(row, dict) else ""
-    if vlan not in interfaces or not vlanid.isdecimal() or not 1 <= int(vlanid) <= 4094:
-        raise ValueError("Invalid Generic VLAN configuration")
 
 
 class GenericConfigDB:

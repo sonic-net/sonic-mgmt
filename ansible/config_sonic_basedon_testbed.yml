@@ -302,115 +302,99 @@
       - card_type | default('fixed') != 'supervisor'
 
   - name: Synchronize Generic or previously Generic fanouts in standard deploy-mg
+    vars:
+      fanout_targets: >-
+        {{ ((generic_layout | default({})).get('fanout_config') if topo == 'generic'
+            else ((generic_port_config_state | default({})).get('config') or {}).get('fanout_config'))
+           | default({}, true) }}
     block:
-      - name: Collect current native peer capabilities and complete wiring
-        include_role:
-          name: fanout
-          tasks_from: port_layout_facts
+      - name: Reuse the saved Generic layout when inputs match
         vars:
-          port_layout_dut: "{{ inventory_hostname }}"
-
-      - name: Generate the Generic CONFIG_DB layout from native capabilities and wiring
-        port_alias:
-          hwsku: "{{ hwsku }}"
-          generate_config: true
-          device_conn: "{{ fanout_layout_graph.ansible_facts.device_conn[inventory_hostname] }}"
-          vlan_map: "{{ device_vlan_map_list[inventory_hostname] }}"
-          dhcp_servers: "{{ dhcp_servers | default([]) }}"
-          dhcpv6_servers: "{{ dhcpv6_servers | default([]) }}"
-          min_subports: "{{ generic_min_subports | default(0) }}"
-          fanout_facts: "{{ fanout_port_config_facts }}"
-          fanout_baseline: "{{ generic_port_config_state.config.fanout_config | default(omit, true) }}"
-          dut_name: "{{ inventory_hostname }}"
-        become: true
-        register: generic_port_plan
-        when: topo == 'generic'
-
-      - name: Use the freshly generated Generic layout
+          saved_generic: "{{ (generic_port_config_state | default({})).get('config') or {} }}"
+          saved_vlan: "{{ ((saved_generic.get('config') or {}).get('VLAN') or {}).get('Vlan1000') or {} }}"
         set_fact:
-          generic_layout: >-
-            {{ generic_port_plan.ansible_facts.port_config |
-               combine({'testbed': testbed_name, 'dut_type': vm_topo_config.dut_type}) }}
-        when: topo == 'generic'
+          generic_layout: "{{ saved_generic }}"
+        when:
+          - topo == 'generic'
+          - saved_generic | length > 0
+          - (saved_generic.get('min_subports', 0) | int) == (generic_min_subports | default(0) | int)
+          - (saved_vlan.get('dhcp_servers', []) | list) == (dhcp_servers | default([]) | list)
+          - (saved_vlan.get('dhcpv6_servers', []) | list) == (dhcpv6_servers | default([]) | list)
+          - (saved_generic.get('fanout_config') or {}) | length > 0
 
-      - name: Verify the Generic plan against the prepared PTF interfaces
-        when: topo == 'generic'
+      - name: Generate Generic layout when no matching saved plan exists
+        when: topo == 'generic' and generic_layout is not defined
         block:
-        - name: Add the Generic PTF management host
-          add_host:
-            name: "{{ testbed_facts.ptf_ip }}"
-            groups:
-              - ptf
+          - name: Collect current native peer capabilities and complete wiring
+            include_role:
+              name: fanout
+              tasks_from: port_layout_facts
+            vars:
+              port_layout_dut: "{{ inventory_hostname }}"
 
-        - name: Read the prepared PTF VLAN interfaces
-          command: ip -j -d link show type vlan
-          delegate_to: "{{ testbed_facts.ptf_ip if topo == 'generic' else inventory_hostname }}"
-          check_mode: false
-          changed_when: false
-          register: generic_ptf_links
+          - name: Generate the Generic CONFIG_DB layout from native capabilities and wiring
+            port_alias:
+              hwsku: "{{ hwsku }}"
+              generate_config: true
+              device_conn: "{{ fanout_layout_graph.ansible_facts.device_conn[inventory_hostname] }}"
+              vlan_map: "{{ device_vlan_map_list[inventory_hostname] }}"
+              dhcp_servers: "{{ dhcp_servers | default([]) }}"
+              dhcpv6_servers: "{{ dhcpv6_servers | default([]) }}"
+              min_subports: "{{ generic_min_subports | default(0) }}"
+              fanout_facts: "{{ fanout_port_config_facts }}"
+              fanout_baseline: "{{ ((generic_port_config_state | default({})).get('config') or {}).get('fanout_config') | default(omit, true) }}"
+              dut_name: "{{ inventory_hostname }}"
+            become: true
+            register: generic_port_plan
 
-        - name: Require the fresh Generic plan to match the prepared PTF wiring
-          vars:
-            ptf_links: >-
-              {{ generic_ptf_links.stdout | from_json | selectattr('ifname', 'defined') |
-                 selectattr('ifname', 'match', '^eth(0|[1-9][0-9]*)$') | list }}
-            ptf_vlan_map: >-
-              {{ dict(ptf_links | map(attribute='ifname') | map('regex_replace', '^eth', '') | map('int') |
-                      zip(ptf_links | map(attribute='linkinfo.info_data.id') | map('int'))) }}
-            planned_vlan_map: >-
-              {{ dict(generic_layout.port_vlan_map.keys() | map('int') |
-                      zip(generic_layout.port_vlan_map.values() | map('int'))) }}
-          assert:
-            that: ptf_vlan_map == planned_vlan_map
-            fail_msg: "Generic PTF index-to-VLAN mapping differs from the deploy plan; run add-topo before deploy-mg"
+          - name: Use the freshly generated Generic layout
+            set_fact:
+              generic_layout: "{{ generic_port_plan.ansible_facts.port_config }}"
 
-      - name: Record the paired layout before fanout application
-        copy:
-          content: "{{ generic_layout | combine({'deployment': 'pending'}) | to_nice_json }}"
-          dest: /etc/sonic/port_config_generic.json
-          mode: "0600"
-        become: true
-        when: topo == 'generic'
-
-      - name: Calculate original native peer layouts for ordinary restoration
-        port_alias:
-          hwsku: "{{ hwsku }}"
-          restore_fanout: true
-          device_conn: "{{ fanout_layout_graph.ansible_facts.device_conn[inventory_hostname] }}"
-          fanout_facts: "{{ fanout_port_config_facts }}"
-          fanout_baseline: "{{ generic_port_config_state.config.fanout_config | default(omit, true) }}"
-          dut_name: "{{ inventory_hostname }}"
-        become: true
-        when: topo != 'generic'
-
-      - name: Generate native fanout startup configuration for paired cages
-        port_alias:
-          hwsku: "{{ item.value.hwsku }}"
-          fanout_layout: "{{ item.value }}"
-        delegate_to: "{{ item.key }}"
-        become: true
+      - name: Select existing native SONiC fanout credentials
         vars:
-          ansible_python_interpreter: "{{ hostvars[item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
-        loop: >-
-          {{ ((generic_layout | default({})).get('fanout_config')
-              if topo == 'generic' else (fanout_restore_config | default({}))) | dict2items }}
+          login: "{{ hostvars[item.key] }}"
+        set_fact:
+          ansible_ssh_user: >-
+            {{ login.fanout_tacacs_user | default(login.fanout_tacacs_sonic_user | default(login.fanout_sonic_user)) }}
+          ansible_ssh_pass: >-
+            {{ login.fanout_tacacs_password if login.fanout_tacacs_user is defined else
+               (login.fanout_tacacs_sonic_password if login.fanout_tacacs_sonic_user is defined
+                else login.fanout_sonic_password) }}
+        delegate_to: "{{ item.key }}"
+        delegate_facts: true
+        loop: "{{ fanout_targets | dict2items }}"
         loop_control:
           label: "{{ item.key }}"
+        no_log: true
 
-      - name: Reload native fanout CONFIG_DB
-        command: config reload -y -f
+      - name: Apply native fanout startup configuration for paired cages
+        port_alias:
+          hwsku: "{{ (item.value if topo == 'generic' else item.value.baseline).hwsku }}"
+          fanout_layout: "{{ item.value if topo == 'generic' else item.value.baseline }}"
         delegate_to: "{{ item.key }}"
         become: true
         vars:
           ansible_python_interpreter: "{{ hostvars[item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
+        loop: "{{ fanout_targets | dict2items }}"
+        loop_control:
+          label: "{{ item.key }}"
+        register: fanout_startup_updates
+
+      - name: Reload native fanout CONFIG_DB when running cages differ
+        command: config reload -y -f
+        delegate_to: "{{ item.item.key }}"
+        become: true
+        vars:
+          ansible_python_interpreter: "{{ hostvars[item.item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
         async: 900
         poll: 10
-        loop: >-
-          {{ ((generic_layout | default({})).get('fanout_config')
-              if topo == 'generic' else (fanout_restore_config | default({}))) | dict2items }}
+        loop: "{{ fanout_startup_updates.results | default([]) }}"
         loop_control:
-          label: "{{ item.key }}"
-        when: not ansible_check_mode
+          label: "{{ item.item.key }}"
+        when:
+          - not ansible_check_mode
+          - item.reload_needed | default(false) | bool
     when:
       - deploy | default(false) | bool
       - init_cfg_profile is not defined
@@ -1651,17 +1635,6 @@
         become: true
         shell: config save -y
         when: save is defined and save|bool == true
-
-      - name: Publish active Generic layout after the native reload and save
-        copy:
-          content: "{{ generic_layout | combine({'deployment': 'active'}) | to_nice_json }}"
-          dest: /etc/sonic/port_config_generic.json
-          mode: "0600"
-        become: true
-        when:
-          - topo == 'generic'
-          - init_cfg_profile is not defined
-          - save | default(false) | bool
 
       - name: Remove Generic layout inputs only after successful ordinary restoration
         file:

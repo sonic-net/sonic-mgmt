@@ -386,7 +386,7 @@ class TestbedInfo(object):
         return map
 
     def load_runtime_topology(self, tb_name, get_fixture):
-        """Resolve the deployed layout only when running tests on a Generic testbed."""
+        """Derive the deployed layout from DUT CONFIG_DB when running tests on a Generic testbed."""
         tb = self.testbed_topo.get(tb_name, {})
         if tb.get("topo", {}).get("type") == "generic":
             from tests.common.devices.base import AnsibleHostBase
@@ -396,22 +396,43 @@ class TestbedInfo(object):
             get_fixture("ipv6_only_mgmt_enabled")
             hostname = tb["duts"][0]
             dut = AnsibleHostBase(get_fixture("ansible_adhoc"), hostname)
-            result = dut.port_alias(inspect_config=True, testbed_name=tb_name, dut_name=hostname, verbose=False)
-            self.apply_generic_layout(tb_name, result["ansible_facts"]["generic_port_config_state"]["config"])
+            result = dut.command("sonic-cfggen -d --print-data", verbose=False)
+            self.apply_generic_config(tb_name, json.loads(result["stdout"]))
         return tb
 
-    def apply_generic_layout(self, tb_name, layout):
+    def apply_generic_config(self, tb_name, config):
         tb = self.testbed_topo[tb_name]
-        config = layout["config"]
-        properties = tb["topo"]["properties"]
-        properties["configuration_properties"] = {"common": {"dut_type": layout["dut_type"]}}
-        topo = properties["topology"]
-        topo["host_interfaces"] = sorted(int(index) for index in layout["port_vlan_map"])
-        name, row = next(iter(config["VLAN"].items()))
+        metadata = config.get("DEVICE_METADATA", {}).get("localhost", {}) if isinstance(config, dict) else {}
+        ports = config.get("PORT") if isinstance(config, dict) else None
+        vlans = config.get("VLAN") if isinstance(config, dict) else None
+        dut_type = metadata.get("type")
+        if (not isinstance(ports, dict) or not ports or not isinstance(vlans, dict) or len(vlans) != 1
+                or not isinstance(dut_type, str) or not dut_type or metadata.get("bgp_asn")):
+            raise ValueError("Generic CONFIG_DB is not deployed for {}; run deploy-mg first".format(tb_name))
+        port_names = sorted(ports, key=lambda item: [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", item)])
+        port_index = {name: idx for idx, name in enumerate(port_names)}
+        name, row = next(iter(vlans.items()))
         vlanid = int(row["vlanid"])
-        routed = set(layout["routed_port_indices"])
-        vlan = {"id": vlanid, "tag": vlanid, "intfs": [i for i in topo["host_interfaces"] if i not in routed]}
-        for key in config["VLAN_INTERFACE"]:
+        vlan_intfs = sorted(
+            port_index[key.split("|", 1)[1]]
+            for key in config.get("VLAN_MEMBER", {})
+            if "|" in key and key.split("|", 1)[0] == name and key.split("|", 1)[1] in port_index
+        )
+        routed = {
+            port_index[key.split("|", 1)[0]]
+            for key in config.get("INTERFACE", {})
+            if key.split("|", 1)[0] in port_index
+        }
+        host_interfaces = sorted(set(vlan_intfs) | routed)
+        if not host_interfaces:
+            raise ValueError("Generic CONFIG_DB has no mapped test interfaces for {}; run deploy-mg first".format(
+                tb_name))
+        properties = tb["topo"]["properties"]
+        properties["configuration_properties"] = {"common": {"dut_type": dut_type}}
+        topo = properties["topology"]
+        topo["host_interfaces"] = host_interfaces
+        vlan = {"id": vlanid, "tag": vlanid, "intfs": [i for i in host_interfaces if i not in routed]}
+        for key in config.get("VLAN_INTERFACE", {}):
             interface, separator, prefix = key.partition("|")
             if separator and interface == name:
                 vlan["prefix_v6" if ":" in prefix else "prefix"] = prefix
