@@ -219,12 +219,21 @@ def remove_mirror_session(duthost, session_name, *, on_binding=None, pending_cle
     for port, direction in sorted(to_detach):
         with collect_cleanup_error(errors, f'wait for {port}|{direction} to detach'):
             if port.startswith('PortChannel'):
+                # The binding is on the LAG object or on each member, by SAI capability.
                 wait_for_lag_sample_detach(duthost, port, direction)
+                for member in portchannel_members(duthost, port):
+                    wait_for_sample_binding(duthost, member, direction, enabled=False)
             else:
                 wait_for_sample_binding(duthost, port, direction, enabled=False)
     remove_config('remove export', remove_export)
     if errors:
         pytest.fail('Cleanup of {} failed:\n{}'.format(session_name, '\n'.join(errors)))
+
+
+def portchannel_members(duthost, portchannel):
+    keys = SonicDbCli(duthost, 'CONFIG_DB').get_keys('PORTCHANNEL_MEMBER|{}|*'.format(portchannel),
+                                                     raise_error_when_not_found=False)
+    return [key.split('|')[2] for key in keys if key]
 
 
 def sample_bindings(duthost):

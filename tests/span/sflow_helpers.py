@@ -91,7 +91,9 @@ def wait_for_lag_sample_binding(duthost, portchannel, members, direction, lag_ca
         fields = asic.hget_all('ASIC_STATE:SAI_OBJECT_TYPE_LAG:{}'.format(oid))
         sample = fields.get('SAI_LAG_ATTR_{}_SAMPLEPACKET_ENABLE'.format(stage), 'oid:0x0')
         mirror = fields.get('SAI_LAG_ATTR_{}_SAMPLE_MIRROR_SESSION_LIST'.format(stage), '0:null')
-        return (sample != 'oid:0x0' and mirror.startswith('1:oid:')) == enabled
+        if enabled:
+            return sample != 'oid:0x0' and mirror.startswith('1:oid:')
+        return sample == 'oid:0x0' and mirror in ('0:', '0:null')
 
     pytest_assert(wait_until(30, 1, 0, ready), 'Sample binding {} {} did not converge on the LAG object '
                   '(enabled={})'.format(portchannel, direction, enabled))
@@ -191,9 +193,9 @@ class SflowCapture(object):
         send_probes(...)
     cap.datagrams     # decoded sflowtool JSON, one dict per datagram
 
-    The capture filter is the session's UDP source and destination port, so a decoded
-    datagram proves both. The collector route can point at a PortChannel, and the LAG hash picks the
-    member, so each member port gets its own tcpdump. tcpdump -U writes each packet as it
+    The capture filter is the session's src_ip, dst_ip and UDP source and destination port,
+    so a decoded datagram proves all four. The collector route can point at a PortChannel,
+    and the LAG hash picks the member, so each member port gets its own tcpdump. tcpdump -U writes each packet as it
     arrives; without it the last few datagrams sit in the buffer when tcpdump stops.
     '''
 
@@ -213,9 +215,10 @@ class SflowCapture(object):
         for index, pcap in self.pcaps.items():
             self.ptfhost.shell("rm -f {}".format(pcap))
             self._pids.append(self.ptfhost.shell(
-                "nohup tcpdump -U -i eth{} -w {} 'udp src port {} and udp dst port {}' "
-                ">/dev/null 2>&1 & echo $!".format(
-                    index, pcap, self.udp_src_port, self.udp_dst_port))['stdout'].strip())
+                "nohup tcpdump -U -i eth{} -w {} 'src host {} and dst host {} and udp src port {} "
+                "and udp dst port {}' >/dev/null 2>&1 & echo $!".format(
+                    index, pcap, ERSPAN_SRC_IP, ERSPAN_DST_IP, self.udp_src_port,
+                    self.udp_dst_port))['stdout'].strip())
         # Let tcpdump open the interfaces before traffic starts
         time.sleep(2)
         return self

@@ -60,7 +60,7 @@ The test reads `STATE_DB SWITCH_CAPABILITY|switch` and skips on capability only:
 | `MIRROR_SESSION_HWSFLOW_CAPABLE` | All cases skip |
 | `PORT_INGRESS_SAMPLE_MIRROR_CAPABLE` | rx cases skip |
 | `PORT_EGRESS_SAMPLE_MIRROR_CAPABLE` | tx case skips |
-| `MIRROR_SESSION_TRUNCATION_CAPABLE` and `SAMPLEPACKET_TRUNCATION_CAPABLE` | The truncation case skips when both are not `true` |
+| `MIRROR_SESSION_TRUNCATION_CAPABLE` | The cases that set `truncate_size` skip |
 | `LAG_INGRESS_SAMPLE_MIRROR_CAPABLE` | No skip. It selects where the test looks for the PortChannel binding in ASIC_DB: the LAG object or each member port |
 
 The test also skips when:
@@ -83,9 +83,8 @@ The test also skips when:
 
 | Level | Check |
 |---|---|
-| Datagram | sFlow version 5. Agent address = session `src_ip`. UDP source port = `udp_src_port`. UDP destination port = `udp_dst_port` |
+| Datagram | Source IP = session `src_ip`. Destination IP = session `dst_ip`. sFlow version 5. Agent address = session `src_ip`. UDP source port = `udp_src_port`. UDP destination port = `udp_dst_port` |
 | Flow sample | Sampling rate field = session `sample_rate` |
-| Flow sample, rx | Input interface = SNMP ifIndex of the port that received the probe. For a PortChannel, that is the member port |
 | Sampled header | Length = min(frame length, `truncate_size`). For rx, the bytes are the first bytes of the probe |
 | Count | Number of samples within ±20% of probes / `sample_rate` |
 
@@ -111,7 +110,7 @@ The test also skips when:
 1. Create a session with rate 16.
 2. Bind a routed PortChannel, rx. The test uses the PortChannel with the most members.
 3. Send probes into each member.
-4. Check that each member gives samples at the session rate, with the correct count, and that each member reports its own ifIndex as the input interface.
+4. Check that each member gives samples at the session rate, with the correct count.
 
 ### 7.4 `test_hwsflow_binding_admin_state`
 

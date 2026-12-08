@@ -78,9 +78,8 @@ def _lag_capable(erspan_capabilities, direction):
 
 @pytest.fixture(scope='module')
 def skip_if_hwsflow_unsupported(erspan_capabilities):
-    '''Skip when the switch cannot create an HWSFLOW session that samples and truncates.'''
-    for key in ('MIRROR_SESSION_HWSFLOW_CAPABLE', 'MIRROR_SESSION_SAMPLE_RATE_CAPABLE',
-                'MIRROR_SESSION_TRUNCATION_CAPABLE'):
+    '''Skip when the switch cannot create an HWSFLOW session that samples.'''
+    for key in ('MIRROR_SESSION_HWSFLOW_CAPABLE', 'MIRROR_SESSION_SAMPLE_RATE_CAPABLE'):
         if not _capable(erspan_capabilities, key):
             pytest.skip('Skip: platform does not support HWSFLOW mirror sessions ({} != true)'.format(key))
 
@@ -94,8 +93,8 @@ def skip_if_no_sflowtool(ptfhost):
 
 @pytest.fixture
 def hwsflow(request, duthosts, rand_one_dut_hostname, skip_if_vs_platform, skip_if_hwsflow_unsupported,
-            skip_if_no_sflowtool, erspan_ports, mirror_session_cleanup, restart_sampling_runtime,
-            sampled_session_state, loganalyzer):
+            skip_if_no_sflowtool, erspan_capabilities, erspan_ports, mirror_session_cleanup,
+            restart_sampling_runtime, sampled_session_state, loganalyzer):
     '''
     Provide the collector path, two source ports and a factory for HWSFLOW sessions.
 
@@ -115,6 +114,8 @@ def hwsflow(request, duthosts, rand_one_dut_hostname, skip_if_vs_platform, skip_
                 for object_type in ('MIRROR_SESSION', 'SAMPLEPACKET')}
 
     def create(sample_rate, session_name=HWSFLOW_SESSION_NAME, **options):
+        if options.get('truncate_size') and not _capable(erspan_capabilities, 'MIRROR_SESSION_TRUNCATION_CAPABLE'):
+            pytest.skip('Skip: platform does not support mirror session truncation')
         if session_name != HWSFLOW_SESSION_NAME:
             mirror_session_cleanup(session_name)
         create_hwsflow_session(duthost, session_name, sample_rate, **options)
@@ -158,7 +159,7 @@ def _send_and_capture(ptfhost, ptfadapter, hwsflow, sends, udp_src_port=HWSFLOW_
 
 
 def _directions(direction):
-    return ('rx', 'tx') if direction == 'both' else (direction,)
+    return ['rx', 'tx'] if direction == 'both' else [direction]
 
 
 def _bind(duthost, erspan_capabilities, session_name, port, direction):
