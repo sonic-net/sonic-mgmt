@@ -3,7 +3,7 @@ import logging
 import pytest
 import re
 
-from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.gu_utils import apply_patch
 from tests.common.gu_utils import generate_tmpfile, delete_tmpfile
 from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
@@ -104,6 +104,8 @@ def test_check_link_crc_mitigation_remove_and_add_apply_patch(duthost):
 
         result = duthost.shell("show interfaces portchannel -n asic0", module_ignore_errors=False)['stdout']
         portchannel, port = extract_up_interface(result)
+        # Multi-ASIC topologies with routed uplinks have no PortChannel on asic0
+        pytest_require(portchannel is not None, "No Up PortChannel found on asic0")
 
         # Verify initial state
         verify_portchannel_member(duthost, portchannel, port, True)
