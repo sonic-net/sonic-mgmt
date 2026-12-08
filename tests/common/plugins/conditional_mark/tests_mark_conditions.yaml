@@ -5130,13 +5130,6 @@ snappi_tests/dataplane:
     conditions:
       - "'2025' in release"
 
-snappi_tests/ecn/test_multidut_dequeue_ecn_brcm_dnx.py:
-  skip:
-    reason: "This test is written only for Broadcom platforms."
-    conditions_logical_operator: or
-    conditions:
-      - "asic_type not in ['broadcom']"
-
 snappi_tests/ecn/test_bp_fabric_ecn_marking_with_snappi.py:
   skip:
     reason: "This test is written only for T2-cisco-8000."
@@ -5156,6 +5149,13 @@ snappi_tests/ecn/test_ecn_marking_with_snappi.py:
     reason: "Current test case only work with cisco platform"
     conditions:
       - "asic_type not in ['cisco-8000']"
+
+snappi_tests/ecn/test_multidut_dequeue_ecn_brcm_dnx.py:
+  skip:
+    reason: "This test is written only for Broadcom platforms."
+    conditions_logical_operator: or
+    conditions:
+      - "asic_type not in ['broadcom']"
 
 snappi_tests/ecn/test_red_accuracy_with_snappi:
   skip:
