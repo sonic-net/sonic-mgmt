@@ -9,19 +9,13 @@ import re
 from pkg_resources import parse_version
 from tests.common import config_reload
 from tests.common.utilities import wait_until
-from tests.common.mellanox_data import is_mellanox_device
+from tests.common.mellanox_data import SWITCH_MODELS, is_mellanox_device
 from tests.common.helpers.assertions import pytest_require
 from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer
 from tests.common.helpers.thermal_control_test_helper import disable_thermal_policy     # noqa F401
 from .device_mocker import device_mocker_factory        # noqa F401
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.fixtures.duthost_utils import (  # noqa F401
-    check_pdb_support,
-    is_support_fan,
-    is_support_mock_asic,
-    is_support_pdb,
-    is_support_psu,
-)
+from tests.common.fixtures.duthost_utils import check_pdb_support
 from tests.common.helpers.sonic_db import redis_cli_command
 
 pytestmark = [
@@ -238,21 +232,30 @@ def test_service_checker_with_process_exit(duthosts, enum_rand_one_per_hwsku_hos
             break
 
 
+def _get_device_mock_capabilities(duthost):
+    """Return (support_mock_asic, support_psu, support_fan) for the given DUT."""
+    if duthost.facts['asic_type'] != 'mellanox':
+        return True, True, True
+    platform_data = SWITCH_MODELS[duthost.facts['platform']]
+    return False, platform_data['psus']['number'] > 0, platform_data['fans']['number'] > 0
+
+
 @pytest.mark.disable_loganalyzer
 def test_device_checker(duthosts, enum_rand_one_per_hwsku_hostname,
-                        device_mocker_factory, disable_thermal_policy,             # noqa F811
-                        is_support_mock_asic, is_support_psu, is_support_fan):     # noqa F811
-    if all([not is_support_mock_asic, not is_support_psu, not is_support_fan]):
-        pytest.skip("Device does not support mock asic and not have psu or fan")
-
+                        device_mocker_factory, request):  # noqa F811
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    support_mock_asic, support_psu, support_fan = _get_device_mock_capabilities(duthost)
+    if not any([support_mock_asic, support_psu, support_fan]):
+        pytest.skip("Device does not support mock asic, psu, or fan")
+
     device_mocker = device_mocker_factory(duthost)
+    request.getfixturevalue("disable_thermal_policy")
     wait_system_health_boot_up(duthost)
     with ConfigFileContext(duthost, os.path.join(FILES_DIR, DEVICE_CHECK_CONFIG_FILE)):
         time.sleep(DEFAULT_INTERVAL)
 
         asic_mock_result = 'not support asic mock'
-        if is_support_mock_asic:
+        if support_mock_asic:
             asic_mock_result = device_mocker.mock_asic_temperature(False)
         asic_expect_value = EXPECT_ASIC_HOT
 
@@ -268,12 +271,12 @@ def test_device_checker(duthosts, enum_rand_one_per_hwsku_hostname,
                 'Mock PSU absence, expect {}, but got {}'.format(
                     psu_expect_value,
                     redis_get_field_value(duthost, STATE_DB, HEALTH_TABLE_NAME, psu_name))
-            if is_support_mock_asic:
+            if support_mock_asic:
                 value = redis_get_field_value(duthost, STATE_DB, HEALTH_TABLE_NAME, 'ASIC')
                 assert value and asic_expect_value in value, \
                     'Mock ASIC temperature overheated, expect {}, but got {}'.format(asic_expect_value, value)
 
-        if is_support_mock_asic:
+        if support_mock_asic:
             asic_mock_result = device_mocker.mock_asic_temperature(True)
         psu_mock_result, psu_name = device_mocker.mock_psu_presence(True)
         if asic_mock_result and psu_mock_result:
@@ -283,7 +286,7 @@ def test_device_checker(duthosts, enum_rand_one_per_hwsku_hostname,
             assert wait_until(THERMAL_CHECK_INTERVAL, 10, 2,
                               check_health_field_not_equal, duthost, psu_name, psu_expect_value), \
                 'Mock PSU presence, but it is still absence'
-            if is_support_mock_asic:
+            if support_mock_asic:
                 value = redis_get_field_value(duthost, STATE_DB, HEALTH_TABLE_NAME, 'ASIC')
                 assert not value or asic_expect_value not in value, \
                     'Mock ASIC normal temperature, but it is still overheated'
@@ -477,25 +480,29 @@ def test_external_checker(duthosts, enum_rand_one_per_hwsku_hostname):
 @pytest.mark.disable_loganalyzer
 @pytest.mark.parametrize('ignore_log_analyzer_by_vendor', [['mellanox']], indirect=True)
 def test_system_health_config(duthosts, enum_rand_one_per_hwsku_hostname,
-                              device_mocker_factory, ignore_log_analyzer_by_vendor,  # noqa F811
-                              is_support_mock_asic, is_support_psu):    # noqa F811
+                              device_mocker_factory, ignore_log_analyzer_by_vendor):  # noqa F811
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    support_mock_asic, support_psu, support_fan = _get_device_mock_capabilities(duthost)
+    if not any([support_mock_asic, support_psu, support_fan]):
+        pytest.skip("Device does not support mock asic, psu, or fan")
+
     device_mocker = device_mocker_factory(duthost)
     wait_system_health_boot_up(duthost)
-    logger.info(
-        'Ignore fan check, verify there is no error information about fan')
-    with ConfigFileContext(duthost, os.path.join(FILES_DIR, IGNORE_FAN_CHECK_CONFIG_FILE)):
-        time.sleep(DEFAULT_INTERVAL)
-        mock_result, fan_name = device_mocker.mock_fan_presence(False)
-        expect_value = EXPECT_FAN_MISSING.format(fan_name)
-        if mock_result:
-            assert wait_until(THERMAL_CHECK_INTERVAL, 10, 2,
-                              check_health_field_not_equal, duthost, fan_name, expect_value), \
-                'Fan check is still performed after it is configured to be ignored'
+    if support_fan:
+        logger.info(
+            'Ignore fan check, verify there is no error information about fan')
+        with ConfigFileContext(duthost, os.path.join(FILES_DIR, IGNORE_FAN_CHECK_CONFIG_FILE)):
+            time.sleep(DEFAULT_INTERVAL)
+            mock_result, fan_name = device_mocker.mock_fan_presence(False)
+            expect_value = EXPECT_FAN_MISSING.format(fan_name)
+            if mock_result:
+                assert wait_until(THERMAL_CHECK_INTERVAL, 10, 2,
+                                  check_health_field_not_equal, duthost, fan_name, expect_value), \
+                    'Fan check is still performed after it is configured to be ignored'
 
-    logger.info(
-        'Ignore ASIC check, verify there is no error information about ASIC')
-    if is_support_mock_asic:
+    if support_mock_asic:
+        logger.info(
+            'Ignore ASIC check, verify there is no error information about ASIC')
         with ConfigFileContext(duthost, os.path.join(FILES_DIR, IGNORE_ASIC_CHECK_CONFIG_FILE)):
             time.sleep(FAST_INTERVAL)
             mock_result = device_mocker.mock_asic_temperature(False)
@@ -508,9 +515,9 @@ def test_system_health_config(duthosts, enum_rand_one_per_hwsku_hostname,
                 assert wait_until(DEFAULT_INTERVAL, FAST_INTERVAL, 0, _check_asic_is_ignored, duthost), \
                     'ASIC check is still performed after it is configured to be ignored'
 
-    logger.info(
-        'Ignore PSU check, verify there is no error information about psu')
-    if is_support_psu:
+    if support_psu:
+        logger.info(
+            'Ignore PSU check, verify there is no error information about psu')
         with ConfigFileContext(duthost, os.path.join(FILES_DIR, IGNORE_PSU_CHECK_CONFIG_FILE)):
             time.sleep(FAST_INTERVAL)
             mock_result, psu_name = device_mocker.mock_psu_presence(False)
@@ -527,13 +534,15 @@ def test_system_health_config(duthosts, enum_rand_one_per_hwsku_hostname,
 
 @pytest.mark.disable_loganalyzer
 def test_device_fan_speed_checker(duthosts, enum_rand_one_per_hwsku_hostname,
-                                  device_mocker_factory, disable_thermal_policy, is_support_mock_asic,  # noqa F811
-                                  is_support_fan):                                                      # noqa F811
+                                  device_mocker_factory, request):  # noqa F811
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-    device_mocker = device_mocker_factory(duthost)
-    wait_system_health_boot_up(duthost)
-    if not is_support_fan:
+    _, _, support_fan = _get_device_mock_capabilities(duthost)
+    if not support_fan:
         pytest.skip("Fan is not supported on this device")
+
+    device_mocker = device_mocker_factory(duthost)
+    request.getfixturevalue("disable_thermal_policy")
+    wait_system_health_boot_up(duthost)
     with ConfigFileContext(duthost, os.path.join(FILES_DIR, DEVICE_CHECK_CONFIG_FILE)):
         time.sleep(DEFAULT_INTERVAL)
 
