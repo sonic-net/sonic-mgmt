@@ -17,7 +17,8 @@ from copy import copy
 from tests.common.utilities import wait_until
 from tests.common.errors import RunAnsibleModuleFail
 from ipaddress import ip_address, ip_network, IPv4Address, IPv6Address
-from tests.common.fixtures.conn_graph_facts import conn_graph_facts, fanout_graph_facts     # noqa: F401
+from tests.common.fixtures.conn_graph_facts import conn_graph_facts, fanout_graph_facts, \
+    fanout_graph_facts_multidut     # noqa: F401
 from tests.common.snappi_tests.common_helpers import get_addrs_in_subnet, get_peer_snappi_chassis, \
     get_ipv6_addrs_in_subnet, parse_override, pfc_queue_group_size
 from tests.common.snappi_tests.snappi_helpers import SnappiFanoutManager, get_snappi_port_location, \
@@ -2082,7 +2083,7 @@ def get_snappi_ports_single_dut(duthosts,  # noqa: F811
 def get_snappi_ports_multi_dut(duthosts,  # noqa: F811
                                tbinfo,  # noqa: F811
                                conn_graph_facts,  # noqa: F811
-                               fanout_graph_facts_multidut,
+                               fanout_graph_facts_multidut,  # noqa: F811
                                ):  # noqa: F811
     """
     Populate snappi ports and connected DUT ports info of T1 and T2 testbed and returns as a list
