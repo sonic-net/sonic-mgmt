@@ -51,9 +51,19 @@ def test_event(duthost, tbinfo, gnxi_path, ptfhost, ptfadapter, data_dir, valida
                 (trigger_dhcp_relay_disparity, "disparity"),
             ):
                 run_test(
-                    duthost, tbinfo, gnxi_path, ptfhost, data_dir, validate_yang,
-                    trigger, f"dhcp_relay_{event}.json", f"sonic-events-dhcp-relay:dhcp-relay-{event}",
-                    tag, False, 30, ptfadapter,
+                    duthost,
+                    tbinfo,
+                    gnxi_path,
+                    ptfhost,
+                    data_dir,
+                    validate_yang,
+                    trigger,
+                    f"dhcp_relay_{event}.json",
+                    f"sonic-events-dhcp-relay:dhcp-relay-{event}",
+                    tag,
+                    False,
+                    30,
+                    ptfadapter,
                 )
     else:
         logger.info("Skipping ISC-specific IPv4 relay event triggers")
