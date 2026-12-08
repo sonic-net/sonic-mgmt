@@ -2,6 +2,7 @@
 Test plan PR: https://github.com/sonic-net/sonic-mgmt/pull/15702
 '''
 
+import argparse
 import datetime
 import itertools
 import pytest
@@ -47,7 +48,6 @@ PKTS_SENDING_TIME_SLOT = 1  # seconds
 PACKETS_PER_TIME_SLOT = 500 // PKTS_SENDING_TIME_SLOT
 MASK_COUNTER_WAIT_TIME = 10  # wait some seconds for mask counters processing packets
 STATIC_ROUTES = ['0.0.0.0/0', '::/0']
-WITHDRAW_ROUTE_NUMBER = 1
 PACKET_QUEUE_LENGTH = 1000000
 ICMP_TYPE_MIN = 5
 ICMP_TYPE_MAX = 125
@@ -732,6 +732,99 @@ def flapper(duthost, ptfadapter, bgp_peers_info, transient_setup, flapping_count
     } if action == 'shutdown' else {}
 
 
+def nhg_crm_headroom_percent(value):
+    """Validate the percentage supplied to the BGP scale command-line option."""
+    try:
+        headroom_percent = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("NHG CRM headroom must be an integer from 0 to 100")
+    if not 0 <= headroom_percent <= 100:
+        raise argparse.ArgumentTypeError("NHG CRM headroom must be from 0 to 100")
+    return headroom_percent
+
+
+def get_nexthop_group_crm_budget(duthost, headroom_percent):
+    """Read initial CRM counters on a single-ASIC DUT, reserving headroom."""
+    asic = duthost.asic_instance()
+    result = asic.run_sonic_db_cli_cmd(
+        "COUNTERS_DB HMGET CRM:STATS crm_stats_nexthop_group_used "
+        "crm_stats_nexthop_group_available crm_stats_nexthop_group_member_used "
+        "crm_stats_nexthop_group_member_available"
+    )
+    values = result['stdout_lines']
+    if len(values) != 4 or any(not value.strip().isdigit() for value in values):
+        pytest.skip("Nexthop group/member CRM counters are unavailable or invalid")
+    stats = tuple(int(value) for value in values)
+    group_budget = stats[1] * (100 - headroom_percent) // 100
+    member_budget = stats[3] * (100 - headroom_percent) // 100
+    logger.info("NHG CRM counters (used, available, member used, member available): %s; "
+                "withdrawal budgets: groups=%d members=%d, headroom=%d%%",
+                stats, group_budget, member_budget, headroom_percent)
+    return group_budget, member_budget
+
+
+def calculate_neighbor_limit(startup_routes, neighbor_ecmp_routes, nexthop_group_budget, nexthop_member_budget):
+    """Count peer positions that fit both budgets, preserving prefix iteration order."""
+    allowed_neighbors = len(neighbor_ecmp_routes)
+    total_new_groups = 0
+    total_new_members = 0
+    selected_prefixes = set()
+    for neighbor_index, neighbor_prefixes in enumerate(neighbor_ecmp_routes.values()):
+        next_prefix = next((prefix for prefix in neighbor_prefixes if prefix not in selected_prefixes), None)
+        if next_prefix is None:
+            continue
+        selected_prefixes.add(next_prefix)
+        group_nexthop_count = len(startup_routes[next_prefix][0]['nexthops'])
+        if group_nexthop_count <= 2:
+            # Removing one nexthop does not require a new ECMP group.
+            continue
+        new_members_per_withdrawal = group_nexthop_count - 1
+        if (total_new_groups + 1 > nexthop_group_budget or
+                total_new_members + new_members_per_withdrawal > nexthop_member_budget):
+            # Stop before this peer; do not search later peers for cheaper withdrawals.
+            allowed_neighbors = neighbor_index
+            break
+        total_new_groups += 1
+        total_new_members += new_members_per_withdrawal
+
+    logger.info("CRM-derived max_flap_neighbor_number=%d, estimated additional groups=%d members=%d",
+                allowed_neighbors, total_new_groups, total_new_members)
+    return allowed_neighbors
+
+
+def get_max_flap_neighbor_number(duthost, startup_routes, neighbor_ecmp_routes,
+                                 configured_limit=None, headroom_percent=5):
+    """Honor an explicit limit or derive a CRM limit for single-ASIC DUTs."""
+    if configured_limit is not None or duthost.is_multi_asic:
+        return configured_limit
+
+    budgets = get_nexthop_group_crm_budget(duthost, headroom_percent)
+    allowed_neighbors = calculate_neighbor_limit(startup_routes, neighbor_ecmp_routes, *budgets)
+    if allowed_neighbors == 0:
+        pytest.skip("No route withdrawals fit the nexthop group/member CRM budgets")
+    return allowed_neighbors
+
+
+def select_routes_to_withdraw(neighbor_ecmp_routes, nhipv6, max_flap_neighbor_number=None):
+    """Select one distinct prefix per peer, stopping at the configured peer position."""
+    peers_routes_to_change = {}
+    selected_routes = set()
+    for index, (neighbor_hostname, routes) in enumerate(neighbor_ecmp_routes.items()):
+        if max_flap_neighbor_number and index == max_flap_neighbor_number:
+            break
+        for route in routes:
+            if route in selected_routes:
+                continue
+            peers_routes_to_change[neighbor_hostname] = [(route, nhipv6, None)]
+            selected_routes.add(route)
+            break
+    logger.info("peers_routes_to_change: %s", peers_routes_to_change)
+    if not (max_flap_neighbor_number and len(peers_routes_to_change) == max_flap_neighbor_number or
+            len(peers_routes_to_change) == len(neighbor_ecmp_routes)):
+        pytest.fail("Flap neighbor count is not enough: {}".format(len(peers_routes_to_change)))
+    return peers_routes_to_change
+
+
 def test_nexthop_group_member_scale(
     duthost,
     ptfadapter,
@@ -748,7 +841,7 @@ def test_nexthop_group_member_scale(
     control plane is functional and data plane has no downtime or acceptable downtime.
     Steps:
         1. Start and keep sending packets with all routes to the random one open port via ptf.
-        2. For all routes, remove one nexthop by withdraw the route from one peer.
+        2. Withdraw one distinct prefix per selected peer, using CRM budgets on single-ASIC DUTs.
         3. Wait for routes are stable.
         4. Stop sending packets and estimate data plane down time.
         5. For all routes, announce the route to the peer.
@@ -773,6 +866,11 @@ def test_nexthop_group_member_scale(
 
     startup_routes = get_all_bgp_ipv6_routes(duthost, True)
     neighbor_ecmp_routes = get_ecmp_routes(startup_routes, bgp_peers_info)
+    max_flap_neighbor_number = get_max_flap_neighbor_number(
+        duthost, startup_routes, neighbor_ecmp_routes,
+        configured_limit=request.config.option.max_flap_neighbor_number,
+        headroom_percent=request.config.option.nhg_crm_headroom_percent
+    )
 
     pkts = generate_packets(
         neighbor_ecmp_routes[injection_bgp_neighbor],
@@ -781,27 +879,7 @@ def test_nexthop_group_member_scale(
         icmp_type
     )
     nhipv6 = tbinfo['topo']['properties']['configuration_properties']['common']['nhipv6']
-    peers_routes_to_change = {}
-    selected_routes = set()
-
-    max_flap_neighbor_number = request.config.option.max_flap_neighbor_number
-    for index, (neighbor_hostname, routes) in enumerate(neighbor_ecmp_routes.items()):
-        if max_flap_neighbor_number and index == max_flap_neighbor_number:
-            break
-        withdraw_number = 0
-        for route in routes:
-            if route in selected_routes:
-                continue
-            peers_routes_to_change.setdefault(neighbor_hostname, [])
-            peers_routes_to_change[neighbor_hostname].append((route, nhipv6, None))
-            selected_routes.add(route)
-            withdraw_number += 1
-            if withdraw_number == WITHDRAW_ROUTE_NUMBER:
-                break
-    logger.info("peers_routes_to_change: %s", peers_routes_to_change)
-    pytest_assert(max_flap_neighbor_number and len(peers_routes_to_change) == max_flap_neighbor_number or
-                  len(peers_routes_to_change) == len(neighbor_ecmp_routes),
-                  "Flap neighbor count is not enough: {}".format(len(peers_routes_to_change)))
+    peers_routes_to_change = select_routes_to_withdraw(neighbor_ecmp_routes, nhipv6, max_flap_neighbor_number)
     # ------------withdraw routes and test ------------ #
     terminated = Event()
     traffic_thread = Thread(

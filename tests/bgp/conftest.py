@@ -12,6 +12,7 @@ import socket
 import tempfile
 
 from jinja2 import Template
+from tests.bgp.test_ipv6_bgp_scale import nhg_crm_headroom_percent
 from tests.bgp.constants import SHOW_IP_INTERFACE_CMD
 from tests.common.helpers.assertions import pytest_assert as pt_assert
 from tests.common.helpers.generators import generate_ips
@@ -879,7 +880,16 @@ def pytest_addoption(parser):
         dest="max_flap_neighbor_number",
         type=int,
         default=None,
-        help="Max flap neighbor number, default is None"
+        help="Override the peer withdrawal limit without checking CRM; "
+             "default derives a conservative CRM limit on single-ASIC DUTs and uses all peers on multi-ASIC DUTs"
+    )
+    parser.addoption(
+        "--nhg_crm_headroom_percent",
+        action="store",
+        type=nhg_crm_headroom_percent,
+        default=5,
+        help="Percentage of available nexthop group/member resources to reserve for the scale test "
+             "(0-100; default: 5)"
     )
     parser.addoption(
         "--vnet_count",
