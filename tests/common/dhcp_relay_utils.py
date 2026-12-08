@@ -8,7 +8,7 @@ from contextlib import contextmanager
 import pytest
 from tests.common.gcu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.utilities import wait_until
+from tests.common.utilities import is_ipv4_address, wait_until
 import ptf.packet as scapy
 
 
@@ -670,9 +670,10 @@ def configure_isc_dhcpv4_relay(duthost):
     native = config.get("DHCPV4_RELAY", {})
     for vlan, vlan_config in config.get("VLAN", {}).items():
         helpers = native.get(vlan, {}).get("dhcpv4_servers")
-        if helpers and not vlan_config.get("dhcp_servers"):
+        legacy_helpers = vlan_config.get("dhcp_servers", [])
+        if helpers and not any(is_ipv4_address(address) for address in legacy_helpers):
             key = shlex.quote("VLAN|" + vlan)
-            values = shlex.quote(",".join(helpers))
+            values = shlex.quote(",".join(legacy_helpers + helpers))
             duthost.shell(f"sonic-db-cli CONFIG_DB hset {key} dhcp_servers@ {values}")
     sonic_dhcpv4_flag_config_and_unconfig(duthost, False)
 

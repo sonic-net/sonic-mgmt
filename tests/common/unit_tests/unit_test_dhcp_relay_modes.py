@@ -2,6 +2,7 @@
 
 import ast
 from contextlib import contextmanager
+import ipaddress
 from pathlib import Path
 import shlex
 from unittest.mock import Mock, call
@@ -29,6 +30,7 @@ def check(condition, message="Relay check failed"):
 def relay_helpers():
     namespace = {
         "contextmanager": contextmanager,
+        "ipaddress": ipaddress,
         "shlex": shlex,
         "pytest": pytest,
         "pytest_assert": check,
@@ -38,6 +40,7 @@ def relay_helpers():
         "restart_dhcp_service": Mock(),
         "wait_until": lambda timeout, interval, delay, predicate: predicate(),
     }
+    load_functions(TESTS / "common" / "utilities.py", {"is_ipv4_address"}, namespace)
     load_functions(TESTS / "common" / "dhcp_relay_utils.py", {
         "_validate_relay_types", "_dhcp_server_feature_enabled", "_relay_types_after_sonic_disable",
         "wait_dhcp_relay_ready", "sonic_dhcpv4_flag_config_and_unconfig", "preserve_dhcpv4_relay_config",
@@ -88,6 +91,28 @@ def test_isc_case_recovers_migrated_helpers_and_restores_native_mode(relay_helpe
     ])
     relay_helpers["restart_dhcp_service"].assert_has_calls([call(dut, ["isc"]), call(dut, ["sonic"])])
     relay_helpers["rollback_or_reload"].assert_called_once_with(dut, "dhcpv4_relay_before_test")
+
+
+def test_isc_case_recovers_ipv4_helpers_with_an_existing_ipv6_helper(relay_helpers):
+    dut = Mock()
+    dut.get_running_config_facts.return_value = {
+        "VLAN": {
+            "Vlan1000": {"dhcp_servers": ["2001:db8::1"]},
+            "Vlan1001": {"dhcp_servers": ["2001:db8::2", "192.0.2.30"]},
+        },
+        "DHCPV4_RELAY": {
+            "Vlan1000": {"dhcpv4_servers": ["192.0.2.10", "192.0.2.11"]},
+            "Vlan1001": {"dhcpv4_servers": ["192.0.2.20"]},
+        },
+    }
+    dut.get_feature_status.return_value = ({"dhcp_server": "disabled"}, True)
+
+    relay_helpers["configure_isc_dhcpv4_relay"](dut)
+
+    assert dut.shell.call_args_list == [
+        call("sonic-db-cli CONFIG_DB hset 'VLAN|Vlan1000' dhcp_servers@ 2001:db8::1,192.0.2.10,192.0.2.11"),
+        call('sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "False"'),
+    ]
 
 
 def test_isc_readiness_rejects_running_native_agent(relay_helpers):
