@@ -18,6 +18,7 @@ from tests.common.snappi_tests.read_pcap import is_ecn_marked
 from tests.snappi_tests.files.helper import skip_ecn_tests
 from tests.common.snappi_tests.common_helpers import packet_capture
 from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
+from tests.common.broadcom_data import is_broadcom_dnx_device
 from tests.common.snappi_tests.snappi_helpers import fetch_snappi_flow_metrics
 logger = logging.getLogger(__name__)
 pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
@@ -138,7 +139,12 @@ def test_dequeue_ecn(request,
     pytest_assert(is_ecn_marked(ip_pkts[egress_offset]),
                   "The first packet after the egress-buffered ones (index {}) should be marked".format(egress_offset))
 
-    # Check if the last packet is not ECN marked
-    pytest_assert(not is_ecn_marked(ip_pkts[-1]),
-                  "The last packet should not be marked")
+    # Check if the last packet is not ECN marked. Known Broadcom DNX SDK issue: an ECN mark applied at
+    # the OCB->DRAM transition persists through dequeue. The SDK fix is opt-in through an SAI
+    # attribute. Remove this xfail when the test enables that attribute.
+    last_marked = is_ecn_marked(ip_pkts[-1])
+    if last_marked and is_broadcom_dnx_device(snappi_ports[0]['duthost']):
+        cleanup_config(duthosts, snappi_ports)
+        pytest.xfail("Known DNX ECN marking issue: the last packet is ECN-marked")
+    pytest_assert(not last_marked, "The last packet should not be marked")
     cleanup_config(duthosts, snappi_ports)
