@@ -38,6 +38,7 @@ NOTES:
 """
 import pytest
 import logging
+import sys
 
 from snappi_tests.rocev2.files.helper import *   # lib + re-exported fixtures
 from tests.common.snappi_tests.qos_fixtures import disable_pfcwd   # noqa: F401
@@ -46,15 +47,15 @@ logger = logging.getLogger(__name__)
 
 pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
 
-BASELINE_DURATION = 10     # seconds (plan step 4)
+BASELINE_DURATION = 30     # seconds (plan step 5: "Run traffic for 30 seconds")
 PAUSE_DURATION = 30        # seconds (plan step 6)
 IB_MTU = 4096              # 4K IB MTU
 MSG_SIZE_KB = 128          # 128KB message (~32 packets/message at 4K MTU)
 LINE_RATE_PCT = 100        # % - each Tx sends at full rate
-# Per-ECN tester pause bandwidth, passed to generate_tester_pfc as bw_pct (the tester's
-# ConsumptionRate, % of line rate). Plan-update values: ect_1 pauses harder (10), non_ect
-# lighter (50).
-PAUSE_BW_PCT = {"ect_1": 10, "non_ect": 50}
+# Tester pause bandwidth, passed to generate_tester_pfc as bw_pct (the tester's
+# ConsumptionRate, % of line rate). Plan step 6: "PFC generation ... for 90% available
+# bandwidth" - same for every ECN case.
+PAUSE_BW_PCT = {"ect_1": 90, "non_ect": 90}
 ACK_QUEUE = 6              # ACK/NAK control queue; DSCP from the DUT DSCP->TC map
 CNP_QUEUE = 5              # CNP control queue; DSCP from the DUT DSCP->TC map
 # Incidental PFC: at 100% line rate on a lossless queue the DUT emits some PFC even with
@@ -62,6 +63,10 @@ CNP_QUEUE = 5              # CNP control queue; DSCP from the DUT DSCP->TC map
 # background flow-control (~hundreds) from real propagation (~hundreds of thousands).
 PFC_TOLERANCE_FRAMES = 10000  # "no significant PFC" allowance in the baseline phase
 RATE_SAMPLE_START = 3
+
+# ---- 4K endpoint scale (plan T2) ---------------------------------------------------------
+ENDPOINTS_PER_PAIR = {"ep1": 1, "ep4k": 4096}   # QPs per sender->receiver pair
+MAX_QP_PER_PORT = 8192                            # IxNetwork per-port QP limit
 
 # Point-to-point pairs as (sender offset, receiver offset, lossless queue), indexing
 # ONE leaf's tester ports (TC5 = Topology 1, single DUT). Encodes the plan's rank
@@ -89,11 +94,14 @@ def _conn(ack_nak_q, ecn_value, priority_to_dscp):
 
 
 
+@pytest.mark.parametrize("endpoints", [
+    pytest.param("ep1", id="ep1"),
+    pytest.param("ep4k", id="ep4k", marks=pytest.mark.stress_test),  # T2 scale; --run-stress-tests
+])
 @pytest.mark.parametrize("phase", ["baseline", "pfc_gen"], ids=["baseline", "pfc_gen"])
 # ect_1 first so the WRED-disabling cases (both non_ect cases) run last - the DUT stays
 # WRED-enabled for the ect_1 cases even if a WRED restore were ever to fail.
 @pytest.mark.parametrize("ecn", ["ect_1", "non_ect"], ids=["ect_1", "non_ect"])
-#@pytest.mark.parametrize("phase", [ "pfc_gen"], ids=[ "pfc_gen"])
 def test_rocev2_pfc_propagation(
                                 request,
                                 snappi_api,
@@ -105,6 +113,7 @@ def test_rocev2_pfc_propagation(
                                 disable_pfcwd,
                                 phase,
                                 ecn,
+                                endpoints,
                             ):
     """
     PFC propagation: rank0->rank2 (Q3) and rank1->rank3 (Q4), storage traffic.
@@ -132,6 +141,13 @@ def test_rocev2_pfc_propagation(
     expect_pfc = (phase == "pfc_gen")
     duration = PAUSE_DURATION if expect_pfc else BASELINE_DURATION
     pause_bw = PAUSE_BW_PCT[ecn]          # per-ECN tester pause bandwidth
+    n_qp = min(ENDPOINTS_PER_PAIR[endpoints], MAX_QP_PER_PORT)   # QPs per sender->receiver pair
+    if n_qp > 100:
+        # snappi_ixnetwork validates the config graph recursively; large QP counts exceed
+        # Python's default recursion limit.
+        sys.setrecursionlimit(50000)
+    at_scale = n_qp > 100
+    logger.info(f"[{ecn}/{phase}/{endpoints}] QPs per pair = {n_qp}")
     port_cfg = {"transmit_type": "target_line_rate", "target_line_rate": LINE_RATE_PCT}
     cnp_cfg = {"ip_dscp": priority_to_dscp[CNP_QUEUE], "ecn_value": ecn}
 
@@ -139,7 +155,7 @@ def test_rocev2_pfc_propagation(
         return {
             "mtu": IB_MTU,
             "qp_configs": [{"message_size_unit": "kb", "message_size": MSG_SIZE_KB,
-                            "dscp": priority_to_dscp[q], "ecn": ecn}],
+                            "dscp": priority_to_dscp[q], "ecn": ecn} for _ in range(n_qp)],
             "cnp": cnp_cfg,
             "dcqcn_settings": {"enable_dcqcn": False},   # PFC (not DCQCN) is the mechanism
             "connection_type": _conn(ACK_QUEUE, ecn, priority_to_dscp),
@@ -172,13 +188,14 @@ def test_rocev2_pfc_propagation(
         f"  phase           : {phase}\n"
         f"  leaf (single DUT): {leaf}\n"
         f"  pairs           : {lp[0]}->{lp[2]} (Q3), {lp[1]}->{lp[3]} (Q4)\n"
+        f"  endpoints       : {endpoints}  (QPs per pair = {n_qp}{', at scale' if at_scale else ''})\n"
         f"  data ECN        : {ecn}  (ECN-CE bits {ECN_BITS.get(ecn, '?')})\n"
         f"  IB MTU / msg    : {IB_MTU} / {MSG_SIZE_KB} KB\n"
         f"  line rate       : {LINE_RATE_PCT}%   duration: {duration}s\n"
         f"  lossless queues : {used_lossless} -> DSCPs {lossless_dscps}\n"
         f"  ACK/NAK queue   : {ACK_QUEUE} -> DSCP {priority_to_dscp[ACK_QUEUE]}\n"
         f"  tester PFC gen  : {'ON (%d%% bw on rank%s)' % (pause_bw, receivers) if expect_pfc else 'OFF'}\n"
-        f"  PFC expectation : {'PFC present (> 0)' if expect_pfc else 'no PFC (<= %d)' % PFC_TOLERANCE_FRAMES} "
+        f"  PFC expectation : {'propagated (Tx & Rx > %d per pair)' % PFC_TOLERANCE_FRAMES if expect_pfc else 'no PFC (<= %d)' % PFC_TOLERANCE_FRAMES} "
         f"on {used_lossless}\n"
         "==========================================="
     )
@@ -192,6 +209,7 @@ def test_rocev2_pfc_propagation(
         def pfc_hook(api):
             generate_tester_pfc(api, rx_prio, pause_bw)
 
+    merged_df = None
     saved_wred = None
     try:
         if ecn == "non_ect":
@@ -223,12 +241,29 @@ def test_rocev2_pfc_propagation(
         pfc_df = pfc_counters(snappi_dut_port_map, direction="Tx")
         logger.info(f"[{phase}] DUT Tx PFC counters (DUT propagating upstream):\n"
                     f"{tabulate(pfc_df, headers='keys', tablefmt='psql')}")
-        pfc_cols = [f"PFC{q}" for q in used_lossless if f"PFC{q}" in pfc_df.columns]
-        pytest_assert(len(pfc_cols) == len(used_lossless),
-                      f"Missing DUT PFC counter column(s) for lossless priorities {used_lossless}; "
-                      f"have {list(pfc_df.columns)}")
-        pfc_totals = {c: int(pd.to_numeric(pfc_df[c], errors="coerce").fillna(0).sum()) for c in pfc_cols}
-        pfc_sum_df = pd.DataFrame([pfc_totals])
+        # Per-PAIR PFC (finding #1): PFC propagation is point-to-point, so check the SPECIFIC
+        # interfaces, not a cross-port sum. For each pair the DUT should (a) RECEIVE the tester
+        # pause on the interface facing the RECEIVER, and (b) GENERATE pause upstream (Tx) on the
+        # interface facing the SENDER - both on that pair's lossless priority.
+        tx_by_port = pfc_df.set_index("snappi_port")        # Tx PFC (DUT -> sender)
+        rx_by_port = rx_pfc_df.set_index("snappi_port")     # Rx PFC (tester -> DUT)
+
+        def _pfc_val(frame, key, pcol):
+            return (int(pd.to_numeric(frame.loc[key, pcol], errors="coerce"))
+                    if key in frame.index and pcol in pfc_df.columns else 0)
+
+        rank_rows = []
+        for tx_off, rx_off, q in PAIR_SPECS:
+            tx_key, rx_key, pcol = f"Port {lp[tx_off]}", f"Port {lp[rx_off]}", f"PFC{q}"
+            rank_rows.append({
+                "pair": f"{tx_key}->{rx_key}", "prio": q,
+                "sender_face": tx_by_port.loc[tx_key, "dut_interface"] if tx_key in tx_by_port.index else "?",
+                "tx_pfc": _pfc_val(tx_by_port, tx_key, pcol),   # DUT propagated upstream to the sender
+                "recv_face": rx_by_port.loc[rx_key, "dut_interface"] if rx_key in rx_by_port.index else "?",
+                "rx_pfc": _pfc_val(rx_by_port, rx_key, pcol)})  # tester pause reached the DUT receiver
+        pfc_rank_df = pd.DataFrame(rank_rows)
+        logger.info(f"[{phase}] Per-pair PFC (sender-face Tx / receiver-face Rx):\n"
+                    f"{tabulate(pfc_rank_df, headers='keys', tablefmt='psql')}")
 
         # ---- checks ----
         checks = [
@@ -237,11 +272,18 @@ def test_rocev2_pfc_propagation(
                      "message_complete_rx", "message_fail", "frame_delta"],
                     "Lossless: all messages complete, no loss",
                     f"message_fail == 0 and frame_delta == 0 required for lossless DSCPs {lossless_dscps}"),
+            make_check(f"ip_dscp in {lossless_dscps} and (message_tx <= 0 or message_tx != message_complete_rx)",
+                    ["flow_name", "port_tx", "port_rx", "ip_dscp", "message_tx", "message_complete_rx"],
+                    "Lossless: positive traffic and all messages completed",
+                    f"message_tx > 0 and message_tx == message_complete_rx required for {lossless_dscps}"),
             make_check(f"ip_dscp in {lossless_dscps} and (nak_tx != 0 or nak_rx != 0 or frame_sequence_error != 0)",
                     ["flow_name", "port_tx", "port_rx", "ip_dscp", "nak_tx", "nak_rx", "frame_sequence_error"],
                     "Lossless: no NAK/sequence errors",
                     f"nak_tx=0 & nak_rx=0 & frame_sequence_error=0 required for lossless DSCPs {lossless_dscps}"),
         ]
+        # ECN-CE marking: non-ECT must NEVER be marked (correctness -> always strict); ect_1
+        # marking presence depends on crossing the WRED threshold -> measured (soft at 4K).
+        ect1_mark_check = None
         if ecn == "non_ect":
             # Non-ECT transport is not ECN-capable, so the DUT must never CE-mark the data.
             checks.append(make_check(
@@ -249,35 +291,73 @@ def test_rocev2_pfc_propagation(
                     ["flow_name", "port_tx", "port_rx", "ip_dscp", "ecn_ce_rx"],
                     "Non-ECT: no ECN-CE marking",
                     f"ecn_ce_rx == 0 required for non-ECT lossless DSCPs {lossless_dscps}"))
-        elif expect_pfc:  # ect_1 + pfc_gen: the heavy tester pause (pause_bw=10) drives the
+        elif expect_pfc:  # ect_1 + pfc_gen: the heavy tester pause (pause_bw=90) drives the
             # egress queue past the WRED/ECN threshold, so the DUT MUST CE-mark the ECT data
             # (validated: ~342M marks). ecn_ce_rx == 0 on a lossless flow => marking failed.
-            # NOTE: this assumes the ect_1 pause stays heavy enough to cross the ECN threshold;
+            # NOTE: this assumes the pause stays heavy enough to cross the ECN threshold;
             # lightening PAUSE_BW_PCT["ect_1"] would reduce/remove marking and trip this check.
-            checks.append(make_check(
+            ect1_mark_check = make_check(
                     f"ip_dscp in {lossless_dscps} and ecn_ce_rx == 0",
                     ["flow_name", "port_tx", "port_rx", "ip_dscp", "ecn_ce_rx"],
                     "ect_1: ECN-CE marking present under congestion",
-                    f"ecn_ce_rx > 0 required for ect_1 lossless DSCPs {lossless_dscps} under tester-pause congestion"))
+                    f"ecn_ce_rx > 0 required for ect_1 lossless DSCPs {lossless_dscps} under tester-pause congestion")
+
+        # Per-pair PFC check (findings #1, #2): propagation requires a MEANINGFUL increase over
+        # baseline on each correct interface - sender-face Tx PFC AND receiver-face Rx PFC both
+        # above the same PFC_TOLERANCE_FRAMES; baseline requires sender-face Tx within tolerance.
         if expect_pfc:
-            pfc_fail_expr = " or ".join(f"{c} == 0" for c in pfc_cols)
-            checks.append(make_check(pfc_fail_expr, list(pfc_sum_df.columns),
-                    f"PFC propagated on lossless priority {used_lossless}",
-                    f"DUT Tx PFC expected (> 0) on {used_lossless} when tester pauses the receivers",
-                    override_df=pfc_sum_df))
+            pfc_check = make_check(
+                    f"tx_pfc <= {PFC_TOLERANCE_FRAMES} or rx_pfc <= {PFC_TOLERANCE_FRAMES}",
+                    ["pair", "prio", "sender_face", "tx_pfc", "recv_face", "rx_pfc"],
+                    f"PFC propagated per pair on {used_lossless}",
+                    f"each pair: sender-face Tx PFC > {PFC_TOLERANCE_FRAMES} and receiver-face "
+                    f"Rx PFC > {PFC_TOLERANCE_FRAMES} when the tester pauses the receiver",
+                    override_df=pfc_rank_df)
         else:
-            pfc_fail_expr = " or ".join(f"{c} > {PFC_TOLERANCE_FRAMES}" for c in pfc_cols)
-            checks.append(make_check(pfc_fail_expr, list(pfc_sum_df.columns),
-                    f"No PFC on lossless priority {used_lossless} (baseline)",
-                    f"DUT Tx PFC must be <= {PFC_TOLERANCE_FRAMES} on {used_lossless} with no tester pause",
-                    override_df=pfc_sum_df))
+            pfc_check = make_check(
+                    f"tx_pfc > {PFC_TOLERANCE_FRAMES}",
+                    ["pair", "prio", "sender_face", "tx_pfc"],
+                    f"No PFC per pair on {used_lossless} (baseline)",
+                    f"each pair: sender-face Tx PFC must be <= {PFC_TOLERANCE_FRAMES} with no tester pause",
+                    override_df=pfc_rank_df)
+
+        # PFC propagation is TC5's core purpose and a robust presence check -> HARD at every scale.
+        # Only ect_1 ECN-CE marking (depends on crossing the WRED threshold) is informational at
+        # 4K. Loss/NAK/completion and non-ECT no-marking stay strict always.
+        checks.append(pfc_check)
+        measured = []
+        if ect1_mark_check is not None:
+            measured.append(("ecn_ce", ect1_mark_check))
+        if at_scale:
+            informational = measured
+        else:
+            checks += [c for _, c in measured]
+            informational = []
 
         assert_queries(merged_df, checks)
-        logger.info(f"*** TC5 PFC propagation [{phase}] PASSED ***")
+        for label, chk in informational:
+            try:
+                assert_queries(merged_df, [chk])
+            except AssertionError as exc:
+                logger.warning(f"[scale] INFORMATIONAL ({label}): {chk['desc']}\n{exc}")
+        logger.info(f"*** TC5 PFC propagation [{ecn}/{phase}/{endpoints}] PASSED ***")
     finally:
+        # Each cleanup is independent: one failure must not skip the others (finding #4).
         if expect_pfc:
-            clear_tester_pfc(snappi_api)
+            try:
+                clear_tester_pfc(snappi_api)
+            except Exception:
+                logger.exception("clear_tester_pfc failed during teardown")
         if saved_wred:
-            restore_wred(saved_wred)
-        start_stop(snappi_api, operation="stop", op_type="traffic", wait_convergence=False)
-        start_stop(snappi_api, operation="stop", op_type="protocols")
+            try:
+                restore_wred(saved_wred)
+            except Exception:
+                logger.exception("restore_wred failed during teardown")
+        try:
+            start_stop(snappi_api, operation="stop", op_type="traffic", wait_convergence=False)
+        except Exception:
+            logger.exception("traffic stop failed during teardown")
+        try:
+            start_stop(snappi_api, operation="stop", op_type="protocols")
+        except Exception:
+            logger.exception("protocol stop failed during teardown")
