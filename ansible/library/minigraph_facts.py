@@ -500,7 +500,7 @@ def parse_dpg(dpg, hname, config=None):
             dhcpv6_servers = sorted({server for row in config.get("VLAN", {}).values()
                                      for server in row.get("dhcpv6_servers", [])})
         return intfs, lo_intfs, mgmt_intf, vlans, pcs, acls, dhcp_servers, dhcpv6_servers
-    return None, None, None, None, None, None, None
+    return None, None, None, None, None, None, None, None
 
 
 def parse_cpg(cpg, hname):
@@ -791,7 +791,7 @@ def parse_xml(filename, hostname, asic_name=None, config=None):
 
     if config is not None:
         neighbors = {name: dict(row, namespace="") for name, row in config.get("DEVICE_NEIGHBOR", {}).items()}
-        port_name_to_index_map = {}
+        port_name_to_index_map = {name: index for index, name in enumerate(natsorted(config["PORT"]))}
 
     current_device = [devices[key]
                       for key in devices if key.lower() == hostname.lower()][0]

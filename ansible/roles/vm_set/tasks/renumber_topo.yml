@@ -1,3 +1,36 @@
+- name: Preserve the prepared Generic PTF wiring before recreating the container
+  when: topo == 'generic'
+  block:
+  - name: Require one physical DUT for Generic PTF restart
+    assert:
+      that:
+        - duts_name.split(',') | length == 1
+        - external_port is defined
+      fail_msg: "Generic restart-ptf requires one DUT and a server transport port"
+
+  - name: Read the actual sparse PTF transport map
+    vlan_port:
+      cmd: list_ptf
+      external_port: "{{ external_port }}"
+      vlan_ids: "{{ device_vlan_map_list[duts_name] }}"
+      ptf_name: "ptf_{{ vm_set_name }}"
+    register: generic_ptf_ports
+    check_mode: false
+    become: true
+
+  - name: Require an existing Generic PTF mapping
+    assert:
+      that: generic_ptf_ports.ptf_vlan_map | length > 0
+      fail_msg: "No Generic PTF transport interfaces found; run add-topo before restarting PTF"
+
+  - name: Reuse the prepared interfaces for unbind and rebind
+    set_fact:
+      topology:
+        VMs: {}
+        DUT: {}
+        host_interfaces: "{{ generic_ptf_ports.ptf_vlan_map.keys() | map('int') | sort | list }}"
+      device_vlan_map_list: "{{ device_vlan_map_list | combine({duts_name: generic_ptf_ports.ptf_vlan_map}) }}"
+
 # Increase netdev_max_backlog to mitigate the packet drop issue
 # Ref https://www.kernel.org/doc/Documentation/sysctl/net.txt
 - name: Increase netdev_max_backlog
@@ -70,6 +103,7 @@
       command: kill
     when:
       - topo != 'fullmesh'
+      - topo != 'generic'
       - not 'ptf' in topo
 
   - name: Get infos of ptf container
@@ -243,6 +277,10 @@
     include_tasks: ptf_change_mac.yml
     when: topo != 'fullmesh' and not (ptf_use_docker_network | default(false))
 
+  - name: Initialize Generic PTF packet agent for mapped interfaces
+    include_tasks: configure_generic_ptf_agent.yml
+    when: topo == 'generic'
+
   - name: Send arp ping packet to gw for flusing the ARP table
     command: docker exec -i ptf_{{ vm_set_name }} python -c "from scapy.all import *; arping('{{ mgmt_gw }}')"
     become: yes
@@ -261,6 +299,7 @@
     include_tasks: patch_exabgp.yml
     when:
       - topo != 'fullmesh'
+      - topo != 'generic'
       - not 'ptf' in topo
       - not 'bmc' in topo
 
@@ -268,6 +307,7 @@
     include_tasks: announce_routes.yml
     when:
       - topo != 'fullmesh'
+      - topo != 'generic'
       - not 'ptf' in topo
       - not 'bmc' in topo
 

@@ -385,32 +385,70 @@ class TestbedInfo(object):
                 map[str(ptf_port_index)][dut_index] = int(dut_port_index)
         return map
 
+    def load_runtime_topology(self, tb_name, get_fixture):
+        """Resolve the deployed layout only when running tests on a Generic testbed."""
+        tb = self.testbed_topo.get(tb_name, {})
+        if tb.get("topo", {}).get("type") == "generic":
+            from tests.common.devices.base import AnsibleHostBase
+
+            if len(tb["duts"]) != 1:
+                raise ValueError("Generic requires a single DUT")
+            get_fixture("ipv6_only_mgmt_enabled")
+            hostname = tb["duts"][0]
+            dut = AnsibleHostBase(get_fixture("ansible_adhoc"), hostname)
+            result = dut.port_alias(inspect_config=True, testbed_name=tb_name, dut_name=hostname, verbose=False)
+            self.apply_generic_layout(tb_name, result["ansible_facts"]["generic_port_config_state"]["config"])
+        return tb
+
+    def apply_generic_layout(self, tb_name, layout):
+        tb = self.testbed_topo[tb_name]
+        config = layout["config"]
+        properties = tb["topo"]["properties"]
+        properties["configuration_properties"] = {"common": {"dut_type": layout["dut_type"]}}
+        topo = properties["topology"]
+        topo["host_interfaces"] = sorted(int(index) for index in layout["port_vlan_map"])
+        name, row = next(iter(config["VLAN"].items()))
+        vlanid = int(row["vlanid"])
+        routed = set(layout["routed_port_indices"])
+        vlan = {"id": vlanid, "tag": vlanid, "intfs": [i for i in topo["host_interfaces"] if i not in routed]}
+        for key in config["VLAN_INTERFACE"]:
+            interface, separator, prefix = key.partition("|")
+            if separator and interface == name:
+                vlan["prefix_v6" if ":" in prefix else "prefix"] = prefix
+        topo["DUT"]["vlan_configs"]["one_vlan_a"] = {name: vlan}
+        tb["topo"]["ptf_map"] = self.calculate_ptf_index_map(tb)
+        tb["topo"]["ptf_dut_intf_map"] = self.calculate_ptf_dut_intf_map(tb)
+
     def parse_topo(self):
         topology_cache = {}
-        for tb_name, tb in list(self.testbed_topo.items()):
+        for tb in self.testbed_topo.values():
             topo = tb.pop("topo")
             tb["topo"] = defaultdict()
             tb["topo"]["name"] = topo
             tb["topo"]["type"] = self.get_testbed_type(topo)
 
             is_nut_topology = topo.startswith("nut-")
-            if is_nut_topology:
-                topo_dir = os.path.join(os.path.dirname(self.testbed_filename), self.NUT_TOPOLOGY_FILEPATH)
-                topo_file = os.path.join(topo_dir, "{}.yml".format(topo))
+            if topo == "generic":
+                properties = {
+                    "topology": {"VMs": {}, "host_interfaces": [], "DUT": {
+                        "vlan_configs": {"default_vlan_config": "one_vlan_a", "one_vlan_a": {}}
+                    }}
+                }
             else:
-                topo_dir = os.path.join(os.path.dirname(self.testbed_filename), self.TOPOLOGY_FILEPATH)
-                topo_file = os.path.join(topo_dir, "topo_{}.yml".format(topo))
-                if topo == "generic":
-                    generated = os.path.join(topo_dir, "topo_generic_{}.yml".format(tb_name))
-                    if os.path.isfile(generated):
-                        topo_file = generated
+                if is_nut_topology:
+                    topo_dir = os.path.join(os.path.dirname(self.testbed_filename), self.NUT_TOPOLOGY_FILEPATH)
+                    topo_file = os.path.join(topo_dir, "{}.yml".format(topo))
+                else:
+                    topo_dir = os.path.join(os.path.dirname(self.testbed_filename), self.TOPOLOGY_FILEPATH)
+                    topo_file = os.path.join(topo_dir, "topo_{}.yml".format(topo))
+                cache_key = os.path.realpath(topo_file)
+                if cache_key not in topology_cache:
+                    with open(topo_file, 'r') as fh:
+                        topology_cache[cache_key] = yaml.load(fh, Loader=SafeLoader)
+                properties = topology_cache[cache_key]
 
-            cache_key = os.path.realpath(topo_file)
-            if cache_key not in topology_cache:
-                with open(topo_file, 'r') as fh:
-                    topology_cache[cache_key] = yaml.load(fh, Loader=SafeLoader)
             # Keep each testbed's mutable topology properties independent.
-            tb['topo']['properties'] = deepcopy(topology_cache[cache_key])
+            tb['topo']['properties'] = deepcopy(properties)
             if not is_nut_topology:
                 tb['topo']['ptf_map'] = self.calculate_ptf_index_map(tb)
                 tb['topo']['ptf_map_disabled'] = self.calculate_ptf_index_map_disabled(tb)

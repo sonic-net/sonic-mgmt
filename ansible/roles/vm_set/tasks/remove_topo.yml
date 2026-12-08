@@ -14,6 +14,34 @@
 
 - block:
 
+  - name: Recover Generic bindings from the existing PTF container
+    when: topo == 'generic'
+    block:
+      - name: Inspect the PTF container
+        docker_container_info:
+          name: "ptf_{{ vm_set_name }}"
+        register: generic_ptf_container
+        become: true
+
+      - name: Read the actual sparse PTF transport map
+        vlan_port:
+          cmd: list_ptf
+          external_port: "{{ external_port }}"
+          vlan_ids: "{{ device_vlan_map_list[duts_name] }}"
+          ptf_name: "ptf_{{ vm_set_name }}"
+        register: generic_ptf_ports
+        become: true
+        when: generic_ptf_container.exists and generic_ptf_container.container.State.Running
+
+      - name: Unbind the interfaces that were actually prepared
+        set_fact:
+          topology:
+            VMs: {}
+            DUT: {}
+            host_interfaces: "{{ generic_ptf_ports.ptf_vlan_map.keys() | map('int') | sort | list }}"
+          device_vlan_map_list: "{{ device_vlan_map_list | combine({duts_name: generic_ptf_ports.ptf_vlan_map}) }}"
+        when: generic_ptf_ports.ptf_vlan_map is defined
+
   - name: Stop mux simulator
     include_tasks: control_mux_simulator.yml
     vars:

@@ -272,18 +272,21 @@
       sort_by_index: false
     when: switch_type is defined and switch_type == "voq" and type == "kvm"
 
-  - name: Read the generated Generic layout for golden CONFIG_DB overrides
-    include_vars:
-      file: "vars/topo_generic_{{ testbed_name }}.yml"
-      name: generic_topology
-    when: topo == 'generic' and init_cfg_profile is not defined
-
-  - name: Use the generated Generic DUT configuration
+  - name: Select the data-plane defaults for the Generic baseline minigraph
     set_fact:
-      port_config: "{{ generic_topology.topology.DUT.port_config }}"
       neighbor_eosvm_mgmt: {}
       enable_data_plane_acl: false
     when: topo == 'generic' and init_cfg_profile is not defined
+
+  - name: Require a single front-panel DUT for Generic configuration
+    assert:
+      that:
+        - testbed_facts.duts | length == 1
+        - num_asics | int == 1
+        - card_type | default('fixed') != 'supervisor'
+        - init_cfg_profile is not defined and enable_macsec is not defined
+      fail_msg: "Generic deploy-mg requires one single-ASIC DUT and the standard golden CONFIG_DB path"
+    when: topo == 'generic' and deploy | default(false) | bool
 
   - name: Inspect native Generic state before standard deployment
     port_alias:
@@ -296,6 +299,7 @@
       - init_cfg_profile is not defined
       - num_asics | int == 1
       - not (is_bmc_topo | bool)
+      - card_type | default('fixed') != 'supervisor'
 
   - name: Synchronize Generic or previously Generic fanouts in standard deploy-mg
     block:
@@ -306,40 +310,63 @@
         vars:
           port_layout_dut: "{{ inventory_hostname }}"
 
-      - name: Revalidate the Generic layout against actual fanout capabilities
-        vars:
-          generic_vlan: >-
-            {{ vm_topo_config.DUT.vlan_configs[vm_topo_config.DUT.vlan_configs.default_vlan_config] |
-               dict2items | first }}
+      - name: Generate the Generic CONFIG_DB layout from native capabilities and wiring
         port_alias:
           hwsku: "{{ hwsku }}"
           generate_config: true
           device_conn: "{{ fanout_layout_graph.ansible_facts.device_conn[inventory_hostname] }}"
           vlan_map: "{{ device_vlan_map_list[inventory_hostname] }}"
-          vlan_config: >-
-            {{ {generic_vlan.key: generic_vlan.value | combine({
-              'dhcp_servers': dhcp_servers | default([]),
-              'dhcpv6_servers': dhcpv6_servers | default([])})} }}
+          dhcp_servers: "{{ dhcp_servers | default([]) }}"
+          dhcpv6_servers: "{{ dhcpv6_servers | default([]) }}"
           min_subports: "{{ generic_min_subports | default(0) }}"
           fanout_facts: "{{ fanout_port_config_facts }}"
-          fanout_baseline: >-
-            {{ generic_port_config_state.config.fanout_config |
-               default(generic_topology.topology.DUT.port_config.fanout_config | default(omit, true), true) }}
+          fanout_baseline: "{{ generic_port_config_state.config.fanout_config | default(omit, true) }}"
           dut_name: "{{ inventory_hostname }}"
         become: true
+        register: generic_port_plan
         when: topo == 'generic'
 
-      - name: Require the standard PTF binding to match the paired Generic layout
-        assert:
-          that:
-            - port_config.config == generic_topology.topology.DUT.port_config.config
-            - port_config.port_vlan_map == generic_topology.topology.DUT.port_config.port_vlan_map
-          fail_msg: "Generic layout/PTF mapping changed; run add-topo with this source before deploy-mg"
+      - name: Use the freshly generated Generic layout
+        set_fact:
+          generic_layout: >-
+            {{ generic_port_plan.ansible_facts.port_config |
+               combine({'testbed': testbed_name, 'dut_type': vm_topo_config.dut_type}) }}
         when: topo == 'generic'
 
-      - name: Record the validated paired layout before fanout application
+      - name: Verify the Generic plan against the prepared PTF interfaces
+        when: topo == 'generic'
+        block:
+        - name: Add the Generic PTF management host
+          add_host:
+            name: "{{ testbed_facts.ptf_ip }}"
+            groups:
+              - ptf
+
+        - name: Read the prepared PTF VLAN interfaces
+          command: ip -j -d link show type vlan
+          delegate_to: "{{ testbed_facts.ptf_ip if topo == 'generic' else inventory_hostname }}"
+          check_mode: false
+          changed_when: false
+          register: generic_ptf_links
+
+        - name: Require the fresh Generic plan to match the prepared PTF wiring
+          vars:
+            ptf_links: >-
+              {{ generic_ptf_links.stdout | from_json | selectattr('ifname', 'defined') |
+                 selectattr('ifname', 'match', '^eth(0|[1-9][0-9]*)$') | list }}
+            ptf_vlan_map: >-
+              {{ dict(ptf_links | map(attribute='ifname') | map('regex_replace', '^eth', '') | map('int') |
+                      zip(ptf_links | map(attribute='linkinfo.info_data.id') | map('int'))) }}
+            planned_vlan_map: >-
+              {{ dict(generic_layout.port_vlan_map.keys() | map('int') |
+                      zip(generic_layout.port_vlan_map.values() | map('int'))) }}
+          assert:
+            that: ptf_vlan_map == planned_vlan_map
+            fail_msg: "Generic PTF index-to-VLAN mapping differs from the deploy plan; run add-topo before deploy-mg"
+
+      - name: Record the paired layout before fanout application
         copy:
-          content: "{{ port_config | combine({'deployment': 'pending'}) | to_nice_json }}"
+          content: "{{ generic_layout | combine({'deployment': 'pending'}) | to_nice_json }}"
           dest: /etc/sonic/port_config_generic.json
           mode: "0600"
         become: true
@@ -356,16 +383,38 @@
         become: true
         when: topo != 'generic'
 
-      - name: Apply Generic targets or restore original peer layouts through native reload
-        include_role:
-          name: fanout
-          tasks_from: port_layout_apply
+      - name: Generate native fanout startup configuration for paired cages
+        port_alias:
+          hwsku: "{{ item.value.hwsku }}"
+          fanout_layout: "{{ item.value }}"
+        delegate_to: "{{ item.key }}"
+        become: true
         vars:
-          fanout_layout: "{{ port_config.fanout_config if topo == 'generic' else fanout_restore_config }}"
+          ansible_python_interpreter: "{{ hostvars[item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
+        loop: >-
+          {{ ((generic_layout | default({})).get('fanout_config')
+              if topo == 'generic' else (fanout_restore_config | default({}))) | dict2items }}
+        loop_control:
+          label: "{{ item.key }}"
+
+      - name: Reload native fanout CONFIG_DB
+        command: config reload -y -f
+        delegate_to: "{{ item.key }}"
+        become: true
+        vars:
+          ansible_python_interpreter: "{{ hostvars[item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
+        async: 900
+        poll: 10
+        loop: >-
+          {{ ((generic_layout | default({})).get('fanout_config')
+              if topo == 'generic' else (fanout_restore_config | default({}))) | dict2items }}
+        loop_control:
+          label: "{{ item.key }}"
+        when: not ansible_check_mode
     when:
       - deploy | default(false) | bool
       - init_cfg_profile is not defined
-      - topo == 'generic' or generic_port_config_state.needs_restore | default(false)
+      - topo == 'generic' or (generic_port_config_state | default({})).get('needs_restore', false)
 
   - name: find interface name mapping and individual interface speed if defined from dut
     port_alias:
@@ -760,11 +809,12 @@
   - block:
       - name: Load variables from topology file for topo_{{ topo }}.yml
         include_vars: "vars/topo_{{ topo }}.yml"
+        when: topo != 'generic'
 
       - name: set BGP confd ASN facts
         set_fact:
-          bgp_confd_asn: "{{ hostvars[inventory_hostname]['configuration_properties']['common']['dut_confed_asn'] | default(None) }}"
-          bgp_confd_peers: "{{ hostvars[inventory_hostname]['configuration_properties']['common']['dut_confed_peers'] | default(None) }}"
+          bgp_confd_asn: "{{ ((hostvars[inventory_hostname]['configuration_properties'] | default({})).get('common') or {}).get('dut_confed_asn') | default('', true) }}"
+          bgp_confd_peers: "{{ ((hostvars[inventory_hostname]['configuration_properties'] | default({})).get('common') or {}).get('dut_confed_peers') | default('', true) }}"
 
       - name: saved original minigraph file in SONiC DUT(ignore errors when file does not exist)
         shell: mv /etc/sonic/minigraph.xml /etc/sonic/minigraph.xml.orig
@@ -1048,7 +1098,7 @@
       - name: Generate golden_config_db.json
         generate_golden_config_db:
           topo_name: "{{ topo }}"
-          port_config: "{{ port_config if topo == 'generic' else omit }}"
+          port_config: "{{ generic_layout if topo == 'generic' else omit }}"
           port_index_map: "{{ port_index_map | default({}) }}"
           port_speeds: "{{ (lab_csv_result.stdout | from_json).port_speeds if (port_override_from_links | default(false) | bool) and lab_csv_result is defined and lab_csv_result.rc == 0 else omit }}"
           port_override_from_links: "{{ port_override_from_links | default(false) | bool }}"
@@ -1062,11 +1112,11 @@
           bgp_confd_asn: "{{ bgp_confd_asn }}"
           bgp_confd_peers: "{{ bgp_confd_peers }}"
           duts_list: "{{ testbed_facts['duts'] | default([]) | reject('search', '-dpu-') | list }}"
-          dut_loopbacks: "{{ topology.DUT.loopback | default({}) }}"
+          dut_loopbacks: "{{ ((topology | default({})).get('DUT') or {}).get('loopback', {}) }}"
           console_ports: "{{ device_serial_link[inventory_hostname] | default(omit) if 'c0' in topo else omit }}"
           enabled_dpu_indices: "{{ (testbed_facts.enabled_dpus[inventory_hostname] | map(attribute='dpu_index') | list) if (testbed_facts.enabled_dpus is defined and inventory_hostname in testbed_facts.enabled_dpus) else omit }}"
           lacp_fast_rate: "{{ lacp_fast_rate | default(false) }}"
-          device_conn: "{{ port_config.device_conn if topo == 'generic' else device_conn[inventory_hostname] | default({}) }}"
+          device_conn: "{{ generic_layout.device_conn if topo == 'generic' else device_conn[inventory_hostname] | default({}) }}"
         become: true
         when: enable_macsec is not defined and init_cfg_profile is not defined
 
@@ -1195,7 +1245,7 @@
         generate_golden_config_db:
           topo_name: "{{ topo }}"
           hwsku: "{{ hwsku }}"
-          port_config: "{{ port_config }}"
+          port_config: "{{ generic_layout }}"
           finalize_generic_buffers: true
         become: true
         register: generic_lossless_finalization
@@ -1604,7 +1654,7 @@
 
       - name: Publish active Generic layout after the native reload and save
         copy:
-          content: "{{ port_config | combine({'deployment': 'active'}) | to_nice_json }}"
+          content: "{{ generic_layout | combine({'deployment': 'active'}) | to_nice_json }}"
           dest: /etc/sonic/port_config_generic.json
           mode: "0600"
         become: true
@@ -1615,15 +1665,13 @@
 
       - name: Remove Generic layout inputs only after successful ordinary restoration
         file:
-          path: "{{ item }}"
+          path: /etc/sonic/port_config_generic.json
           state: absent
-        loop:
-          - /etc/sonic/port_config_generic.json
         become: true
         when:
           - topo != 'generic'
           - init_cfg_profile is not defined
-          - generic_port_config_state.needs_restore | default(false)
+          - (generic_port_config_state | default({})).get('needs_restore', false)
           - save | default(false) | bool
 
       - name: remove running golden config file if exists

@@ -263,6 +263,12 @@ class ParseTestbedTopoinfo():
     def get_topo_config(self, topo_name, hwsku, testbed_name, asics_present, card_type):
         CLET_SUFFIX = "-clet"
 
+        if topo_name == 'generic':
+            # The stock minigraph needs a device type, but Generic has no VM or ASN.
+            return {'dut_type': 'ToRRouter', 'dut_num': 1, 'topo_type': None, 'topo_is_multi_vrf': False,
+                    'vm': {}, 'DUT': {}, 'host_interfaces_by_dut': [[]],
+                    'disabled_host_interfaces_by_dut': [[]], 'devices_interconnect_interfaces': []}, {}
+
         if 'ptf32' in topo_name:
             topo_name = 't1'
         if 'ptf64' in topo_name:
@@ -313,8 +319,7 @@ class ParseTestbedTopoinfo():
         if 'topo_type' in topo_definition['topology']:
             vm_topo_config['topo_type'] = topo_definition['topology']['topo_type']
 
-        if 'VMs' in topo_definition['topology'] and (
-                topo_name != 'generic' or topo_definition['topology']['VMs']):
+        if 'VMs' in topo_definition['topology']:
             dut_asn = topo_definition['configuration_properties']['common']['dut_asn']
             vm_topo_config['dut_asn'] = dut_asn
             vm_topo_config['dut_type'] = topo_definition['configuration_properties']['common']['dut_type']

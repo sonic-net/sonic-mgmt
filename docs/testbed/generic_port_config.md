@@ -1,9 +1,10 @@
 # Generic DUT port configuration
 
-Generic is a single-DUT, single-ASIC topology using the real installed HWSKU,
-canonical SONiC breakout capabilities, existing connection graph and normal
-testbed commands. It does not create an HWSKU, generate `port_config.ini`,
-modify minigraph templates or introduce a separate deployment framework.
+Generic is a single-DUT, single-ASIC topology using the installed HWSKU,
+canonical SONiC breakout capabilities and the existing connection graph.
+This version supports only SONiC fanouts and a physical PTF VLAN transport.
+It does not create an HWSKU, write `port_config.ini`, create topology YAML
+files or modify minigraph templates.
 
 ## Usage
 
@@ -16,16 +17,16 @@ usual inventory, server and PTF resources. Neighbor VMs are not required.
 ./testbed-cli.sh remove-topo <testbed> <vault-password-file>
 ```
 
-`add-topo` reads DUT/fanout capabilities and calculates paired port modes,
-cable lengths and PTF bindings. It prepares the normal PTF container and
-interfaces; it does not apply the DUT or leaf-fanout layouts. It saves
-`ansible/vars/topo_generic_<testbed>.yml` as controller-local generated data.
-Keep this workspace for `deploy-mg`, pytest and `remove-topo`. The existing
-root-fanout VLAN connection step remains unchanged.
+`add-topo` reads DUT/fanout capabilities and computes the paired layout in
+memory to prepare the standard PTF container and its sparse VLAN interfaces.
+It does not apply the DUT or leaf-fanout CONFIG_DB. The existing root-fanout
+connection step remains unchanged.
 
-`deploy-mg` revalidates the generated layout against current wiring and native
-capabilities. A changed layout/PTF map requires another `add-topo`. The normal
-minigraph remains a native baseline. Golden configuration overrides `PORT`,
+`deploy-mg` computes the layout directly from current wiring and installed
+capabilities without a controller topology artifact. Run `add-topo` again
+if the inputs (including `generic_min_subports`) or wiring change so that PTF
+uses the same layout. The standard minigraph remains a baseline; Generic's
+golden CONFIG_DB overrides `PORT`,
 `BREAKOUT_CFG`, `CABLE_LENGTH`, routed `INTERFACE`, downlink VLAN membership
 and neighbor metadata. Empty native Everflow ACL bindings use the generated
 graph-connected ports. It then renders the installed native buffer/QoS templates
@@ -34,20 +35,13 @@ against the selected ports. The existing
 Images without native golden-override support fail rather than load a
 different port layout. No generated INI or Generic XML bridge is used.
 
-Paired fanout configuration is generated from its complete saved native
-CONFIG_DB. Matching running configuration is not reloaded, even when startup
-needs correction. A running configuration change fails before replacing startup
-unless the operator explicitly sets `-e generic_allow_fanout_reload=true`;
-only then is the existing `config reload -y -f` command permitted.
-Only graph-owned cage rows and their native lossy bindings, VLAN members,
-cable annotations and neighbor records are changed in that configuration.
-Unrelated saved rows and shared policy definitions are retained.
-**Reload affects the whole fanout, including other DUTs: use the normal
-maintenance/ownership approval before deploying. Unrelated unsaved running
-changes are not preserved across this native reload.**
-There is no custom DPB executor, partial-startup transaction or rollback engine.
-Unsupported port consumers and nonuniform or lossless fanout breakout policies
-fail explicitly.
+Generate the complete fanout CONFIG_DB from its saved native startup file,
+replace the graph-owned port rows and their native bindings, then use
+`config reload -y -f` on the SONiC fanout. There is no separate reload flag,
+no custom DPB executor, and no coordination for shared fanouts. Reserve
+the entire switch for the deployment: the reload affects all ports and does
+not preserve unrelated unsaved running state. Unsupported port consumers
+and nonuniform or lossless fanout breakout policies still fail explicitly.
 
 ## Coverage and QoS
 
@@ -81,16 +75,15 @@ would replace the selected cable lengths.
 
 ## Lifecycle and verification
 
-`/etc/sonic/port_config_generic.json` records layout inputs before peer changes
-and is marked active after successful DUT deployment/save. It contains neither
-credentials nor execution authority. Ordinary `deploy-mg` uses current native
-capabilities and original wiring to restore the peer baseline, then removes the
-record after a successful save. `remove-topo` removes PTF resources, not the DUT
-configuration; redeploy the original testbed for its declared baseline.
-Use normal operator backups for preexisting custom state.
+`/etc/sonic/port_config_generic.json` records the paired layout before peer
+changes and becomes active after DUT deployment and save. Pytest reads the
+named active deployment from the DUT; no generated topology file is required.
+`remove-topo` discovers the actual sparse VLAN interfaces in the PTF container
+and removes PTF resources without changing DUT or fanout configuration.
+Redeploy the original testbed to restore the peer baseline with the native
+reload and clear the record after saving. Use ordinary backups for preexisting
+custom configuration.
 
-The existing health checker validates declared Generic PORT fields and checks
-expected-up ports, so missing/admin-disabled data ports cannot disappear from
-the check. Verify startup, actual link rates, PG/PFC/ASIC bindings and PTF
-reachability separately. Configured mode/cable coverage is not full direct PTF
-coverage or proof of forwarding, line rate or lossless-pause behavior.
+The standard health checker is unchanged. Check startup, actual link rates,
+PG/PFC/ASIC bindings and PTF reachability separately. Configured mode/cable
+coverage is not proof of forwarding, line rate or lossless pause behavior.

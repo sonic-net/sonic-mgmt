@@ -25,23 +25,12 @@
   delegate_to: "{{ ptf_ip.split('/')[0] }}"
   register: generic_ptf_agent_config
 
-- name: Reread Generic PTF packet agent configuration
-  command:
-    argv:
-      - supervisorctl
-      - reread
+- name: Reload or restart the Generic PTF packet agent
+  # Restart even when the rendered template is unchanged in case a VLAN moved across the same ethN names.
+  shell: >-
+    {{ 'supervisorctl reread && supervisorctl update ptf_nn_agent'
+       if generic_ptf_agent_config.changed else 'supervisorctl restart ptf_nn_agent' }}
   delegate_to: "{{ ptf_ip.split('/')[0] }}"
-  changed_when: false
-  when: generic_ptf_agent_config.changed
-
-- name: Update only the Generic PTF packet agent
-  command:
-    argv:
-      - supervisorctl
-      - update
-      - ptf_nn_agent
-  delegate_to: "{{ ptf_ip.split('/')[0] }}"
-  when: generic_ptf_agent_config.changed
 
 - name: Wait for the mapped Generic PTF packet agent to listen
   wait_for:

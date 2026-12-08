@@ -81,8 +81,8 @@
     when: ptf_imagename is not defined
 
   - name: Load topo variables
-    include_vars:
-      file: "vars/topo_{{ topo }}{{ '_' ~ testbed_name if topo == 'generic' else '' }}.yml"
+    include_vars: "vars/topo_{{ topo }}.yml"
+    when: topo != 'generic'
 
   - name: Read dut minigraph
     conn_graph_facts:
@@ -96,9 +96,12 @@
     delegate_to: localhost
     when: duts_name.split(',')|length > 1
 
-  - name: Use the generated Generic PTF VLAN mapping
+  - name: Initialize the VM-less Generic teardown
     set_fact:
-      device_vlan_map_list: "{{ device_vlan_map_list | combine({duts_name: topology.DUT.port_config.port_vlan_map}) }}"
+      topology:
+        VMs: {}
+        DUT: {}
+        host_interfaces: []
     when: topo == 'generic'
 
   - name: Determine if the testbed is a VS testbed

@@ -1,9 +1,10 @@
 #!/usr/bin/python
 
 from ansible.module_utils.basic import AnsibleModule
+from ansible.module_utils.generic_config_db import generic_port_config_state
 from ansible.module_utils.port_layout import (
     expand_modes, generate_fanout_baseline, generate_fanout_config, generate_port_config,
-    port_field_value, preserve_fanout_baseline,
+    preserve_fanout_baseline,
 )
 import json
 import re
@@ -44,6 +45,8 @@ Description:
         so that vs image can come up with external interfaces.
     Input:
         hwsku num_asic
+        inspect_config reads the Generic layout marker. Supply testbed_name and dut_name
+        to require an active layout for that testbed; hwsku may be omitted in this mode.
 
     Return Ansible_facts:
     port_alias:  SONiC interface name or SONiC interface alias if alias is available
@@ -82,7 +85,6 @@ PLATFORM_JSON = 'platform.json'
 HWSKU_JSON = 'hwsku.json'
 INTF_KEY = "interfaces"
 PORT_STR = "Ethernet"
-GENERIC_PORT_CONFIG_FILE = "/etc/sonic/port_config_generic.json"
 
 
 class SonicPortAliasMap():
@@ -185,10 +187,6 @@ class SonicPortAliasMap():
 
         (ports, _, _) = parse_platform_json_file(hwsku_json_path, platform_json_path)
         self.speed_is_platform_default = True
-        return self._get_portmap_from_ports(ports, asic_id, include_internal, hostname, switchid, card_type)
-
-    def _get_portmap_from_ports(self, ports, asic_id=None, include_internal=False,
-                                hostname=None, switchid=None, card_type=None):
         aliases = []
         front_panel_aliases = []
         inband_aliases = []
@@ -390,32 +388,10 @@ class SonicPortAliasMap():
                 asic_if_names, asic_if_ids, sysports, indexmap)
 
 
-def generic_port_config_state(hwsku, current_ports, dut_name=None):
-    """Read native deployment layout data without treating every custom breakout as Generic."""
-    if os.path.isfile(GENERIC_PORT_CONFIG_FILE):
-        with open(GENERIC_PORT_CONFIG_FILE) as source:
-            config = json.load(source)
-        payload = config.get("config") if isinstance(config, dict) else None
-        expected = payload.get("PORT") if isinstance(payload, dict) else None
-        if (not isinstance(expected, dict) or not expected
-                or config.get("profile") != "generic" or config.get("hwsku") != hwsku
-                or dut_name is not None and config.get("dut_name") != dut_name):
-            raise ValueError("Invalid Generic port configuration metadata")
-        if any(not isinstance(row, dict) or not row.get("lanes") or not str(row.get("speed", "")).isdigit()
-               for row in expected.values()):
-            raise ValueError("Invalid Generic PORT expectations")
-        matches = set(expected) == set(current_ports) and all(
-            all(port_field_value(key, value) == port_field_value(key, current_ports[name].get(key))
-                for key, value in row.items())
-            for name, row in expected.items())
-        return {"config": config, "active": matches, "needs_restore": True}
-    return {"config": None, "active": False, "needs_restore": False}
-
-
 def main():
     module = AnsibleModule(
         argument_spec=dict(
-            hwsku=dict(required=True, type='str'),
+            hwsku=dict(type='str'),
             num_asic=dict(type='int', required=False),
             include_internal=dict(required=False, type='bool', default=False),
             card_type=dict(type='str', required=False),
@@ -429,20 +405,43 @@ def main():
             restore_fanout=dict(type='bool', default=False),
             device_conn=dict(type='dict', default={}),
             vlan_map=dict(type='dict', default={}),
-            vlan_config=dict(type='dict', default=None),
+            dhcp_servers=dict(type='list', elements='str', default=[]),
+            dhcpv6_servers=dict(type='list', elements='str', default=[]),
             fanout_facts=dict(type='dict', default=None),
             fanout_baseline=dict(type='dict', default=None),
             fanout_layout=dict(type='dict', default=None),
-            allow_fanout_reload=dict(type='bool', default=False),
             dut_name=dict(type='str', default=None),
+            testbed_name=dict(type='str', default=None),
             min_subports=dict(type='int', default=0)
         ),
+        required_if=[
+            ('inspect_config', False, ('hwsku',)),
+            ('inspect_config', True, ('hwsku', 'testbed_name'), True),
+        ],
         supports_check_mode=True
     )
     m_args = module.params
     try:
-        if (m_args['generate_config'] or m_args.get('collect_config') or m_args.get('inspect_config')
-                or m_args.get('restore_fanout') or m_args.get('fanout_layout') is not None):
+        if m_args.get('inspect_config'):
+            state = generic_port_config_state(m_args['hwsku'], m_args['dut_name'], m_args['testbed_name'])
+            module.exit_json(ansible_facts={'generic_port_config_state': state})
+            return
+        if m_args.get('fanout_layout') is not None:
+            path = "/etc/sonic/config_db.json"
+            with open(path) as source:
+                startup = json.load(source)
+            inputs = SonicPortAliasMap(m_args['hwsku']).get_config_inputs(None)
+            desired = generate_fanout_config(startup, m_args['fanout_layout'], inputs["cages"])
+            changed = desired != startup
+            if changed and not module.check_mode:
+                with tempfile.NamedTemporaryFile(mode="w", dir=module.tmpdir, delete=False) as target:
+                    json.dump(desired, target, indent=4)
+                    target.write("\n")
+                os.chmod(target.name, 0o600)
+                module.atomic_move(target.name, path)
+            module.exit_json(changed=changed)
+            return
+        if m_args['generate_config'] or m_args.get('collect_config') or m_args.get('restore_fanout'):
             rc, out, err = module.run_command(["sonic-cfggen", "-d", "--print-data"])
             if rc != 0:
                 module.fail_json(msg="Failed to read native CONFIG_DB for Generic port configuration: " + err)
@@ -450,35 +449,10 @@ def main():
             current_ports = running.get("PORT")
             if not isinstance(current_ports, dict) or not current_ports:
                 module.fail_json(msg="Running PORT configuration is missing for Generic service-port preservation")
-            if m_args.get('inspect_config'):
-                state = generic_port_config_state(m_args['hwsku'], current_ports, m_args.get('dut_name'))
-                module.exit_json(ansible_facts={'generic_port_config_state': state})
-                return
-            if m_args.get('collect_config') or m_args.get('fanout_layout') is not None:
+            if m_args.get('collect_config'):
                 if running.get("DEVICE_METADATA", {}).get("localhost", {}).get("hwsku") != m_args['hwsku']:
                     module.fail_json(msg="Native fanout HWSKU does not match the connection graph")
                 inputs = SonicPortAliasMap(m_args['hwsku']).get_config_inputs(current_ports)
-                if m_args.get('fanout_layout') is not None:
-                    path = "/etc/sonic/config_db.json"
-                    with open(path) as source:
-                        startup = json.load(source)
-                    desired = generate_fanout_config(startup, m_args['fanout_layout'], inputs["cages"])
-                    current = generate_fanout_config(running, m_args['fanout_layout'], inputs["cages"])
-                    reload_required = current != running
-                    if reload_required and not module.check_mode and not m_args['allow_fanout_reload']:
-                        module.fail_json(
-                            msg="Fanout running configuration requires a full reload. Obtain maintenance approval "
-                                "before setting generic_allow_fanout_reload=true.",
-                            reload_required=True)
-                    changed = desired != startup or reload_required
-                    if desired != startup and not module.check_mode:
-                        with tempfile.NamedTemporaryFile(mode="w", dir=module.tmpdir, delete=False) as target:
-                            json.dump(desired, target, indent=4)
-                            target.write("\n")
-                        os.chmod(target.name, 0o600)
-                        module.atomic_move(target.name, path)
-                    module.exit_json(changed=changed, reload_required=reload_required)
-                    return
                 inputs["device_neighbors"] = running.get("DEVICE_NEIGHBOR", {})
                 inputs["cable_lengths"] = running.get("CABLE_LENGTH", {})
                 module.exit_json(ansible_facts={'port_config_facts': inputs})
@@ -502,9 +476,15 @@ def main():
             options = {}
             if m_args.get('fanout_facts') is not None:
                 options.update(fanouts=m_args['fanout_facts'], dut_name=m_args.get('dut_name'))
+            vlan_config = {"Vlan1000": {
+                "id": 1000, "prefix": "192.168.0.1/21", "prefix_v6": "fc02:1000::1/64",
+                "dhcp_servers": m_args["dhcp_servers"], "dhcpv6_servers": m_args["dhcpv6_servers"],
+            }}
             result = SonicPortAliasMap(m_args['hwsku']).generate_config(
                 m_args['device_conn'], m_args['vlan_map'], m_args['min_subports'],
-                current_ports=current_ports, vlan_config=m_args['vlan_config'], **options)
+                current_ports=current_ports, vlan_config=vlan_config, **options)
+            if not result["routed_port_indices"]:
+                module.fail_json(msg="Generic needs two compatible PTF data ports for routed and VLAN interfaces")
             if "fanout_config" in result:
                 result["fanout_config"] = preserve_fanout_baseline(
                     result["fanout_config"], m_args.get('fanout_baseline'))
@@ -669,8 +649,8 @@ def main():
         fail_msg = "IO error" + str(e)
         module.fail_json(msg=fail_msg)
     except Exception as e:
-        fail_msg = "failed to find the correct port config for " + \
-            m_args['hwsku'] + "\n" + str(e)
+        fail_msg = "failed to find the correct port config for {}\n{}".format(
+            m_args['hwsku'] or m_args['testbed_name'], e)
         module.fail_json(msg=fail_msg)
 
 

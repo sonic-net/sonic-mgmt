@@ -116,6 +116,7 @@
 
   - name: Load topo variables
     include_vars: "vars/topo_{{ topo }}.yml"
+    when: topo != 'generic'
 
   - name: Read duts minigraph
     conn_graph_facts:
@@ -131,10 +132,14 @@
 
   - name: Generate DUT ports and PTF mapping for Generic topology
     block:
-    - name: Require one DUT for paired Generic configuration
+    - name: Require a single-ASIC DUT and physical PTF transport
       assert:
-        that: duts_name.split(',') | length == 1
-        fail_msg: "Generic paired breakout currently requires a single DUT"
+        that:
+          - duts_name.split(',') | length == 1
+          - hostvars[duts_name].num_asics | default(1) | int == 1
+          - hostvars[duts_name].card_type | default('fixed') != 'supervisor'
+          - external_port is defined
+        fail_msg: "Generic requires one single-ASIC DUT and a server transport port"
 
     - name: Collect native fanout capabilities through the existing fanout role
       include_role:
@@ -143,63 +148,27 @@
       vars:
         port_layout_dut: "{{ duts_name }}"
 
-    - name: Read previous paired layout for native baseline preservation
-      port_alias:
-        hwsku: "{{ hostvars[duts_name].hwsku }}"
-        inspect_config: true
-        dut_name: "{{ duts_name }}"
-      delegate_to: "{{ duts_name }}"
-      become: true
-      register: previous_generic_layout
-
     - name: Calculate canonical port configuration using existing lab connections
-      vars:
-        generic_vlan: >-
-          {{ topology.DUT.vlan_configs[topology.DUT.vlan_configs.default_vlan_config] | dict2items | first }}
       port_alias:
         hwsku: "{{ hostvars[duts_name].hwsku }}"
         generate_config: true
-        device_conn: "{{ device_conn[duts_name] }}"
+        device_conn: "{{ fanout_layout_graph.ansible_facts.device_conn[duts_name] }}"
         vlan_map: "{{ device_vlan_map_list[duts_name] }}"
-        vlan_config: >-
-          {{ {generic_vlan.key: generic_vlan.value | combine({
-            'dhcp_servers': hostvars[duts_name].dhcp_servers | default([]),
-            'dhcpv6_servers': hostvars[duts_name].dhcpv6_servers | default([])})} }}
+        dhcp_servers: "{{ hostvars[duts_name].dhcp_servers | default([]) }}"
+        dhcpv6_servers: "{{ hostvars[duts_name].dhcpv6_servers | default([]) }}"
         min_subports: "{{ generic_min_subports | default(0) }}"
         fanout_facts: "{{ fanout_port_config_facts }}"
-        fanout_baseline: >-
-          {{ previous_generic_layout.ansible_facts.generic_port_config_state.config.fanout_config |
-             default(omit, true) }}
         dut_name: "{{ duts_name }}"
       delegate_to: "{{ duts_name }}"
-
-    - name: Require mapped data ports for Generic routed and VLAN interfaces
-      assert:
-        that: port_config.routed_port_indices | length > 0
-        fail_msg: "Generic needs at least two compatible PTF data ports for routed upstream and VLAN downlink"
+      become: true
 
     - name: Use calculated PTF interfaces in the standard vm_set role
-      vars:
-        port_indices: "{{ port_config.port_vlan_map.keys() | map('int') | sort | list }}"
       set_fact:
-        topology: >-
-          {{ topology | combine({
-            'host_interfaces': port_indices,
-            'DUT': {
-              'port_config': port_config,
-              'vlan_configs': {'one_vlan_a': {'Vlan1000': {
-                'intfs': port_indices | difference(port_config.routed_port_indices)}}}
-            }}, recursive=True) }}
+        topology:
+          VMs: {}
+          DUT: {}
+          host_interfaces: "{{ port_config.port_vlan_map.keys() | map('int') | sort | list }}"
         device_vlan_map_list: "{{ device_vlan_map_list | combine({duts_name: port_config.port_vlan_map}) }}"
-
-    - name: Save generated topology for deploy-mg and pytest
-      copy:
-        # JSON is valid YAML and preserves strings wrapped as unsafe Ansible facts.
-        content: "{{ {'topology': topology, 'configuration_properties': configuration_properties} | to_nice_json }}"
-        dest: "{{ playbook_dir }}/vars/topo_generic_{{ testbed_name }}.yml"
-        mode: "0600"
-      delegate_to: localhost
-      become: false
 
     when: topo == 'generic'
 

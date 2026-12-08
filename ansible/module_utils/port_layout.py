@@ -265,7 +265,7 @@ def remap_cable_lengths(current, expected, cables):
             values = [lengths[port] for port in parents if port in lengths]
             if not values:
                 continue
-            if len(values) != len(parents) or any(
+            if any(
                     not isinstance(value, str) or not value.endswith("m") or not value[:-1].isdigit()
                     for value in values):
                 raise ValueError("Incomplete or invalid native fanout cable annotations in " + group)
@@ -276,7 +276,7 @@ def remap_cable_lengths(current, expected, cables):
 
 
 def preserve_fanout_baseline(peers, previous):
-    """Retain native baseline and recorded neighbors within the validated graph scope."""
+    """Retain the original native baseline within the validated graph scope."""
     if not previous:
         return peers
     if set(previous) != set(peers):
@@ -295,9 +295,19 @@ def preserve_fanout_baseline(peers, previous):
                     row[key] = copy.deepcopy(old["ports"][port][key])
         if "cable_lengths" in old:
             baseline["cable_lengths"] = copy.deepcopy(old["cable_lengths"])
-        if "device_neighbors" in previous[name]:
-            peer["current_device_neighbors"] = copy.deepcopy(previous[name]["device_neighbors"])
     return peers
+
+
+def _add_fanout_baseline(target, fanout, peer_cage, baseline, is_data, dut_name):
+    target["cages"][peer_cage] = baseline["mode"]
+    target["ports"].update(_fanout_baseline_ports(fanout, baseline, is_data))
+    target["port_vlans"].update({
+        port: copy.deepcopy(fanout.get("port_vlans", {}).get(port, {}))
+        for port in baseline["ports"]
+    })
+    neighbors = _fanout_baseline_neighbors(fanout, baseline["ports"], dut_name)
+    target["device_neighbors"].update(neighbors)
+    return neighbors
 
 
 def generate_fanout_baseline(cages, base_ports, connections, fanouts, dut_name):
@@ -315,13 +325,7 @@ def generate_fanout_baseline(cages, base_ports, connections, fanouts, dut_name):
         })
         if peer_cage in peer["cages"]:
             raise ValueError("Multiple DUT cages share fanout cage " + peer_cage)
-        peer["cages"][peer_cage] = baseline["mode"]
-        peer["ports"].update(_fanout_baseline_ports(fanouts[name], baseline, cage in data_cages))
-        peer["port_vlans"].update({
-            port: copy.deepcopy(fanouts[name].get("port_vlans", {}).get(port, {}))
-            for port in baseline["ports"]
-        })
-        peer["device_neighbors"].update(_fanout_baseline_neighbors(fanouts[name], baseline["ports"], dut_name))
+        _add_fanout_baseline(peer, fanouts[name], peer_cage, baseline, cage in data_cages, dut_name)
     for name, peer in peers.items():
         if "cable_lengths" in fanouts[name]:
             peer["cable_lengths"] = remap_cable_lengths(
@@ -523,12 +527,9 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
                 raise ValueError("Multiple DUT cages share fanout cage " + pair["cage"])
             peer["cages"][pair["cage"]] = pair["mode"]
             peer["ports"].update(pair["ports"])
-            baseline = peer["baseline"]
-            baseline["cages"][pair["cage"]] = pair["baseline"]["mode"]
-            baseline["ports"].update(_fanout_baseline_ports(
-                fanouts[pair["name"]], pair["baseline"], not choice.get("retained")))
-            neighbors = _fanout_baseline_neighbors(fanouts[pair["name"]], pair["baseline"]["ports"], dut_name)
-            baseline["device_neighbors"].update(neighbors)
+            neighbors = _add_fanout_baseline(
+                peer["baseline"], fanouts[pair["name"]], pair["cage"],
+                pair["baseline"], not choice.get("retained"), dut_name)
             if neighbors:
                 samples = [{key: value for key, value in row.items() if key not in ("name", "port")}
                            for row in neighbors.values()]
@@ -536,9 +537,6 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
                     raise ValueError("Cannot safely expand nonuniform native fanout neighbor metadata")
                 for name, link in pair["device_conn"].items():
                     peer["device_neighbors"][link["peerport"]] = dict(samples[0], name=dut_name, port=name)
-            for name, row in pair["baseline"]["ports"].items():
-                policy = fanouts[pair["name"]].get("port_vlans", {}).get(name, {})
-                baseline["port_vlans"][name] = copy.deepcopy(policy)
             for name, link in pair["device_conn"].items():
                 index = port_names.index(name)
                 peer["port_vlans"][link["peerport"]] = {
@@ -638,10 +636,8 @@ def generate_fanout_config(config, layout, cages):
         raise ValueError("Generated fanout VLANs are absent from the original wiring")
     desired_neighbors = layout.get("device_neighbors", {})
     for name, row in config.get("DEVICE_NEIGHBOR", {}).items():
-        if name in owned and all(row != source.get(name) for source in (
-                desired_neighbors, layout.get("baseline", {}).get("device_neighbors", {}),
-                layout.get("current_device_neighbors", {}))):
-            raise ValueError("Fanout neighbor differs from verified physical wiring: " + name)
+        if name in owned and row.get("name") != layout.get("dut_name"):
+            raise ValueError("Fanout neighbor for owned port belongs to another device: " + name)
     if (set(desired_neighbors) - owned
             or any(row.get("name") != layout.get("dut_name") or not row.get("port")
                    for row in desired_neighbors.values())):
@@ -663,6 +659,7 @@ def generate_fanout_config(config, layout, cages):
                      if name in key.split("|", 1)[0].split(",")}
                     for name in current
                 ]
+                samples = [sample for sample in samples if sample] or [{}]
                 if any(sample != samples[0] for sample in samples[1:]):
                     raise ValueError("Cannot expand nonuniform native fanout policy in " + table)
                 if table == "PORT_QOS_MAP" and str(samples[0].get("", {}).get("pfc_enable", "")) != "":

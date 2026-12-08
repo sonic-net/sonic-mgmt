@@ -347,11 +347,13 @@
       include_tasks: disconnect_vms.yml
       when: vm_set_action == 'disconnect_vms'
 
-    - name: Renumber topology
-      include_tasks: renumber_topo.yml
-      when: vm_set_action == 'renumber_topo'
-
   when: vm_required is defined and vm_required == True
+
+- name: Renumber topology
+  include_tasks: renumber_topo.yml
+  when:
+    - vm_set_action == 'renumber_topo'
+    - vm_required or topo | default('') == 'generic'
 
 - name: Set fallback default value for VM_targets
   set_fact:

@@ -2,8 +2,7 @@
   vlan_port:
     external_port: "{{ external_port }}"
     vlan_ids: "{{ device_vlan_map_list[dut_name] | filter_by_dut_interfaces(dut_interfaces | default('')) }}"
-    ptf_name: "{{ 'ptf_' ~ vm_set_name if (container_type | default('PTF')) == 'PTF' else omit }}"
-    reconcile_ptf_names: "{{ topo == 'generic' and (container_type | default('PTF')) == 'PTF' }}"
+    ptf_name: "{{ 'ptf_' ~ vm_set_name if topo == 'generic' and (container_type | default('PTF')) == 'PTF' else omit }}"
     cmd: "create"
   become: yes
 
