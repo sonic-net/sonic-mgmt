@@ -225,11 +225,13 @@ def test_setup_failure_restores_configuration(vrf_tests, test_name, failed_step)
     assert duthost.commands[-1] == "sudo config save -y"
 
 
+@pytest.mark.parametrize("failed_step", ["config route del", "config vrf del"])
 @pytest.mark.parametrize("test_name", TESTS)
-def test_cleanup_failure_still_restores_legacy_servers(vrf_tests, test_name):
-    """A failed cleanup step does not skip restoring the legacy DHCP servers or save the config."""
-    duthost = FakeDut(fail_on="config vrf del")
+def test_cleanup_failure_does_not_restore_legacy_servers(vrf_tests, test_name, failed_step):
+    """A failed cleanup step skips the rest of the cleanup, so the legacy DHCP servers are not
+    restored on a VLAN whose IPs were not restored, and the config is not saved."""
+    duthost = FakeDut(fail_on=failed_step)
     with pytest.raises(RuntimeError, match="injected failure"):
         run_vrf_test(vrf_tests, test_name, duthost)
-    assert legacy_servers(duthost) == LEGACY_SERVERS
+    assert legacy_servers(duthost) == {}
     assert "sudo config save -y" not in duthost.commands

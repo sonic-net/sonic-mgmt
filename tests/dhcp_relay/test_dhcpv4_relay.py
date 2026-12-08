@@ -668,44 +668,42 @@ def test_dhcp_relay_with_non_default_vrf(
         raise err
 
     finally:
-        try:
-            duthost.shell(f"config dhcpv4_relay del {vlan_iface}", module_ignore_errors=True)
+        duthost.shell(f"config dhcpv4_relay del {vlan_iface}", module_ignore_errors=True)
 
-            # Unbind the source-interface Loopback from CLIENT_VRF_NAME before
-            # deleting the VRF so it has no remaining member interfaces.
-            # Only needed when we rebound it (source_intf testcase).
-            if saved_loopback_ips:
-                loopback_ip_key_prefix = "LOOPBACK_INTERFACE|{}|".format(loopback_for_src)
-                for key in list(saved_loopback_ips.keys()):
-                    if key.startswith(loopback_ip_key_prefix):
-                        ip_with_mask = key.split("|", 2)[2]
-                        duthost.shell(
-                            f"sudo config interface ip remove {loopback_for_src} {ip_with_mask}",
-                            module_ignore_errors=True)
-                duthost.shell(
-                    f"sudo config interface vrf unbind {loopback_for_src}",
-                    module_ignore_errors=True)
+        # Unbind the source-interface Loopback from CLIENT_VRF_NAME before
+        # deleting the VRF so it has no remaining member interfaces.
+        # Only needed when we rebound it (source_intf testcase).
+        if saved_loopback_ips:
+            loopback_ip_key_prefix = "LOOPBACK_INTERFACE|{}|".format(loopback_for_src)
+            for key in list(saved_loopback_ips.keys()):
+                if key.startswith(loopback_ip_key_prefix):
+                    ip_with_mask = key.split("|", 2)[2]
+                    duthost.shell(
+                        f"sudo config interface ip remove {loopback_for_src} {ip_with_mask}",
+                        module_ignore_errors=True)
+            duthost.shell(
+                f"sudo config interface vrf unbind {loopback_for_src}",
+                module_ignore_errors=True)
 
-            # VRF config cleanup
-            if route_added:
-                duthost.shell(f"sudo config route del prefix vrf {CLIENT_VRF_NAME} 0.0.0.0/0 nexthop"
-                              f" vrf {CLIENT_VRF_NAME} {first_params['nexthop']}")
-            for vrf in added_vrfs:
-                duthost.shell(f"sudo config vrf del {vrf}")
+        # VRF config cleanup
+        if route_added:
+            duthost.shell(f"sudo config route del prefix vrf {CLIENT_VRF_NAME} 0.0.0.0/0 nexthop"
+                          f" vrf {CLIENT_VRF_NAME} {first_params['nexthop']}")
+        for vrf in added_vrfs:
+            duthost.shell(f"sudo config vrf del {vrf}")
 
-            # Restore all interface CONFIG_DB entries (base entry, IPs, and attributes).
-            # "config interface vrf bind" strips ALL IPs (secondary IPv4, IPv6, etc.),
-            # not just the primary. A simple "config interface ip add" only restores
-            # the primary IPv4, permanently losing secondary IPs and IPv6 addresses.
-            # Instead, we save and restore the exact CONFIG_DB entries via redis-cli,
-            # preserving all attributes (e.g. the secondary flag). intfmgrd then
-            # automatically applies the restored entries to the kernel.
-            _restore_interface_ip_entries(duthost, saved_loopback_ips)
-            _restore_interface_ip_entries(duthost, saved_vlan_ips)
-            _restore_interface_ip_entries(duthost, saved_pc_ips)
-        finally:
-            # After the VLAN IPs they need, and even if an earlier cleanup step failed
-            _restore_legacy_dhcp_servers(duthost, vlan_iface, saved_dhcp_servers)
+        # Restore all interface CONFIG_DB entries (base entry, IPs, and attributes).
+        # "config interface vrf bind" strips ALL IPs (secondary IPv4, IPv6, etc.),
+        # not just the primary. A simple "config interface ip add" only restores
+        # the primary IPv4, permanently losing secondary IPs and IPv6 addresses.
+        # Instead, we save and restore the exact CONFIG_DB entries via redis-cli,
+        # preserving all attributes (e.g. the secondary flag). intfmgrd then
+        # automatically applies the restored entries to the kernel.
+        _restore_interface_ip_entries(duthost, saved_loopback_ips)
+        _restore_interface_ip_entries(duthost, saved_vlan_ips)
+        _restore_interface_ip_entries(duthost, saved_pc_ips)
+        # After the VLAN IPs they need
+        _restore_legacy_dhcp_servers(duthost, vlan_iface, saved_dhcp_servers)
         duthost.shell("sudo config save -y")
 
 
@@ -889,45 +887,43 @@ def test_dhcp_relay_with_different_non_default_vrf(
         raise err
 
     finally:
-        try:
-            duthost.shell(f"config dhcpv4_relay del {vlan_iface}", module_ignore_errors=True)
+        duthost.shell(f"config dhcpv4_relay del {vlan_iface}", module_ignore_errors=True)
 
-            # Unbind the source-interface Loopback from SERVER_VRF_NAME before
-            # deleting the VRF so it has no remaining member interfaces. Restore
-            # the saved CONFIG_DB entries so all original Loopback IP attributes
-            # (IPv4, IPv6, secondary flag, etc.) come back.
-            if saved_loopback_ips:
-                for key in list(saved_loopback_ips.keys()):
-                    if key.startswith(loopback_ip_key_prefix):
-                        ip_with_mask = key.split("|", 2)[2]
-                        duthost.shell(
-                            f"sudo config interface ip remove {loopback_for_src} {ip_with_mask}",
-                            module_ignore_errors=True)
-                duthost.shell(
-                    f"sudo config interface vrf unbind {loopback_for_src}",
-                    module_ignore_errors=True)
-                _restore_interface_ip_entries(duthost, saved_loopback_ips)
+        # Unbind the source-interface Loopback from SERVER_VRF_NAME before
+        # deleting the VRF so it has no remaining member interfaces. Restore
+        # the saved CONFIG_DB entries so all original Loopback IP attributes
+        # (IPv4, IPv6, secondary flag, etc.) come back.
+        if saved_loopback_ips:
+            for key in list(saved_loopback_ips.keys()):
+                if key.startswith(loopback_ip_key_prefix):
+                    ip_with_mask = key.split("|", 2)[2]
+                    duthost.shell(
+                        f"sudo config interface ip remove {loopback_for_src} {ip_with_mask}",
+                        module_ignore_errors=True)
+            duthost.shell(
+                f"sudo config interface vrf unbind {loopback_for_src}",
+                module_ignore_errors=True)
+            _restore_interface_ip_entries(duthost, saved_loopback_ips)
 
-            # VRF config cleanup
-            if route_added:
-                duthost.shell(f"sudo config route del prefix vrf {SERVER_VRF_NAME} 0.0.0.0/0 nexthop"
-                              f" vrf {SERVER_VRF_NAME} {first_params['nexthop']}")
+        # VRF config cleanup
+        if route_added:
+            duthost.shell(f"sudo config route del prefix vrf {SERVER_VRF_NAME} 0.0.0.0/0 nexthop"
+                          f" vrf {SERVER_VRF_NAME} {first_params['nexthop']}")
 
-            for vrf in added_vrfs:
-                duthost.shell(f"sudo config vrf del {vrf}")
+        for vrf in added_vrfs:
+            duthost.shell(f"sudo config vrf del {vrf}")
 
-            # Restore all interface CONFIG_DB entries (base entry, IPs, and attributes).
-            # "config interface vrf bind" strips ALL IPs (secondary IPv4, IPv6, etc.),
-            # not just the primary. A simple "config interface ip add" only restores
-            # the primary IPv4, permanently losing secondary IPs and IPv6 addresses.
-            # Instead, we save and restore the exact CONFIG_DB entries via redis-cli,
-            # preserving all attributes (e.g. the secondary flag). intfmgrd then
-            # automatically applies the restored entries to the kernel.
-            _restore_interface_ip_entries(duthost, saved_vlan_ips)
-            _restore_interface_ip_entries(duthost, saved_pc_ips)
-        finally:
-            # After the VLAN IPs they need, and even if an earlier cleanup step failed
-            _restore_legacy_dhcp_servers(duthost, vlan_iface, saved_dhcp_servers)
+        # Restore all interface CONFIG_DB entries (base entry, IPs, and attributes).
+        # "config interface vrf bind" strips ALL IPs (secondary IPv4, IPv6, etc.),
+        # not just the primary. A simple "config interface ip add" only restores
+        # the primary IPv4, permanently losing secondary IPs and IPv6 addresses.
+        # Instead, we save and restore the exact CONFIG_DB entries via redis-cli,
+        # preserving all attributes (e.g. the secondary flag). intfmgrd then
+        # automatically applies the restored entries to the kernel.
+        _restore_interface_ip_entries(duthost, saved_vlan_ips)
+        _restore_interface_ip_entries(duthost, saved_pc_ips)
+        # After the VLAN IPs they need
+        _restore_legacy_dhcp_servers(duthost, vlan_iface, saved_dhcp_servers)
         duthost.shell("sudo config save -y")
 
 
