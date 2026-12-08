@@ -222,17 +222,22 @@ def ptfadapter(ptfhosts, tbinfo, request, duthost):
             return False
         return True
 
-    with PtfTestAdapter(ptfagents, ptfhosts) as adapter:
-        if not request.config.option.keep_payload:
-            override_ptf_functions()
-            node_id = request.module.__name__
-            adapter.payload_pattern = node_id + " "
+    try:
+        with PtfTestAdapter(ptfagents, ptfhosts) as adapter:
+            if not request.config.option.keep_payload:
+                override_ptf_functions()
+                node_id = request.module.__name__
+                adapter.payload_pattern = node_id + " "
 
-        adapter.duthost = duthost
-        if check_if_use_minigraph_from_tbinfo(tbinfo):
-            adapter.mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
-        check_nn_agent_ready(adapter)
-        yield adapter
+            adapter.duthost = duthost
+            if check_if_use_minigraph_from_tbinfo(tbinfo):
+                adapter.mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
+            check_nn_agent_ready(adapter)
+            yield adapter
+    finally:
+        # Release packet sockets and queued memory after the client closes.
+        for ptfhost in ptfhosts:
+            ptfhost.command('supervisorctl stop ptf_nn_agent')
 
 
 @pytest.fixture(scope='module')
