@@ -210,7 +210,6 @@ def main():
             results = {
                 'device_info': {},
                 'device_conn': {},
-                'device_linked_ports': {},
                 'device_port_vlans': {},
             }
             module.exit_json(ansible_facts=results)
@@ -220,7 +219,6 @@ def main():
             results = {
                 'device_info': lab_graph.graph_facts["devices"],
                 'device_conn': lab_graph.graph_facts["links"],
-                'device_linked_ports': lab_graph.graph_facts["linked_ports"],
                 'device_port_vlans': lab_graph.graph_facts["port_vlans"]
             }
             module.exit_json(ansible_facts=results)

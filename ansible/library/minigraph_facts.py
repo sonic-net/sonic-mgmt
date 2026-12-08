@@ -977,8 +977,11 @@ def main():
 
     try:
         config = None
-        generic_file = "/etc/sonic/port_config_generic.json"
-        if namespace is None and m_args['filename'] is None and os.path.isfile(generic_file):
+        generic_file = next(
+            (p for p in ("/host/port_config_generic.json", "/etc/sonic/port_config_generic.json") if os.path.isfile(p)),
+            None,
+        )
+        if namespace is None and m_args['filename'] is None and generic_file:
             with open(generic_file) as source:
                 layout = json.load(source)
             rc, output, error = module.run_command(["sonic-cfggen", "-d", "--print-data"])

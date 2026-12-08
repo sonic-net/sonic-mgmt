@@ -133,8 +133,7 @@ def _fanout_wiring(cage, choices, base_ports, connections, fanouts, dut_name):
     connected = {name: link for name, link in peer["connections"].items() if name in baseline["ports"]}
     if (set(connected) != peer_ports
             or any(link.get("peerdevice") != dut_name or link.get("peerport") not in original
-                   for link in connected.values())
-            or any(len(peer.get("linked_ports", {}).get(port, [connected[port]])) != 1 for port in connected)):
+                   for link in connected.values())):
         raise ValueError("Fanout cage {}:{} contains shared or unrelated connections".format(peer_name, peer_cage))
     lane_map = {}
     for name, row in original.items():
@@ -597,19 +596,6 @@ def generate_fanout_config(config, layout, cages):
         "PORT_QOS_MAP", "BUFFER_PG", "BUFFER_QUEUE", "BUFFER_PORT_INGRESS_PROFILE_LIST",
         "BUFFER_PORT_EGRESS_PROFILE_LIST", "QUEUE", "PFC_WD",
     )
-    managed = set(bindings) | {"PORT", "BREAKOUT_CFG", "VLAN_MEMBER", "DEVICE_NEIGHBOR", "CABLE_LENGTH"}
-    for table, rows in config.items():
-        if table in managed or not isinstance(rows, dict):
-            continue
-        if any(set(key.replace("|", ",").split(",")) & owned for key in rows):
-            raise ValueError("Unsupported native fanout port dependency in " + table)
-        for row in rows.values():
-            if not isinstance(row, dict):
-                continue
-            for field in ("port", "ports", "members", "ifname", "interface"):
-                value = row.get(field, [])
-                if set(value if isinstance(value, list) else str(value).split(",")) & owned:
-                    raise ValueError("Unsupported native fanout port dependency in " + table)
     desired_members = fanout_vlan_members(layout)
     allowed = fanout_vlan_members(layout.get("baseline", layout))
     if ({key.split("|")[0] for key in desired_members} - {key.split("|")[0] for key in allowed}

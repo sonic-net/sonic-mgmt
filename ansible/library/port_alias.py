@@ -1,7 +1,9 @@
 #!/usr/bin/python
 
 from ansible.module_utils.basic import AnsibleModule
-from ansible.module_utils.generic_config_db import GENERIC_PORT_CONFIG_FILE, generic_port_config_state
+from ansible.module_utils.generic_config_db import (
+    GENERIC_PORT_CONFIG_FILES, generic_port_config_path, generic_port_config_state,
+)
 from ansible.module_utils.port_layout import (
     expand_modes, fanout_running_matches, generate_fanout_config, generate_port_config,
     preserve_fanout_baseline,
@@ -390,7 +392,7 @@ class SonicPortAliasMap():
 def main():
     module = AnsibleModule(
         argument_spec=dict(
-            hwsku=dict(type='str'),
+            hwsku=dict(required=True, type='str'),
             num_asic=dict(type='int', required=False),
             include_internal=dict(required=False, type='bool', default=False),
             card_type=dict(type='str', required=False),
@@ -411,7 +413,6 @@ def main():
             dut_name=dict(type='str', default=None),
             min_subports=dict(type='int', default=0)
         ),
-        required_if=[('inspect_config', False, ('hwsku',))],
         supports_check_mode=True
     )
     m_args = module.params
@@ -481,11 +482,15 @@ def main():
             if "fanout_config" in result:
                 result["fanout_config"] = preserve_fanout_baseline(result["fanout_config"], baseline_source)
                 if not module.check_mode:
+                    dest = generic_port_config_path()
                     with tempfile.NamedTemporaryFile(mode="w", dir=module.tmpdir, delete=False) as target:
                         json.dump(result, target, indent=4)
                         target.write("\n")
                     os.chmod(target.name, 0o600)
-                    module.atomic_move(target.name, GENERIC_PORT_CONFIG_FILE)
+                    module.atomic_move(target.name, dest)
+                    for legacy in GENERIC_PORT_CONFIG_FILES:
+                        if legacy != dest and os.path.exists(legacy):
+                            os.remove(legacy)
             module.exit_json(ansible_facts={'port_config': result})
             return
         aliases = []  # list of port aliases
@@ -647,8 +652,8 @@ def main():
         fail_msg = "IO error" + str(e)
         module.fail_json(msg=fail_msg)
     except Exception as e:
-        fail_msg = "failed to find the correct port config for {}\n{}".format(
-            m_args['hwsku'] or m_args['testbed_name'], e)
+        fail_msg = "failed to find the correct port config for " + \
+            m_args['hwsku'] + "\n" + str(e)
         module.fail_json(msg=fail_msg)
 
 

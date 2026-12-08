@@ -308,48 +308,24 @@
             else ((generic_port_config_state | default({})).get('config') or {}).get('fanout_config'))
            | default({}, true) }}
     block:
-      - name: Reuse the saved Generic layout when inputs match
+      - name: Require a matching saved Generic layout from add-topo
         vars:
           saved_generic: "{{ (generic_port_config_state | default({})).get('config') or {} }}"
           saved_vlan: "{{ ((saved_generic.get('config') or {}).get('VLAN') or {}).get('Vlan1000') or {} }}"
+        assert:
+          that:
+            - saved_generic | length > 0
+            - (saved_generic.get('min_subports', 0) | int) == (generic_min_subports | default(0) | int)
+            - (saved_vlan.get('dhcp_servers', []) | list) == (dhcp_servers | default([]) | list)
+            - (saved_vlan.get('dhcpv6_servers', []) | list) == (dhcpv6_servers | default([]) | list)
+            - (saved_generic.get('fanout_config') or {}) | length > 0
+          fail_msg: "Generic layout is missing or out of date on {{ inventory_hostname }}; run add-topo before deploy-mg"
+        when: topo == 'generic'
+
+      - name: Use the saved Generic layout
         set_fact:
-          generic_layout: "{{ saved_generic }}"
-        when:
-          - topo == 'generic'
-          - saved_generic | length > 0
-          - (saved_generic.get('min_subports', 0) | int) == (generic_min_subports | default(0) | int)
-          - (saved_vlan.get('dhcp_servers', []) | list) == (dhcp_servers | default([]) | list)
-          - (saved_vlan.get('dhcpv6_servers', []) | list) == (dhcpv6_servers | default([]) | list)
-          - (saved_generic.get('fanout_config') or {}) | length > 0
-
-      - name: Generate Generic layout when no matching saved plan exists
-        when: topo == 'generic' and generic_layout is not defined
-        block:
-          - name: Collect current native peer capabilities and complete wiring
-            include_role:
-              name: fanout
-              tasks_from: port_layout_facts
-            vars:
-              port_layout_dut: "{{ inventory_hostname }}"
-
-          - name: Generate the Generic CONFIG_DB layout from native capabilities and wiring
-            port_alias:
-              hwsku: "{{ hwsku }}"
-              generate_config: true
-              device_conn: "{{ fanout_layout_graph.ansible_facts.device_conn[inventory_hostname] }}"
-              vlan_map: "{{ device_vlan_map_list[inventory_hostname] }}"
-              dhcp_servers: "{{ dhcp_servers | default([]) }}"
-              dhcpv6_servers: "{{ dhcpv6_servers | default([]) }}"
-              min_subports: "{{ generic_min_subports | default(0) }}"
-              fanout_facts: "{{ fanout_port_config_facts }}"
-              fanout_baseline: "{{ ((generic_port_config_state | default({})).get('config') or {}).get('fanout_config') | default(omit, true) }}"
-              dut_name: "{{ inventory_hostname }}"
-            become: true
-            register: generic_port_plan
-
-          - name: Use the freshly generated Generic layout
-            set_fact:
-              generic_layout: "{{ generic_port_plan.ansible_facts.port_config }}"
+          generic_layout: "{{ generic_port_config_state.config }}"
+        when: topo == 'generic'
 
       - name: Select existing native SONiC fanout credentials
         vars:
@@ -1638,8 +1614,11 @@
 
       - name: Remove Generic layout inputs only after successful ordinary restoration
         file:
-          path: /etc/sonic/port_config_generic.json
+          path: "{{ item }}"
           state: absent
+        loop:
+          - /host/port_config_generic.json
+          - /etc/sonic/port_config_generic.json
         become: true
         when:
           - topo != 'generic'

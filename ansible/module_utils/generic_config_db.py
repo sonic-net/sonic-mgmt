@@ -6,23 +6,28 @@ import os
 import re
 import tempfile
 
-GENERIC_PORT_CONFIG_FILE = "/etc/sonic/port_config_generic.json"
+GENERIC_PORT_CONFIG_FILES = ("/host/port_config_generic.json", "/etc/sonic/port_config_generic.json")
+
+
+def generic_port_config_path():
+    return GENERIC_PORT_CONFIG_FILES[0] if os.path.isdir("/host") else GENERIC_PORT_CONFIG_FILES[1]
 
 
 def generic_port_config_state(hwsku, dut_name=None):
     """Read the saved Generic layout and peer baseline marker on the DUT."""
-    try:
-        with open(GENERIC_PORT_CONFIG_FILE, encoding="utf-8") as source:
-            layout = json.load(source)
-    except FileNotFoundError:
+    path = next((candidate for candidate in GENERIC_PORT_CONFIG_FILES if os.path.isfile(candidate)), None)
+    if path is None:
         return {"config": None, "needs_restore": False}
+    try:
+        with open(path, encoding="utf-8") as source:
+            layout = json.load(source)
     except (OSError, ValueError) as error:
-        raise ValueError("Cannot read {}: {}".format(GENERIC_PORT_CONFIG_FILE, error)) from error
+        raise ValueError("Cannot read {}: {}".format(path, error)) from error
 
     config = layout.get("config") if isinstance(layout, dict) else None
     ports = config.get("PORT") if isinstance(config, dict) else None
     if (not isinstance(ports, dict) or not ports or layout.get("profile") != "generic"
-            or hwsku is not None and layout.get("hwsku") != hwsku
+            or layout.get("hwsku") != hwsku
             or dut_name is not None and layout.get("dut_name") != dut_name):
         raise ValueError("Invalid Generic port configuration metadata")
     if any(not isinstance(row, dict) or not row.get("lanes") or not str(row.get("speed", "")).isdigit()

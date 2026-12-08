@@ -83,65 +83,40 @@ class VlanPort(object):
 
         return
 
-    def ptf_network_namespace(self):
+    def ptf_pid(self):
         if not self.ptf_name:
             raise ValueError("A target PTF container is required")
         pid = int(VlanPort.cmd(
             "docker inspect --type container --format '{{.State.Pid}}' %s" % shlex.quote(self.ptf_name)).strip())
         if pid <= 0:
             raise ValueError("Target PTF container %s is not running" % self.ptf_name)
-        namespace = os.readlink("/proc/%d/ns/net" % pid)
-        if namespace == os.readlink("/proc/self/ns/net"):
-            raise ValueError("Target PTF container uses the server network namespace")
-        return pid, namespace
+        return pid
 
     def list_ptf_ports(self):
-        pid, namespace = self.ptf_network_namespace()
+        pid = self.ptf_pid()
         allowed = {int(vid) for vid in self.vlan_ids.values()}
-        mapping = {}
-        for name, vid in self.get_vlan_interfaces(self.external_port, pid).items():
-            if vid not in allowed:
-                continue
-            index = name[3:]
-            if not name.startswith("eth") or not index.isdigit() or str(int(index)) != index:
-                raise ValueError("Unexpected Generic PTF VLAN interface name: " + name)
-            if vid in mapping.values():
-                raise ValueError("Duplicate Generic PTF VLAN interface for VLAN %d" % vid)
-            mapping[index] = vid
-        if os.readlink("/proc/%d/ns/net" % pid) != namespace:
-            raise ValueError("Target PTF network namespace changed")
-        return mapping
+        return {
+            name[3:]: vid
+            for name, vid in self.get_vlan_interfaces(self.external_port, pid).items()
+            if vid in allowed and name.startswith("eth") and name[3:].isdigit()
+        }
 
     def create_vlan_ports(self):
         if self.ptf_name is None:
             for vlan_id in self.vlan_ids.values():
                 self.create_vlan_port(self.external_port, vlan_id)
             return
-        pid, namespace = self.ptf_network_namespace()
-        desired = {}
-        for index, vlan_id in self.vlan_ids.items():
-            index, vid = int(index), int(vlan_id)
-            target = "eth%d" % index
-            if index < 0 or len(target) > 15 or not 1 <= vid <= 4094:
-                raise ValueError("Invalid Generic PTF port index or VLAN mapping")
-            if target in desired or vid in desired.values():
-                raise ValueError("Duplicate Generic PTF endpoint or VLAN mapping")
-            desired[target] = vid
+        pid = self.ptf_pid()
+        desired = {"eth%d" % int(index): int(vid) for index, vid in self.vlan_ids.items()}
         existing = self.get_vlan_interfaces(self.external_port, pid)
-        if (VlanPort.ifconfig("nsenter -t %d -n ifconfig -a" % pid) - set(existing)) & set(desired):
-            raise ValueError("Generic PTF target name collision with an unrelated interface")
         reused = set()
         for name, vid in existing.items():
             vlan_port = "%s.%d" % (self.external_port, vid)
             if desired.get(name) == vid and not VlanPort.iface_exists(vlan_port):
                 reused.add(vid)
                 continue
-            if os.readlink("/proc/%d/ns/net" % pid) != namespace:
-                raise ValueError("Target PTF network namespace changed")
             VlanPort.iface_down(name, pid=pid)
             VlanPort.cmd("nsenter -t %d -n ip link del %s" % (pid, shlex.quote(name)))
-        if os.readlink("/proc/%d/ns/net" % pid) != namespace:
-            raise ValueError("Target PTF network namespace changed")
         for vid in desired.values():
             if vid not in reused:
                 self.create_vlan_port(self.external_port, vid)
