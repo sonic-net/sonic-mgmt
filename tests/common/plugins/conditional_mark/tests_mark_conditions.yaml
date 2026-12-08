@@ -2415,9 +2415,12 @@ fdb/test_fdb_mac_learning.py::TestFdbMacLearning::testFdbMacLearning:
 
 fdb/test_fdb_mac_move.py:
   skip:
-    reason: "FDB tests require switching ASIC, not available on BMC"
+    reason: "FDB tests require switching ASIC, not available on BMC. The storm VLAN setup is not
+             multi-asic aware."
+    conditions_logical_operator: or
     conditions:
       - "'bmc' in topo_type"
+      - "is_multi_asic==True"
 
 fdb/test_fdb_mac_move.py::test_fdb_mac_move_guard_disable_mac_learning:
   skip:
