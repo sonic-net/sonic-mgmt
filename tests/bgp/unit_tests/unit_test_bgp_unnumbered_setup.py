@@ -55,6 +55,7 @@ def setup_functions():
 @pytest.fixture
 def lab(setup_functions):
     events = []
+    setup_functions["time"] = SimpleNamespace(sleep=lambda seconds: events.append(("sleep", seconds)))
     initial_bgp = "router bgp 65200\n neighbor 10.1.0.0 remote-as 65100\n"
     initial_interface = "interface Ethernet1\n no switchport\n ip address 10.1.0.1/31\n"
     fault = {"at": None}
@@ -159,6 +160,7 @@ def test_framework_health_check_restore_honors_no_rollback(preserve, caplog):
 
 
 def test_conversion_order_and_numbered_restoration(lab):
+    lab.plan["prefixes"].reverse()
     _convert(lab)
     commands = _dut_commands(lab)
     deleted = [command for command in commands if "CONFIG_DB DEL" in command]
@@ -169,6 +171,14 @@ def test_conversion_order_and_numbered_restoration(lab):
     removals = [index for index, command in enumerate(commands) if "interface ip remove" in command]
     create = next(index for index, command in enumerate(commands) if "CONFIG_DB HSET" in command)
     assert enable < min(removals) <= max(removals) < create
+    link_local = next(index for index, event in enumerate(lab.events)
+                      if event[0] == "dut" and "enable use-link-local-only" in event[1])
+    assert lab.events[link_local + 1:link_local + 5] == [
+        ("sleep", 5),
+        ("dut", "sudo config interface ip remove Ethernet0 10.1.0.0/31"),
+        ("sleep", 5),
+        ("dut", "sudo config interface ip remove Ethernet0 2001:db8:1::/64"),
+    ]
     assert all("/etc/sonic/config_db.json" not in command for command in commands)
     assert any("config save -y /tmp/sonic-mgmt-bgp-unnumbered-" in command for command in commands)
     assert any("umask 077; config save -y" in command for command in commands)

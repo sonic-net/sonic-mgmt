@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import shlex
+import time
 import uuid
 
 from tests.bgp.bgp_unnumbered_helpers import (
@@ -319,7 +320,10 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
     pytest_assert(wait_until(TIMEOUT, INTERVAL, 0, old_peers_removed),
                   "bgpcfgd did not remove the old numbered peers")
     _dut(duthost, ["sudo", "config", "interface", "ipv6", "enable", "use-link-local-only", plan["interface"]])
-    for prefix in plan["prefixes"]:
+    # Separate the interface updates to test whether their timing affects route programming.
+    for prefix in sorted(plan["prefixes"], key=lambda prefix: prefix.version):
+        logger.info("Waiting 5 seconds before removing %s from %s", prefix, plan["interface"])
+        time.sleep(5)
         _dut(duthost, ["sudo", "config", "interface", "ip", "remove", plan["interface"], str(prefix)])
     _eos_config(source["host"], ["no neighbor " + value for value in source["locals"].values()],
                 parents="router bgp " + str(source["asn"]))
