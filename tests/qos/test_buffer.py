@@ -2602,7 +2602,7 @@ def test_exceeding_headroom(duthosts, rand_one_dut_hostname,
             'Add addtional PGs',
             ['Update speed .* and cable length .* for port .* failed, accumulative headroom size exceeds the limit',
              'Unable to update profile for port .*. Accumulative headroom size exceeds limit'],
-            None,
+            ['Failed to process table update'],
             request)
 
         maximum_profile_name = make_expected_profile_name(
@@ -2643,7 +2643,7 @@ def test_exceeding_headroom(duthosts, rand_one_dut_hostname,
             'Static profile',
             ['Update speed .* and cable length .* for port .* failed, accumulative headroom size exceeds the limit',
              'Unable to update profile for port .*. Accumulative headroom size exceeds limit'],
-            None,
+            ['Failed to process table update'],
             request)
 
         logging.info('[Config headroom override to PG 3-4]')
@@ -2680,7 +2680,7 @@ def test_exceeding_headroom(duthosts, rand_one_dut_hostname,
             'Configure a larger size to a static profile',
             ['BUFFER_PROFILE .* cannot be updated because .* referencing it violates the resource limitation',
              'Unable to update profile for port .*. Accumulative headroom size exceeds limit'],
-            None,
+            ['Failed to process table update'],
             request)
 
         def _update_headroom_exceed_Larger_size(param_name):
