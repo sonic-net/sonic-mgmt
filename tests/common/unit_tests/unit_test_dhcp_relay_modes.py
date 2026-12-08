@@ -41,7 +41,8 @@ def relay_helpers():
     load_functions(TESTS / "common" / "dhcp_relay_utils.py", {
         "_validate_relay_types", "_dhcp_server_feature_enabled", "_relay_types_after_sonic_disable",
         "wait_dhcp_relay_ready", "sonic_dhcpv4_flag_config_and_unconfig", "preserve_dhcpv4_relay_config",
-        "dhcpv4_relay_agent_installed", "configure_isc_dhcpv4_relay", "enable_sonic_dhcpv4_relay_agent",
+        "configured_dhcpv4_relay_type", "dhcpv4_relay_agent_installed",
+        "configure_isc_dhcpv4_relay", "enable_sonic_dhcpv4_relay_agent",
         "sonic_dhcp_relay_config",
     }, namespace)
     return namespace

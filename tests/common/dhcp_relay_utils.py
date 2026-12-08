@@ -620,14 +620,24 @@ def sonic_dhcpv4_flag_config_and_unconfig(duthost, dhcpv4_config_flag=False):
     restart_dhcp_service(duthost, relay_types)
 
 
+def configured_dhcpv4_relay_type(duthost):
+    """Get the IPv4 agent selected by the current Supervisor configuration."""
+    status = duthost.shell("docker exec dhcp_relay supervisorctl status", module_ignore_errors=True)
+    pytest_assert(not status.get("stderr"), status.get("stderr", ""))
+    names = {line.split()[0].split(":")[-1] for line in status["stdout_lines"] if line.split()}
+    if "dhcp4relay" in names:
+        return "sonic"
+    if any(name.startswith("isc-dhcpv4-relay-") for name in names):
+        return "isc"
+    return None
+
+
 @contextmanager
 def preserve_dhcpv4_relay_config(duthost):
     """Restore the running config and relay mode after a test switches agents."""
     checkpoint = "dhcpv4_relay_before_test"
-    status = duthost.shell("docker exec dhcp_relay supervisorctl status", module_ignore_errors=True)
-    sonic = any(line.split() and line.split()[0].split(":")[-1] == "dhcp4relay"
-                for line in status["stdout_lines"])
-    restore_types = ['sonic'] if sonic else _relay_types_after_sonic_disable(duthost)
+    relay_type = configured_dhcpv4_relay_type(duthost)
+    restore_types = ['sonic'] if relay_type == "sonic" else _relay_types_after_sonic_disable(duthost)
     create_checkpoint(duthost, checkpoint)
     try:
         yield

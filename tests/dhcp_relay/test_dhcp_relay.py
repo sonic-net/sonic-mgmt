@@ -20,7 +20,7 @@ from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import skip_release
 from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer, LogAnalyzerError
 from tests.common.dhcp_relay_utils import check_routes_to_dhcp_server
-from tests.common.dhcp_relay_utils import restart_dhcp_service, wait_dhcp_relay_ready
+from tests.common.dhcp_relay_utils import configured_dhcpv4_relay_type, restart_dhcp_service, wait_dhcp_relay_ready
 from tests.common.dhcp_relay_utils import enable_sonic_dhcpv4_relay_agent  # noqa: F401
 
 pytestmark = [
@@ -79,10 +79,8 @@ def check_interface_status(duthost, relay_agent="isc-relay-agent"):
 
 def restart_standby_dhcp_service(duthost):
     """Restore dhcpmon without assuming the selected ToR's relay mode."""
-    sonic_relay_enabled = duthost.shell(
-        'sonic-db-cli CONFIG_DB hget "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay"'
-    )["stdout"].strip() == "True"
-    relay_type = "sonic" if sonic_relay_enabled else "isc"
+    relay_type = configured_dhcpv4_relay_type(duthost)
+    pytest_assert(relay_type, "No IPv4 relay configured on standby ToR {}".format(duthost.hostname))
     restart_dhcp_service(duthost, [relay_type])
     pytest_assert(
         wait_until(120, 5, 0, check_interface_status, duthost, "{}-relay-agent".format(relay_type)),
