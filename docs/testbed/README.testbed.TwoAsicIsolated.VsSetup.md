@@ -174,14 +174,16 @@ cd /data/sonic-mgmt/tests
 ./run_tests.sh -n vms-kvm-two-asic-t0-isolated -d vlab-13 -c bgp/test_bgp_fact.py -f vtestbed.yaml -i ../ansible/veos_vtb
 ```
 
-To cable a single ASIC, change `topo:` of `vms-kvm-two-asic-t0-isolated` in `ansible/vtestbed.yaml` to
-`t0-isolated-d24u4s4-asic0` or `t0-isolated-d24u4s4-asic1`, then run `remove-topo`, `add-topo` and `deploy-mg` again.
-
 To remove the testbed:
 
 ```
+cd /data/sonic-mgmt/ansible
 ./testbed-cli.sh -t vtestbed.yaml -m veos_vtb remove-topo vms-kvm-two-asic-t0-isolated password.txt
 ```
+
+To cable a single ASIC, first run `remove-topo` as above (teardown uses the layout currently set in `topo:`), then
+change `topo:` of `vms-kvm-two-asic-t0-isolated` in `ansible/vtestbed.yaml` to `t0-isolated-d24u4s4-asic0` or
+`t0-isolated-d24u4s4-asic1`, and run `add-topo` and `deploy-mg` again.
 
 ## Limitations
 
