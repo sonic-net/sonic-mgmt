@@ -447,6 +447,8 @@ success, verification failure, or partial conversion all leave the running
 state, backups and reservation lock in place for manual inspection. If no
 mutation starts, the lock is released and any snapshots are kept. Sanity still
 reports failures, but BGP sanity does not restart the service in this mode.
+The framework still checks and reports core dumps and running config differences,
+but does not restore the startup CONFIG_DB file or reload the DUT in response.
 Do not rerun a conversion or remove the reservation before inspecting the state.
 No startup configuration is saved.
 

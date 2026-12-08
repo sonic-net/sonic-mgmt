@@ -3312,6 +3312,10 @@ def collect_db_dump(request, duthosts):
 
 
 def restore_config_db_and_config_reload(duts_data, duthosts, request):
+    if request.config.getoption("--bgp-unnumbered-no-rollback", default=False):
+        logger.warning("Preserving inspection state: skipping DUT config restore and reload after health checks")
+        return
+
     # First copy the pre_running_config to the config_db.json files
     for duthost in duthosts:
         logger.info("dut reload called on {}".format(duthost.hostname))

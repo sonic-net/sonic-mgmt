@@ -1,5 +1,6 @@
 """Host-independent regressions for opt-in conversion and failure recovery."""
 import ast
+from contextlib import nullcontext
 import copy
 import ipaddress
 import json
@@ -124,6 +125,37 @@ def _convert(lab):
 
 def _dut_commands(lab):
     return [event[1] for event in lab.events if event[0] == "dut"]
+
+
+@pytest.mark.parametrize("preserve", [True, False])
+def test_framework_health_check_restore_honors_no_rollback(preserve, caplog):
+    path = MODULE.parents[1] / "conftest.py"
+    node = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                if isinstance(node, ast.FunctionDef) and node.name == "restore_config_db_and_config_reload")
+    executor = Mock()
+    reload = Mock()
+    namespace = {
+        "logger": logging.getLogger(__name__), "json": json,
+        "SafeThreadPoolExecutor": Mock(return_value=nullcontext(executor)), "config_reload": reload,
+    }
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    options = {"skip_sanity": False}
+    if preserve:
+        options["--bgp-unnumbered-no-rollback"] = True
+    request = SimpleNamespace(config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default)))
+    dut = SimpleNamespace(hostname="dut", is_multi_asic=False, copy=Mock())
+    namespace[node.name]({"dut": {"pre_running_config": {None: {}}}}, [dut], request)
+
+    if preserve:
+        dut.copy.assert_not_called()
+        executor.submit.assert_not_called()
+        assert "skipping DUT config restore and reload" in caplog.text
+    else:
+        dut.copy.assert_called_once_with(content="{}", dest="/etc/sonic/config_db.json", verbose=False)
+        executor.submit.assert_called_once_with(
+            reload, dut, wait_before_force_reload=300, safe_reload=True,
+            check_intf_up_ports=True, wait_for_bgp=True,
+        )
 
 
 def test_conversion_order_and_numbered_restoration(lab):
