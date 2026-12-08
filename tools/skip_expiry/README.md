@@ -29,6 +29,22 @@ Required environment variables:
 - Optional: `SKIP_EXPIRY_BOT_LOGIN` (defaults to `github-actions[bot]`)
 - Optional: `GITHUB_REPOSITORY` (used as default for `--target-repo`)
 
+## Reporting token renewal
+
+The workflow passes the existing `GH_APP_ID` and `GH_APP_PRIVATE_KEY` secrets,
+plus the token action's installation ID, to the reporter. Before each project
+API request, the reporter checks its cached token and renews it when five minutes
+or less remain. Renewed tokens keep the original repository scope and App
+permissions, and are masked in GitHub Actions logs. Issue operations continue
+using the job's `GITHUB_TOKEN`.
+
+For local reporting, provide `PROJECT_ID` and `GITHUB_APP_TOKEN` (or
+`GH_APP_TOKEN`). To enable renewal, also provide `GH_APP_ID`,
+`GH_APP_PRIVATE_KEY`, `GH_APP_INSTALLATION_ID`, and `GITHUB_REPOSITORY`
+(`owner/repo`). Without App credentials, reporting still accepts a fixed token,
+but logs a warning because it cannot renew that token. Incomplete renewal
+credentials fail reporting rather than silently falling back to a fixed token.
+
 ## Branches scanned and the expired label
 
 Issues are collected from the conditional marks on `master` and on every

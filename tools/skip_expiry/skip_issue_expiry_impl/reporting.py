@@ -4,9 +4,11 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import requests
+
+from .app_auth import GitHubAppTokenProvider
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +55,10 @@ def _is_rate_limit_graphql_error(errors: List[object]) -> bool:
     return False
 
 
-def _graphql_request_with_token(token: str, query: str, variables: dict) -> dict:
+def _graphql_request_with_token(
+    token: str, query: str, variables: dict, token_provider: Optional[Callable[[], str]] = None
+) -> dict:
     headers = {
-        "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "sonic-mgmt-skip-expiry-reporting",
@@ -67,6 +70,7 @@ def _graphql_request_with_token(token: str, query: str, variables: dict) -> dict
 
     for attempt in range(max_retries + 1):
         try:
+            headers["Authorization"] = f"Bearer {token_provider() if token_provider else token}"
             response = requests.post(
                 GITHUB_GRAPHQL_URL,
                 headers=headers,
@@ -158,8 +162,12 @@ class TestReportData:
 class ProjectV2Reporter:
     """Maintains skip-expiry report rows in a GitHub Project V2."""
 
-    def __init__(self, token: str, project_id: str, dry_run: bool = False) -> None:
+    def __init__(
+        self, token: str, project_id: str, dry_run: bool = False,
+        token_provider: Optional[Callable[[], str]] = None,
+    ) -> None:
         self.token = (token or "").strip()
+        self.token_provider = token_provider
         self.project_id = (project_id or "").strip()
         self.dry_run = dry_run
 
@@ -182,7 +190,7 @@ class ProjectV2Reporter:
 
     def graphql_request(self, query: str, variables: dict) -> dict:
         """Execute a GraphQL request with retry/backoff on transient failures."""
-        return _graphql_request_with_token(self.token, query, variables)
+        return _graphql_request_with_token(self.token, query, variables, self.token_provider)
 
     def _fetch_project_fields(self) -> Dict[str, Dict[str, object]]:
         query = """
@@ -977,7 +985,25 @@ def create_reporter_from_env(force_dry_run: bool = False) -> Optional[ProjectV2R
         return None
 
     try:
-        return ProjectV2Reporter(token=token, project_id=project_id, dry_run=dry_run)
+        app_id = os.getenv("GH_APP_ID", "").strip()
+        private_key = os.getenv("GH_APP_PRIVATE_KEY", "").strip().replace("\\n", "\n")
+        installation_id = os.getenv("GH_APP_INSTALLATION_ID", "").strip()
+        repository = os.getenv("GITHUB_REPOSITORY", "").strip()
+        token_provider: Optional[Callable[[], str]] = None
+        if any((app_id, private_key, installation_id)):
+            if not all((app_id, private_key, installation_id)) or repository.count("/") != 1:
+                raise ValueError(
+                    "Token renewal requires GH_APP_ID, GH_APP_PRIVATE_KEY, GH_APP_INSTALLATION_ID "
+                    "and GITHUB_REPOSITORY (owner/repo)"
+                )
+            token_provider = GitHubAppTokenProvider(
+                app_id, private_key, int(installation_id), repository.split("/")[1]
+            )
+        else:
+            logger.warning("GitHub App credentials not configured; reporting uses a fixed token without renewal")
+        return ProjectV2Reporter(
+            token=token, project_id=project_id, dry_run=dry_run, token_provider=token_provider
+        )
     except Exception:
         logger.exception("Failed to initialize Project V2 reporter; reporting disabled")
         return None
