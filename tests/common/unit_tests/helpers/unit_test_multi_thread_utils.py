@@ -1,10 +1,16 @@
 """Regression tests for thread-pool cleanup after worker failures."""
 
+import runpy
 import time
+from pathlib import Path
 
 import pytest
 
-from multi_thread_utils import SafeThreadPoolExecutor
+
+# Load the helper alone; importing tests.common also loads testbed dependencies.
+helper_file = Path(__file__).resolve().parents[2] / "helpers" / "multi_thread_utils.py"
+helper_definitions = runpy.run_path(str(helper_file))
+SafeThreadPoolExecutor = helper_definitions["SafeThreadPoolExecutor"]
 
 
 @pytest.mark.parametrize("error_type", [ValueError, pytest.fail.Exception])

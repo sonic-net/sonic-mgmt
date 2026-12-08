@@ -31,13 +31,13 @@ If your environment has the full sonic-mgmt test dependencies installed and you 
 ### Thread-pool cleanup regression
 
 ```bash
-PYTHONPATH=tests/common/helpers python3 -m pytest --noconftest \
+python3 -m pytest --noconftest \
   --confcutdir=tests/common/unit_tests \
   tests/common/unit_tests/helpers/unit_test_multi_thread_utils.py -q
 ```
 
-The module search path lets these tests import the helper directly without loading
-the integration dependencies in `tests/common/__init__.py`.
+These tests load the helper by filename without loading the integration
+dependencies in `tests/common/__init__.py`. No `PYTHONPATH` setting is needed.
 
 ### DHCP relay cleanup regression
 
