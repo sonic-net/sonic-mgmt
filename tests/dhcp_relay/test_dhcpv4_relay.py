@@ -9,10 +9,11 @@ from tests.common.fixtures.ptfhost_utils import change_mac_addresses      # noqa
 from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_rand_selected_tor_m    # noqa: F401
 from tests.ptf_runner import ptf_runner
 from tests.common.utilities import wait_until
-from tests.common.helpers.assertions import pytest_assert
 from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzerError
 from tests.common.dhcp_relay_utils import (
-        check_dhcpv4_socket_status,
+        configure_isc_dhcpv4_relay,
+        dhcpv4_relay_agent_installed,
+        preserve_dhcpv4_relay_config,
         sonic_dhcpv4_flag_config_and_unconfig,
         sonic_dhcp_relay_config,
         sonic_dhcp_relay_unconfig
@@ -199,34 +200,32 @@ def test_dhcpv4_feature_flag_validation(duthosts, rand_one_dut_hostname, dut_dhc
 
     duthost = duthosts[rand_one_dut_hostname]
 
-    # Apply valid relay config and enable feature flag
-    sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data, False)
-    sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
+    if not dhcpv4_relay_agent_installed(duthost, "isc"):
+        pytest.skip("ISC fallback is not installed on this image")
 
-    # Verify sonic-dhcpv4 socket are active
-    pytest_assert(wait_until(40, 5, 0, check_dhcpv4_socket_status, duthost, dut_dhcp_relay_data,
-                  "sonic_dhcpv4_socket_check"))
-
-    # Cleanup config and disable feature flag
-    sonic_dhcp_relay_unconfig(duthost, dut_dhcp_relay_data)
-    sonic_dhcpv4_flag_config_and_unconfig(duthost, False)
+    with preserve_dhcpv4_relay_config(duthost):
+        sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
+        sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data)
+        configure_isc_dhcpv4_relay(duthost)
 
 
-@pytest.mark.skip_config_dhcpv4_relay_agent
-def test_dhcpv4_relay_disabled_validation(ptfhost, dut_dhcp_relay_data, validate_dut_routes_exist,
-                                          testing_config, setup_standby_ports_on_rand_unselected_tor,
-                                          rand_unselected_dut,
-                                          toggle_all_simulator_ports_to_rand_selected_tor_m,   # noqa: F811
-                                          relay_agent):
+def test_dhcpv4_relay_without_helpers(
+    ptfhost, dut_dhcp_relay_data, validate_dut_routes_exist,
+    testing_config, setup_standby_ports_on_rand_unselected_tor,
+    rand_unselected_dut, toggle_all_simulator_ports_to_rand_selected_tor_m,   # noqa: F811
+    relay_agent,
+):
 
     """
-    Test to verify that when the DHCPv4 feature flag is disabled:
-    - The sonic-dhcpv4 process/socket is not running.
-    - A DHCP Discover packet does not receive a response.
+    Verify native DHCPv4 relay does not forward a Discover on a VLAN without helpers.
     """
 
     testing_mode, duthost = testing_config
-    sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data, False)
+    for dhcp_relay in dut_dhcp_relay_data:
+        vlan = dhcp_relay['downlink_vlan_iface']['name']
+        duthost.shell(f"config dhcpv4_relay del {vlan}")
+    # Restart the native agent so the negative test starts with the updated ConfigDB.
+    sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
 
     try:
         for dhcp_relay in dut_dhcp_relay_data:
@@ -257,16 +256,13 @@ def test_dhcpv4_relay_disabled_validation(ptfhost, dut_dhcp_relay_data, validate
                                "relay_agent": "sonic-relay-agent",
                                "downlink_vlan_iface_name": str(dhcp_relay['downlink_vlan_iface']['name'])
                                },
-                       log_file=("/tmp/test_dhcpv4_relay_disabled_no_process_no_response.DHCPTest.{}.log"
+                       log_file=("/tmp/test_dhcpv4_relay_without_helpers.DHCPTest.{}.log"
                                  .format(dhcp_relay['downlink_vlan_iface']['name'])),
                        is_python3=True)
 
     except LogAnalyzerError as err:
         logger.error("Unable to find expected log in syslog")
         raise err
-
-    finally:
-        sonic_dhcp_relay_unconfig(duthost, dut_dhcp_relay_data)
 
 
 @pytest.mark.parametrize("testcase", ["source_intf", "server_id_override"])

@@ -1,0 +1,112 @@
+"""Exercise DHCP relay mode selection without a testbed."""
+
+import ast
+from contextlib import contextmanager
+from pathlib import Path
+import shlex
+from unittest.mock import Mock, call
+
+import pytest
+
+
+TESTS = Path(__file__).resolve().parents[2]
+
+
+def load_functions(path, names, namespace):
+    tree = ast.parse(path.read_text())
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    for function in functions:
+        if function.name == "enable_sonic_dhcpv4_relay_agent":
+            function.decorator_list = []
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+
+
+def check(condition, message="Relay check failed"):
+    assert condition, message
+
+
+@pytest.fixture
+def relay_helpers():
+    namespace = {
+        "contextmanager": contextmanager,
+        "shlex": shlex,
+        "pytest": pytest,
+        "pytest_assert": check,
+        "create_checkpoint": Mock(),
+        "delete_checkpoint": Mock(),
+        "rollback_or_reload": Mock(),
+        "restart_dhcp_service": Mock(),
+        "wait_until": lambda timeout, interval, delay, predicate: predicate(),
+    }
+    load_functions(TESTS / "common" / "dhcp_relay_utils.py", {
+        "_validate_relay_types", "_dhcp_server_feature_enabled", "_relay_types_after_sonic_disable",
+        "wait_dhcp_relay_ready", "sonic_dhcpv4_flag_config_and_unconfig", "preserve_dhcpv4_relay_config",
+        "dhcpv4_relay_agent_installed", "configure_isc_dhcpv4_relay", "enable_sonic_dhcpv4_relay_agent",
+        "sonic_dhcp_relay_config",
+    }, namespace)
+    return namespace
+
+
+def test_uninstalled_isc_is_skipped_before_config_changes(relay_helpers):
+    dut = Mock()
+    dut.shell.return_value = {"rc": 1}
+    request = Mock(keywords={}, fixturenames=[])
+    request.getfixturevalue.return_value = "isc-relay-agent"
+
+    fixture = relay_helpers["enable_sonic_dhcpv4_relay_agent"](dut, request)
+    with pytest.raises(pytest.skip.Exception):
+        next(fixture)
+
+    relay_helpers["create_checkpoint"].assert_not_called()
+    relay_helpers["restart_dhcp_service"].assert_not_called()
+
+
+def test_isc_case_recovers_migrated_helpers_and_restores_native_mode(relay_helpers):
+    dut = Mock()
+    dut.shell.side_effect = [
+        {"rc": 0},
+        {"stdout_lines": ["dhcp-relay:dhcp4relay RUNNING"], "rc": 0},
+        {"rc": 0},
+        {"rc": 0},
+    ]
+    dut.get_running_config_facts.return_value = {
+        "VLAN": {"Vlan1000": {"vlanid": "1000"}},
+        "DHCPV4_RELAY": {"Vlan1000": {"dhcpv4_servers": ["192.0.2.10"]}},
+    }
+    dut.get_feature_status.return_value = ({"dhcp_server": "disabled"}, True)
+    request = Mock(keywords={}, fixturenames=[])
+    request.getfixturevalue.return_value = "isc-relay-agent"
+
+    fixture = relay_helpers["enable_sonic_dhcpv4_relay_agent"](dut, request)
+    next(fixture)
+    fixture.close()
+
+    dut.shell.assert_has_calls([
+        call("sonic-db-cli CONFIG_DB hset 'VLAN|Vlan1000' dhcp_servers@ 192.0.2.10"),
+        call('sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "False"'),
+    ])
+    relay_helpers["restart_dhcp_service"].assert_has_calls([call(dut, ["isc"]), call(dut, ["sonic"])])
+    relay_helpers["rollback_or_reload"].assert_called_once_with(dut, "dhcpv4_relay_before_test")
+
+
+def test_isc_readiness_rejects_running_native_agent(relay_helpers):
+    dut = Mock()
+    dut.shell.return_value = {"stdout_lines": ["dhcprelayd RUNNING", "dhcp-relay:dhcp4relay RUNNING"]}
+
+    with pytest.raises(AssertionError):
+        relay_helpers["wait_dhcp_relay_ready"](dut, ["isc"])
+
+
+def test_ipv6_event_finds_vlan_without_isc():
+    ns = {}
+    load_functions(TESTS / "gnmi" / "events" / "event_utils.py", {"find_test_vlan"}, ns)
+    dut = Mock()
+    dut.shell.return_value = {"stdout_lines": ["dhcp-relay:dhcp4relay RUNNING", "dhcp-relay:dhcp6relay RUNNING"]}
+    dut.get_running_config_facts.return_value = {"DHCP_RELAY": {"Vlan1000": {"dhcpv6_servers": ["2001:db8::1"]}}}
+    dut.get_vlan_brief.return_value = {"Vlan1000": {"interface_ipv6": ["2001:db8:1::1/64"]}}
+
+    assert ns["find_test_vlan"](dut, ipv6=True) == {
+        "vlan": "Vlan1000",
+        "dhcp6relay_process": "dhcp-relay:dhcp6relay",
+        "ipv6_address": "2001:db8:1::1/64",
+    }

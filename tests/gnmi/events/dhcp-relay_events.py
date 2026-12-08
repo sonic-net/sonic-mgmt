@@ -12,7 +12,13 @@ from event_utils import (
 )
 from run_events_test import run_test
 
-from tests.common.dhcp_relay_utils import restart_dhcp_service, wait_dhcp_relay_ready
+from tests.common.dhcp_relay_utils import (
+    configure_isc_dhcpv4_relay,
+    dhcpv4_relay_agent_installed,
+    preserve_dhcpv4_relay_config,
+    restart_dhcp_service,
+    wait_dhcp_relay_ready,
+)
 from tests.common.helpers.assertions import pytest_assert as py_assert
 from tests.common.utilities import is_ipv6_only_topology
 
@@ -36,36 +42,21 @@ def test_event(duthost, tbinfo, gnxi_path, ptfhost, ptfadapter, data_dir, valida
     if is_ipv6_only_topology(tbinfo):
         pytest.skip("Skipping dhcp_relay events for IPv6-only topologies")
     logger.info("Beginning to test dhcp-relay events")
-    run_test(
-        duthost,
-        tbinfo,
-        gnxi_path,
-        ptfhost,
-        data_dir,
-        validate_yang,
-        trigger_dhcp_relay_discard,
-        "dhcp_relay_discard.json",
-        "sonic-events-dhcp-relay:dhcp-relay-discard",
-        tag,
-        False,
-        30,
-        ptfadapter,
-    )
-    run_test(
-        duthost,
-        tbinfo,
-        gnxi_path,
-        ptfhost,
-        data_dir,
-        validate_yang,
-        trigger_dhcp_relay_disparity,
-        "dhcp_relay_disparity.json",
-        "sonic-events-dhcp-relay:dhcp-relay-disparity",
-        tag,
-        False,
-        30,
-        ptfadapter,
-    )
+    # These IPv4 event triggers depend on ISC's per-VLAN process and discard log.
+    if dhcpv4_relay_agent_installed(duthost, "isc"):
+        with preserve_dhcpv4_relay_config(duthost):
+            configure_isc_dhcpv4_relay(duthost)
+            for trigger, event in (
+                (trigger_dhcp_relay_discard, "discard"),
+                (trigger_dhcp_relay_disparity, "disparity"),
+            ):
+                run_test(
+                    duthost, tbinfo, gnxi_path, ptfhost, data_dir, validate_yang,
+                    trigger, f"dhcp_relay_{event}.json", f"sonic-events-dhcp-relay:dhcp-relay-{event}",
+                    tag, False, 30, ptfadapter,
+                )
+    else:
+        logger.info("Skipping ISC-specific IPv4 relay event triggers")
     run_test(
         duthost,
         tbinfo,
@@ -101,7 +92,7 @@ def trigger_dhcp_relay_bind_failure(duthost, tbinfo):
     wait_dhcp_relay_ready(duthost, ["v6"])
 
     # Get Vlan with IPv6 address configured
-    dhcp_test_info = find_test_vlan(duthost)
+    dhcp_test_info = find_test_vlan(duthost, ipv6=True)
     py_assert(len(dhcp_test_info) != 0, "Unable to find vlan for test")
 
     vlan = dhcp_test_info["vlan"]

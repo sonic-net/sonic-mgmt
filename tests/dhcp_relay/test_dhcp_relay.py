@@ -18,8 +18,6 @@ from tests.common.utilities import wait_until
 from tests.common.helpers.dut_utils import check_link_status
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import skip_release
-from tests.common import config_reload
-from tests.common.platform.processes_utils import wait_critical_processes
 from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer, LogAnalyzerError
 from tests.common.dhcp_relay_utils import check_routes_to_dhcp_server
 from tests.common.dhcp_relay_utils import restart_dhcp_service, wait_dhcp_relay_ready
@@ -165,11 +163,8 @@ def test_interface_binding(duthosts, rand_one_dut_hostname, dut_dhcp_relay_data,
     if relay_agent == "isc-relay-agent":
         duthost = duthosts[rand_one_dut_hostname]
         skip_release(duthost, ["201811", "201911", "202106"])
-        if not check_interface_status(duthost):
-            config_reload(duthost)
-            wait_critical_processes(duthost)
-            pytest_assert(wait_until(120, 5, 0, check_interface_status, duthost))
-            wait_dhcp_relay_ready(duthost, ['isc'])
+        wait_dhcp_relay_ready(duthost, ['isc'])
+        pytest_assert(wait_until(120, 5, 0, check_interface_status, duthost))
         output = duthost.shell("docker exec -t dhcp_relay ss -nlp | grep dhcrelay", module_ignore_errors=True)["stdout"]
         logger.info(output)
         for dhcp_relay in dut_dhcp_relay_data:

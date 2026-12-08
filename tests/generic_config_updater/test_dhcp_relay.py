@@ -7,8 +7,13 @@ from tests.common.fixtures.duthost_utils import utils_vlan_intfs_dict_orig, \
 from tests.common.gu_utils import apply_patch, expect_op_success, expect_res_success, expect_op_failure
 from tests.common.gu_utils import generate_tmpfile, delete_tmpfile
 from tests.common.gu_utils import format_json_patch_for_multiasic
-from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload, rollback
-from tests.common.dhcp_relay_utils import restart_dhcp_service, wait_dhcp_relay_ready
+from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback
+from tests.common.dhcp_relay_utils import (
+    dhcpv4_relay_agent_installed,
+    preserve_dhcpv4_relay_config,
+    sonic_dhcpv4_flag_config_and_unconfig,
+    wait_dhcp_relay_ready,
+)
 
 
 pytestmark = [
@@ -19,6 +24,22 @@ logger = logging.getLogger(__name__)
 
 SETUP_ENV_CP = "test_setup_checkpoint"
 CONFIG_ADD_DEFAULT = "config_add_default"
+HELPER_TABLES = {
+    "sonic": ("DHCPV4_RELAY", "dhcpv4_servers"),
+    "isc": ("VLAN", "dhcp_servers"),
+}
+
+
+@pytest.fixture(params=["sonic", "isc"])
+def relay_type(duthosts, rand_one_dut_hostname, request):
+    if not dhcpv4_relay_agent_installed(duthosts[rand_one_dut_hostname], request.param):
+        pytest.skip(f"{request.param} DHCPv4 relay is not installed on this image")
+    return request.param
+
+
+def helper_path(relay_type, vlan, index):
+    table, field = HELPER_TABLES[relay_type]
+    return f"/{table}/Vlan{vlan}/{field}/{index}"
 
 
 @pytest.fixture(scope="module")
@@ -74,7 +95,7 @@ def create_test_vlans(duthost, cfg_facts, vlan_intfs_dict, first_avai_vlan_port)
     logger.info("CREATE TEST VLANS DONE")
 
 
-def default_setup(duthost, vlan_intfs_list):
+def default_setup(duthost, vlan_intfs_list, relay_type):
     """Generate 4 dhcp server for each vlan
 
     This VLAN detail shows below
@@ -95,81 +116,59 @@ def default_setup(duthost, vlan_intfs_list):
     cmds = []
     expected_content_dict = {}
     logger.info("default_setup is initiated")
+    table, field = HELPER_TABLES[relay_type]
     # Generate 4 dhcp servers for each new created vlan
     for vlan in vlan_intfs_list:
-        expected_content_dict[vlan] = []
-        cmds.append('sonic-db-cli CONFIG_DB hset "VLAN|Vlan{}" "dhcp_servers@" "{}"'
-                    .format(vlan, ",".join(["192.0.{}.{}".format(vlan, i) for i in range(1, 5)])))
-        for i in range(1, 5):
-            expected_content_dict[vlan].append('192.0.{}.{}'.format(vlan, i))
+        helpers = ["192.0.{}.{}".format(vlan, i) for i in range(1, 5)]
+        expected_content_dict[vlan] = helpers
+        cmds.append('sonic-db-cli CONFIG_DB hset "{}|Vlan{}" "{}@" "{}"'
+                    .format(table, vlan, field, ",".join(helpers)))
 
     duthost.shell_cmds(cmds=cmds)
 
-    restart_dhcp_service(duthost, ['isc'])
+    sonic_dhcpv4_flag_config_and_unconfig(duthost, relay_type == "sonic")
 
     logger.info("default setup expected_content_dict {}".format(expected_content_dict))
     for vlanid in expected_content_dict:
-        expect_res_success_by_vlanid(duthost, vlanid, expected_content_dict[vlanid], [])
+        expect_res_success_by_vlanid(duthost, vlanid, expected_content_dict[vlanid], [], relay_type)
 
     logger.info("default_setup DONE")
 
 
-def get_dhcp_relay_info_from_all_vlans(duthost):
-    """ Get dhcp relay info from all vlans
-
-    Sample output for CONFIG_ADD_DEFAULT:
-    admin@vlab-01:~$ sonic-db-cli CONFIG_DB keys "VLAN|*" | xargs -I {} sonic-db-cli CONFIG_DB hgetall "{}"
-    {'vlanid': '108', 'dhcp_servers@': '192.0.108.1,192.0.108.2,192.0.108.3,192.0.108.4'}
-    {'dhcp_servers@': '192.0.0.1,192.0.0.2,192.0.0.3,192.0.0.4',
-     'dhcpv6_servers@': 'fc02:2000::1,fc02:2000::2,fc02:2000::3,fc02:2000::4', 'vlanid': '1000'}
-    {'vlanid': '109', 'dhcp_servers@': '192.0.109.1,192.0.109.2,192.0.109.3,192.0.109.4'}
-    """
-    cmds = 'sonic-db-cli CONFIG_DB keys "VLAN|*" | xargs -I {} sonic-db-cli CONFIG_DB hgetall "{}"'
-    dhcp_server_info = duthost.shell(cmds)
-    pytest_assert(not dhcp_server_info['rc'], "Failed to get dhcp relay info from all vlan")
-    return dhcp_server_info['stdout']
+def get_dhcp_relay_info_from_all_vlans(duthost, relay_type):
+    table, _ = HELPER_TABLES[relay_type]
+    return duthost.get_running_config_facts().get(table, {})
 
 
 @pytest.fixture(autouse=True)
-def setup_vlan(duthosts, rand_one_dut_hostname, vlan_intfs_dict, first_avai_vlan_port, cfg_facts, vlan_intfs_list):
+def setup_vlan(duthosts, rand_one_dut_hostname, vlan_intfs_dict, first_avai_vlan_port, cfg_facts, vlan_intfs_list,
+               relay_type):
     duthost = duthosts[rand_one_dut_hostname]
-    create_checkpoint(duthost)
 
-    # --------------------- Setup -----------------------
-    create_test_vlans(duthost, cfg_facts, vlan_intfs_dict, first_avai_vlan_port)
-
-    default_setup(duthost, vlan_intfs_list)
-
-    dhcp_relay_info_before_test = get_dhcp_relay_info_from_all_vlans(duthost)
-    create_checkpoint(duthost, SETUP_ENV_CP)
-    # --------------------- Testing -----------------------
-    yield
-
-    # --------------------- Teardown -----------------------
-    # Rollback twice. First rollback to checkpoint just before 'yield'
-    # Second rollback is to back to original setup
-    try:
-        output = rollback(duthost, SETUP_ENV_CP)
-        pytest_assert(
-            not output['rc'] and "Config rolled back successfull" in output['stdout'],
-            "Rollback to previous setup env failed."
-        )
-
-        dhcp_relay_info_after_test = get_dhcp_relay_info_from_all_vlans(duthost)
-        pytest_assert(
-            dhcp_relay_info_before_test == dhcp_relay_info_after_test,
-            "dhcp relay info should be the same after rollback"
-        )
+    with preserve_dhcpv4_relay_config(duthost):
+        create_test_vlans(duthost, cfg_facts, vlan_intfs_dict, first_avai_vlan_port)
+        default_setup(duthost, vlan_intfs_list, relay_type)
+        dhcp_relay_info_before_test = get_dhcp_relay_info_from_all_vlans(duthost, relay_type)
+        create_checkpoint(duthost, SETUP_ENV_CP)
 
         try:
-            # Rollback restarts relay asynchronously; wait before removing its VLANs.
-            wait_dhcp_relay_ready(duthost, ['isc'])
+            yield
         finally:
-            logger.info("Rolled back to original checkpoint")
-            rollback_or_reload(duthost)
-    finally:
-        delete_checkpoint(duthost, SETUP_ENV_CP)
-        delete_checkpoint(duthost)
+            try:
+                output = rollback(duthost, SETUP_ENV_CP)
+                pytest_assert(
+                    not output['rc'] and "Config rolled back successfully" in output['stdout'],
+                    "Rollback to previous setup env failed."
+                )
+                dhcp_relay_info_after_test = get_dhcp_relay_info_from_all_vlans(duthost, relay_type)
+                pytest_assert(
+                    dhcp_relay_info_before_test == dhcp_relay_info_after_test,
+                    "dhcp relay info should be the same after rollback"
+                )
+                # Rollback restarts relay asynchronously. Wait before removing its VLANs.
+                wait_dhcp_relay_ready(duthost, [relay_type])
+            finally:
+                delete_checkpoint(duthost, SETUP_ENV_CP)
 
 
 @pytest.fixture(scope="module")
@@ -209,19 +208,29 @@ def dhcp_severs_by_vlanid(duthost, vlanid):
     return output
 
 
-def expect_res_success_by_vlanid(duthost, vlanid, expected_content_list, unexpected_content_list):
+def expect_res_success_by_vlanid(duthost, vlanid, expected_content_list, unexpected_content_list, relay_type):
+    if relay_type == "sonic":
+        table, field = HELPER_TABLES[relay_type]
+        entry = duthost.get_running_config_facts().get(table, {}).get(f"Vlan{vlanid}", {})
+        helpers = entry.get(field, [])
+        for helper in expected_content_list:
+            pytest_assert(helper in helpers, f"Expected {helper} in the helper list for Vlan{vlanid}")
+        for helper in unexpected_content_list:
+            pytest_assert(helper not in helpers, f"Found removed helper {helper} on Vlan{vlanid}")
+        return
+
     output = dhcp_severs_by_vlanid(duthost, vlanid)
     expect_res_success(duthost, output, expected_content_list, unexpected_content_list)
 
 
 # DHCP_RELAY TEST
-def test_dhcp_relay_tc1_rm_nonexist(rand_selected_dut, vlan_intfs_list):
+def test_dhcp_relay_tc1_rm_nonexist(rand_selected_dut, vlan_intfs_list, relay_type):
     """Test remove nonexisted dhcp server on default setup
     """
     dhcp_rm_nonexist_json = [
         {
             "op": "remove",
-            "path": "/VLAN/Vlan" + str(vlan_intfs_list[0]) + "/dhcp_servers/5"
+            "path": helper_path(relay_type, vlan_intfs_list[0], 5)
         }]
     dhcp_rm_nonexist_json = format_json_patch_for_multiasic(duthost=rand_selected_dut,
                                                             json_data=dhcp_rm_nonexist_json,
@@ -237,13 +246,13 @@ def test_dhcp_relay_tc1_rm_nonexist(rand_selected_dut, vlan_intfs_list):
         delete_tmpfile(rand_selected_dut, tmpfile)
 
 
-def test_dhcp_relay_tc2_add_exist(rand_selected_dut, vlan_intfs_list):
+def test_dhcp_relay_tc2_add_exist(rand_selected_dut, vlan_intfs_list, relay_type):
     """Test add existed dhcp server on default setup
     """
     dhcp_add_exist_json = [
         {
             "op": "add",
-            "path": "/VLAN/Vlan" + str(vlan_intfs_list[0]) + "/dhcp_servers/0",
+            "path": helper_path(relay_type, vlan_intfs_list[0], 0),
             "value": "192.0." + str(vlan_intfs_list[0]) + ".1"
         }]
     dhcp_add_exist_json = format_json_patch_for_multiasic(duthost=rand_selected_dut, json_data=dhcp_add_exist_json)
@@ -258,7 +267,7 @@ def test_dhcp_relay_tc2_add_exist(rand_selected_dut, vlan_intfs_list):
         delete_tmpfile(rand_selected_dut, tmpfile)
 
 
-def test_dhcp_relay_tc3_add_and_rm(rand_selected_dut, vlan_intfs_list):
+def test_dhcp_relay_tc3_add_and_rm(rand_selected_dut, vlan_intfs_list, relay_type):
     """Test mixed add and rm ops for dhcp server on default setup
 
     This VLAN detail should show below after test
@@ -279,11 +288,11 @@ def test_dhcp_relay_tc3_add_and_rm(rand_selected_dut, vlan_intfs_list):
     dhcp_add_rm_json = [
         {
             "op": "remove",
-            "path": "/VLAN/Vlan" + str(vlan_intfs_list[1]) + "/dhcp_servers/3"
+            "path": helper_path(relay_type, vlan_intfs_list[1], 3)
         },
         {
             "op": "add",
-            "path": "/VLAN/Vlan" + str(vlan_intfs_list[0]) + "/dhcp_servers/4",
+            "path": helper_path(relay_type, vlan_intfs_list[0], 4),
             "value": "192.0." + str(vlan_intfs_list[0]) + ".5"
         }]
     dhcp_add_rm_json = format_json_patch_for_multiasic(duthost=rand_selected_dut, json_data=dhcp_add_rm_json)
@@ -294,17 +303,17 @@ def test_dhcp_relay_tc3_add_and_rm(rand_selected_dut, vlan_intfs_list):
     try:
         output = apply_patch(rand_selected_dut, json_data=dhcp_add_rm_json, dest_file=tmpfile)
         expect_op_success(rand_selected_dut, output)
-        wait_dhcp_relay_ready(rand_selected_dut, ['isc'])
+        wait_dhcp_relay_ready(rand_selected_dut, [relay_type])
 
         expected_content_list = ["192.0." + str(vlan_intfs_list[0]) + ".5"]
         unexpected_content_list = ["192.0." + str(vlan_intfs_list[1]) + ".4"]
-        expect_res_success_by_vlanid(rand_selected_dut, vlan_intfs_list[0], expected_content_list, [])
-        expect_res_success_by_vlanid(rand_selected_dut, vlan_intfs_list[1], [], unexpected_content_list)
+        expect_res_success_by_vlanid(rand_selected_dut, vlan_intfs_list[0], expected_content_list, [], relay_type)
+        expect_res_success_by_vlanid(rand_selected_dut, vlan_intfs_list[1], [], unexpected_content_list, relay_type)
     finally:
         delete_tmpfile(rand_selected_dut, tmpfile)
 
 
-def test_dhcp_relay_tc4_replace(rand_selected_dut, vlan_intfs_list):
+def test_dhcp_relay_tc4_replace(rand_selected_dut, vlan_intfs_list, relay_type):
     """Test replace dhcp server on default setup
 
     This VLAN detail should show below after test
@@ -325,7 +334,7 @@ def test_dhcp_relay_tc4_replace(rand_selected_dut, vlan_intfs_list):
     dhcp_replace_json = [
         {
             "op": "replace",
-            "path": "/VLAN/Vlan" + str(vlan_intfs_list[0]) + "/dhcp_servers/0",
+            "path": helper_path(relay_type, vlan_intfs_list[0], 0),
             "value": "192.0." + str(vlan_intfs_list[0]) + ".8"
         }]
     dhcp_replace_json = format_json_patch_for_multiasic(duthost=rand_selected_dut, json_data=dhcp_replace_json)
@@ -336,11 +345,11 @@ def test_dhcp_relay_tc4_replace(rand_selected_dut, vlan_intfs_list):
     try:
         output = apply_patch(rand_selected_dut, json_data=dhcp_replace_json, dest_file=tmpfile)
         expect_op_success(rand_selected_dut, output)
-        wait_dhcp_relay_ready(rand_selected_dut, ['isc'])
+        wait_dhcp_relay_ready(rand_selected_dut, [relay_type])
 
         expected_content_list = ["192.0." + str(vlan_intfs_list[0]) + ".8"]
         unexpected_content_list = ["192.0." + str(vlan_intfs_list[0]) + ".1"]
         expect_res_success_by_vlanid(rand_selected_dut, vlan_intfs_list[0],
-                                     expected_content_list, unexpected_content_list)
+                                     expected_content_list, unexpected_content_list, relay_type)
     finally:
         delete_tmpfile(rand_selected_dut, tmpfile)

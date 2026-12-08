@@ -3,7 +3,10 @@ import ipaddress
 import time
 import json
 import logging
+import shlex
+from contextlib import contextmanager
 import pytest
+from tests.common.gcu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
 import ptf.packet as scapy
@@ -197,6 +200,8 @@ def wait_dhcp_relay_ready(duthost, relay_types):
         if 'v6' in relay_types and states.get('dhcp6relay') != 'RUNNING':
             return False
         if 'isc' in relay_types:
+            if states.get('dhcp4relay') == 'RUNNING':
+                return False
             # Drive from supervisord's actual layout: every isc-dhcpv4-relay-*
             # entry currently present must be RUNNING. If none are present,
             # the container has no v4 helpers configured for this layout and
@@ -589,7 +594,7 @@ def _dhcp_server_feature_enabled(duthost):
 
 def _relay_types_after_sonic_disable(duthost):
     """
-    Readiness contract after removing has_sonic_dhcpv4_relay.
+    Readiness contract when has_sonic_dhcpv4_relay is False.
 
     When the dhcp_server feature is enabled, dhcprelayd keeps supervisord
     isc-dhcpv4-relay-* / dhcpmon-* STOPPED and manages v4 relay itself (or
@@ -605,15 +610,9 @@ def sonic_dhcpv4_flag_config_and_unconfig(duthost, dhcpv4_config_flag=False):
     """
     Enable or disable the SONiC DHCPv4 feature flag and restart the DHCP service on the DUT.
     """
-    if dhcpv4_config_flag:
-        duthost.shell('sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "True"',
-                      module_ignore_errors=True)
-    else:
-        duthost.shell('sonic-db-cli CONFIG_DB hdel "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay"',
-                      module_ignore_errors=True)
+    duthost.shell('sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "{}"'
+                  .format(dhcpv4_config_flag))
 
-    # Save the config and restart DHCP relay service
-    duthost.shell('sudo config save -y', module_ignore_errors=True)
     if dhcpv4_config_flag:
         relay_types = ['sonic']
     else:
@@ -621,11 +620,48 @@ def sonic_dhcpv4_flag_config_and_unconfig(duthost, dhcpv4_config_flag=False):
     restart_dhcp_service(duthost, relay_types)
 
 
+@contextmanager
+def preserve_dhcpv4_relay_config(duthost):
+    """Restore the running config and relay mode after a test switches agents."""
+    checkpoint = "dhcpv4_relay_before_test"
+    status = duthost.shell("docker exec dhcp_relay supervisorctl status", module_ignore_errors=True)
+    sonic = any(line.split() and line.split()[0].split(":")[-1] == "dhcp4relay"
+                for line in status["stdout_lines"])
+    restore_types = ['sonic'] if sonic else _relay_types_after_sonic_disable(duthost)
+    create_checkpoint(duthost, checkpoint)
+    try:
+        yield
+    finally:
+        try:
+            rollback_or_reload(duthost, checkpoint)
+            restart_dhcp_service(duthost, restore_types)
+        finally:
+            delete_checkpoint(duthost, checkpoint)
+
+
+def dhcpv4_relay_agent_installed(duthost, relay_type):
+    executable = {"isc": "dhcrelay", "sonic": "dhcp4relay"}[relay_type]
+    status = duthost.shell(f"docker exec dhcp_relay test -x /usr/sbin/{executable}", module_ignore_errors=True)
+    pytest_assert(not status.get("stderr"), status.get("stderr", ""))
+    return status["rc"] == 0
+
+
+def configure_isc_dhcpv4_relay(duthost):
+    """Select ISC with the saved IPv4 helpers, including helpers migrated to DHCPV4_RELAY."""
+    config = duthost.get_running_config_facts()
+    native = config.get("DHCPV4_RELAY", {})
+    for vlan, vlan_config in config.get("VLAN", {}).items():
+        helpers = native.get(vlan, {}).get("dhcpv4_servers")
+        if helpers and not vlan_config.get("dhcp_servers"):
+            key = shlex.quote("VLAN|" + vlan)
+            values = shlex.quote(",".join(helpers))
+            duthost.shell(f"sonic-db-cli CONFIG_DB hset {key} dhcp_servers@ {values}")
+    sonic_dhcpv4_flag_config_and_unconfig(duthost, False)
+
+
 @pytest.fixture()
 def enable_sonic_dhcpv4_relay_agent(rand_selected_dut, request):
-    """
-    Fixture to enable the DHCP relay feature flag and restart the service.
-    """
+    """Select the requested relay agent and restore the DUT's original relay configuration."""
     if "skip_config_dhcpv4_relay_agent" in request.keywords:
         yield
         return
@@ -637,16 +673,17 @@ def enable_sonic_dhcpv4_relay_agent(rand_selected_dut, request):
     else:
         dut_dhcp_relay_data = None
 
-    try:
-        if request.getfixturevalue("relay_agent") == "sonic-relay-agent":
+    relay_type = "sonic" if request.getfixturevalue("relay_agent") == "sonic-relay-agent" else "isc"
+    if not dhcpv4_relay_agent_installed(duthost, relay_type):
+        pytest.skip(f"{relay_type} DHCPv4 relay is not installed on this image")
+
+    with preserve_dhcpv4_relay_config(duthost):
+        if relay_type == "sonic":
             sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
             sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data, True)
+        else:
+            configure_isc_dhcpv4_relay(duthost)
         yield
-    finally:
-        # Cleanup: disable the feature flag
-        if request.getfixturevalue("relay_agent") == "sonic-relay-agent":
-            sonic_dhcpv4_flag_config_and_unconfig(duthost, False)
-            sonic_dhcp_relay_unconfig(duthost, dut_dhcp_relay_data)
 
 
 def check_dhcpv4_socket_status(duthost, dut_dhcp_relay_data=None, process_and_socket_check=None):
@@ -689,10 +726,19 @@ def check_dhcpv4_socket_status(duthost, dut_dhcp_relay_data=None, process_and_so
 def sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data, socket_check=True):
 
     if dut_dhcp_relay_data:
+        current = duthost.get_running_config_facts().get("DHCPV4_RELAY", {})
         for dhcp_relay in dut_dhcp_relay_data:
             vlan = str(dhcp_relay['downlink_vlan_iface']['name'])
-            dhcp_servers = ",".join(dhcp_relay['downlink_vlan_iface']['dhcp_server_addrs'])
-            duthost.shell(f'config dhcpv4_relay add --dhcpv4-servers {dhcp_servers} {vlan}')
+            helpers = dhcp_relay['downlink_vlan_iface']['dhcp_server_addrs']
+            if current.get(vlan, {}).get("dhcpv4_servers") == helpers:
+                continue
+            dhcp_servers = shlex.quote(",".join(helpers))
+            if vlan in current:
+                # The update CLI appends addresses. Replace the test VLAN's list without touching its other fields.
+                key = shlex.quote("DHCPV4_RELAY|" + vlan)
+                duthost.shell(f"sonic-db-cli CONFIG_DB hset {key} dhcpv4_servers@ {dhcp_servers}")
+            else:
+                duthost.shell(f"config dhcpv4_relay add --dhcpv4-servers {dhcp_servers} {shlex.quote(vlan)}")
 
         if socket_check:
             pytest_assert(wait_until(40, 5, 0, check_dhcpv4_socket_status, duthost, dut_dhcp_relay_data,
