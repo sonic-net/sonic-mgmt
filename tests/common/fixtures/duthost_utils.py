@@ -8,12 +8,13 @@ import logging
 import itertools
 import collections
 import ipaddress
-import time
 import json
 
 from _pytest.outcomes import OutcomeException
+from ansible.errors import AnsibleConnectionFailure as AnsibleCoreConnectionFailure
 from pytest_ansible.errors import AnsibleConnectionFailure
 from paramiko.ssh_exception import AuthenticationException
+from retry import retry
 
 from tests.common import config_reload
 from tests.common.helpers.assertions import pytest_assert as pt_assert
@@ -153,8 +154,9 @@ def stop_route_checker_on_duthost(duthost, wait_for_status=False):
 def start_route_checker_on_duthost(duthost, wait_for_status=False):
     duthost.command("sudo monit start routeCheck", module_ignore_errors=True)
     if wait_for_status:
+        # Accept both old ("status ok") and new (bare "ok") monit status strings.
         pt_assert(
-            wait_until(900, 20, 0, _is_route_checker_in_status, duthost, ("status ok",)),
+            wait_until(900, 20, 0, _is_route_checker_in_status, duthost, ("status ok", "ok")),
             "routeCheck service did not start on {}".format(duthost.hostname),
         )
 
@@ -261,22 +263,33 @@ def ports_list(duthosts, rand_one_dut_hostname, rand_selected_dut, tbinfo):
     return ports
 
 
-def check_orch_cpu_utilization(dut, orch_cpu_threshold):
+@retry((AnsibleConnectionFailure, AnsibleCoreConnectionFailure), tries=3, delay=2, logger=logger)
+def check_orch_cpu_utilization(dut, orch_cpu_threshold, timeout):
     """
-    Compare orchagent CPU utilization 5 times, with 1 second interval in between and make sure all 5 readings are
-    less than threshold
+    Wait on the DUT for five consecutive orchagent CPU samples below the threshold.
+    Retry connection failures up to three attempts, but do not retry a not-ready result.
 
     Args:
         dut: DUT host object
         orch_cpu_threshold: orch cpu threshold
+        timeout: DUT-local polling timeout in seconds
     """
-    for i in range(5):
-        orch_cpu = dut.shell("COLUMNS=512 show processes cpu | grep orchagent | awk '{print $9}'")["stdout_lines"]
-        for line in orch_cpu:
-            if int(float(line)) > orch_cpu_threshold:
-                return False
-        time.sleep(1)
-    return True
+    result = dut.monit_process(delay_interval=1, iterations=5, process_name="orchagent",
+                               cpu_threshold=orch_cpu_threshold, timeout=timeout, verbose=False)
+    samples = result["monit_results"]
+    if len(samples) != 5:
+        logger.warning("Expected 5 CPU samples on %s, received %s", dut.hostname, len(samples))
+        return False
+
+    for index, (processes, _) in enumerate(samples, 1):
+        orch_cpu = {proc["pid"]: proc["cpu_percent"] for proc in processes if proc["name"] == "orchagent"}
+        logger.info("Orchagent CPU sample %s on %s: %s", index, dut.hostname, orch_cpu)
+        if not orch_cpu:
+            logger.warning("No orchagent process in CPU sample %s on %s", index, dut.hostname)
+            return False
+        if any(int(float(cpu)) > orch_cpu_threshold for cpu in orch_cpu.values()):
+            return False
+    return result["cpu_ready"]
 
 
 def check_ebgp_routes(num_v4_routes, num_v6_routes, duthost):
@@ -316,10 +329,9 @@ def duthost_shutdown_ebgp(duthost):
         # Verify that the total eBGP routes are 0.
         pt_assert(wait_until(60, 2, 5, check_ebgp_routes, 0, 0, duthost),
                   "eBGP routes are not 0 after shutting down all neighbors on {}".format(duthost))
-        pt_assert(wait_until(orch_cpu_timeout, 2, 0, check_orch_cpu_utilization, duthost, orch_cpu_threshold),
-                  "Orch CPU utilization {} > orch cpu threshold {} after shutdown all eBGP"
-                  .format(duthost.shell("show processes cpu | grep orchagent | awk '{print $9}'")["stdout"],
-                          orch_cpu_threshold))
+        pt_assert(check_orch_cpu_utilization(duthost, orch_cpu_threshold, orch_cpu_timeout),
+                  "Orchagent CPU readiness check failed after shutdown all eBGP on {}; "
+                  "threshold {}. See CPU samples in the log.".format(duthost.hostname, orch_cpu_threshold))
         shutdown_complete = True
     finally:
         if not shutdown_complete:
@@ -343,10 +355,9 @@ def duthost_startup_ebgp(duthost, v4_routes_count, v6_routes_count):
     pt_assert(wait_until(120, 10, 10, check_ebgp_routes, v4_routes_count, v6_routes_count, duthost),
               "eBGP v4 routes are {}, and v6 route are {}, and not what they were originally after enabling "
               "all neighbors on {}".format(v4_routes_count, v6_routes_count, duthost))
-    pt_assert(wait_until(orch_cpu_timeout, 2, 0, check_orch_cpu_utilization, duthost, orch_cpu_threshold),
-              "Orch CPU utilization {} > orch cpu threshold {} after startup all eBGP"
-              .format(duthost.shell("show processes cpu | grep orchagent | awk '{print $9}'")["stdout"],
-                      orch_cpu_threshold))
+    pt_assert(check_orch_cpu_utilization(duthost, orch_cpu_threshold, orch_cpu_timeout),
+              "Orchagent CPU readiness check failed after startup all eBGP on {}; "
+              "threshold {}. See CPU samples in the log.".format(duthost.hostname, orch_cpu_threshold))
 
 
 def restore_ebgp_on_exit(duthost, v4_routes_count, v6_routes_count, exc_type, exc, traceback):

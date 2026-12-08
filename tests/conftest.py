@@ -1,5 +1,6 @@
 from functools import lru_cache
 from typing import Optional
+import argparse
 import enum
 import os
 import json
@@ -8,6 +9,7 @@ import random
 import re
 import sys
 import shutil
+import tempfile
 
 import pytest
 import yaml
@@ -55,7 +57,7 @@ from tests.common.helpers.dut_ports import encode_dut_port_name
 from tests.common.helpers.dut_utils import encode_dut_and_container_name
 from tests.common.helpers.parallel_utils import ParallelCoordinator, ParallelStatus, ParallelRunContext
 from tests.common.helpers.pfcwd_helper import TrafficPorts, select_test_ports, set_pfc_timers, \
-    is_pfcwd_hw_recovery_enabled
+    is_pfcwd_hw_recovery_enabled, HARDWARE, SOFTWARE, NATIVE
 from tests.common import constants
 from tests.common.system_utils import docker
 from tests.common.testbed import TestbedInfo
@@ -110,6 +112,16 @@ from tests.common.telemetry.fixtures import db_reporter, ts_reporter            
 from tests.common.helpers.yang_utils import run_yang_validation
 
 
+def _csonic_lacp_multiplier(value):
+    try:
+        multiplier = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("cSONiC LACP multiplier must be an integer from 1 to 255")
+    if not 1 <= multiplier <= 255:
+        raise argparse.ArgumentTypeError("cSONiC LACP multiplier must be from 1 to 255")
+    return multiplier
+
+
 logger = logging.getLogger(__name__)
 cache = FactsCache()
 
@@ -123,7 +135,8 @@ GOLDEN_CONFIG_DB_PATH_ORI = constants.GOLDEN_CONFIG_DB_PATH_ORI
 RUNTIME_MANAGED_CONFIG_RESTORE_TIMEOUT = 120
 RUNTIME_MANAGED_CONFIG_RESTORE_INTERVAL = 10
 
-pytest_plugins = ('tests.common.plugins.ptfadapter',
+pytest_plugins = ('tests.common.plugins.nasa_debug',
+                  'tests.common.plugins.ptfadapter',
                   'tests.common.plugins.ansible_fixtures',
                   'tests.common.plugins.dut_monitor',
                   'tests.common.plugins.loganalyzer',
@@ -144,7 +157,8 @@ pytest_plugins = ('tests.common.plugins.ptfadapter',
                   'tests.common.fixtures.duthost_utils',
                   'tests.common.plugins.parallel_fixture',
                   'tests.common.plugins.erspan_mirror',
-                  'tests.common.port_attributes.pytest_plugin')
+                  'tests.common.port_attributes.pytest_plugin',
+                  'tests.common.plugins.dualtor_enum_one_tor')
 
 
 # NOTE: This is to backport fix https://github.com/python/cpython/pull/126098
@@ -175,8 +189,17 @@ def pytest_addoption(parser):
     # qos_sai options
     parser.addoption("--ptf_portmap", action="store", default=None, type=str,
                      help="PTF port index to DUT port alias map")
+    parser.addoption("--hash-seed", action="store", default=None, type=int,
+                     help="Replay IPinIP hash packet generation with this integer seed")
+    parser.addoption("--hash-debug", action="store_true", default=False,
+                     help="Log IPinIP protocol distribution and ASIC_DB hash/ECMP diagnostics")
     parser.addoption("--qos_swap_syncd", action="store", type=str2bool, default=True,
                      help="Swap syncd container with syncd-rpc container")
+
+    # pfcwd: registered at the root so run_tests.sh -e reaches the prepare step too.
+    parser.addoption("--pfcwd-recovery-modes", action="store", default="native", type=str,
+                     help="PFC watchdog recovery mechanisms the pfcwd suite runs under: 'native' (the one the DUT "
+                          "boots into, default) or a comma separated list of hardware,software")
 
     # Kubernetes master options
     parser.addoption("--kube_master", action="store", default=None, type=str,
@@ -187,9 +210,12 @@ def pytest_addoption(parser):
                      choices=["eos", "sonic", "cisco", "csonic", "vsonic", "ceos"],
                      help="Neighbor devices type")
 
-    # ceos neighbor lacp multiplier
+    # neighbor LACP receive multipliers used during advanced reboot
     parser.addoption("--ceos_neighbor_lacp_multiplier", action="store", default=3, type=int,
                      help="LACP multiplier for ceos neighbors")
+    parser.addoption("--csonic_neighbor_lacp_multiplier", action="store", default=3,
+                     type=_csonic_lacp_multiplier,
+                     help="LACP receive multiplier (1-255) for cSONiC userspace OVS neighbors")
 
     # FWUtil options
     parser.addoption('--fw-pkg', action='store', help='Firmware package file')
@@ -453,6 +479,15 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    # Parsed here rather than in the pfcwd conftest because mode-sensitive fixtures shared
+    # with other suites (setup_pfc_test) read it through the pfcwd_recovery_mode fixture.
+    option = config.getoption('--pfcwd-recovery-modes')
+    requested = list(dict.fromkeys(m.strip().lower() for m in option.split(',') if m.strip()))
+    if requested != [NATIVE] and (not requested or any(mode not in (HARDWARE, SOFTWARE) for mode in requested)):
+        raise pytest.UsageError('--pfcwd-recovery-modes takes {!r} or a comma separated list of {} and {}, '
+                                'got {!r}'.format(NATIVE, HARDWARE, SOFTWARE, option))
+    config.pfcwd_recovery_modes = requested
+
     if config.getoption("enable_macsec"):
         topo = config.getoption("topology")
         if topo is not None and "t2" in topo:
@@ -471,7 +506,7 @@ def _load_testbed_config(tbfile, tbname):
         if tb.get('conf-name') == tbname:
             return tb
 
-    logger.warning(f"Testbed '{tbname}' not found in '{tbfile}'")
+    logger.warning(f"Testbed '{tbname}' is not in '{tbfile}'")
     return
 
 
@@ -489,19 +524,77 @@ def converge_topo_if_needed(config):
             logger.info(f"use_converged_peers=False for testbed '{tbname}', skipping converge")
             return
 
-        # The converged (multi-VRF) peer model is implemented for cEOS neighbors
-        # only (see ansible/testbed-cli.sh::converge_topo_if_needed and the
-        # cEOS startup-config templates). For SONiC-VS / cisco / csonic
-        # neighbors there is no converged render path, so reshaping the in-memory
-        # topology here would make tbinfo disagree with the actually-deployed
-        # (unconverged) testbed. Gate on neighbor_type so non-cEOS runs keep the
-        # historical, byte-identical behavior.
+        # cSONiC has a separate T0-only converger. Keep the cEOS path below
+        # unchanged; the pytest option defaults to eos, so infer cSONiC from the
+        # testbed only when the command line did not explicitly select a backend.
+        requested_neighbor_type = config.getoption("--neighbor_type")
+        neighbor_type_overridden = any(
+            arg == "--neighbor_type" or arg.startswith("--neighbor_type=")
+            for arg in config.invocation_params.args
+        )
+        is_csonic = requested_neighbor_type == "csonic" or (
+            not neighbor_type_overridden and tb_config.get('vm_type') == "csonic"
+        )
+        if is_csonic:
+            topo_name = tb_config.get('topo', '').strip()
+            if topo_name != "t0":
+                logger.info(
+                    "cSONiC converged peers currently support topo=t0 only; "
+                    f"skipping topo='{topo_name}'")
+                return
+
+            logger.info(
+                f"use_converged_peers=True for cSONiC testbed '{tbname}', "
+                "starting converge...")
+            tests_dir = os.path.dirname(os.path.abspath(__file__))
+            ansible_dir = os.path.join(os.path.dirname(tests_dir), "ansible")
+            vars_dir = os.path.join(ansible_dir, "vars")
+            topo_file = os.path.join(vars_dir, f"topo_{topo_name}.yml")
+            backup_file = f"{topo_file}.bak"
+
+            if not os.path.exists(topo_file):
+                logger.warning(f"Topo file not found: {topo_file}")
+                return
+
+            original_stat = os.stat(topo_file)
+            original_mode = original_stat.st_mode
+            original_uid = original_stat.st_uid
+            original_gid = original_stat.st_gid
+
+            if os.path.exists(backup_file):
+                logger.info("Backup file exists, recovering original topo file")
+                shutil.copy(backup_file, topo_file)
+            else:
+                logger.info(f"Creating backup: {backup_file}")
+                shutil.copy(topo_file, backup_file)
+
+            converger_path = os.path.join(ansible_dir, "csonic_topo_converger.py")
+            spec = importlib.util.spec_from_file_location(
+                "csonic_topo_converger", converger_path)
+            csonic_module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(csonic_module)
+
+            csonic_module.converge_testbed(backup_file, topo_file)
+            logger.info(f"cSONiC topology '{topo_name}' converged successfully")
+
+            os.chmod(topo_file, original_mode)
+            os.chown(topo_file, original_uid, original_gid)
+            logger.info(f"File permissions restored to {original_uid}:{original_gid}")
+
+            config.cache.set("converged_topo_file", topo_file)
+            config.cache.set("converged_topo_backup", backup_file)
+            return
+
+        # cSONiC T0 is handled by its dedicated branch above. Keep this existing
+        # cEOS path strict: SONiC-VS and cisco neighbors have no equivalent
+        # renderer, so changing tbinfo for them would disagree with the deployed
+        # unconverged peers.
         neighbor_type = config.getoption("--neighbor_type")
         if neighbor_type not in ("eos", "ceos"):
             logger.info(
                 f"use_converged_peers=True for testbed '{tbname}' but neighbor_type="
-                f"'{neighbor_type}' is not cEOS; skipping converge (converged peer "
-                f"model is cEOS-only)")
+                f"'{neighbor_type}' is not eligible for the cEOS convergence path; "
+                "skipping converge")
             return
 
         logger.info(f"use_converged_peers=True for testbed '{tbname}', starting converge...")
@@ -543,7 +636,7 @@ def converge_topo_if_needed(config):
 
         os.chmod(topo_file, original_mode)
         os.chown(topo_file, original_uid, original_gid)
-        logger.info(f"File permissions restored to {original_uid}:{original_gid}")
+        logger.info(f"File permissions restored to {original_uid}: {original_gid}")
 
         config.cache.set("converged_topo_file", topo_file)
         config.cache.set("converged_topo_backup", backup_file)
@@ -922,6 +1015,7 @@ def set_rand_one_dut_hostname(request):
             dut_hostnames = random.sample(dut_hostnames, 1)
         rand_one_dut_hostname_var = dut_hostnames[0]
         logger.info("Randomly select dut {} for testing".format(rand_one_dut_hostname_var))
+    return rand_one_dut_hostname_var
 
 
 @pytest.fixture(scope="module")
@@ -1189,12 +1283,42 @@ def nbrhosts(enhance_inventory, ansible_adhoc, tbinfo, creds, request):
             # SSH-based SONiC family (sonic, vsonic) to SonicHost.
             vm_set_name = tbinfo.get('group-name', '')
             container_name = "csonic_{}_{}".format(vm_set_name, vm_name)
-            device = NeighborDevice(
-                {
-                    'host': CsonicHost(container_name),
-                    'conf': tbinfo['topo']['properties']['configuration'][neighbor_name]
+            if multi_vrf_peer:
+                data = tbinfo['topo']['properties']['convergence_data']
+                primary_data = data['converged_peers'][multi_vrf_primary_host]
+                primary_asn = tbinfo['topo']['properties']['configuration'][multi_vrf_primary_host]['bgp']['asn']
+                multi_vrf_data = {
+                    'vrf': data['vrf_name_mapping'][neighbor_name],
+                    'logical_peer': neighbor_name,
+                    'intf_config': copy.deepcopy(primary_data['vrf'][neighbor_name]),
+                    'intf_offset': primary_data['intf_mapping'][neighbor_name]["offset"],
+                    'orig_intf_map': primary_data['intf_mapping'][neighbor_name]["orig_intf_map"],
+                    'primary_host': multi_vrf_primary_host,
+                    'primary_host_asn': primary_asn,
+                    'intf_index_mapping': copy.deepcopy(data['interface_index_mapping'][neighbor_name]),
+                    'vm_offset_mapping': data['vm_offset_mapping'][neighbor_name],
+                    'ptf_bp_config': copy.deepcopy(data['ptf_backplane_addrs'][neighbor_name]),
                 }
-            )
+                device = NeighborDevice(
+                    {
+                        'host': CsonicHost(
+                            container_name,
+                            bgp_vrf=multi_vrf_data['vrf'],
+                            intf_map=multi_vrf_data['orig_intf_map'],
+                            bgp_prime_asn=multi_vrf_data['primary_host_asn'],
+                        ),
+                        'conf': tbinfo['topo']['properties']['configuration'][neighbor_name],
+                        'is_multi_vrf_peer': True,
+                        'multi_vrf_data': multi_vrf_data,
+                    }
+                )
+            else:
+                device = NeighborDevice(
+                    {
+                        'host': CsonicHost(container_name),
+                        'conf': tbinfo['topo']['properties']['configuration'][neighbor_name]
+                    }
+                )
         elif "sonic" in neighbor_type:
             device = NeighborDevice(
                 {
@@ -1221,8 +1345,9 @@ def nbrhosts(enhance_inventory, ansible_adhoc, tbinfo, creds, request):
             )
         else:
             raise ValueError("Unknown neighbor type %s" % (neighbor_type,))
-        # Keep the real Ansible inventory hostname. CsonicHost.hostname is a
-        # generated Docker container name and cannot be used for variable lookup.
+        # Keep the real Ansible inventory hostname. For converged cSONiC,
+        # CsonicHost.hostname identifies the logical peer as container:VRF and
+        # therefore cannot be used for Ansible inventory variable lookup.
         register_neighbor_inventory_host(
             devices, neighbor_name, device, vm_name)
         logger.info(f"nbrhosts finished: {neighbor_name}_{vm_name}")
@@ -1317,6 +1442,9 @@ def fanouthosts(enhance_inventory, ansible_adhoc, tbinfo, conn_graph_facts, cred
             fanout_password = creds.get('fanout_mlnx_password', None)
         elif os_type == 'ixia':
             # Skip for ixia device which has no fanout
+            return None
+        elif os_type == 'snappi':
+            # Skip for snappi device which has no fanout
             return None
         else:
             pytest.fail(f"Unsupported fanout OS type {os_type} for fanout {fanout_name}")
@@ -1437,7 +1565,7 @@ def fanouthosts(enhance_inventory, ansible_adhoc, tbinfo, conn_graph_facts, cred
 
             logging.debug(
                 f"Added serial port mapping: {dut_name} Console{host_port} -> "
-                f"{fanout_host}:{fanout_port} (baud={link_info.get('baud_rate', '9600')})"
+                f"{fanout_host}: {fanout_port} (baud={link_info.get('baud_rate', '9600')})"
             )
 
     logging.info(f"fanouthosts fixture initialized with {len(fanout_hosts)} fanout devices")
@@ -2123,6 +2251,14 @@ def generate_port_lists(request, port_scope, with_completeness_level=False):
         if 'intf_status' not in val:
             continue
         for intf, status in list(val['intf_status'].items()):
+            # Skip internal ports (recirculation / inband / backplane). They
+            # match the 'Ethernet' scope (e.g. 'Ethernet-Rec0', 'Ethernet-IB0',
+            # 'Ethernet-BP0') and can be oper/admin up, but they are not
+            # front-panel test ports and have no fanout/TGEN mapping, so tests
+            # that pick one (e.g. via rand_one_dut_portname_oper_up) fail to
+            # resolve a port id.
+            if intf.startswith(("Ethernet-Rec", "Ethernet-IB", "Ethernet-BP")):
+                continue
             if scope in intf and (not state or status[state] == 'up'):
                 dut_port_pairs.append(encode_dut_port_name(dut, intf))
         dut_port_map[dut] = dut_port_pairs
@@ -3287,6 +3423,8 @@ def core_dump_and_config_check(duthosts, tbinfo, parallel_run_context, request,
         for m in request.node.iter_markers():
             if m.name == "skip_check_dut_health":
                 check_flag = False
+        use_running_config_baseline = request.node.get_closest_marker(
+            "use_running_config_baseline") is not None
 
         module_name = request.node.name
 
@@ -3310,26 +3448,37 @@ def core_dump_and_config_check(duthosts, tbinfo, parallel_run_context, request,
 
                 logger.info("Collecting running config before test on {}".format(dut.hostname))
                 duts_data[dut.hostname]["pre_running_config"] = {}
-                if not dut.stat(path="/etc/sonic/running_golden_config.json")['stat']['exists']:
-                    logger.info("Collecting running golden config before test on {}".format(dut.hostname))
-                    dut.shell("sonic-cfggen -d --print-data > /etc/sonic/running_golden_config.json")
-                duts_data[dut.hostname]["pre_running_config"][None] = \
-                    json.loads(dut.shell("cat /etc/sonic/running_golden_config.json", verbose=False)['stdout'])
+                if use_running_config_baseline:
+                    duts_data[dut.hostname]["pre_running_config"][None] = \
+                        json.loads(dut.shell("sonic-cfggen -d --print-data", verbose=False)['stdout'])
+                else:
+                    if not dut.stat(path="/etc/sonic/running_golden_config.json")['stat']['exists']:
+                        logger.info("Collecting running golden config before test on {}".format(dut.hostname))
+                        dut.shell("sonic-cfggen -d --print-data > /etc/sonic/running_golden_config.json")
+                    duts_data[dut.hostname]["pre_running_config"][None] = \
+                        json.loads(dut.shell("cat /etc/sonic/running_golden_config.json", verbose=False)['stdout'])
 
                 if dut.is_multi_asic:
                     for asic_index in range(0, dut.facts.get('num_asic')):
                         asic_ns = "asic{}".format(asic_index)
-                        if not dut.stat(
-                                path="/etc/sonic/running_golden_config{}.json".format(asic_index))['stat']['exists']:
-                            dut.shell(
-                                "sonic-cfggen -n {} -d --print-data > /etc/sonic/running_golden_config{}.json".format(
-                                    asic_ns,
-                                    asic_index,
+                        if use_running_config_baseline:
+                            duts_data[dut.hostname]['pre_running_config'][asic_ns] = \
+                                json.loads(dut.shell("sonic-cfggen -n {} -d --print-data".format(asic_ns),
+                                                     verbose=False)['stdout'])
+                        else:
+                            if not dut.stat(
+                                    path="/etc/sonic/running_golden_config{}.json".format(asic_index)
+                            )['stat']['exists']:
+                                dut.shell(
+                                    "sonic-cfggen -n {} -d --print-data > "
+                                    "/etc/sonic/running_golden_config{}.json".format(
+                                        asic_ns,
+                                        asic_index,
+                                    )
                                 )
-                            )
-                        duts_data[dut.hostname]['pre_running_config'][asic_ns] = \
-                            json.loads(dut.shell("cat /etc/sonic/running_golden_config{}.json".format(asic_index),
-                                                 verbose=False)['stdout'])
+                            duts_data[dut.hostname]['pre_running_config'][asic_ns] = \
+                                json.loads(dut.shell("cat /etc/sonic/running_golden_config{}.json".format(asic_index),
+                                                     verbose=False)['stdout'])
 
             with SafeThreadPoolExecutor(max_workers=8) as executor:
                 for duthost in duthosts:
@@ -3878,9 +4027,22 @@ def ip_version(request):
     return request.param
 
 
+@pytest.fixture(scope="session")
+def pfcwd_recovery_mode(request):
+    """
+    The PFC watchdog recovery mechanism the current phase of the run covers, or NATIVE.
+
+    The pfcwd conftest parametrizes it (session scope) for tests under tests/pfcwd only.
+    Mode-sensitive fixtures must depend on it so a phase switch recomputes them instead
+    of reusing a value cached under the other mechanism.
+    """
+    return getattr(request, "param", None) or request.config.pfcwd_recovery_modes[0]
+
+
 @pytest.fixture(scope="module")
 def setup_pfc_test(
     duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, conn_graph_facts, tbinfo, ip_version,     # noqa F811
+    pfcwd_recovery_mode,
 ):
     """
     Sets up all the parameters needed for the PFC Watchdog tests
@@ -3889,6 +4051,8 @@ def setup_pfc_test(
         duthost: AnsibleHost instance for DUT
         ptfhost: AnsibleHost instance for PTF
         conn_graph_facts: fixture that contains the parsed topology info
+        pfcwd_recovery_mode: not read; the dependency recomputes this module-scoped setup
+            (and everything cached from it) when the pfcwd suite switches recovery phases
 
     Yields:
         setup_info: dictionary containing pfc timers, generated test ports and selected test ports
@@ -4038,7 +4202,7 @@ def build_gnmi_stubs(request):
             text=True,
             check=False  # Do not raise an exception automatically on non-zero exit
         )
-        logger.info(f"Output of {script_path}:\n{result.stdout}")
+        logger.info(f"Output of {script_path}: \n{result.stdout}")
 
         if result.returncode != 0:
             logger.error(f"{script_path} failed with exit code {result.returncode}")
@@ -4143,7 +4307,14 @@ def update_golden_config_tsa_enabled(duthost, tsa_enabled=True):
         golden_config_db.setdefault("BGP_DEVICE_GLOBAL", {}) \
                         .setdefault("STATE", {})["tsa_enabled"] = tsa_enabled_str
 
-    duthost.copy(content=json.dumps(golden_config_db, indent=4), dest=GOLDEN_CONFIG_DB_PATH)
+    tmp_file = tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False)
+    try:
+        json.dump(golden_config_db, tmp_file, indent=4)
+        tmp_file.flush()
+        tmp_file.close()
+        duthost.copy(src=tmp_file.name, dest=GOLDEN_CONFIG_DB_PATH)
+    finally:
+        os.unlink(tmp_file.name)
 
 
 @pytest.fixture(scope="module", autouse=True)
