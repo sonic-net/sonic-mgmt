@@ -931,9 +931,8 @@ def test_dt2_addcluster_workflow(duthosts, rand_one_dut_hostname, loganalyzer, r
         # the baseline -- while the port carries no lossless buffers at all.
         logger.info("Verifying auto-generated lossless BUFFER_PG entries")
 
-        # An absent cable length is a failure, not a skip. Only the explicit "0m"
-        # sentinel means "this port intentionally has no lossless PG" -- treating a
-        # missing entry the same way would skip exactly the port most likely to be broken.
+        # An absent cable length is a failure, not a skip. The explicit "0m"
+        # sentinel disables automatic PG generation; existing PGs are not checked.
         ports_without_cable_length = sorted(
             port for port in front_panel_ports
             if not get_config_db_field(duthost, "CABLE_LENGTH|AZURE", port))
@@ -954,8 +953,8 @@ def test_dt2_addcluster_workflow(duthosts, rand_one_dut_hostname, loganalyzer, r
                 # Legal, and deliberately not a failure -- but a T1-facing uplink with no
                 # lossless buffers is worth seeing in the log, since "0m by mistake" and
                 # "0m on purpose" look identical from here.
-                logger.warning("Port %s has cable length 0m, so it gets no lossless "
-                               "BUFFER_PG. Skipping its lossless buffer checks.", port)
+                logger.warning("Port %s has cable length 0m, disabling automatic PG "
+                               "generation. Skipping its lossless buffer checks.", port)
                 continue
             speed = get_config_db_field(duthost, "PORT|{}".format(port), 'speed')
             pytest_assert(

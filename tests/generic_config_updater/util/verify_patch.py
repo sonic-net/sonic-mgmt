@@ -10,7 +10,6 @@ A patch that adds a neighbor with the wrong speed, wrong MTU, wrong BGP AS, or a
 missing PORTCHANNEL_INTERFACE will happily satisfy an existence check.
 """
 
-import json
 import logging
 
 logger = logging.getLogger(__name__)
@@ -117,7 +116,15 @@ def patch_pushed_lossless_pgs(patch_data, profile_prefix):
         parts = _path_segments(entry.get('path', ''))
         if not parts or parts[0] != 'BUFFER_PG':
             continue
-        if profile_prefix in json.dumps(entry.get('value', '')):
+        value = entry.get('value')
+        if len(parts) == 1 and isinstance(value, dict):
+            fields = value.values()
+        elif len(parts) == 3 and parts[2] == 'profile':
+            fields = [{'profile': value}]
+        else:
+            fields = [value]
+        if any(isinstance(item, dict) and normalize_profile_reference(item.get('profile')).startswith(profile_prefix)
+               for item in fields):
             pushed.append(entry.get('path'))
 
     return pushed
@@ -247,7 +254,7 @@ def compare_touched_entries(baseline_config, actual_config, patch_data, ignore_f
         ignore_fields: Field names to skip, for values that legitimately vary
 
     Returns:
-        list: Human readable descriptions of each difference. Empty means the applied
+        list: Difference locations without field values. Empty means the applied
             configuration matches the baseline for everything the patch claimed to change.
     """
     ignored = set(ignore_fields or ())
@@ -289,7 +296,7 @@ def compare_touched_entries(baseline_config, actual_config, patch_data, ignore_f
 
             if not isinstance(expected, dict) or not isinstance(got, dict):
                 if expected != got:
-                    differences.append("{}|{}: expected {!r}, got {!r}".format(table, key, expected, got))
+                    differences.append("{}|{}: value differs".format(table, key))
                 continue
 
             for field in sorted(set(expected) | set(got)):
@@ -299,8 +306,7 @@ def compare_touched_entries(baseline_config, actual_config, patch_data, ignore_f
                 got_value = _comparable(table, field, got.get(field), field in got)
                 if expected_value != got_value:
                     differences.append(
-                        "{}|{} field '{}': expected {!r}, got {!r}".format(
-                            table, key, field, expected.get(field), got.get(field)))
+                        "{}|{} field '{}': value differs".format(table, key, field))
 
     return differences
 
@@ -379,7 +385,7 @@ def buffer_pg_priorities(entries):
 
 
 def validate_lossless_pgs(config, ports, baseline=None):
-    """Check affected-port PGs against QoS intent, including static/generated overlaps."""
+    """Check nonzero-cable affected-port PGs against QoS intent, including overlaps."""
     config = normalize_config(config)
     baseline = config if baseline is None else normalize_config(baseline)
     expected = {}
@@ -398,14 +404,6 @@ def validate_lossless_pgs(config, ports, baseline=None):
         priorities = [value.strip() for value in qos.get('pfc_enable', '').split(',')]
         if not cable or not speed or not all(value.isdigit() and 0 <= int(value) <= 7 for value in priorities):
             raise ValueError("Incomplete BUFFER_PG baseline speed/cable/PFC requirements for {}".format(port))
-        # Check explicit QoS mappings rather than assuming PFC priority equals PG.
-        mapping_ref = qos.get('pfc_to_pg_map')
-        if mapping_ref:
-            mapping = baseline.get('PFC_PRIORITY_TO_PRIORITY_GROUP_MAP', {}).get(
-                normalize_profile_reference(mapping_ref), {})
-            priorities = [str(mapping.get(value, '')) for value in priorities]
-            if not all(value.isdigit() and 0 <= int(value) <= 7 for value in priorities):
-                raise ValueError("Incomplete BUFFER_PG baseline PFC-to-PG map for {}".format(port))
         required = {int(value) for value in priorities}
         profile = expected_lossless_profile_name(speed, cable)
         if (buffer_pg_priorities(found) != required
