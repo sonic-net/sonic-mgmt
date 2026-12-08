@@ -42,7 +42,7 @@ def relay_helpers():
         "_validate_relay_types", "_dhcp_server_feature_enabled", "_relay_types_after_sonic_disable",
         "wait_dhcp_relay_ready", "sonic_dhcpv4_flag_config_and_unconfig", "preserve_dhcpv4_relay_config",
         "configured_dhcpv4_relay_type", "dhcpv4_relay_agent_installed",
-        "configure_isc_dhcpv4_relay", "enable_sonic_dhcpv4_relay_agent",
+        "configure_isc_dhcpv4_relay", "configure_sonic_dhcpv4_relay", "enable_sonic_dhcpv4_relay_agent",
         "sonic_dhcp_relay_config",
     }, namespace)
     return namespace
@@ -96,6 +96,29 @@ def test_isc_readiness_rejects_running_native_agent(relay_helpers):
 
     with pytest.raises(AssertionError):
         relay_helpers["wait_dhcp_relay_ready"](dut, ["isc"])
+
+
+def test_native_mode_does_not_write_the_transition_flag(relay_helpers):
+    dut = Mock()
+    dut.shell.return_value = {"stdout_lines": ["dhcp-relay:dhcp4relay RUNNING"], "rc": 0}
+
+    relay_helpers["configure_sonic_dhcpv4_relay"](dut)
+
+    dut.shell.assert_called_once_with("docker exec dhcp_relay supervisorctl status", module_ignore_errors=True)
+    relay_helpers["restart_dhcp_service"].assert_called_once_with(dut, ["sonic"])
+
+
+def test_switch_to_native_on_an_isc_default_image(relay_helpers):
+    dut = Mock()
+    dut.shell.return_value = {"stdout_lines": ["isc-dhcpv4-relay-Vlan1000 RUNNING"], "rc": 0}
+
+    relay_helpers["configure_sonic_dhcpv4_relay"](dut)
+
+    dut.shell.assert_has_calls([
+        call("docker exec dhcp_relay supervisorctl status", module_ignore_errors=True),
+        call('sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "True"'),
+    ])
+    relay_helpers["restart_dhcp_service"].assert_called_once_with(dut, ["sonic"])
 
 
 def test_ipv6_event_finds_vlan_without_isc():

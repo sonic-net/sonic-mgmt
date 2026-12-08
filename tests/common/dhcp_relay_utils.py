@@ -656,6 +656,14 @@ def dhcpv4_relay_agent_installed(duthost, relay_type):
     return status["rc"] == 0
 
 
+def configure_sonic_dhcpv4_relay(duthost):
+    """Use the transition flag only on images that still need it to select SONiC."""
+    if configured_dhcpv4_relay_type(duthost) == "sonic":
+        restart_dhcp_service(duthost, ["sonic"])
+    else:
+        sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
+
+
 def configure_isc_dhcpv4_relay(duthost):
     """Select ISC with the saved IPv4 helpers, including helpers migrated to DHCPV4_RELAY."""
     config = duthost.get_running_config_facts()
@@ -689,7 +697,7 @@ def enable_sonic_dhcpv4_relay_agent(rand_selected_dut, request):
 
     with preserve_dhcpv4_relay_config(duthost):
         if relay_type == "sonic":
-            sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
+            configure_sonic_dhcpv4_relay(duthost)
             sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data, True)
         else:
             configure_isc_dhcpv4_relay(duthost)

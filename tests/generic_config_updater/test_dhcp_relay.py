@@ -9,6 +9,7 @@ from tests.common.gu_utils import generate_tmpfile, delete_tmpfile
 from tests.common.gu_utils import format_json_patch_for_multiasic
 from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback
 from tests.common.dhcp_relay_utils import (
+    configure_sonic_dhcpv4_relay,
     dhcpv4_relay_agent_installed,
     preserve_dhcpv4_relay_config,
     sonic_dhcpv4_flag_config_and_unconfig,
@@ -126,7 +127,10 @@ def default_setup(duthost, vlan_intfs_list, relay_type):
 
     duthost.shell_cmds(cmds=cmds)
 
-    sonic_dhcpv4_flag_config_and_unconfig(duthost, relay_type == "sonic")
+    if relay_type == "sonic":
+        configure_sonic_dhcpv4_relay(duthost)
+    else:
+        sonic_dhcpv4_flag_config_and_unconfig(duthost, False)
 
     logger.info("default setup expected_content_dict {}".format(expected_content_dict))
     for vlanid in expected_content_dict:

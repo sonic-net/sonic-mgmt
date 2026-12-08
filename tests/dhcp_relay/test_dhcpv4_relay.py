@@ -14,6 +14,7 @@ from tests.common.dhcp_relay_utils import (
         configure_isc_dhcpv4_relay,
         dhcpv4_relay_agent_installed,
         preserve_dhcpv4_relay_config,
+        restart_dhcp_service,
         sonic_dhcpv4_flag_config_and_unconfig,
         sonic_dhcp_relay_config,
         sonic_dhcp_relay_unconfig
@@ -200,8 +201,8 @@ def test_dhcpv4_feature_flag_validation(duthosts, rand_one_dut_hostname, dut_dhc
 
     duthost = duthosts[rand_one_dut_hostname]
 
-    if not dhcpv4_relay_agent_installed(duthost, "isc"):
-        pytest.skip("ISC fallback is not installed on this image")
+    if not all(dhcpv4_relay_agent_installed(duthost, mode) for mode in ("isc", "sonic")):
+        pytest.skip("The transition flag test requires both DHCPv4 agents")
 
     with preserve_dhcpv4_relay_config(duthost):
         sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
@@ -225,7 +226,7 @@ def test_dhcpv4_relay_without_helpers(
         vlan = dhcp_relay['downlink_vlan_iface']['name']
         duthost.shell(f"config dhcpv4_relay del {vlan}")
     # Restart the native agent so the negative test starts with the updated ConfigDB.
-    sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
+    restart_dhcp_service(duthost, ["sonic"])
 
     try:
         for dhcp_relay in dut_dhcp_relay_data:
