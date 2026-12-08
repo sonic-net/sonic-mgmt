@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 import requests
 
@@ -152,6 +152,7 @@ class TestReportData:
     issue_url: str
     owner: str
     fields: Dict[str, object]
+    branch: str = "master"
 
 
 class ProjectV2Reporter:
@@ -167,14 +168,16 @@ class ProjectV2Reporter:
         if not self.project_id:
             raise ValueError("PROJECT_ID is required for Project V2 reporting")
 
-        self.existing_items: Dict[str, str] = {}
-        self.existing_field_values: Dict[str, Dict[str, object]] = {}
+        self.existing_items: Dict[Tuple[str, str], str] = {}
+        self.existing_field_values: Dict[Tuple[str, str], Dict[str, object]] = {}
         self.field_map: Dict[str, Dict[str, object]] = {}
         self.created_count = 0
         self.updated_count = 0
         self.skipped_count = 0
 
         self.field_map = self._fetch_project_fields()
+        if str((self._field("branch") or {}).get("dataType")) != "TEXT":
+            raise ValueError("Create a Text field named 'branch' in the project before enabling reporting")
         self.fetch_project_items()
 
     def graphql_request(self, query: str, variables: dict) -> dict:
@@ -231,7 +234,7 @@ class ProjectV2Reporter:
         return field_map
 
     def fetch_project_items(self) -> List[Dict[str, str]]:
-        """Fetch all project items and build in-memory cache keyed by test_id."""
+        """Fetch active managed items, migrating legacy rows to master."""
         query = """
         query($projectId: ID!, $cursor: String) {
           node(id: $projectId) {
@@ -239,6 +242,7 @@ class ProjectV2Reporter:
               items(first: 100, after: $cursor) {
                 nodes {
                   id
+                  isArchived
                   content {
                     ... on DraftIssue {
                       title
@@ -335,8 +339,8 @@ class ProjectV2Reporter:
 
         cursor = None
         records: List[Dict[str, str]] = []
-        existing_items: Dict[str, str] = {}
-        existing_field_values: Dict[str, Dict[str, object]] = {}
+        existing_items: Dict[Tuple[str, str], str] = {}
+        existing_field_values: Dict[Tuple[str, str], Dict[str, object]] = {}
 
         while True:
             data = self.graphql_request(query, {"projectId": self.project_id, "cursor": cursor})
@@ -348,25 +352,33 @@ class ProjectV2Reporter:
                     continue
 
                 item_id = (item.get("id") or "").strip()
-                if not item_id:
+                if not item_id or item.get("isArchived"):
                     continue
 
                 test_id = self._extract_test_id(item)
                 if not test_id:
                     continue
 
-                if test_id in existing_items:
+                field_values = self._extract_field_values(item)
+                branch = str(field_values.get("branch") or "").strip()
+                if not branch:
+                    branch = "master"
+                    self._update_text_field(item_id, "branch", branch)
+                    field_values["branch"] = branch
+                key = (branch, test_id)
+                if key in existing_items:
                     logger.warning(
-                        "Duplicate project item for test_id=%s (existing=%s new=%s); using first",
+                        "Duplicate project item for branch=%s test_id=%s (existing=%s new=%s); using first",
+                        branch,
                         test_id,
-                        existing_items[test_id],
+                        existing_items[key],
                         item_id,
                     )
                     continue
 
-                existing_items[test_id] = item_id
-                existing_field_values[test_id] = self._extract_field_values(item)
-                records.append({"item_id": item_id, "test_id": test_id})
+                existing_items[key] = item_id
+                existing_field_values[key] = field_values
+                records.append({"item_id": item_id, "test_id": test_id, "branch": branch})
 
             if not page_info.get("hasNextPage"):
                 break
@@ -428,14 +440,16 @@ class ProjectV2Reporter:
             return ", ".join(str(item) for item in value)
         return str(value)
 
-    def _cached_field_value(self, test_id: str, field_name: str) -> object:
-        return self.existing_field_values.get((test_id or "").strip(), {}).get(field_name.lower())
+    def _cached_field_value(self, test_id: str, field_name: str, branch: str = "master") -> object:
+        return self.existing_field_values.get((branch, test_id.strip()), {}).get(field_name.lower())
 
-    def _set_cached_field_value(self, test_id: str, field_name: str, value: object) -> None:
+    def _set_cached_field_value(
+        self, test_id: str, field_name: str, value: object, branch: str = "master"
+    ) -> None:
         normalized_test_id = (test_id or "").strip()
         if not normalized_test_id:
             return
-        self.existing_field_values.setdefault(normalized_test_id, {})[field_name.lower()] = value
+        self.existing_field_values.setdefault((branch, normalized_test_id), {})[field_name.lower()] = value
 
     def _apply_field_update_if_changed(
         self,
@@ -444,12 +458,13 @@ class ProjectV2Reporter:
         field_name: str,
         value: object,
         updater,
+        branch: str = "master",
     ) -> bool:
         desired = self._normalize_outgoing_value(field_name, value)
         if desired is _INVALID_FIELD_VALUE:
             return False
 
-        current = self._cached_field_value(test_id, field_name)
+        current = self._cached_field_value(test_id, field_name, branch)
 
         if desired is None:
             if current in (None, ""):
@@ -458,7 +473,7 @@ class ProjectV2Reporter:
             return False
 
         updater(item_id, field_name, value)
-        self._set_cached_field_value(test_id, field_name, desired)
+        self._set_cached_field_value(test_id, field_name, desired, branch)
         return True
 
     def _extract_test_id(self, item: Dict[str, object]) -> str:
@@ -477,8 +492,8 @@ class ProjectV2Reporter:
         # text field are managed; hand-created items are left untouched.
         return ""
 
-    def find_existing_item(self, test_id: str) -> Optional[str]:
-        return self.existing_items.get((test_id or "").strip())
+    def find_existing_item(self, test_id: str, branch: str = "master") -> Optional[str]:
+        return self.existing_items.get((branch, test_id.strip()))
 
     def _field(self, field_name: str) -> Optional[Dict[str, object]]:
         return self.field_map.get(field_name.lower())
@@ -506,9 +521,11 @@ class ProjectV2Reporter:
             logger.error("Failed to create project item for test_id=%s", test_data.test_id)
             return None
 
+        self._update_text_field(item_id, "branch", test_data.branch)
         self._update_text_field(item_id, "test_id", test_data.test_id)
-        self.existing_items[test_data.test_id] = item_id
-        self.existing_field_values.setdefault(test_data.test_id, {})["test_id"] = test_data.test_id
+        key = (test_data.branch, test_data.test_id)
+        self.existing_items[key] = item_id
+        self.existing_field_values[key] = {"test_id": test_data.test_id, "branch": test_data.branch}
         self.created_count += 1
         logger.info("Created project row for test_id=%s", test_data.test_id)
         return item_id
@@ -844,6 +861,7 @@ class ProjectV2Reporter:
             "expiry_date",
             test_data.expiry_date,
             lambda i, f, v: self._update_date_field(i, f, str(v or "")),
+            branch=test_data.branch,
         ):
             changed += 1
         if self._apply_field_update_if_changed(
@@ -852,6 +870,7 @@ class ProjectV2Reporter:
             "current_status",
             test_data.current_status,
             lambda i, _f, v: self._update_current_status_field(i, str(v)),
+            branch=test_data.branch,
         ):
             changed += 1
         if self._apply_field_update_if_changed(
@@ -860,6 +879,7 @@ class ProjectV2Reporter:
             "issue_url",
             test_data.issue_url,
             lambda i, f, v: self._update_text_field(i, f, str(v or "")),
+            branch=test_data.branch,
         ):
             changed += 1
         if self._apply_field_update_if_changed(
@@ -868,6 +888,7 @@ class ProjectV2Reporter:
             "owner",
             test_data.owner,
             lambda i, f, v: self._update_text_field(i, f, str(v or "")),
+            branch=test_data.branch,
         ):
             changed += 1
         if self._apply_field_update_if_changed(
@@ -876,6 +897,7 @@ class ProjectV2Reporter:
             "test_id",
             test_data.test_id,
             lambda i, f, v: self._update_text_field(i, f, str(v or "")),
+            branch=test_data.branch,
         ):
             changed += 1
         for field_name, field_value in test_data.fields.items():
@@ -885,6 +907,7 @@ class ProjectV2Reporter:
                 field_name,
                 field_value,
                 lambda i, f, v: self._update_generic_field(i, f, v),
+                branch=test_data.branch,
             ):
                 changed += 1
 
@@ -902,18 +925,38 @@ class ProjectV2Reporter:
             logger.info("Skipping project upsert for row with missing test_id")
             return
 
-        item_id = self.find_existing_item(test_data.test_id)
+        item_id = self.find_existing_item(test_data.test_id, test_data.branch)
         if item_id:
             self.update_project_item(item_id, test_data)
             return
 
         item_id = self.create_project_item(test_data)
         if item_id is None and not self.dry_run:
-            self.skipped_count += 1
-            return
+            raise RuntimeError(f"Failed to create report row for {test_data.branch}: {test_data.test_id}")
 
         if item_id:
             self.update_project_item(item_id, test_data)
+
+    def archive_stale_items(self, branch: str, active_test_ids: Set[str]) -> None:
+        """Archive absent exclusions only for a branch whose complete scan succeeded."""
+        mutation = """
+        mutation($projectId: ID!, $itemId: ID!) {
+          archiveProjectV2Item(input: {projectId: $projectId, itemId: $itemId}) {
+            item { id }
+          }
+        }
+        """
+        for key, item_id in list(self.existing_items.items()):
+            item_branch, test_id = key
+            if item_branch != branch or test_id in active_test_ids:
+                continue
+            if self.dry_run:
+                logger.info("[DRY-RUN] archive branch=%s test_id=%s item=%s", branch, test_id, item_id)
+                continue
+            self.graphql_request(mutation, {"projectId": self.project_id, "itemId": item_id})
+            del self.existing_items[key]
+            self.existing_field_values.pop(key, None)
+            logger.info("Archived branch=%s test_id=%s item=%s", branch, test_id, item_id)
 
     def summary(self) -> Dict[str, int]:
         return {
