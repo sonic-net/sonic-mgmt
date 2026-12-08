@@ -17,11 +17,12 @@ usual inventory, server and PTF resources. Neighbor VMs are not required.
 ./testbed-cli.sh remove-topo <testbed> <vault-password-file>
 ```
 
-`add-topo` reads DUT/fanout capabilities, saves the paired DUT/fanout layout and
-peer baseline to `/host/port_config_generic.json` on the DUT, and prepares the
-standard PTF container and its sparse VLAN interfaces. It does not apply the
-DUT or leaf-fanout CONFIG_DB. The existing root-fanout connection step remains
-unchanged.
+`add-topo` reads local SONiC fanout `platform.json`/`hwsku.json` metadata on
+the controller together with the DUT capabilities, saves the paired DUT/fanout
+layout to `/host/port_config_generic.json` on the DUT, and prepares the
+standard PTF container and its sparse VLAN interfaces without SSHing to fanouts
+or modifying DUT/fanout `CONFIG_DB`. The existing root-fanout connection step
+remains unchanged.
 
 `deploy-mg` loads the layout saved by `add-topo` across `add-topo` +
 `deploy-mg`, `upgrade_image` + `deploy-mg`, and `restart-ptf` + `deploy-mg`
@@ -79,12 +80,13 @@ would replace the selected cable lengths.
 `pytest` derives runtime `tbinfo` (`dut_type`, `host_interfaces`, `VLAN`, and
 `ptf_map`) directly from the DUT's running `CONFIG_DB`; no static or generated
 topology YAML is required. `/host/port_config_generic.json` retains the planned
-layout and peer baseline across image upgrades for `deploy-mg` reuse and
-ordinary topology restoration. `remove-topo` discovers the actual sparse VLAN
-interfaces in the PTF container and removes PTF resources without changing DUT
-or fanout configuration. Redeploy the original testbed to restore the saved
-peer baseline and clear the saved layout marker after saving. Use ordinary
-backups for preexisting custom configuration.
+layout across image upgrades for `deploy-mg` reuse and acts as the restoration
+marker when switching back to an ordinary topology. `remove-topo` discovers the
+actual sparse VLAN interfaces in the PTF container and removes PTF resources
+without changing DUT or fanout configuration. Redeploying an ordinary topology
+recomputes expected fanout cages directly from the static CSV connection graph,
+reloads any mismatched SONiC fanout, and removes the marker after saving. Use
+ordinary backups for preexisting custom configuration.
 
 The standard health checker is unchanged. Check startup, actual link rates,
 PG/PFC/ASIC bindings and PTF reachability separately. Configured mode/cable

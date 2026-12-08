@@ -209,7 +209,7 @@ def _pair_fanout_choice(choice, wiring, connections, fanouts):
                 peer_rows[peer_port]["fec"] = current["fec"]
         return {
             "name": peer_name, "cage": peer_cage, "mode": candidate["mode"],
-            "ports": peer_rows, "baseline": copy.deepcopy(baseline), "device_conn": links,
+            "ports": peer_rows, "device_conn": links,
         }
     return None
 
@@ -223,7 +223,7 @@ def _fanout_baseline_ports(fanout, baseline, manage_adv_speeds=False):
                 for key in ("mtu", "tpid", "fec", "autoneg", "adv_speeds", "link_training", "pfc_asym", "admin_status"):
                     if key in defaults:
                         row[key] = copy.deepcopy(defaults[key])
-        link = fanout["connections"][name]
+        link = fanout["connections"].get(name, {})
         if link.get("autoneg"):
             row["autoneg"] = link["autoneg"]
         if link.get("linktraining"):
@@ -238,20 +238,37 @@ def _fanout_baseline_ports(fanout, baseline, manage_adv_speeds=False):
     return ports
 
 
-def _fanout_baseline_neighbors(fanout, ports, dut_name):
-    source = fanout.get("baseline_device_neighbors", fanout.get("device_neighbors", {}))
-    if not isinstance(source, dict):
-        raise ValueError("Invalid native fanout neighbor metadata")
-    result = {}
-    for name, row in source.items():
-        if name not in ports:
+def build_csv_fanout_layout(peer_name, hwsku, dut_name, cages, base_ports, connections, port_vlans):
+    """Build expected native fanout layout directly from static CSV wiring."""
+    dut_links = {port: link for port, link in connections.items() if link.get("peerdevice") == dut_name}
+    if not dut_links:
+        raise ValueError("No physical fanout connections found for " + dut_name)
+    data_cages = _data_cages(cages)
+    cage_modes, out_ports, out_vlans, port_peers = {}, {}, {}, {}
+    covered = set()
+    for cage, candidates in cages.items():
+        cage_ports = set().union(*(set(choice["ports"]) for choice in candidates))
+        if not (cage_ports & set(dut_links)):
             continue
-        link = fanout["connections"].get(name, {})
-        if (not isinstance(row, dict) or row.get("name") != dut_name
-                or row.get("port") != link.get("peerport") or link.get("peerdevice") != dut_name):
-            raise ValueError("Configured fanout neighbor differs from owned physical wiring: " + name)
-        result[name] = copy.deepcopy(row)
-    return result
+        baseline = _baseline_fanout_choice(peer_name, cage, candidates, dut_links, base_ports)
+        if any(link.get("peerdevice") != dut_name for name, link in connections.items() if name in cage_ports):
+            raise ValueError("Fanout cage {}:{} contains shared or unrelated connections".format(peer_name, cage))
+        cage_modes[cage] = baseline["mode"]
+        out_ports.update(_fanout_baseline_ports(
+            {"base_ports": base_ports, "connections": dut_links, "port_vlans": port_vlans},
+            baseline, cage in data_cages))
+        for port in baseline["ports"]:
+            out_vlans[port] = copy.deepcopy(port_vlans.get(port, {}))
+            if port in dut_links and dut_links[port].get("peerport"):
+                port_peers[port] = dut_links[port]["peerport"]
+        covered.update(cage_ports & set(dut_links))
+    if covered != set(dut_links):
+        raise ValueError("Cannot resolve fanout cage for {}:{}".format(
+            peer_name, sorted(set(dut_links) - covered)))
+    return {
+        "hwsku": hwsku, "dut_name": dut_name, "cages": cage_modes,
+        "ports": out_ports, "port_vlans": out_vlans, "port_peers": port_peers, "restore": True,
+    }
 
 
 def remap_cable_lengths(current, expected, cables):
@@ -272,41 +289,6 @@ def remap_cable_lengths(current, expected, cables):
         if mapped:
             result[group] = mapped
     return result
-
-
-def preserve_fanout_baseline(peers, previous):
-    """Retain the original native baseline within the validated graph scope."""
-    if not previous:
-        return peers
-    if set(previous) != set(peers):
-        raise ValueError("Previous Generic fanouts no longer match the current connection graph")
-    for name, peer in peers.items():
-        baseline = peer.get("baseline", peer)
-        old = previous[name].get("baseline", {})
-        if (previous[name].get("hwsku") != peer["hwsku"] or old.get("cages") != baseline["cages"]
-                or _port_signature(old.get("ports", {})) != _port_signature(baseline["ports"])):
-            raise ValueError("Previous Generic fanout baseline no longer matches native wiring for " + name)
-        for port, row in baseline["ports"].items():
-            for key in ("mtu", "tpid", "fec", "autoneg", "adv_speeds", "link_training", "pfc_asym", "admin_status"):
-                if key in old["ports"][port]:
-                    if key in ("autoneg", "link_training") and key in row:
-                        continue
-                    row[key] = copy.deepcopy(old["ports"][port][key])
-        if "cable_lengths" in old:
-            baseline["cable_lengths"] = copy.deepcopy(old["cable_lengths"])
-    return peers
-
-
-def _add_fanout_baseline(target, fanout, peer_cage, baseline, is_data, dut_name):
-    target["cages"][peer_cage] = baseline["mode"]
-    target["ports"].update(_fanout_baseline_ports(fanout, baseline, is_data))
-    target["port_vlans"].update({
-        port: copy.deepcopy(fanout.get("port_vlans", {}).get(port, {}))
-        for port in baseline["ports"]
-    })
-    neighbors = _fanout_baseline_neighbors(fanout, baseline["ports"], dut_name)
-    target["device_neighbors"].update(neighbors)
-    return neighbors
 
 
 def select_modes(cages, cables, connections, base_ports, vlans, min_subports=0, max_nodes=100000,
@@ -494,41 +476,29 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
         peers = {}
         for choice in selected.values():
             pair = choice["fanout"]
-            peer_hwsku = fanouts[pair["name"]]["hwsku"]
+            fanout = fanouts[pair["name"]]
+            allowed_vlans = sorted({
+                key.split("|")[0] for key in fanout_vlan_members({"port_vlans": fanout.get("port_vlans", {})})
+            })
             peer = peers.setdefault(pair["name"], {
-                "hwsku": peer_hwsku, "dut_name": dut_name,
-                "cages": {}, "ports": {}, "port_vlans": {}, "device_neighbors": {},
-                "baseline": {
-                    "hwsku": peer_hwsku, "dut_name": dut_name,
-                    "cages": {}, "ports": {}, "port_vlans": {}, "device_neighbors": {},
-                },
+                "hwsku": fanout["hwsku"], "dut_name": dut_name,
+                "cages": {}, "ports": {}, "port_vlans": {}, "port_peers": {},
+                "allowed_vlans": allowed_vlans,
             })
             if pair["cage"] in peer["cages"]:
                 raise ValueError("Multiple DUT cages share fanout cage " + pair["cage"])
             peer["cages"][pair["cage"]] = pair["mode"]
             peer["ports"].update(pair["ports"])
-            neighbors = _add_fanout_baseline(
-                peer["baseline"], fanouts[pair["name"]], pair["cage"],
-                pair["baseline"], not choice.get("retained"), dut_name)
-            if neighbors:
-                samples = [{key: value for key, value in row.items() if key not in ("name", "port")}
-                           for row in neighbors.values()]
-                if any(sample != samples[0] for sample in samples[1:]):
-                    raise ValueError("Cannot safely expand nonuniform native fanout neighbor metadata")
-                for name, link in pair["device_conn"].items():
-                    peer["device_neighbors"][link["peerport"]] = dict(samples[0], name=dut_name, port=name)
             for name, link in pair["device_conn"].items():
+                peer["port_peers"][link["peerport"]] = name
                 index = port_names.index(name)
                 peer["port_vlans"][link["peerport"]] = {
                     "mode": "Access", "vlanids": str(port_vlans[index]) if index in port_vlans else "",
                 }
         for name, peer in peers.items():
-            if "cable_lengths" not in fanouts[name]:
-                continue
-            current = fanouts[name].get("current_ports", fanouts[name]["base_ports"])
-            cables = fanouts[name]["cable_lengths"]
-            peer["cable_lengths"] = remap_cable_lengths(current, peer["ports"], cables)
-            peer["baseline"]["cable_lengths"] = remap_cable_lengths(current, peer["baseline"]["ports"], cables)
+            if "cable_lengths" in fanouts[name]:
+                current = fanouts[name].get("current_ports", fanouts[name]["base_ports"])
+                peer["cable_lengths"] = remap_cable_lengths(current, peer["ports"], fanouts[name]["cable_lengths"])
         result.update(dut_name=dut_name, device_conn=effective_connections, fanout_config=peers)
     return result
 
@@ -608,18 +578,35 @@ def generate_fanout_config(config, layout, cages):
                     for f in ("port", "ports", "members", "ifname", "interface") if f in row):
                 raise ValueError("Unsupported native fanout port dependency in " + table)
     desired_members = fanout_vlan_members(layout)
-    allowed = fanout_vlan_members(layout.get("baseline", layout))
-    if ({key.split("|")[0] for key in desired_members} - {key.split("|")[0] for key in allowed}
+    allowed_vlans = (
+        set(layout["allowed_vlans"]) if "allowed_vlans" in layout
+        else {key.split("|")[0] for key in desired_members}
+    )
+    if ({key.split("|")[0] for key in desired_members} - allowed_vlans
             or any(key.split("|")[0] not in config.get("VLAN", {}) for key in desired_members)):
         raise ValueError("Generated fanout VLANs are absent from the original wiring")
-    desired_neighbors = layout.get("device_neighbors", {})
     for name, row in config.get("DEVICE_NEIGHBOR", {}).items():
-        if name in owned and row.get("name") != layout.get("dut_name"):
+        if name in owned and (not isinstance(row, dict) or row.get("name") != layout.get("dut_name")):
             raise ValueError("Fanout neighbor for owned port belongs to another device: " + name)
-    if (set(desired_neighbors) - owned
-            or any(row.get("name") != layout.get("dut_name") or not row.get("port")
-                   for row in desired_neighbors.values())):
-        raise ValueError("Fanout neighbor belongs to an unrelated DUT")
+    if "device_neighbors" in layout:
+        desired_neighbors = layout["device_neighbors"]
+        if (set(desired_neighbors) - owned
+                or any(row.get("name") != layout.get("dut_name") or not row.get("port")
+                       for row in desired_neighbors.values())):
+            raise ValueError("Fanout neighbor belongs to an unrelated DUT")
+    else:
+        owned_neighbors = [row for name, row in config.get("DEVICE_NEIGHBOR", {}).items() if name in owned]
+        if owned_neighbors and layout.get("port_peers"):
+            samples = [{key: value for key, value in row.items() if key not in ("name", "port")}
+                       for row in owned_neighbors]
+            if any(sample != samples[0] for sample in samples[1:]):
+                raise ValueError("Cannot safely expand nonuniform native fanout neighbor metadata")
+            desired_neighbors = {
+                peer_port: dict(samples[0], name=layout["dut_name"], port=dut_port)
+                for peer_port, dut_port in layout["port_peers"].items()
+            }
+        else:
+            desired_neighbors = {}
 
     generated = copy.deepcopy(config)
     for cage, mode in layout["cages"].items():
@@ -661,7 +648,19 @@ def generate_fanout_config(config, layout, cages):
             del generated["PORT"][name]
         for name, row in selected.items():
             previous = current.get(name, {})
-            target = copy.deepcopy(previous) if _matches_ports({"ports": {name: row}}, current) else {}
+            same_port = _matches_ports({"ports": {name: row}}, current)
+            target = copy.deepcopy(previous) if same_port else {}
+            if layout.get("restore") and row.get("autoneg") != "on" and "adv_speeds" not in row:
+                target.pop("adv_speeds", None)
+            references = [value for value in current.values() if _lanes(value) & _lanes(row)]
+            for key in ("mtu", "tpid", "pfc_asym"):
+                if key in row:
+                    continue
+                values = {str(value[key]) for value in references if key in value}
+                if len(values) > 1:
+                    raise ValueError("Nonuniform native fanout {} in {}".format(key, cage))
+                if values:
+                    target[key] = copy.deepcopy(next(value[key] for value in references if key in value))
             for field, value in row.items():
                 target[field] = copy.deepcopy(
                     previous[field] if field in previous
@@ -702,8 +701,15 @@ def fanout_running_matches(running, desired, layout, cages):
         return False
     for name, row in layout["ports"].items():
         current = running_ports[name]
+        expected_port = desired["PORT"][name]
+        if layout.get("restore") and "adv_speeds" not in expected_port and "adv_speeds" in current:
+            return False
         if any(field not in current or port_field_value(field, current[field]) != port_field_value(field, value)
                for field, value in row.items()):
+            return False
+        if any(field not in current
+               or port_field_value(field, current[field]) != port_field_value(field, expected_port[field])
+               for field in ("mtu", "tpid", "pfc_asym", "fec", "adv_speeds") if field in expected_port):
             return False
     for table in ("VLAN_MEMBER", "DEVICE_NEIGHBOR"):
         port_key = (lambda k: k.split("|")[-1]) if table == "VLAN_MEMBER" else (lambda k: k)

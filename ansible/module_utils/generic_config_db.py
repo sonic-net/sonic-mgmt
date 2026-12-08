@@ -27,16 +27,13 @@ def generic_port_config_state(hwsku, dut_name=None):
     config = layout.get("config") if isinstance(layout, dict) else None
     ports = config.get("PORT") if isinstance(config, dict) else None
     if (not isinstance(ports, dict) or not ports or layout.get("profile") != "generic"
-            or layout.get("hwsku") != hwsku
             or dut_name is not None and layout.get("dut_name") != dut_name):
         raise ValueError("Invalid Generic port configuration metadata")
     if any(not isinstance(row, dict) or not row.get("lanes") or not str(row.get("speed", "")).isdigit()
            for row in ports.values()):
         raise ValueError("Invalid Generic PORT expectations")
-    for peer in (layout.get("fanout_config") or {}).values():
-        if isinstance(peer, dict) and isinstance(peer.get("baseline"), dict):
-            peer["baseline"].setdefault("hwsku", peer.get("hwsku"))
-            peer["baseline"].setdefault("dut_name", peer.get("dut_name") or layout.get("dut_name"))
+    if hwsku and layout.get("hwsku") != hwsku:
+        return {"config": None, "needs_restore": True}
     return {"config": layout, "needs_restore": True}
 
 

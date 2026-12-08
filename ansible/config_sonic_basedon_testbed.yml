@@ -302,11 +302,6 @@
       - card_type | default('fixed') != 'supervisor'
 
   - name: Synchronize Generic or previously Generic fanouts in standard deploy-mg
-    vars:
-      fanout_targets: >-
-        {{ ((generic_layout | default({})).get('fanout_config') if topo == 'generic'
-            else ((generic_port_config_state | default({})).get('config') or {}).get('fanout_config'))
-           | default({}, true) }}
     block:
       - name: Require a matching saved Generic layout from add-topo
         vars:
@@ -325,7 +320,29 @@
       - name: Use the saved Generic layout
         set_fact:
           generic_layout: "{{ generic_port_config_state.config }}"
+          fanout_targets: "{{ generic_port_config_state.config.fanout_config }}"
         when: topo == 'generic'
+
+      - name: Read static physical wiring for ordinary fanout restoration
+        conn_graph_facts:
+          anchor: ["{{ inventory_hostname }}"]
+          group: "{{ conn_graph_group | default(omit) }}"
+        delegate_to: localhost
+        register: restore_layout_graph
+        when: topo != 'generic'
+
+      - name: Build CSV fanout restoration targets
+        port_alias:
+          hwsku: "{{ hwsku }}"
+          collect_local_fanouts: true
+          restore_only: true
+          dut_name: "{{ inventory_hostname }}"
+          device_conn: "{{ restore_layout_graph.ansible_facts.device_conn }}"
+          device_info: "{{ restore_layout_graph.ansible_facts.device_info }}"
+          device_port_vlans: "{{ restore_layout_graph.ansible_facts.device_port_vlans }}"
+          inventory_hosts: "{{ groups['all'] }}"
+        delegate_to: localhost
+        when: topo != 'generic'
 
       - name: Select existing native SONiC fanout credentials
         vars:
@@ -339,21 +356,22 @@
                 else login.fanout_sonic_password) }}
         delegate_to: "{{ (item | default({})).get('key', inventory_hostname) }}"
         delegate_facts: true
-        loop: "{{ fanout_targets | dict2items }}"
+        loop: "{{ (fanout_targets | default({})) | dict2items }}"
         loop_control:
           label: "{{ (item | default({})).get('key', '') }}"
         no_log: true
 
       - name: Apply native fanout startup configuration for paired cages
         port_alias:
-          hwsku: "{{ (item.value if topo == 'generic' else item.value.baseline).hwsku }}"
-          fanout_layout: "{{ item.value if topo == 'generic' else item.value.baseline }}"
+          hwsku: "{{ item.value.hwsku }}"
+          hostname: "{{ item.key }}"
+          fanout_layout: "{{ item.value }}"
         delegate_to: "{{ (item | default({})).get('key', inventory_hostname) }}"
         become: true
         throttle: 1
         vars:
           ansible_python_interpreter: "{{ hostvars[item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
-        loop: "{{ fanout_targets | dict2items }}"
+        loop: "{{ (fanout_targets | default({})) | dict2items }}"
         loop_control:
           label: "{{ (item | default({})).get('key', '') }}"
         register: fanout_startup_updates
