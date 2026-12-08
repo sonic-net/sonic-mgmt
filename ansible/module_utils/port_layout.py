@@ -596,6 +596,17 @@ def generate_fanout_config(config, layout, cages):
         "PORT_QOS_MAP", "BUFFER_PG", "BUFFER_QUEUE", "BUFFER_PORT_INGRESS_PROFILE_LIST",
         "BUFFER_PORT_EGRESS_PROFILE_LIST", "QUEUE", "PFC_WD",
     )
+    managed = set(bindings) | {"PORT", "BREAKOUT_CFG", "VLAN_MEMBER", "DEVICE_NEIGHBOR", "CABLE_LENGTH"}
+    for table, rows in config.items():
+        if table in managed or not isinstance(rows, dict):
+            continue
+        if any(set(key.replace("|", ",").split(",")) & owned for key in rows):
+            raise ValueError("Unsupported native fanout port dependency in " + table)
+        for row in rows.values():
+            if isinstance(row, dict) and any(
+                    set(row[f] if isinstance(row[f], list) else str(row[f]).split(",")) & owned
+                    for f in ("port", "ports", "members", "ifname", "interface") if f in row):
+                raise ValueError("Unsupported native fanout port dependency in " + table)
     desired_members = fanout_vlan_members(layout)
     allowed = fanout_vlan_members(layout.get("baseline", layout))
     if ({key.split("|")[0] for key in desired_members} - {key.split("|")[0] for key in allowed}
@@ -702,5 +713,16 @@ def fanout_running_matches(running, desired, layout, cages):
     for group, rows in desired.get("CABLE_LENGTH", {}).items():
         if ({k: v for k, v in running.get("CABLE_LENGTH", {}).get(group, {}).items() if k in owned}
                 != {k: v for k, v in rows.items() if k in owned}):
+            return False
+    bindings = (
+        "PORT_QOS_MAP", "BUFFER_PG", "BUFFER_QUEUE", "BUFFER_PORT_INGRESS_PROFILE_LIST",
+        "BUFFER_PORT_EGRESS_PROFILE_LIST", "QUEUE", "PFC_WD",
+    )
+    for table in bindings:
+        cur_rows = {(p, k.partition("|")[2]): v for k, v in running.get(table, {}).items()
+                    for p in k.split("|", 1)[0].split(",") if p in owned}
+        exp_rows = {(p, k.partition("|")[2]): v for k, v in desired.get(table, {}).items()
+                    for p in k.split("|", 1)[0].split(",") if p in owned}
+        if cur_rows != exp_rows:
             return False
     return True

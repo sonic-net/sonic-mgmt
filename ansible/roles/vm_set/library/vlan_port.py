@@ -3,6 +3,7 @@
 import subprocess
 import logging
 import os
+import re
 import shlex
 import traceback
 
@@ -111,6 +112,10 @@ class VlanPort(object):
         existing = self.get_vlan_interfaces(self.external_port, pid)
         reused = set()
         for name, vid in existing.items():
+            if not re.fullmatch(r"eth(0|[1-9][0-9]*)", name):
+                if vid in desired.values():
+                    raise ValueError("Generic PTF VLAN %d is already bound to %s" % (vid, name))
+                continue
             vlan_port = "%s.%d" % (self.external_port, vid)
             if desired.get(name) == vid and not VlanPort.iface_exists(vlan_port):
                 reused.add(vid)

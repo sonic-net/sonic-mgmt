@@ -15,6 +15,11 @@ import copy
 import tempfile
 
 try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
     from sonic_py_common import multi_asic
 except ImportError:
     print("Failed to import multi_asic")
@@ -423,22 +428,29 @@ def main():
             return
         if m_args.get('fanout_layout') is not None:
             path = "/etc/sonic/config_db.json"
-            with open(path) as source:
-                startup = json.load(source)
             inputs = SonicPortAliasMap(m_args['hwsku']).get_config_inputs(None)
-            desired = generate_fanout_config(startup, m_args['fanout_layout'], inputs["cages"])
-            rc, out, err = module.run_command(["sonic-cfggen", "-d", "--print-data"])
-            if rc != 0:
-                module.fail_json(msg="Failed to read native fanout CONFIG_DB: " + err)
-            running = json.loads(out)
-            startup_changed = desired != startup
-            reload_needed = not fanout_running_matches(running, desired, m_args['fanout_layout'], inputs["cages"])
-            if startup_changed and not module.check_mode:
-                with tempfile.NamedTemporaryFile(mode="w", dir=module.tmpdir, delete=False) as target:
-                    json.dump(desired, target, indent=4)
-                    target.write("\n")
-                os.chmod(target.name, 0o600)
-                module.atomic_move(target.name, path)
+            lock_file = open("/var/lock/generic_fanout_config.lock", "w") if fcntl and not module.check_mode else None
+            try:
+                if lock_file is not None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                with open(path) as source:
+                    startup = json.load(source)
+                desired = generate_fanout_config(startup, m_args['fanout_layout'], inputs["cages"])
+                rc, out, err = module.run_command(["sonic-cfggen", "-d", "--print-data"])
+                if rc != 0:
+                    module.fail_json(msg="Failed to read native fanout CONFIG_DB: " + err)
+                running = json.loads(out)
+                startup_changed = desired != startup
+                reload_needed = not fanout_running_matches(running, desired, m_args['fanout_layout'], inputs["cages"])
+                if startup_changed and not module.check_mode:
+                    with tempfile.NamedTemporaryFile(mode="w", dir=module.tmpdir, delete=False) as target:
+                        json.dump(desired, target, indent=4)
+                        target.write("\n")
+                    os.chmod(target.name, 0o600)
+                    module.atomic_move(target.name, path)
+            finally:
+                if lock_file is not None:
+                    lock_file.close()
             module.exit_json(changed=startup_changed or reload_needed, reload_needed=reload_needed)
             return
         if m_args['generate_config'] or m_args.get('collect_config'):
