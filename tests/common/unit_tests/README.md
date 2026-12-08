@@ -67,6 +67,20 @@ python3 -m pytest --noconftest --confcutdir=tests/common/unit_tests \
   tests/common/unit_tests/unit_test_bmcctld_startup.py -q
 ```
 
+### Paired-host PDU graph lookup regression
+
+`fixtures/unit_test_pdu_graph.py` checks that on-demand chassis PDU discovery
+does not build unrelated HWSKU-dependent VLAN-to-port-index maps. It retains
+strict default graph validation, missing-device errors, complete-power checks,
+controller caching, and teardown. These offline tests require `six`, `PyYAML`,
+and `natsort` in addition to pytest; they do not power-cycle hardware.
+
+```bash
+python3 -m pytest --noconftest --confcutdir=tests/common/unit_tests \
+  tests/common/unit_tests/fixtures/unit_test_pdu_graph.py \
+  -o log_format='%(levelname)s %(message)s' -q
+```
+
 ## PTF daily TACACS provisioning regression
 
 `helpers/unit_test_ptf_tacacs_provisioning.py` loads the topology task YAML and
