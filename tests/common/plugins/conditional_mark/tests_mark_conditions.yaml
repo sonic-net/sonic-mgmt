@@ -3991,18 +3991,27 @@ mvrf/test_mgmtvrf.py:
       - "asic_type in ['vs', 'mellanox', 'nvidia', 'broadcom']"
       - "topo_type in ['m0', 'mx', 'm1']"
       - "platform in ['x86_64-nokia_ixr7250e_36x400g-r0']"
-      - "https://github.com/sonic-net/sonic-mgmt/issues/3589"
+      - "not (asic_type == 'vpp' and topo_name in ['t0', 't1-lag']) and https://github.com/sonic-net/sonic-mgmt/issues/3589"
 
 mvrf/test_mgmtvrf.py::TestReboot::test_fastboot:
   skip:
-    reason: "Dualtor topology doesn't support advanced-reboot"
+    reason: >-
+      Dualtor topology doesn't support advanced-reboot.
+      Management VRF recovery after fast reboot is unverified on SONiC-VPP.
+      Related SONiC-VPP warm reboot tracking issue: https://github.com/sonic-net/sonic-platform-vpp/issues/354
+    conditions_logical_operator: or
     conditions:
+      - "asic_type == 'vpp' and topo_name in ['t0', 't1-lag']"
       - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
 
 mvrf/test_mgmtvrf.py::TestReboot::test_warmboot:
   skip:
-    reason: "Dualtor topology doesn't support advanced-reboot"
+    reason: >-
+      Dualtor topology doesn't support advanced-reboot.
+      SONiC-VPP system warm reboot is unsupported. See https://github.com/sonic-net/sonic-platform-vpp/issues/354
+    conditions_logical_operator: or
     conditions:
+      - "asic_type == 'vpp' and topo_name in ['t0', 't1-lag']"
       - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
 
 #######################################
