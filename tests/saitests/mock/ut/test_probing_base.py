@@ -94,7 +94,6 @@ class ConcreteProbingBase(ProbingBase):
 class TestProbingBaseEnvironmentDetection:
     """Test environment detection logic"""
 
-    @pytest.mark.order(910)
     def test_determine_env_explicit_sim(self):
         """Test explicit 'sim' environment from testParams"""
         print("\n=== Testing Environment Detection - Explicit Sim ===")
@@ -108,7 +107,6 @@ class TestProbingBaseEnvironmentDetection:
         assert result == 'sim', "Should return 'sim' when explicitly set"
         print("[OK] Environment correctly detected as 'sim'")
 
-    @pytest.mark.order(911)
     def test_determine_env_explicit_physical(self):
         """Test explicit 'physical' environment from testParams"""
         pb = TestProbingBaseInstance()
@@ -118,7 +116,6 @@ class TestProbingBaseEnvironmentDetection:
 
         assert result == 'physical', "Should return 'physical' when explicitly set"
 
-    @pytest.mark.order(912)
     def test_determine_env_default_physical(self):
         """Test default environment is 'physical'"""
         pb = TestProbingBaseInstance()
@@ -128,7 +125,6 @@ class TestProbingBaseEnvironmentDetection:
 
         assert result == 'physical', "Should default to 'physical'"
 
-    @pytest.mark.order(913)
     def test_determine_env_no_test_params(self):
         """Test environment when test_params not set"""
         pb = TestProbingBaseInstance()
@@ -141,7 +137,6 @@ class TestProbingBaseEnvironmentDetection:
 class TestProbingBasePoolSize:
     """Test pool size calculation logic"""
 
-    @pytest.mark.order(914)
     def test_get_pool_size_from_env(self):
         """Test pool size from environment variable"""
         print("\n=== Testing Pool Size - From Environment Variable ===")
@@ -155,7 +150,6 @@ class TestProbingBasePoolSize:
         assert result == 12345, "Should return value from ipoolsz env var"
         print("[OK] Pool size correctly read from environment variable")
 
-    @pytest.mark.order(915)
     def test_get_pool_size_from_attribute(self):
         """Test pool size calculated from attributes"""
         pb = ProbingBase()
@@ -167,7 +161,6 @@ class TestProbingBasePoolSize:
 
         assert result == 50, "Should calculate pool_size / cell_size = 10000 / 200 = 50"
 
-    @pytest.mark.order(916)
     def test_get_pool_size_env_overrides_attribute(self):
         """Test environment variable takes priority"""
         pb = ProbingBase()
@@ -183,7 +176,6 @@ class TestProbingBasePoolSize:
 class TestProbingBaseParameterParsing:
     """Test parameter parsing logic"""
 
-    @pytest.mark.order(917)
     def test_parse_param_converts_digit_strings(self):
         """Test conversion of numeric strings to integers"""
         pb = ProbingBase()
@@ -202,7 +194,6 @@ class TestProbingBaseParameterParsing:
         assert pb.asic_type == 'mellanox', "Should set asic_type from sonic_asic_type"
         assert pb.counter_margin == 0, "Should initialize counter_margin to 0"
 
-    @pytest.mark.order(918)
     def test_parse_param_preserves_non_digit_strings(self):
         """Test non-numeric strings are preserved"""
         pb = ProbingBase()
@@ -223,7 +214,6 @@ class TestProbingBaseParameterParsing:
 class TestProbingBaseResultValidation:
     """Test result validation logic for Point and Range"""
 
-    @pytest.mark.order(919)
     def test_validate_point_result_within_limit(self):
         """Test Point result validation - within limit"""
         print("\n=== Testing Result Validation - Point Within Limit ===")
@@ -249,7 +239,6 @@ class TestProbingBaseResultValidation:
         assert valid is True, "Should validate point within limit"
         print("[OK] Point validation passed (within limit)")
 
-    @pytest.mark.order(920)
     def test_validate_point_result_exceeds_limit(self):
         """Test Point result validation - exceeds limit"""
         pb = TestProbingBaseInstance()
@@ -269,7 +258,6 @@ class TestProbingBaseResultValidation:
         assert "delta(500, 520) = 20 >= 10" in str(exc_info.value), \
             "Should report delta exceeds limit"
 
-    @pytest.mark.order(921)
     def test_validate_range_result_contains_expected(self):
         """Test Range result validation - contains expected value"""
         pb = TestProbingBaseInstance()
@@ -291,7 +279,6 @@ class TestProbingBaseResultValidation:
         assert "range size 40 > 25" in str(exc_info.value), \
             "Should report range size exceeds precision"
 
-    @pytest.mark.order(922)
     def test_validate_range_result_good_precision(self):
         """Test Range result validation - good precision"""
         pb = TestProbingBaseInstance()
@@ -310,7 +297,6 @@ class TestProbingBaseResultValidation:
 
         assert valid is True, "Should validate range with good precision"
 
-    @pytest.mark.order(923)
     def test_validate_range_result_not_contains_expected(self):
         """Test Range result validation - does not contain expected"""
         pb = TestProbingBaseInstance()
@@ -330,7 +316,6 @@ class TestProbingBaseResultValidation:
         assert "expected 500 not in range [480, 495]" in str(exc_info.value), \
             "Should report expected value not in range"
 
-    @pytest.mark.order(924)
     def test_validate_result_skip_when_none(self):
         """Test validation skipped when expected_info is None"""
         pb = TestProbingBaseInstance()
@@ -346,7 +331,6 @@ class TestProbingBaseResultValidation:
 
         assert valid is True, "Should skip validation when expected_info is None"
 
-    @pytest.mark.order(925)
     def test_validate_result_fails_when_bounds_none(self):
         """Test validation fails when result has None bounds"""
         pb = TestProbingBaseInstance()
@@ -369,7 +353,6 @@ class TestProbingBaseResultValidation:
 class TestProbingBaseExecutorCreation:
     """Test executor creation delegation to ExecutorRegistry"""
 
-    @pytest.mark.order(926)
     def test_create_executor_physical_env(self):
         """Test executor creation for physical environment"""
         pb = ProbingBase()
@@ -397,7 +380,6 @@ class TestProbingBaseExecutorCreation:
                 name='test_exec'
             )
 
-    @pytest.mark.order(927)
     def test_create_executor_mock_env_with_scenario(self):
         """Test executor creation for mock environment with scenario"""
         pb = ProbingBase()
@@ -428,7 +410,6 @@ class TestProbingBaseExecutorCreation:
                 noise_level=10
             )
 
-    @pytest.mark.order(928)
     def test_create_executor_scenario_extracted_from_kwargs(self):
         """Test scenario parameter is extracted from kwargs"""
         pb = ProbingBase()
@@ -465,7 +446,6 @@ class TestProbingBaseExecutorCreation:
 class TestProbingBaseAbstractMethods:
     """Test abstract methods raise NotImplementedError"""
 
-    @pytest.mark.order(929)
     def test_get_probe_config_not_implemented(self):
         """Test get_probe_config() raises NotImplementedError"""
         print("\n=== Testing Abstract Method: get_probe_config() ===")
@@ -478,7 +458,6 @@ class TestProbingBaseAbstractMethods:
         assert "get_probe_config" in str(exc_info.value)
         print("[OK] get_probe_config() correctly raises NotImplementedError")
 
-    @pytest.mark.order(930)
     def test_setup_traffic_not_implemented(self):
         """Test setup_traffic() raises NotImplementedError"""
         print("\n=== Testing Abstract Method: setup_traffic() ===")
@@ -491,7 +470,6 @@ class TestProbingBaseAbstractMethods:
         assert "setup_traffic" in str(exc_info.value)
         print("[OK] setup_traffic() correctly raises NotImplementedError")
 
-    @pytest.mark.order(931)
     def test_probe_not_implemented(self):
         """Test probe() raises NotImplementedError"""
         print("\n=== Testing Abstract Method: probe() ===")
@@ -504,7 +482,6 @@ class TestProbingBaseAbstractMethods:
         assert "probe" in str(exc_info.value)
         print("[OK] probe() correctly raises NotImplementedError")
 
-    @pytest.mark.order(932)
     def test_get_expected_threshold_not_implemented(self):
         """Test get_expected_threshold() raises NotImplementedError"""
         print("\n=== Testing Abstract Method: get_expected_threshold() ===")
@@ -521,7 +498,6 @@ class TestProbingBaseAbstractMethods:
 class TestProbingBaseSetUp:
     """Test setUp() method with environment variable handling"""
 
-    @pytest.mark.order(933)
     def test_setUp_point_probing_step_size_from_env(self):
         """Test setUp() reads POINT_PROBING_STEP_SIZE from environment"""
         print("\n=== Testing setUp() - POINT_PROBING_STEP_SIZE from Env ===")
@@ -541,7 +517,6 @@ class TestProbingBaseSetUp:
         assert pb.POINT_PROBING_STEP_SIZE == 4, "Should read from environment"
         print("[OK] POINT_PROBING_STEP_SIZE correctly set from environment")
 
-    @pytest.mark.order(934)
     def test_setUp_point_probing_step_size_invalid(self):
         """Test setUp() ignores invalid POINT_PROBING_STEP_SIZE"""
         print("\n=== Testing setUp() - POINT_PROBING_STEP_SIZE Invalid ===")
@@ -560,7 +535,6 @@ class TestProbingBaseSetUp:
         assert pb.POINT_PROBING_STEP_SIZE == 2, "Should keep default for invalid value"
         print("[OK] POINT_PROBING_STEP_SIZE kept as default for invalid input")
 
-    @pytest.mark.order(935)
     def test_setUp_ingress_drop_counter_mode_from_param(self):
         """Test setUp() reads ingress_drop_counter_mode from testParams"""
         print("\n=== Testing setUp() - ingress_drop_counter_mode from param ===")
@@ -576,7 +550,6 @@ class TestProbingBaseSetUp:
         assert pb.ingress_drop_counter_mode == 'pg_drop'
         print("[OK] pg_drop mode from param")
 
-    @pytest.mark.order(936)
     def test_setUp_ingress_drop_counter_mode_default(self):
         """Test setUp() defaults ingress_drop_counter_mode to port_drop"""
         print("\n=== Testing setUp() - ingress_drop_counter_mode default ===")
@@ -590,7 +563,6 @@ class TestProbingBaseSetUp:
         assert pb.ingress_drop_counter_mode == 'port_drop'
         print("[OK] Defaults to port_drop")
 
-    @pytest.mark.order(937)
     def test_setUp_ingress_drop_counter_mode_port_buffer_drop(self):
         """Test setUp() with ingress_drop_counter_mode='port_buffer_drop'"""
         print("\n=== Testing setUp() - ingress_drop_counter_mode='port_buffer_drop' ===")
@@ -605,7 +577,6 @@ class TestProbingBaseSetUp:
         assert pb.ingress_drop_counter_mode == 'port_buffer_drop'
         print("[OK] port_buffer_drop mode")
 
-    @pytest.mark.order(938)
     def test_setUp_ingress_drop_counter_mode_invalid_raises(self):
         """Test setUp() validation rejects invalid ingress_drop_counter_mode"""
         print("\n=== Testing setUp() - invalid ingress_drop_counter_mode raises ValueError ===")
@@ -625,7 +596,6 @@ class TestProbingBaseSetUp:
 
         print("[OK] Invalid counter_mode raises ValueError")
 
-    @pytest.mark.order(939)
     def test_parse_param_probe_packet_defaults(self):
         """Test parse_param sets default probe_packet_length and probe_cells_per_packet"""
         print("\n=== Testing parse_param - probe packet defaults ===")
@@ -642,7 +612,6 @@ class TestProbingBaseSetUp:
         assert pb.probe_cells_per_packet == 1
         print("[OK] Defaults: probe_packet_length=64, probe_cells_per_packet=1")
 
-    @pytest.mark.order(940)
     def test_parse_param_probe_packet_from_testparams(self):
         """Test parse_param preserves probe_packet_length from testParams"""
         print("\n=== Testing parse_param - probe packet from testParams ===")
@@ -666,7 +635,6 @@ class TestProbingBaseSetUp:
 class TestProbingBaseTearDown:
     """Test tearDown() method (simplified - no parent call needed in UT)"""
 
-    @pytest.mark.order(960)
     def test_tearDown_method_exists(self):
         """Test tearDown() method exists"""
         print("\n=== Testing tearDown() Method ===")
@@ -683,7 +651,6 @@ class TestProbingBaseTearDown:
 class TestProbingBaseRunTest:
     """Test runTest() template method"""
 
-    @pytest.mark.order(961)
     def test_runTest_workflow(self):
         """Test runTest() executes full workflow"""
         print("\n=== Testing runTest() Template Method ===")
@@ -708,7 +675,6 @@ class TestProbingBaseRunTest:
 
         print("[OK] runTest() workflow executed successfully")
 
-    @pytest.mark.order(962)
     def test_runTest_call_sequence(self):
         """Test runTest() calls methods in correct order"""
         print("\n=== Testing runTest() Call Sequence (Line 28-33) ===")
@@ -802,7 +768,6 @@ class TestProbingBaseRunTest:
 class TestProbingBaseGetRxPort:
     """Test get_rx_port() wrapper method"""
 
-    @pytest.mark.order(963)
     def test_get_rx_port_wrapper(self):
         """Test get_rx_port() wraps module function"""
         print("\n=== Testing get_rx_port() Wrapper ===")

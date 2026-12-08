@@ -76,7 +76,6 @@ class _PfcXonProbingFixture(PfcXonProbing):
 class TestPfcXonProbingParameterParsing:
     """Test parse_param parses PfcXon-specific params."""
 
-    @pytest.mark.order(1300)
     def test_parse_param_sets_cnt_pg_idx(self):
         """parse_param sets cnt_pg_idx = pg + 2."""
         pfc = _PfcXonProbingFixture()
@@ -85,7 +84,6 @@ class TestPfcXonProbingParameterParsing:
         pfc.parse_param()
         assert pfc.cnt_pg_idx == 5
 
-    @pytest.mark.order(1301)
     def test_parse_param_reads_pfcxoff_point(self):
         """parse_param reads pfcxoff_point from test_params."""
         pfc = _PfcXonProbingFixture()
@@ -93,7 +91,6 @@ class TestPfcXonProbingParameterParsing:
         pfc.parse_param()
         assert pfc.pfcxoff_point == 1500
 
-    @pytest.mark.order(1302)
     def test_parse_param_step_algo_default(self):
         """parse_param defaults enable_xon_range_probe to False (step algo)."""
         pfc = _PfcXonProbingFixture()
@@ -101,7 +98,6 @@ class TestPfcXonProbingParameterParsing:
         pfc.parse_param()
         assert pfc.enable_xon_range_probe is False
 
-    @pytest.mark.order(1303)
     def test_parse_param_binary_algo_when_flag_true(self):
         """parse_param sets binary algo when enable_xon_range_probe=True."""
         pfc = _PfcXonProbingFixture()
@@ -109,7 +105,6 @@ class TestPfcXonProbingParameterParsing:
         pfc.parse_param()
         assert pfc.enable_xon_range_probe is True
 
-    @pytest.mark.order(1304)
     def test_parse_param_tunables(self):
         """parse_param applies user-supplied tunables."""
         pfc = _PfcXonProbingFixture()
@@ -120,7 +115,6 @@ class TestPfcXonProbingParameterParsing:
         pfc.parse_param()
         assert pfc.xon_verification_attempts == 3
 
-    @pytest.mark.order(1305)
     def test_parse_param_rejects_zero_pause_observation_window(self):
         """Per r2 N2: pause_observation_window must be > 0; 0 silently
         breaks 2-sample counter-stop detection (no real wait between
@@ -133,7 +127,6 @@ class TestPfcXonProbingParameterParsing:
         with pytest.raises(ValueError, match="pause_observation_window must be > 0"):
             pfc.parse_param()
 
-    @pytest.mark.order(1306)
     def test_parse_param_rejects_zero_pause_stop_tolerance(self):
         """Per r2 N2: pause_stop_tolerance must be > 0; 0 makes
         `growth < tolerance` always False -> xon never detected ->
@@ -150,7 +143,6 @@ class TestPfcXonProbingParameterParsing:
 class TestPfcXonProbingConfiguration:
     """Test get_probe_config + get_expected_threshold."""
 
-    @pytest.mark.order(1310)
     def test_get_probe_config_returns_probeconfig(self):
         """get_probe_config returns ProbeConfig with right fields."""
         pfc = _PfcXonProbingFixture()
@@ -160,7 +152,6 @@ class TestPfcXonProbingConfiguration:
         assert cfg.probing_port_ids == [24, 28, 29]
         assert cfg.asic_type == 'broadcom'
 
-    @pytest.mark.order(1311)
     def test_get_expected_threshold_when_set(self):
         """get_expected_threshold returns tuple when expected_xon_offset present."""
         pfc = _PfcXonProbingFixture()
@@ -168,7 +159,6 @@ class TestPfcXonProbingConfiguration:
         result = pfc.get_expected_threshold()
         assert result == (18, "XOn offset")
 
-    @pytest.mark.order(1312)
     def test_get_expected_threshold_when_unset(self):
         """get_expected_threshold returns None when no expected value."""
         pfc = _PfcXonProbingFixture()
@@ -180,7 +170,6 @@ class TestPfcXonProbingConfiguration:
 class TestPfcXonProbingTrafficSetup:
     """Test setup_traffic input validation."""
 
-    @pytest.mark.order(1320)
     def test_setup_traffic_skips_when_insufficient_ports(self):
         """setup_traffic returns early when fewer than 3 probing ports
         (1 src + dst_drain + dst_holder is the minimum)."""
@@ -197,7 +186,6 @@ class TestPfcXonProbingTrafficSetup:
 class TestPfcXonProbingProbeAttributes:
     """Test probe() reads tunables correctly (without exercising algorithm calls)."""
 
-    @pytest.mark.order(1330)
     def test_probe_reads_verification_attempts(self):
         """parse_param stores xon_verification_attempts on instance."""
         pfc = _PfcXonProbingFixture()
@@ -210,7 +198,6 @@ class TestPfcXonProbingProbeAttributes:
         assert pfc.enable_xon_range_probe is False
         assert pfc.xon_verification_attempts == 3
 
-    @pytest.mark.order(1331)
     def test_probe_reads_range_probe_flag(self):
         """parse_param stores enable_xon_range_probe flag."""
         pfc = _PfcXonProbingFixture()
@@ -232,7 +219,6 @@ class TestPfcXonProbingDispatch:
     The patches target the imported names within pfc_xon_probing module.
     """
 
-    @pytest.mark.order(1340)
     def test_probe_point_only_when_range_disabled(self):
         """enable_xon_range_probe=False -> Point runs, Range skipped."""
         pfc = _PfcXonProbingFixture()
@@ -266,7 +252,6 @@ class TestPfcXonProbingDispatch:
         # Result built from Point output
         mock_result.from_bounds.assert_called_once_with(10, 12)
 
-    @pytest.mark.order(1341)
     def test_probe_range_then_point_when_range_enabled(self):
         """enable_xon_range_probe=True -> Range narrows, then Point refines."""
         pfc = _PfcXonProbingFixture()
@@ -300,7 +285,6 @@ class TestPfcXonProbingDispatch:
         # Final result from Point
         mock_result.from_bounds.assert_called_once_with(12985, 12986)
 
-    @pytest.mark.order(1342)
     def test_probe_point_uses_full_bounds_when_range_fails(self):
         """If Range returns (None, None), Point falls back to full [0, xoff_point]."""
         pfc = _PfcXonProbingFixture()
@@ -326,7 +310,6 @@ class TestPfcXonProbingDispatch:
         assert point_run_kwargs['upper_bound'] == 100000
         mock_result.from_bounds.assert_called_once_with(12985, 12986)
 
-    @pytest.mark.order(1343)
     def test_probe_uses_range_bounds_when_point_fails(self):
         """If Point returns (None, None), result falls back to Range bounds."""
         pfc = _PfcXonProbingFixture()
@@ -367,7 +350,6 @@ class TestPfcXonProbingXoffChain:
       1363 — chain Phase 4 skipped (range too wide): uses range_upper
     """
 
-    @pytest.mark.order(1360)
     def test_probe_skips_chain_when_disabled(self):
         """enable_xoff_chain_probe=False -> no PfcXoff algorithms instantiated;
         yaml hint flows directly to the XOn Step 5 phase."""
@@ -400,7 +382,6 @@ class TestPfcXonProbingXoffChain:
         # pfcxoff_point unchanged from yaml hint
         assert pfc.pfcxoff_point == 12345
 
-    @pytest.mark.order(1361)
     def test_probe_chain_overrides_yaml_when_phase4_succeeds(self):
         """enable_xoff_chain_probe=True + all 4 phases succeed:
         self.pfcxoff_point updates to the Phase 4 measured value.
@@ -444,7 +425,6 @@ class TestPfcXonProbingXoffChain:
         # pfcxoff_point updated from yaml 20035 to measured 20037
         assert pfc.pfcxoff_point == 20037
 
-    @pytest.mark.order(1362)
     def test_probe_chain_falls_back_to_yaml_when_phase1_fails(self):
         """If Phase 1 (UpperBound) returns None, the chain aborts and the
         yaml hint is preserved (no late-stage corruption of pfcxoff_point)."""
@@ -479,7 +459,6 @@ class TestPfcXonProbingXoffChain:
         # pfcxoff_point preserved from yaml
         assert pfc.pfcxoff_point == 8800
 
-    @pytest.mark.order(1363)
     def test_probe_chain_uses_range_upper_when_phase4_skipped(self):
         """If the range_upper - range_lower window is wider than the precise-
         detection limit, Phase 4 (Point) is skipped in the chain; range_upper
@@ -519,7 +498,6 @@ class TestPfcXonProbingXoffChain:
         # pfcxoff_point updated to range_upper as approximation
         assert pfc.pfcxoff_point == 388200
 
-    @pytest.mark.order(1364)
     def test_probe_chain_falls_back_to_yaml_when_phase2_fails(self):
         """If Phase 2 (LowerBound) returns None, the chain aborts BEFORE
         Phase 3/4 and the yaml hint is preserved."""
@@ -554,7 +532,6 @@ class TestPfcXonProbingXoffChain:
         # pfcxoff_point preserved from yaml
         assert pfc.pfcxoff_point == 8800
 
-    @pytest.mark.order(1365)
     def test_probe_chain_falls_back_to_yaml_when_phase3_fails(self):
         """If Phase 3 (ThresholdRange) returns (None, None), the chain
         aborts BEFORE Phase 4 and yaml hint is preserved."""
@@ -590,7 +567,6 @@ class TestPfcXonProbingXoffChain:
         # pfcxoff_point preserved from yaml
         assert pfc.pfcxoff_point == 8800
 
-    @pytest.mark.order(1366)
     def test_probe_chain_uses_range_upper_when_phase4_invoked_but_fails(self):
         """If Phase 4 IS invoked (range width <= limit) but returns
         (None, None) due to noise, falls back to range_upper."""
@@ -628,7 +604,6 @@ class TestPfcXonProbingXoffChain:
         # pfcxoff_point updated to range_upper as 2-tier fallback
         assert pfc.pfcxoff_point == 20070
 
-    @pytest.mark.order(1367)
     def test_probe_chain_falls_back_to_yaml_when_measured_xoff_zero(self):
         """Defensive guard: if chain returns 0 or negative, preserve yaml
         hint rather than corrupting pfcxoff_point."""
@@ -678,7 +653,6 @@ class TestPfcXonDesignParamConformance:
         pfc.create_executor = MagicMock(return_value=MagicMock())
         return pfc
 
-    @pytest.mark.order(1370)
     def test_range_algo_receives_design_params(self):
         """Range constructor kwargs match design v3 section 5c."""
         pfc = self._make_pfc_with_range()
@@ -697,7 +671,6 @@ class TestPfcXonDesignParamConformance:
         assert range_kwargs['enable_precise_detection'] is True
         assert range_kwargs['precise_detection_range_limit'] == pfc.PRECISE_DETECTION_RANGE_LIMIT
 
-    @pytest.mark.order(1371)
     def test_range_verification_attempts_default_is_two(self):
         """Range uses xon_verification_attempts which defaults to 2."""
         pfc = self._make_pfc_with_range()
@@ -713,7 +686,6 @@ class TestPfcXonDesignParamConformance:
         range_kwargs = mock_range.call_args.kwargs
         assert range_kwargs['verification_attempts'] == 2
 
-    @pytest.mark.order(1372)
     def test_observer_iteration_prefix_allocation(self):
         """Range observer prefix=22, Point observer prefix=23."""
         pfc = self._make_pfc_with_range()

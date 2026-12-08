@@ -120,19 +120,16 @@ def get_probe_params(platform_asic, qosConfig_profile, dutQosConfig):
 class TestProbeParamsResolverBase:
     """Base resolver: 64B packets, 1 cell/packet, identity threshold conversion."""
 
-    @pytest.mark.order(9000)
     def test_defaults(self):
         r = ProbeParamsResolver()
         assert r.packet_length == 64
         assert r.cells_per_packet == 1
 
-    @pytest.mark.order(9001)
     def test_defaults_with_none_args(self):
         r = ProbeParamsResolver(qosConfig_profile=None, dutQosConfig=None)
         assert r.packet_length == 64
         assert r.cells_per_packet == 1
 
-    @pytest.mark.order(9002)
     def test_resolve_threshold_int(self):
         """Int threshold: cells_per_packet=1 → value unchanged."""
         r = ProbeParamsResolver()
@@ -140,13 +137,11 @@ class TestProbeParamsResolverBase:
         assert r.resolve_threshold(0) == 0
         assert r.resolve_threshold(1) == 1
 
-    @pytest.mark.order(9003)
     def test_resolve_threshold_list(self):
         """List threshold: each element divided by cells_per_packet."""
         r = ProbeParamsResolver()
         assert r.resolve_threshold([100, 200, 300]) == [100, 200, 300]
 
-    @pytest.mark.order(9004)
     def test_resolve_threshold_empty_list(self):
         r = ProbeParamsResolver()
         assert r.resolve_threshold([]) == []
@@ -159,14 +154,12 @@ class TestProbeParamsResolverBase:
 class TestMellanoxProbeParamsResolver:
     """Mellanox resolver: packet_size controls packet_length, cell_size controls cells_per_packet."""
 
-    @pytest.mark.order(9100)
     def test_no_packet_size_no_cell_size(self):
         """Default profile (e.g. xoff_1): 64B, 1 cell/pkt."""
         r = MellanoxProbeParamsResolver(qosConfig_profile={})
         assert r.packet_length == 64
         assert r.cells_per_packet == 1
 
-    @pytest.mark.order(9101)
     def test_packet_size_300_no_cell_size(self):
         """packet_size=300 but no cell_size → cells_per_packet stays 1."""
         r = MellanoxProbeParamsResolver(
@@ -175,7 +168,6 @@ class TestMellanoxProbeParamsResolver:
         assert r.packet_length == 300
         assert r.cells_per_packet == 1
 
-    @pytest.mark.order(9102)
     def test_packet_size_300_cell_size_208(self):
         """SPC3: 300B / 208B cell = ceil(1.44) = 2 cells/pkt."""
         r = MellanoxProbeParamsResolver(
@@ -184,7 +176,6 @@ class TestMellanoxProbeParamsResolver:
         assert r.packet_length == 300
         assert r.cells_per_packet == math.ceil(300 / 208)  # 2
 
-    @pytest.mark.order(9103)
     def test_packet_size_300_cell_size_128(self):
         """Hypothetical: 300B / 128B cell = ceil(2.34) = 3 cells/pkt."""
         r = MellanoxProbeParamsResolver(
@@ -193,7 +184,6 @@ class TestMellanoxProbeParamsResolver:
         assert r.packet_length == 300
         assert r.cells_per_packet == math.ceil(300 / 128)  # 3
 
-    @pytest.mark.order(9104)
     def test_packet_size_64_cell_size_208(self):
         """SPC1: 64B / 208B cell = ceil(0.31) = 1 cell/pkt."""
         r = MellanoxProbeParamsResolver(
@@ -202,14 +192,12 @@ class TestMellanoxProbeParamsResolver:
         assert r.packet_length == 64
         assert r.cells_per_packet == 1
 
-    @pytest.mark.order(9105)
     def test_none_args(self):
         """Both args None → defaults."""
         r = MellanoxProbeParamsResolver(qosConfig_profile=None, dutQosConfig=None)
         assert r.packet_length == 64
         assert r.cells_per_packet == 1
 
-    @pytest.mark.order(9106)
     def test_resolve_threshold_with_cells_per_packet_2(self):
         """Threshold conversion: 600 cells / 2 cells_per_pkt = 300 pkts."""
         r = MellanoxProbeParamsResolver(
@@ -219,7 +207,6 @@ class TestMellanoxProbeParamsResolver:
         assert r.resolve_threshold(600) == 300
         assert r.resolve_threshold(1) == 0  # integer division
 
-    @pytest.mark.order(9107)
     def test_resolve_threshold_list_with_cells_per_packet(self):
         """List threshold conversion with cells_per_packet > 1."""
         r = MellanoxProbeParamsResolver(
@@ -228,7 +215,6 @@ class TestMellanoxProbeParamsResolver:
         assert r.cells_per_packet == 2
         assert r.resolve_threshold([600, 400, 200]) == [300, 200, 100]
 
-    @pytest.mark.order(9108)
     def test_exact_cell_size_divisibility(self):
         """packet_size exactly divisible by cell_size."""
         r = MellanoxProbeParamsResolver(
@@ -237,7 +223,6 @@ class TestMellanoxProbeParamsResolver:
         assert r.packet_length == 416
         assert r.cells_per_packet == 2  # 416 / 208 = exactly 2
 
-    @pytest.mark.order(9109)
     def test_dutQosConfig_ignored(self):
         """Mellanox resolver does not use dutQosConfig (unlike Cisco)."""
         r = MellanoxProbeParamsResolver(
@@ -256,7 +241,6 @@ class TestMellanoxProbeParamsResolver:
 class TestCiscoResolverListHandling:
     """Verify CiscoProbeParamsResolver.resolve_threshold handles list values."""
 
-    @pytest.mark.order(9200)
     def test_resolve_threshold_int_with_divisor(self):
         """Profile WITH cell_size → threshold_divisor = cells_per_packet."""
         r = CiscoProbeParamsResolver(
@@ -266,7 +250,6 @@ class TestCiscoResolverListHandling:
         assert r.threshold_divisor == 4
         assert r.resolve_threshold(400) == 100
 
-    @pytest.mark.order(9201)
     def test_resolve_threshold_list_with_divisor(self):
         """List threshold with cell_size present → each divided by threshold_divisor."""
         r = CiscoProbeParamsResolver(
@@ -275,7 +258,6 @@ class TestCiscoResolverListHandling:
         assert r.threshold_divisor == 4
         assert r.resolve_threshold([400, 800, 1200]) == [100, 200, 300]
 
-    @pytest.mark.order(9202)
     def test_resolve_threshold_list_no_cell_size(self):
         """Profile WITHOUT cell_size → threshold_divisor=1, list unchanged."""
         r = CiscoProbeParamsResolver(
@@ -285,7 +267,6 @@ class TestCiscoResolverListHandling:
         assert r.threshold_divisor == 1
         assert r.resolve_threshold([100, 200, 300]) == [100, 200, 300]
 
-    @pytest.mark.order(9203)
     def test_resolve_threshold_empty_list(self):
         r = CiscoProbeParamsResolver(
             qosConfig_profile={"packet_size": 1350, "cell_size": 384}
@@ -300,19 +281,15 @@ class TestCiscoResolverListHandling:
 class TestResolverRegistry:
     """Registry lookup and get_probe_params integration."""
 
-    @pytest.mark.order(9300)
     def test_registry_mellanox(self):
         assert _PROBE_RESOLVER_REGISTRY.get("mellanox") is MellanoxProbeParamsResolver
 
-    @pytest.mark.order(9301)
     def test_registry_cisco(self):
         assert _PROBE_RESOLVER_REGISTRY.get("cisco-8000") is CiscoProbeParamsResolver
 
-    @pytest.mark.order(9302)
     def test_registry_unknown_falls_back(self):
         assert _PROBE_RESOLVER_REGISTRY.get("broadcom", ProbeParamsResolver) is ProbeParamsResolver
 
-    @pytest.mark.order(9310)
     def test_get_probe_params_mellanox_with_packet_size(self):
         """Mellanox profile with packet_size=300, cell_size=208."""
         profile = {
@@ -325,7 +302,6 @@ class TestResolverRegistry:
         assert params["probe_cells_per_packet"] == 2
         assert params["pkts_num_trig_egr_drp"] == 300  # 600 // 2
 
-    @pytest.mark.order(9311)
     def test_get_probe_params_mellanox_default_profile(self):
         """Mellanox profile without packet_size → 64B defaults."""
         profile = {
@@ -336,7 +312,6 @@ class TestResolverRegistry:
         assert params["probe_cells_per_packet"] == 1
         assert params["pkts_num_trig_pfc"] == 100
 
-    @pytest.mark.order(9312)
     def test_get_probe_params_mellanox_list_threshold(self):
         """Mellanox profile with list-type threshold (pkts_num_trig_pfc_shp)."""
         profile = {
@@ -347,7 +322,6 @@ class TestResolverRegistry:
         params = get_probe_params("mellanox", profile, {})
         assert params["pkts_num_trig_pfc_shp"] == [300, 200]
 
-    @pytest.mark.order(9313)
     def test_get_probe_params_unknown_platform(self):
         """Unknown platform → default resolver → 64B, 1 cell/pkt."""
         profile = {"pkts_num_trig_pfc": 100}
@@ -356,7 +330,6 @@ class TestResolverRegistry:
         assert params["probe_cells_per_packet"] == 1
         assert params["pkts_num_trig_pfc"] == 100
 
-    @pytest.mark.order(9314)
     def test_get_probe_params_non_dict_profile(self):
         """Non-dict profile (e.g. hdrm_pool_size=int) → safe fallback."""
         params = get_probe_params("mellanox", 12345, {})
@@ -365,7 +338,6 @@ class TestResolverRegistry:
         # No threshold keys in result since profile is not a dict
         assert "pkts_num_trig_pfc" not in params
 
-    @pytest.mark.order(9315)
     def test_get_probe_params_threshold_keys_only_if_present(self):
         """Only threshold keys present in profile are included in params."""
         profile = {

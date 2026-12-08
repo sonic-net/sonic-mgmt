@@ -25,7 +25,6 @@ from sim_pfc_xoff_probing_executor import (  # noqa: E402, F401
 )
 
 
-@pytest.mark.order(3)
 def test_pfc_xoff_normal_scenario(mock_observer):
     """
     UT #1: PFC XOFF - Normal scenario
@@ -73,7 +72,6 @@ def test_pfc_xoff_normal_scenario(mock_observer):
     print("[OK] PFC XOFF normal scenario test passed")
 
 
-@pytest.mark.order(4)
 def test_pfc_xoff_noisy_hardware(mock_observer):
     """
     UT #2: PFC XOFF - Noisy hardware (Abnormal scenario)
@@ -112,7 +110,6 @@ def test_pfc_xoff_noisy_hardware(mock_observer):
     print("[OK] PFC XOFF noisy hardware test passed")
 
 
-@pytest.mark.order(5)
 def test_pfc_xoff_bad_spot_normal_values(mock_observer):
     """
     UT #3: PFC XOFF - Bad-spot executor with normal (non-bad) values
@@ -151,7 +148,6 @@ def test_pfc_xoff_bad_spot_normal_values(mock_observer):
     print("[OK] Bad-spot normal values test passed")
 
 
-@pytest.mark.order(6)
 def test_pfc_xoff_bad_spot_bad_values(mock_observer):
     """
     UT #4: PFC XOFF - Bad-spot executor always fails at bad values
@@ -189,7 +185,6 @@ def test_pfc_xoff_bad_spot_bad_values(mock_observer):
     print("[OK] Bad-spot bad values test passed")
 
 
-@pytest.mark.order(7)
 def test_pfc_xoff_bad_spot_empty_bad_values(mock_observer):
     """
     UT #5: PFC XOFF - Bad-spot executor with no bad values acts like normal
@@ -217,7 +212,6 @@ def test_pfc_xoff_bad_spot_empty_bad_values(mock_observer):
     print("[OK] Bad-spot empty bad values test passed")
 
 
-@pytest.mark.order(8)
 def test_pfc_xoff_bad_spot_repeated_bad_checks(mock_observer):
     """
     UT #6: PFC XOFF - Bad-spot executor tracks hit count correctly
@@ -243,7 +237,6 @@ def test_pfc_xoff_bad_spot_repeated_bad_checks(mock_observer):
     print("[OK] Bad-spot repeated checks test passed")
 
 
-@pytest.mark.order(12)
 def test_pfc_xoff_intermittent_returns_tuple_not_exception(mock_observer):
     """
     Bug: Intermittent executor raises Exception instead of returning (False, False).
@@ -268,7 +261,6 @@ def test_pfc_xoff_intermittent_returns_tuple_not_exception(mock_observer):
     print("[OK] Intermittent executor returns (False, False) on failure")
 
 
-@pytest.mark.order(13)
 def test_pfc_xoff_intermittent_success_path(mock_observer):
     """Intermittent executor normal path (no failure) returns correct result."""
     executor = SimPfcXoffProbingExecutorIntermittent(

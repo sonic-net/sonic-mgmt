@@ -29,7 +29,6 @@ sys.path.insert(0, probe_dir)
 # would still pass with a wrong model.
 # =============================================================================
 
-@pytest.mark.order(8810)
 def test_hwmodel_pumps_counter_while_in_xoff():
     """While _in_xoff is True, every read_counter() bumps pause_counter
     by pause_rate_per_read. This is the periodic-PAUSE physics that the
@@ -51,7 +50,6 @@ def test_hwmodel_pumps_counter_while_in_xoff():
     assert hw._in_xoff is True  # still xoff (no drain yet)
 
 
-@pytest.mark.order(8811)
 def test_hwmodel_freezes_counter_after_drain_crosses_xon():
     """drain_buffer with total_drained >= true_xon_offset releases
     PFC. Subsequent read_counter() calls must NOT bump (counter
@@ -78,7 +76,6 @@ def test_hwmodel_freezes_counter_after_drain_crosses_xon():
     assert hw.pause_counter == snapshot  # frozen at 31
 
 
-@pytest.mark.order(8812)
 def test_hwmodel_resets_xoff_when_queues_empty_below_xon():
     """If queues drain to empty but cumulative drain count is below
     true_xon_offset, the cleanup branch in drain_buffer (queues
@@ -112,7 +109,6 @@ def test_hwmodel_resets_xoff_when_queues_empty_below_xon():
 # SimPfcXonProbingExecutor — direct instantiation + executor protocol
 # =============================================================================
 
-@pytest.mark.order(8820)
 def test_sim_executor_requires_true_xon_offset(mock_observer):
     """SimPfcXonProbingExecutor must reject construction without
     true_xon_offset (the answer the algorithm should converge to)."""
@@ -126,7 +122,6 @@ def test_sim_executor_requires_true_xon_offset(mock_observer):
         )
 
 
-@pytest.mark.order(8821)
 def test_sim_executor_check_drain_above_offset_fires_xon(mock_observer):
     """End-to-end check() with drain count above true_xon_offset:
     fill phase + drain phase + cleanup -> returns (True, True) i.e.
@@ -149,7 +144,6 @@ def test_sim_executor_check_drain_above_offset_fires_xon(mock_observer):
     assert xon_fired is True
 
 
-@pytest.mark.order(8822)
 def test_sim_executor_check_drain_below_offset_xoff_active(mock_observer):
     """End-to-end check() with drain count below true_xon_offset:
     fill phase fires xoff, drain phase observes counter still pumping
@@ -180,7 +174,6 @@ def test_sim_executor_check_drain_below_offset_xoff_active(mock_observer):
 # ExecutorRegistry contract
 # =============================================================================
 
-@pytest.mark.order(8830)
 def test_sim_executor_registers_with_executor_registry(mock_observer):
     """sim_pfc_xon_probing_executor module registers with
     ExecutorRegistry under (probe_type='pfc_xon', executor_env='sim').

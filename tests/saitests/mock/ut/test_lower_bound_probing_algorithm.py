@@ -28,7 +28,6 @@ class TestLowerBoundProbingAlgorithm:
         self.mock_observer = MagicMock(spec=ProbingObserver)
         self.mock_observer.on_iteration_complete.return_value = (0.1, 0.5)  # iteration_time, phase_time
 
-    @pytest.mark.order(8200)
     def test_initialization_default_parameters(self):
         """Test algorithm initialization with default parameters"""
         self.setUp()
@@ -38,7 +37,6 @@ class TestLowerBoundProbingAlgorithm:
         assert algo.observer == self.mock_observer
         assert algo.verification_attempts == 1
 
-    @pytest.mark.order(8210)
     def test_initialization_custom_verification_attempts(self):
         """Test algorithm initialization with custom verification attempts"""
         self.setUp()
@@ -48,7 +46,6 @@ class TestLowerBoundProbingAlgorithm:
 
         assert algo.verification_attempts == 3
 
-    @pytest.mark.order(8220)
     def test_run_immediate_threshold_dismiss(self):
         """Test when threshold dismissed on first iteration"""
         self.setUp()
@@ -67,7 +64,6 @@ class TestLowerBoundProbingAlgorithm:
             24, 28, 500, attempts=1, iteration=1, pg=3
         )
 
-    @pytest.mark.order(8230)
     def test_run_logarithmic_reduction_until_dismiss(self):
         """Test logarithmic reduction (/2) until threshold dismissed"""
         self.setUp()
@@ -93,7 +89,6 @@ class TestLowerBoundProbingAlgorithm:
         assert calls[2][0][2] == 125   # 250 / 2
         assert calls[3][0][2] == 62    # 125 / 2
 
-    @pytest.mark.order(8240)
     def test_run_with_custom_start_value(self):
         """Test using custom start_value instead of upper_bound/2"""
         self.setUp()
@@ -110,7 +105,6 @@ class TestLowerBoundProbingAlgorithm:
             24, 28, 300, attempts=1, iteration=1
         )
 
-    @pytest.mark.order(8250)
     def test_run_verification_failure(self):
         """Test when verification fails during search"""
         self.setUp()
@@ -130,7 +124,6 @@ class TestLowerBoundProbingAlgorithm:
         self.mock_observer.on_error.assert_called_once()
         assert "verification failed" in self.mock_observer.on_error.call_args[0][0].lower()
 
-    @pytest.mark.order(8260)
     def test_run_maximum_iterations_exceeded(self):
         """Test safety limit when max iterations exceeded.
 
@@ -147,7 +140,6 @@ class TestLowerBoundProbingAlgorithm:
         # Lower bound is 1 (minimum probed value where threshold still triggered)
         assert result == 1
 
-    @pytest.mark.order(8270)
     def test_run_reaches_minimum_value(self):
         """Test when reduction reaches minimum value of 1.
 
@@ -167,7 +159,6 @@ class TestLowerBoundProbingAlgorithm:
         # Lower bound is 1 (minimum probed value where threshold still triggered)
         assert result == 1
 
-    @pytest.mark.order(8280)
     def test_run_with_traffic_keys(self):
         """Test that traffic keys are passed through correctly"""
         self.setUp()
@@ -183,7 +174,6 @@ class TestLowerBoundProbingAlgorithm:
             24, 28, 500, attempts=1, iteration=1, pg=3, queue=5
         )
 
-    @pytest.mark.order(8290)
     def test_run_observer_iteration_tracking(self):
         """Test that observer correctly tracks iterations"""
         self.setUp()
@@ -205,7 +195,6 @@ class TestLowerBoundProbingAlgorithm:
         assert start_calls[1][0] == (2, 250, None, 1000, "/2")
         assert start_calls[2][0] == (3, 125, None, 1000, "/2")
 
-    @pytest.mark.order(8300)
     def test_run_exception_handling(self):
         """Test exception handling during algorithm execution"""
         self.setUp()
@@ -222,7 +211,6 @@ class TestLowerBoundProbingAlgorithm:
         self.mock_observer.on_error.assert_called_once()
         assert "algorithm execution failed" in self.mock_observer.on_error.call_args[0][0].lower()
 
-    @pytest.mark.order(8310)
     def test_run_phase_time_accumulation(self):
         """Test that phase time accumulates correctly"""
         self.setUp()
@@ -243,7 +231,6 @@ class TestLowerBoundProbingAlgorithm:
         # Verify final phase time
         assert phase_time == 0.45
 
-    @pytest.mark.order(8320)
     def test_run_custom_verification_attempts(self):
         """Test that custom verification attempts are used"""
         self.setUp()
@@ -259,7 +246,6 @@ class TestLowerBoundProbingAlgorithm:
             24, 28, 500, attempts=5, iteration=1
         )
 
-    @pytest.mark.order(8330)
     def test_run_iteration_outcome_reporting(self):
         """Test that correct iteration outcomes are reported"""
         self.setUp()
@@ -278,7 +264,6 @@ class TestLowerBoundProbingAlgorithm:
         assert complete_calls[0][0][2].value == IterationOutcome.REACHED.value
         assert complete_calls[1][0][2].value == IterationOutcome.UNREACHED.value
 
-    @pytest.mark.order(8340)
     def test_run_no_infinite_loop_at_current_one(self):
         """Bug #1: Algorithm infinite loops when current=1 and threshold is always reached.
 
@@ -304,7 +289,6 @@ class TestLowerBoundProbingAlgorithm:
         assert call_count <= 5, \
             f"Algorithm took {call_count} iterations at current=1 — likely infinite loop bug"
 
-    @pytest.mark.order(8350)
     def test_lower_bound_returns_1_when_threshold_always_triggered(self):
         """Bug: When threshold is triggered at current=1, should return 1 not None.
 
@@ -324,7 +308,6 @@ class TestLowerBoundProbingAlgorithm:
         assert result == 1, \
             f"Lower bound should be 1 when threshold triggered at minimum, got {result}"
 
-    @pytest.mark.order(8351)
     def test_lower_bound_returns_1_with_various_upper_bounds(self):
         """Same bug with different upper_bound values — should always return 1."""
         self.setUp()
