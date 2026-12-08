@@ -1679,7 +1679,8 @@ def verify_in_flight_buffer_pkts(egress_duthost,
     Returns:
 
     """
-    ptype = "--snappi_macsec" in sys.argv
+    # SW (encrypt_only) MACsec reports IxNetwork Flow Statistics rows; HW MACsec uses snappi flow metrics
+    ptype = "--snappi_macsec" in sys.argv and "--snappi_macsec_hw" not in sys.argv
     data_flow_config = snappi_extra_params.traffic_flow_config.data_flow_config
     if not ptype:
         tx_frames_total = sum(
@@ -1814,7 +1815,7 @@ def verify_tx_frame_count_dut(duthost,
     Returns:
 
     """
-    ptype = "--snappi_macsec" in sys.argv
+    ptype = "--snappi_macsec" in sys.argv and "--snappi_macsec_hw" not in sys.argv  # SW MACsec only
     dut_port_config = snappi_extra_params.base_flow_config["dut_port_config"]
     pytest_assert(dut_port_config is not None, 'Flow port config is not provided')
     test_flow_name_dut_tx_port_map = snappi_extra_params.base_flow_config["test_flow_name_dut_tx_port_map"]
@@ -1867,7 +1868,7 @@ def verify_rx_frame_count_dut(duthost,
     Returns:
 
     """
-    ptype = "--snappi_macsec" in sys.argv
+    ptype = "--snappi_macsec" in sys.argv and "--snappi_macsec_hw" not in sys.argv  # SW MACsec only
     dut_port_config = snappi_extra_params.base_flow_config["dut_port_config"]
     pytest_assert(dut_port_config is not None, 'Flow port config is not provided')
     test_flow_name_dut_rx_port_map = snappi_extra_params.base_flow_config["test_flow_name_dut_rx_port_map"]
