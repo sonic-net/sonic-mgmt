@@ -124,7 +124,9 @@ class MultiAsicSonicHost(object):
             filtered_asic_services.append(service)
         self.sonichost.DEFAULT_ASIC_SERVICES = filtered_asic_services
         if not self.facts.get("modular_chassis") and not is_dpu:
-            service_list.append("lldp")
+            lldp_state = config_facts["FEATURE"].get("lldp", {}).get("state")
+            if lldp_state not in ("disabled", "always_disabled"):
+                service_list.append("lldp")
 
         for asic in active_asics:
             service_list += asic.get_critical_services()
