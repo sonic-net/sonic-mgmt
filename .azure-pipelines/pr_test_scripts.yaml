@@ -1070,9 +1070,12 @@ onboarding_t1_multi_asic:
 dualtor-aa-vpp:
   - arp/test_arp_dualtor.py
   - arp/test_arp_extended.py
+  - dualtor/test_bgp_block_loopback1.py
   - dualtor/test_ipinip.py
   - dualtor/test_mux_port_iptables_entries.py
   - dualtor/test_switchover_failure.py
+  - dualtor/test_tor_ecn.py
+  - dualtor/test_tunnel_term_drop.py
   - dualtor_io/test_grpc_server_failure.py
   - dualtor_io/test_heartbeat_failure.py
   - dualtor_io/test_link_drop.py
@@ -1094,12 +1097,22 @@ dualtor-aa-vpp:
 
 dualtor-vpp:
   - arp/test_arp_dualtor.py
+  - dualtor/test_bgp_block_loopback1.py
+  - dualtor/test_ipinip.py
+  - dualtor/test_mux_port_iptables_entries.py
+  - dualtor/test_orchagent_slb.py
+  - dualtor/test_standalone_tunnel_route.py
+  - dualtor/test_switchover_failure.py
   - dualtor/test_switchover_faulty_ycable.py
+  - dualtor/test_tor_ecn.py
+  - dualtor/test_tunnel_memory_leak.py
+  - dualtor/test_tunnel_term_drop.py
   - dualtor_io/test_heartbeat_failure.py
   - dualtor_io/test_link_drop.py
   - dualtor_io/test_normal_op.py
   - dualtor_io/test_tor_bgp_failure.py
   - dualtor_io/test_tor_failure.py
+  - dualtor_mgmt/test_dualtor_bgp_update_delay.py
   - dualtor_mgmt/test_dualtor_linkmgrd_restart_mux_port_status.py
   - dualtor_mgmt/test_dualtor_setup_mux_ports.py
   - dualtor_mgmt/test_ingress_drop.py
