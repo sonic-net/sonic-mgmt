@@ -333,6 +333,19 @@ class MultiAsicSonicHost(object):
         ns_cmd = cmd.replace('sonic-db-cli', 'sonic-db-cli -n {}'.format(namespace))
         return ns_cmd
 
+    def has_inter_asic_forwarding(self, tbinfo):
+        """Whether the topology permits forwarding between this DUT's ASICs.
+
+        Connectivity is explicit topology configuration, not BGP session state.
+        Existing topologies allow inter-ASIC forwarding by default.
+        """
+        dut_topology = tbinfo['topo']['properties']['topology'].get('DUT', {})
+        return dut_topology.get('inter_asic_forwarding', True)
+
+    def has_disconnected_asics(self, tbinfo):
+        """Whether this DUT has multiple ASICs without forwarding between them."""
+        return self.is_multi_asic and not self.has_inter_asic_forwarding(tbinfo)
+
     @property
     def ttl_decr_value(self):
         """

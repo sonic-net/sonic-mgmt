@@ -1058,6 +1058,8 @@ topology:
         - 983
       vm_offset: 23
   DUT:
+    # Each ASIC is an independent forwarding domain.
+    inter_asic_forwarding: false
     vlan_configs:
       default_vlan_config: one_vlan_a
       one_vlan_a:
