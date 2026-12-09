@@ -17,7 +17,7 @@ PR checkers are defined in the `sonic-mgmt/azure-pipelines.yml` file. Each job r
     set_ptf_image_tag: $[ dependencies.choose_between_mixed_and_py3_ptf_image.outputs['ptf_image_tag.tag_value'] ]  
   timeoutInMinutes: 240  
   continueOnError: false  
-  pool: sonic-ubuntu-1c  
+  pool: sonicso1ES-ubuntu-1  
   steps:  
     - template: .azure-pipelines/impacted_area_testing/calculate-instance-numbers.yml  
       parameters:  

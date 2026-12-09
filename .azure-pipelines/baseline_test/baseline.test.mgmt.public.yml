@@ -103,7 +103,7 @@ stages:
   - Test_round_3
   - Test_round_4
   condition: failed()
-  pool: sonic-ubuntu-1c
+  pool: sonicso1ES-ubuntu-1
   variables:
   - group: sonicbld
   jobs:
