@@ -1,8 +1,5 @@
 import pytest
 import logging
-import sys
-from importlib.metadata import version
-from packaging.version import Version
 from tests.common.helpers.assertions import pytest_require, pytest_assert                               # noqa: F401
 from tests.common.fixtures.conn_graph_facts import conn_graph_facts, fanout_graph_facts, \
     fanout_graph_facts_multidut                                                                         # noqa: F401
@@ -11,7 +8,7 @@ from tests.common.snappi_tests.snappi_fixtures import snappi_api_serv_ip, snappi
     snappi_testbed_config, get_snappi_ports_single_dut, snappi_port_selection, \
     get_snappi_ports, tgen_port_info, is_snappi_multidut, get_snappi_ports_multi_dut                    # noqa: F401
 from tests.common.snappi_tests.qos_fixtures import lossless_prio_list, prio_dscp_map, disable_pfcwd     # noqa: F401
-from tests.snappi_tests.pfc.files.helper import run_pfc_test                                            # noqa: F401
+from tests.snappi_tests.pfc.files.helper import run_pfc_test, snappi_macsec_marks                       # noqa: F401
 from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
 from tests.snappi_tests.cisco.helper import disable_voq_watchdog                                        # noqa: F401
 
@@ -19,17 +16,7 @@ logger = logging.getLogger(__name__)
 
 pytestmark = [
     pytest.mark.topology('multidut-tgen', 'tgen'),
-]
-if "--snappi_macsec" in sys.argv:
-    pytestmark.append(pytest.mark.use_running_config_baseline)
-# HW (inline_crypto) TGEN MACsec engine needs the snappi model (hardware_acceleration) and snappi-ixnetwork 1.65.1.
-# snappi-ixnetwork does not pin snappi, so both are checked.
-MIN_MACSEC_HW_VERSIONS = {"snappi": "1.65.0", "snappi_ixnetwork": "1.65.1"}
-if "--snappi_macsec_hw" in sys.argv:
-    for _pkg, _min_version in MIN_MACSEC_HW_VERSIONS.items():
-        pytestmark.append(pytest.mark.skipif(
-            Version(version(_pkg)) < Version(_min_version),
-            reason="--snappi_macsec_hw needs {} >= {} (found {})".format(_pkg, _min_version, version(_pkg))))
+] + snappi_macsec_marks()
 
 
 @pytest.fixture(autouse=True, scope='module')
