@@ -76,18 +76,23 @@ steps:
     fi
   displayName: "Install azure-cli"
 
-- script: |
-    set -x
+- task: AzureCLI@2
+  inputs:
+    azureSubscription: mssonic-automation-umi
+    scriptType: bash
+    scriptLocation: inlineScript
+    inlineScript: |
+      set -x
 
-    sudo uv pip install --system azure-kusto-data azure-identity
+      sudo uv pip install --system azure-kusto-data azure-identity
 
-    INSTANCE_NUMBER=$(python3 ./.azure-pipelines/impacted_area_testing/calculate_instance_number.py --scripts $(SCRIPTS) --topology ${{ parameters.TOPOLOGY }} --branch ${{ parameters.BUILD_BRANCH }} --prepare_time ${{ parameters.PREPARE_TIME }} --target_pr_test_time $(TARGET_PR_TEST_TIME))
+      INSTANCE_NUMBER=$(python3 ./.azure-pipelines/impacted_area_testing/calculate_instance_number.py --scripts $(SCRIPTS) --topology ${{ parameters.TOPOLOGY }} --branch ${{ parameters.BUILD_BRANCH }} --prepare_time ${{ parameters.PREPARE_TIME }} --target_pr_test_time $(TARGET_PR_TEST_TIME))
 
-    if [[ $? -ne 0 ]]; then
-      echo "##vso[task.complete result=Failed;]Get instances number fails."
-      exit 1
-    fi
+      if [[ $? -ne 0 ]]; then
+        echo "##vso[task.complete result=Failed;]Get instances number fails."
+        exit 1
+      fi
 
-    INSTANCE_NUMBER=$(echo $INSTANCE_NUMBER | tr -d '\r' | tr -d ' ')
-    echo -n "##vso[task.setvariable variable=INSTANCE_NUMBER; isOutput=true]$INSTANCE_NUMBER"
+      INSTANCE_NUMBER=$(echo $INSTANCE_NUMBER | tr -d '\r' | tr -d ' ')
+      echo -n "##vso[task.setvariable variable=INSTANCE_NUMBER; isOutput=true]$INSTANCE_NUMBER"
   displayName: "Calculate instance number"

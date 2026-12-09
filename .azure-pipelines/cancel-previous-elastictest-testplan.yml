@@ -71,19 +71,24 @@ steps:
       fi
     displayName: "Install Azure-CLI"
 
-  - script: |
-      set -e
-      echo "Step: cancel previous testplans for PR"
+  - task: AzureCLI@2
+    inputs:
+      azureSubscription: mssonic-automation-umi
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -e
+        echo "Step: cancel previous testplans for PR"
 
-      sudo uv pip install --system PyYAML
+        sudo uv pip install --system PyYAML
 
-      rm -f new_test_plan_id.txt
+        rm -f new_test_plan_id.txt
 
-      # Enable verbose debugging output for the creation call in test_plan.py
-      set -x
+        # Enable verbose debugging output for the creation call in test_plan.py
+        set -x
 
-      python3 ./.azure-pipelines/test_plan.py cancel_pr
+        python3 ./.azure-pipelines/test_plan.py cancel_pr
 
-      echo -e "\033[33mSONiC PR system-level test is powered by SONiC Elastictest, for any issue, please send email to sonicelastictest@microsoft.com \033[0m"
+        echo -e "\033[33mSONiC PR system-level test is powered by SONiC Elastictest, for any issue, please send email to sonicelastictest@microsoft.com \033[0m"
 
     displayName: "Cancel previously created testplans for PR"
