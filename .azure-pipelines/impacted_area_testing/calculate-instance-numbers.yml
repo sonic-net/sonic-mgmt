@@ -82,6 +82,7 @@ steps:
     scriptType: bash
     scriptLocation: inlineScript
     inlineScript: |
+      unset SONIC_AUTOMATION_UMI
       set -x
 
       sudo uv pip install --system azure-kusto-data azure-identity
@@ -95,6 +96,4 @@ steps:
 
       INSTANCE_NUMBER=$(echo $INSTANCE_NUMBER | tr -d '\r' | tr -d ' ')
       echo -n "##vso[task.setvariable variable=INSTANCE_NUMBER; isOutput=true]$INSTANCE_NUMBER"
-  env:
-    SONIC_AUTOMATION_UMI: ""
   displayName: "Calculate instance number"
