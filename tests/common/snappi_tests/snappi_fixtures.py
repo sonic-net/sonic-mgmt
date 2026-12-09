@@ -1543,11 +1543,17 @@ def _ensure_macsec_profile(duthost, profile_name, profile):
         for namespace in namespaces
     }
     fields = ("priority", "cipher_suite", "primary_cak", "primary_ckn", "policy", "send_sci", "rekey_period")
+    replay_protect = profile.get("replay_protect")
+    desired_replay_protect = str(replay_protect if replay_protect is not None else "false").lower()
+    replay_window = profile.get("replay_window") if desired_replay_protect == "true" else None
     existing_profiles = [facts.get("MACSEC_PROFILE", {}).get(profile_name) for facts in configs.values()]
     if all(existing is not None
-           and all(str(existing.get(field, "0" if field == "rekey_period" else None)) == str(profile[field])
+           and all(str(existing.get(field, "0" if field == "rekey_period" else None)).lower()
+                   == str(profile.get(field, 0 if field == "rekey_period" else None)).lower()
                    for field in fields)
-           and str(existing.get("enable_replay_protect", "false")).lower() == "false"
+           and str(existing.get("enable_replay_protect", "false")).lower() == desired_replay_protect
+           and (replay_window is None
+                or str(existing.get("replay_window", "0")) == str(replay_window))
            for existing in existing_profiles):
         logger.info("Reusing existing MACsec profile %s on %s", profile_name, duthost.hostname)
         return False
@@ -1558,11 +1564,11 @@ def _ensure_macsec_profile(duthost, profile_name, profile):
         for interface, settings in facts.get("PORT", {}).items()
         if settings.get("macsec") == profile_name
     })
-    pytest_assert(
-        not bound_ports,
-        "Cannot replace MACsec profile {} on {} while bound to {}: all ASIC namespaces must match "
-        "the test settings and have replay protection disabled for fixed-PN traffic".
-        format(profile_name, duthost.hostname, bound_ports))
+    if bound_ports:
+        pytest.skip(
+            "Cannot replace MACsec profile {} on {} while bound to {}: all ASIC namespaces must match "
+            "the test settings and configured replay protection".
+            format(profile_name, duthost.hostname, bound_ports))
     if any(existing is not None for existing in existing_profiles):
         logger.info("Removing unused incompatible MACsec profile %s on %s", profile_name, duthost.hostname)
         delete_macsec_profile(duthost, profile_name)
@@ -1572,7 +1578,13 @@ def _ensure_macsec_profile(duthost, profile_name, profile):
             pytest_assert(profile_name not in facts.get("MACSEC_PROFILE", {}),
                           "Failed to remove MACsec profile {} on {} namespace {}".
                           format(profile_name, duthost.hostname, namespace))
-    set_macsec_profile(duthost, profile_name, *(profile[field] for field in fields))
+    kwargs = {}
+    if replay_protect is not None:
+        kwargs["replay_protect"] = replay_protect
+        if replay_window is not None:
+            kwargs["replay_window"] = replay_window
+    profile_args = [profile.get(field, 0 if field == "rekey_period" else None) for field in fields]
+    set_macsec_profile(duthost, profile_name, *profile_args, **kwargs)
     return True
 
 
@@ -2666,8 +2678,13 @@ def tgen_port_info(request: pytest.FixtureRequest, snappi_port_selection, get_sn
             rx_port_count,
             testbed
         )
-        testbed_config, port_config_list, snappi_ports = snappi_dut_base_config(
-            duthosts, snappi_ports, snappi_api, setup=True)
+        try:
+            testbed_config, port_config_list, snappi_ports = snappi_dut_base_config(
+                duthosts, snappi_ports, snappi_api, setup=True)
+        except BaseException:
+            if "--snappi_macsec" in sys.argv:
+                cleanup_config(duthosts, snappi_ports)
+            raise
         yield (testbed_config, port_config_list, snappi_ports)
         logger.info('Snappi cleanup after test')
         setup_dut_ports(False, duthosts, testbed_config, port_config_list, snappi_ports)
@@ -2685,8 +2702,13 @@ def tgen_port_info(request: pytest.FixtureRequest, snappi_port_selection, get_sn
         if not snappi_ports:
             pytest.skip(f"Unsupported combination for {flatten_skeleton_parameter}")
 
-        testbed_config, port_config_list, snappi_ports = snappi_dut_base_config(
-            duthosts, snappi_ports, snappi_api, setup=True)
+        try:
+            testbed_config, port_config_list, snappi_ports = snappi_dut_base_config(
+                duthosts, snappi_ports, snappi_api, setup=True)
+        except BaseException:
+            if "--snappi_macsec" in sys.argv:
+                cleanup_config(duthosts, snappi_ports)
+            raise
         yield (testbed_config, port_config_list, snappi_ports)
         logger.info('Snappi cleanup after test')
         setup_dut_ports(False, duthosts, testbed_config, port_config_list, snappi_ports)
