@@ -3525,6 +3525,12 @@ high_frequency_telemetry:
       - "'t2' in topo_type"
       - "topo_type in ['lrh', 'urh']"
 
+high_frequency_telemetry/test_high_frequency_telemetry.py::test_hft_counters_across_warm_reboot:
+  skip:
+    reason: "Warm reboot with hft not supported on Mellanox platform spc5"
+    conditions:
+      - "asic_type in ['mellanox', 'nvidia'] and asic_gen == 'spc5'"
+
 #######################################
 #####          http              #####
 #######################################

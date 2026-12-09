@@ -38,7 +38,8 @@ logger = logging.getLogger(__name__)
 
 OTEL_CONFIG_PATH = "/etc/sonic/otel_config.yml"
 OTEL_BASELINE = "/var/lib/sonic-mgmt-hft-otel.json"
-HFT_OTEL_ARGS = ["--enable-otel", "--otel-endpoint=http://localhost:4317"]
+HFT_ENV_PATH = "/etc/sonic/hft/hft.env"
+HFT_ENV_CONTENT = "COUNTERSYNCD_ENABLE_OTEL=true\nCOUNTERSYNCD_OTEL_ENDPOINT=http://localhost:4317\n"
 INFLUXDB_PORT = 8181
 INFLUXDB_BUCKET_PREFIX = "hft_test"
 INFLUXDB_BUCKET_IDS = itertools.count(1)
@@ -166,6 +167,7 @@ def skip_unsupported_hft_platform(
     return {
         "hft_state": hft["state"],
         "original_config": _read_config(duthost, OTEL_CONFIG_PATH),
+        "original_hft_env": _read_config(duthost, HFT_ENV_PATH),
         "otel_feature_existed": bool(original_feature),
         "original_state": original_state,
         "original_collector_running": original_collector_running,
@@ -199,27 +201,17 @@ def _wait_hft_state(duthost, *states):
 
 
 def _start_test_hft(duthost):
-    """Run the single-ASIC test container directly; the stock service stays stopped."""
-    platform = duthost.facts["platform"]
-    device = f"/usr/share/sonic/device/{platform}"
-    hwsku = duthost.facts["hwsku"]
-    container_id = duthost.command(argv=[
-        "docker", "run", "-d", "--name", "hft", "--network", "host", "--uts", "host", "--cap-add", "NET_ADMIN",
-        "-e", "RUNTIME_OWNER=local", "-e", "CONTAINER_NAME=hft", "-e", f"PLATFORM={platform}",
-        "-e", "SYSLOG_TARGET_IP=127.0.0.1", "-e", "NAMESPACE_COUNT=1", "-e", "NAMESPACE_PREFIX=asic",
-        "--mount", "type=bind,src=/etc/sonic,dst=/etc/sonic,readonly",
-        "--mount", "type=bind,src=/etc/fips/fips_enable,dst=/etc/fips/fips_enable,readonly",
-        "--mount", "type=bind,src=/var/run/redis,dst=/var/run/redis",
-        "--mount", f"type=bind,src={device},dst=/usr/share/sonic/platform,readonly",
-        "--mount", f"type=bind,src={device}/{hwsku},dst=/usr/share/sonic/hwsku,readonly",
-        "--log-opt", "max-size=2m", "--log-opt", "max-file=5",
-        "docker-hft:latest", *HFT_OTEL_ARGS,
-    ])["stdout"].strip()
+    """Run countersyncd via the stock hft service with OTEL export enabled in hft.env."""
+    duthost.copy(dest=HFT_ENV_PATH, content=HFT_ENV_CONTENT, mode="0644", verbose=False)
+    if _feature_fields(duthost, "hft").get("state") not in ("enabled", "always_enabled"):
+        duthost.command("config feature state hft enabled")
+        _wait_hft_state(duthost, "enabled")
+    else:
+        # No config change in this path, so nothing else recreates the container removed at setup.
+        duthost.command("systemctl reset-failed hft.service", module_ignore_errors=True)
+        duthost.command("systemctl start hft.service")
     if not wait_until(60, 2, 0, ensure_countersyncd_daemon, duthost):
-        pytest.fail("countersyncd did not start in the new hft container")
-    current = json.loads(duthost.command("docker inspect hft", verbose=False)["stdout"])[0]
-    if current["Id"] != container_id or current["Config"]["Cmd"] != HFT_OTEL_ARGS:
-        pytest.fail(f"Expected hft container {container_id} with Cmd {HFT_OTEL_ARGS}")
+        pytest.fail("countersyncd did not start in the stock hft container")
 
 
 def _restore_hft_feature(duthost, state):
@@ -355,6 +347,13 @@ def _finish_hft_run(duthost, ptfhost, baseline, pid=None, restore_otel=True):
     if not baseline.get("sink_only"):
         if restore_otel:
             _restore_otel(duthost, baseline)
+        if "original_hft_env" in baseline:
+            original_env = baseline["original_hft_env"]
+            if _read_config(duthost, HFT_ENV_PATH) != original_env:
+                if original_env is None:
+                    duthost.file(path=HFT_ENV_PATH, state="absent")
+                else:
+                    duthost.copy(content=original_env, dest=HFT_ENV_PATH, verbose=False)
         _restore_hft_feature(duthost, baseline["hft_state"])
     duthost.file(path=OTEL_BASELINE, state="absent")
 
@@ -402,6 +401,9 @@ def hft_test_services(ptfhost, duthosts, enum_rand_one_per_hwsku_hostname, skip_
 def hft_influxdb(request, ptfhost, skip_unsupported_hft_test,
                  duthosts, enum_rand_one_per_hwsku_hostname, tbinfo):
     """Provide a unique InfluxDB database for every HFT case."""
+    # WR case: skip before InfluxDB/OTEL setup when ISSU is not enabled.
+    if "hft_warm_reboot_profile" in request.fixturenames:
+        request.getfixturevalue("hft_warm_reboot_profile")
     request.getfixturevalue("ensure_swss_ready")
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     request.getfixturevalue("hft_test_services")
@@ -447,8 +449,8 @@ def hft_influxdb(request, ptfhost, skip_unsupported_hft_test,
         original_error = sys.exc_info()[1]
         cleanup_steps = []
         if database_created:
-            # Let samples countersyncd still exports for this case reach this
-            # database before the next case points the collector elsewhere.
+            # Let countersyncd finish exporting to this case's database before
+            # stopping the collector or pointing it at another database.
             cleanup_steps.append(
                 (f"drain HFT export into InfluxDB database {bucket}",
                  sink.wait_until_drained)
@@ -474,6 +476,14 @@ def hft_queue_influxdb(hft_influxdb, duthosts,
     yield hft_influxdb
     cleanup_hft_config(duthost, "queue_profile", ["QUEUE"])
     restart_countersyncd_daemon(duthost)
+
+
+@pytest.fixture(scope="function")
+def hft_warm_reboot_profile(rand_selected_dut, skip_if_warm_reboot_unsupported):
+    """Provide warm-reboot HFT profile; skip if ISSU is not enabled."""
+    profile_name = "warm_reboot_hft_profile"
+    yield profile_name
+    cleanup_hft_config(rand_selected_dut, profile_name, ["PORT"])
 
 
 @pytest.fixture(autouse=True)
