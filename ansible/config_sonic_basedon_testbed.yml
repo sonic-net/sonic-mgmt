@@ -293,6 +293,10 @@
       hwsku: "{{ hwsku }}"
       inspect_config: true
       dut_name: "{{ inventory_hostname }}"
+      topo_name: "{{ topo }}"
+      min_subports: "{{ generic_min_subports | default(0) }}"
+      dhcp_servers: "{{ dhcp_servers | default([]) }}"
+      dhcpv6_servers: "{{ dhcpv6_servers | default([]) }}"
     become: true
     when:
       - deploy | default(false) | bool
@@ -303,26 +307,6 @@
 
   - name: Synchronize Generic or previously Generic fanouts in standard deploy-mg
     block:
-      - name: Require a matching saved Generic layout from add-topo
-        vars:
-          saved_generic: "{{ (generic_port_config_state | default({})).get('config') or {} }}"
-          saved_vlan: "{{ ((saved_generic.get('config') or {}).get('VLAN') or {}).get('Vlan1000') or {} }}"
-        assert:
-          that:
-            - saved_generic | length > 0
-            - (saved_generic.get('min_subports', 0) | int) == (generic_min_subports | default(0) | int)
-            - (saved_vlan.get('dhcp_servers', []) | list) == (dhcp_servers | default([]) | list)
-            - (saved_vlan.get('dhcpv6_servers', []) | list) == (dhcpv6_servers | default([]) | list)
-            - (saved_generic.get('fanout_config') or {}) | length > 0
-          fail_msg: "Generic layout is missing or out of date on {{ inventory_hostname }}; run add-topo before deploy-mg"
-        when: topo == 'generic'
-
-      - name: Use the saved Generic layout
-        set_fact:
-          generic_layout: "{{ generic_port_config_state.config }}"
-          fanout_targets: "{{ generic_port_config_state.config.fanout_config }}"
-        when: topo == 'generic'
-
       - name: Read static physical wiring for ordinary fanout restoration
         conn_graph_facts:
           anchor: ["{{ inventory_hostname }}"]
@@ -1221,7 +1205,7 @@
         become: true
         when: topo == 'generic' and init_cfg_profile is not defined and use_ipv6_mgmt | default(false) | bool
 
-      - name: Finalize Generic PG allocation using native port headroom limits
+      - name: Finalize Generic PG allocation and default PFC watchdog
         generate_golden_config_db:
           topo_name: "{{ topo }}"
           hwsku: "{{ hwsku }}"
@@ -1233,26 +1217,6 @@
         retries: 20
         delay: 3
         when: topo == 'generic' and init_cfg_profile is not defined
-
-      - name: Read loaded Generic default PFC watchdog policy
-        command:
-          argv:
-            - sonic-cfggen
-            - -d
-            - -v
-            - "DEVICE_METADATA.localhost.get('default_pfcwd_status', 'enable')"
-        register: generic_pfcwd_policy
-        changed_when: false
-        become: true
-        when: topo == 'generic' and init_cfg_profile is not defined
-
-      - name: Start default PFC watchdog for Generic topology
-        command: pfcwd start_default
-        become: true
-        when:
-          - topo == 'generic'
-          - init_cfg_profile is not defined
-          - generic_pfcwd_policy.stdout | trim | lower == 'enable'
 
       - name: Validate breakout config params
         assert:
@@ -1632,19 +1596,13 @@
         shell: config save -y
         when: save is defined and save|bool == true
 
-      - name: Remove Generic layout inputs only after successful ordinary restoration
-        file:
-          path: "{{ item }}"
-          state: absent
-        loop:
-          - /host/port_config_generic.json
-          - /etc/sonic/port_config_generic.json
+      - name: Remove Generic layout marker after ordinary restoration
+        file: path={{ item }} state=absent
+        loop: [/host/port_config_generic.json, /etc/sonic/port_config_generic.json]
         become: true
         when:
-          - topo != 'generic'
-          - init_cfg_profile is not defined
-          - (generic_port_config_state | default({})).get('needs_restore', false)
-          - save | default(false) | bool
+          - topo != 'generic' and init_cfg_profile is not defined
+          - (generic_port_config_state | default({})).get('needs_restore', false) and (save | default(false) | bool)
 
       - name: remove running golden config file if exists
         become: True

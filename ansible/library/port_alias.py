@@ -483,6 +483,7 @@ def main():
             collect_local_fanouts=dict(type='bool', default=False),
             restore_only=dict(type='bool', default=False),
             inspect_config=dict(type='bool', default=False),
+            topo_name=dict(type='str', default=''),
             device_conn=dict(type='dict', default={}),
             device_info=dict(type='dict', default={}),
             device_port_vlans=dict(type='dict', default={}),
@@ -510,7 +511,18 @@ def main():
             return
         if m_args.get('inspect_config'):
             state = generic_port_config_state(m_args['hwsku'], m_args['dut_name'])
-            module.exit_json(ansible_facts={'generic_port_config_state': state})
+            facts = {'generic_port_config_state': state}
+            if m_args.get('topo_name') == 'generic':
+                saved = state['config'] or {}
+                vlan = ((saved.get('config') or {}).get('VLAN') or {}).get('Vlan1000') or {}
+                if (not saved or int(saved.get('min_subports', 0)) != int(m_args['min_subports'])
+                        or list(vlan.get('dhcp_servers', [])) != list(m_args['dhcp_servers'])
+                        or list(vlan.get('dhcpv6_servers', [])) != list(m_args['dhcpv6_servers'])
+                        or not saved.get('fanout_config')):
+                    module.fail_json(msg="Generic layout is missing or out of date on {}; "
+                                         "run add-topo before deploy-mg".format(m_args['dut_name'] or m_args['hwsku']))
+                facts.update(generic_layout=saved, fanout_targets=saved['fanout_config'])
+            module.exit_json(ansible_facts=facts)
             return
         if m_args.get('fanout_layout') is not None:
             path = "/etc/sonic/config_db.json"

@@ -457,4 +457,16 @@ class GenericConfigDB:
             for path in (golden_path, backup_path):
                 with open(path, "w") as config_file:
                     json.dump(configured, config_file, indent=4)
-        self.module.exit_json(changed=bool(delta), msg="Finalized Generic lossless QoS using native port limits")
+        pfcwd_started = False
+        if not self.module.check_mode:
+            rc, out, err = self.module.run_command(
+                ["sonic-cfggen", "-d", "-v", "DEVICE_METADATA.localhost.get('default_pfcwd_status', 'enable')"])
+            if rc != 0:
+                self.module.fail_json(msg="Failed to read Generic PFC watchdog policy: {}".format(err))
+            if out.strip().lower() == "enable":
+                rc, _, err = self.module.run_command(["pfcwd", "start_default"])
+                if rc != 0:
+                    self.module.fail_json(msg="Failed to start Generic PFC watchdog: {}".format(err))
+                pfcwd_started = True
+        self.module.exit_json(changed=bool(delta or pfcwd_started),
+                              msg="Finalized Generic lossless QoS using native port limits")
