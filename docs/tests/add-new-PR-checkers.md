@@ -119,4 +119,3 @@ Use another template (`.azure-pipelines/run-test-elastictest-template.yml`) to t
 
 By following these steps, you can successfully add a new PR checker for your new topology and ensure it runs in the Impacted Area-based PR testing when relevant changes are made.
 If you have any questions or need further assistance, please feel free to contact `sonicelastictest@microsoft.com`.
-
