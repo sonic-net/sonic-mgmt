@@ -572,7 +572,8 @@ def generate_fanout_config(config, layout, cages):
         for row in rows.values():
             if isinstance(row, dict) and any(
                     set(row[f] if isinstance(row[f], list) else str(row[f]).split(",")) & owned
-                    for f in ("port", "ports", "members", "ifname", "interface") if f in row):
+                    for f in ("port", "ports", "members", "ifname", "interface", "src_port", "dst_port")
+                    if f in row):
                 raise ValueError("Unsupported native fanout port dependency in " + table)
     desired_members = fanout_vlan_members(layout)
     allowed_vlans = (
@@ -664,6 +665,15 @@ def generate_fanout_config(config, layout, cages):
                     raise ValueError("Nonuniform native fanout {} in {}".format(key, cage))
                 if values:
                     target[key] = copy.deepcopy(next(value[key] for value in references if key in value))
+            if not same_port and "fec" not in target and "fec" not in row:
+                speed_peers = [p.get("fec") for n, p in config["PORT"].items()
+                               if n not in owned and str(p.get("speed")) == str(row["speed"])
+                               and p.get("fec") != "none"]
+                if speed_peers and len(set(speed_peers)) == 1:
+                    if speed_peers[0] is not None:
+                        target["fec"] = copy.deepcopy(speed_peers[0])
+                elif layout.get("restore") and str(row["speed"]) in ("100000", "400000"):
+                    target["fec"] = "rs"
             for field, value in row.items():
                 if field in ("alias", "index", "subport"):
                     continue
@@ -671,7 +681,8 @@ def generate_fanout_config(config, layout, cages):
                     previous[field] if field in previous
                     and port_field_value(field, previous[field]) == port_field_value(field, value) else value)
             generated["PORT"][name] = target
-        generated.setdefault("BREAKOUT_CFG", {}).setdefault(cage, {})["brkout_mode"] = mode
+        if _port_signature(current) != _port_signature(selected) or cage in config.get("BREAKOUT_CFG", {}):
+            generated.setdefault("BREAKOUT_CFG", {}).setdefault(cage, {})["brkout_mode"] = mode
     for table, replacement in (("VLAN_MEMBER", desired_members), ("DEVICE_NEIGHBOR", desired_neighbors)):
         rows = {key: value for key, value in config.get(table, {}).items()
                 if (key.split("|")[-1] if table == "VLAN_MEMBER" else key) not in owned}
@@ -699,6 +710,9 @@ def generate_fanout_config(config, layout, cages):
 def fanout_running_matches(running, desired, layout, cages):
     """Return True when the fanout's running CONFIG_DB already matches the owned cage layout."""
     if not isinstance(running, dict) or not isinstance(running.get("PORT"), dict):
+        return False
+    if ({k: v for k, v in running.get("BREAKOUT_CFG", {}).items() if k in layout["cages"]}
+            != {k: v for k, v in desired.get("BREAKOUT_CFG", {}).items() if k in layout["cages"]}):
         return False
     owned = {name for cage in layout["cages"] for choice in cages[cage] for name in choice["ports"]}
     running_ports = {name: row for name, row in running["PORT"].items() if name in owned}
