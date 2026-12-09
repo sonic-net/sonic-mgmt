@@ -2932,11 +2932,12 @@ generic_config_updater/test_pfcwd_status.py:
 
 generic_config_updater/test_pg_headroom_update.py:
   skip:
-    reason: "Unsupported topology or platform."
+    reason: "Unsupported topology or platform. Lossless PG headroom (pg_lossless BUFFER_PROFILE) is not configured on lossy-only topologies."
     conditions_logical_operator: "OR"
     conditions:
       - "topo_type in ['bmc', 'm0', 'm1', 'mx']"
       - "asic_type in ['cisco', 'cisco-8000'] and topo_type in ['t2', 'lrh', 'urh']"
+      - *lossyTopos
 
 generic_config_updater/test_srv6:
   skip:
