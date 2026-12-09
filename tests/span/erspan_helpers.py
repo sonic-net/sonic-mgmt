@@ -2,11 +2,15 @@
 Helper functions for ERSPAN sampled port mirroring with truncation tests.
 '''
 
-import json
 import time
 import logging
+from contextlib import contextmanager
+from socket import IPPROTO_GRE, IPPROTO_TCP
+
+import pytest
 
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.sonic_db import AsicDbCli, SonicDbCli
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
@@ -15,17 +19,22 @@ logger = logging.getLogger(__name__)
 # We send NUM_SAMPLES * sample_rate packets so that the expected mirrored
 # packets are within the expected range.
 NUM_SAMPLES = 10000
-MIN_EXPECTED_SAMPLES = int(0.95 * NUM_SAMPLES)
-MAX_EXPECTED_SAMPLES = int(1.05 * NUM_SAMPLES)
+SAMPLE_COUNT_TOLERANCE = 0.05
+MIN_EXPECTED_SAMPLES = int((1 - SAMPLE_COUNT_TOLERANCE) * NUM_SAMPLES)
+MAX_EXPECTED_SAMPLES = int((1 + SAMPLE_COUNT_TOLERANCE) * NUM_SAMPLES)
 
-# ERSPAN encapsulation overhead, measured on hardware (see the test plan section
-# "ERSPAN Packet Structure"). A mirrored frame prepends:
-#   Outer Ethernet (14B) + Outer IP (20B) + GRE + vendor/ERSPAN shim (28B) = 62B.
-# So a mirrored frame length = ENCAP_OVERHEAD + min(original_len, truncate_size)
+# Estimated encapsulation overhead for length checks, not an inner-frame offset.
 ENCAP_OVERHEAD = 62
 
 # Allowance (bytes) for trailing padding / alignment some platforms add.
 MIRROR_LEN_TOLERANCE = 8
+
+# Destination MAC (6B), source MAC (6B), and EtherType (2B).
+ETHERNET_HEADER_LEN = 14
+
+# Mellanox GRE payload starts with 22 bytes of metadata.
+MIRROR_GRE_PROTOCOL = 0x8949
+MIRROR_GRE_METADATA_LEN = 22
 
 
 def expected_mirror_len(original_len, truncate_size=0):
@@ -39,7 +48,28 @@ def expected_mirror_len(original_len, truncate_size=0):
     return ENCAP_OVERHEAD + inner
 
 
-def collect_erspan_packets(ptfadapter, gre_egress_ports, mirror_session_info, timeout=15):
+def _matches_probe(raw, expected_probe, metadata_len):
+    '''Match inner IP addresses and TCP ports against the sent test packet.'''
+    from scapy.layers.inet import IP, TCP, GRE
+    from scapy.layers.l2 import Ether
+
+    outer = Ether(raw)
+    gre = outer[IP].payload
+    pytest_assert(isinstance(gre, GRE) and gre.proto == MIRROR_GRE_PROTOCOL,
+                  'Unsupported GRE encapsulation for inner probe matching')
+    frame = bytes(gre.payload)[metadata_len:]
+    pytest_assert(len(frame) >= ETHERNET_HEADER_LEN, 'Incomplete mirrored Ethernet header')
+    inner = Ether(frame)
+    if IP not in inner:
+        return False
+    ip = inner[IP]
+    if (ip.src, ip.dst, ip.proto) != (expected_probe[IP].src, expected_probe[IP].dst, IPPROTO_TCP):
+        return False
+    pytest_assert(isinstance(ip.payload, TCP), 'Matching probe has an incomplete TCP header')
+    return (ip[TCP].sport, ip[TCP].dport) == (expected_probe[TCP].sport, expected_probe[TCP].dport)
+
+
+def collect_erspan_packets(ptfadapter, gre_egress_ports, mirror_session_info, timeout=15, expected_probe=None):
     '''
     Drain packets on gre_egress_ports and return only those that look like
     ERSPAN frames for THIS mirror session.
@@ -50,13 +80,16 @@ def collect_erspan_packets(ptfadapter, gre_egress_ports, mirror_session_info, ti
         - outer IP.src == session src_ip
         - outer IP.dst == session dst_ip
         - GRE.proto    == session gre_type
-        - IP.proto     == 47 (GRE)
+        - IP.proto     == IPPROTO_GRE (when inner probe filtering is enabled)
 
     Args:
         ptfadapter:           ptfadapter fixture
         gre_egress_ports:     list of PTF port indices to drain
         mirror_session_info:  dict with src_ip, dst_ip, gre_type (hex string like "0x8949")
+                              and platform-selected gre_metadata_len for probe filtering.
         timeout:              seconds to keep polling
+        expected_probe:       Sent test packet used to match inner IPs/TCP ports.
+                              If None, only filter by the outer mirror-session headers.
 
     Returns:
         list of raw packet bytes for each matching ERSPAN frame.
@@ -71,12 +104,19 @@ def collect_erspan_packets(ptfadapter, gre_egress_ports, mirror_session_info, ti
     matched = []
     total_seen = 0
     skipped_reasons = {'parse_fail': 0, 'no_ip_gre': 0, 'wrong_ip': 0, 'wrong_gre_proto': 0}
+    if expected_probe is not None:
+        pytest_assert('gre_metadata_len' in mirror_session_info,
+                      'Probe filtering requires a platform-selected GRE metadata length')
+        metadata_len = mirror_session_info['gre_metadata_len']
+        skipped_reasons['not_test_traffic'] = 0
 
     end_time = time.time() + timeout
     while time.time() < end_time:
         any_pkt_this_round = False
         for port in gre_egress_ports:
-            r = ptfadapter.dataplane.poll(device_number=0, port_number=port, timeout=0.1)
+            # Drain active collector members without waiting on idle LAG members.
+            poll_timeout = 0 if len(gre_egress_ports) > 1 else 0.1
+            r = ptfadapter.dataplane.poll(device_number=0, port_number=port, timeout=poll_timeout)
             if r is None:
                 continue
             # poll returns (port, pkt, ts) or (dev, port, pkt, ts) depending on PTF version
@@ -95,11 +135,17 @@ def collect_erspan_packets(ptfadapter, gre_egress_ports, mirror_session_info, ti
                 continue
             ip = pkt[IP]
             gre = pkt[GRE]
+            if expected_probe is not None and (ip.proto != IPPROTO_GRE or not isinstance(ip.payload, GRE)):
+                skipped_reasons['no_ip_gre'] += 1
+                continue
             if ip.src != src_ip or ip.dst != dst_ip:
                 skipped_reasons['wrong_ip'] += 1
                 continue
             if int(gre.proto) != gre_proto:
                 skipped_reasons['wrong_gre_proto'] += 1
+                continue
+            if expected_probe is not None and not _matches_probe(raw, expected_probe, metadata_len):
+                skipped_reasons['not_test_traffic'] += 1
                 continue
             matched.append(bytes(raw))
 
@@ -121,116 +167,117 @@ ERSPAN_SRC_IP = "10.1.0.32"
 ERSPAN_DST_IP = "10.20.0.33"
 ERSPAN_DST_PREFIX = "10.20.0.33/32"
 ERSPAN_DSCP = "8"
-ERSPAN_TTL = "64"
+# The collector captures before its peer routes the packet; prevent a return hop.
+ERSPAN_TTL = "1"
 ERSPAN_GRE_TYPE = "0x8949"
 ERSPAN_QUEUE = "0"
 ERSPAN_DEFAULT_DIRECTION = "rx"
 
-# Synthetic unicast destination MAC for ERSPAN sampling probe traffic. A static FDB
-# entry pins this MAC to the mirror source port so probes are unicast to a single port
-# RX probes injected on the source port are ingress-sampled then same-port dropped;
-# TX probes injected on the tx_ingress peer are forwarded out the source port (egress-sampled).
-PROBE_UNICAST_DST_MAC = "02:11:22:33:44:55"
+
+@contextmanager
+def collect_cleanup_error(errors, action):
+    try:
+        yield
+    except (Exception, pytest.fail.Exception) as exc:
+        errors.append(f'{action}: {exc}')
 
 
-def apply_static_fdb(duthost, vlan_id, port, mac, op="SET", ignore_errors=False):
-    '''
-    Program (op="SET") or remove (op="DEL") a static FDB entry mapping `mac` to
-    `port` in Vlan<vlan_id> via swssconfig, so unicast frames destined to `mac`
-    are forwarded only out `port` instead of being flooded to the whole VLAN.
-    '''
-    fdb_mac = mac.replace(":", "-")
-    entry = [{
-        "FDB_TABLE:Vlan{}:{}".format(vlan_id, fdb_mac): {
-            "port": port,
-            "type": "static",
-        },
-        "OP": op,
-    }]
-    dut_json = "/tmp/erspan_fdb_{}.json".format(fdb_mac)
-    ctr_json = "/erspan_fdb_{}.json".format(fdb_mac)
-    duthost.copy(content=json.dumps(entry), dest=dut_json)
-    duthost.command("docker cp {} swss:{}".format(dut_json, ctr_json),
-                    module_ignore_errors=ignore_errors)
-    duthost.command("docker exec -i swss swssconfig {}".format(ctr_json),
-                    module_ignore_errors=ignore_errors)
-    duthost.command("docker exec -i swss rm -f {}".format(ctr_json), module_ignore_errors=True)
-    duthost.command("rm -f {}".format(dut_json), module_ignore_errors=True)
+def remove_mirror_session(duthost, session_name, *, on_binding=None, pending_cleanup=None):
+    '''Remove owned bindings and export. Per-test finalizers pass pending_cleanup for one retry.'''
+    errors = []
+    to_detach = set()
+    attempts = 2 if pending_cleanup is not None else 1
+    if pending_cleanup is not None:
+        pending_cleanup.discard(session_name)
 
-    if ignore_errors:
-        return
+    def remove_config(action, remove):
+        for _ in range(attempts):
+            previous = len(errors)
+            with collect_cleanup_error(errors, action):
+                remove()
+            if len(errors) == previous:
+                return
+        if pending_cleanup is not None:
+            pending_cleanup.add(session_name)
 
-    def _fdb_applied():
-        count = int(duthost.shell(
-            "show mac | grep -i {} | grep -w {} | wc -l".format(mac, port))["stdout"])
-        return count >= 1 if op == "SET" else count == 0
+    def remove_bindings():
+        bindings = [key for key, entry in sample_bindings(duthost).items()
+                    if entry.get('mirror_session') == session_name]
+        to_detach.update(bindings)
+        # A failed add can still leave a binding.
+        if bindings and on_binding is not None:
+            on_binding(session_name)
+        for port, direction in bindings:
+            with collect_cleanup_error(errors, f'remove {port}|{direction}'):
+                duthost.command('config mirror_session sample remove {} {} {}'.format(session_name, port, direction))
 
-    pytest_assert(
-        wait_until(10, 1, 0, _fdb_applied),
-        "Static FDB {} for {} was not applied".format(op, mac))
+    def remove_export():
+        if config_db_key_exists(duthost, 'MIRROR_SESSION|' + session_name):
+            duthost.command('config mirror_session remove {}'.format(session_name))
 
-
-def remove_mirror_session(duthost, session_name):
-    '''Remove a mirror session, ignoring errors if it does not exist.'''
-    duthost.command(
-        'config mirror_session remove {}'.format(session_name),
-        module_ignore_errors=True)
+    remove_config('read sampled bindings', remove_bindings)
+    for port, direction in sorted(to_detach):
+        with collect_cleanup_error(errors, f'wait for {port}|{direction} to detach'):
+            wait_for_sample_binding(duthost, port, direction, enabled=False)
+    remove_config('remove export', remove_export)
+    if errors:
+        pytest.fail('Cleanup of {} failed:\n{}'.format(session_name, '\n'.join(errors)))
 
 
-def get_mirror_session_config_db_field(duthost, session_name, field):
-    '''Return a CONFIG_DB MIRROR_SESSION field value (empty string when unset).'''
+def sample_bindings(duthost):
+    db = SonicDbCli(duthost, 'CONFIG_DB')
+    keys = db.get_keys('PORT_MIRROR_SAMPLE|*', raise_error_when_not_found=False)
+    return {tuple(key.split('|')[1:]): db.hget_all(key) for key in keys if key}
+
+
+def wait_for_sample_binding(duthost, port, direction, enabled=True):
+    '''The export can be active before the source attachment is programmed.'''
+    asic = AsicDbCli(duthost)
+    oid = SonicDbCli(duthost, 'COUNTERS_DB').hget_key_value('COUNTERS_PORT_NAME_MAP', port)
+    stages = {'rx': ['INGRESS'], 'tx': ['EGRESS'], 'both': ['INGRESS', 'EGRESS']}[direction]
+
+    def ready():
+        fields = asic.hget_all('{}:{}'.format(asic.ASIC_PORT_TABLE, oid))
+        for stage in stages:
+            prefix = 'SAI_PORT_ATTR_' + stage
+            sample = fields.get(prefix + '_SAMPLEPACKET_ENABLE', 'oid:0x0')
+            mirror = fields.get(prefix + '_SAMPLE_MIRROR_SESSION', '0:null')
+            if enabled and (sample == 'oid:0x0' or not mirror.startswith('1:oid:')):
+                return False
+            if not enabled and (sample != 'oid:0x0' or mirror not in ('0:', '0:null')):
+                return False
+        return bool(fields)
+
+    pytest_assert(wait_until(30, 1, 0, ready), 'Sample binding {} {} did not converge (enabled={})'.format(
+        port, direction, enabled))
+
+
+def config_db_key_exists(duthost, key):
+    '''Return True if the CONFIG_DB key exists.'''
     output = duthost.shell(
-        'redis-cli -n 4 hget "MIRROR_SESSION|{}" "{}"'.format(session_name, field))
-    return output['stdout'].strip()
-
-
-def mirror_session_config_db_exists(duthost, session_name):
-    '''Return True if the CONFIG_DB MIRROR_SESSION key for session_name exists.'''
-    output = duthost.shell(
-        'redis-cli -n 4 exists "MIRROR_SESSION|{}"'.format(session_name))
+        'redis-cli -n 4 exists "{}"'.format(key))
     return output['stdout'].strip() == '1'
 
 
 def assert_mirror_session_config_db_fields(duthost, session_name, expected_fields):
-    '''Assert each CONFIG_DB MIRROR_SESSION field matches its expected value.'''
+    '''Assert export fields; None means the field must be absent, not just empty.'''
+    fields = SonicDbCli(duthost, 'CONFIG_DB').hget_all('MIRROR_SESSION|' + session_name)
     for field, expected in expected_fields.items():
-        actual = get_mirror_session_config_db_field(duthost, session_name, field)
+        actual = fields.get(field)
         pytest_assert(
-            actual == str(expected),
+            actual == expected,
             "CONFIG_DB MIRROR_SESSION|{} field '{}' should be {!r}, got {!r}".format(
-                session_name, field, str(expected), actual))
+                session_name, field, expected, actual))
 
 
-def create_erspan_session_config(duthost, session_name, sample_rate=None,
-                                 truncate_size=None, source_port=None,
-                                 direction=None, module_ignore_errors=False):
-    '''
-    Create an ERSPAN mirror session via the config CLI using the shared ERSPAN_*
-    endpoint constants.
-
-    A leftover session with the same name (e.g. from a previously crashed run) is
-    removed first so the create always starts from a clean slate.
-
-    source_port / direction are appended as positional CLI args when provided
-    (direction is only appended together with source_port, matching the CLI's
-    positional order). sample_rate / truncate_size are appended as --flags only
-    when not None (note that 0 IS appended, since the CLI accepts 0 to mean
-    "disabled"). When module_ignore_errors is True the non-zero rc is returned
-    instead of raising, so negative tests can inspect it.
-
-    Returns the duthost.command result dict.
-    '''
-    if direction is not None and source_port is None:
-        raise ValueError(
-            'direction is only applied together with source_port; pass source_port too')
-    remove_mirror_session(duthost, session_name)
+def create_erspan_session_config(duthost, session_name, source_port, direction, sample_rate=None,
+                                 truncate_size=None, module_ignore_errors=False):
+    '''Create a destination-only export, then return the result of the binding CLI (also used by negative tests).'''
     cmd = 'config mirror_session erspan add {} {} {} {} {} {} {}'.format(
         session_name, ERSPAN_SRC_IP, ERSPAN_DST_IP,
         ERSPAN_DSCP, ERSPAN_TTL, ERSPAN_GRE_TYPE, ERSPAN_QUEUE)
-    if source_port is not None:
-        cmd += ' {}'.format(source_port)
-        if direction is not None:
-            cmd += ' {}'.format(direction)
+    duthost.command(cmd)
+    cmd = 'config mirror_session sample add {} {} {}'.format(session_name, source_port, direction)
     if sample_rate is not None:
         cmd += ' --sample_rate {}'.format(sample_rate)
     if truncate_size is not None:

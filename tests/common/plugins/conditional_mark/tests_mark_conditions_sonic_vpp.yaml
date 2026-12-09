@@ -95,9 +95,12 @@ configlet/test_add_rack.py::test_add_rack:
 #######################################
 copp/test_copp.py:
   skip:
-    reason: "CoPP on VPP is currently validated only on the t1-lag topology"
+    reason: "CoPP on VPP is currently validated only on the t0 and t1-lag topologies"
     conditions:
-      - "asic_type in ['vpp'] and (topo_type != 't1' or topo_name != 't1-lag')"
+      - >-
+        asic_type in ['vpp'] and
+        not ((topo_type == 't0' and topo_name == 't0') or
+             (topo_type == 't1' and topo_name == 't1-lag'))
 
 #######################################
 #####           Decap             #####
@@ -111,19 +114,15 @@ decap/test_subnet_decap.py:
       - "asic_type in ['vpp']"
 
 #######################################
-#####           Drop              #####
-#######################################
-drop_packets/test_configurable_drop_counters.py:
-  skip:
-    reason: >
-            Failed/Errored: To be included
-    conditions_logical_operator: or
-    conditions:
-      - "asic_type in ['vpp']"
-
-#######################################
 #####          Dualtor            #####
 #######################################
+dualtor/test_tor_ecn.py::test_dscp_to_queue_during:
+  skip:
+    reason: "SONiC-VPP has no per-queue counters, so the DSCP to queue mapping cannot be verified.
+             See https://github.com/sonic-net/sonic-mgmt/issues/29739"
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/29739 and asic_type in ['vpp']"
+
 dualtor_io/test_normal_op.py::test_upstream_standby_rx_drop_check:
   xfail:
     reason: "VPP counts ACL drops, including the standby mux port ingress drop ACL, in RX_DRP.
@@ -166,16 +165,41 @@ dut_console/test_idle_timeout.py:
     conditions:
       - "asic_type in ['vpp'] and (not platform.startswith('arm64-c8220tg_48a_o'))"
 
-#######################################
-#####         Everflow            #####
-#######################################
-everflow:
+everflow/test_everflow_ipv6.py::TestEgressEverflowIPv6::test_dscp_mirroring:
   skip:
-    reason: >
-            Unsupported
-    conditions_logical_operator: or
+    reason: "DSCP ACL rule fields are not supported by sonic-vpp"
     conditions:
-      - "asic_type in ['vpp']"
+      - "asic_type in ['vpp'] and https://github.com/sonic-net/sonic-sairedis/issues/2148"
+
+everflow/test_everflow_ipv6.py::TestIngressEverflowIPv6::test_dscp_mirroring:
+  skip:
+    reason: "DSCP ACL rule fields are not supported by sonic-vpp"
+    conditions:
+      - "asic_type in ['vpp'] and https://github.com/sonic-net/sonic-sairedis/issues/2148"
+
+everflow/test_everflow_testbed.py::TestEverflowV4EgressAclEgressMirror::test_everflow_dscp_with_policer:
+  skip:
+    reason: "Everflow DSCP policer testing is out of scope for sonic-vpp"
+    conditions:
+      - "asic_type in ['vpp'] and https://github.com/sonic-net/sonic-sairedis/issues/2148"
+
+everflow/test_everflow_testbed.py::TestEverflowV4EgressAclIngressMirror::test_everflow_dscp_with_policer:
+  skip:
+    reason: "Everflow DSCP policer testing is out of scope for sonic-vpp"
+    conditions:
+      - "asic_type in ['vpp'] and https://github.com/sonic-net/sonic-sairedis/issues/2148"
+
+everflow/test_everflow_testbed.py::TestEverflowV4IngressAclEgressMirror::test_everflow_dscp_with_policer:
+  skip:
+    reason: "Everflow DSCP policer testing is out of scope for sonic-vpp"
+    conditions:
+      - "asic_type in ['vpp'] and https://github.com/sonic-net/sonic-sairedis/issues/2148"
+
+everflow/test_everflow_testbed.py::TestEverflowV4IngressAclIngressMirror::test_everflow_dscp_with_policer:
+  skip:
+    reason: "Everflow DSCP policer testing is out of scope for sonic-vpp"
+    conditions:
+      - "asic_type in ['vpp'] and https://github.com/sonic-net/sonic-sairedis/issues/2148"
 
 #######################################
 #####           FIB               #####
@@ -535,6 +559,17 @@ snmp/test_snmp_psu.py:
     conditions_logical_operator: or
     conditions:
       - "asic_type in ['vpp'] and platform in ['x86_64-kvm_x86_64-r0']"
+
+#######################################
+#####           SSH               #####
+#######################################
+ssh/test_ssh_stress.py:
+  skip:
+    reason: "Memory doesn't recover in time after the stress on t1-lag-vpp since swss_zmq was enabled on T1:
+             AsyncDBUpdater falls behind under route churn (sonic-net/sonic-swss-common#1336).
+             See https://github.com/sonic-net/sonic-mgmt/issues/29651"
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/29651 and asic_type in ['vpp'] and topo_name == 't1-lag'"
 
 #######################################
 #####          Stress             #####

@@ -9,6 +9,7 @@ import random
 import re
 import sys
 import shutil
+import tempfile
 
 import pytest
 import yaml
@@ -56,7 +57,7 @@ from tests.common.helpers.dut_ports import encode_dut_port_name
 from tests.common.helpers.dut_utils import encode_dut_and_container_name
 from tests.common.helpers.parallel_utils import ParallelCoordinator, ParallelStatus, ParallelRunContext
 from tests.common.helpers.pfcwd_helper import TrafficPorts, select_test_ports, set_pfc_timers, \
-    is_pfcwd_hw_recovery_enabled
+    is_pfcwd_hw_recovery_enabled, HARDWARE, SOFTWARE, NATIVE
 from tests.common import constants
 from tests.common.system_utils import docker
 from tests.common.testbed import TestbedInfo
@@ -134,7 +135,8 @@ GOLDEN_CONFIG_DB_PATH_ORI = constants.GOLDEN_CONFIG_DB_PATH_ORI
 RUNTIME_MANAGED_CONFIG_RESTORE_TIMEOUT = 120
 RUNTIME_MANAGED_CONFIG_RESTORE_INTERVAL = 10
 
-pytest_plugins = ('tests.common.plugins.ptfadapter',
+pytest_plugins = ('tests.common.plugins.nasa_debug',
+                  'tests.common.plugins.ptfadapter',
                   'tests.common.plugins.ansible_fixtures',
                   'tests.common.plugins.dut_monitor',
                   'tests.common.plugins.loganalyzer',
@@ -155,7 +157,8 @@ pytest_plugins = ('tests.common.plugins.ptfadapter',
                   'tests.common.fixtures.duthost_utils',
                   'tests.common.plugins.parallel_fixture',
                   'tests.common.plugins.erspan_mirror',
-                  'tests.common.port_attributes.pytest_plugin')
+                  'tests.common.port_attributes.pytest_plugin',
+                  'tests.common.plugins.dualtor_enum_one_tor')
 
 
 # NOTE: This is to backport fix https://github.com/python/cpython/pull/126098
@@ -186,8 +189,17 @@ def pytest_addoption(parser):
     # qos_sai options
     parser.addoption("--ptf_portmap", action="store", default=None, type=str,
                      help="PTF port index to DUT port alias map")
+    parser.addoption("--hash-seed", action="store", default=None, type=int,
+                     help="Replay IPinIP hash packet generation with this integer seed")
+    parser.addoption("--hash-debug", action="store_true", default=False,
+                     help="Log IPinIP protocol distribution and ASIC_DB hash/ECMP diagnostics")
     parser.addoption("--qos_swap_syncd", action="store", type=str2bool, default=True,
                      help="Swap syncd container with syncd-rpc container")
+
+    # pfcwd: registered at the root so run_tests.sh -e reaches the prepare step too.
+    parser.addoption("--pfcwd-recovery-modes", action="store", default="native", type=str,
+                     help="PFC watchdog recovery mechanisms the pfcwd suite runs under: 'native' (the one the DUT "
+                          "boots into, default) or a comma separated list of hardware,software")
 
     # Kubernetes master options
     parser.addoption("--kube_master", action="store", default=None, type=str,
@@ -467,6 +479,15 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    # Parsed here rather than in the pfcwd conftest because mode-sensitive fixtures shared
+    # with other suites (setup_pfc_test) read it through the pfcwd_recovery_mode fixture.
+    option = config.getoption('--pfcwd-recovery-modes')
+    requested = list(dict.fromkeys(m.strip().lower() for m in option.split(',') if m.strip()))
+    if requested != [NATIVE] and (not requested or any(mode not in (HARDWARE, SOFTWARE) for mode in requested)):
+        raise pytest.UsageError('--pfcwd-recovery-modes takes {!r} or a comma separated list of {} and {}, '
+                                'got {!r}'.format(NATIVE, HARDWARE, SOFTWARE, option))
+    config.pfcwd_recovery_modes = requested
+
     if config.getoption("enable_macsec"):
         topo = config.getoption("topology")
         if topo is not None and "t2" in topo:
@@ -485,7 +506,7 @@ def _load_testbed_config(tbfile, tbname):
         if tb.get('conf-name') == tbname:
             return tb
 
-    logger.warning(f"Testbed '{tbname}' not found in '{tbfile}'")
+    logger.warning(f"Testbed '{tbname}' is not in '{tbfile}'")
     return
 
 
@@ -615,7 +636,7 @@ def converge_topo_if_needed(config):
 
         os.chmod(topo_file, original_mode)
         os.chown(topo_file, original_uid, original_gid)
-        logger.info(f"File permissions restored to {original_uid}:{original_gid}")
+        logger.info(f"File permissions restored to {original_uid}: {original_gid}")
 
         config.cache.set("converged_topo_file", topo_file)
         config.cache.set("converged_topo_backup", backup_file)
@@ -994,6 +1015,7 @@ def set_rand_one_dut_hostname(request):
             dut_hostnames = random.sample(dut_hostnames, 1)
         rand_one_dut_hostname_var = dut_hostnames[0]
         logger.info("Randomly select dut {} for testing".format(rand_one_dut_hostname_var))
+    return rand_one_dut_hostname_var
 
 
 @pytest.fixture(scope="module")
@@ -1421,6 +1443,9 @@ def fanouthosts(enhance_inventory, ansible_adhoc, tbinfo, conn_graph_facts, cred
         elif os_type == 'ixia':
             # Skip for ixia device which has no fanout
             return None
+        elif os_type == 'snappi':
+            # Skip for snappi device which has no fanout
+            return None
         else:
             pytest.fail(f"Unsupported fanout OS type {os_type} for fanout {fanout_name}")
 
@@ -1540,7 +1565,7 @@ def fanouthosts(enhance_inventory, ansible_adhoc, tbinfo, conn_graph_facts, cred
 
             logging.debug(
                 f"Added serial port mapping: {dut_name} Console{host_port} -> "
-                f"{fanout_host}:{fanout_port} (baud={link_info.get('baud_rate', '9600')})"
+                f"{fanout_host}: {fanout_port} (baud={link_info.get('baud_rate', '9600')})"
             )
 
     logging.info(f"fanouthosts fixture initialized with {len(fanout_hosts)} fanout devices")
@@ -3398,6 +3423,8 @@ def core_dump_and_config_check(duthosts, tbinfo, parallel_run_context, request,
         for m in request.node.iter_markers():
             if m.name == "skip_check_dut_health":
                 check_flag = False
+        use_running_config_baseline = request.node.get_closest_marker(
+            "use_running_config_baseline") is not None
 
         module_name = request.node.name
 
@@ -3421,26 +3448,37 @@ def core_dump_and_config_check(duthosts, tbinfo, parallel_run_context, request,
 
                 logger.info("Collecting running config before test on {}".format(dut.hostname))
                 duts_data[dut.hostname]["pre_running_config"] = {}
-                if not dut.stat(path="/etc/sonic/running_golden_config.json")['stat']['exists']:
-                    logger.info("Collecting running golden config before test on {}".format(dut.hostname))
-                    dut.shell("sonic-cfggen -d --print-data > /etc/sonic/running_golden_config.json")
-                duts_data[dut.hostname]["pre_running_config"][None] = \
-                    json.loads(dut.shell("cat /etc/sonic/running_golden_config.json", verbose=False)['stdout'])
+                if use_running_config_baseline:
+                    duts_data[dut.hostname]["pre_running_config"][None] = \
+                        json.loads(dut.shell("sonic-cfggen -d --print-data", verbose=False)['stdout'])
+                else:
+                    if not dut.stat(path="/etc/sonic/running_golden_config.json")['stat']['exists']:
+                        logger.info("Collecting running golden config before test on {}".format(dut.hostname))
+                        dut.shell("sonic-cfggen -d --print-data > /etc/sonic/running_golden_config.json")
+                    duts_data[dut.hostname]["pre_running_config"][None] = \
+                        json.loads(dut.shell("cat /etc/sonic/running_golden_config.json", verbose=False)['stdout'])
 
                 if dut.is_multi_asic:
                     for asic_index in range(0, dut.facts.get('num_asic')):
                         asic_ns = "asic{}".format(asic_index)
-                        if not dut.stat(
-                                path="/etc/sonic/running_golden_config{}.json".format(asic_index))['stat']['exists']:
-                            dut.shell(
-                                "sonic-cfggen -n {} -d --print-data > /etc/sonic/running_golden_config{}.json".format(
-                                    asic_ns,
-                                    asic_index,
+                        if use_running_config_baseline:
+                            duts_data[dut.hostname]['pre_running_config'][asic_ns] = \
+                                json.loads(dut.shell("sonic-cfggen -n {} -d --print-data".format(asic_ns),
+                                                     verbose=False)['stdout'])
+                        else:
+                            if not dut.stat(
+                                    path="/etc/sonic/running_golden_config{}.json".format(asic_index)
+                            )['stat']['exists']:
+                                dut.shell(
+                                    "sonic-cfggen -n {} -d --print-data > "
+                                    "/etc/sonic/running_golden_config{}.json".format(
+                                        asic_ns,
+                                        asic_index,
+                                    )
                                 )
-                            )
-                        duts_data[dut.hostname]['pre_running_config'][asic_ns] = \
-                            json.loads(dut.shell("cat /etc/sonic/running_golden_config{}.json".format(asic_index),
-                                                 verbose=False)['stdout'])
+                            duts_data[dut.hostname]['pre_running_config'][asic_ns] = \
+                                json.loads(dut.shell("cat /etc/sonic/running_golden_config{}.json".format(asic_index),
+                                                     verbose=False)['stdout'])
 
             with SafeThreadPoolExecutor(max_workers=8) as executor:
                 for duthost in duthosts:
@@ -3989,9 +4027,22 @@ def ip_version(request):
     return request.param
 
 
+@pytest.fixture(scope="session")
+def pfcwd_recovery_mode(request):
+    """
+    The PFC watchdog recovery mechanism the current phase of the run covers, or NATIVE.
+
+    The pfcwd conftest parametrizes it (session scope) for tests under tests/pfcwd only.
+    Mode-sensitive fixtures must depend on it so a phase switch recomputes them instead
+    of reusing a value cached under the other mechanism.
+    """
+    return getattr(request, "param", None) or request.config.pfcwd_recovery_modes[0]
+
+
 @pytest.fixture(scope="module")
 def setup_pfc_test(
     duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, conn_graph_facts, tbinfo, ip_version,     # noqa F811
+    pfcwd_recovery_mode,
 ):
     """
     Sets up all the parameters needed for the PFC Watchdog tests
@@ -4000,6 +4051,8 @@ def setup_pfc_test(
         duthost: AnsibleHost instance for DUT
         ptfhost: AnsibleHost instance for PTF
         conn_graph_facts: fixture that contains the parsed topology info
+        pfcwd_recovery_mode: not read; the dependency recomputes this module-scoped setup
+            (and everything cached from it) when the pfcwd suite switches recovery phases
 
     Yields:
         setup_info: dictionary containing pfc timers, generated test ports and selected test ports
@@ -4149,7 +4202,7 @@ def build_gnmi_stubs(request):
             text=True,
             check=False  # Do not raise an exception automatically on non-zero exit
         )
-        logger.info(f"Output of {script_path}:\n{result.stdout}")
+        logger.info(f"Output of {script_path}: \n{result.stdout}")
 
         if result.returncode != 0:
             logger.error(f"{script_path} failed with exit code {result.returncode}")
@@ -4254,7 +4307,14 @@ def update_golden_config_tsa_enabled(duthost, tsa_enabled=True):
         golden_config_db.setdefault("BGP_DEVICE_GLOBAL", {}) \
                         .setdefault("STATE", {})["tsa_enabled"] = tsa_enabled_str
 
-    duthost.copy(content=json.dumps(golden_config_db, indent=4), dest=GOLDEN_CONFIG_DB_PATH)
+    tmp_file = tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False)
+    try:
+        json.dump(golden_config_db, tmp_file, indent=4)
+        tmp_file.flush()
+        tmp_file.close()
+        duthost.copy(src=tmp_file.name, dest=GOLDEN_CONFIG_DB_PATH)
+    finally:
+        os.unlink(tmp_file.name)
 
 
 @pytest.fixture(scope="module", autouse=True)

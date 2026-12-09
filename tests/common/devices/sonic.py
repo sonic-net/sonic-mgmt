@@ -574,7 +574,11 @@ class SonicHost(AnsibleHostBase):
                   ' && cat /etc/supervisor/critical_processes"'.format(service)
 
             cmds.append(cmd)
-        results = self.shell_cmds(cmds=cmds, continue_on_fail=True, module_ignore_errors=True, timeout=30)['results']
+        response = self.shell_cmds(cmds=cmds, continue_on_fail=True, module_ignore_errors=True, timeout=30)
+        if response.get('unreachable') or not isinstance(response.get('results'), list):
+            raise RuntimeError("Unable to read critical process definitions on {}: {}".format(
+                self.hostname, response.get('msg') or 'shell_cmds returned no valid results list'))
+        results = response['results']
 
         # Re-run any commands hit by the transient `docker exec` runc-setns race.
         # The target container is still running; only the new exec failed.
@@ -1081,12 +1085,19 @@ class SonicHost(AnsibleHostBase):
         return timedelta(seconds=float(uptime_text))
 
     def get_networking_uptime(self):
-        start_time = self.get_service_props("networking", props=["ExecMainStartTimestamp", ])
+        # Use monotonic time instead of wall-clock timestamps to avoid timezone parsing and clock corrections.
+        service_props = self.get_service_props("networking", props=["ExecMainStartTimestampMonotonic"])
         try:
-            return self.get_now_time() - datetime.strptime(start_time["ExecMainStartTimestamp"],
-                                                           "%a %Y-%m-%d %H:%M:%S %Z")
+            start_time_us = int(service_props["ExecMainStartTimestampMonotonic"])
+            if start_time_us <= 0:
+                raise ValueError("Networking service has no monotonic start timestamp")
+            monotonic_now = float(self.command(
+                'python3 -c "import time; print(time.clock_gettime(time.CLOCK_MONOTONIC))"')["stdout"])
+            return max(timedelta(seconds=monotonic_now) - timedelta(microseconds=start_time_us), timedelta(0))
         except Exception as e:
             logging.error("Exception raised while getting networking restart time: %s" % repr(e))
+            # Preserve the None-on-error contract documented in
+            # docs/api_wiki/sonichost_methods/get_networking_uptime.md.
             return None
 
     def get_image_info(self):
