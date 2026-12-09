@@ -385,5 +385,3 @@ None on the DUT. The PTF holds one small SA record per MACsec port.
 #### 11.2 System Test cases
 
 Run on a Broadcom DNX testbed, prepared from scratch on a master image with `t2_single_node_min_macsec`, DUT and neighbors on `256_XPN`.
-
-
