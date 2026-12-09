@@ -1,7 +1,9 @@
-from typing import Any, Dict, List
+from typing import List
 
 import pytest
+import requests
 
+from tools.skip_expiry.skip_issue_expiry_impl import reporting
 from tools.skip_expiry.skip_issue_expiry_impl.reporting import (
     _cap_backoff,
     _is_rate_limit_graphql_error,
@@ -45,58 +47,100 @@ def test_is_rate_limit_graphql_error_detects_rate_limit_signals() -> None:
     assert _is_rate_limit_graphql_error([{"type": "OTHER", "message": "failed"}]) is False
 
 
-def test_apply_field_update_if_changed_updates_cache_only_on_change() -> None:
+@pytest.mark.parametrize(
+    "headers,attempt,expected",
+    [
+        ({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "10"}, 0, 15),
+        ({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "3600", "Retry-After": "7200"}, 0, 7200),
+        ({"X-RateLimit-Remaining": "1", "X-RateLimit-Reset": "3600", "Retry-After": "42"}, 0, 42),
+        ({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "invalid"}, 0, 60),
+        ({}, 1, 120),
+    ],
+)
+def test_rate_limit_delay_respects_reset_and_retry_after(monkeypatch, headers, attempt, expected) -> None:
+    """Wait for primary quota reset or follow the secondary-limit retry delay."""
+    monkeypatch.setattr(reporting.time, "time", lambda: 0)
+    response = requests.Response()
+    response.headers.update(headers)
+    assert reporting._rate_limit_delay(response, attempt) == expected
+
+
+@pytest.mark.parametrize("outcome", ["success", "missing-result", "error", "dry-run"])
+def test_row_update_batches_changes_and_only_caches_success(outcome) -> None:
+    """Send typed changes and clears together without caching a failed or partial batch."""
     reporter = _make_reporter()
-    reporter.existing_field_values = {("master", "test/a.py::test_x"): {"owner": "alice"}}
-
-    calls: List[Dict[str, Any]] = []
-
-    def updater(item_id: str, field_name: str, value: object) -> None:
-        calls.append({"item_id": item_id, "field": field_name, "value": value})
-
-    changed = reporter._apply_field_update_if_changed(
-        item_id="item1",
-        test_id="test/a.py::test_x",
-        field_name="owner",
-        value="alice",
-        updater=updater,
+    reporter.dry_run = outcome == "dry-run"
+    reporter.field_map = {
+        name: {"id": name, "dataType": data_type}
+        for name, data_type in {
+            "branch": "TEXT", "test_id": "TEXT", "owner": "TEXT", "issue_url": "TEXT",
+            "expiry_date": "DATE", "issue_closed_at": "DATE", "age_days": "NUMBER",
+            "is_permanent_skip": "TEXT", "current_status": "SINGLE_SELECT",
+        }.items()
+    }
+    reporter.field_map["current_status"]["options"] = [{"id": "open", "name": "not-expired"}]
+    cached = {
+        "branch": "202605", "test_id": "a.py", "owner": "alice", "issue_url": "unchanged",
+        "expiry_date": "2026-12-10", "issue_closed_at": "2026-12-01",
+        "age_days": 6, "is_permanent_skip": "true", "current_status": "expired",
+    }
+    reporter.existing_field_values = {("202605", "a.py"): dict(cached)}
+    row = ReportData(
+        "a.py", "a.py", "2026-12-11", "not-expired", "unchanged", "bob",
+        {"age_days": 7, "issue_closed_at": None, "is_permanent_skip": False}, branch="202605",
     )
-    assert changed is False
-    assert calls == []
+    calls = []
 
-    changed = reporter._apply_field_update_if_changed(
-        item_id="item1",
-        test_id="test/a.py::test_x",
-        field_name="owner",
-        value="bob",
-        updater=updater,
-    )
-    assert changed is True
-    assert len(calls) == 1
-    assert reporter.existing_field_values[("master", "test/a.py::test_x")]["owner"] == "bob"
+    def request(query, variables):
+        calls.append((query, variables))
+        if outcome == "error":
+            raise RuntimeError("batch failed")
+        aliases = list(variables)[:1] if outcome == "missing-result" else variables
+        return {alias: {"projectV2Item": {"id": "item1"}} for alias in aliases}
+
+    reporter.graphql_request = request
+    if outcome in ("error", "missing-result"):
+        with pytest.raises(RuntimeError, match="batch failed|Missing field update result"):
+            reporter.update_project_item("item1", row)
+        assert reporter.existing_field_values[("202605", "a.py")] == cached
+        assert reporter.updated_count == 0
+        return
+
+    reporter.update_project_item("item1", row)
+    assert len(calls) == (0 if reporter.dry_run else 1)
+    if calls:
+        query, variables = calls[0]
+        assert "clearProjectV2ItemFieldValue" in query
+        assert {value["fieldId"]: value.get("value") for value in variables.values()} == {
+            "expiry_date": {"date": "2026-12-11"}, "current_status": {"singleSelectOptionId": "open"},
+            "owner": {"text": "bob"}, "age_days": {"number": 7.0}, "issue_closed_at": None,
+            "is_permanent_skip": {"text": "false"},
+        }
+    assert reporter.updated_count == 1
+    assert reporter.existing_field_values[("202605", "a.py")]["owner"] == "bob"
+    reporter.update_project_item("item1", row)
+    assert len(calls) == (0 if reporter.dry_run else 1)
+    assert reporter.skipped_count == 1
 
 
 def test_update_single_select_field_clears_when_option_missing() -> None:
     reporter = _make_reporter()
     reporter.field_map = {
-        "current_status": {
+        "expiry_bucket": {
             "id": "field-1",
-            "name": "current_status",
+            "name": "expiry_bucket",
             "dataType": "SINGLE_SELECT",
             "options": [{"id": "opt-1", "name": "expired"}],
         }
     }
 
-    cleared: List[Dict[str, str]] = []
-
-    def fake_clear(item_id: str, field_name: str) -> None:
-        cleared.append({"item_id": item_id, "field_name": field_name})
-
-    reporter._clear_field_value = fake_clear  # type: ignore[method-assign]
-
-    reporter._update_single_select_field("item1", "current_status", "not-expired")
-
-    assert cleared == [{"item_id": "item1", "field_name": "current_status"}]
+    calls = []
+    reporter.graphql_request = lambda query, variables: (
+        calls.append((query, variables)) or {"input0": {"projectV2Item": {"id": "item1"}}}
+    )
+    reporter._update_fields("item1", {"expiry_bucket": ">30d"})
+    assert "clearProjectV2ItemFieldValue" in calls[0][0]
+    assert calls[0][1] == {"input0": {"projectId": "project", "itemId": "item1", "fieldId": "field-1"}}
 
 
 def _project_item(item_id: str, **fields: str) -> dict:
@@ -114,6 +158,7 @@ def test_branch_rows_migrate_and_repeat_updates_without_duplicates(monkeypatch) 
         dict(_project_item("archived", test_id="old.py"), isArchived=True),
     ]
     mutations = []
+    field_requests = []
 
     def request(self, query, variables):
         if "addProjectV2DraftIssue" in query:
@@ -122,12 +167,17 @@ def test_branch_rows_migrate_and_repeat_updates_without_duplicates(monkeypatch) 
             mutations.append("create")
             return {"addProjectV2DraftIssue": {"projectItem": {"id": item["id"]}}}
         if "updateProjectV2ItemFieldValue" in query:
-            item = next(item for item in items if item["id"] == variables["itemId"])
-            nodes = item["fieldValues"]["nodes"]
-            nodes[:] = [node for node in nodes if node["field"]["name"] != variables["fieldId"]]
-            nodes.append({"text": variables["value"], "field": {"name": variables["fieldId"]}})
-            mutations.append((item["id"], variables["fieldId"], variables["value"]))
-            return {}
+            field_requests.append(variables)
+            result = {}
+            for alias, update in variables.items():
+                item = next(item for item in items if item["id"] == update["itemId"])
+                nodes = item["fieldValues"]["nodes"]
+                nodes[:] = [node for node in nodes if node["field"]["name"] != update["fieldId"]]
+                value = update["value"]["text"]
+                nodes.append({"text": value, "field": {"name": update["fieldId"]}})
+                mutations.append((item["id"], update["fieldId"], value))
+                result[alias] = {"projectV2Item": {"id": item["id"]}}
+            return result
         return {"node": {"items": {"nodes": items, "pageInfo": {"hasNextPage": False}}}}
 
     monkeypatch.setattr(ProjectV2Reporter, "graphql_request", request)
@@ -142,6 +192,8 @@ def test_branch_rows_migrate_and_repeat_updates_without_duplicates(monkeypatch) 
         reporter.upsert_project_item(row)
     assert reporter.find_existing_item("test_a.py", "master") == "legacy"
     assert reporter.find_existing_item("test_a.py", "202605") == "release"
+    assert len(field_requests) == 3
+    assert len(field_requests[-1]) == 3
     before = list(mutations)
 
     reporter = ProjectV2Reporter("token", "project")
@@ -171,7 +223,7 @@ def test_legacy_migration_respects_dry_run(dry_run: bool) -> None:
     def request(query, variables):
         if "updateProjectV2ItemFieldValue" in query:
             writes.append(variables)
-            return {}
+            return {alias: {"projectV2Item": {"id": "legacy"}} for alias in variables}
         return {"node": {"items": {"nodes": [_project_item("legacy", test_id="a.py")]}}}
 
     reporter.graphql_request = request
