@@ -317,7 +317,11 @@ def is_traffic_stopped(api, flow_names=None):
     request.rocev2_flow.choice = "per_qp"
     request.rocev2_flow.per_qp.column_names = flow_names if flow_names else []
     stats = api.get_metrics(request).rocev2_flow_per_qp_metrics
-    return all(float(fs.data_tx_rate) == 0 for fs in stats)
+    # Require BOTH TX and RX idle. stop() drives TX->0 quickly, but RX keeps draining
+    # in-flight frames for a moment; waiting for data_rx_rate==0 too lets the cumulative
+    # counters converge before we snapshot -- prevents spurious frame_delta / message_fail
+    # (even RX > TX) on the strict lossless checks.
+    return all(float(fs.data_tx_rate) == 0 and float(fs.data_rx_rate) == 0 for fs in stats)
 
 
 def start_stop(api, operation="start", op_type="protocols", waittime=10, wait_convergence=True):
@@ -341,7 +345,10 @@ def start_stop(api, operation="start", op_type="protocols", waittime=10, wait_co
     # metric can report a stale non-zero value, which would hang the full wait_until timeout.
     if op_type == "traffic" and operation == "stop":
         if wait_convergence:
-            wait_until(180, 10, 0, is_traffic_stopped, api)
+            # Poll until TX+RX are idle (counters drained) so the stats snapshot is consistent.
+            # Bounded + best-effort: wait_until returns False after the timeout (never raises),
+            # so a stale non-zero rate can't hang the run -- we just proceed and read.
+            wait_until(60, 3, 0, is_traffic_stopped, api)
     elif op_type == "traffic" and operation == "start":
         if wait_convergence:
             wait_until(180, 10, 0, is_traffic_running, api)
@@ -460,9 +467,12 @@ def run_rocev2_step(api, base_config, port_config_list, topology, *, traffic_dur
         logger.info(f"Saved IxNetwork config: {out_path}")
     start_stop(api, operation="start", op_type="protocols")
     for duthost in duthosts:
-        for asic in duthost.asics:                       # single-asic -> one asic, cli_ns_option=""
-            duthost.command(f"sonic-clear queuecounters {asic.cli_ns_option}")
-            duthost.command(f"sonic-clear pfccounters {asic.cli_ns_option}")
+        # sonic-clear queuecounters / pfccounters are multi-ASIC-aware internally (they clear
+        # every namespace) and do NOT accept -n on these builds, so the bare command is correct
+        # for single-ASIC, multi-ASIC, and multi-line-card chassis alike. The outer per-duthost
+        # loop still covers a modular chassis (one host per line card).
+        duthost.command("sonic-clear queuecounters")
+        duthost.command("sonic-clear pfccounters")
     start_stop(api, operation="start", op_type="traffic")
 
     live_rate_df = None
