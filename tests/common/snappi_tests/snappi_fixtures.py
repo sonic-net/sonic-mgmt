@@ -2706,9 +2706,9 @@ def _has_fabric_links(duthost):
 
     result = duthost.shell("show fabric counters port", module_ignore_errors=True)
     if result.get("rc", 1) != 0:
-        logger.warning("Unable to determine fabric capability for DUT {}: {}".format(
-            duthost.hostname, result.get("stderr") or result.get("msg")))
-        return False
+        raise RuntimeError("Unable to determine fabric capability for DUT {}: {}".format(
+            duthost.hostname,
+            result.get("stderr") or result.get("msg") or "rc={}".format(result.get("rc", 1))))
 
     capable = _contains_fabric_port_rows(result.get("stdout_lines", []))
     _fabric_capable_cache[duthost.hostname] = capable
@@ -2862,13 +2862,25 @@ def _parse_fabric_counter_rows(stdout_lines):
             continue
         if len(fields) <= highest_index:
             raise ValueError("Malformed fabric-counter row: {}".format(line))
+        state = fields[header[state_column]].lower()
+        if state != "up":
+            continue
         yield {
             "asic": fields[header["ASIC"]] if "ASIC" in header else "0",
             "port": fields[header["PORT"]],
-            "state": fields[header[state_column]].lower(),
+            "state": state,
             "crc": int(fields[header["CRC"]].replace(",", "")),
             "fec_uncorrectable": int(fields[header["FEC_UNCORRECTABLE"]].replace(",", "")),
         }
+
+
+def _record_host_error(context, duthost, failures, message):
+    """Append failure for selected DUTs; warn for out-of-pattern cards."""
+    # A card outside --host-pattern must never fail an unrelated traffic test.
+    if context is None or duthost.hostname in context.selected_hostnames:
+        failures.append(message)
+    else:
+        logger.warning(message)
 
 
 def _is_selected_fabric_link(context, duthost, row):
@@ -2889,23 +2901,28 @@ def clear_fabric_counters(duthost_or_hosts):
     Args:
         duthost_or_hosts: FabricCounterContext, host list, DutHosts, or a single host.
     """
-    _, hosts = _resolve_fabric_hosts(duthost_or_hosts)
+    context, hosts = _resolve_fabric_hosts(duthost_or_hosts)
     cleared_any = False
+    failures = []
     for duthost in hosts:
         try:
             result = duthost.shell("sonic-clear fabriccountersport", module_ignore_errors=True)
         except Exception as exc:
-            logger.warning("Unable to clear fabric counters on DUT {}: {!r}".format(
-                duthost.hostname, exc))
+            _record_host_error(
+                context, duthost, failures,
+                "Unable to clear fabric counters on DUT {}: {!r}".format(duthost.hostname, exc))
             continue
         if result.get("rc", 1) != 0:
-            logger.warning("Unable to clear fabric counters on DUT {}: {}".format(
-                duthost.hostname, result.get("stderr") or result.get("msg")))
+            detail = result.get("stderr") or result.get("msg") or "rc={}".format(result.get("rc", 1))
+            _record_host_error(
+                context, duthost, failures,
+                "Unable to clear fabric counters on DUT {}: {}".format(duthost.hostname, detail))
             continue
         logger.info("Cleared fabric counters on DUT:{}".format(duthost.hostname))
         cleared_any = True
     if cleared_any:
         time.sleep(1)
+    pytest_assert(not failures, "Fabric counter clear errors:\n{}".format("\n".join(failures)))
 
 
 def check_fabric_counters(duthost_or_hosts):
@@ -2923,29 +2940,27 @@ def check_fabric_counters(duthost_or_hosts):
         try:
             result = duthost.shell("show fabric counters port", module_ignore_errors=True)
         except Exception as exc:
-            logger.warning("Unable to check fabric counters on DUT {}: {!r}".format(
-                duthost.hostname, exc))
+            _record_host_error(
+                context, duthost, failures,
+                "Unable to check fabric counters on DUT {}: {!r}".format(duthost.hostname, exc))
             continue
         if result.get("rc", 1) != 0:
-            logger.warning("Unable to check fabric counters on DUT {}: {}".format(
-                duthost.hostname, result.get("stderr") or result.get("msg")))
+            detail = result.get("stderr") or result.get("msg") or "rc={}".format(result.get("rc", 1))
+            _record_host_error(
+                context, duthost, failures,
+                "Unable to check fabric counters on DUT {}: {}".format(duthost.hostname, detail))
             continue
 
         logger.info("Verifying fabric counters for DUT:{}".format(duthost.hostname))
         try:
             rows = list(_parse_fabric_counter_rows(result.get("stdout_lines", [])))
         except (TypeError, ValueError) as exc:
-            message = "Unable to parse fabric counters for DUT {}: {}".format(duthost.hostname, exc)
-            # A card outside --host-pattern must never fail an unrelated traffic test.
-            if context is None or duthost.hostname in context.selected_hostnames:
-                failures.append(message)
-            else:
-                logger.warning(message)
+            _record_host_error(
+                context, duthost, failures,
+                "Unable to parse fabric counters for DUT {}: {}".format(duthost.hostname, exc))
             continue
 
         for row in rows:
-            if row["state"] != "up":
-                continue
             if row["crc"] == 0 and row["fec_uncorrectable"] == 0:
                 continue
 
