@@ -514,10 +514,13 @@ def main():
             facts = {'generic_port_config_state': state}
             if m_args.get('topo_name') == 'generic':
                 saved = state['config'] or {}
-                vlan = ((saved.get('config') or {}).get('VLAN') or {}).get('Vlan1000') or {}
+                saved_cfg = saved.get('config') or {}
+                vlan = (saved_cfg.get('VLAN') or {}).get('Vlan1000') or {}
                 if (not saved or int(saved.get('min_subports', 0)) != int(m_args['min_subports'])
                         or list(vlan.get('dhcp_servers', [])) != list(m_args['dhcp_servers'])
                         or list(vlan.get('dhcpv6_servers', [])) != list(m_args['dhcpv6_servers'])
+                        or 'STATIC_ROUTE' not in saved_cfg
+                        or bool(saved_cfg.get('INTERFACE')) != bool(saved_cfg.get('STATIC_ROUTE'))
                         or not saved.get('fanout_config')):
                     module.fail_json(msg="Generic layout is missing or out of date on {}; "
                                          "run add-topo before deploy-mg".format(m_args['dut_name'] or m_args['hwsku']))

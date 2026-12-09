@@ -45,7 +45,10 @@ class GenericConfigDB:
         self.port_config = layout.get("config", {})
         self.service_ports = layout.get("service_ports", [])
         self.generic_headroom_limits = None
-        required_tables = ("PORT", "CABLE_LENGTH", "BREAKOUT_CFG", "INTERFACE", "VLAN", "VLAN_INTERFACE", "VLAN_MEMBER")
+        required_tables = (
+            "PORT", "CABLE_LENGTH", "BREAKOUT_CFG", "INTERFACE",
+            "STATIC_ROUTE", "VLAN", "VLAN_INTERFACE", "VLAN_MEMBER",
+        )
         if (layout.get("profile") != "generic" or layout.get("hwsku") != hwsku
                 or not self.port_config.get("PORT") or any(table not in self.port_config for table in required_tables)):
             module.fail_json(msg="Generic layout is incomplete or does not match the installed HWSKU")
@@ -61,7 +64,11 @@ class GenericConfigDB:
             metadata["default_pfcwd_status"] = "disable"
             metadata["buffer_model"] = "traditional"
 
-        config.update(copy.deepcopy(self.port_config))
+        overrides = copy.deepcopy(self.port_config)
+        static_routes = overrides.pop("STATIC_ROUTE", {})
+        config.update(overrides)
+        if static_routes:
+            config.setdefault("STATIC_ROUTE", {}).update(static_routes)
         config["DEVICE_NEIGHBOR"] = {
             name: {"name": link["peerdevice"], "port": link["peerport"]}
             for name, link in self.layout["device_conn"].items()

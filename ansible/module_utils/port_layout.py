@@ -438,11 +438,24 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
     mapped_data = [index for index in port_vlans if port_names[index] not in service_ports]
     routed_indices = mapped_data[-min(2, len(mapped_data) - 1):] if len(mapped_data) > 1 else []
     interfaces = {}
+    routed_ifnames = []
+    nexthops_v4 = []
+    nexthops_v6 = []
     for index, port_index in enumerate(routed_indices):
         name = port_names[port_index]
         interfaces[name] = {}
         interfaces[name + "|198.18.0.{}/31".format(index * 2)] = {}
         interfaces[name + "|fc00:0:1::{:x}/126".format(index * 4 + 1)] = {}
+        routed_ifnames.append(name)
+        nexthops_v4.append("198.18.0.{}".format(index * 2 + 1))
+        nexthops_v6.append("fc00:0:1::{:x}".format(index * 4 + 2))
+    static_routes = {}
+    if routed_ifnames:
+        ifname_list = ",".join(routed_ifnames)
+        static_routes = {
+            "0.0.0.0/0": {"nexthop": ",".join(nexthops_v4), "ifname": ifname_list},
+            "::/0": {"nexthop": ",".join(nexthops_v6), "ifname": ifname_list},
+        }
 
     result = {
         "config": {
@@ -450,6 +463,7 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
             "CABLE_LENGTH": {"AZURE": lengths},
             "BREAKOUT_CFG": {cage: {"brkout_mode": choice["mode"]} for cage, choice in selected.items()},
             "INTERFACE": interfaces,
+            "STATIC_ROUTE": static_routes,
         },
         "min_subports": min_subports,
         "port_vlan_map": port_vlans,
