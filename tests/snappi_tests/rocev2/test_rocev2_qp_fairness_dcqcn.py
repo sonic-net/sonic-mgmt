@@ -34,10 +34,10 @@ pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
 
 TRAFFIC_DURATION = 180     # seconds (plan: run traffic for 3 minutes)
 CNP_QUEUE = 5              # CNP control queue; its DSCP comes from the DUT DSCP->TC map
+ACK_QUEUE = 6             # ACK/NAK control queue (plan: ACK/NAK on Q6)
 LINE_RATE_PCT = 100
 COUNTER_TOLERANCE_PCT = 2
 PFC_TOLERANCE_FRAMES = 100
-SEQ_ERR_TOLERANCE_PCT = 1.0
 FAIRNESS_DEVIATION_PCT = 30   # spec: rank rates fair within 30%
 RATE_SAMPLE_START = 12        # sample after DCQCN converges
 
@@ -46,6 +46,9 @@ FAIRNESS_SCENARIOS = {
     "single_q3": [(3, 1)],
     "dual_q3q4": [(3, 1), (4, 1)],
 }
+LOSSY_QUEUES = [0, 1]    # plan: rank2 lossy, one QP per lossy queue (Q0/Q1/Q2); this DUT's
+#                          DSCP_TO_TC_MAP has no DSCP for TC2, so only Q0/Q1 are usable (same
+#                          as the sibling TC4/congestion tests).
 
 
 def _conn(q, ecn_value, priority_to_dscp):
@@ -65,10 +68,10 @@ def _conn(q, ecn_value, priority_to_dscp):
 def test_rocev2_qp_fairness_dcqcn(
                                     request,
                                     snappi_api,
+                                    duthosts,
                                     conn_graph_facts,
                                     fanout_graph_facts_multidut,
                                     get_snappi_ports,
-                                    duthosts,
                                     prio_dscp_map,
                                     ecn_ce,
                                     scenario,
@@ -80,6 +83,15 @@ def test_rocev2_qp_fairness_dcqcn(
     """
     snappi_port_list = get_snappi_ports
     pytest_require(len(snappi_port_list) >= 4, "Need minimum of 4 ports")
+    snappi_api.set_config(snappi_api.config())
+
+    def _stop_tester():
+        for _op in ("traffic", "protocols"):
+            try:
+                start_stop(snappi_api, operation="stop", op_type=_op, wait_convergence=False)
+            except Exception as _e:
+                logger.warning(f"cleanup stop {_op} failed (ignored): {_e}")
+    request.addfinalizer(_stop_tester)
 
     tconfig, plist, sports = snappi_dut_base_config(duthosts, snappi_port_list, snappi_api)
     snappi_dut_port_map = snappi_dut_port_mapping(sports)
@@ -94,19 +106,33 @@ def test_rocev2_qp_fairness_dcqcn(
 
     def lossless_cfg(q, size_mb):
         return {
+            # IxNetwork clamps RoCEv2 ib_mtu to the largest IB MTU that fits UNDER the frame
+            # MTU: mtu=5000 -> ibMTU 4096 on the wire (256 pkts / 1MB msg, per plan). Do NOT
+            # lower to 4096 (clamps ibMTU to 2048). snappi maps ib_mtu->ibMTU; clamp is server-side.
             "mtu": 5000,
             "qp_configs": [{"message_size_unit": "mb", "message_size": size_mb,
                             "dscp": priority_to_dscp[q], "ecn": ecn_ce}],
             "cnp": cnp_cfg,
             "dcqcn_settings": {"enable_dcqcn": True},
-            "connection_type": _conn(q, ecn_ce, priority_to_dscp),
+            "connection_type": _conn(ACK_QUEUE, ecn_ce, priority_to_dscp),   # ACK/NAK on Q6
             "rocev2_port_config": port_cfg,
         }
 
-    # All Tx are lossless ranks (lossy_cfg=None); pick one Rx, rest are senders.
-    topology, rx, _, used = build_incast_topology(port_ids, lossless_cfg, lossless_spec, lossy_cfg=None)
+    # Plan: rank2 is a LOSSY sender - one QP per lossy queue (Q0/Q1/Q2), ACK/NAK on Q6. It
+    # becomes the LAST Tx; the remaining Tx are the lossless ranks cycling lossless_spec.
+    lossy_cfg = {
+        "mtu": 5000,   # same ib_mtu clamp: frame mtu=5000 -> ibMTU 4096
+        "qp_configs": [{"message_size_unit": "mb", "message_size": 1,
+                        "dscp": priority_to_dscp[q], "ecn": ecn_ce} for q in LOSSY_QUEUES],
+        "cnp": cnp_cfg,
+        "dcqcn_settings": {"enable_dcqcn": True},
+        "connection_type": _conn(ACK_QUEUE, ecn_ce, priority_to_dscp),
+        "rocev2_port_config": port_cfg,
+    }
+    topology, rx, last_tx, used = build_incast_topology(port_ids, lossless_cfg, lossless_spec, lossy_cfg)
     used_lossless = sorted({q for q, _ in used})
     lossless_dscps = [priority_to_dscp[q] for q in used_lossless]
+    lossy_dscps = [priority_to_dscp[q] for q in LOSSY_QUEUES]
     logger.info(f"[{scenario}/{ecn_ce}] fairness incast rx={rx} lossless_qs={used_lossless}\n{topology}")
 
     # ---- run summary banner (attributes every stats table below to its config) ----
@@ -115,16 +141,18 @@ def test_rocev2_qp_fairness_dcqcn(
         "\n===== TC6 QP fairness (DCQCN) run summary =====\n"
         f"  mode            : dcqcn  (DCQCN ON)\n"
         f"  scenario        : {scenario}\n"
-        f"  incast          : {n_senders}:1  (rx=Port {rx}, all senders lossless ranks)\n"
+        f"  incast          : {n_senders}:1  (rx=Port {rx}, last_tx=Port {last_tx} lossy)\n"
         f"  data ECN        : {ecn_ce}\n"
         f"  line rate       : {LINE_RATE_PCT}%   duration: {TRAFFIC_DURATION}s\n"
         f"  lossless queues : {used_lossless} -> DSCPs {lossless_dscps}\n"
+        f"  lossy queues    : {LOSSY_QUEUES} -> DSCPs {lossy_dscps}\n"
+        f"  ACK/NAK queue   : {ACK_QUEUE} -> DSCP {priority_to_dscp[ACK_QUEUE]}\n"
         f"  CNP queue       : {CNP_QUEUE} -> DSCP {cnp_dscp}\n"
-        f"  fairness spec   : rank rate deviation <= {FAIRNESS_DEVIATION_PCT}%\n"
+        f"  fairness spec   : within-queue + DWRR-weighted cross-queue, dev <= {FAIRNESS_DEVIATION_PCT}%\n"
         "==============================================="
     )
 
-    qids = [f"UC{q}" for q in used_lossless + [CNP_QUEUE]]
+    qids = [f"UC{q}" for q in used_lossless + LOSSY_QUEUES + [ACK_QUEUE, CNP_QUEUE]]
     merged_df, flow_df, dut_queue_df, sched_df, port_stats_df = collect_flow_queue_stats(
         snappi_api=snappi_api, duthosts=duthosts, plist=plist, tconfig=tconfig,
         snappi_dut_port_map=snappi_dut_port_map, topology=topology,
@@ -132,21 +160,48 @@ def test_rocev2_qp_fairness_dcqcn(
         sample_start=RATE_SAMPLE_START, config_name=request.node.name)
 
     cnp_q_col = f"UC{CNP_QUEUE} totalpacket"
+    ack_q_col = f"UC{ACK_QUEUE} totalpacket"
 
-    merged_df["seq_err_pct"] = (
-        pd.to_numeric(merged_df["frame_sequence_error"], errors="coerce")
-        / pd.to_numeric(merged_df["data_frames_rx"], errors="coerce").replace(0, pd.NA) * 100)
-
-    # Per-rank fairness (rank == sending port).
-    fair_summary, per_rank = build_rank_fairness(merged_df, dsps=lossless_dscps, by="port_tx")
-    logger.info(f"Per-rank rate:\n{tabulate(per_rank, headers='keys', tablefmt='psql')}")
-    logger.info(f"Rank fairness:\n{tabulate(fair_summary, headers='keys', tablefmt='psql')}")
+    # --- Fairness oracle: weight-aware, Tx-rate, lossless-only (yxieca P2; vmittal #2) ----
+    # DWRR gives the lossless queues different weights (Q3:Q4 = 20:10 on the device), so one
+    # flat RAW bound is invalid (a correct 2:1 split would false-fail). Split it:
+    #   (1) CROSS-queue - each lossless queue vs its DWRR-weighted, offered-aware share, and
+    #   (2) WITHIN-queue - senders on ONE queue flat-fair among themselves (equal entitlement)
+    #       on data_tx_rate_live (plan = Tx-rate fairness), with a positive-sample guard.
+    # Scoped to lossless_dscps so the lossy rank2 (may legitimately drop) is excluded.
+    byq_df = build_rate_fairness_by_queue(merged_df[merged_df["ip_dscp"].isin(lossless_dscps)])
+    logger.info(f"Per-queue DWRR-weighted fairness:\n{tabulate(byq_df, headers='keys', tablefmt='psql')}")
+    within_rows = []
+    for q in used_lossless:
+        summ, per = build_rank_fairness(merged_df, dsps=[priority_to_dscp[q]], by="port_tx",
+                                        rate_col="data_tx_rate_live")
+        row = summ.iloc[0].to_dict(); row["tc"] = q
+        within_rows.append(row)
+        logger.info(f"[Q{q}] within-queue per-rank Tx rate:\n{tabulate(per, headers='keys', tablefmt='psql')}")
+    within_df = pd.DataFrame(within_rows)
 
     # CNP vs DUT Q5 (delivered to senders).
     cnp_agg_df = merged_df.groupby("port_tx", as_index=False)["cnp_rx"].sum()
     cnp_agg_df[cnp_q_col] = cnp_agg_df["port_tx"].map(dut_queue_df.set_index("snappi_port")[cnp_q_col])
     cnp_agg_df["pct_err"] = ((cnp_agg_df["cnp_rx"] - cnp_agg_df[cnp_q_col]).abs()
                              / cnp_agg_df[cnp_q_col].replace(0, pd.NA) * 100)
+    # Guard a false pass: DUT Q-counter missing/<=0 while the tester received packets -> fail
+    # (a NaN pct_err would otherwise slip through). vmittal #3.
+    cnp_agg_df["dut_counter_bad"] = (
+        (cnp_agg_df[cnp_q_col].isna() | (cnp_agg_df[cnp_q_col] <= 0)) & (cnp_agg_df["cnp_rx"] > 0))
+
+    # ACK rides Q6 toward the senders; sum ack_rx per port_tx and match the DUT UC6 counter.
+    # Scoped to the LOSSLESS senders: the lossy rank drops/retransmits, so its ACK/NAK count
+    # on Q6 legitimately diverges from the DUT counter (validated: lossless senders match to
+    # 0.00%, the lossy sender showed ~19%). vmittal #4 is satisfied on the reliable flows.
+    ack_src = merged_df[merged_df["ip_dscp"].isin(lossless_dscps)]
+    ack_agg_df = ack_src.groupby("port_tx", as_index=False)["ack_rx"].sum()
+    ack_agg_df[ack_q_col] = ack_agg_df["port_tx"].map(dut_queue_df.set_index("snappi_port")[ack_q_col])
+    ack_agg_df["pct_err"] = ((ack_agg_df["ack_rx"] - ack_agg_df[ack_q_col]).abs()
+                             / ack_agg_df[ack_q_col].replace(0, pd.NA) * 100)
+    ack_agg_df["dut_counter_bad"] = (
+        (ack_agg_df[ack_q_col].isna() | (ack_agg_df[ack_q_col] <= 0)) & (ack_agg_df["ack_rx"] > 0))
+    logger.info(f"ACK vs DUT Q{ACK_QUEUE}:\n{tabulate(ack_agg_df, headers='keys', tablefmt='psql')}")
 
     # PFC few/no on the lossless priorities - read from the authoritative DUT Tx
     # PFC counter (the snappi Rx-pause port stat is unreliable on IxNetwork).
@@ -161,20 +216,32 @@ def test_rocev2_qp_fairness_dcqcn(
     pfc_fail_expr = " or ".join(f"{c} > {PFC_TOLERANCE_FRAMES}" for c in pfc_cols)
     # ---- checks ------------------------------------------------------------
     checks = [
-        make_check(f"ip_dscp in {lossless_dscps} and message_fail != 0",
-                ["flow_name", "port_tx", "port_rx", "ip_dscp", "message_fail", "frame_delta"],
-                "Lossless: no unrecovered loss",
-                f"message_fail == 0 required for lossless DSCPs {lossless_dscps}"),
-        make_check(f"ip_dscp in {lossless_dscps} and seq_err_pct > {SEQ_ERR_TOLERANCE_PCT}",
-                ["flow_name", "port_tx", "port_rx", "ip_dscp", "frame_sequence_error", "data_frames_rx", "seq_err_pct"],
-                "Lossless: sequence errors within tolerance",
-                f"frame_sequence_error must be <= {SEQ_ERR_TOLERANCE_PCT}% of rx frames {lossless_dscps}"),
-        # ACK present and consistent on the tester (ack rides the data queue here, so
-        # there is no separate ACK-queue counter to match - verify tester tx == rx).
-        make_check(f"ip_dscp in {lossless_dscps} and (ack_tx == 0 or ack_rx != ack_tx)",
+        # --- Lossless: strict no-loss / completion / no NAK-seq (vmittal #1) ---
+        make_check(f"ip_dscp in {lossless_dscps} and (message_fail != 0 or frame_delta != 0)",
+                ["flow_name", "port_tx", "port_rx", "ip_dscp", "message_tx",
+                 "message_complete_rx", "message_fail", "frame_delta"],
+                "Lossless: all messages complete, no loss",
+                f"message_fail == 0 and frame_delta == 0 required for lossless DSCPs {lossless_dscps}"),
+        make_check(f"ip_dscp in {lossless_dscps} and (message_tx <= 0 or message_tx != message_complete_rx)",
+                ["flow_name", "port_tx", "port_rx", "ip_dscp", "message_tx", "message_complete_rx"],
+                "Lossless: positive traffic and all messages completed",
+                f"message_tx > 0 and message_tx == message_complete_rx required for {lossless_dscps}"),
+        make_check(f"ip_dscp in {lossless_dscps} and (nak_tx != 0 or nak_rx != 0 or frame_sequence_error != 0)",
+                ["flow_name", "port_tx", "port_rx", "ip_dscp", "nak_tx", "nak_rx", "frame_sequence_error"],
+                "Lossless: no NAK/sequence errors",
+                f"nak_tx=0 & nak_rx=0 & frame_sequence_error=0 required for lossless DSCPs {lossless_dscps}"),
+        # --- ACK on Q6 + DUT Q6 counter correlation (vmittal #4) ---
+        make_check(f"ip_dscp in {lossless_dscps} and ack_tx == 0",
                 ["flow_name", "port_tx", "port_rx", "ip_dscp", "ack_tx", "ack_rx"],
-                f"Lossless: ACK present and consistent {lossless_dscps}",
-                f"ack_tx > 0 and ack_rx == ack_tx required for lossless DSCPs {lossless_dscps}"),
+                f"Lossless: ACKs present {lossless_dscps}",
+                f"ack_tx > 0 required for lossless DSCPs {lossless_dscps}"),
+        make_check(f"pct_err > {COUNTER_TOLERANCE_PCT} or dut_counter_bad",
+                ["port_tx", "ack_rx", ack_q_col, "pct_err", "dut_counter_bad"],
+                f"ACK matches DUT Q{ACK_QUEUE} counter",
+                f"sum(ack_rx) per port must equal {ack_q_col} within {COUNTER_TOLERANCE_PCT}% "
+                f"and DUT Q{ACK_QUEUE} counter must be > 0 where ACKs were received",
+                override_df=ack_agg_df),
+        # --- ECN-CE + CNP presence (DCQCN) ---
         make_check(f"ip_dscp in {lossless_dscps} and ecn_ce_rx == 0",
                 ["flow_name", "port_tx", "port_rx", "ip_dscp", "ecn_ce_rx"],
                 f"Lossless: ECN-CE observed {lossless_dscps}",
@@ -183,21 +250,33 @@ def test_rocev2_qp_fairness_dcqcn(
                 ["flow_name", "port_tx", "port_rx", "ip_dscp", "cnp_tx", "cnp_rx"],
                 f"Lossless: CNP observed {lossless_dscps}",
                 f"cnp_tx > 0 and cnp_rx > 0 required for lossless DSCPs {lossless_dscps}"),
-        make_check(f"pct_err > {COUNTER_TOLERANCE_PCT}",
-                ["port_tx", "cnp_rx", cnp_q_col, "pct_err"],
+        make_check(f"pct_err > {COUNTER_TOLERANCE_PCT} or dut_counter_bad",
+                ["port_tx", "cnp_rx", cnp_q_col, "pct_err", "dut_counter_bad"],
                 f"CNP matches DUT Q{CNP_QUEUE} counter",
-                f"sum(cnp_rx) per port must equal {cnp_q_col} within {COUNTER_TOLERANCE_PCT}%",
+                f"sum(cnp_rx) per port must equal {cnp_q_col} within {COUNTER_TOLERANCE_PCT}% "
+                f"and DUT Q{CNP_QUEUE} counter must be > 0 where CNPs were received",
                 override_df=cnp_agg_df),
+        # --- PFC few/no on lossless under DCQCN ---
         make_check(pfc_fail_expr, list(pfc_sum_df.columns),
                 f"Few/no PFC on lossless priority {used_lossless} (DCQCN)",
                 f"DUT Tx PFC should be <= {PFC_TOLERANCE_FRAMES} on {used_lossless} under DCQCN",
                 override_df=pfc_sum_df),
-        # The headline check: rank rates fair within FAIRNESS_DEVIATION_PCT.
+        # --- Fairness: weight-aware (yxieca P2; vmittal #2) ---
+        make_check(f"pct_err > {FAIRNESS_DEVIATION_PCT}",
+                ["port_rx", "tc", "weight", "n_flows", "offered", "rx_rate", "expected_rate", "pct_err"],
+                "Cross-queue DWRR-weighted rate fairness",
+                f"each lossless queue must be within {FAIRNESS_DEVIATION_PCT}% of its DWRR-weighted share",
+                override_df=byq_df),
         make_check(f"deviation_pct > {FAIRNESS_DEVIATION_PCT}",
-                ["n_ranks", "min_rate", "max_rate", "mean_rate", "deviation_pct"],
-                "QP/rank rate fairness",
-                f"rank rate deviation must be <= {FAIRNESS_DEVIATION_PCT}%",
-                override_df=fair_summary),
+                ["tc", "n_ranks", "min_rate", "max_rate", "mean_rate", "deviation_pct"],
+                "Within-queue rank Tx-rate fairness",
+                f"rank Tx-rate deviation within each lossless queue must be <= {FAIRNESS_DEVIATION_PCT}%",
+                override_df=within_df),
+        make_check("min_rate <= 0",
+                ["tc", "n_ranks", "min_rate", "max_rate"],
+                "Within-queue positive traffic (every rank)",
+                "every lossless rank must show a positive Tx rate in the sampling window",
+                override_df=within_df),
     ]
     assert_queries(merged_df, checks)
     logger.info(f"*** TC6 QP fairness DCQCN [{scenario}/{ecn_ce}] PASSED ***")
