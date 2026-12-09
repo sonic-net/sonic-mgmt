@@ -1069,8 +1069,50 @@ onboarding_t1_multi_asic:
   - pfcwd/test_pfcwd_timer_accuracy.py
 
 dualtor-aa-vpp:
+  - acl/test_acl.py
   - arp/test_arp_dualtor.py
   - arp/test_arp_extended.py
+  - arp/test_arp_l3_no_rx_drop.py
+  - arp/test_arp_update.py
+  - arp/test_neighbor_mac_aging.py
+  - arp/test_neighbor_mac_noptf.py
+  - arp/test_stress_arp.py
+  - arp/test_unknown_mac.py
+  - autorestart/test_container_autorestart.py
+  - bgp/test_bgp_command.py
+  - bgp/test_bgp_dual_asn.py
+  - bgp/test_bgp_fact.py
+  - bgp/test_bgp_gr_helper.py
+  - bgp/test_bgp_peer_shutdown.py
+  - bgp/test_bgp_route_neigh_learning.py
+  - bgp/test_bgp_router_id.py
+  - bgp/test_bgp_session.py
+  - bgp/test_bgp_stress_link_flap.py
+  - bgp/test_bgp_update_timer.py
+  - bgp/test_bgpmon.py
+  - bmp/test_bmp_configdb.py
+  - bmp/test_bmp_redis_instance.py
+  - bmp/test_bmp_statedb.py
+  - bmp/test_docker_restart.py
+  - bmp/test_frr_bmp_sanity.py
+  - cacl/test_cacl_function.py
+  - cacl/test_ebtables_application.py
+  - clock/test_clock.py
+  - container_checker/test_container_checker.py
+  - container_hardening/test_container_hardening.py
+  - copp/test_copp.py
+  - crm/test_crm.py
+  - crm/test_crm_available.py
+  - database/test_db_config.py
+  - database/test_db_scripts.py
+  - db_migrator/test_migrate_dns.py
+  - decap/test_decap.py
+  - dhcp_relay/test_dhcp_relay.py
+  - dhcp_relay/test_dhcp_relay_stress.py
+  - dns/test_dns_resolv_conf.py
+  - drop_packets/test_configurable_drop_counter_monitor.py
+  - drop_packets/test_configurable_drop_counters.py
+  - drop_packets/test_drop_counters.py
   - dualtor/test_bgp_block_loopback1.py
   - dualtor/test_ipinip.py
   - dualtor/test_mux_port_iptables_entries.py
@@ -1089,12 +1131,74 @@ dualtor-aa-vpp:
   - dualtor_mgmt/test_grpc_periodical_sync.py
   - dualtor_mgmt/test_ingress_drop.py
   - dualtor_mgmt/test_server_failure.py
+  - everflow/test_everflow_ipv6.py
+  - everflow/test_everflow_testbed.py
   - fdb/test_fdb.py
   - fdb/test_fdb_churn.py
   - fdb/test_fdb_flush.py
   - fdb/test_fdb_mac_expire.py
   - fdb/test_fdb_mac_learning.py
   - fdb/test_fdb_mac_move.py
+  - fib/test_fib.py
+  - fips/test_fips.py
+  - generic_config_updater/test_aaa.py
+  - generic_config_updater/test_bgp_speaker.py
+  - generic_config_updater/test_bgpl.py
+  - generic_config_updater/test_cacl.py
+  - generic_config_updater/test_dhcp_relay.py
+  - generic_config_updater/test_ecn_config_update.py
+  - generic_config_updater/test_eth_interface.py
+  - generic_config_updater/test_ip_bgp.py
+  - generic_config_updater/test_kubernetes_config.py
+  - generic_config_updater/test_lo_interface.py
+  - generic_config_updater/test_mgmt_interface.py
+  - generic_config_updater/test_monitor_config.py
+  - generic_config_updater/test_ntp.py
+  - generic_config_updater/test_portchannel_interface.py
+  - generic_config_updater/test_syslog.py
+  - generic_config_updater/test_vlan_interface.py
+  - gnmi/test_gnmi.py
+  - gnmi/test_gnmi_configdb.py
+  - gnmi/test_gnmi_countersdb.py
+  - gnmi/test_gnoi_os.py
+  - gnmi/test_gnoi_system.py
+  - http/test_http_copy.py
+  - iface_namingmode/test_iface_namingmode.py
+  - ip/test_ip_packet.py
+  - ip/test_mgmt_ipv6_only.py
+  - ipfwd/test_dip_sip.py
+  - l2/test_l2_configure.py
+  - lldp/test_lldp.py
+  - lldp/test_lldp_syncd.py
+  - pc/test_lag_2.py
+  - pc/test_lag_member_forwarding.py
+  - pc/test_po_cleanup.py
+  - pc/test_po_update.py
+  - portstat/test_portstat.py
+  - radv/test_radv_ipv6_ra.py
+  - radv/test_radv_restart.py
+  - radv/test_radv_run.py
+  - reboot/test_reboot_blocking_mode.py
+  - route/test_default_route.py
+  - route/test_duplicate_route.py
+  - route/test_forced_mgmt_route.py
+  - route/test_route_bgp_ecmp.py
+  - route/test_route_consistency.py
+  - route/test_route_flap.py
+  - route/test_route_map_check.py
+  - route/test_route_perf.py
+  - route/test_static_route.py
+  - sflow/test_sflow.py
+  - sflow/test_sflow_drop_monitor_limit.py
+  - span/test_port_mirroring.py
+  - vlan/test_autostate_disabled.py
+  - vlan/test_host_vlan.py
+  - vlan/test_secondary_subnet.py
+  - vlan/test_sw_mode.py
+  - vlan/test_vlan.py
+  - vlan/test_vlan_ports_down.py
+  - vxlan/test_vnet_decap.py
+  - vxlan/test_vxlan_decap.py
 
 dualtor-vpp:
   - arp/test_arp_dualtor.py

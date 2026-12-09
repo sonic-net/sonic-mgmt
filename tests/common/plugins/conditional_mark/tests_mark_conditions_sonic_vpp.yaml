@@ -95,11 +95,11 @@ configlet/test_add_rack.py::test_add_rack:
 #######################################
 copp/test_copp.py:
   skip:
-    reason: "CoPP on VPP is currently validated only on the t0 and t1-lag topologies"
+    reason: "CoPP on VPP is currently validated only on the t0, dualtor-aa and t1-lag topologies"
     conditions:
       - >-
         asic_type in ['vpp'] and
-        not ((topo_type == 't0' and topo_name == 't0') or
+        not ((topo_type == 't0' and topo_name in ['t0', 'dualtor-aa']) or
              (topo_type == 't1' and topo_name == 't1-lag'))
 
 #######################################
