@@ -549,10 +549,7 @@ def generate_fanout_config(config, layout, cages):
         selected = {name: row for name, row in expected.items() if _lanes(row) <= lanes}
         candidates = [choice for choice in cages[cage] if choice["mode"] == mode
                       and _port_signature(choice["ports"]) == _port_signature(selected)]
-        if not candidates or any(
-                str(row.get(field)) != str(candidates[0]["ports"][name][field])
-                for name, row in selected.items() for field in ("alias", "index", "subport")
-                if field in candidates[0]["ports"][name]):
+        if not candidates:
             raise ValueError("Noncanonical native fanout layout for " + cage)
         covered.update(selected)
         owned.update(name for choice in cages[cage] for name in choice["ports"])
@@ -644,12 +641,18 @@ def generate_fanout_config(config, layout, cages):
                 rows.update({name + ("|" + suffix if suffix else ""): copy.deepcopy(row)
                              for name in selected for suffix, row in samples[0].items()})
                 generated[table] = rows
+        canonical = [choice for choice in cages[cage] if choice["mode"] == mode
+                     and _port_signature(choice["ports"]) == _port_signature(selected)][0]["ports"]
         for name in current:
             del generated["PORT"][name]
         for name, row in selected.items():
             previous = current.get(name, {})
             same_port = _matches_ports({"ports": {name: row}}, current)
-            target = copy.deepcopy(previous) if same_port else {}
+            target = copy.deepcopy(canonical[name])
+            if same_port:
+                for key, value in previous.items():
+                    if key not in ("alias", "index", "subport"):
+                        target[key] = copy.deepcopy(value)
             if layout.get("restore") and row.get("autoneg") != "on" and "adv_speeds" not in row:
                 target.pop("adv_speeds", None)
             references = [value for value in current.values() if _lanes(value) & _lanes(row)]
@@ -662,6 +665,8 @@ def generate_fanout_config(config, layout, cages):
                 if values:
                     target[key] = copy.deepcopy(next(value[key] for value in references if key in value))
             for field, value in row.items():
+                if field in ("alias", "index", "subport"):
+                    continue
                 target[field] = copy.deepcopy(
                     previous[field] if field in previous
                     and port_field_value(field, previous[field]) == port_field_value(field, value) else value)
@@ -705,11 +710,12 @@ def fanout_running_matches(running, desired, layout, cages):
         if layout.get("restore") and "adv_speeds" not in expected_port and "adv_speeds" in current:
             return False
         if any(field not in current or port_field_value(field, current[field]) != port_field_value(field, value)
-               for field, value in row.items()):
+               for field, value in row.items() if field not in ("alias", "index", "subport")):
             return False
         if any(field not in current
                or port_field_value(field, current[field]) != port_field_value(field, expected_port[field])
-               for field in ("mtu", "tpid", "pfc_asym", "fec", "adv_speeds") if field in expected_port):
+               for field in ("alias", "index", "subport", "mtu", "tpid", "pfc_asym", "fec", "adv_speeds")
+               if field in expected_port):
             return False
     for table in ("VLAN_MEMBER", "DEVICE_NEIGHBOR"):
         port_key = (lambda k: k.split("|")[-1]) if table == "VLAN_MEMBER" else (lambda k: k)
