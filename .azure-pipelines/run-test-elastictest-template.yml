@@ -358,6 +358,8 @@ steps:
 
         echo -e "\033[33mSONiC PR system-level test is powered by SONiC Elastictest, for any issue, please send email to sonicelastictest@microsoft.com \033[0m"
 
+    env:
+      SONIC_AUTOMATION_UMI: ""
     displayName: "Trigger Test"
 
   - task: AzureCLI@2
@@ -397,6 +399,8 @@ steps:
 
         echo -e "\033[33mSONiC PR system-level test is powered by SONiC Elastictest, for any issue, please send email to sonicelastictest@microsoft.com \033[0m"
 
+    env:
+      SONIC_AUTOMATION_UMI: ""
     displayName: "Lock Testbed"
 
   - task: AzureCLI@2
@@ -437,6 +441,8 @@ steps:
 
         echo -e "\033[33mSONiC PR system-level test is powered by SONiC Elastictest, for any issue, please send email to sonicelastictest@microsoft.com \033[0m"
 
+    env:
+      SONIC_AUTOMATION_UMI: ""
     displayName: "Prepare Testbed"
 
   - task: AzureCLI@2
@@ -476,6 +482,8 @@ steps:
 
         echo -e "\033[33mSONiC PR system-level test is powered by SONiC Elastictest, for any issue, please send email to sonicelastictest@microsoft.com \033[0m"
 
+    env:
+      SONIC_AUTOMATION_UMI: ""
     displayName: "Run test"
     timeoutInMinutes: ${{ parameters.MAX_RUN_TEST_MINUTES }}
 
@@ -492,5 +500,7 @@ steps:
         do
             python3 ./.azure-pipelines/test_plan.py cancel -i $TEST_PLAN_ID
         done
+    env:
+      SONIC_AUTOMATION_UMI: ""
     condition: always()
     displayName: "Finalize Running Test Plan"

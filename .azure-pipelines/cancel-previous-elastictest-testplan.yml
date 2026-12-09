@@ -91,4 +91,6 @@ steps:
 
         echo -e "\033[33mSONiC PR system-level test is powered by SONiC Elastictest, for any issue, please send email to sonicelastictest@microsoft.com \033[0m"
 
+    env:
+      SONIC_AUTOMATION_UMI: ""
     displayName: "Cancel previously created testplans for PR"
