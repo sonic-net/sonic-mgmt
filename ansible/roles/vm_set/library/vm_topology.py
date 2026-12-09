@@ -240,6 +240,7 @@ class VMTopology(object):
         self.fp_mtu = fp_mtu
         self.max_fp_num = max_fp_num
         self.topo = topo
+        self.pid = None
         self.dut_interfaces = dut_interfaces
         self._host_interfaces = None
         self._disabled_host_interfaces = None
@@ -462,6 +463,9 @@ class VMTopology(object):
         """Create a network namespace."""
         self.delete_network_namespace()
         VMTopology.cmd("ip netns add %s" % self.netns)
+        # The simulated NIC is an endpoint. Forwarding downstream copies can
+        # send them back through both ToRs and create a packet amplification loop.
+        VMTopology.cmd("ip netns exec %s sysctl -w net.ipv4.ip_forward=0" % self.netns)
 
     def delete_network_namespace(self):
         """Delete a network namespace."""
@@ -592,8 +596,10 @@ class VMTopology(object):
     def add_mgmt_port_to_docker(self, mgmt_bridge, mgmt_ip, mgmt_gw,
                                 mgmt_ipv6_addr=None, mgmt_gw_v6=None, extra_mgmt_ip_addr=None,
                                 api_server_pid=None):
-        if api_server_pid:
+        if api_server_pid is not None:
             self.pid = api_server_pid
+        if not self.pid:
+            raise RuntimeError("Cannot configure Docker management interface without a container PID")
         if VMTopology.intf_not_exists(MGMT_PORT_NAME, pid=self.pid):
             if api_server_pid is None:
                 self.add_br_if_to_docker(
@@ -713,8 +719,12 @@ class VMTopology(object):
             self.pid = api_server_pid
 
         if VMTopology.intf_exists(int_if, pid=self.pid):
-            VMTopology.cmd("nsenter -t %s -n ip addr flush dev %s" %
-                           (self.pid, int_if))
+            if mgmt_ipv6_addr:
+                # An interface that is given an IPv6 address has to keep its link-local address
+                VMTopology.flush_intf_addrs(int_if, pid=self.pid)
+            else:
+                VMTopology.cmd("nsenter -t %s -n ip addr flush dev %s" %
+                               (self.pid, int_if))
             VMTopology.cmd("nsenter -t %s -n ip addr replace %s dev %s" %
                            (self.pid, mgmt_ip_addr, int_if))
             if extra_mgmt_ip_addr is not None:
@@ -729,8 +739,7 @@ class VMTopology(object):
                 VMTopology.cmd(
                     "nsenter -t %s -n ip route add default via %s dev %s" % (self.pid, mgmt_gw, int_if))
             if mgmt_ipv6_addr:
-                VMTopology.cmd(
-                    "nsenter -t %s -n ip -6 addr flush dev %s" % (self.pid, int_if))
+                VMTopology.flush_intf_addrs(int_if, pid=self.pid, ipv6_only=True)
                 VMTopology.cmd("nsenter -t %s -n ip -6 addr replace %s dev %s" %
                                (self.pid, mgmt_ipv6_addr, int_if))
             if mgmt_ipv6_addr and mgmt_gw_v6:
@@ -742,8 +751,12 @@ class VMTopology(object):
     def add_ip_to_netns_if(self, int_if, ip_addr, ipv6_addr=None, default_gw=None, default_gw_v6=None):
         """Add ip address to netns interface."""
         if VMTopology.intf_exists(int_if, netns=self.netns):
-            VMTopology.cmd("ip netns exec %s ip addr flush dev %s" %
-                           (self.netns, int_if))
+            if ipv6_addr:
+                # An interface that is given an IPv6 address has to keep its link-local address
+                VMTopology.flush_intf_addrs(int_if, netns=self.netns)
+            else:
+                VMTopology.cmd("ip netns exec %s ip addr flush dev %s" %
+                               (self.netns, int_if))
             VMTopology.cmd("ip netns exec %s ip addr add %s dev %s" %
                            (self.netns, ip_addr, int_if))
             if default_gw:
@@ -752,8 +765,7 @@ class VMTopology(object):
                 VMTopology.cmd("ip netns exec %s ip route add default via %s dev %s" % (
                     self.netns, default_gw, int_if))
             if ipv6_addr:
-                VMTopology.cmd(
-                    "ip netns exec %s ip -6 addr flush dev %s" % (self.netns, int_if))
+                VMTopology.flush_intf_addrs(int_if, netns=self.netns, ipv6_only=True)
                 VMTopology.cmd("ip netns exec %s ip -6 addr replace %s dev %s" %
                                (self.netns, ipv6_addr, int_if))
                 if default_gw_v6:
@@ -1553,7 +1565,41 @@ class VMTopology(object):
                     ptf_if = PTF_FP_IFACE_TEMPLATE % host_ifindex
                     self.add_dut_if_to_docker(ptf_if, fp_port)
             else:
-                fp_port = self.duts_fp_ports[self.duts_name[0]][str(intf)]
+                # --- GUARD: check that this host-interface index actually has
+                #     a front-panel port mapping before we try to use it.
+                #
+                # WHY THIS IS NEEDED:
+                #   device_vlan_map_list is built from sonic_lab_links.csv.
+                #   If a DUT port (e.g. Ethernet200) is not cabled to the
+                #   fanout in a given lab, it will NOT appear as a link in
+                #   the CSV.  That creates a gap in the index->VLAN mapping,
+                #   which means duts_fp_ports[dut][intf_key] has no entry
+                #   for that index.
+                #
+                #   The topology usually marks such indices as disabled
+                #   (disabled_host_interfaces), but the lookup below would
+                #   dereference the mapping BEFORE the disabled list is
+                #   checked, so we would hit a KeyError.
+                #
+                # WHAT WE DO:
+                #   - If the key is missing AND the index is disabled
+                #     -> skip gracefully (warning log + return).
+                #   - If the key is missing AND the index is NOT disabled
+                #     -> raise ValueError so a real mis-configuration is
+                #       caught immediately rather than silently ignored.
+                dut_name = self.duts_name[0]
+                if str(intf) not in self.duts_fp_ports[dut_name]:
+                    if intf in self.disabled_host_interfaces:
+                        logging.warning(
+                            "add_host_ports: interface index %d is disabled and has "
+                            "no fp_port mapping for DUT %s, skipping.", intf, dut_name)
+                        return
+                    else:
+                        raise ValueError(
+                            "add_host_ports: interface index %d has no fp_port mapping "
+                            "for DUT %s and is NOT in disabled_host_interfaces. Check "
+                            "sonic_lab_links.csv / topo file." % (intf, dut_name))
+                fp_port = self.duts_fp_ports[dut_name][str(intf)]
                 ptf_if = PTF_FP_IFACE_TEMPLATE % intf
                 self.add_dut_if_to_docker(ptf_if, fp_port)
                 # only create sub interface for enabled ports defined in t0-backend
@@ -1648,7 +1694,26 @@ class VMTopology(object):
                     ptf_if = PTF_FP_IFACE_TEMPLATE % host_ifindex
                     self.remove_dut_if_from_docker(ptf_if, fp_port)
             else:
-                fp_port = self.duts_fp_ports[self.duts_name[0]][str(intf)]
+                # --- GUARD (mirror of the add_host_ports guard above).
+                #
+                # The same gap in device_vlan_map_list that can cause a
+                # KeyError during add_host_ports will also cause one
+                # during remove_host_ports when the topology is torn
+                # down.  Apply the identical "missing-key + disabled"
+                # logic so that teardown succeeds cleanly.
+                dut_name = self.duts_name[0]
+                if str(intf) not in self.duts_fp_ports[dut_name]:
+                    if intf in self.disabled_host_interfaces:
+                        logging.warning(
+                            "remove_host_ports: interface index %d is disabled and has "
+                            "no fp_port mapping for DUT %s, skipping.", intf, dut_name)
+                        return
+                    else:
+                        raise ValueError(
+                            "remove_host_ports: interface index %d has no fp_port mapping "
+                            "for DUT %s and is NOT in disabled_host_interfaces. Check "
+                            "sonic_lab_links.csv / topo file." % (intf, dut_name))
+                fp_port = self.duts_fp_ports[dut_name][str(intf)]
                 ptf_if = PTF_FP_IFACE_TEMPLATE % intf
                 self.remove_dut_if_from_docker(ptf_if, fp_port)
                 if self.dut_type == BACKEND_TOR_TYPE:
@@ -1798,6 +1863,36 @@ class VMTopology(object):
             return VMTopology.cmd('ip netns exec %s ip link set %s %s' % (netns, iface_name, state))
         else:
             return VMTopology.cmd('ip link set %s %s' % (iface_name, state))
+
+    @staticmethod
+    def flush_intf_addrs(intf, pid=None, netns=None, ipv6_only=False):
+        """Flush the configured IP addresses of an interface and keep its IPv6 link-local address.
+
+        "ip addr flush dev <intf>" also removes the IPv6 link-local address, and the kernel does not generate it again
+        while the interface stays up. Without a link-local address the kernel can not send the neighbor solicitations
+        of its reachability probes on this interface, so IPv6 connections through a gateway fail from time to time
+        with "No route to host". The IPv6 addresses are flushed by scope to leave the link-local address in place.
+
+        Only used for interfaces that are given an IPv6 address. An interface without an IPv6 address is still flushed
+        completely by its caller, so it does not start to send router solicitations.
+
+        Args:
+            intf (str): Name of the interface.
+            pid (str, optional): Pid of docker. Defaults to None.
+            netns (str, optional): netns name. Defaults to None.
+            ipv6_only (bool, optional): Flush only the IPv6 addresses. Defaults to False.
+        """
+        if pid:
+            ip_cmd = 'nsenter -t %s -n ip' % pid
+        elif netns:
+            ip_cmd = 'ip netns exec %s ip' % netns
+        else:
+            raise ValueError("A Docker PID or network namespace is required to flush interface addresses")
+
+        if not ipv6_only:
+            VMTopology.cmd('%s -4 addr flush dev %s' % (ip_cmd, intf))
+        for scope in ('global', 'site'):
+            VMTopology.cmd('%s -6 addr flush dev %s scope %s' % (ip_cmd, intf, scope))
 
     @staticmethod
     def iface_disable_txoff(iface_name, pid=None):
