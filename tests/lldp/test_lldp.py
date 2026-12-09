@@ -829,6 +829,7 @@ def test_lldp_interfaces_config_reload(duthosts, enum_rand_one_per_hwsku_fronten
         # eth0 will be verified there
         if duthost.get_facts().get("modular_chassis"):
             sup = duthosts.supervisor_nodes[0] if len(duthosts.supervisor_nodes) > 0 else None
+            pytest_assert(sup, "Failed to reload config. No supervisor node on modular chassis")
             config_reload(sup, safe_reload=True)
         else:
             sup = None
