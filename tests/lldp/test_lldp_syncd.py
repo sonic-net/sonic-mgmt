@@ -147,20 +147,36 @@ def _shutdown_startup_interface(duthost, interface, asic_str=""):
 
 
 def _build_lldpctl_lookup_map(lldpctl_interfaces):
-    """
-    Build a lookup map from lldpctl interfaces for O(1) access.
-    """
+    """Group all neighbors by interface without dropping fanout duplicates."""
     if isinstance(lldpctl_interfaces, dict):
-        return lldpctl_interfaces
+        lldpctl_interfaces = [{name: neighbor} for name, neighbor in lldpctl_interfaces.items()]
+    if not isinstance(lldpctl_interfaces, list):
+        raise TypeError("Unexpected type for lldpctl interfaces: {}".format(type(lldpctl_interfaces)))
     lldpctl_map = {}
-    if isinstance(lldpctl_interfaces, list):
-        for iface in lldpctl_interfaces:
-            key = list(iface.keys())[0]
-            lldpctl_map[key.lower()] = iface.get(key)
+    for iface in lldpctl_interfaces:
+        for name, neighbor in iface.items():
+            lldpctl_map.setdefault(name.lower(), []).append(neighbor)
     return lldpctl_map
 
 
-def _verify_interface_lldp_recovery(db_instance, interfaces, lldpctl_lookup_map, timeout=300, interval=2, delay=0):
+def _find_lldpctl_neighbor(interface, entry_content, lldpctl_lookup_map):
+    """Match the DB neighbor by system name, chassis ID and remote port ID."""
+    identity_fields = ("lldp_rem_sys_name", "lldp_rem_chassis_id", "lldp_rem_port_id")
+    if not all(entry_content.get(field) for field in identity_fields):
+        return None
+    sys_name = entry_content["lldp_rem_sys_name"]
+    for candidate in lldpctl_lookup_map.get(interface.lower(), []):
+        if not isinstance(candidate, dict):
+            continue
+        chassis = candidate.get("chassis", {}).get(sys_name, {})
+        if (sys_name in candidate.get("chassis", {})
+                and chassis.get("id", {}).get("value") == entry_content["lldp_rem_chassis_id"]
+                and candidate.get("port", {}).get("id", {}).get("value") == entry_content["lldp_rem_port_id"]):
+            return candidate
+    return None
+
+
+def _verify_interface_lldp_recovery(duthost, db_instance, interfaces, timeout=300, interval=2, delay=0):
     """
     Verify LLDP entry recovers for interface(s) after flap.
     Supports both single interface (str) and multiple interfaces (list).
@@ -168,36 +184,36 @@ def _verify_interface_lldp_recovery(db_instance, interfaces, lldpctl_lookup_map,
     if isinstance(interfaces, str):
         interfaces = [interfaces]
     pending_interfaces = set(interfaces)
-    entry_content_dict = {}
+    last_error = "No LLDP sample collected"
 
-    def _verify_lldp_entry_with_cache(db_instance, interfaces: list):
-        nonlocal entry_content_dict, pending_interfaces
-
+    def _verify_lldp_entry():
+        nonlocal pending_interfaces, last_error
+        # A flap can change which neighbor the DB selects, so refresh both sources on every retry.
+        lldpctl_lookup_map = _build_lldpctl_lookup_map(get_lldpctl_output(duthost)["lldp"]["interface"])
+        pending_interfaces = set(interfaces)
         for interface in interfaces:
-            # If content is populated for an interface, skip it in subsequent retries to save time.
-            if interface in entry_content_dict:
-                continue
             entry_content = get_lldp_entry_content(db_instance, interface)
-            # Check if LLDP entry content is populated for an interface else return false to trigger wait_until retry
-            if len(entry_content) <= 1:
-                logger.debug("Interface {} LLDP entry not yet recovered".format(interface))
-                return False
-            # Store the content in dict and move to the next interface
-            entry_content_dict[interface] = entry_content
-            pending_interfaces.remove(interface)
+            neighbor = _find_lldpctl_neighbor(interface, entry_content, lldpctl_lookup_map)
+            if neighbor is None:
+                last_error = "No matching LLDP neighbor for {}: {}".format(interface, entry_content)
+                logger.debug(last_error)
+                continue
+            try:
+                assert_lldp_entry_content(interface, entry_content, neighbor)
+            except (KeyError, pytest.fail.Exception) as error:
+                last_error = "{}: {}".format(interface, error)
+                logger.debug("LLDP entry has not converged: %s", last_error)
+            else:
+                pending_interfaces.remove(interface)
+        return not pending_interfaces
 
-        return True
-
-    result = wait_until(timeout, interval, delay, _verify_lldp_entry_with_cache, db_instance, interfaces)
+    result = wait_until(timeout, interval, delay, _verify_lldp_entry)
     pytest_assert(
         result,
-        "After interface flap, LLDP_ENTRY_TABLE entries not recovered for: {}".format(
-            ", ".join(pending_interfaces)
+        "After interface flap, LLDP_ENTRY_TABLE entries not recovered for: {}. Last mismatch: {}".format(
+            ", ".join(sorted(pending_interfaces)), last_error
         ),
     )
-
-    for interface in interfaces:
-        assert_lldp_entry_content(interface, entry_content_dict[interface], lldpctl_lookup_map.get(interface.lower()))
 
 
 def assert_lldp_interfaces(
@@ -358,35 +374,15 @@ def verify_each_interface_lldp_content(db_instance, interface, lldpctl_interface
         entry_content = get_lldp_entry_content(db_instance, interface)
         return len(entry_content) > 0
 
-    entry_content = ''
+    entry_content = {}
 
     wait_until(30, 1, 0, get_lldp_entry_content_with_retry)
 
     logger.debug("Interface {}, entry_content:{}".format(interface, entry_content))
-    # On physical fanout testbeds lldpctl can report more than one neighbor for
-    # the same front-panel port (the emulated topology peer AND the physical
-    # fanout switch). LLDP_ENTRY_TABLE stores a single neighbor per port, so
-    # pick the lldpctl entry whose chassis matches the neighbor system name the
-    # DB actually recorded; fall back to the first match for the single-neighbor
-    # case (or when the DB name is unavailable).
-    lldpctl_interface = None
-    db_sys_name = entry_content.get("lldp_rem_sys_name") if isinstance(entry_content, dict) else None
-    if isinstance(lldpctl_interfaces, dict):
-        lldpctl_interface = lldpctl_interfaces.get(interface)
-    elif isinstance(lldpctl_interfaces, list):
-        matching_ifaces = [
-            iface.get(list(iface.keys())[0])
-            for iface in lldpctl_interfaces
-            if list(iface.keys())[0].lower() == interface.lower()
-        ]
-        for candidate in matching_ifaces:
-            if not isinstance(candidate, dict):
-                continue
-            if db_sys_name is not None and db_sys_name in candidate.get("chassis", {}):
-                lldpctl_interface = candidate
-                break
-        if lldpctl_interface is None:
-            lldpctl_interface = next((c for c in matching_ifaces if isinstance(c, dict)), None)
+    lldpctl_interface = _find_lldpctl_neighbor(
+        interface, entry_content, _build_lldpctl_lookup_map(lldpctl_interfaces))
+    pytest_assert(
+        lldpctl_interface is not None, "No matching LLDP neighbor for {}: {}".format(interface, entry_content))
     assert_lldp_entry_content(interface, entry_content, lldpctl_interface)
 
 
@@ -478,11 +474,10 @@ def test_lldp_entry_table_after_cont_flap(
         )
     logger.info("Using sequential flapping interfaces: {}".format(testable_interfaces))
     asic_interface_map = group_interfaces_by_asic(duthost, testable_interfaces)
-    lldpctl_lookup_map = _build_lldpctl_lookup_map(lldpctl_interfaces)
     for asic_str, asic_interfaces in asic_interface_map.items():
         for interface in asic_interfaces:
             _shutdown_startup_interface(duthost, interface, asic_str)
-            _verify_interface_lldp_recovery(db_instance, interface, lldpctl_lookup_map, delay=10)
+            _verify_interface_lldp_recovery(duthost, db_instance, interface, delay=10)
 
 
 # Test case 4: Verify LLDP_ENTRY_TABLE after all batched interface flap
@@ -501,14 +496,13 @@ def test_lldp_entry_table_after_all_batched_flap(
     testable_interfaces = [iface for iface in lldp_entry_keys if iface != "eth0"]
     logger.info("Using bulk interface flap for {} interfaces".format(len(testable_interfaces)))
     asic_interface_map = group_interfaces_by_asic(duthost, testable_interfaces)
-    lldpctl_lookup_map = _build_lldpctl_lookup_map(lldpctl_interfaces)
     for asic_str, asic_interfaces in asic_interface_map.items():
         logger.info("Flapping interfaces: {}".format(asic_interfaces))
         # Interface range shutdown/startup is not supported in multi-asic platforms.
         for interface in asic_interfaces:
             _shutdown_startup_interface(duthost, interface, asic_str)
     # Single wait_until call checking all interfaces together
-    _verify_interface_lldp_recovery(db_instance, testable_interfaces, lldpctl_lookup_map, delay=10)
+    _verify_interface_lldp_recovery(duthost, db_instance, testable_interfaces, delay=10)
 
 
 # Test case 5: Verify LLDP_ENTRY_TABLE after system reboot
