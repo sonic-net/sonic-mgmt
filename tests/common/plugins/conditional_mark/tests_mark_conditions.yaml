@@ -526,9 +526,9 @@ bgp/test_bgp_operation_in_ro.py:
 
 bgp/test_bgp_port_disable.py:
   skip:
-    reason: "Not supported on public branches."
+    reason: "Requires caclmgrd FRR loopback ACL (sonic-host-services PR 389) and Zebra TCP VTY disabled (sonic-buildimage PR 29222) from 202611/master onward."
     conditions:
-      - "'internal' not in branch"
+      - "release != 'master' and release < '202611'"
 
 bgp/test_bgp_queue.py:
   skip:
