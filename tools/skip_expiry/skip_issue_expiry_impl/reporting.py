@@ -63,7 +63,7 @@ def _rate_limit_delay(response: requests.Response, attempt: int) -> float:
             return max(retry_after, max(0.0, float(reset) - time.time()) + 5.0)
         except ValueError:
             logger.warning("X-RateLimit-Reset header not parseable (%r)", reset)
-    return retry_after or 60.0 * (2 ** attempt)
+    return retry_after or _cap_backoff(60.0 * (2 ** attempt), 300.0)
 
 
 def _graphql_request_with_token(
@@ -531,11 +531,11 @@ class ProjectV2Reporter:
     def _update_text_field(self, item_id: str, field_name: str, value: str) -> None:
         self._update_fields(item_id, {field_name: value})
 
-    def _update_fields(self, item_id: str, values: Dict[str, object]) -> Set[str]:
+    def _update_fields(self, item_id: str, values: Dict[str, object]) -> Dict[str, object]:
         declarations: List[str] = []
         mutations: List[str] = []
         variables: Dict[str, Dict[str, object]] = {}
-        updated_fields: Set[str] = set()
+        applied_values: Dict[str, object] = {}
         for field_name, value in values.items():
             field = self._field(field_name)
             if not field or not field.get("id"):
@@ -584,13 +584,13 @@ class ProjectV2Reporter:
             declarations.append(f"${variable}: {input_type}!")
             mutations.append(f"{variable}: {operation}(input: ${variable}) {{ projectV2Item {{ id }} }}")
             variables[variable] = input_value
-            updated_fields.add(field_name)
+            applied_values[field_name] = value if field_value is not None else None
 
         if not mutations:
-            return set()
+            return {}
         if self.dry_run:
             logger.info("[DRY-RUN] update %d field(s) for item %s", len(mutations), item_id)
-            return updated_fields
+            return applied_values
 
         # Assignments and clears are idempotent, so a partially applied batch is safe to retry.
         query = f"mutation({', '.join(declarations)}) {{ {' '.join(mutations)} }}"
@@ -598,7 +598,7 @@ class ProjectV2Reporter:
         for variable in variables:
             if ((data.get(variable) or {}).get("projectV2Item") or {}).get("id") != item_id:
                 raise RuntimeError(f"Missing field update result for item {item_id}: {variable}")
-        return updated_fields
+        return applied_values
 
     def update_project_item(self, item_id: str, test_data: TestReportData) -> None:
         if not item_id:
@@ -625,19 +625,19 @@ class ProjectV2Reporter:
                 continue
             changed[field_name] = desired
 
-        updated_fields = self._update_fields(item_id, changed)
-        if not updated_fields:
+        applied_values = self._update_fields(item_id, changed)
+        if not applied_values:
             logger.info("No project field changes for test_id=%s; skipped update", test_data.test_id)
             self.skipped_count += 1
             return
 
-        for field_name in updated_fields:
+        for field_name, value in applied_values.items():
             self._set_cached_field_value(
-                test_data.test_id, field_name, changed[field_name], test_data.branch
+                test_data.test_id, field_name, value, test_data.branch
             )
         self.updated_count += 1
         logger.info(
-            "Updated project row for test_id=%s with %d changed field(s)", test_data.test_id, len(updated_fields)
+            "Updated project row for test_id=%s with %d changed field(s)", test_data.test_id, len(applied_values)
         )
 
     def upsert_project_item(self, test_data: TestReportData) -> None:

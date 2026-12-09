@@ -55,6 +55,7 @@ def test_is_rate_limit_graphql_error_detects_rate_limit_signals() -> None:
         ({"X-RateLimit-Remaining": "1", "X-RateLimit-Reset": "3600", "Retry-After": "42"}, 0, 42),
         ({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "invalid"}, 0, 60),
         ({}, 1, 120),
+        ({}, 4, 300),
     ],
 )
 def test_rate_limit_delay_respects_reset_and_retry_after(monkeypatch, headers, attempt, expected) -> None:
@@ -124,6 +125,7 @@ def test_row_update_batches_changes_and_only_caches_success(outcome) -> None:
 
 
 def test_update_single_select_field_clears_when_option_missing() -> None:
+    """Cache a missing option as cleared and retry when the option becomes available."""
     reporter = _make_reporter()
     reporter.field_map = {
         "expiry_bucket": {
@@ -138,9 +140,23 @@ def test_update_single_select_field_clears_when_option_missing() -> None:
     reporter.graphql_request = lambda query, variables: (
         calls.append((query, variables)) or {"input0": {"projectV2Item": {"id": "item1"}}}
     )
-    reporter._update_fields("item1", {"expiry_bucket": ">30d"})
+    reporter.existing_field_values[("master", "a.py")] = {
+        "branch": "master", "test_id": "a.py", "expiry_bucket": "expired",
+    }
+    row = ReportData("a.py", "a.py", "", "", "", "", {"expiry_bucket": ">30d"})
+    reporter.update_project_item("item1", row)
     assert "clearProjectV2ItemFieldValue" in calls[0][0]
     assert calls[0][1] == {"input0": {"projectId": "project", "itemId": "item1", "fieldId": "field-1"}}
+    assert reporter.existing_field_values[("master", "a.py")]["expiry_bucket"] is None
+
+    reporter.field_map["expiry_bucket"]["options"].append({"id": "opt-2", "name": ">30d"})
+    reporter.update_project_item("item1", row)
+    assert len(calls) == 2
+    assert calls[1][1]["input0"]["value"] == {"singleSelectOptionId": "opt-2"}
+    assert reporter.existing_field_values[("master", "a.py")]["expiry_bucket"] == ">30d"
+    reporter.update_project_item("item1", row)
+    assert len(calls) == 2
+    assert reporter.skipped_count == 1
 
 
 def _project_item(item_id: str, **fields: str) -> dict:
