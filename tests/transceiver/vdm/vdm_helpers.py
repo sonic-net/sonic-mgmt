@@ -598,7 +598,7 @@ def poll_vdm_republished(duthost, primary_ports, field_plan, wait_sec, not_befor
 
     ``check_ranges`` also requires each field within its operational range; without it
     only presence, finite values, and freshness are required (e.g. while links are down).
-    ``not_before`` is a DUT UTC time taken just before the operation; ``None`` checks the
+    ``not_before`` is a DUT UTC time taken just after the operation; ``None`` checks the
     current publication only. Returns the failures left when ``wait_sec`` runs out.
     """
     def _check():
