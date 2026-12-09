@@ -9,7 +9,7 @@ import socket
 from scapy.all import Ether, IPv6, ICMPv6ND_NS, ICMPv6NDOptSrcLLAddr, in6_getnsmac, \
                       in6_getnsma, inet_pton, inet_ntop
 from tests.arp.arp_utils import (clear_dut_arp_cache, fdb_cleanup, get_dut_mac,
-                                 fdb_has_mac, get_vlan_last_ipv4, get_vlan_ipv4_for_subnet,
+                                 fdb_has_mac, get_vlan_last_ipv4, get_vlan_ip_for_subnet,
                                  get_vlan_ipv6)
 from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_rand_selected_tor  # noqa: F401
 from tests.common.fixtures.ptfhost_utils import setup_vlan_arp_responder, run_icmp_responder  # noqa: F401
@@ -42,17 +42,18 @@ def ptf_interface_info(ip_and_intf_info, ptfadapter):
     """
     Get PTF interface information
     """
-    ptf_intf_ipv4_addr, _, _, _, ptf_intf_index = ip_and_intf_info
+    ptf_intf_ipv4_addr, _, ptf_intf_ipv6_addr, _, ptf_intf_index = ip_and_intf_info
     ptf_intf_mac = ptfadapter.dataplane.get_mac(0, ptf_intf_index)
     if isinstance(ptf_intf_mac, (bytes, bytearray)):
         ptf_intf_mac = ptf_intf_mac.decode()
 
     ptf_iface = f"eth{ptf_intf_index}"
-    ptf_ip = str(ptf_intf_ipv4_addr)
+    ptf_ip = str(ptf_intf_ipv4_addr) if ptf_intf_ipv4_addr is not None else None
 
     return {
         'ip': ptf_ip,
         'ipv4_addr': ptf_intf_ipv4_addr,
+        'ipv6': str(ptf_intf_ipv6_addr) if ptf_intf_ipv6_addr is not None else None,
         'mac': ptf_intf_mac,
         'index': ptf_intf_index,
         'interface': ptf_iface
@@ -67,16 +68,21 @@ def dut_interface_info(rand_selected_dut, config_facts, tbinfo, ptf_interface_in
     duthost = rand_selected_dut
     dut_mac = get_dut_mac(duthost, config_facts, tbinfo)
 
-    # Find the VLAN IP in the same subnet as PTF
-    vlan_name, dut_ipv4, prefix_len = get_vlan_ipv4_for_subnet(config_facts, ptf_interface_info['ip'])
-    if vlan_name is None:
-        # Fallback if no matching subnet found
-        vlan_name, dut_ipv4 = get_vlan_last_ipv4(config_facts)
-        prefix_len = 24
-        logger.warning("No VLAN subnet match for PTF IP %s, falling back to %s/%s",
-                       ptf_interface_info['ip'], dut_ipv4, prefix_len)
+    vlan_name, dut_ipv4, prefix_len = None, None, None
+    if ptf_interface_info['ip'] is not None:
+        vlan_name, dut_ipv4, prefix_len = get_vlan_ip_for_subnet(config_facts, ptf_interface_info['ip'])
+        if vlan_name is None:
+            # Fallback if no matching subnet found
+            vlan_name, dut_ipv4 = get_vlan_last_ipv4(config_facts)
+            prefix_len = 24
+            logger.warning("No VLAN subnet match for PTF IP %s, falling back to %s/%s",
+                           ptf_interface_info['ip'], dut_ipv4, prefix_len)
 
     vlan_name_v6, dut_ipv6 = get_vlan_ipv6(config_facts)
+    if dut_ipv4 is None:
+        pt_assert(ptf_interface_info['ipv6'] is not None, "No IPv4 or IPv6 address available on PTF interface")
+        vlan_name_v6, dut_ipv6, prefix_len = get_vlan_ip_for_subnet(config_facts, ptf_interface_info['ipv6'])
+        pt_assert(vlan_name_v6 is not None, "No VLAN IPv6 subnet matches the PTF interface address")
 
     return {
         'host': duthost,
@@ -109,20 +115,22 @@ def clean_environment(rand_selected_dut, ptfadapter):
 @pytest.fixture
 def ptf_with_ip_config(ptf_interface_info, dut_interface_info, ptfhost):
     """
-    Configure IP on PTF interface using the correct prefix length from the DUT VLAN subnet.
+    Configure IPv4 or IPv6 on PTF using the matching DUT VLAN prefix length.
     """
     ptf_info = ptf_interface_info
-    prefix_len = dut_interface_info.get('prefix_len', 24)
+    prefix_len = dut_interface_info['prefix_len']
+    is_ipv6 = dut_interface_info['ipv4'] is None
+    address = ptf_info['ipv6'] if is_ipv6 else ptf_info['ip']
+    pt_assert(address is not None, "No PTF address for the DUT VLAN address family")
+    address_config = f"{address}/{prefix_len} dev {ptf_info['interface']}"
+    # Avoid a tentative IPv6 address when the test starts pinging.
+    dad_option = " nodad" if is_ipv6 else ""
 
-    # Configure IP on PTF interface
-    ptfhost.shell(f"ip addr add {ptf_info['ip']}/{prefix_len} dev {ptf_info['interface']}",
-                  module_ignore_errors=True)
+    ptfhost.shell(f"ip addr add {address_config}{dad_option}")
 
     yield ptf_info
 
-    # Cleanup: remove IP from PTF interface
-    ptfhost.shell(f"ip addr del {ptf_info['ip']}/{prefix_len} dev {ptf_info['interface']}",
-                  module_ignore_errors=True)
+    ptfhost.shell(f"ip addr del {address_config}")
 
 
 def neighbor_learned(dut, target_ip):
@@ -344,16 +352,18 @@ def test_dut_ping_learns_mac(
     ptfhost
 ):
     """
-    Configure IP on PTF interface,
-    ping DUT from PTF,
+    Configure IPv4 or IPv6 on PTF and ping the DUT through that interface,
     then verify both sides learned MAC address
     """
     # Setup PTF and DUT info
     ptf_info = ptf_with_ip_config
     dut_info = dut_interface_info
+    ip_version = 4 if dut_info['ipv4'] is not None else 6
+    dut_ip = dut_info[f'ipv{ip_version}']
 
     # Ping DUT from PTF (3 times)
-    ping_res = ptfhost.shell(f"ping -c 3 {dut_info['ipv4']}", module_ignore_errors=True)
+    ping_res = ptfhost.shell(
+        f"ping -{ip_version} -c 3 -I {ptf_info['interface']} {dut_ip}", module_ignore_errors=True)
     pt_assert(ping_res["rc"] == 0, f"PTF ping to DUT failed: {ping_res['stdout']}")
 
     # DUT learns PTF MAC
@@ -363,6 +373,7 @@ def test_dut_ping_learns_mac(
     )
 
     # PTF learns DUT MAC
-    ptf_neigh = ptfhost.shell(f"ip neigh show {dut_info['ipv4']}")["stdout"]
+    ptf_neigh = ptfhost.shell(
+        f"ip -{ip_version} neigh show {dut_ip} dev {ptf_info['interface']}")["stdout"]
     pt_assert(dut_info['mac'].lower() in ptf_neigh.lower(),
               f"PTF did not learn DUT MAC, ip neigh: {ptf_neigh}")

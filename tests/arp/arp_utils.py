@@ -115,9 +115,9 @@ def get_vlan_last_ipv4(config_facts):
     return None, None
 
 
-def get_vlan_ipv4_for_subnet(config_facts, target_ip):
+def get_vlan_ip_for_subnet(config_facts, target_ip):
     """
-    Find the VLAN interface whose IPv4 subnet contains target_ip.
+    Find the VLAN interface whose IPv4 or IPv6 subnet contains target_ip.
     Returns (vlan_name, vlan_ip, prefix_len) or (None, None, None).
     """
     target = ip_address(str(target_ip))
@@ -126,7 +126,7 @@ def get_vlan_ipv4_for_subnet(config_facts, target_ip):
         for addr in addrs:
             try:
                 iface = ip_interface(addr)
-                if isinstance(iface.network, IPv4Network) and target in iface.network:
+                if iface.version == target.version and target in iface.network:
                     return intf, iface.ip, iface.network.prefixlen
             except ValueError:
                 continue
