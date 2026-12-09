@@ -68,16 +68,16 @@ def test_vdm_data_during_interface_state_changes(
 
     failures = []
     try:
-        shutdown_time = duthost.get_now_time(utc_timezone=True)
         failures += scenario_ops.perform_ports_shutdown(duthost, ports, shutdown_wait)
+        shutdown_time = duthost.get_now_time(utc_timezone=True)
         down_failures = vdm_helpers.poll_vdm_republished(
             duthost, vdm_primary_ports, field_plan, recovery_wait,
             not_before=shutdown_time, check_ranges=False, label="VDM while down",
         )
         failures += ["while down: {}".format(failure) for failure in down_failures]
     finally:
-        startup_time = duthost.get_now_time(utc_timezone=True)
         failures += scenario_ops.perform_ports_startup(duthost, ports, startup_wait)
+        startup_time = duthost.get_now_time(utc_timezone=True)
 
     recovery_failures = vdm_helpers.poll_vdm_republished(
         duthost, vdm_primary_ports, field_plan, recovery_wait,

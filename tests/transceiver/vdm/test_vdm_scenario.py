@@ -66,10 +66,10 @@ def _run_vdm_scenario(
 
     health_baseline = capture_baseline(duthost)
     pre_operation_sentinels = capture_flap_sentinels(duthost, ports) if no_flap_across_operation else None
-    operation_time = duthost.get_now_time(utc_timezone=True)
     logger.info("S1 %s: %d VDM module(s), %d port(s), recovery_wait=%ss",
                 scenario, len(primary_ports), len(ports), recovery_wait)
     failures, link_wait = operation()
+    operation_time = duthost.get_now_time(utc_timezone=True)
 
     recovery = standard_port_recovery_and_verification(
         duthost, ports, {port: port_attributes_dict[port] for port in ports},
@@ -86,7 +86,7 @@ def _run_vdm_scenario(
         duthost, port_attributes_dict, primary_ports, field_plan, recovery_wait, not_before=operation_time,
     )
     if failures:
-        pytest.fail("VDM recovery {} failures:\n{}".format(scenario, "\n".join(failures)))
+        pytest.fail("VDM recovery after {} failures:\n{}".format(scenario, "\n".join(failures)))
 
 
 @pytest.mark.disable_loganalyzer
@@ -111,7 +111,7 @@ def test_vdm_recovery_after_reboot(
 
     _run_vdm_scenario(
         duthost, port_attributes_dict, lport_to_first_subport_mapping, port_peers, expected_pid_changes,
-        vdm_primary_ports, "after {} reboot".format(reboot_type), _operation,
+        vdm_primary_ports, "{} reboot".format(reboot_type), _operation,
     )
 
 
@@ -131,7 +131,7 @@ def test_vdm_recovery_after_config_reload(
 
     _run_vdm_scenario(
         duthost, port_attributes_dict, lport_to_first_subport_mapping, port_peers, expected_pid_changes,
-        vdm_primary_ports, "after config reload", _operation,
+        vdm_primary_ports, "config reload", _operation,
     )
 
 
@@ -169,7 +169,7 @@ def test_vdm_recovery_after_daemon_restart(
 
     _run_vdm_scenario(
         duthost, port_attributes_dict, lport_to_first_subport_mapping, port_peers, expected_pid_changes,
-        vdm_primary_ports, "after {} restart".format(daemon), _operation,
+        vdm_primary_ports, "{} restart".format(daemon), _operation,
         no_flap_across_operation=daemon in ("xcvrd", "pmon"),
     )
 
@@ -199,5 +199,5 @@ def test_vdm_recovery_after_sfputil_reset(
 
     _run_vdm_scenario(
         duthost, port_attributes_dict, lport_to_first_subport_mapping, port_peers, expected_pid_changes,
-        reset_ports, "after sfputil reset", _operation,
+        reset_ports, "sfputil reset", _operation,
     )
