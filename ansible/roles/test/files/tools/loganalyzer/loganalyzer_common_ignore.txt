@@ -368,6 +368,7 @@ r, ".* ERR chronyd\[\d*\]: nss_tacplus: .*"
 r, ".* ERR iptables: nss_tacplus: failed to connect TACACS\+ server .*"
 r, ".* ERR iptables: tac_connect_single: connection to .* failed: Network is unreachable.*"
 r, ".* ERR iptables: tac_connect_single: connection failed with .*: Transport endpoint is not connected.*"
+r, ".* ERR iptables: tac_author_read: reply timeout after \d+ secs.*"
 
 # ignore leap second file NTP daemon (ntpd) is using has passed its expiration date
 r, ".* ERR ntpd\[\d*\]:.*leapsecond file \('/usr/share/zoneinfo/leap-seconds\.list'\): expired.*"
