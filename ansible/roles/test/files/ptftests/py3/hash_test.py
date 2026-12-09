@@ -1333,7 +1333,7 @@ class NvgreHashTest(HashTest):
         outer_src_ipv6 = '80::31'
         outer_dst_ipv6 = '80::32'
         src_port, exp_port_lists, next_hops = self.get_src_and_exp_ports(
-            outer_dst_ip)
+            outer_dst_ip if self.ipver.startswith('ipv4-') else outer_dst_ipv6)
         if self.switch_type == "chassis-packet":
             exp_port_lists = self.check_same_asic(src_port, exp_port_lists)
         logging.info("outer_src_ip={}, outer_dst_ip={}, src_port={}, exp_port_lists={}".format(
