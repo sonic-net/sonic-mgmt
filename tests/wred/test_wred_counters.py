@@ -320,6 +320,10 @@ def setup(duthost, tbinfo, request, enable_wred_counters, create_blocking_schedu
     if is_srv6_test:
         logger.info(f"Adding a static route to {NEXTHOP_PREFIX} via {neigh_ip}.")
         duthost.shell(f"sudo config route add prefix {NEXTHOP_PREFIX} nexthop {neigh_ip}")
+        # Register cleanup before later setup checks can fail.
+        request.addfinalizer(
+            lambda: duthost.shell(f"sudo config route del prefix {NEXTHOP_PREFIX} nexthop {neigh_ip}")
+        )
 
     logger.info("Waiting 10 seconds for the configuration to take effect.")
     time.sleep(10)  # Wait for the configuration to take effect
