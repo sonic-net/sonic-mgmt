@@ -36,7 +36,7 @@ def startup_namespace():
                       and node.name == "TestBmcctldDaemon")
     methods = [node for node in test_class.body if isinstance(node, ast.FunctionDef)
                and node.name in ("test_bmcctld_power_on_delay", "test_bmc_reboot_does_not_affect_switch_host",
-                                 "test_bmcctld_event_trigger")]
+                                 "test_bmcctld_event_trigger", "test_bmcctld_rack_manager_command")]
     namespace = dict(json=json, re=re, pytest_assert=_assert, pytest=pytest,
                      sys=sys, contextmanager=contextmanager, ExitStack=ExitStack,
                      logger=Mock(), CAUSE_POWER_LOSS="power loss")
@@ -709,7 +709,7 @@ def _event_context(namespace, present, major_supported=False):
     namespace.update(
         CONFIG_DB="CONFIG_DB", STATE_DB="STATE_DB", SYSTEM_LEAK_STATUS_TABLE="SYSTEM_LEAK_STATUS",
         RACK_MANAGER_ALERT_TABLE="RACK_MANAGER_ALERT", BMC_EVENT_LOG="/host/bmc/event.log",
-        CAUSE_POWER_DOWN_FROM_BMC="power down request from BMC",
+        CAUSE_POWER_DOWN_FROM_BMC="power down request from bmc",
         redis_hget=Mock(side_effect=lambda dut, db, key, field: {
             "admin_status": "up", "device_leak_status": "None"}[field]),
         redis_hset=Mock(return_value={"rc": 0}), redis_hdel=Mock(return_value={"rc": 0}), redis_del=Mock(),
@@ -721,6 +721,83 @@ def _event_context(namespace, present, major_supported=False):
         verify_bmc_initiated_reboot=Mock(), time=Mock(),
     )
     return Mock(duthost=bmc), host, original
+
+
+def _power_action_context(namespace, scenario, cause, post_boot="after"):
+    instance, host, _ = _event_context(namespace, present=True)
+    helper_path = MODULE_PATH.parents[2] / "common" / "platform" / "bmc_utils.py"
+    tree = ast.parse(helper_path.read_text(encoding="utf-8"))
+    cause_names = ("CAUSE_POWER_DOWN_FROM_BMC", "CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC",
+                   "CAUSE_POWER_LOSS", "BMC_INITIATED_REBOOT_CAUSES")
+    constants = [node for node in tree.body if isinstance(node, ast.Assign)
+                 and any(isinstance(target, ast.Name) and target.id in cause_names for target in node.targets)]
+    verifier = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "verify_bmc_initiated_reboot")
+    helper_namespace = dict(pytest_assert=_assert, get_host_uptime=Mock(return_value=post_boot))
+    exec(compile(ast.Module(body=constants + [verifier], type_ignores=[]), str(helper_path), "exec"),
+         helper_namespace)
+    namespace.update({name: helper_namespace[name] for name in cause_names})
+    host.shell.return_value = {"stdout": cause}
+    namespace["verify_bmc_initiated_reboot"] = Mock(
+        side_effect=helper_namespace["verify_bmc_initiated_reboot"])
+    if scenario == "rack_manager_command":
+        commands = {}
+
+        def hset(dut, db, key, **fields):
+            if "command" in fields:
+                commands[key] = fields["command"]
+            return {"rc": 0}
+
+        def hget(dut, db, key, field):
+            if field == "device_leak_status":
+                return "None"
+            if field == "result":
+                return "POWER_DOWN_POLICY_CONFIGURED_EVENT_ACTIVE"
+            if commands[key] == "TEST_UNKNOWN_COMMAND" or key.endswith("test_blocked_power_on"):
+                return "FAILED"
+            return "DONE"
+
+        namespace.update(
+            RACK_MANAGER_COMMAND_TABLE="RACK_MANAGER_COMMAND",
+            redis_hset=Mock(side_effect=hset), redis_hget=Mock(side_effect=hget),
+            wait_host_on=Mock(return_value=True),
+            wait_until=lambda timeout, interval, delay, condition: condition(),
+        )
+    return instance
+
+
+@pytest.mark.parametrize("scenario", ["event_trigger", "rack_manager_command"])
+@pytest.mark.parametrize("cause,post_boot,error", [
+    ("Power Loss (PowerLoss, Description: system lost power - busbar)", "after", None),
+    ("Power down request from BMC", "after", None),
+    ("Watchdog", "after", "reboot-cause"),
+    ("Power Loss", "before", "uptime did not advance"),
+])
+def test_power_actions_require_reboot_with_supported_cause(startup_namespace, scenario, cause, post_boot, error):
+    """Accept platform hard-power-loss reporting without accepting other causes or stale boots."""
+    instance = _power_action_context(startup_namespace, scenario, cause, post_boot)
+    run = startup_namespace[f"test_bmcctld_{scenario}"]
+    if error:
+        with pytest.raises(AssertionError, match=error):
+            run(instance)
+    else:
+        run(instance)
+        assert startup_namespace["verify_bmc_initiated_reboot"].call_count == (
+            1 if scenario == "event_trigger" else 3)
+
+
+@pytest.mark.parametrize("waiter,outcomes,message", [
+    ("wait_host_off", [False], "power OFF after POWER_OFF"),
+    ("wait_host_on", [False], "power on after POWER_ON"),
+    ("wait_host_off", [True, False], "power OFF after GRACEFUL_SHUT"),
+    ("wait_host_on", [True, False], "power on after POWER_ON"),
+])
+def test_rack_commands_require_observed_power_transition(startup_namespace, waiter, outcomes, message):
+    """A DONE command and acceptable reboot cause cannot hide a failed power-state wait."""
+    instance = _power_action_context(startup_namespace, "rack_manager_command", "Power Loss")
+    startup_namespace[waiter].side_effect = outcomes
+    with pytest.raises(AssertionError, match=message):
+        startup_namespace["test_bmcctld_rack_manager_command"](instance)
 
 
 @pytest.mark.parametrize("present", [False, True])
@@ -828,7 +905,7 @@ def test_event_trigger_preserves_cleanup_order(production_assert_namespace, pres
         call.recover(instance.duthost, host, context="after Trigger 2b"),
     ]
     if not failure:
-        expected.append(call.verify(host, "before", "power down request from BMC"))
+        expected.append(call.verify(host, "before", ("power down request from bmc", "power loss")))
     expected.append(restored)
     assert calls[calls.index(injected) + 1:calls.index(restored) + 1] == expected
     if major_supported:

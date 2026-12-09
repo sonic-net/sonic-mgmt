@@ -117,7 +117,7 @@ acl/test_acl_outer_vlan.py:
     reason: "Cisco platform does not support ACL Outer VLAN ID tests. Or test case has issue on the t0-isolated-d256u256s2 topo."
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
       - "'t0-isolated-d256u256s2' in topo_name and platform in ['x86_64-nvidia_sn5640-r0']"
   skip:
     reason: "Skip running on dualtor testbed"
@@ -180,6 +180,13 @@ arp/:
     conditions:
       - "'bmc' in topo_type"
 
+arp/test_arp_dualtor.py::test_arp_update_for_failed_standby_neighbor[IPv6]:
+  xfail:
+    reason: "IPv6 failed standby-neighbor recovery does not reach REACHABLE on dualtor-vpp.
+             See https://github.com/sonic-net/sonic-mgmt/issues/29501"
+    conditions:
+      - "asic_type == 'vpp' and https://github.com/sonic-net/sonic-mgmt/issues/29501"
+
 arp/test_arp_dualtor.py::test_ipv6_na_after_failed_neighbor_moves_to_incomplete:
   xfail:
     reason: "Deleting a resolved IPv6 VLAN neighbor can leave a stale NEIGH_FAILED_TABLE entry, which fails the
@@ -192,6 +199,13 @@ arp/test_arp_dualtor.py::test_standby_unsolicited_neigh_learning[IPv4-active-sta
     reason: "This testcase has low passing rate in KVM PR test, skip with issue to unblock PR test."
     conditions:
       - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-mgmt/issues/17441"
+
+arp/test_arp_dualtor.py::test_standby_unsolicited_neigh_learning[IPv6]:
+  xfail:
+    reason: "Unsolicited IPv6 neighbor learning does not reach REACHABLE on VPP dual-ToR.
+             See https://github.com/sonic-net/sonic-mgmt/issues/29586"
+    conditions:
+      - "asic_type == 'vpp' and https://github.com/sonic-net/sonic-mgmt/issues/29586"
 
 arp/test_arp_extended.py::test_arp_garp_enabled:
   xfail:
@@ -262,7 +276,7 @@ arp/test_unknown_mac.py:
   skip:
     reason: "Behavior on cisco-8000 platform for unknown MAC is flooding rather than DROP, hence skipping."
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
 
 arp/test_unknown_mac.py::TestUnknownMac::test_unknown_mac:
   xfail:
@@ -307,7 +321,7 @@ bfd/test_bfd.py:
     reason: "Test not supported for platforms other than Nvidia 4280/4600c/4700/5600 and cisco-8102. Skipping the test / VS do not support bfd test"
     conditions_logical_operator: or
     conditions:
-      -  "(release in ['201811', '201911']) or (platform not in ['x86_64-mlnx_msn4600c-r0', 'x86_64-mlnx_msn4700-r0', 'x86_64-nvidia_sn5600-r0', 'x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0'])"
+      -  "(platform not in ['x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0']) and (asic_type not in ['mellanox']) "
       - "asic_type in ['vs']"
 
 bfd/test_bfd.py::test_bfd_basic:
@@ -315,7 +329,7 @@ bfd/test_bfd.py::test_bfd_basic:
     reason: "Test not supported on platforms other than Cisco 8101/8102, Nvidia 4280/4600c/4700/5600. VS platforms do not support bfd test"
     conditions_logical_operator: or
     conditions:
-      - "platform not in ['x86_64-mlnx_msn4600c-r0', 'x86_64-mlnx_msn4700-r0', 'x86_64-nvidia_sn5600-r0', 'x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0']"
+      - "platform not in ['x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0'] and (asic_type not in ['mellanox']) "
       - "release in ['201811', '201911']"
       - "asic_type in ['vs']"
   xfail:
@@ -338,7 +352,7 @@ bfd/test_bfd.py::test_bfd_scale:
     reason: "Test is not supported for platforms other than Cisco 8102/8101, Nvidia 4280/4600c/4700/5600. VS platforms do not support bfd test"
     conditions_logical_operator: or
     conditions:
-      - "platform not in ['x86_64-mlnx_msn4600c-r0', 'x86_64-mlnx_msn4700-r0', 'x86_64-nvidia_sn5600-r0', 'x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0']"
+      - "platform not in ['x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0',  'x86_64-8102_28fh_dpu_o-r0', 'x86_64-kvm_x86_64-r0'] and (asic_type not in ['mellanox']) "
       - "release in ['201811', '201911']"
       - "asic_type in ['vs']"
 
@@ -604,7 +618,7 @@ bgp/test_bgp_slb.py::test_bgp_slb_neighbor_persistence_across_advanced_reboot:
              or over topologies which doesn't support slb."
     conditions_logical_operator: or
     conditions:
-      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56'] and https://github.com/sonic-net/sonic-mgmt/issues/9201"
+      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-72'] and https://github.com/sonic-net/sonic-mgmt/issues/9201"
       - "'backend' in topo_name or 'mgmttor' in topo_name"
       - "hwsku in ['Arista-7050CX3-32S-C28S4']"
       - "'f2' in topo_name"
@@ -1456,11 +1470,17 @@ drop_packets/test_drop_counters.py::test_src_ip_is_multicast_addr:
 #######################################
 dualtor:
   skip:
-    reason: "It is skipped for '202412' or lossy topologies for now"
+    reason: "It is skipped for '202412' or lossy topologies for now. Dualtor is not supported on smartswitch.
+             On cisco-8000, dualtor is only supported on limited x86_64-8101 and x86_64-8102 platforms for now."
     conditions_logical_operator: or
     conditions:
       - "release in ['202412']"
       - *lossyTopos
+      - "is_smartswitch==True"
+      - "asic_type in ['cisco-8000'] and platform not in [
+           'x86_64-8101_32h_o-r0', 'x86_64-8102_64h_o-r0',
+           'x86_64-8101_32fh_o-r0',
+           'x86_64-8101_32fh_o_c01-r0' ]"
 
 dualtor/test_bgp_block_loopback1.py:
   skip:
@@ -1938,7 +1958,7 @@ everflow/test_everflow_per_interface.py::test_everflow_packet_format\[(ipv6-ersp
     reason: "Skip everflow packet integrity IPv6 test on unsupported platforms"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco-8000', 'marvell', 'mellanox', 'marvell-prestera'] or (asic_subtype in ['broadcom-dnx'] and https://github.com/sonic-net/sonic-swss/issues/2204)"
+      - "asic_type in ['cisco', 'cisco-8000', 'marvell', 'mellanox', 'marvell-prestera'] or (asic_subtype in ['broadcom-dnx'] and https://github.com/sonic-net/sonic-swss/issues/2204)"
       - "'dualtor' in topo_name"
       - "platform in ['x86_64-8800_lc_48h_o-r0', 'x86_64-8800_lc_48h-r0']"
       - "(is_multi_asic==True) and https://github.com/sonic-net/sonic-buildimage/issues/11776"
@@ -1990,7 +2010,7 @@ everflow/test_everflow_per_interface.py::test_everflow_per_interface\[(ipv6-ersp
     reason: "Skip everflow per interface IPv6 test on unsupported platforms"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco-8000', 'marvell', 'mellanox', 'marvell-prestera'] or (asic_subtype in ['broadcom-dnx'] and https://github.com/sonic-net/sonic-swss/issues/2204)"
+      - "asic_type in ['cisco', 'cisco-8000', 'marvell', 'mellanox', 'marvell-prestera'] or (asic_subtype in ['broadcom-dnx'] and https://github.com/sonic-net/sonic-swss/issues/2204)"
       - "'dualtor' in topo_name"
       - "platform in ['x86_64-8800_lc_48h_o-r0', 'x86_64-8800_lc_48h-r0']"
       - "(is_multi_asic==True) and https://github.com/sonic-net/sonic-buildimage/issues/11776"
@@ -2017,7 +2037,7 @@ everflow/test_everflow_testbed.py::TestEverflowV4EgressAclEgressMirror:
              Or Skip for IPv6-only topologies"
     conditions_logical_operator: "OR"
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
       - "'t0-120' in topo_name and asic_type in ['mellanox']"
       - "'-v6-' in topo_name"
 
@@ -2061,7 +2081,7 @@ everflow/test_everflow_testbed.py::TestEverflowV4EgressAclEgressMirror::test_eve
     conditions_logical_operator: "OR"
     conditions:
       - "asic_subtype in ['broadcom-dnx']"
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
       - "platform in ['x86_64-arista_7060x6_64pe_b', 'x86_64-nokia_ixr7220_h6_128-r0', 'x86_64-arista_7060xe7_64prs_mv3_l']"
 
 everflow/test_everflow_testbed.py::TestEverflowV4EgressAclEgressMirror::test_everflow_dscp_with_policer[erspan_ipv4-cli-downstream-default]:
@@ -2668,7 +2688,7 @@ generic_config_updater/test_cacl:
   skip:
     reason: "Skip on Cisco 8800 due to the known ACL_RULE path failed to be applied for multi-asic platform issue"
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
       - "https://github.com/sonic-net/sonic-buildimage/issues/20378"
 
 generic_config_updater/test_cacl.py::test_cacl_application_nondualtor:
@@ -2806,7 +2826,7 @@ generic_config_updater/test_eth_interface.py::test_toggle_pfc_asym:
     reason: "Skip asym pfc on unsupported platforms"
     conditions_logical_operator: "OR"
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
       - "hwsku in ['Mellanox-SN5600-C256S1', 'Mellanox-SN5600-C224O8', 'Mellanox-SN5640-C512S2',
                            'Mellanox-SN5640-C448O16']"
 
@@ -2836,7 +2856,7 @@ generic_config_updater/test_incremental_qos.py::test_incremental_qos_config_upda
     reason: "This test is not run on this hwsku/asic type or version or topology currently"
     conditions_logical_operator: "OR"
     conditions:
-      - "not any(i in hwsku for i in ['2700', 'Arista-7170-64C', 'montara', 'newport']) and asic_type in ['broadcom', 'cisco-8000'] and release in ['202211']"
+      - "not any(i in hwsku for i in ['2700']) and asic_type in ['broadcom', 'cisco', 'cisco-8000'] and release in ['202211']"
 
 generic_config_updater/test_ip_bgp.py::test_ip_suite[4]:
   skip:
@@ -2855,7 +2875,7 @@ generic_config_updater/test_mmu_dynamic_threshold_config_update.py::test_dynamic
     reason: "This test is not run on this asic type or version or topology currently"
     conditions_logical_operator: "OR"
     conditions:
-      - "asic_type in ['broadcom', 'cisco-8000'] and release in ['202211']"
+      - "asic_type in ['broadcom', 'cisco', 'cisco-8000'] and release in ['202211']"
       - "'t2' in topo_name or topo_type in ['lrh', 'urh']"
 
 generic_config_updater/test_monitor_config.py::test_monitor_config_tc1_suite:
@@ -2863,7 +2883,7 @@ generic_config_updater/test_monitor_config.py::test_monitor_config_tc1_suite:
     reason: "Not applicable: ERSPAN meter is not supported on Cisco-8000; no switch ports for ACL_TABLE on BMC."
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
       - "'bmc' in topo_type"
 
 generic_config_updater/test_multiasic_addcluster.py:
@@ -2916,7 +2936,7 @@ generic_config_updater/test_pg_headroom_update.py:
     conditions_logical_operator: "OR"
     conditions:
       - "topo_type in ['bmc', 'm0', 'm1', 'mx']"
-      - "asic_type in ['cisco-8000'] and topo_type in ['t2', 'lrh', 'urh']"
+      - "asic_type in ['cisco', 'cisco-8000'] and topo_type in ['t2', 'lrh', 'urh']"
 
 generic_config_updater/test_srv6:
   skip:
@@ -3067,7 +3087,7 @@ gnmi/test_gnoi_system_reboot.py::test_gnoi_system_reboot_warm:
     conditions_logical_operator: or
     conditions:
       - "topo_type not in ['t0']"
-      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout']"
+      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
       - "release in ['202412']"
       - "'f2' in topo_name"
 
@@ -3205,7 +3225,7 @@ hash/test_generic_hash.py::test_ecmp_and_lag_hash:
     conditions_logical_operator: or
     conditions:
       - "asic_gen == 'spc1'"
-      - "asic_type in ['broadcom', 'cisco-8000', 'marvell-teralynx']"
+      - "asic_type in ['broadcom', 'cisco', 'cisco-8000', 'marvell-teralynx']"
 
 hash/test_generic_hash.py::test_ecmp_and_lag_hash[CRC-INNER_IP_PROTOCOL:
   skip:
@@ -3237,7 +3257,7 @@ hash/test_generic_hash.py::test_ecmp_hash:
   skip:
     reason: 'Independent ECMP hash configuration is not supported in Broadcom SAI and Cisco 8000. Marvell-Teralynx uses unified hash fields; VPP has fixed dataplane field selections.'
     conditions:
-      - "asic_type in ['broadcom', 'cisco-8000', 'marvell-teralynx', 'vpp']"
+      - "asic_type in ['broadcom', 'cisco', 'cisco-8000', 'marvell-teralynx', 'vpp']"
   xfail:
     reason: 'ECMP hash skipped due to issue https://github.com/sonic-net/sonic-mgmt/issues/18304 Or xfail for IPv6-only topologies, need to add support for IPv6-only - https://github.com/sonic-net/sonic-mgmt/issues/20733'
     conditions_logical_operator: or
@@ -3268,7 +3288,7 @@ hash/test_generic_hash.py::test_lag_hash:
   skip:
     reason: 'Independent LAG hash configuration is not supported in Broadcom SAI and Cisco 8000. Marvell-Teralynx uses unified hash fields; VPP has fixed dataplane field selections.'
     conditions:
-      - "asic_type in ['broadcom', 'cisco-8000', 'marvell-teralynx', 'vpp']"
+      - "asic_type in ['broadcom', 'cisco', 'cisco-8000', 'marvell-teralynx', 'vpp']"
   xfail:
     reason: 'xfail for IPv6-only topologies, need to add support for IPv6-only - https://github.com/sonic-net/sonic-mgmt/issues/20733'
     conditions:
@@ -3345,7 +3365,7 @@ hash/test_generic_hash.py::test_lag_member_flap[CRC-IP_PROTOCOL-ipv4:
   skip:
     reason: "With IP Protocol alone, we don't have enough entropy to distribute the packets evenly"
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
 
 hash/test_generic_hash.py::test_lag_member_flap[CRC_CCITT-INNER_IP_PROTOCOL:
   skip:
@@ -3364,7 +3384,7 @@ hash/test_generic_hash.py::test_lag_member_flap[CRC_CCITT-IP_PROTOCOL-ipv4:
   skip:
     reason: "With IP Protocol alone, we don't have enough entropy to distribute the packets evenly"
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
 
 hash/test_generic_hash.py::test_lag_member_remove_add:
   skip:
@@ -3389,7 +3409,7 @@ hash/test_generic_hash.py::test_lag_member_remove_add[CRC-IP_PROTOCOL-ipv4:
   skip:
     reason: "With IP Protocol alone, we don't have enough entropy to distribute the packets evenly"
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
 
 hash/test_generic_hash.py::test_lag_member_remove_add[CRC_CCITT-INNER_IP_PROTOCOL:
   skip:
@@ -3414,7 +3434,7 @@ hash/test_generic_hash.py::test_lag_member_remove_add[CRC_CCITT-IP_PROTOCOL-ipv4
   skip:
     reason: "With IP Protocol alone, we don't have enough entropy to distribute the packets evenly"
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
 
 hash/test_generic_hash.py::test_nexthop_flap:
   skip:
@@ -3439,7 +3459,7 @@ hash/test_generic_hash.py::test_nexthop_flap[CRC-IP_PROTOCOL-ipv4-None-None]:
   skip:
     reason: "With IP Protocol alone, Cisco-8000 don't have enough entropy to distribute the packets evenly"
     conditions:
-    - "asic_type in ['cisco-8000']"
+    - "asic_type in ['cisco', 'cisco-8000']"
 
 hash/test_generic_hash.py::test_nexthop_flap[CRC_CCITT-INNER_IP_PROTOCOL:
   skip:
@@ -3458,7 +3478,7 @@ hash/test_generic_hash.py::test_nexthop_flap[CRC_CCITT-IP_PROTOCOL-ipv4-None-Non
   skip:
     reason: "With IP Protocol alone, Cisco-8000 don't have enough entropy to distribute the packets evenly"
     conditions:
-    - "asic_type in ['cisco-8000']"
+    - "asic_type in ['cisco', 'cisco-8000']"
 
 hash/test_generic_hash.py::test_reboot:
   skip:
@@ -3484,7 +3504,7 @@ hash/test_generic_hash.py::test_reboot[CRC-IP_PROTOCOL-ipv4:
   skip:
     reason: "With IP Protocol alone, we don't have enough entropy to distribute the packets evenly"
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
 
 hash/test_generic_hash.py::test_reboot[CRC_CCITT-INNER_IP_PROTOCOL:
   skip:
@@ -3503,7 +3523,7 @@ hash/test_generic_hash.py::test_reboot[CRC_CCITT-IP_PROTOCOL-ipv4:
   skip:
     reason: "With IP Protocol alone, we don't have enough entropy to distribute the packets evenly"
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
 
 #######################################
 #####             hft             #####
@@ -3657,12 +3677,12 @@ ip/test_ip_packet.py::TestIPPacket::test_drop_l3_ip_packet_non_dut_mac:
 
 ip/test_ip_packet.py::TestIPPacket::test_forward_ip_packet_with_0xffff_chksum_drop:
   skip:
-    reason: "Broadcom, Cisco, Barefoot, VPP, and Marvell Asic/nokia-vs/Micas-vs will tolorate IP packets with 0xffff checksum
+    reason: "Broadcom, Cisco, VPP, and Marvell Asic/nokia-vs/Micas-vs will tolorate IP packets with 0xffff checksum
             / Skipping ip packet test since can't provide enough interfaces"
     conditions_logical_operator: or
     conditions:
 
-      - "asic_type in ['broadcom', 'cisco-8000', 'marvell', 'barefoot', 'marvell-teralynx', 'marvell-prestera', 'vpp', 'nokia-vs', 'micas-vs'] and asic_subtype not in ['broadcom-dnx']"
+      - "asic_type in ['broadcom', 'cisco-8000', 'marvell', 'marvell-teralynx', 'marvell-prestera', 'vpp', 'nokia-vs', 'micas-vs'] and asic_subtype not in ['broadcom-dnx']"
       - "len(minigraph_interfaces) < 2 and len(minigraph_portchannels) < 2"
       - "topo_name in ['t2_2lc_36p-masic', 't2_2lc_min_ports-masic', 't2_5lc-mixed-96']"
 
@@ -3977,13 +3997,13 @@ mvrf/test_mgmtvrf.py::TestReboot::test_fastboot:
   skip:
     reason: "Dualtor topology doesn't support advanced-reboot"
     conditions:
-      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout']"
+      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
 
 mvrf/test_mgmtvrf.py::TestReboot::test_warmboot:
   skip:
     reason: "Dualtor topology doesn't support advanced-reboot"
     conditions:
-      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout']"
+      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
 
 #######################################
 #####           mx              #####
@@ -4245,7 +4265,7 @@ pfc/test_unknown_mac.py:
   skip:
     reason: In cisco-8000 platform, a packet with unknown MAC will be flooded, not dropped. This case will not pass in cisco-8000.
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
 
 #######################################
 #####         pfc_asym            #####
@@ -4281,7 +4301,7 @@ pfcwd/test_pfc_config.py::TestPfcConfig::test_forward_action_cfg:
      reason: "Forward action not supported in cisco-8000; Not supported on M* testbed."
      conditions_logical_operator: or
      conditions:
-        - "asic_type in ['cisco-8000']"
+        - "asic_type in ['cisco', 'cisco-8000']"
         - "topo_type in ['m0', 'mx', 'm1']"
         - *lossyTopos
 
@@ -4355,7 +4375,7 @@ pfcwd/test_pfcwd_warm_reboot.py:
         - "'f2' in topo_name"
         - "topo_type in ['m0', 'mx', 'm1']"
         - *lossyTopos
-        - "asic_type in ['cisco-8000']"
+        - "asic_type in ['cisco', 'cisco-8000']"
         - "'isolated' in topo_name"
         - "'dualtor' in topo_name and https://github.com/sonic-net/sonic-mgmt/issues/8400"
         - "https://github.com/sonic-net/sonic-mgmt/issues/15942 and asic_type in ['broadcom', 'mellanox']"
@@ -4397,6 +4417,17 @@ pfcwd/test_pfcwd_warm_reboot.py::TestPfcwdWb::test_pfcwd_wb[IPv6-async_storm:
 #######################################
 #####     platform_tests          #####
 #######################################
+platform_tests/api/test_sfp.py::TestSfpApi::test_lpmode:
+  xfail:
+    reason: "Testcase ignored on m2-w6940 due to CPO feature"
+    conditions:
+      - "platform in ['x86_64-micas_m2-w6940-128x1-fr4-r0']"
+
+platform_tests/api/test_sfp.py::TestSfpApi::test_reset:
+  xfail:
+    reason: "Testcase ignored on m2-w6940 due to CPO feature"
+    conditions:
+      - "platform in ['x86_64-micas_m2-w6940-128x1-fr4-r0']"
 
 platform_tests/counterpoll/test_counterpoll_watermark.py:
   xfail:
@@ -4502,7 +4533,7 @@ qos/test_buffer.py:
     reason: "These tests don't apply to cisco 8000 platforms, T2, M*, lossy topologies, or '202412' for now"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco-8000'] or topo_type in ['t2', 'lrh', 'urh']"
+      - "asic_type in ['cisco', 'cisco-8000'] or topo_type in ['t2', 'lrh', 'urh']"
       - "topo_type in ['m0', 'mx', 'm1']"
       - *lossyTopos
       - "release in ['202412']"
@@ -4513,7 +4544,7 @@ qos/test_buffer.py::test_buffer_model_test:
     conditions_logical_operator: or
     conditions:
       - "asic_type in ['mellanox'] or asic_subtype in ['broadcom-dnx']"
-      - "asic_type in ['cisco-8000'] or topo_type in ['t2', 'lrh', 'urh']"
+      - "asic_type in ['cisco', 'cisco-8000'] or topo_type in ['t2', 'lrh', 'urh']"
       - "topo_type in ['m0', 'mx', 'm1']"
 
 qos/test_buffer_traditional.py:
@@ -4587,7 +4618,7 @@ qos/test_qos_dscp_mapping.py::TestQoSSaiDSCPQueueMapping_IPIP_Base::test_dscp_to
     reason: "Pipe decap mode not supported due to either SAI or platform limitation / M* topo does not support qos"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['broadcom', 'cisco-8000']"
+      - "asic_type in ['broadcom', 'cisco', 'cisco-8000']"
       - https://github.com/sonic-net/sonic-mgmt/issues/12906
       - "topo_type in ['m0', 'mx', 'm1']"
 
@@ -4667,7 +4698,6 @@ qos/test_qos_sai.py:
     reason: "qos_sai tests not supported on t1 topo / M* topo does not support qos and It is skipped for '202412' for now"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['barefoot'] and topo_name in ['t1']"
       - "topo_type in ['m0', 'mx', 'm1']"
       - "release in ['202412']"
 
@@ -4783,7 +4813,7 @@ qos/test_qos_sai.py::TestQosSai::testQosSaiHeadroomPoolSize:
     conditions_logical_operator: or
     conditions:
       - "https://github.com/sonic-net/sonic-mgmt/issues/12292 and hwsku in ['Force10-S6100'] and topo_type in ['t1-64-lag']"
-      - "hwsku not in ['Arista-7060CX-32S-C32', 'Celestica-DX010-C32', 'Arista-7260CX3-D108C8', 'Arista-7260CX3-D108C10', 'Force10-S6100', 'Arista-7260CX3-Q64', 'Arista-7050CX3-32S-C32', 'Arista-7050CX3-32C-C32', 'Arista-7050CX3-32S-C28S4', 'Arista-7050CX3-32C-C28S4', 'Arista-7050CX3-32S-D48C8', 'Arista-7060CX-32S-D48C8'] and asic_type not in ['mellanox'] and asic_type in ['cisco-8000']"
+      - "hwsku not in ['Arista-7060CX-32S-C32', 'Celestica-DX010-C32', 'Arista-7260CX3-D108C8', 'Arista-7260CX3-D108C10', 'Force10-S6100', 'Arista-7260CX3-Q64', 'Arista-7050CX3-32S-C32', 'Arista-7050CX3-32C-C32', 'Arista-7050CX3-32S-C28S4', 'Arista-7050CX3-32C-C28S4', 'Arista-7050CX3-32S-D48C8', 'Arista-7060CX-32S-D48C8'] and asic_type not in ['mellanox'] and asic_type in ['cisco', 'cisco-8000']"
       - "topo_type in ['m0', 'mx', 'm1']"
       - "topo_name not in constants['QOS_SAI_TOPO'] and asic_type not in ['mellanox','marvell-teralynx']"
       - "asic_type in ['vs']"
@@ -4793,7 +4823,7 @@ qos/test_qos_sai.py::TestQosSai::testQosSaiHeadroomPoolWatermark:
     reason: "Unsupported testbed type."
     conditions_logical_operator: or
     conditions:
-      - "platform in ['x86_64-nokia_ixr7250e_36x400g-r0', 'x86_64-arista_7800r3_48cq2_lc', 'x86_64-arista_7800r3_48cqm2_lc', 'x86_64-arista_7800r3a_36d2_lc', 'x86_64-arista_7800r3a_36dm2_lc', 'x86_64-arista_7800r3ak_36dm2_lc'] or asic_type in ['mellanox'] and asic_type in ['cisco-8000']"
+      - "platform in ['x86_64-nokia_ixr7250e_36x400g-r0', 'x86_64-arista_7800r3_48cq2_lc', 'x86_64-arista_7800r3_48cqm2_lc', 'x86_64-arista_7800r3a_36d2_lc', 'x86_64-arista_7800r3a_36dm2_lc', 'x86_64-arista_7800r3ak_36dm2_lc'] or asic_type in ['mellanox'] and asic_type in ['cisco', 'cisco-8000']"
       - "https://github.com/sonic-net/sonic-mgmt/issues/12292 and hwsku in ['Force10-S6100'] and topo_type in ['t1-64-lag']"
       - "topo_type in ['m0', 'mx', 'm1']"
       - "topo_name not in constants['QOS_SAI_TOPO'] and asic_type not in ['mellanox']"
@@ -5196,7 +5226,7 @@ route/test_static_route.py::test_static_route_ecmp_warmboot:
     reason: "Warm reboot is not supported on dualtor, m0, m1, or mx topologies, or on Broadcom TH5/TH6 platforms | Warm reboot does not apply to VPP tests"
     conditions_logical_operator: OR
     conditions:
-      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout']"
+      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
       - "topo_type in ['m0', 'm1', 'mx']"
       - "asic_type in ['vpp']"
       - "platform in ['x86_64-arista_7060x6_64pe_b', 'x86_64-arista_7060x6_16pe_384c_b', 'x86_64-arista_7060xe7_64prs_mv3_l']"
@@ -5212,7 +5242,7 @@ route/test_static_route.py::test_static_route_ipv6_warmboot:
     reason: "Warm reboot is not supported on dualtor, m0, m1, or mx topologies, or on Broadcom TH5/TH6 platforms | Warm reboot does not apply to VPP tests"
     conditions_logical_operator: OR
     conditions:
-      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout']"
+      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
       - "topo_type in ['m0', 'm1', 'mx']"
       - "asic_type in ['vpp']"
       - "platform in ['x86_64-arista_7060x6_64pe_b', 'x86_64-arista_7060x6_16pe_384c_b', 'x86_64-arista_7060xe7_64prs_mv3_l']"
@@ -5222,7 +5252,7 @@ route/test_static_route.py::test_static_route_warmboot:
     reason: "Warm reboot is not supported on dualtor, m0, m1, or mx topologies, or on Broadcom TH5/TH6 platforms | Warm reboot does not apply to VPP tests"
     conditions_logical_operator: OR
     conditions:
-      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout']"
+      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
       - "topo_type in ['m0', 'm1', 'mx']"
       - "asic_type in ['vpp']"
       - "platform in ['x86_64-arista_7060x6_64pe_b', 'x86_64-arista_7060x6_16pe_384c_b', 'x86_64-arista_7060xe7_64prs_mv3_l']"
@@ -5278,7 +5308,7 @@ sflow/test_sflow.py::TestReboot::testFastreboot:
     reason: "Dualtor topology doesn't support advanced-reboot or Fastreboot is not supported on sn5640 SP5 platform or vpp platform."
     conditions_logical_operator: or
     conditions:
-      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout']"
+      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
       - "platform in ['x86_64-nvidia_sn5640-r0']"
       - "asic_type in ['vpp']"
 
@@ -5287,7 +5317,7 @@ sflow/test_sflow.py::TestReboot::testWarmreboot:
     reason: "Dualtor topology doesn't support advanced-reboot or vpp platform."
     conditions_logical_operator: or
     conditions:
-      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout']"
+      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
       - "asic_type in ['vpp']"
   xfail:
     reason: "testWarmreboot sflow failure: VS SAI warm reboot bug (sonic-net/sonic-buildimage#26594)"
@@ -5474,7 +5504,7 @@ snappi_tests/pfc/test_global_pause_with_snappi.py:
     reason: "Global pause is not supported in cisco-8000. / Snappi test only support on physical tgen testbed"
     conditions_logical_operator: and
     conditions:
-      - "asic_type in ['cisco-8000', 'vs']"
+      - "asic_type in ['cisco', 'cisco-8000', 'vs']"
       - "topo_type in ['t2', 'lrh', 'urh', 'multidut-tgen']"
 
 snappi_tests/pfc/warm_reboot/test_pfc_pause_lossless_warm_reboot.py:
@@ -5487,13 +5517,13 @@ snappi_tests/pfcwd/test_pfcwd_actions.py::test_pfcwd_frwd_90_10:
   skip:
     reason: "Forward action is not supported in cisco-8000."
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
 
 snappi_tests/pfcwd/test_pfcwd_actions.py::test_pfcwd_frwd_over_subs_40_09:
   skip:
     reason: "Forward action is not supported in cisco-8000."
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
 
 snappi_tests/reboot:
   skip:
@@ -5587,7 +5617,7 @@ snmp/test_snmp_queue.py:
   skip:
     reason: "Interfaces not present on supervisor node or M* topo does not support test_snmp_queue or unsupported platform"
     conditions:
-      - "topo_type in ['m0', 'mx', 'm1'] or asic_type in ['barefoot']"
+      - "topo_type in ['m0', 'mx', 'm1']"
 
 snmp/test_snmp_queue_counters.py:
   skip:
@@ -5609,7 +5639,7 @@ span:
   skip:
     reason: "Skipping span test on broadcom/cisco-8000 platform."
     conditions:
-      - "asic_type in ['broadcom', 'cisco-8000']"
+      - "asic_type in ['broadcom', 'cisco', 'cisco-8000']"
 
 span/test_erspan_sampling_truncation.py:
   skip:
@@ -5743,7 +5773,7 @@ sub_port_interfaces:
     reason: "Unsupported platform or asic and not supported on this DUT topology"
     conditions_logical_operator: or
     conditions:
-      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['barefoot','marvell-teralynx']"
+      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['marvell-teralynx']"
       - "asic_type in ['mellanox', 'nvidia']"
       - "'dualtor' in topo_name"
       - "hwsku in ['Arista-7050CX3-32S-C32', 'Arista-7060CX-32S-C32','Arista-7060CX-32S-D48C8','Arista-7260CX3-C64','Arista-7260CX3-D108C8','Arista-7260CX3-D108C10']"
@@ -5754,7 +5784,7 @@ sub_port_interfaces/test_show_subinterface.py::test_subinterface_status[port]:
     conditions_logical_operator: or
     conditions:
       - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-buildimage/issues/19735"
-      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['barefoot','marvell-teralynx']"
+      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['marvell-teralynx']"
 
 sub_port_interfaces/test_show_subinterface.py::test_subinterface_status[port_in_lag]:
   skip:
@@ -5769,8 +5799,8 @@ sub_port_interfaces/test_sub_port_interfaces.py::TestSubPorts::test_tunneling_be
     reason: "Cisco 8000 platform does not support DSCP PIPE Mode for IPinIP Tunnels / Unsupported platform or asic"
     conditions_logical_operator: or
     conditions:
-      - "asic_type=='cisco-8000'"
-      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['barefoot','marvell-teralynx']"
+      - "asic_type in ('cisco', 'cisco-8000')"
+      - "is_multi_asic==True or asic_gen not in ['td2', 'spc1', 'spc2', 'spc3', 'spc4'] and asic_type not in ['marvell-teralynx']"
 
 sub_port_interfaces/test_sub_port_interfaces.py::TestSubPorts::test_untagged_packet_not_routed[port_in_lag] :
   skip:
@@ -5990,7 +6020,7 @@ vlan/test_vlan.py::test_vlan_tc7_tagged_qinq_switch_on_outer_tag:
   skip:
     reason: "Unsupported platform."
     conditions:
-      - "asic_type not in ['mellanox', 'barefoot', 'cisco-8000', 'marvell-teralynx']"
+      - "asic_type not in ['mellanox', 'cisco-8000', 'marvell-teralynx']"
 
 vlan/test_vlan_ping.py:
   skip:
@@ -6006,7 +6036,7 @@ voq:
     reason: "Cisco 8800 doesn't support voq tests and not supported on this DUT topology or lossy topologies"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
       - "'t2' not in topo_name and topo_type not in ['lrh', 'urh']"
       - *lossyTopos
 
@@ -6018,7 +6048,7 @@ voq/test_fabric_cli_and_db.py:
       - "('t2' not in topo_name and topo_type not in ['lrh', 'urh'])"
       - "(asic_subtype not in ['broadcom-dnx'])"
       - "not any(i in platform for i in ['arista_7800', 'x86_64-nokia_ixr7250e'])"
-      - "(asic_type in ['cisco-8000'])"
+      - "(asic_type in ['cisco', 'cisco-8000'])"
 
 voq/test_fabric_reach.py:
   skip:
@@ -6028,7 +6058,7 @@ voq/test_fabric_reach.py:
       - "('t2' not in topo_name and topo_type not in ['lrh', 'urh'])"
       - "(asic_subtype not in ['broadcom-dnx'])"
       - "not any(i in platform for i in ['arista_7800', 'x86_64-nokia_ixr7250e'])"
-      - "(asic_type in ['cisco-8000'])"
+      - "(asic_type in ['cisco', 'cisco-8000'])"
 
 voq/test_voq_counter.py::TestVoqCounter::test_voq_queue_counter[multi_dut_shortlink_to_longlink]:
   skip:
@@ -6058,7 +6088,7 @@ voq/test_voq_fabric_capacity.py:
       - "('t2' not in topo_name and topo_type not in ['lrh', 'urh'])"
       - "(asic_subtype not in ['broadcom-dnx'])"
       - "(type in ['UpperSpineRouter'])"
-      - "(asic_type in ['cisco-8000'])"
+      - "(asic_type in ['cisco', 'cisco-8000'])"
 
 voq/test_voq_fabric_isolation.py:
   skip:
@@ -6068,7 +6098,7 @@ voq/test_voq_fabric_isolation.py:
       - "('t2' not in topo_name and topo_type not in ['lrh', 'urh'])"
       - "(asic_subtype not in ['broadcom-dnx'])"
       - "(type in ['UpperSpineRouter'])"
-      - "(asic_type in ['cisco-8000'])"
+      - "(asic_type in ['cisco', 'cisco-8000'])"
 
 voq/test_voq_fabric_status_all.py:
   skip:
@@ -6078,7 +6108,7 @@ voq/test_voq_fabric_status_all.py:
       - "('t2' not in topo_name and topo_type not in ['lrh', 'urh'])"
       - "(asic_subtype not in ['broadcom-dnx'])"
       - "not any(i in platform for i in ['arista_7800', 'x86_64-nokia_ixr7250e'])"
-      - "(asic_type in ['cisco-8000'])"
+      - "(asic_type in ['cisco', 'cisco-8000'])"
 
 #######################################
 #####             vrf             #####
@@ -6104,13 +6134,13 @@ vrf/test_vrf.py::TestVrfWarmReboot::test_vrf_swss_warm_reboot:
   skip:
     reason: "Dualtor topology doesn't support advanced-reboot"
     conditions:
-      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout']"
+      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
 
 vrf/test_vrf.py::TestVrfWarmReboot::test_vrf_system_warm_reboot:
   skip:
     reason: "Dualtor topology doesn't support advanced-reboot"
     conditions:
-      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout']"
+      - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
 
 vrf/test_vrf_attr.py:
   skip:
@@ -6125,7 +6155,7 @@ vrf/test_vrf_attr.py::TestVrfAttrSrcMac::test_vrf1_neigh_with_default_router_mac
   skip:
     reason: "RIF MAC taking precedence over VRF MAC / Vrf test are skipped in PR testing."
     conditions:
-      - "asic_type in ['barefoot', 'vs']"
+      - "asic_type in ['vs']"
 
 #######################################
 #####           vxlan            #####
@@ -6176,11 +6206,11 @@ vxlan/test_vnet_route_leak.py:
 
 vxlan/test_vnet_vxlan.py:
   skip:
-    reason: "1. Enable tests only for: mellanox, barefoot, vs, marvell-teralynx and vpp
+    reason: "1. Enable tests only for: mellanox, vs, marvell-teralynx and vpp
              2. Test skipped due to issue #8374 on non-VPP platforms"
     conditions_logical_operator: OR
     conditions:
-      - "asic_type not in ['mellanox', 'barefoot', 'vs', 'marvell-teralynx', 'vpp']"
+      - "asic_type not in ['mellanox', 'vs', 'marvell-teralynx', 'vpp']"
       - "asic_type not in ['vpp'] and https://github.com/sonic-net/sonic-mgmt/issues/8374"
 
 vxlan/test_vxlan_bfd_tsa.py:
@@ -6369,12 +6399,20 @@ vxlan/test_vxlan_multi_tunnel.py:
     reason: "VxLAN multi-tunnel test is not yet supported on multi-ASIC platform. Also this test can only run on some platforms."
     conditions:
       - "(is_multi_asic == True) or (platform not in ['x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-nvidia_sn5640-r0', 'x86_64-mlnx_msn4600c-r0', 'x86_64-kvm_x86_64-r0', 'x86_64-mlnx_msn4700-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0'])"
+  xfail:
+    reason: "Xfail due to missing feature https://github.com/sonic-net/sonic-mgmt/issues/29382"
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/29382 and asic_type in ['mellanox', 'nvidia']"
 
 vxlan/test_vxlan_multiple_tunnels.py:
   skip:
     reason: "VxLAN multi-tunnel test is not yet supported on multi-ASIC platform. Also this test cannot currently run on most platforms."
     conditions:
       - "(is_multi_asic == True) or (platform not in ['x86_64-8101_32fh_o-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0'] and asic_type not in ['vpp'])"
+  xfail:
+    reason: "Xfail due to missing feature https://github.com/sonic-net/sonic-mgmt/issues/29382"
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/29382 and asic_type in ['mellanox', 'nvidia']"
 
 vxlan/test_vxlan_route_advertisement.py:
   skip:

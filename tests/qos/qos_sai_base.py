@@ -52,6 +52,7 @@ class QosBase:
     SUPPORTED_T0_TOPOS = [
         "t0", "t0-56", "t0-56-po2vlan", "t0-64", "t0-116", "t0-118", "t0-35", "t0-d18u8s4", "dualtor-56", "dualtor-64",
         "dualtor-120", "dualtor", "dualtor-64-breakout", "dualtor-aa", "dualtor-aa-56", "dualtor-aa-64-breakout",
+        "dualtor-aa-72",
         "t0-120", "t0-80", "t0-backend", "t0-56-o8v48", "t0-8-lag", "t0-standalone-32", "t0-standalone-64",
         "t0-standalone-128", "t0-standalone-256", "t0-28", "t0-isolated-d16u16s1", "t0-isolated-d16u16s2",
         "t0-isolated-d96u32s2",  "t0-isolated-d32u32s2", "t0-isolated-d32u32s2-mix",
@@ -3379,6 +3380,10 @@ class QosSaiBase(QosBase):
             src_mgfacts = src_dut.get_extended_minigraph_facts(tbinfo)
             src_intf = dutConfig['dutInterfaces'][dutConfig['testPorts']['src_port_id']]
             src_vm_neighbor = src_mgfacts['minigraph_neighbors'][src_intf]
+            if src_vm_neighbor['name'] not in nbrhosts:
+                logger.info("Source peer %s is not a neighbor VM; no VM LLDP change", src_vm_neighbor['name'])
+                yield
+                return
             src_vm_host = nbrhosts[src_vm_neighbor['name']]['host']
             if isinstance(src_vm_host, EosHost):
                 logger.info("Disabling LLDP Transmit for %s's peer on %s" % (src_intf, src_vm_neighbor['name']))

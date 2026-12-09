@@ -581,11 +581,19 @@ def skip_ipv6_everflow_tests(setup_info, erspan_ip_ver):
         pytest.skip("Skipping IPv6 Everflow tests to speed up PR test execution.")
 
 
-def validate_asic_route(duthost, prefix):
+def validate_asic_route(duthost, prefix, namespace=None):
     """
     Check if a route exists in the routing table of the asic.
+
+    Args:
+        duthost: DUT fixture
+        prefix: route prefix to verify
+        namespace: optional namespace for multi-asic platforms; if omitted, search all frontend ASICs
     """
-    if duthost.is_multi_asic:
+    if namespace and getattr(duthost, "is_multi_asic", False):
+        asic_id = duthost.get_asic_id_from_namespace(namespace)
+        asic_instances = [duthost.asic_instance(asic_id)]
+    elif getattr(duthost, "is_multi_asic", False):
         asic_instances = [duthost.asic_instance(asic_id) for asic_id in duthost.get_frontend_asic_ids()]
     else:
         asic_instances = [duthost]
@@ -1685,7 +1693,7 @@ class BaseEverflowTest(object):
                         bytes(padded)[24:]
                 else:
                     padded = binascii.unhexlify("0" * 44) + bytes(padded)
-        if asic_type in ["barefoot", "cisco-8000", "marvell-teralynx"] \
+        if asic_type in ["cisco", "cisco-8000", "marvell-teralynx"] \
            or platform_asic == "broadcom-dnx" \
            or hwsku in ["rd98DX35xx", "rd98DX35xx_cn9131"] \
            or hwsku.startswith("Nokia-7215-A1"):
@@ -1724,7 +1732,7 @@ class BaseEverflowTest(object):
         expected_packet.set_do_not_care_packet(packet.IP, "chksum")
         if duthost.facts["asic_type"] in ["marvell-prestera", "marvell"]:
             expected_packet.set_do_not_care_packet(packet.IP, "id")
-        if asic_type in ["marvell", "cisco-8000", "marvell-teralynx", "marvell-prestera"] or \
+        if asic_type in ["marvell", "cisco", "cisco-8000", "marvell-teralynx", "marvell-prestera"] or \
            platform_asic == "broadcom-dnx":
             expected_packet.set_do_not_care_packet(packet.GRE, "seqnum_present")
 
@@ -1761,7 +1769,7 @@ class BaseEverflowTest(object):
         expected_packet.set_do_not_care_packet(packet.Ether, "dst")
         expected_packet.set_do_not_care_packet(packet.IPv6, "plen")
         expected_packet.set_do_not_care_packet(packet.IPv6, "fl")
-        if (asic_type in ["marvell", "cisco-8000", "marvell-teralynx", "marvell-prestera"] or
+        if (asic_type in ["marvell", "cisco", "cisco-8000", "marvell-teralynx", "marvell-prestera"] or
                 platform_asic == "broadcom-dnx"):
             expected_packet.set_do_not_care_packet(packet.GRE, "seqnum_present")
         # The fanout switch may modify this value en route to the PTF so we should ignore it, even
@@ -1812,8 +1820,6 @@ class BaseEverflowTest(object):
 
         if "mellanox" == asic_type:
             session_gre = 0x8949
-        elif "barefoot" == asic_type:
-            session_gre = 0x22EB
         else:
             session_gre = 0x88BE
 
