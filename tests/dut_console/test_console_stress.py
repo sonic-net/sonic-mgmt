@@ -165,8 +165,7 @@ def test_console_stress_input(duthost_console):
             duthost_console.remote_conn.settimeout(original_write_timeout)
     elif is_telnet_console(duthost_console):
         with console_write_timeout(duthost_console, stress_timeout):
-            duthost_console.send_command(f"rm -f {INPUT_FILE}", expect_string=PROMPT_PATTERN,
-                cmd_verify=False)
+            duthost_console.send_command(f"rm -f {INPUT_FILE}", expect_string=PROMPT_PATTERN, cmd_verify=False)
 
             for offset in range(0, len(large_string), INPUT_CHUNK_SIZE):
                 chunk = large_string[offset:offset + INPUT_CHUNK_SIZE]
@@ -184,8 +183,7 @@ def test_console_stress_input(duthost_console):
                 cmd_verify=False,
             )
 
-        duthost_console.send_command(f"rm -f {INPUT_FILE}", expect_string=PROMPT_PATTERN, 
-            cmd_verify=False)
+        duthost_console.send_command(f"rm -f {INPUT_FILE}", expect_string=PROMPT_PATTERN, cmd_verify=False)
     else:
         pytest.fail("Unsupported console type for input stress test")
 
@@ -194,7 +192,9 @@ def test_console_stress_input(duthost_console):
                   f"expected {expected_hash}, console returned: {output!r}")
 
     # Verify console is still responsive
-    response = duthost_console.send_command("echo test_responsive", expect_string=PROMPT_PATTERN,
-                cmd_verify=False)
+    response = duthost_console.send_command(
+        "echo test_responsive",
+        expect_string=PROMPT_PATTERN,
+        cmd_verify=False)
     pytest_assert("test_responsive" in response,
                   "Console not responsive after large input")
