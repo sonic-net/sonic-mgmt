@@ -922,7 +922,12 @@ def test_wrapper_owns_cancellation_until_process_group_is_gone(
     encoded = command_helper.base64.b64encode(
         "python3 -c {}".format(repr(script)).encode()
     ).decode()
-    username = pwd.getpwuid(os.getuid()).pw_name
+    try:
+        username = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        # Without a passwd entry, as under "docker run --user", pass the uid:
+        # the helper resolves --run-user only as root.
+        username = str(os.getuid())
     process = subprocess.Popen(
         [
             sys.executable,
