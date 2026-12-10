@@ -74,8 +74,9 @@ def _soc_address(vmhost, vm_set_name, pair_index):
     namespace = _validate_name("ns-" + vm_set_name, "NIC namespace")
     interface = "eth{}".format(int(pair_index))
     try:
-        interfaces = json.loads(_stdout(vmhost,
-            "sudo ip netns exec {} ip -j -4 address show dev {}".format(namespace, interface)))
+        interfaces = json.loads(
+            _stdout(vmhost, "sudo ip netns exec {} ip -j -4 address show dev {}".format(namespace, interface))
+        )
         # Older iproute2 can include empty records for interfaces excluded by dev.
         interfaces = [link for link in interfaces if link.get("ifname") == interface]
         addresses = [row["local"] for link in interfaces

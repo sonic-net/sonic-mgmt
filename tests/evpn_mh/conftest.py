@@ -1071,8 +1071,8 @@ print(json.dumps(result))
         if state["maps"] or state["app_maps"] or configured:
             return False
         observed = native_json("show evpn vni json", frr=True)
-        if not isinstance(observed, dict) or any(isinstance(row, dict) and "error" in row
-                                                for row in walk_json(observed)):
+        if not isinstance(observed, dict) or any(
+                isinstance(row, dict) and "error" in row for row in walk_json(observed)):
             raise RuntimeError("Native VNI query returned invalid data during cleanup")
         return all(not vni_is_present(observed, vni) for _key, _tunnel, vni in maps.values())
 

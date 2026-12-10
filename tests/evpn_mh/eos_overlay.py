@@ -857,6 +857,7 @@ def eos_installed_aliasing_vteps(vxlan_table, mac_table, mac, vlan):
         found.add(str(address))
     return found
 
+
 def collect_remote_eos_evidence(eos_host):
     """Collect all mandatory remote control/dataplane evidence surfaces."""
     return {

@@ -5,7 +5,6 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
-import sys
 
 
 def _require(value, tag):
