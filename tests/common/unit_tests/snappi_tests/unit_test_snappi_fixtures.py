@@ -388,34 +388,3 @@ def test_running_config_baseline_marker_is_macsec_only(macsec):
     marker_names = [marker.name for marker in namespace["pytestmark"]]
     assert ("use_running_config_baseline" in marker_names) is macsec
     assert "topology" in marker_names
-
-
-def test_tgen_port_info_runs_cleanup_on_macsec_setup_failure():
-    cleanup_mock = MagicMock()
-    snappi_ports = [{"peer_device": "test_dut", "peer_port": "Ethernet12", "port_id": 1}]
-    namespace = _load(
-        "tgen_port_info",
-        pytest=SimpleNamespace(
-            fixture=lambda **kw: (lambda fn: fn),
-            skip=pytest.skip,
-            FixtureRequest=pytest.FixtureRequest,
-        ),
-        sys=SimpleNamespace(argv=["--snappi_macsec"]),
-        parse_override=lambda *args: (True, None),
-        get_snappi_ports_for_rdma=lambda *args: snappi_ports,
-        snappi_dut_base_config=MagicMock(side_effect=RuntimeError("setup failed")),
-        setup_dut_ports=MagicMock(),
-        cleanup_config=cleanup_mock,
-    )
-    request = SimpleNamespace(
-        config=SimpleNamespace(getoption=lambda *args: "testbed"),
-        param={"subtype": {"tx_ports": ["p1"], "rx_ports": ["p0"]}},
-    )
-    duthosts = [MagicMock(hostname="test_dut")]
-    gen = namespace["tgen_port_info"](
-        request, {}, [1, 2], (1, 1), duthosts, MagicMock())
-
-    with pytest.raises(RuntimeError, match="setup failed"):
-        next(gen)
-
-    cleanup_mock.assert_called_once_with(duthosts, snappi_ports)

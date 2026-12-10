@@ -2678,13 +2678,8 @@ def tgen_port_info(request: pytest.FixtureRequest, snappi_port_selection, get_sn
             rx_port_count,
             testbed
         )
-        try:
-            testbed_config, port_config_list, snappi_ports = snappi_dut_base_config(
-                duthosts, snappi_ports, snappi_api, setup=True)
-        except BaseException:
-            if "--snappi_macsec" in sys.argv:
-                cleanup_config(duthosts, snappi_ports)
-            raise
+        testbed_config, port_config_list, snappi_ports = snappi_dut_base_config(
+            duthosts, snappi_ports, snappi_api, setup=True)
         yield (testbed_config, port_config_list, snappi_ports)
         logger.info('Snappi cleanup after test')
         setup_dut_ports(False, duthosts, testbed_config, port_config_list, snappi_ports)
@@ -2702,13 +2697,8 @@ def tgen_port_info(request: pytest.FixtureRequest, snappi_port_selection, get_sn
         if not snappi_ports:
             pytest.skip(f"Unsupported combination for {flatten_skeleton_parameter}")
 
-        try:
-            testbed_config, port_config_list, snappi_ports = snappi_dut_base_config(
-                duthosts, snappi_ports, snappi_api, setup=True)
-        except BaseException:
-            if "--snappi_macsec" in sys.argv:
-                cleanup_config(duthosts, snappi_ports)
-            raise
+        testbed_config, port_config_list, snappi_ports = snappi_dut_base_config(
+            duthosts, snappi_ports, snappi_api, setup=True)
         yield (testbed_config, port_config_list, snappi_ports)
         logger.info('Snappi cleanup after test')
         setup_dut_ports(False, duthosts, testbed_config, port_config_list, snappi_ports)
