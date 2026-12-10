@@ -660,7 +660,7 @@ Neighbor ID     Pri State           Dead Time Address         Interface         
     get_neighbor_ip = _extract_function(_TEST_BFD_PATH, "get_ospf_neighbor_ip")
     get_interfaces = _extract_function(_TEST_BFD_PATH, "get_ospf_dut_interfaces")
 
-    assert get_neighbor_ip(Asic(), "PortChannel1") == "1.1.1.1"
+    assert get_neighbor_ip(Asic(), "PortChannel1") == "10.0.0.1"
     assert get_interfaces(Asic()) == {
         "1.1.1.1": {
             "interface": "PortChannel1",
