@@ -97,7 +97,7 @@ requiring neighbor BGP VMs (`bgp_asn` is omitted):
    - `generate_golden_config_db` builds `/etc/sonic/golden_config_db.json` from the
      baseline minigraph, overlays the Generic `PORT`, `BREAKOUT_CFG`, `CABLE_LENGTH`,
      `INTERFACE`, `STATIC_ROUTE`, `VLAN*`, and `DEVICE_NEIGHBOR` tables, and renders the
-     platform's native buffer/QoS Jinja2 templates (`buffers_config.j2`, `qos_config.j2`).
+     platform's native buffer/QoS Jinja2 templates (`buffers.json.j2`, `qos.json.j2`).
    - Newly broken-out ports do not yet have per-port ASIC headroom entries in `STATE_DB`,
      so non-shared headroom platforms stage new ports with `pfc_enable: ""` before running
      `config load_minigraph --override_config -y`.
@@ -152,8 +152,8 @@ requiring neighbor BGP VMs (`bgp_asn` is omitted):
   topo: generic
   ptf_image_name: docker-ptf
   ptf: ptf-generic-1
-  ptf_ip: 10.64.246.65/25
-  ptf_ipv6: 2a01:111:e210:b000::a40:f641/121
+  ptf_ip: 10.250.0.100/24
+  ptf_ipv6: 2001:db8::100/64
   server: server_1
   dut:
     - dut-sn5640-1

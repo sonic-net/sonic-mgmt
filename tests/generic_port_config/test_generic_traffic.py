@@ -128,7 +128,7 @@ def generic_routing_context(duthosts, rand_one_dut_hostname, ptfhost, ptfadapter
         )
 
         upstream_macs = {
-            ptfadapter.dataplane.get_mac(0, ptf_idx).decode().lower()
+            ptf_idx: ptfadapter.dataplane.get_mac(0, ptf_idx).decode().lower()
             for ptf_idx in upstream_ports
         }
         ptfadapter.dataplane.flush()
@@ -183,12 +183,13 @@ def test_generic_vlan_to_upstream_ipv4_traffic(generic_routing_context, ptfadapt
         ptfadapter.dataplane.flush()
         testutils.send(ptfadapter, vlan_port, pkt)
         rx_port_idx, raw_pkt = testutils.verify_packet_any_port(ptfadapter, masked_exp, ports=upstream_ports)
+        rx_port = upstream_ports[rx_port_idx]
         rx_eth = packet.Ether(raw_pkt)
         pytest_assert(
-            rx_eth.dst.lower() in upstream_macs,
-            "Unexpected destination MAC {} on upstream port {}".format(rx_eth.dst, upstream_ports[rx_port_idx]),
+            rx_eth.dst.lower() == upstream_macs[rx_port],
+            "Unexpected destination MAC {} on upstream port {}".format(rx_eth.dst, rx_port),
         )
-        logger.info("Verified IPv4 default-route forwarding eth%d -> eth%d", vlan_port, upstream_ports[rx_port_idx])
+        logger.info("Verified IPv4 default-route forwarding eth%d -> eth%d", vlan_port, rx_port)
 
 
 def test_generic_vlan_to_upstream_ipv6_traffic(generic_routing_context, ptfadapter):
@@ -226,9 +227,10 @@ def test_generic_vlan_to_upstream_ipv6_traffic(generic_routing_context, ptfadapt
         ptfadapter.dataplane.flush()
         testutils.send(ptfadapter, vlan_port, pkt)
         rx_port_idx, raw_pkt = testutils.verify_packet_any_port(ptfadapter, masked_exp, ports=upstream_ports)
+        rx_port = upstream_ports[rx_port_idx]
         rx_eth = packet.Ether(raw_pkt)
         pytest_assert(
-            rx_eth.dst.lower() in upstream_macs,
-            "Unexpected IPv6 destination MAC {} on upstream port {}".format(rx_eth.dst, upstream_ports[rx_port_idx]),
+            rx_eth.dst.lower() == upstream_macs[rx_port],
+            "Unexpected IPv6 destination MAC {} on upstream port {}".format(rx_eth.dst, rx_port),
         )
-        logger.info("Verified IPv6 default-route forwarding eth%d -> eth%d", vlan_port, upstream_ports[rx_port_idx])
+        logger.info("Verified IPv6 default-route forwarding eth%d -> eth%d", vlan_port, rx_port)
