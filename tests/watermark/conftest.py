@@ -305,16 +305,24 @@ def apply_blocking_scheduler(duthost, egress_ports, queues):
     """
     For each egress port, sets the scheduler of each specified queue to the blocking scheduler
     and returns a mapping of (port, queue) -> original scheduler name (or empty string if unset).
+    Rolls back any queues already modified if a subsequent operation fails.
     """
     orig_schedulers = {}
-    for port in egress_ports:
-        for queue in queues:
-            orig = duthost.shell(
-                f"{sonic_db_cli} CONFIG_DB HGET 'QUEUE|{port}|{queue}' 'scheduler'"
-            )["stdout"].strip()
-            orig_schedulers[(port, queue)] = orig
-            logger.info(f"Setting the scheduler of {port}|{queue} to '{BLOCKING_SCHEDULER}'...")
-            duthost.shell(f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{queue}' 'scheduler' '{BLOCKING_SCHEDULER}'")
+    try:
+        for port in egress_ports:
+            for queue in queues:
+                orig = duthost.shell(
+                    f"{sonic_db_cli} CONFIG_DB HGET 'QUEUE|{port}|{queue}' 'scheduler'"
+                )["stdout"].strip()
+                logger.info(f"Setting the scheduler of {port}|{queue} to '{BLOCKING_SCHEDULER}'...")
+                orig_schedulers[(port, queue)] = orig
+                duthost.shell(
+                    f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{queue}' 'scheduler' '{BLOCKING_SCHEDULER}'"
+                )
+    except Exception:
+        if orig_schedulers:
+            restore_schedulers(duthost, orig_schedulers)
+        raise
     logger.info(f"Waiting {ASIC_DB_SYNC_TIME} seconds for the configuration to take effect...")
     time.sleep(ASIC_DB_SYNC_TIME)  # Wait for the configuration to take effect
     return orig_schedulers
