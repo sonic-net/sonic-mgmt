@@ -6,8 +6,8 @@ When a peer restarts MKA, wpa_supplicant deletes the old receive SC's SAs
 before the SC itself. A busy orchagent (many MACsec ports) can process a
 pending port `enable` between the two. Attaching that SC's flow then leaves
 it attached when the SC is deleted; the SAI then refuses to remove the flow
-("Active SCs are present"), and on DNX the orphan flow shadows the live flow
-on the port, so MACsec RX on the port stops.
+("Active SCs are present"). On some platforms the orphan flow shadows the
+live flow on the port, so MACsec RX on the port stops.
 
 Steps:
 1. MACsec up on a port.
