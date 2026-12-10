@@ -48,11 +48,22 @@ def _is_rate_limit_graphql_error(errors: List[object]) -> bool:
             continue
         err_type = str((err.get("type") or "")).upper()
         msg = str((err.get("message") or "")).lower()
-        if err_type in {"RATE_LIMITED", "ABUSE_DETECTED"}:
+        if err_type in {"RATE_LIMIT", "RATE_LIMITED", "ABUSE_DETECTED"}:
             return True
         if "rate limit" in msg or "secondary rate limit" in msg:
             return True
     return False
+
+
+def _rate_limit_delay(response: requests.Response, attempt: int) -> float:
+    retry_after = max(0.0, _parse_retry_after(response.headers.get("Retry-After", ""), 0.0))
+    reset = response.headers.get("X-RateLimit-Reset", "")
+    if reset and response.headers.get("X-RateLimit-Remaining") in (None, "0"):
+        try:
+            return max(retry_after, max(0.0, float(reset) - time.time()) + 5.0)
+        except ValueError:
+            logger.warning("X-RateLimit-Reset header not parseable (%r)", reset)
+    return retry_after or _cap_backoff(60.0 * (2 ** attempt), 300.0)
 
 
 def _graphql_request_with_token(
@@ -77,11 +88,18 @@ def _graphql_request_with_token(
                 json={"query": query, "variables": variables},
                 timeout=30,
             )
-            if response.status_code == 429 and attempt < max_retries:
-                default_backoff = _cap_backoff(backoff_factor * (2 ** attempt), max_backoff_seconds)
-                retry_after = _parse_retry_after(response.headers.get("Retry-After", ""), default_backoff)
+            rate_limited = response.status_code == 429 or (
+                response.status_code == 403
+                and (
+                    response.headers.get("X-RateLimit-Remaining") == "0"
+                    or "rate limit" in response.text.lower()
+                )
+            )
+            if rate_limited and attempt < max_retries:
+                retry_after = _rate_limit_delay(response, attempt)
                 logger.warning(
-                    "GraphQL rate limited (429); retrying in %.1fs (attempt %d/%d)",
+                    "GraphQL rate limited (%d); retrying in %.1fs (attempt %d/%d)",
+                    response.status_code,
                     retry_after,
                     attempt + 1,
                     max_retries + 1,
@@ -106,8 +124,7 @@ def _graphql_request_with_token(
             errors = payload.get("errors") or []
             if errors:
                 if attempt < max_retries and _is_rate_limit_graphql_error(errors):
-                    default_backoff = _cap_backoff(backoff_factor * (2 ** attempt), max_backoff_seconds)
-                    retry_after = _parse_retry_after(response.headers.get("Retry-After", ""), default_backoff)
+                    retry_after = _rate_limit_delay(response, attempt)
                     logger.warning(
                         "GraphQL rate-limit error payload; retrying in %.1fs (attempt %d/%d)",
                         retry_after,
@@ -459,31 +476,6 @@ class ProjectV2Reporter:
             return
         self.existing_field_values.setdefault((branch, normalized_test_id), {})[field_name.lower()] = value
 
-    def _apply_field_update_if_changed(
-        self,
-        item_id: str,
-        test_id: str,
-        field_name: str,
-        value: object,
-        updater,
-        branch: str = "master",
-    ) -> bool:
-        desired = self._normalize_outgoing_value(field_name, value)
-        if desired is _INVALID_FIELD_VALUE:
-            return False
-
-        current = self._cached_field_value(test_id, field_name, branch)
-
-        if desired is None:
-            if current in (None, ""):
-                return False
-        elif current == desired:
-            return False
-
-        updater(item_id, field_name, value)
-        self._set_cached_field_value(test_id, field_name, desired, branch)
-        return True
-
     def _extract_test_id(self, item: Dict[str, object]) -> str:
         field_values = (((item.get("fieldValues") or {}).get("nodes")) or [])
         for value in field_values:
@@ -529,332 +521,84 @@ class ProjectV2Reporter:
             logger.error("Failed to create project item for test_id=%s", test_data.test_id)
             return None
 
-        self._update_text_field(item_id, "branch", test_data.branch)
-        self._update_text_field(item_id, "test_id", test_data.test_id)
         key = (test_data.branch, test_data.test_id)
         self.existing_items[key] = item_id
-        self.existing_field_values[key] = {"test_id": test_data.test_id, "branch": test_data.branch}
+        self.existing_field_values[key] = {}
         self.created_count += 1
         logger.info("Created project row for test_id=%s", test_data.test_id)
         return item_id
 
     def _update_text_field(self, item_id: str, field_name: str, value: str) -> None:
-        field = self._field(field_name)
-        if not field:
-            logger.warning("Project field '%s' not found; skipping update", field_name)
-            return
+        self._update_fields(item_id, {field_name: value})
 
-        field_id = field.get("id")
-        if not field_id:
-            logger.warning("Project field '%s' has no id; skipping update", field_name)
-            return
-
-        if self.dry_run:
-            logger.info("[DRY-RUN] update text field %s for item %s", field_name, item_id)
-            return
-
-        mutation = """
-        mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: String!) {
-          updateProjectV2ItemFieldValue(
-            input: {
-              projectId: $projectId,
-              itemId: $itemId,
-              fieldId: $fieldId,
-              value: { text: $value }
-            }
-          ) {
-            projectV2Item {
-              id
-            }
-          }
-        }
-        """
-
-        self.graphql_request(
-            mutation,
-            {
-                "projectId": self.project_id,
-                "itemId": item_id,
-                "fieldId": field_id,
-                "value": value,
-            },
-        )
-
-    def _clear_field_value(self, item_id: str, field_name: str) -> None:
-        field = self._field(field_name)
-        if not field:
-            logger.warning("Project field '%s' not found; skipping clear", field_name)
-            return
-
-        field_id = field.get("id")
-        if not field_id:
-            logger.warning("Project field '%s' has no id; skipping clear", field_name)
-            return
-
-        if self.dry_run:
-            logger.info("[DRY-RUN] clear field %s for item %s", field_name, item_id)
-            return
-
-        mutation = """
-        mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!) {
-          clearProjectV2ItemFieldValue(
-            input: {
-              projectId: $projectId,
-              itemId: $itemId,
-              fieldId: $fieldId
-            }
-          ) {
-            projectV2Item {
-              id
-            }
-          }
-        }
-        """
-
-        self.graphql_request(
-            mutation,
-            {
-                "projectId": self.project_id,
-                "itemId": item_id,
-                "fieldId": field_id,
-            },
-        )
-
-    def _update_date_field(self, item_id: str, field_name: str, value: str) -> None:
-        if not str(value or "").strip():
-            self._clear_field_value(item_id, field_name)
-            return
-
-        field = self._field(field_name)
-        if not field:
-            logger.warning("Project field '%s' not found; skipping update", field_name)
-            return
-
-        field_id = field.get("id")
-        if not field_id:
-            logger.warning("Project field '%s' has no id; skipping update", field_name)
-            return
-
-        if self.dry_run:
-            logger.info("[DRY-RUN] update date field %s for item %s", field_name, item_id)
-            return
-
-        mutation = """
-        mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $dateValue: Date!) {
-          updateProjectV2ItemFieldValue(
-            input: {
-              projectId: $projectId,
-              itemId: $itemId,
-              fieldId: $fieldId,
-              value: { date: $dateValue }
-            }
-          ) {
-            projectV2Item {
-              id
-            }
-          }
-        }
-        """
-
-        self.graphql_request(
-            mutation,
-            {
-                "projectId": self.project_id,
-                "itemId": item_id,
-                "fieldId": field_id,
-                "dateValue": value,
-            },
-        )
-
-    def _update_current_status_field(self, item_id: str, status_value: str) -> None:
-        field = self._field("current_status")
-        if not field:
-            logger.warning("Project field 'current_status' not found; skipping update")
-            return
-
-        field_id = field.get("id")
-        if not field_id:
-            logger.warning("Project field 'current_status' has no id; skipping update")
-            return
-
-        options = field.get("options") or []
-        option_id = None
-        for option in options:
-            if not isinstance(option, dict):
+    def _update_fields(self, item_id: str, values: Dict[str, object]) -> Dict[str, object]:
+        declarations: List[str] = []
+        mutations: List[str] = []
+        variables: Dict[str, Dict[str, object]] = {}
+        applied_values: Dict[str, object] = {}
+        for field_name, value in values.items():
+            field = self._field(field_name)
+            if not field or not field.get("id"):
+                logger.warning("Project field '%s' not found or has no id; skipping update", field_name)
                 continue
-            if (option.get("name") or "").strip().lower() == status_value.lower():
-                option_id = option.get("id")
-                break
 
+            data_type = str(field.get("dataType") or "").upper()
+            field_value: Optional[Dict[str, object]] = None
+            if value is not None:
+                if data_type == "SINGLE_SELECT":
+                    option_id = next(
+                        (
+                            option.get("id") for option in field.get("options") or []
+                            if isinstance(option, dict)
+                            and str(option.get("name") or "").strip().lower() == str(value).lower()
+                        ),
+                        None,
+                    )
+                    if option_id:
+                        field_value = {"singleSelectOptionId": option_id}
+                    elif field_name == "current_status":
+                        logger.warning(
+                            "No current_status single-select option found for '%s'; trying text update", value
+                        )
+                        field_value = {"text": str(value)}
+                    else:
+                        logger.warning(
+                            "No single-select option found for field '%s' value '%s'; clearing field instead",
+                            field_name, value,
+                        )
+                else:
+                    value_type = {"DATE": "date", "NUMBER": "number"}.get(data_type, "text")
+                    field_value = {value_type: value}
+
+            variable = f"input{len(variables)}"
+            input_value: Dict[str, object] = {
+                "projectId": self.project_id, "itemId": item_id, "fieldId": field["id"]
+            }
+            if field_value is None:
+                operation = "clearProjectV2ItemFieldValue"
+                input_type = "ClearProjectV2ItemFieldValueInput"
+            else:
+                operation = "updateProjectV2ItemFieldValue"
+                input_type = "UpdateProjectV2ItemFieldValueInput"
+                input_value["value"] = field_value
+            declarations.append(f"${variable}: {input_type}!")
+            mutations.append(f"{variable}: {operation}(input: ${variable}) {{ projectV2Item {{ id }} }}")
+            variables[variable] = input_value
+            applied_values[field_name] = value if field_value is not None else None
+
+        if not mutations:
+            return {}
         if self.dry_run:
-            logger.info("[DRY-RUN] update current_status field for item %s to %s", item_id, status_value)
-            return
+            logger.info("[DRY-RUN] update %d field(s) for item %s", len(mutations), item_id)
+            return applied_values
 
-        if option_id:
-            mutation = """
-            mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
-              updateProjectV2ItemFieldValue(
-                input: {
-                  projectId: $projectId,
-                  itemId: $itemId,
-                  fieldId: $fieldId,
-                  value: { singleSelectOptionId: $optionId }
-                }
-              ) {
-                projectV2Item {
-                  id
-                }
-              }
-            }
-            """
-            self.graphql_request(
-                mutation,
-                {
-                    "projectId": self.project_id,
-                    "itemId": item_id,
-                    "fieldId": field_id,
-                    "optionId": option_id,
-                },
-            )
-            return
-
-        logger.warning("No current_status single-select option found for '%s'; trying text update", status_value)
-        self._update_text_field(item_id, "current_status", status_value)
-
-    def _update_number_field(self, item_id: str, field_name: str, value: float) -> None:
-        field = self._field(field_name)
-        if not field:
-            logger.warning("Project field '%s' not found; skipping update", field_name)
-            return
-
-        field_id = field.get("id")
-        if not field_id:
-            logger.warning("Project field '%s' has no id; skipping update", field_name)
-            return
-
-        if self.dry_run:
-            logger.info("[DRY-RUN] update number field %s for item %s", field_name, item_id)
-            return
-
-        mutation = """
-        mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $numberValue: Float!) {
-          updateProjectV2ItemFieldValue(
-            input: {
-              projectId: $projectId,
-              itemId: $itemId,
-              fieldId: $fieldId,
-              value: { number: $numberValue }
-            }
-          ) {
-            projectV2Item {
-              id
-            }
-          }
-        }
-        """
-
-        self.graphql_request(
-            mutation,
-            {
-                "projectId": self.project_id,
-                "itemId": item_id,
-                "fieldId": field_id,
-                "numberValue": float(value),
-            },
-        )
-
-    def _update_single_select_field(self, item_id: str, field_name: str, value: str) -> None:
-        field = self._field(field_name)
-        if not field:
-            logger.warning("Project field '%s' not found; skipping update", field_name)
-            return
-
-        field_id = field.get("id")
-        if not field_id:
-            logger.warning("Project field '%s' has no id; skipping update", field_name)
-            return
-
-        option_id = None
-        for option in field.get("options") or []:
-            if not isinstance(option, dict):
-                continue
-            if (option.get("name") or "").strip().lower() == value.lower():
-                option_id = option.get("id")
-                break
-
-        if not option_id:
-            logger.warning(
-                "No single-select option found for field '%s' value '%s'; clearing field instead",
-                field_name,
-                value,
-            )
-            self._clear_field_value(item_id, field_name)
-            return
-
-        if self.dry_run:
-            logger.info("[DRY-RUN] update single-select field %s for item %s", field_name, item_id)
-            return
-
-        mutation = """
-        mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
-          updateProjectV2ItemFieldValue(
-            input: {
-              projectId: $projectId,
-              itemId: $itemId,
-              fieldId: $fieldId,
-              value: { singleSelectOptionId: $optionId }
-            }
-          ) {
-            projectV2Item {
-              id
-            }
-          }
-        }
-        """
-
-        self.graphql_request(
-            mutation,
-            {
-                "projectId": self.project_id,
-                "itemId": item_id,
-                "fieldId": field_id,
-                "optionId": option_id,
-            },
-        )
-
-    def _update_generic_field(self, item_id: str, field_name: str, value: object) -> None:
-        if value is None or value == "":
-            self._clear_field_value(item_id, field_name)
-            return
-
-        field = self._field(field_name)
-        if not field:
-            logger.warning("Project field '%s' not found; skipping update", field_name)
-            return
-
-        data_type = str(field.get("dataType") or "").upper()
-        if data_type == "DATE":
-            self._update_date_field(item_id, field_name, str(value))
-            return
-        if data_type == "NUMBER":
-            try:
-                numeric = float(value)
-            except (TypeError, ValueError):
-                logger.warning("Invalid numeric value for field '%s': %r", field_name, value)
-                return
-            self._update_number_field(item_id, field_name, numeric)
-            return
-        if data_type == "SINGLE_SELECT":
-            self._update_single_select_field(item_id, field_name, str(value))
-            return
-
-        if isinstance(value, bool):
-            self._update_text_field(item_id, field_name, "true" if value else "false")
-            return
-        if isinstance(value, list):
-            self._update_text_field(item_id, field_name, ", ".join(str(item) for item in value))
-            return
-        self._update_text_field(item_id, field_name, str(value))
+        # Assignments and clears are idempotent, so a partially applied batch is safe to retry.
+        query = f"mutation({', '.join(declarations)}) {{ {' '.join(mutations)} }}"
+        data = self.graphql_request(query, variables)
+        for variable in variables:
+            if ((data.get(variable) or {}).get("projectV2Item") or {}).get("id") != item_id:
+                raise RuntimeError(f"Missing field update result for item {item_id}: {variable}")
+        return applied_values
 
     def update_project_item(self, item_id: str, test_data: TestReportData) -> None:
         if not item_id:
@@ -862,70 +606,39 @@ class ProjectV2Reporter:
             logger.warning("Skipping update with empty item_id for test_id=%s", test_data.test_id)
             return
 
-        changed = 0
-        if self._apply_field_update_if_changed(
-            item_id,
-            test_data.test_id,
-            "expiry_date",
-            test_data.expiry_date,
-            lambda i, f, v: self._update_date_field(i, f, str(v or "")),
-            branch=test_data.branch,
-        ):
-            changed += 1
-        if self._apply_field_update_if_changed(
-            item_id,
-            test_data.test_id,
-            "current_status",
-            test_data.current_status,
-            lambda i, _f, v: self._update_current_status_field(i, str(v)),
-            branch=test_data.branch,
-        ):
-            changed += 1
-        if self._apply_field_update_if_changed(
-            item_id,
-            test_data.test_id,
-            "issue_url",
-            test_data.issue_url,
-            lambda i, f, v: self._update_text_field(i, f, str(v or "")),
-            branch=test_data.branch,
-        ):
-            changed += 1
-        if self._apply_field_update_if_changed(
-            item_id,
-            test_data.test_id,
-            "owner",
-            test_data.owner,
-            lambda i, f, v: self._update_text_field(i, f, str(v or "")),
-            branch=test_data.branch,
-        ):
-            changed += 1
-        if self._apply_field_update_if_changed(
-            item_id,
-            test_data.test_id,
-            "test_id",
-            test_data.test_id,
-            lambda i, f, v: self._update_text_field(i, f, str(v or "")),
-            branch=test_data.branch,
-        ):
-            changed += 1
-        for field_name, field_value in test_data.fields.items():
-            if self._apply_field_update_if_changed(
-                item_id,
-                test_data.test_id,
-                field_name,
-                field_value,
-                lambda i, f, v: self._update_generic_field(i, f, v),
-                branch=test_data.branch,
-            ):
-                changed += 1
+        values = {
+            "branch": test_data.branch,
+            "test_id": test_data.test_id,
+            "expiry_date": test_data.expiry_date,
+            "current_status": test_data.current_status,
+            "issue_url": test_data.issue_url,
+            "owner": test_data.owner,
+            **test_data.fields,
+        }
+        changed: Dict[str, object] = {}
+        for field_name, value in values.items():
+            desired = self._normalize_outgoing_value(field_name, value)
+            if desired is _INVALID_FIELD_VALUE:
+                continue
+            current = self._cached_field_value(test_data.test_id, field_name, test_data.branch)
+            if current == desired or (desired is None and current == ""):
+                continue
+            changed[field_name] = desired
 
-        if changed == 0:
+        applied_values = self._update_fields(item_id, changed)
+        if not applied_values:
             logger.info("No project field changes for test_id=%s; skipped update", test_data.test_id)
             self.skipped_count += 1
             return
 
+        for field_name, value in applied_values.items():
+            self._set_cached_field_value(
+                test_data.test_id, field_name, value, test_data.branch
+            )
         self.updated_count += 1
-        logger.info("Updated project row for test_id=%s with %d changed field(s)", test_data.test_id, changed)
+        logger.info(
+            "Updated project row for test_id=%s with %d changed field(s)", test_data.test_id, len(applied_values)
+        )
 
     def upsert_project_item(self, test_data: TestReportData) -> None:
         if not test_data.test_id:
