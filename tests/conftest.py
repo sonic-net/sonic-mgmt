@@ -4430,8 +4430,17 @@ def setup_dualtor_mux_ports(duthost, duthosts, tbinfo, request, mux_server_url, 
         return
 
     is_test_func_parametrized = hasattr(request.node, "callspec")
-    is_enum = is_test_func_parametrized and \
-        any(param.startswith("enum_") for param in request.node.callspec.params.keys())
+    asic_enum_fixtures = {
+        "enum_asic_index",
+        "enum_frontend_asic_index",
+        "enum_backend_asic_index",
+        "enum_rand_one_asic_index",
+        "enum_rand_one_frontend_asic_index",
+    }
+    is_enum = is_test_func_parametrized and any(
+        param.startswith("enum_") and param not in asic_enum_fixtures
+        for param in request.node.callspec.params.keys()
+    )
     rand_one_unselected_dut_hostname = _get_peer_dut_hostname(rand_one_dut_hostname_var)
 
     if is_dualtor_aa:
@@ -4496,7 +4505,14 @@ def setup_dualtor_mux_ports(duthost, duthosts, tbinfo, request, mux_server_url, 
                 yield False
                 return
 
-        if is_enum and not (dualtor_setup_config & DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_ENUM_TOR):
+        active_standby_toggle_markers = (
+            DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_ENUM_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_UPPER_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_LOWER_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_RANDOM_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_RANDOM_UNSELECTED_TOR
+        )
+        if is_enum and not (dualtor_setup_config & active_standby_toggle_markers):
             logging.info(
                 "skip setup dualtor mux cables on test with enum fixture")
             yield False
