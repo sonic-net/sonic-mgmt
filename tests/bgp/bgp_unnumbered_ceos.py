@@ -41,10 +41,10 @@ class CeosDockerHost:
             pytest_assert(
                 (re.fullmatch(r"(?:show|ping) [^\r\n;|\x00]+(?: \| section router bgp)?", command)
                  or self.allow_config and output == "text" and re.fullmatch(
-                     r"copy running-config flash:sonic-mgmt-bgp-unnumbered-[0-9a-f]{32}\.cfg", command,
+                     r"(?:copy running-config |dir )flash:sonic-mgmt-bgp-unnumbered-[0-9a-f]{32}\.cfg", command,
                  ))
                 and output in ("text", "json"),
-                "cEOS Docker transport accepts only show, ping or an explicitly enabled snapshot command",
+                "cEOS Docker transport accepts only show, ping or explicitly enabled snapshot commands",
             )
             cli = command + (" | json" if output == "json" else "")
             text = self._run(cli)

@@ -1,4 +1,4 @@
-"""Opt-in numbered-to-unnumbered conversion for the ordinary, single-DUT test.
+"""Opt-in numbered-to-unnumbered conversion for single-DUT transit tests.
 
 Full running-config restoration affects all DUT sessions and requires an
 exclusive lab reservation. No device is changed by importing this module.
@@ -16,12 +16,14 @@ from tests.bgp.bgp_unnumbered_helpers import (
     INTERVAL,
     TIMEOUT,
     _address,
+    _af,
     _bgp_config,
     _is_address,
     _link_addresses,
     _loopback,
     _routes_ready,
     _sessions_ready,
+    _validate_scenario,
     _vtysh,
     _vtysh_json,
     check_loopback_reachability,
@@ -34,6 +36,11 @@ from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
 LOCK = "/tmp/sonic-mgmt-bgp-unnumbered.lock"
+CONFED_CASE_PREFIXES = {
+    "confed_boundary": ("test_unnumbered_boundary_", "session"),
+    "confed_internal": ("test_unnumbered_confed_", "session"),
+    "confed_internal_dual": ("test_dual_unnumbered_", "sessions"),
+}
 SESSION_FIELDS = {
     "name", "asn", "local_addr", "rrclient", "nhopself",
     "keepalive", "holdtime", "admin_status", "address_family",
@@ -91,25 +98,7 @@ def _numbered_peer(facts, name, neighbor):
     }
 
 
-def _conversion_plan(duthost, nbrhosts, names):
-    pytest_assert(not duthost.is_multi_asic, "Conversion requires a single-ASIC DUT")
-    pytest_assert(all(name in nbrhosts for name in names), "Both selected peers must exist in inventory")
-    facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
-    dut_bgp = _bgp_config(_vtysh(duthost, "show running-config bgpd"), "DUT")
-    pytest_assert(dut_bgp["identifier"] is None, "First-stage conversion supports ordinary BGP only")
-    peers = [_numbered_peer(facts, name, nbrhosts[name]) for name in names]
-    source = peers[0]
-    for peer in peers:
-        running = _eos_text(peer["host"], "show running-config | section router bgp")
-        bgp = _bgp_config(running, peer["name"])
-        pytest_assert(bgp["identifier"] is None, "First-stage conversion does not change confederation membership")
-        pytest_assert(bgp["member"] == peer["asn"], "Endpoint ASN differs from DUT CONFIG_DB")
-        peer["running_bgp"] = running
-    pytest_assert(
-        len({dut_bgp["member"]} | {peer["asn"] for peer in peers}) == 3,
-        "Ordinary conversion requires three distinct ASNs",
-    )
-
+def _link_plan(facts, source, neighbor, dut_asn, confed):
     candidates = []
     for interface, attributes in facts.get("INTERFACE", {}).items():
         prefixes = [ipaddress.ip_interface(key) for key in attributes if "/" in key]
@@ -128,7 +117,7 @@ def _conversion_plan(duthost, nbrhosts, names):
         pytest_assert(_address(source["keys"][version]) in prefix.network, "Numbered peers are not on the same link")
 
     remote_interfaces = []
-    for name, addresses in nbrhosts[names[0]]["conf"]["interfaces"].items():
+    for name, addresses in neighbor["conf"]["interfaces"].items():
         if all(
             addresses.get("ipv{}".format(version))
             and ipaddress.ip_interface(addresses["ipv{}".format(version)]).ip == _address(source["keys"][version])
@@ -157,6 +146,10 @@ def _conversion_plan(duthost, nbrhosts, names):
     for value in source["locals"].values():
         commands = re.findall(r"^\s*neighbor " + re.escape(value) + r" (.+)$", source["running_bgp"], re.MULTILINE)
         pytest_assert(commands, "EOS numbered neighbor is missing from running configuration")
+        if confed:
+            remote_as = [command.split() for command in commands if command.split()[0] == "remote-as"]
+            pytest_assert(remote_as == [["remote-as", str(dut_asn)]],
+                          "Internal EOS neighbor must explicitly use the DUT member-AS")
         pytest_assert(
             all(command.split()[0] in {
                 "remote-as", "description", "next-hop-self", "send-community", "activate", "timers",
@@ -172,23 +165,56 @@ def _conversion_plan(duthost, nbrhosts, names):
     pytest_assert(normalized_entries[0] == normalized_entries[1], "Cannot merge differing IPv4/IPv6 session attributes")
     session = copy.deepcopy(normalized_entries[0])
     session.update(admin_status="up", address_family="both")
-    for version in (4, 6):
-        pytest_assert(
-            wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, peers, version),
-            "Healthy numbered forward/return routes are required before conversion",
-        )
-        check_loopback_reachability(duthost, {"peers": peers}, version)
+    return {
+        "peer": source, "interface": interface, "prefixes": prefixes, "session": session,
+        "eos_interface": eos_interface, "eos_prefixes": eos_prefixes, "eos_running_interface": eos_running_interface,
+    }
+
+
+def _conversion_plan(duthost, nbrhosts, names, scenario="plain", role_run=None):
+    pytest_assert(not duthost.is_multi_asic, "Conversion requires a single-ASIC DUT")
+    pytest_assert(all(name in nbrhosts for name in names), "Both selected peers must exist in inventory")
+    facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
+    dut_bgp = _bgp_config(_vtysh(duthost, "show running-config bgpd"), "DUT")
+    if role_run is None:
+        peers = [_numbered_peer(facts, name, nbrhosts[name]) for name in names]
+        targets = peers if scenario == "confed_internal_dual" else peers[:1]
+    else:
+        peers = role_run["read"](facts)["peers"]
+        targets = [_numbered_peer(facts, name, nbrhosts[name]) for name in role_run["targets"]]
+    for peer in peers if role_run is None else targets:
+        running = _eos_text(peer["host"], "show running-config | section router bgp")
+        peer["bgp"] = _bgp_config(running, peer["name"])
+        peer["running_bgp"] = running
+    confed = _validate_scenario(scenario, dut_bgp, peers)
+    links = [_link_plan(facts, peer, nbrhosts[peer["name"]], dut_bgp["member"], confed) for peer in targets]
+    pytest_assert(len({link["interface"] for link in links}) == len(links),
+                  "Each selected link must use a distinct DUT interface")
+    if role_run is not None:
+        role_run["verify"]()
+    else:
+        for version in (4, 6):
+            pytest_assert(
+                wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, peers, version),
+                "Healthy numbered forward/return routes are required before conversion",
+            )
+            check_loopback_reachability(duthost, {"peers": peers}, version)
     summary = _vtysh_json(duthost, "show bgp summary json")
+    if confed:
+        for version in (4, 6):
+            family = summary.get(_af(version), {}).get("peers", {})
+            for peer in peers:
+                presented_as = confed["member"] if peer["asn"] in confed["peers"] else confed["identifier"]
+                actual = family.get(peer["keys"][version], {}).get("localAs")
+                pytest_assert(str(actual) == str(presented_as),
+                              "Unexpected numbered local AS toward {} in IPv{}".format(peer["name"], version))
     established = {
         af: {key: int(peer["remoteAs"]) for key, peer in family.get("peers", {}).items()
              if peer.get("state") == "Established"}
         for af, family in summary.items() if isinstance(family, dict) and "peers" in family
     }
     return {
-        "facts": facts, "peers": peers, "interface": interface, "prefixes": prefixes,
-        "eos_interface": eos_interface, "eos_prefixes": eos_prefixes,
-        "eos_running_interface": eos_running_interface, "dut_asn": dut_bgp["member"],
-        "session": session, "established": established,
+        "facts": facts, "peers": peers, "links": links, "dut_asn": dut_bgp["member"], "established": established,
     }
 
 
@@ -212,11 +238,23 @@ def _baseline_restored(duthost, plan):
                or int(peers[key].get("remoteAs", 0)) != asn for key, asn in expected.items()):
             logger.info("Waiting for original established %s peers after restoration", af)
             return False
-    return all(_routes_ready(duthost, plan["peers"], version) for version in (4, 6))
+    return plan.get("role_run") is not None or all(
+        _routes_ready(duthost, plan["peers"], version) for version in (4, 6)
+    )
 
 
-def configure_numbered_link(request, duthost, nbrhosts, names):
-    """Convert peer A only; register cleanup before any live config mutation."""
+def _confed_cases(scenario):
+    prefix, session_case = CONFED_CASE_PREFIXES[scenario]
+    return {
+        "{}{}[{}]".format(prefix, name, version)
+        for name in (session_case, "route_exchange", "loopback_reachability", "as_presentation", "as_path")
+        for version in (4, 6)
+    }
+
+
+def configure_numbered_link(request, duthost, nbrhosts, names, scenario="plain", role_run=None):
+    """Convert only the scenario's selected links after preflight and backups."""
+    pytest_assert(scenario == "plain" or scenario in CONFED_CASE_PREFIXES, "Unknown conversion scenario")
     no_rollback = request.config.getoption("--bgp-unnumbered-no-rollback", default=False)
     pytest_assert(
         no_rollback or request.config.getoption("--bgp-unnumbered-allow-disruptive-restore"),
@@ -225,19 +263,70 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
     workers = request.config.getoption("numprocesses", default=0)
     pytest_assert(workers in (None, 0, 1), "Run conversion serially; disable pytest-xdist with -n 0")
     keep_config = request.config.getoption("--bgp-unnumbered-keep-config")
+    rollback_on_success = request.config.getoption("--bgp-unnumbered-rollback-on-success", default=False)
+    if role_run is not None:
+        pytest_assert(no_rollback and rollback_on_success and not keep_config and workers in (None, 0),
+                      "Role conversion requires serial rollback-on-success with framework recovery disabled")
+        pytest_assert(request.session.items == [request.node], "Run the role workflow alone")
+    elif scenario in CONFED_CASE_PREFIXES:
+        pytest_assert(no_rollback and rollback_on_success and workers in (None, 0),
+                      "Confed conversion requires no-rollback, rollback-on-success and -n 0")
+        expected_cases = _confed_cases(scenario)
+        cases = [item.name for item in request.session.items if getattr(item, "module", None) is request.module]
+        pytest_assert(len(cases) == len(request.session.items) == len(expected_cases)
+                      and set(cases) == expected_cases, "Run all ten cases for the selected confed module alone")
     token = uuid.uuid4().hex
     backup = "/tmp/sonic-mgmt-bgp-unnumbered-{}.json".format(token)
     eos_backup = "flash:sonic-mgmt-bgp-unnumbered-{}.cfg".format(token)
     group = "SM_UNNUMBERED_" + token[:8]
-    state = {"plan": None, "dut_backup": False, "eos_backup": False, "modified": False, "converted": False}
+    state = {"dut_backup": False, "eos_backups": [], "modified": False, "converted": False}
     lock_command = "umask 077; mkdir {0} && printf %s {1} > {0}/owner".format(LOCK, shlex.quote(token))
     result = duthost.shell(lock_command, module_ignore_errors=True)
     pytest_assert(result["rc"] == 0, "Cannot reserve DUT; inspect existing lock " + LOCK)
 
+    def release():
+        command = "test \"$(cat {0}/owner)\" = {1} && rm -- {0}/owner && rmdir {0}".format(
+            LOCK, shlex.quote(token),
+        )
+        result = duthost.shell(command, module_ignore_errors=True)
+        pytest_assert(result["rc"] == 0, "Could not release owned lab lock " + LOCK)
+
+    def restore_devices(plan):
+        logger.warning("Restoring full EOS and SONiC configurations; all DUT BGP sessions may be interrupted")
+        eos_restored = False
+        try:
+            for link in plan["links"]:
+                _eos_config(link["peer"]["host"], ["configure replace " + eos_backup])
+            eos_restored = True
+        finally:
+            if eos_restored or not rollback_on_success:
+                _dut(duthost, ["sudo", "config", "reload", "-y", backup])
+        pytest_assert(
+            wait_until(600, INTERVAL, 0, _baseline_restored, duthost, plan),
+            "Numbered configuration/sessions/routes did not recover; retain backups and inspect " + LOCK,
+        )
+        for link in plan["links"]:
+            peer = link["peer"]
+            host = peer["host"]
+            pytest_assert(
+                _canonical_config(_eos_text(host, "show running-config | section router bgp"))
+                == _canonical_config(peer["running_bgp"]),
+                "{}: EOS BGP configuration was not fully restored".format(peer["name"]),
+            )
+            pytest_assert(
+                _canonical_config(_eos_text(host, "show running-config interfaces " + link["eos_interface"]))
+                == _canonical_config(link["eos_running_interface"]),
+                "{}: EOS interface configuration was not fully restored".format(peer["name"]),
+            )
+        if role_run is not None:
+            role_run["verify_restored"]()
+        else:
+            for version in (4, 6):
+                check_loopback_reachability(duthost, {"peers": plan["peers"]}, version)
+
     def restore():
         complete = False
         try:
-            plan = state["plan"]
             if no_rollback:
                 complete = not state["modified"]
                 if not complete:
@@ -246,69 +335,97 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
                         "converted" if state["converted"] else "partially converted",
                         LOCK, backup, eos_backup,
                     )
-                elif state["dut_backup"] or state["eos_backup"]:
+                elif state["dut_backup"] or state["eos_backups"]:
                     logger.warning("No conversion started; retaining any snapshots at %s / %s", backup, eos_backup)
                 return
             if keep_config and state["converted"]:
                 logger.warning(
                     "Retaining converted running configuration for inspection: %s on DUT %s / EOS %s. "
                     "Tests may have failed. Original backups remain at %s and %s; startup configuration is unchanged.",
-                    plan["interface"], duthost.hostname, plan["eos_interface"], backup, eos_backup,
+                    plan["links"][0]["interface"], duthost.hostname,
+                    plan["links"][0]["eos_interface"], backup, eos_backup,
                 )
                 complete = True
                 return
             if state["modified"]:
-                logger.warning("Restoring full EOS and SONiC configurations; all DUT BGP sessions may be interrupted")
-                try:
-                    _eos_config(plan["peers"][0]["host"], ["configure replace " + eos_backup])
-                finally:
-                    _dut(duthost, ["sudo", "config", "reload", "-y", backup])
-                pytest_assert(
-                    wait_until(600, INTERVAL, 0, _baseline_restored, duthost, plan),
-                    "Numbered configuration/sessions/routes did not recover; retain backups and inspect " + LOCK,
-                )
-                host = plan["peers"][0]["host"]
-                pytest_assert(
-                    _canonical_config(_eos_text(host, "show running-config | section router bgp"))
-                    == _canonical_config(plan["peers"][0]["running_bgp"]),
-                    "EOS BGP configuration was not fully restored",
-                )
-                pytest_assert(
-                    _canonical_config(_eos_text(host, "show running-config interfaces " + plan["eos_interface"]))
-                    == _canonical_config(plan["eos_running_interface"]),
-                    "EOS interface configuration was not fully restored",
-                )
-                for version in (4, 6):
-                    check_loopback_reachability(duthost, {"peers": plan["peers"]}, version)
-            if state["eos_backup"]:
-                _eos_text(state["plan"]["peers"][0]["host"], "delete " + eos_backup)
+                restore_devices(plan)
+            for peer in state["eos_backups"]:
+                _eos_text(peer["host"], "delete " + eos_backup)
             if state["dut_backup"]:
                 _dut(duthost, ["sudo", "rm", "--", backup])
             complete = True
         finally:
             if complete:
-                release = "test \"$(cat {0}/owner)\" = {1} && rm -- {0}/owner && rmdir {0}".format(
-                    LOCK, shlex.quote(token),
-                )
-                result = duthost.shell(release, module_ignore_errors=True)
-                pytest_assert(result["rc"] == 0, "Could not release owned lab lock " + LOCK)
+                release()
             elif not no_rollback:
                 logger.error("Recovery incomplete. Preserve lock %s and backups %s / %s", LOCK, backup, eos_backup)
 
     request.addfinalizer(restore)
     logger.info("Validating numbered baseline for selected peers %s before configuration changes", names)
-    state["plan"] = plan = _conversion_plan(duthost, nbrhosts, names)
+    plan = _conversion_plan(duthost, nbrhosts, names, scenario, role_run)
+    plan["role_run"] = role_run
     _dut(duthost, ["sudo", "sh", "-c", "umask 077; config save -y " + shlex.quote(backup)])
     state["dut_backup"] = True
     _dut(duthost, ["sudo", "chmod", "600", backup])
     _dut(duthost, ["sudo", "python3", "-c", "import json,sys; json.load(open(sys.argv[1]))", backup])
-    source = plan["peers"][0]
-    copied = _eos_text(source["host"], "copy running-config " + eos_backup)
-    state["eos_backup"] = True
-    pytest_assert("Copy completed successfully" in copied, "EOS running-config backup was not confirmed")
+    for link in plan["links"]:
+        peer = link["peer"]
+        copied = _eos_text(peer["host"], "copy running-config " + eos_backup)
+        state["eos_backups"].append(peer)
+        pytest_assert("Copy completed successfully" in copied,
+                      "{}: EOS running-config backup was not confirmed".format(peer["name"]))
+        logger.info("Backed up EOS peer %s to %s", peer["name"], eos_backup)
     logger.info("Original running configurations backed up to DUT %s and EOS %s", backup, eos_backup)
     state["modified"] = True
+    for link in plan["links"]:
+        _convert_link(duthost, link, plan["dut_asn"], group)
+        if role_run is not None:
+            role_run["after_link"](link["peer"]["name"])
 
+    def conversion_ready():
+        for link in plan["links"]:
+            addresses = _link_addresses(duthost, link["interface"])
+            if not addresses or any(address.version != 6 or not address.is_link_local for address in addresses):
+                logger.info("Waiting for a link-local-only interface on %s", link["interface"])
+                return False
+        return all(_sessions_ready(duthost, converted_peers, version) for version in (4, 6))
+
+    interfaces = {link["peer"]["name"]: link["interface"] for link in plan["links"]}
+    converted_peers = [
+        dict(peer, keys=dict.fromkeys((4, 6), interfaces[peer["name"]]), unnumbered=True)
+        if peer["name"] in interfaces else peer for peer in plan["peers"]
+    ]
+    pytest_assert(
+        wait_until(TIMEOUT, INTERVAL, 0, conversion_ready),
+        "Converted interfaces and both selected dual-stack sessions did not become ready",
+    )
+    state["converted"] = True
+    if rollback_on_success:
+        def restore_after_success():
+            _dut(duthost, ["sudo", "sh", "-ec", 'test "$(cat "$1/owner")" = "$2" && test -s "$3"',
+                           "sh", LOCK, token, backup])
+            for peer in state["eos_backups"]:
+                listing = _eos_text(peer["host"], "dir " + eos_backup)
+                pytest_assert(eos_backup.split(":", 1)[1] in listing,
+                              "{}: original EOS running-config backup not found".format(peer["name"]))
+            restore_devices(plan)
+            release()
+            logger.info("Verified numbered rollback after all tests passed; backups retained")
+
+        request.session._bgp_unnumbered_rollback = restore_after_success
+        request.session._bgp_unnumbered_passed = set()
+    for link in plan["links"]:
+        logger.info(
+            "Conversion completed on %s / %s; %s after verification",
+            link["interface"], link["eos_interface"],
+            "restore original running configuration on success" if rollback_on_success else
+            "retain running configuration and backups" if keep_config or no_rollback else
+            "restore original running configuration",
+        )
+
+
+def _convert_link(duthost, link, dut_asn, group):
+    source = link["peer"]
     for key in source["keys"].values():
         _dut(duthost, ["sudo", "sonic-db-cli", "CONFIG_DB", "DEL", "BGP_NEIGHBOR|" + key])
 
@@ -319,25 +436,25 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
 
     pytest_assert(wait_until(TIMEOUT, INTERVAL, 0, old_peers_removed),
                   "bgpcfgd did not remove the old numbered peers")
-    _dut(duthost, ["sudo", "config", "interface", "ipv6", "enable", "use-link-local-only", plan["interface"]])
+    _dut(duthost, ["sudo", "config", "interface", "ipv6", "enable", "use-link-local-only", link["interface"]])
     # Separate the interface updates to test whether their timing affects route programming.
-    for prefix in sorted(plan["prefixes"], key=lambda prefix: prefix.version):
-        logger.info("Waiting 5 seconds before removing %s from %s", prefix, plan["interface"])
+    for prefix in sorted(link["prefixes"], key=lambda prefix: prefix.version):
+        logger.info("Waiting 5 seconds before removing %s from %s", prefix, link["interface"])
         time.sleep(5)
-        _dut(duthost, ["sudo", "config", "interface", "ip", "remove", plan["interface"], str(prefix)])
+        _dut(duthost, ["sudo", "config", "interface", "ip", "remove", link["interface"], str(prefix)])
     _eos_config(source["host"], ["no neighbor " + value for value in source["locals"].values()],
                 parents="router bgp " + str(source["asn"]))
     _eos_config(source["host"], ["ip routing ipv6 interfaces", "ipv6 unicast-routing"])
     _eos_config(source["host"], [
         "ipv6 enable", "no ipv6 nd ra disabled",
-        "no ip address " + plan["eos_prefixes"][4],
-        "no ipv6 address " + plan["eos_prefixes"][6],
-    ], parents="interface " + plan["eos_interface"])
+        "no ip address " + link["eos_prefixes"][4],
+        "no ipv6 address " + link["eos_prefixes"][6],
+    ], parents="interface " + link["eos_interface"])
     _eos_config(source["host"], [
         "neighbor {} peer group".format(group),
         "neighbor {} send-community".format(group),
         "neighbor {} next-hop-self".format(group),
-        "neighbor interface {} peer-group {} remote-as {}".format(plan["eos_interface"], group, plan["dut_asn"]),
+        "neighbor interface {} peer-group {} remote-as {}".format(link["eos_interface"], group, dut_asn),
     ], parents="router bgp " + str(source["asn"]))
     for version in (4, 6):
         lines = ["neighbor {} activate".format(group)]
@@ -346,32 +463,7 @@ def configure_numbered_link(request, duthost, nbrhosts, names):
         _eos_config(source["host"], lines, parents=[
             "router bgp " + str(source["asn"]), "address-family ipv" + str(version),
         ])
-    arguments = ["sudo", "sonic-db-cli", "CONFIG_DB", "HSET", "BGP_NEIGHBOR|" + plan["interface"]]
-    for key, value in sorted(plan["session"].items()):
+    arguments = ["sudo", "sonic-db-cli", "CONFIG_DB", "HSET", "BGP_NEIGHBOR|" + link["interface"]]
+    for key, value in sorted(link["session"].items()):
         arguments.extend([key, value])
     _dut(duthost, arguments)
-
-    def conversion_ready():
-        addresses = _link_addresses(duthost, plan["interface"])
-        if not any(address.version == 6 and address.is_link_local for address in addresses) or any(
-            not address.is_link_local for address in addresses
-        ):
-            logger.info("Waiting for a link-local-only interface on %s", plan["interface"])
-            return False
-        converted = dict(source, keys={4: plan["interface"], 6: plan["interface"]}, unnumbered=True)
-        return all(
-            _sessions_ready(duthost, [converted, plan["peers"][1]], version)
-            for version in (4, 6)
-        )
-
-    pytest_assert(
-        wait_until(TIMEOUT, INTERVAL, 0, conversion_ready),
-        "Converted interface and both selected dual-stack sessions did not become ready",
-    )
-    state["converted"] = True
-    logger.info(
-        "Conversion completed on %s / %s; %s after verification",
-        plan["interface"], plan["eos_interface"],
-        "retain running configuration and backups"
-        if keep_config or no_rollback else "restore original running configuration",
-    )

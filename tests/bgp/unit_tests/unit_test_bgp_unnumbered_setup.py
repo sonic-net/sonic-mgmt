@@ -38,17 +38,22 @@ def setup_functions():
         "_sessions_ready": Mock(return_value=True),
         "_vtysh_json": Mock(return_value={"ipv4Unicast": {"peers": {}}}),
         "check_loopback_reachability": Mock(),
+        "_af": lambda version: f"ipv{version}Unicast",
     }
     tree = ast.parse(MODULE.read_text())
     nodes = [
         node for node in tree.body
         if isinstance(node, ast.FunctionDef)
         or isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id in ("LOCK", "SESSION_FIELDS")
+            isinstance(target, ast.Name) and target.id in ("LOCK", "SESSION_FIELDS", "CONFED_CASE_PREFIXES")
             for target in node.targets
         )
     ]
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MODULE), "exec"), namespace)
+    helpers = MODULE.with_name("bgp_unnumbered_helpers.py")
+    nodes = [node for node in ast.parse(helpers.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name in ("_bgp_config", "_validate_scenario")]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(helpers), "exec"), namespace)
     return namespace
 
 
@@ -65,6 +70,8 @@ def lab(setup_functions):
         events.append(("eos-command", command))
         if command.startswith("copy running-config"):
             return {"stdout": ["Copy completed successfully"]}
+        if command.startswith("dir flash:"):
+            return {"stdout": [command.split(":")[1]]}
         if command == "show running-config | section router bgp":
             return {"stdout": [initial_bgp]}
         if command.startswith("show running-config interfaces"):
@@ -94,15 +101,16 @@ def lab(setup_functions):
         "locals": {4: "10.1.0.0", 6: "2001:db8:1::"},
         "running_bgp": initial_bgp,
     }
-    plan = {
-        "peers": [source, {"name": "peer-b"}],
+    link = {
+        "peer": source,
         "interface": "Ethernet0",
         "prefixes": [ipaddress.ip_interface("10.1.0.0/31"), ipaddress.ip_interface("2001:db8:1::/64")],
         "eos_interface": "Ethernet1",
         "eos_prefixes": {4: "10.1.0.1/31", 6: "2001:db8:1::1/64"},
-        "eos_running_interface": initial_interface, "dut_asn": 65100,
+        "eos_running_interface": initial_interface,
         "session": {"name": "peer-a", "asn": "65200", "admin_status": "up", "address_family": "both"},
     }
+    plan = {"peers": [source, {"name": "peer-b"}], "links": [link], "dut_asn": 65100}
     setup_functions["_conversion_plan"] = Mock(return_value=plan)
     setup_functions["_baseline_restored"] = Mock(return_value=True)
     options = {
@@ -126,6 +134,30 @@ def _convert(lab):
 
 def _dut_commands(lab):
     return [event[1] for event in lab.events if event[0] == "dut"]
+
+
+def test_role_trial_checks_each_link_before_next_mutation(lab):
+    first = lab.plan["links"][0]
+    second = dict(first, peer=dict(first["peer"], name="peer-b"), interface="Ethernet4")
+    lab.plan["links"].append(second)
+    events = []
+    lab.functions["_convert_link"] = Mock(side_effect=lambda dut, link, *_: events.append(link["interface"]))
+    lab.request.node = object()
+    lab.request.session = SimpleNamespace(items=[lab.request.node])
+    lab.options.update({"--bgp-unnumbered-no-rollback": True, "--bgp-unnumbered-rollback-on-success": True})
+
+    def verify(name):
+        events.append(name)
+        raise RuntimeError("First stage failed")
+
+    with pytest.raises(RuntimeError, match="First stage failed"):
+        lab.functions["configure_numbered_link"](
+            lab.request, lab.dut, {}, [], "confed_internal_dual", role_run={"after_link": verify},
+        )
+    lab.finalizers[0]()
+    assert events == ["Ethernet0", "peer-a"]
+    assert not hasattr(lab.request.session, "_bgp_unnumbered_rollback")
+    assert not any("config reload" in cmd or "rmdir" in cmd for cmd in _dut_commands(lab))
 
 
 @pytest.mark.parametrize("preserve", [True, False])
@@ -160,7 +192,7 @@ def test_framework_health_check_restore_honors_no_rollback(preserve, caplog):
 
 
 def test_conversion_order_and_numbered_restoration(lab):
-    lab.plan["prefixes"].reverse()
+    lab.plan["links"][0]["prefixes"].reverse()
     _convert(lab)
     commands = _dut_commands(lab)
     deleted = [command for command in commands if "CONFIG_DB DEL" in command]
@@ -331,11 +363,26 @@ def test_numbered_peer_requires_a_real_dual_stack_baseline(setup_functions, miss
         setup_functions["_numbered_peer"]({"BGP_NEIGHBOR": entries}, "peer-a", neighbor)
 
 
-@pytest.mark.parametrize("unsupported", [None, "policy", "extra-address", "inconsistent-session"])
-def test_conversion_plan_uses_current_addresses_and_rejects_unsafe_baselines(setup_functions, unsupported):
+@pytest.mark.parametrize(("scenario", "unsupported"), [
+    (scenario, unsupported)
+    for scenario in ("plain", "confed_boundary")
+    for unsupported in (None, "policy", "extra-address", "inconsistent-session")
+] + [
+    ("confed_boundary", unsupported)
+    for unsupported in ("wrong-confed", "wrong-internal-as", "wrong-external-as")
+ ] + [
+    ("confed_internal", None),
+    ("confed_internal_dual", None),
+    ("confed_internal_dual", "second-link-policy"),
+])
+def test_conversion_plan_uses_current_addresses_and_rejects_unsafe_baselines(setup_functions, unsupported, scenario):
+    confed = scenario != "plain"
+    all_internal = scenario in ("confed_internal", "confed_internal_dual")
     facts = {"PORT": {"Ethernet0": {}}, "INTERFACE": {"Ethernet0": {
         "10.1.0.0/31": {}, "2001:db8:1::/64": {},
     }}, "BGP_NEIGHBOR": {}}
+    facts["PORT"]["Ethernet4"] = {}
+    facts["INTERFACE"]["Ethernet4"] = {"10.2.0.0/31": {}, "2001:db8:2::/64": {}}
     for name, asn, addresses in [
         ("peer-a", "65200", [("10.1.0.1", "10.1.0.0"), ("2001:db8:1::1", "2001:db8:1::")]),
         ("peer-b", "65300", [("10.2.0.1", "10.2.0.0"), ("2001:db8:2::1", "2001:db8:2::")]),
@@ -348,6 +395,30 @@ def test_conversion_plan_uses_current_addresses_and_rejects_unsafe_baselines(set
         "router bgp 65200\n neighbor 10.1.0.0 remote-as 65100\n"
         " neighbor 2001:db8:1:: remote-as 65100\n"
     )
+    dut_bgp = "router bgp 65100\n"
+    downstream_bgp = "router bgp 65300\n"
+    if confed:
+        bgp += " bgp confederation identifier {}\n bgp confederation peers 65100\n".format(
+            64501 if unsupported == "wrong-confed" else 64500,
+        )
+        dut_bgp += " bgp confederation identifier 64500\n bgp confederation peers 65200\n"
+        if all_internal:
+            dut_bgp = dut_bgp.replace("peers 65200", "peers 65200 65300")
+            downstream_bgp += (
+                " bgp confederation identifier 64500\n bgp confederation peers 65100\n"
+                " neighbor 10.2.0.0 remote-as 65100\n neighbor 2001:db8:2:: remote-as 65100\n"
+            )
+        if unsupported == "second-link-policy":
+            downstream_bgp += " neighbor 10.2.0.0 route-map KEEP_FILTER in\n"
+        if unsupported == "wrong-internal-as":
+            bgp = bgp.replace("remote-as 65100", "remote-as 64500")
+        presented_b = 65100 if all_internal or unsupported == "wrong-external-as" else 64500
+        setup_functions["_vtysh_json"].return_value = {
+            "ipv4Unicast": {"peers": {"10.1.0.1": {"localAs": 65100}, "10.2.0.1": {"localAs": presented_b}}},
+            "ipv6Unicast": {"peers": {
+                "2001:db8:1::1": {"localAs": 65100}, "2001:db8:2::1": {"localAs": presented_b},
+            }},
+        }
     if unsupported == "policy":
         bgp += " neighbor 10.1.0.0 route-map KEEP_FILTER in\n"
     elif unsupported == "extra-address":
@@ -361,32 +432,37 @@ def test_conversion_plan_uses_current_addresses_and_rejects_unsafe_baselines(set
     source = SimpleNamespace(eos_command=Mock(side_effect=lambda commands: {
         "stdout": [interface if "interfaces" in commands[0]["command"] else bgp],
     }))
-    second = SimpleNamespace(eos_command=Mock(return_value={"stdout": ["router bgp 65300\n"]}))
+    downstream_interface = interface.replace("10.1.0.", "10.2.0.").replace("db8:1:", "db8:2:")
+    second = SimpleNamespace(eos_command=Mock(side_effect=lambda commands: {
+        "stdout": [downstream_interface if "interfaces" in commands[0]["command"] else downstream_bgp],
+    }))
     inventory = {
         "peer-a": {"host": source, "conf": {"interfaces": {"Ethernet1": {
             "ipv4": "10.1.0.1/31", "ipv6": "2001:db8:1::1/64",
         }}}},
-        "peer-b": {"host": second, "conf": {}},
+        "peer-b": {"host": second, "conf": {"interfaces": {"Ethernet1": {
+            "ipv4": "10.2.0.1/31", "ipv6": "2001:db8:2::1/64",
+        }}}},
     }
     dut = SimpleNamespace(
         hostname="dut", is_multi_asic=False,
         config_facts=Mock(return_value={"ansible_facts": facts}),
     )
-    setup_functions["_vtysh"] = Mock(return_value="router bgp 65100\n")
-    setup_functions["_bgp_config"] = lambda text, device: {
-        "member": int(re.search(r"router bgp (\d+)", text).group(1)), "identifier": None,
-    }
+    setup_functions["_vtysh"] = Mock(return_value=dut_bgp)
     if unsupported:
         with pytest.raises(pytest.fail.Exception):
-            setup_functions["_conversion_plan"](dut, inventory, ["peer-a", "peer-b"])
+            setup_functions["_conversion_plan"](dut, inventory, ["peer-a", "peer-b"], scenario)
     else:
-        plan = setup_functions["_conversion_plan"](dut, inventory, ["peer-a", "peer-b"])
-        assert plan["interface"] == "Ethernet0"
-        assert plan["eos_interface"] == "Ethernet1"
-        assert plan["session"] == {
+        plan = setup_functions["_conversion_plan"](dut, inventory, ["peer-a", "peer-b"], scenario)
+        expected_ports = ["Ethernet0", "Ethernet4"] if scenario == "confed_internal_dual" else ["Ethernet0"]
+        assert [link["interface"] for link in plan["links"]] == expected_ports
+        first = plan["links"][0]
+        assert first["eos_interface"] == "Ethernet1"
+        assert plan["dut_asn"] == 65100
+        assert first["session"] == {
             "name": "peer-a", "asn": "65200", "admin_status": "up", "address_family": "both",
         }
-        assert {str(prefix) for prefix in plan["prefixes"]} == {"10.1.0.0/31", "2001:db8:1::/64"}
+        assert {str(prefix) for prefix in first["prefixes"]} == {"10.1.0.0/31", "2001:db8:1::/64"}
 
 
 @pytest.mark.parametrize("state", ["services-down", "frr-down", "config-mismatch", "peer-down", "ready"])
@@ -408,21 +484,102 @@ def test_restoration_waits_for_services_configuration_and_original_peers(setup_f
     assert setup_functions["_baseline_restored"](dut, plan) == (state == "ready")
 
 
-@pytest.mark.parametrize("scenario", ["confed_internal", "confed_boundary", "confed_internal_dual"])
-def test_automatic_conversion_rejects_unimplemented_confed_scenarios(scenario):
-    path = MODULE.parent / "bgp_unnumbered_helpers.py"
-    tree = ast.parse(path.read_text())
-    nodes = [
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in ("_selected_neighbor_names", "unnumbered_transit")
-    ]
-    namespace = {"pytest": pytest, "pytest_assert": _assert, "pytest_require": _assert}
+@pytest.mark.parametrize(("scenario", "outcome"), [
+    ("confed_boundary", outcome)
+    for outcome in ("pass", "test-error", "teardown-error", "skipped", "rollback-error", "partial-set")
+] + [
+    ("confed_internal", "pass"),
+    ("confed_internal_dual", "pass"),
+    ("confed_internal_dual", "second-backup-error"),
+    ("confed_internal_dual", "second-conversion-error"),
+])
+def test_confed_only_rolls_back_after_complete_success(lab, scenario, outcome):
+    module = object()
+    cases = lab.functions["_confed_cases"](scenario)
+    items = [SimpleNamespace(module=module, name=name, nodeid=name) for name in cases]
+    lab.request.module = module
+    lab.request.session = session = SimpleNamespace(items=items, exitstatus=0)
+    lab.options.update({"--bgp-unnumbered-no-rollback": True, "--bgp-unnumbered-rollback-on-success": True})
+    if outcome == "partial-set":
+        items.pop()
+        with pytest.raises(pytest.fail.Exception, match="Run all ten"):
+            lab.functions["configure_numbered_link"](lab.request, lab.dut, {}, [], scenario)
+        assert not lab.events
+        return
+    dual = scenario == "confed_internal_dual"
+    if dual:
+        def second_command(commands):
+            command = commands[0]["command"]
+            lab.events.append(("second-command", command))
+            if command.startswith("copy running-config") and outcome == "second-backup-error":
+                return {"stdout": ["Copy failed"]}
+            return lab.eos.eos_command(commands=commands)
+
+        def second_config(lines, **kwargs):
+            lab.events.append(("second-config", lines))
+            if outcome == "second-conversion-error":
+                raise RuntimeError("Second link failed")
+            return lab.eos.eos_config(lines=lines, **kwargs)
+
+        first = lab.plan["links"][0]
+        second = dict(
+            first["peer"], name="peer-b",
+            keys={4: "10.2.0.1", 6: "2001:db8:2::1"},
+            host=SimpleNamespace(eos_command=second_command, eos_config=second_config),
+        )
+        lab.plan["peers"][1] = second
+        lab.plan["links"].append(dict(first, peer=second, interface="Ethernet4"))
+    convert = lab.functions["configure_numbered_link"]
+    if outcome == "second-backup-error":
+        with pytest.raises(pytest.fail.Exception, match="peer-b.*backup"):
+            convert(lab.request, lab.dut, {}, [], scenario)
+        lab.finalizers[0]()
+        assert not any("CONFIG_DB DEL" in cmd for cmd in _dut_commands(lab))
+        assert not hasattr(session, "_bgp_unnumbered_rollback")
+        return
+    if outcome == "second-conversion-error":
+        with pytest.raises(RuntimeError, match="Second link failed"):
+            convert(lab.request, lab.dut, {}, [], scenario)
+        lab.finalizers[0]()
+        assert any("BGP_NEIGHBOR|Ethernet0" in cmd and "HSET" in cmd for cmd in _dut_commands(lab))
+        assert not any("config reload" in cmd or "rmdir" in cmd for cmd in _dut_commands(lab))
+        assert not hasattr(session, "_bgp_unnumbered_rollback")
+        return
+    convert(lab.request, lab.dut, {}, [], scenario)
+    if dual:
+        second_backup = next(i for i, event in enumerate(lab.events) if event[0] == "second-command")
+        first_delete = next(i for i, event in enumerate(lab.events)
+                            if event[0] == "dut" and "CONFIG_DB DEL" in event[1])
+        assert second_backup < first_delete
+        assert any("BGP_NEIGHBOR|Ethernet4" in cmd and "HSET" in cmd for cmd in _dut_commands(lab))
+    lab.finalizers[0]()
+    assert not any("config reload" in command for command in _dut_commands(lab))
+
+    path = MODULE.parent / "conftest.py"
+    hook_names = {"pytest_runtest_makereport", "pytest_sessionfinish"}
+    nodes = [node for node in ast.parse(path.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name in hook_names]
+    namespace = {"pytest": pytest, "logger": logging.getLogger(__name__)}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
-    options = {
-        "--bgp-unnumbered-neighbor": "peer-a", "--bgp-unnumbered-transit-neighbor": "peer-b",
-        "--bgp-unnumbered-configure": True,
-        "--bgp-unnumbered-keep-config": False,
-    }
-    request = SimpleNamespace(config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default)))
-    with pytest.raises(pytest.fail.Exception, match="ordinary scenario only"):
-        namespace["unnumbered_transit"].__wrapped__(request, None, {}, scenario)
+    for item in items[1:] if outcome == "skipped" else items:
+        item.session = session
+        report_hook = namespace["pytest_runtest_makereport"](item, None)
+        next(report_hook)
+        with pytest.raises(StopIteration):
+            report_hook.send(SimpleNamespace(get_result=lambda: SimpleNamespace(when="call", passed=True)))
+    if outcome == "rollback-error":
+        lab.fault["at"] = "eos-restore"
+    finish_hook = namespace["pytest_sessionfinish"](session, 1 if outcome == "test-error" else 0)
+    next(finish_hook)
+    if outcome == "teardown-error":
+        session.exitstatus = 11
+    with pytest.raises(StopIteration):
+        next(finish_hook)
+    assert any("config reload" in command for command in _dut_commands(lab)) == (outcome == "pass")
+    assert any("rmdir" in command for command in _dut_commands(lab)) == (outcome == "pass")
+    assert not any("sudo rm" in command for command in _dut_commands(lab))
+    if dual:
+        assert any(event[0] == "second-config" and event[1][0].startswith("configure replace")
+                   for event in lab.events)
+    if outcome in ("skipped", "rollback-error"):
+        assert session.exitstatus == pytest.ExitCode.TESTS_FAILED

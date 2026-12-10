@@ -9,19 +9,18 @@ Review draft. This plan accompanies four independent test modules:
 - [Confederation boundary](../../../tests/bgp/test_bgp_unnumbered_confed_boundary.py).
 - [Confederation internal, both links unnumbered](../../../tests/bgp/test_bgp_unnumbered_confed_dual_link.py).
 
-Automated lab qualification is incomplete. Native ordinary `m1` IPv4/IPv6
-session cases and post-test sanity passed after route parsing and lab-baseline
-corrections. Full route/forwarding and automatic conversion qualification remain
-pending; see the validation section.
+The ordinary `m1` module passed two consecutive native runs with all six cases,
+post-test sanity and verified numbered restoration, without an interface flap.
+Confederation boundary automatic conversion has not yet been qualified in a lab.
 
 Validate a preconfigured interface-based BGP session, IPv4/IPv6 route exchange,
 and bidirectional Loopback reachability through a SONiC transit DUT. The separate
 confederation module also validates standard AS presentation and exported AS paths.
 
 By default the tests do not change configuration, save configuration, clear
-BGP, flap links, or restart services. The ordinary scenario additionally offers
-explicitly opted-in numbered-to-unnumbered conversion and full running-config
-restoration. This disruptive mode requires exclusive lab use and both safety
+BGP, flap links, or restart services. All four scenarios offer opt-in
+numbered-to-unnumbered conversion and full running-config
+restoration. This disruptive mode requires exclusive lab use and the safety
 flags described below. Normal sonic-mgmt harness health checks still apply.
 The shared BGP sanity checker can attempt a BGP service restart after a health
 failure independently of this module's configure flags. A default verification
@@ -84,31 +83,7 @@ tier labels, or implementation-specific policy assertions. The ordinary module
 rejects a DUT configured with a confederation identifier rather than silently
 running its checks on a confederation.
 
-### Scenario 2: all three devices inside a confederation
-
-```text
-Peer A -- unnumbered -- SONiC DUT -- numbered -- Peer B
-|_______________ one confederation ________________|
-```
-
-Verify the same endpoint Loopback reachability and additionally check
-confederation-internal behavior. All three devices must share the same
-confederation identifier and have distinct member-ASes. The DUT and each peer
-must list each other's member-AS as confederation peers.
-
-- Both neighbors see the DUT's member-AS.
-- Exported routes carry the DUT member-AS in a confederation segment, never
-  as an ordinary AS hop; the confederation identifier is absent internally.
-- The unnumbered recipient selects the DUT's link-local IPv6 next hop for
-  both route families.
-- The numbered recipient selects the DUT's numbered next hop in the route's
-  address family.
-- Source-specific endpoint ping succeeds in both directions/families.
-
-This tests actual next-hop-self behavior on the received routes, not just
-whether a configuration command exists or whether a BGP session establishes.
-
-### Scenario 3: internal unnumbered to external numbered
+### Scenario 2: internal unnumbered to external numbered
 
 ```text
 Peer A -- unnumbered -- SONiC DUT -- numbered -- Peer B
@@ -132,6 +107,30 @@ not listed in the DUT's confederation peers.
 This is not a full repetition of all confederation boundary tests. It targets
 the combination of an internal unnumbered link and an external numbered link.
 No device tier or proprietary policy name is needed in the code.
+
+### Scenario 3: all three devices inside a confederation
+
+```text
+Peer A -- unnumbered -- SONiC DUT -- numbered -- Peer B
+|_______________ one confederation ________________|
+```
+
+Verify the same endpoint Loopback reachability and additionally check
+confederation-internal behavior. All three devices must share the same
+confederation identifier and have distinct member-ASes. The DUT and each peer
+must list each other's member-AS as confederation peers.
+
+- Both neighbors see the DUT's member-AS.
+- Exported routes carry the DUT member-AS in a confederation segment, never
+  as an ordinary AS hop; the confederation identifier is absent internally.
+- The unnumbered recipient selects the DUT's link-local IPv6 next hop for
+  both route families.
+- The numbered recipient selects the DUT's numbered next hop in the route's
+  address family.
+- Source-specific endpoint ping succeeds in both directions/families.
+
+This tests actual next-hop-self behavior on the received routes, not just
+whether a configuration command exists or whether a BGP session establishes.
 
 ### Scenario 4: both links unnumbered inside one confederation
 
@@ -167,7 +166,7 @@ Before running a confederation module, define and deploy:
 | DUT member AS | Read from `router bgp` on the DUT |
 | Confederation peer member ASes | Read from `bgp confederation peers` |
 | Peer A/B AS configuration | Actual endpoint router ASNs must agree with DUT CONFIG_DB remote ASes; three ASNs must be distinct |
-| Boundary placement | Scenarios 2/4: A/B internal; scenario 3: A internal, B external |
+| Boundary placement | Scenarios 3/4: A/B internal; scenario 2: A internal, B external |
 | Route policy | Must permit the exact endpoint Loopbacks and their return routes |
 
 The tests do not invent AS assignments or configure confederations. Each module
@@ -243,7 +242,73 @@ captures, throughput qualification, restart recovery, AF transition, or
 withdrawal testing. Successful endpoint ping proves forwarding under the
 observed route state, not line-rate performance.
 
-## Execution
+## Role-based execution
+
+[test_bgp_unnumbered_roles.py](../../../tests/bgp/test_bgp_unnumbered_roles.py) is
+the single entry point for role-based verification and conversion. It reads
+`DEVICE_METADATA.localhost.type` from running CONFIG_DB and selects links as
+follows. Confed membership must already be configured; the workflow never
+changes it.
+
+| Running DUT type | Conversion candidates in order | Test path |
+| --- | --- | --- |
+| `MgmtLeafRouter` | MgmtSpineRouter | MgmtSpineRouter to MgmtToRRouter via DUT; ToR stays numbered |
+| `LowerMgmtAggregator` | UMA (`UpperMgmtAggregator`) | UMA to external M2 (`MgmtSpineRouter`) via DUT; M2 stays numbered |
+| `UpperMgmtAggregator` | LMA (`LowerMgmtAggregator`) | DUT to LMA; optionally supply another peer for transit verification |
+| `LowerSpineRouter` | FT2 (`FabricSpineRouter`), then UT2 (`UpperSpineRouter`) | FT2 to UT2 via DUT, after each conversion |
+| `FabricSpineRouter` | LT2 (`LowerSpineRouter`) | DUT to LT2 only |
+
+For each required role, select one peer at random from topology VMs whose
+`DEVICE_NEIGHBOR_METADATA[peer].type` in the DUT's running CONFIG_DB matches
+the required role and whose running `BGP_NEIGHBOR` entries have a valid layout.
+Inventory is used to resolve the VM and its connection, not to infer its role. Never convert all
+matching peers. Selection uses a sorted candidate list and logs the random
+seed, selected names and initial modes. To reproduce a run, pass
+`--bgp-unnumbered-seed=<seed>` with the same inventory and candidate state,
+or pin the exact names with `--bgp-unnumbered-neighbor` and
+`--bgp-unnumbered-transit-neighbor`. The latter selects UT2 on LT2 and opts UMA
+into transit validation. Missing running role metadata excludes a peer from
+sampling and is an error for an explicitly selected peer. Device names and
+topology role labels are not used as fallbacks.
+A selected peer that fails preflight fails the run; it is not silently replaced.
+
+From `tests/`, run this module alone. Example for cEOS via its VM host:
+
+```bash
+python3 -m pytest bgp/test_bgp_unnumbered_roles.py \
+  --inventory=<inventory> --host-pattern=<dut> --testbed=<testbed> \
+  --testbed_file=<testbed-file> --topology=<m1|lma|uma|lt2|ft2> \
+  --bgp-unnumbered-by-role --bgp-unnumbered-no-rollback \
+  --bgp-unnumbered-ceos-docker -n 0 -v
+```
+
+Use `--neighbor_type=eos` instead of `--bgp-unnumbered-ceos-docker` for EOS SSH.
+The default verifies the existing unnumbered target links. To permit conversion
+of selected numbered targets, add both `--bgp-unnumbered-configure` and
+`--bgp-unnumbered-rollback-on-success`. Already-unnumbered targets are verified
+without mutation. No conversion means no backup, conversion lock, or rollback.
+Do not combine the role workflow with `--allow_recover` or `--bgp-unnumbered-keep-config`.
+Keep the no-rollback flag even for verification: it disables automatic config
+restore and BGP restart in the shared health checks, not their diagnostics.
+
+When conversion is necessary, validate the original sessions, exact Loopback
+routes and bidirectional IPv4/IPv6 ping before mutation. Back up the DUT and
+only the EOS peers to be modified before applying the first change. Reuse the
+single-link conversion with two five-second waits and no interface flap.
+After each LT2 link change, verify FT2-to-UT2 in both directions before moving
+to the next link. Check expected next hops and, for confed, AS presentation and
+AS_PATH. Two-node verification requires the DUT's own Loopback0 host routes to
+be advertised to the selected peer in both families.
+
+After all stages and teardown pass, restore the original running snapshots in
+one rollback, verify the original sessions, routes and pings, then release the
+owned lock. A pre-existing unnumbered link remains unnumbered. A failure after
+mutation retains the running state, backups and lock. Use an exclusive lab
+window and OOB access: even a successful rollback reloads the full DUT config
+and can interrupt unrelated sessions. The role workflow still needs lab
+qualification.
+
+## Explicit scenario entry points
 
 From `tests`, use the existing testbed runner with the registered topology:
 
@@ -286,8 +351,9 @@ container names `ceos_<group-name>_<VM-name>`. The VM hosts must be reachable
 through Ansible and the configured host account must be authorized to run
 Docker. This transport does not use EOS SSH credentials or fall back to EOS SSH.
 For conversion over Docker, use `--bgp-unnumbered-configure` together with
-`--bgp-unnumbered-no-rollback`. Only peer A is writable. SSH remains the default
-transport, and is required for automatic rollback.
+`--bgp-unnumbered-no-rollback`. Only selected conversion endpoints are writable:
+peer A in a single-link conversion, both peers in a dual-link conversion.
+SSH remains the default transport.
 
 ### Authentication
 
@@ -310,7 +376,8 @@ credential dictionaries to test reports or PRs.
 
 ## Opt-in automatic numbered-to-unnumbered conversion
 
-The first implementation supports the ordinary `m1` scenario only.
+Automatic conversion is opt-in for all four scenarios. All confederation
+scenarios require an existing confederation and start with numbered links.
 [bgp_unnumbered_setup.py](../../../tests/bgp/bgp_unnumbered_setup.py)
 prepares peer A's link before the shared verification fixture runs and
 registers restoration before any live configuration mutation.
@@ -352,8 +419,9 @@ test-specific lock, but that lock cannot stop unrelated administrators/jobs.
 - The numbered topology already propagates both endpoint Loopbacks through the
   selected DUT peers in both directions, and source-specific Loopback pings
   pass for both address families before any configuration mutation.
-- All three devices are ordinary BGP ASes; this mode does not change ASNs or
-  create confederations. Other scenario modules reject the configure flag.
+- All three devices are ordinary BGP ASes in the `m1` scenario. For the boundary
+  scenario, the confederation and its numbered sessions must already be configured.
+  Neither mode changes ASNs or creates a confederation.
 
 If a lab was manually converted earlier, restore and verify its original
 numbered baseline before using this mode. The script does not reconstruct
@@ -398,8 +466,7 @@ missing configuration by guessing from an old topology file.
   removing a stale lock.
 
 Conversion and restoration are opt-in, disruptive operations. Native lab
-calibration is required before enabling them in scheduled CI. Configuration
-automation for the three confederation scenarios is a separate follow-up.
+calibration is required before enabling them in scheduled CI.
 
 ### Optional retention for post-test inspection
 
@@ -429,8 +496,9 @@ the shared BGP sanity checker can still attempt a BGP service restart.
   expecting the retained running state to persist. Preserve the backups until the
   operator has inspected the DUT and EOS endpoint.
 
-For a later verification-only run of the retained state, omit all three automatic
-configuration flags. To restore manually in a reserved window, use EOS
+For a later verification-only run of the retained state, use
+`--bgp-unnumbered-no-rollback` without `--bgp-unnumbered-configure` or
+`--bgp-unnumbered-keep-config`. To restore manually in a reserved window, use EOS
 `configure replace <logged-flash-backup>` and SONiC
 `sudo config reload -y <logged-running-json-backup>`, then verify the numbered
 baseline and unrelated configuration before deleting any backup.
@@ -452,8 +520,32 @@ mutation starts, the lock is released and any snapshots are kept. Sanity still
 reports failures, but BGP sanity does not restart the service in this mode.
 The framework still checks and reports core dumps and running config differences,
 but does not restore the startup CONFIG_DB file or reload the DUT in response.
+These protections also apply to verification-only runs with no-rollback:
+the test requires the link to already be unnumbered and does not acquire or
+release a conversion lock.
 Do not rerun a conversion or remove the reservation before inspecting the state.
 No startup configuration is saved.
+
+### Confederation link conversion
+
+Run only the test module for the intended scenario, with both numbered links
+healthy and the confederation already configured. For the boundary and mixed
+internal scenarios, only A is converted; for the dual-link scenario, both
+links are converted. Use
+`--bgp-unnumbered-configure --bgp-unnumbered-no-rollback
+--bgp-unnumbered-rollback-on-success -n 0` together, adding
+`--bgp-unnumbered-ceos-docker` when using cEOS through its VM host.
+
+Preflight verifies reciprocal membership and the AS presented on each numbered
+link. Conversion uses the DUT member-AS on each converted internal link, not
+the confederation identifier, and does not change confederation settings.
+Back up the DUT and all endpoints being converted before changing either link.
+Run all ten cases: the six session, route and ping
+checks plus AS presentation and AS-path checks for both AFs. Any setup, test
+or teardown failure retains the state, lock and backups. Only after all ten
+cases and teardown pass does the session restore the numbered baseline and
+verify it. A failed restore is reported as a test-run failure and retains the
+lock and backups. Reserve the lab and have OOB access for the full DUT reload.
 
 ## Convergence and reporting
 
@@ -532,7 +624,10 @@ peer as an established IPv6 transport session, with no idle or administratively
 down peers. A dual-address-family interface session appears in both FRR AF
 summaries but is counted only once in the transport statistics. This verifies
 native facts parsing, not the route/ping suite or automatic conversion/restoration.
-Full route/forwarding and automatic conversion qualification remain pending.
+Later ordinary runs with the two five-second waits passed route/forwarding and
+automatic conversion twice without a flap, with verified numbered restoration
+after each run. The timing result does not establish the root cause of the earlier
+transient IPv6 ASIC route-programming failure.
 
 The contributor reports manual verification of the ordinary `m1` scenario:
 BGP establishment, bidirectional route exchange, and IPv4/IPv6 endpoint

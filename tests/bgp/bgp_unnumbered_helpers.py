@@ -233,8 +233,8 @@ def _validate_scenario(scenario, dut, peers):
         )
     selected_asns = {peer["asn"] for peer in peers}
     pytest_assert(
-        len(selected_asns | {dut["member"]}) == 3,
-        "This test requires three distinct ASNs (member-ASes inside a confederation)",
+        len(selected_asns | {dut["member"]}) == len(peers) + 1,
+        "Selected devices must have distinct ASNs (member-ASes inside a confederation)",
     )
     if scenario == "plain":
         pytest_assert(
@@ -275,8 +275,14 @@ def _selected_neighbor_names(request):
     configure = request.config.getoption("--bgp-unnumbered-configure")
     keep_config = request.config.getoption("--bgp-unnumbered-keep-config")
     no_rollback = request.config.getoption("--bgp-unnumbered-no-rollback", default=False)
+    if request.config.getoption("--bgp-unnumbered-rollback-on-success", default=False):
+        pytest_assert(
+            configure and no_rollback,
+            "Rollback on success requires --bgp-unnumbered-configure and --bgp-unnumbered-no-rollback",
+        )
+    if keep_config:
+        pytest_assert(configure, "--bgp-unnumbered-keep-config requires --bgp-unnumbered-configure")
     if keep_config or no_rollback:
-        pytest_assert(configure, "Configuration retention requires --bgp-unnumbered-configure")
         pytest_assert(not (keep_config and no_rollback), "Choose only one configuration retention mode")
         marker = request.node.get_closest_marker("sanity_check")
         pytest_assert(
@@ -328,6 +334,8 @@ def _selected_neighbor_specs(tbinfo, names):
             vm_name = "VM{0:0{1}d}".format(int(vm_base[2:]) + offset, len(vm_base) - 2)
             specs[name] = (vm_name, configuration[name], server_group)
     pytest_assert(all(name in specs for name in names), "Selected peer is missing from the VM topology")
+    pytest_assert(len({(spec[0], spec[2]) for spec in specs.values()}) == len(names),
+                  "Selected peers must resolve to distinct VMs")
     return [(name, *specs[name]) for name in names]
 
 
@@ -341,7 +349,7 @@ def _ceos_server_name(inventory, server_group, vm_name):
 
 
 @pytest.fixture(scope="module")
-def unnumbered_neighbors(request, ansible_adhoc, tbinfo, enhance_inventory):
+def unnumbered_neighbors(request, ansible_adhoc, tbinfo, enhance_inventory, bgp_scenario):
     names = _selected_neighbor_names(request)
     docker = request.config.getoption("--bgp-unnumbered-ceos-docker")
     configure = request.config.getoption("--bgp-unnumbered-configure")
@@ -354,6 +362,13 @@ def unnumbered_neighbors(request, ansible_adhoc, tbinfo, enhance_inventory):
         pytest_require(
             request.config.getoption("--neighbor_type") == "eos", "Use --neighbor_type=eos for EOS/cEOS peers",
         )
+    writable = names if bgp_scenario == "confed_internal_dual" else names[:1]
+    creds = None if docker else request.getfixturevalue("creds")
+    return _open_neighbors(request, ansible_adhoc, tbinfo, names, writable if configure else [], creds)
+
+
+def _open_neighbors(request, ansible_adhoc, tbinfo, names, writable, creds):
+    docker = request.config.getoption("--bgp-unnumbered-ceos-docker")
     specs = _selected_neighbor_specs(tbinfo, names)
     if docker:
         inventory = get_variable_manager(get_inventory_files(request))._inventory
@@ -361,14 +376,12 @@ def unnumbered_neighbors(request, ansible_adhoc, tbinfo, enhance_inventory):
             name: _ceos_server_name(inventory, group, vm_name) for name, vm_name, _, group in specs
         }
         servers = {name: VMHost(ansible_adhoc, name) for name in sorted(set(server_names.values()))}
-    else:
-        creds = request.getfixturevalue("creds")
     devices = {}
-    for index, (name, vm_name, configuration, _) in enumerate(specs):
+    for name, vm_name, configuration, _ in specs:
         if docker:
             host = CeosDockerHost(
                 servers[server_names[name]], tbinfo.get("group-name"), vm_name,
-                allow_config=configure and index == 0,
+                allow_config=name in writable,
             )
             logger.info("Initializing %s via %s / %s", name, host.server.hostname, host.container)
         else:
@@ -394,15 +407,25 @@ def unnumbered_transit(request, duthost, unnumbered_neighbors, bgp_scenario):
     names = _selected_neighbor_names(request)
     configure = request.config.getoption("--bgp-unnumbered-configure")
     if configure:
-        pytest_assert(bgp_scenario == "plain", "Automatic conversion currently supports the ordinary scenario only")
+        if request.config.getoption("--bgp-unnumbered-rollback-on-success", default=False):
+            pytest_assert(
+                bgp_scenario in ("confed_boundary", "confed_internal", "confed_internal_dual"),
+                "Rollback on success is only supported for confed scenarios",
+            )
         from tests.bgp.bgp_unnumbered_setup import configure_numbered_link
-        configure_numbered_link(request, duthost, unnumbered_neighbors, names)
+        configure_numbered_link(request, duthost, unnumbered_neighbors, names, scenario=bgp_scenario)
+    modes = {name: index == 0 or bgp_scenario == "confed_internal_dual" for index, name in enumerate(names)}
+    return _read_transit(duthost, unnumbered_neighbors, modes, bgp_scenario)
+
+
+def _read_transit(duthost, neighbors, modes, scenario, facts=None):
     pytest_require(not duthost.is_multi_asic, "This test currently supports single-ASIC DUTs only")
-    facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
+    if facts is None:
+        facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
     peers = []
-    for index, name in enumerate(names):
-        pytest_assert(name in unnumbered_neighbors, "{} is not in the neighbor inventory".format(name))
-        neighbor = unnumbered_neighbors[name]
+    for name, unnumbered in modes.items():
+        pytest_assert(name in neighbors, "{} is not in the neighbor inventory".format(name))
+        neighbor = neighbors[name]
         pytest_require(isinstance(neighbor["host"], (EosHost, CeosDockerHost)), "This test requires EOS/cEOS peers")
         pytest_require(
             not neighbor.get("is_multi_vrf_peer", False),
@@ -414,10 +437,10 @@ def unnumbered_transit(request, duthost, unnumbered_neighbors, bgp_scenario):
         ]
         keys = {}
         addresses = set()
-        unnumbered = index == 0 or bgp_scenario == "confed_internal_dual"
         if unnumbered:
             interfaces = [key for key, _ in entries if not _is_address(key)]
-            pytest_assert(len(interfaces) == 1, "Expected exactly one interface neighbor for {}".format(name))
+            pytest_assert(len(entries) == len(interfaces) == 1,
+                          "Expected exactly one interface neighbor for {}".format(name))
             keys = {4: interfaces[0], 6: interfaces[0]}
             addresses = _link_addresses(duthost, interfaces[0])
             pytest_assert(
@@ -429,6 +452,7 @@ def unnumbered_transit(request, duthost, unnumbered_neighbors, bgp_scenario):
                 "Use a link-local-only interconnect to exclude numbered transport",
             )
         else:
+            pytest_assert(len(entries) == 2, "Expected exactly two numbered neighbors for {}".format(name))
             for version in (4, 6):
                 matches = [(key, entry) for key, entry in entries if _is_address(key)
                            and _address(key).version == version]
@@ -466,13 +490,13 @@ def unnumbered_transit(request, duthost, unnumbered_neighbors, bgp_scenario):
             "bgp": peer_bgp, "eos_interface": eos_interface,
         })
     running = _vtysh(duthost, "show running-config bgpd")
-    confed = _validate_scenario(bgp_scenario, _bgp_config(running, "DUT"), peers)
+    confed = _validate_scenario(scenario, _bgp_config(running, "DUT"), peers)
     for version in (4, 6):
         pytest_assert(
             wait_until(TIMEOUT, INTERVAL, 0, _sessions_ready, duthost, peers, version),
-            "Selected IPv{} BGP sessions did not establish: {}".format(version, names),
+            "Selected IPv{} BGP sessions did not establish: {}".format(version, list(modes)),
         )
-    return {"peers": peers, "confed": confed, "scenario": bgp_scenario}
+    return {"peers": peers, "confed": confed, "scenario": scenario}
 
 
 def check_unnumbered_session(duthost, unnumbered_transit, ip_version):
@@ -521,11 +545,15 @@ def check_loopback_reachability(duthost, unnumbered_transit, ip_version):
         result = source["host"].eos_command(commands=[command])
         pytest_assert(not result.get("failed"), "Ping command failed: {}".format(result))
         output = result["stdout"][0]
-        statistics = re.search(r"(\d+) packets transmitted,\s*(\d+)(?: packets)? received", output)
-        pytest_assert(
-            statistics and int(statistics.group(1)) == PING_COUNT and int(statistics.group(2)) == PING_COUNT,
-            "{} -> {} failed source-specific ping: {}".format(source["name"], destination["name"], output),
-        )
+        _assert_ping_statistics(output, "{} -> {}".format(source["name"], destination["name"]))
+
+
+def _assert_ping_statistics(output, direction):
+    statistics = re.search(r"(\d+) packets transmitted,\s*(\d+)(?: packets)? received", output)
+    pytest_assert(
+        statistics and int(statistics.group(1)) == PING_COUNT and int(statistics.group(2)) == PING_COUNT,
+        "{} failed source-specific ping: {}".format(direction, output),
+    )
 
 
 def check_confed_as_presentation(duthost, unnumbered_transit, ip_version):
@@ -547,22 +575,25 @@ def check_confed_path_propagation(duthost, unnumbered_transit, ip_version):
         "Confederation routes did not propagate",
     )
     for origin, recipient in (peers, peers[::-1]):
-        prefix = origin["loopbacks"][ip_version][1]
-        paths = _eos_paths(recipient, prefix)
-        pytest_assert(paths, "{} has no active route for {}".format(recipient["name"], prefix))
-        for path in paths:
-            path_string = path["asPathEntry"]["asPath"]
-            segments, normal = _split_as_path(path_string)
-            members = confed["peers"] | {confed["member"]}
-            pytest_assert(not members.intersection(normal), "Member AS leaked: {}".format(path_string))
-            if recipient["asn"] in confed["peers"]:
-                pytest_assert(confed["member"] in segments, "Missing DUT confed segment: {}".format(path_string))
-                pytest_assert(
-                    confed["identifier"] not in normal | segments,
-                    "Confed ID leaked internally: {}".format(path_string),
-                )
-            else:
-                pytest_assert(
-                    not segments and confed["identifier"] in normal,
-                    "Incorrect external confed path: {}".format(path_string),
-                )
+        _check_confed_export(confed, recipient, origin["loopbacks"][ip_version][1])
+
+
+def _check_confed_export(confed, recipient, prefix):
+    paths = _eos_paths(recipient, prefix)
+    pytest_assert(paths, "{} has no active route for {}".format(recipient["name"], prefix))
+    for path in paths:
+        path_string = path["asPathEntry"]["asPath"]
+        segments, normal = _split_as_path(path_string)
+        members = confed["peers"] | {confed["member"]}
+        pytest_assert(not members.intersection(normal), "Member AS leaked: {}".format(path_string))
+        if recipient["asn"] in confed["peers"]:
+            pytest_assert(confed["member"] in segments, "Missing DUT confed segment: {}".format(path_string))
+            pytest_assert(
+                confed["identifier"] not in normal | segments,
+                "Confed ID leaked internally: {}".format(path_string),
+            )
+        else:
+            pytest_assert(
+                not segments and confed["identifier"] in normal,
+                "Incorrect external confed path: {}".format(path_string),
+            )

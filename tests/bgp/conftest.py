@@ -35,6 +35,55 @@ from tests.common.devices.csonic import CsonicHost
 logger = logging.getLogger(__name__)
 
 
+def pytest_collection_modifyitems(config, items):
+    if not config.getoption("--bgp-unnumbered-by-role", default=False):
+        return
+    if len(items) != 1 or items[0].name != "test_bgp_unnumbered_by_role":
+        raise pytest.UsageError("Run test_bgp_unnumbered_roles.py alone with --bgp-unnumbered-by-role")
+    marker = items[0].get_closest_marker("sanity_check")
+    if (not config.getoption("--bgp-unnumbered-no-rollback")
+            or config.getoption("--bgp-unnumbered-keep-config")
+            or config.getoption("allow_recover", default=False)
+            or (marker and marker.kwargs.get("allow_recover"))):
+        raise pytest.UsageError("Role workflow requires --bgp-unnumbered-no-rollback without keep-config or recovery")
+    configure = config.getoption("--bgp-unnumbered-configure")
+    if configure != config.getoption("--bgp-unnumbered-rollback-on-success"):
+        raise pytest.UsageError(
+            "For role conversion, pass --bgp-unnumbered-configure and --bgp-unnumbered-rollback-on-success together"
+        )
+    if config.getoption("numprocesses", default=0) not in (None, 0):
+        raise pytest.UsageError("Role workflow must run serially (-n 0)")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if report.when == "call" and report.passed and not hasattr(report, "wasxfail"):
+        passed = getattr(item.session, "_bgp_unnumbered_passed", None)
+        if passed is not None:
+            passed.add(item.nodeid)
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_sessionfinish(session, exitstatus):
+    yield
+    rollback = getattr(session, "_bgp_unnumbered_rollback", None)
+    if rollback is None:
+        return
+    if exitstatus != pytest.ExitCode.OK or session.exitstatus != pytest.ExitCode.OK:
+        return
+    if session._bgp_unnumbered_passed != {item.nodeid for item in session.items}:
+        logger.error("Not all selected cases passed; retaining configuration, lock and backups")
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        return
+    try:
+        rollback()
+    except (Exception, pytest.fail.Exception) as exc:
+        logger.error("Numbered rollback failed; retain the lock and backups: %s", exc)
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
 def check_results(results):
     """Helper function for checking results of parallel run.
 
@@ -880,7 +929,23 @@ def pytest_addoption(parser):
     parser.addoption(
         "--bgp-unnumbered-no-rollback",
         action="store_true",
-        help="Convert for manual inspection without automatic rollback, even if conversion fails midway",
+        help="Preserve the DUT state during verification or conversion; do not automatically roll back",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-by-role",
+        action="store_true",
+        help="Select links by DUT role and their running BGP mode in test_bgp_unnumbered_roles.py",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-seed",
+        type=int,
+        default=None,
+        help="Reproduce role-based selection among eligible peers",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-rollback-on-success",
+        action="store_true",
+        help="Restore converted links only after validation and teardown pass",
     )
     parser.addoption(
         "--bgp-unnumbered-keep-config",
