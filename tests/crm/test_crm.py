@@ -299,10 +299,9 @@ def get_crm_polling_interval(duthost):
     return int(parsed[0]) if parsed else None
 
 
- def wait_for_threshold_log(loganalyzer, asichost, cmd):
-     marker = loganalyzer.init()
-     asichost.command(cmd)
-
+def wait_for_threshold_log(loganalyzer, asichost, cmd):
+    marker = loganalyzer.init()
+    asichost.command(cmd)
     logger.info("Waiting %ss for CRM threshold log", CRM_THRESHOLD_LOG_TIMEOUT)
     time.sleep(CRM_THRESHOLD_LOG_TIMEOUT)
     try:
