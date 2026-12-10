@@ -91,8 +91,13 @@ def test_console_stress_output(duthost_console):
     # Generate 1000 lines = 110,000 chars total
     num_lines = 1000
     # Disable echo verification because the serial echo wraps across lines.
+    command = (
+        'python3 -c "import time; time.sleep(0.1); '
+        "[print(f'LINE_{i:04d}: ' + '0123456789' * 10) or "
+        f"time.sleep(0.05) for i in range({num_lines})]\""
+    )
     output = duthost_console.send_command(
-        f"python3 -c \"import time; time.sleep(0.1); [print(f'LINE_{{i:04d}}: ' + '0123456789' * 10) or time.sleep(0.05) for i in range({num_lines})]\"",  # noqa: E231
+        command,  # noqa: E231
         read_timeout=360,
         expect_string=PROMPT_PATTERN,
         cmd_verify=False,
@@ -161,7 +166,7 @@ def test_console_stress_input(duthost_console):
     elif is_telnet_console(duthost_console):
         with console_write_timeout(duthost_console, stress_timeout):
             duthost_console.send_command(f"rm -f {INPUT_FILE}", expect_string=PROMPT_PATTERN,
-                                        cmd_verify=False)
+                cmd_verify=False)
 
             for offset in range(0, len(large_string), INPUT_CHUNK_SIZE):
                 chunk = large_string[offset:offset + INPUT_CHUNK_SIZE]
@@ -179,8 +184,8 @@ def test_console_stress_input(duthost_console):
                 cmd_verify=False,
             )
 
-        duthost_console.send_command(f"rm -f {INPUT_FILE}", expect_string=PROMPT_PATTERN,
-                                    cmd_verify=False)
+        duthost_console.send_command(f"rm -f {INPUT_FILE}", expect_string=PROMPT_PATTERN, 
+            cmd_verify=False)
     else:
         pytest.fail("Unsupported console type for input stress test")
 
@@ -190,6 +195,6 @@ def test_console_stress_input(duthost_console):
 
     # Verify console is still responsive
     response = duthost_console.send_command("echo test_responsive", expect_string=PROMPT_PATTERN,
-                                            cmd_verify=False)
+                cmd_verify=False)
     pytest_assert("test_responsive" in response,
                   "Console not responsive after large input")
