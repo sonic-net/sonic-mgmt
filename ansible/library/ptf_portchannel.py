@@ -220,6 +220,11 @@ def create_bond_lag(module, host):
     # Set before enslaving so the bond (the LACP system ID) keeps this MAC and members adopt it
     if host.get("lag_mac"):
         exec_command(module, "ip link set dev {} address {}".format(lag, host["lag_mac"]))
+    # Set before enslaving so the bond, and the host macvlan stacked on it, inherit the member MTU (e.g. 9216)
+    mtus = [int(exec_command(module, "cat /sys/class/net/eth{}/mtu".format(idx)).strip())
+            for idx in host["members"]]
+    if mtus:
+        exec_command(module, "ip link set dev {} mtu {}".format(lag, max(mtus)))
     for idx in host["members"]:
         intf = "eth{}".format(idx)
         exec_command(module, "ip link set dev {} down".format(intf))
