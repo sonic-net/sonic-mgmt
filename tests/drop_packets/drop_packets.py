@@ -17,6 +17,7 @@ from tests.common.platform.device_utils import fanout_switch_port_lookup
 from tests.common.helpers.constants import DEFAULT_NAMESPACE
 from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer, LogAnalyzerError
 from tests.common import config_reload
+from tests.common.utilities import wait_until
 from tests.common.helpers.dut_utils import is_mellanox_fanout
 
 RX_DRP = "RX_DRP"
@@ -454,6 +455,14 @@ def rif_port_down(duthosts, enum_rand_one_per_hwsku_frontend_hostname, setup, fa
             getattr(fanout_neighbor, "hostname", str(fanout_neighbor)),
             fanout_intf,
         )
+        if fanout_stayed_up:
+            # The DUT link never went down, so the DUT won't log oper-up either: skip the log check.
+            try:
+                fanout_neighbor.no_shutdown(fanout_intf)
+            except Exception:
+                logger.exception("rif_port_down finalizer: restore failed")
+                raise
+            return
         try:
             loganalyzer.expect_regex = [LOG_EXPECT_PORT_OPER_UP_RE.format(rif_member_iface)]
             with loganalyzer as _:
@@ -465,16 +474,50 @@ def rif_port_down(duthosts, enum_rand_one_per_hwsku_frontend_hostname, setup, fa
             logger.exception("rif_port_down finalizer: restore with loganalyzer failed")
             raise
 
+    # The finalizer runs even if setup fails below, so it restores the fanout port on every path.
     request.addfinalizer(_restore_link)
 
+    fanout_stayed_up = False
+    la_fail = loganalyzer.fail
     loganalyzer.expect_regex = [LOG_EXPECT_PORT_OPER_DOWN_RE.format(rif_member_iface)]
-    with loganalyzer as _:
-        logger.info("rif_port_down setup: shutting down fanout intf %s", fanout_intf)
-        fanout_neighbor.shutdown(fanout_intf)
-        is_link_shutdown = True
-        # Add a delay to ensure loganalyzer can find a match in the log. Without this delay, there's a
-        # chance it might miss the matching log.
-        time.sleep(PORT_STATE_UPDATE_INTERNAL)
+    try:
+        with loganalyzer as _:
+            logger.info("rif_port_down setup: shutting down fanout intf %s", fanout_intf)
+            fanout_neighbor.shutdown(fanout_intf)
+            is_link_shutdown = True
+
+            # Confirm the fanout port really went oper down. This runs before
+            # the with block ends: if the port stayed up, the DUT never logs
+            # oper-down and LogAnalyzer would raise LogAnalyzerError, hiding
+            # the real cause.
+            if not callable(getattr(fanout_neighbor.host, "check_intf_link_state", None)):
+                # Some fanout OSes (e.g. AOS) can't report link state. Skip the
+                # check, and wait the full interval so LogAnalyzer can find the
+                # DUT's oper-down log.
+                logger.warning("Fanout %s (os=%s) can't report link state; not verifying %s is down",
+                               fanout_neighbor.hostname, fanout_neighbor.os, fanout_intf)
+                time.sleep(PORT_STATE_UPDATE_INTERNAL)
+            elif not wait_until(PORT_STATE_UPDATE_INTERNAL, 1, 0,
+                                lambda: not fanout_neighbor.check_intf_link_state(fanout_intf)):
+                fanout_stayed_up = True
+                # The DUT log check is meaningless when the link never went down.
+                loganalyzer.fail = False
+            else:
+                # The fanout port is down. Wait for the DUT port too before
+                # LogAnalyzer reads the log: orchagent logs the expected
+                # oper-down line before it updates the port's oper status.
+                # If the DUT port stays up, LogAnalyzer reports it.
+                wait_until(PORT_STATE_UPDATE_INTERNAL, 1, 0,
+                           lambda: not duthost.check_intf_link_state(rif_member_iface))
+    finally:
+        # The finalizer reuses this LogAnalyzer.
+        loganalyzer.fail = la_fail
+
+    if fanout_stayed_up:
+        pytest.fail(
+            f"Fanout port {fanout_neighbor.hostname}:{fanout_intf} did not go oper down "
+            f"after shutdown. This is a testbed/environment problem, not a product bug."
+        )
 
     time.sleep(1)
 

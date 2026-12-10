@@ -118,6 +118,8 @@ class FanoutHost(object):
         return self.host.no_shutdown(interface_name)
 
     def check_intf_link_state(self, interface_name):
+        if self.os == 'sonic':
+            interface_name = self.fanout_port_alias_to_name.get(interface_name, interface_name)
         return self.host.check_intf_link_state(interface_name)
 
     def __str__(self):
