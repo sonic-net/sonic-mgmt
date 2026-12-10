@@ -2,7 +2,7 @@
 
 from collections import defaultdict, namedtuple
 import copy
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from ipaddress import IPv4Network, IPv6Network, IPv4Address
 import click
 import jinja2
@@ -283,6 +283,7 @@ hw_port_cfg = {
     # Invoke with `-c 16` (8 uplink + 8 downlink panel ports; peers appended).
     'd960u16s8':        {"ds_breakout": 120, "us_breakout": 2, "ds_link_step": 1, "us_link_step": 1,
                          "num_asics": 2,
+                         "inter_asic_forwarding": False,
                          "uplink_ports": [0, 1, 2, 3, 4, 5, 6, 7],
                          "peer_ports": [16, 17, 18, 19, 20, 21, 22, 23],
                          "skip_ports": [],
@@ -779,7 +780,9 @@ def generate_topo_file(role: str,
                        vm_list: List[VM],
                        hostif_list: List[HostInterface],
                        disabled_hostif_list: List[HostInterface],
-                       vlan_group_list: List[VlanGroup]
+                       vlan_group_list: List[VlanGroup],
+                       *,
+                       inter_asic_forwarding: Optional[bool] = None
                        ) -> str:
 
     with open(template_file) as f:
@@ -790,7 +793,8 @@ def generate_topo_file(role: str,
                              vm_list=vm_list,
                              hostif_list=hostif_list,
                              disabled_hostif_list=disabled_hostif_list,
-                             vlan_group_list=vlan_group_list)
+                             vlan_group_list=vlan_group_list,
+                             inter_asic_forwarding=inter_asic_forwarding)
 
     return output
 
@@ -884,7 +888,8 @@ def main(role: str, keyword: str, template: str, port_count: int, uplinks: str, 
     if role == "t0":
         vlan_group_list = generate_vlan_groups(downlinkif_list, hw_port_cfg[link_cfg].get("num_asics", 1))
     file_content = generate_topo_file(
-        role, f"templates/topo_{template}.j2", vm_list, downlinkif_list, disabled_hostif_list, vlan_group_list)
+        role, f"templates/topo_{template}.j2", vm_list, downlinkif_list, disabled_hostif_list, vlan_group_list,
+        inter_asic_forwarding=hw_port_cfg[link_cfg].get("inter_asic_forwarding"))
     write_topo_file(role, keyword, len(downlinkif_list), len(uplinkif_list),
                     len(peer_ports), '-lag' if 'lag' in link_cfg else '',
                     file_content)
