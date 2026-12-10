@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 pytestmark = [
-    pytest.mark.topology('t0', 'any'),
+    pytest.mark.topology('t0', 'm0', 'mx'),
     pytest.mark.disable_loganalyzer,
     # The memory_utilization plugin teardown shells out to ansible
     # via the docker-sonic-mgmt container; on Python 3.12 + pynng
@@ -133,11 +133,8 @@ def vlan_topology(duthosts, rand_one_dut_hostname, ptfhost):
         host=duthost.hostname, source="persistent"
     )["ansible_facts"]
 
-    # The 'any' marker in pytestmark lets the suite run on any topology
-    # that the test framework dispatches; only t0-style topologies have
-    # a VLAN table.  Skip cleanly on topologies without VLANs (e.g.
-    # t1-lag, t2) -- the FDB-on-VLAN behavior these tests exercise
-    # doesn't exist there.
+    # Keep the runtime guard for VLAN-less configurations within the
+    # supported topology families.
     vlans = conf.get("VLAN", {})
     if not vlans:
         pytest.skip("test_fdb_churn requires a VLAN-bearing topology (t0); "
