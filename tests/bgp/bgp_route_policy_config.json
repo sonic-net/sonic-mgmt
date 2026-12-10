@@ -1,0 +1,201 @@
+{
+  "BGP_GLOBALS": {
+    "default": {
+      "local_asn": "{{ASN}}",
+      "router_id": "{{RID}}",
+      "always_compare_med": "true",
+      "max_dynamic_neighbors": "50"
+    }
+  },
+  "BGP_GLOBALS_AF": {
+    "default|ipv4_unicast": {
+      "max_ebgp_paths": "8",
+      "max_ibgp_paths": "6"
+    },
+    "default|ipv6_unicast": {
+      "max_ebgp_paths": "4",
+      "max_ibgp_paths": "4"
+    }
+  },
+  "BGP_PEER_GROUP": {
+    "default|IBGP-V6": {
+      "peer_type": "internal",
+      "keepalive": "10",
+      "holdtime": "30"
+    },
+    "default|DYNAMIC_PEERS": {
+      "peer_type": "external"
+    }
+  },
+  "BGP_PEER_GROUP_AF": {
+    "default|IBGP-V6|ipv6_unicast": {
+      "admin_status": "true",
+      "send_community": "both",
+      "nhself": "true",
+      "route_map_out": ["IBGP-OUT"],
+      "max_prefix_limit": "10",
+      "max_prefix_restart_interval": "15",
+      "allow_as_in": "true",
+      "allow_as_count": "1"
+    },
+    "default|DYNAMIC_PEERS|ipv4_unicast": {
+      "admin_status": "true",
+      "max_prefix_limit": "10",
+      "max_prefix_warning_only": "true"
+    }
+  },
+  "BGP_GLOBALS_LISTEN_PREFIX": {
+    "default|10.100.0.0/24": {
+      "peer_group": "DYNAMIC_PEERS"
+    }
+  },
+  "BGP_NEIGHBOR": {
+    "default|{{IBGP1}}": {"peer_group_name": "IBGP-V6"},
+    "default|{{IBGP2}}": {"peer_group_name": "IBGP-V6"},
+    "default|{{EBGP1}}": {"asn": "{{EBGP1_ASN}}"},
+    "default|{{EBGP2}}": {"asn": "{{EBGP2_ASN}}"},
+    "default|2001:db8:1::2": {"peer_group_name": "IBGP-V6"},
+    "default|192.168.1.2": {
+      "asn": "65002",
+      "bfd": "true"
+    }
+  },
+  "BGP_NEIGHBOR_AF": {
+    "default|{{IBGP1}}|ipv6_unicast": {"admin_status": "true"},
+    "default|{{IBGP2}}|ipv6_unicast": {"admin_status": "true"},
+    "default|{{EBGP1}}|ipv6_unicast": {
+      "admin_status": "true",
+      "route_map_in": ["EBGP-PERMIT"],
+      "route_map_out": ["EBGP-PERMIT"]
+    },
+    "default|{{EBGP2}}|ipv6_unicast": {
+      "admin_status": "true",
+      "route_map_in": ["EBGP-PERMIT"],
+      "route_map_out": ["EBGP-PERMIT"]
+    },
+    "default|2001:db8:1::2|ipv6_unicast": {
+      "admin_status": "true",
+      "route_map_in": ["BR-IN-V6"]
+    },
+    "default|192.168.1.2|ipv4_unicast": {
+      "admin_status": "true",
+      "allow_as_in": "true",
+      "allow_as_count": "1"
+    }
+  },
+  "PREFIX_SET": {
+    "DEFAULT-ONLY-V6": {"mode": "IPv6"},
+    "AGG-INTERNAL-V6": {"mode": "IPv6"},
+    "CS-PFX-V6": {"mode": "IPv6"}
+  },
+  "PREFIX": {
+    "DEFAULT-ONLY-V6|5|::/0|exact": {"action": "permit"},
+    "AGG-INTERNAL-V6|5|{{PFX_AGG}}|exact": {"action": "permit"},
+    "CS-PFX-V6|5|{{PFX_LOOP}}|exact": {"action": "permit"}
+  },
+  "ROUTE_MAP": {
+    "IBGP-OUT|10": {
+      "route_operation": "permit",
+      "set_local_pref": "250",
+      "set_community_inline": ["{{ASN}}:777", "additive"]
+    },
+    "EBGP-PERMIT|10": {"route_operation": "permit"},
+    "BR-IN-V6|10": {
+      "route_operation": "permit",
+      "match_prefix_set": "DEFAULT-ONLY-V6",
+      "set_asn_list": "{{ASN}},{{ASN}},{{ASN}},{{ASN}}",
+      "set_metric_action": "METRIC_ADD_VALUE",
+      "set_metric": "4000",
+      "set_community_inline": ["{{ASN}}:100", "no-export", "additive"]
+    },
+    "CONNECTED-TO-BGP|20": {
+      "route_operation": "permit",
+      "match_prefix_set": "CS-PFX-V6",
+      "set_community_inline": ["{{ASN}}:100", "additive"]
+    },
+    "DRAIN-BGP-IN-V6|10": {
+      "route_operation": "permit",
+      "set_metric_action": "METRIC_ADD_VALUE",
+      "set_metric": "2000"
+    },
+    "DRAIN-BGP-OUT-V6|10": {
+      "route_operation": "permit",
+      "set_metric_action": "METRIC_ADD_VALUE",
+      "set_metric": "2000"
+    },
+    "DRAIN-BR-IN-V6|10": {
+      "route_operation": "permit",
+      "match_prefix_set": "DEFAULT-ONLY-V6",
+      "set_asn_list": "{{ASN}},{{ASN}},{{ASN}},{{ASN}}",
+      "set_metric_action": "METRIC_ADD_VALUE",
+      "set_metric": "6000"
+    },
+    "DRAIN-BR-IN-V6|20": {
+      "route_operation": "permit",
+      "match_prefix_set": "AGG-INTERNAL-V6",
+      "set_metric_action": "METRIC_ADD_VALUE",
+      "set_metric": "2000",
+      "set_community_inline": ["no-export", "additive"]
+    },
+    "DRAIN-BR-IN-V6|30": {
+      "route_operation": "permit",
+      "match_community": "TIME-SERVICE",
+      "set_metric_action": "METRIC_ADD_VALUE",
+      "set_metric": "2000",
+      "set_community_inline": ["no-export", "additive"]
+    },
+    "DRAIN-BR-IN-V6|40": {"route_operation": "deny"},
+    "DRAIN-BR-OUT-V6|10": {
+      "route_operation": "permit",
+      "match_community": "CS",
+      "set_metric_action": "METRIC_ADD_VALUE",
+      "set_metric": "2000"
+    },
+    "DRAIN-BR-OUT-V6|20": {"route_operation": "deny"},
+    "STATIC-TO-BGP|10": {"route_operation": "permit"},
+    "METRIC-SET-V6|10": {
+      "route_operation": "permit",
+      "match_prefix_set": "DEFAULT-ONLY-V6",
+      "set_metric_action": "METRIC_SET_VALUE",
+      "set_metric": "1000"
+    },
+    "EXT-SET-V6|10": {
+      "route_operation": "permit",
+      "set_ext_community_inline": ["route-target:{{ASN}}:1"]
+    },
+    "EXT-MATCH-V6|10": {
+      "route_operation": "permit",
+      "match_ext_community": "EXT-RT"
+    }
+  },
+  "ROUTE_REDISTRIBUTE": {
+    "default|connected|bgp|ipv4": {"route_map": ["CONNECTED-TO-BGP"]},
+    "default|static|bgp|ipv4": {"route_map": ["STATIC-TO-BGP"]},
+    "default|connected|bgp|ipv6": {"route_map": ["CONNECTED-TO-BGP"]},
+    "default|static|bgp|ipv6": {"route_map": ["STATIC-TO-BGP"]}
+  },
+  "BGP_GLOBALS_AF_AGGREGATE_ADDR": {
+    "default|ipv4_unicast|192.168.0.0/16": {"policy": ["CONNECTED-TO-BGP"]},
+    "default|ipv6_unicast|{{PFX_AGG_SUM}}": {"policy": ["CONNECTED-TO-BGP"]},
+    "default|ipv6_unicast|2001:db8::/32": {"policy": ["CONNECTED-TO-BGP"]}
+  },
+  "COMMUNITY_SET": {
+    "CS": {
+      "set_type": "STANDARD",
+      "match_action": "ANY",
+      "community_member": ["{{ASN}}:100"]
+    },
+    "TIME-SERVICE": {
+      "set_type": "STANDARD",
+      "match_action": "ANY",
+      "community_member": ["{{ASN}}:200"]
+    }
+  },
+  "EXTENDED_COMMUNITY_SET": {
+    "EXT-RT": {
+      "set_type": "STANDARD",
+      "match_action": "ANY",
+      "community_member": ["route-target:{{ASN}}:1"]
+    }
+  }
+}
