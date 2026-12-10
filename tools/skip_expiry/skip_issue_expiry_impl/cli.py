@@ -12,7 +12,7 @@ from .conditional_marks import collect_report_entries_from_conditional_marks
 from .config import load_skip_expiry_config
 from .expiry import EXPIRED_LABEL, IssueEvaluation, SkipExpiryManager
 from .github_api import GitHubApiClient
-from .issue_close_guard import collect_tracked_issues
+from .issue_close_guard import collect_tracked_issues, export_branch_mark_dir
 from .models import IssueRef
 
 DEFAULT_TARGET_REPO = "sonic-net/sonic-mgmt"
@@ -155,6 +155,7 @@ def _build_report_row(
     maintainer_map: Dict[str, str],
     repo_root: Path,
     now: datetime,
+    branch: str = "master",
 ) -> TestReportData:
     test_id = str(entry.get("test_id") or "").strip()
     test_category = str(entry.get("test_category") or "unknown").strip().lower()
@@ -224,6 +225,7 @@ def _build_report_row(
 
     return TestReportData(
         test_id=test_id,
+        branch=branch,
         title=_derive_title_from_test_id(test_id),
         expiry_date=expiry_date,
         current_status=current_status,
@@ -255,6 +257,18 @@ def _build_report_row(
             "no_issue_linked": no_issue_linked,
         },
     )
+
+
+def _collect_branch_report_entries(
+    repo_root: Path, conditional_mark_dir: str, branch: str
+) -> List[Dict[str, Any]]:
+    with export_branch_mark_dir(repo_root, branch, conditional_mark_dir) as branch_dir:
+        entries = collect_report_entries_from_conditional_marks(branch_dir, strict=True)
+    if not entries:
+        raise ValueError(f"No report entries found on {branch}; leaving its project rows unchanged")
+    for entry in entries:
+        entry["condition_file"] = str(Path(conditional_mark_dir) / Path(entry["condition_file"]).name)
+    return entries
 
 
 def _release_unreferenced_issues(
@@ -416,6 +430,21 @@ def run() -> int:
         logging.getLogger(__name__).info("Project V2 reporting is enabled")
     else:
         logging.getLogger(__name__).info("Project V2 reporting is disabled")
+        if reporting_requested:
+            had_errors = True
+
+    branch_report_entries: Dict[str, List[Dict[str, Any]]] = {}
+    if reporter:
+        for branch in config.report_branches:
+            try:
+                branch_report_entries[branch] = _collect_branch_report_entries(
+                    repo_root, args.conditional_mark_dir, branch
+                )
+            except Exception:
+                had_errors = True
+                logging.getLogger(__name__).exception(
+                    "Failed to scan report branch %s; leaving its project rows unchanged", branch
+                )
 
     issue_evaluations: Dict[IssueRef, Optional[IssueEvaluation]] = {}
     source_repo = f"{_normalize_repo_name(args.target_repo)[0]}/{_normalize_repo_name(args.target_repo)[1]}"
@@ -437,35 +466,48 @@ def run() -> int:
             had_errors = True
 
     if reporter:
-        for issue_ref in skipped_issues:
+        report_issues = {
+            entry["issue_ref"]
+            for entries in branch_report_entries.values()
+            for entry in entries
+            if entry.get("issue_ref") is not None
+        }
+        for issue_ref in sorted(report_issues.difference(issue_evaluations)):
             try:
                 issue_evaluations[issue_ref] = manager.evaluate_issue(issue_ref)
             except Exception:  # pragma: no cover - runtime protection
                 issue_evaluations[issue_ref] = None
                 had_errors = True
-                logging.getLogger(__name__).exception("Failed to evaluate cross-repo issue %s", issue_ref.html_url)
+                logging.getLogger(__name__).exception("Failed to evaluate report issue %s", issue_ref.html_url)
 
-        for entry in report_entries:
-            test_id = str(entry.get("test_id") or "").strip()
-            if not test_id:
-                logging.getLogger(__name__).info("Skipping project upsert for row with missing test_id")
-                continue
+        for branch, entries in branch_report_entries.items():
+            try:
+                active_test_ids: Set[str] = set()
+                for entry in entries:
+                    test_id = str(entry.get("test_id") or "").strip()
+                    if not test_id:
+                        raise ValueError(f"Missing test_id in report entry on {branch}")
+                    active_test_ids.add(test_id)
+                    issue_ref = entry.get("issue_ref")
+                    evaluation = issue_evaluations.get(issue_ref) if isinstance(issue_ref, IssueRef) else None
+                    row = _build_report_row(
+                        entry=entry,
+                        issue_ref=issue_ref if isinstance(issue_ref, IssueRef) else None,
+                        evaluation=evaluation,
+                        source_repo=source_repo,
+                        warning_days=config.warning_days,
+                        default_maintainer=default_maintainer,
+                        maintainer_map=config.maintainer_map,
+                        repo_root=repo_root,
+                        now=now,
+                        branch=branch,
+                    )
+                    reporter.upsert_project_item(row)
 
-            issue_ref = entry.get("issue_ref")
-            evaluation = issue_evaluations.get(issue_ref) if isinstance(issue_ref, IssueRef) else None
-            row = _build_report_row(
-                entry=entry,
-                issue_ref=issue_ref if isinstance(issue_ref, IssueRef) else None,
-                evaluation=evaluation,
-                source_repo=source_repo,
-                warning_days=config.warning_days,
-                default_maintainer=default_maintainer,
-                maintainer_map=config.maintainer_map,
-                repo_root=repo_root,
-                now=now,
-            )
-
-            reporter.upsert_project_item(row)
+                reporter.archive_stale_items(branch, active_test_ids)
+            except Exception:
+                had_errors = True
+                logging.getLogger(__name__).exception("Failed to update project report for branch %s", branch)
 
     if reporter:
         summary = reporter.summary()

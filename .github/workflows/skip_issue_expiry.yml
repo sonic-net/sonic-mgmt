@@ -47,6 +47,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_APP_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_APP_ID: ${{ secrets.GH_APP_ID }}
+          GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          GH_APP_INSTALLATION_ID: ${{ steps.app-token.outputs.installation-id }}
           GITHUB_APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           PROJECT_ID: ${{ secrets.PROJECT_ID }}
           SKIP_EXPIRY_BOT_LOGIN: github-actions[bot]
