@@ -32,8 +32,8 @@ Checks:
       not loss, since frame_delta stays ~0; plus a spine->rx-leaf egress spread
       diagnostic to spot the spine re-spreading single flows (a reorder source).
 
-NOTE: staggered transmit (plan steps 6/9) is enabled via restpy (OTG/snappi does
-not expose it) in stagger_flows(), applied as a pre_traffic_hook so it survives
+NOTE: staggered transmit (plan steps 6/9) is set via restpy (OTG/snappi does
+not expose it) in set_stagger(), applied as a pre_traffic_hook so it survives
 set_config and takes effect before traffic starts.
 """
 import pytest
@@ -47,25 +47,27 @@ pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
 
 TRAFFIC_DURATION = 30      # seconds
 DATA_QUEUE = 3             # lossless data queue; DSCP from the DUT DSCP->TC map
+ACK_QUEUE = 6             # ACK/NAK control queue; DSCP from the DUT map (plan prereq)
 CNP_QUEUE = 5              # CNP control queue; DSCP from the DUT map
 LINE_RATE_PCT = 100
 QPS_PER_PAIR = 8           # the plan's "X QPs" (hashing-entropy knob)
 ACTIVE_UPLINK_THRESH = 1000  # pkts; an uplink carrying more than this is "active"
-DROP_TOLERANCE_PCT = 0.1     # hard no-drop: frame_delta must be <= this % of tx frames
+DROP_TOLERANCE_PCT = 0.01    # hard no-drop: frame_delta must be <= this % of tx frames (tester in-flight-at-stop skew only)
 SEQ_ERR_TOLERANCE_PCT = 1.0  # seq errors above this are WARNed (reorder under collision), not failed
 RATE_SAMPLE_START = 5
 ECN = "ect_1"             # ECT so DCQCN keeps the lossless queue loss-free under incast
 
-# scenario -> (cross-leaf pairs, QPs/pair, staggered, soft-expected active uplinks)
+# scenario -> (cross-leaf pairs, QPs/pair, staggered, expected min active uplinks).
+# exp_min is asserted when staggered; warn-only otherwise.
 HASH_SCENARIOS = {
-    "1pair_1qp":         dict(pairs=1, qps=1,           stagger=False, exp_min=1),
-    "1pair_Xqp":         dict(pairs=1, qps=QPS_PER_PAIR, stagger=False, exp_min=1),
-    "2pair_1qp":         dict(pairs=2, qps=1,           stagger=False, exp_min=1),
-    "2pair_1qp_stagger": dict(pairs=2, qps=1,           stagger=True,  exp_min=2),
-    "2pair_Xqp":         dict(pairs=2, qps=QPS_PER_PAIR, stagger=False, exp_min=2),
-    "4pair_1qp":         dict(pairs=4, qps=1,           stagger=False, exp_min=1),
-    "4pair_1qp_stagger": dict(pairs=4, qps=1,           stagger=True,  exp_min=2),
-    "4pair_Xqp":         dict(pairs=4, qps=QPS_PER_PAIR, stagger=False, exp_min=2),
+    "1pair_1qp":         dict(pairs=1, qps=1,           stagger=False, exp_min=1, congested=False),
+    "1pair_Xqp":         dict(pairs=1, qps=QPS_PER_PAIR, stagger=False, exp_min=1, congested=False),
+    "2pair_1qp":         dict(pairs=2, qps=1,           stagger=False, exp_min=1, congested=True),
+    "2pair_1qp_stagger": dict(pairs=2, qps=1,           stagger=True,  exp_min=2, congested=False),
+    "2pair_Xqp":         dict(pairs=2, qps=QPS_PER_PAIR, stagger=True,  exp_min=2, congested=False),
+    "4pair_1qp":         dict(pairs=4, qps=1,           stagger=False, exp_min=1, congested=True),
+    "4pair_1qp_stagger": dict(pairs=4, qps=1,           stagger=True,  exp_min=2, congested=False),
+    "4pair_Xqp":         dict(pairs=4, qps=QPS_PER_PAIR, stagger=True,  exp_min=2, congested=False),
 }
 
 
@@ -82,18 +84,19 @@ def _conn(q, ecn_value, priority_to_dscp):
     }
 
 
-def stagger_flows(api):
+def set_stagger(api, enable):
     """
-    Enable IxNetwork staggered transmit (plan steps 6/9) so flow groups / ports
-    start at offset times, changing hash timing and spreading load across uplinks.
-    OTG/snappi does not expose this, so it is set via restpy on the Traffic object.
-    Used as a pre_traffic_hook: it must run AFTER set_config (which rebuilds the
-    traffic) and BEFORE traffic starts.
+    Set IxNetwork staggered transmit so flow groups / ports start at offset times, changing
+    hash timing and spreading load across uplinks. OTG/snappi does not expose this, so it is
+    set via restpy on the Traffic object. Applied as a pre_traffic_hook (runs AFTER set_config,
+    which rebuilds the traffic, and BEFORE traffic starts) with the scenario's explicit value,
+    so each scenario establishes its own state on the long-lived session (no leak from a prior
+    scenario). The teardown calls it with enable=False to leave the session clean.
     """
     ixn = api._ixnetwork
-    ixn.Traffic.EnableStaggeredTransmit = True      # stagger flow-group starts
-    ixn.Traffic.EnableStaggeredStartDelay = True    # stagger per-port starts
-    logger.info("Enabled IxNetwork staggered transmit (restpy)")
+    ixn.Traffic.EnableStaggeredTransmit = enable      # stagger flow-group starts
+    ixn.Traffic.EnableStaggeredStartDelay = enable    # stagger per-port starts
+    logger.info(f"Set IxNetwork staggered transmit = {enable} (restpy)")
 
 
 @pytest.mark.parametrize("scenario", list(HASH_SCENARIOS), ids=list(HASH_SCENARIOS))
@@ -129,9 +132,13 @@ def test_rocev2_hashing_lb(
     uplinks = fabric.leaves[sender_leaf]["uplinks"]
     pytest_require(len(uplinks) >= 2, "Need >=2 uplinks on the sender leaf to observe hashing")
 
-    # scale the rank pairs to what's available (clamped), QPs scale freely
-    n_pairs = min(cfg["pairs"], len(sender_ids), len(rx_ids))
-    pytest_require(n_pairs >= 1, "Need >=1 tester port on each leaf")
+    # Require the full requested pair count on BOTH leaves; skip otherwise so an
+    # "Npair_*" scenario cannot silently run with fewer pairs and still pass.
+    n_pairs = cfg["pairs"]
+    pytest_require(
+        len(sender_ids) >= n_pairs and len(rx_ids) >= n_pairs,
+        f"{scenario} needs {n_pairs} tester port(s) on each leaf "
+        f"(have sender={len(sender_ids)}, rx={len(rx_ids)}) - skipping")
     pairs = list(zip(sender_ids[:n_pairs], rx_ids[:n_pairs]))
 
     port_cfg = {"transmit_type": "target_line_rate", "target_line_rate": LINE_RATE_PCT}
@@ -148,7 +155,7 @@ def test_rocev2_hashing_lb(
                            for i in range(qps)],
             "cnp": cnp_cfg,
             "dcqcn_settings": {"enable_dcqcn": True},
-            "connection_type": _conn(DATA_QUEUE, ECN, priority_to_dscp),
+            "connection_type": _conn(ACK_QUEUE, ECN, priority_to_dscp),   # ACK/NAK on Q6
             "rocev2_port_config": port_cfg,
         }
 
@@ -178,62 +185,108 @@ def test_rocev2_hashing_lb(
         "======================================"
     )
 
-    # staggered transmit (plan steps 6/9): applied via pre_traffic_hook so it runs
-    # after set_config (which rebuilds traffic) and before traffic starts.
-    stagger_hook = stagger_flows if cfg["stagger"] else None
+    # staggered transmit: set explicitly (True/False) every run via pre_traffic_hook so each
+    # scenario establishes its own state after set_config (which rebuilds traffic) and before
+    # traffic starts -- no leak from a prior scenario, no need to reset between scenarios.
+    def stagger_hook(api):
+        set_stagger(api, cfg["stagger"])
 
-    try:
-        clear_fabric_counters(fabric)   # so leaf_egress_counters reads a per-run delta
-        qids = [f"UC{q}" for q in (DATA_QUEUE, CNP_QUEUE)]
-        merged_df, _, _, _, _ = collect_flow_queue_stats(
-            snappi_api=snappi_api, duthosts=duthosts, plist=plist, tconfig=tconfig,
-            snappi_dut_port_map=snappi_dut_port_mapping(sports), topology=topology,
-            prio_dscp_map=prio_dscp_map, queue_ids=qids, traffic_duration=TRAFFIC_DURATION,
-            sample_start=RATE_SAMPLE_START, config_name=request.node.name,
-            pre_traffic_hook=stagger_hook)
-        # ---- uplink egress distribution on the sender leaf (observational) ----
-        egress_df = leaf_egress_counters(fabric.leaves[sender_leaf]["host"], uplinks)
-        dist = fabric_distribution(egress_df, active_thresh=ACTIVE_UPLINK_THRESH)
-        logger.info(f"Sender-leaf uplink egress ({sender_leaf}):\n"
-                    f"{tabulate(egress_df, headers='keys', tablefmt='psql')}")
-        logger.info(f"Uplink distribution:\n{tabulate(dist, headers='keys', tablefmt='psql')}")
-        n_active = int(dist.iloc[0]["n_active"])
-        if n_active < cfg["exp_min"]:
-            logger.warning(f"[{scenario}] only {n_active} active uplink(s); soft-expected "
-                           f">= {cfg['exp_min']} (hashing is HW-proprietary - informational)")
+    # Teardown (TC6 addfinalizer pattern): stop traffic + protocols, THEN clear staggered transmit.
+    # Order matters -- writing EnableStaggeredTransmit perturbs the Traffic object, so doing it
+    # before the stop leaves traffic "unstable" and the stop errors; resetting it last (on an idle
+    # session) avoids that. Runs on every exit path; best-effort so it never masks a failure.
+    # Warnings log only the exception's final line (snappi embeds a full traceback in str(e)).
+    def _stop_tester():
+        for _op in ("traffic", "protocols"):
+            try:
+                start_stop(snappi_api, operation="stop", op_type=_op, wait_convergence=False)
+            except Exception as _e:
+                _reason = str(_e).strip().splitlines()[-1] if str(_e).strip() else type(_e).__name__
+                logger.warning(f"cleanup stop {_op} failed (ignored): {_reason}")
+        try:
+            set_stagger(snappi_api, False)
+        except Exception as _e:
+            _reason = str(_e).strip().splitlines()[-1] if str(_e).strip() else type(_e).__name__
+            logger.warning(f"reset staggered transmit failed (ignored): {_reason}")
+    request.addfinalizer(_stop_tester)
 
-        # ---- spine-egress diagnostic: how traffic spreads on spine -> rx-leaf links.
-        # Wider spread here than on the sender-leaf uplinks points to the spine
-        # re-spreading flows (a reorder source for single QPs). Observational.
-        spine_name = fabric.spine.get("hostname")
-        spine_host = fabric.spine.get("host")
-        spine_links = get_fabric_links(conn_graph_facts, spine_name, rx_leaf) if spine_name else {}
-        if spine_host and spine_links:
-            spine_df = leaf_egress_counters(spine_host, spine_links)
-            spine_dist = fabric_distribution(spine_df, active_thresh=ACTIVE_UPLINK_THRESH)
-            logger.info(f"Spine egress toward {rx_leaf} ({spine_name}):\n"
-                        f"{tabulate(spine_df, headers='keys', tablefmt='psql')}")
-            logger.info(f"Spine->rx distribution:\n{tabulate(spine_dist, headers='keys', tablefmt='psql')}")
+    clear_fabric_counters(fabric)   # so leaf_egress_counters reads a per-run delta
+    qids = [f"UC{q}" for q in (DATA_QUEUE, ACK_QUEUE, CNP_QUEUE)]
+    merged_df, _, _, _, _ = collect_flow_queue_stats(
+        snappi_api=snappi_api, duthosts=duthosts, plist=plist, tconfig=tconfig,
+        snappi_dut_port_map=snappi_dut_port_mapping(sports), topology=topology,
+        prio_dscp_map=prio_dscp_map, queue_ids=qids, traffic_duration=TRAFFIC_DURATION,
+        sample_start=RATE_SAMPLE_START, config_name=request.node.name,
+        pre_traffic_hook=stagger_hook)
+    # ---- uplink egress distribution on the sender leaf (observational) ----
+    egress_df = leaf_egress_counters(fabric.leaves[sender_leaf]["host"], uplinks)
+    dist = fabric_distribution(egress_df, active_thresh=ACTIVE_UPLINK_THRESH)
+    logger.info(f"Sender-leaf uplink egress ({sender_leaf}):\n"
+                f"{tabulate(egress_df, headers='keys', tablefmt='psql')}")
+    logger.info(f"Uplink distribution:\n{tabulate(dist, headers='keys', tablefmt='psql')}")
+    n_active = int(dist.iloc[0]["n_active"])
+    # Staggered transmit forces a spread floor (>= exp_min uplinks), so assert it. Exact
+    # port count / evenness stay observational (hashing is HW-proprietary); non-staggered
+    # runs may legitimately polarize, so there it is warn-only.
+    if cfg["stagger"]:
+        pytest_assert(
+            n_active >= cfg["exp_min"],
+            f"[{scenario}] staggered transmit expects >= {cfg['exp_min']} active uplinks, "
+            f"but only {n_active} carried traffic on {sender_leaf}:\n"
+            f"{tabulate(egress_df, headers='keys', tablefmt='psql')}")
+    elif n_active < cfg["exp_min"]:
+        logger.warning(f"[{scenario}] only {n_active} active uplink(s); soft-expected "
+                       f">= {cfg['exp_min']} (non-staggered; HW-proprietary - informational)")
 
-        dscps = [data_dscp]
-        # On a lossless fabric the real guarantee is NO DROPS (frame_delta ~ 0). Message
-        # completion / sequence errors under uplink collision reflect congestion+reorder
-        # (expected characterization per the plan), so they are WARNed, not failed.
-        merged_df["drop_pct"] = (
-            pd.to_numeric(merged_df["frame_delta"], errors="coerce").abs()
-            / pd.to_numeric(merged_df["data_frames_tx"], errors="coerce").replace(0, pd.NA) * 100)
-        merged_df["seq_err_pct"] = (
-            pd.to_numeric(merged_df["frame_sequence_error"], errors="coerce")
-            / pd.to_numeric(merged_df["data_frames_rx"], errors="coerce").replace(0, pd.NA) * 100)
-        checks = [
-            make_check(f"ip_dscp in {dscps} and drop_pct > {DROP_TOLERANCE_PCT}",
-                    ["flow_name", "port_tx", "port_rx", "ip_dscp", "data_frames_tx", "frame_delta", "drop_pct"],
-                    "Lossless: no frame drops (fabric lossless)",
-                    f"frame_delta must be <= {DROP_TOLERANCE_PCT}% of tx frames for DSCPs {dscps}"),
-        ]
-        assert_queries(merged_df, checks)
+    # ---- spine-egress diagnostic: how traffic spreads on spine -> rx-leaf links.
+    # Wider spread here than on the sender-leaf uplinks points to the spine
+    # re-spreading flows (a reorder source for single QPs). Observational.
+    spine_name = fabric.spine.get("hostname")
+    spine_host = fabric.spine.get("host")
+    spine_links = get_fabric_links(conn_graph_facts, spine_name, rx_leaf) if spine_name else {}
+    if spine_host and spine_links:
+        spine_df = leaf_egress_counters(spine_host, spine_links)
+        spine_dist = fabric_distribution(spine_df, active_thresh=ACTIVE_UPLINK_THRESH)
+        logger.info(f"Spine egress toward {rx_leaf} ({spine_name}):\n"
+                    f"{tabulate(spine_df, headers='keys', tablefmt='psql')}")
+        logger.info(f"Spine->rx distribution:\n{tabulate(spine_dist, headers='keys', tablefmt='psql')}")
 
-        # observational: message incompletion / reorder (congestion under collision, not loss)
+    dscps = [data_dscp]
+    merged_df["drop_pct"] = (
+        pd.to_numeric(merged_df["frame_delta"], errors="coerce").abs()
+        / pd.to_numeric(merged_df["data_frames_tx"], errors="coerce").replace(0, pd.NA) * 100)
+    merged_df["seq_err_pct"] = (
+        pd.to_numeric(merged_df["frame_sequence_error"], errors="coerce")
+        / pd.to_numeric(merged_df["data_frames_rx"], errors="coerce").replace(0, pd.NA) * 100)
+    # Participation: every configured data QP must actually transmit. A zero-tx QP would
+    # otherwise yield a NaN drop_pct and slip through the no-drop check. Expected = pairs x QPs.
+    exp_flows = n_pairs * cfg["qps"]
+    sent = merged_df[merged_df["ip_dscp"].isin(dscps)
+                     & (pd.to_numeric(merged_df["data_frames_tx"], errors="coerce") > 0)]
+    pytest_assert(
+        len(sent) >= exp_flows,
+        f"[{scenario}] expected {exp_flows} transmitting data QP(s) "
+        f"({n_pairs} pair(s) x {cfg['qps']} QP/pair) but only {len(sent)} sent traffic")
+    # Lossless fabric guarantee is NO DROPS (frame_delta ~ 0). In NO-congestion scenarios
+    # ordering must also hold (no reorder / message failure); congested scenarios (incast)
+    # may reorder, so there it stays observational.
+    checks = [
+        make_check(f"ip_dscp in {dscps} and drop_pct > {DROP_TOLERANCE_PCT}",
+                ["flow_name", "port_tx", "port_rx", "ip_dscp", "data_frames_tx", "frame_delta", "drop_pct"],
+                "Lossless: no frame drops (fabric lossless)",
+                f"frame_delta must be <= {DROP_TOLERANCE_PCT}% of tx frames for DSCPs {dscps}"),
+    ]
+    if not cfg["congested"]:
+        checks.append(make_check(
+                f"ip_dscp in {dscps} and (message_fail > 0 or seq_err_pct > {SEQ_ERR_TOLERANCE_PCT})",
+                ["flow_name", "port_tx", "port_rx", "ip_dscp", "message_tx", "message_fail", "seq_err_pct"],
+                "No-congestion: ordering preserved",
+                f"message_fail==0 and seq_err_pct<={SEQ_ERR_TOLERANCE_PCT}% required (no-congestion scenario)"))
+    assert_queries(merged_df, checks)
+
+    # observational: in CONGESTED scenarios reorder / message incompletion is expected
+    # (congestion under collision, not loss - frame_delta stays ~0).
+    if cfg["congested"]:
         anomalies = merged_df[merged_df["ip_dscp"].isin(dscps) & (
             (pd.to_numeric(merged_df["message_fail"], errors="coerce") > 0)
             | (merged_df["seq_err_pct"] > SEQ_ERR_TOLERANCE_PCT))]
@@ -242,11 +295,8 @@ def test_rocev2_hashing_lb(
                 f"[{scenario}] message incompletion / reorder under collision (congestion, not loss - "
                 f"frame_delta is ~0):\n"
                 f"{tabulate(anomalies[['flow_name', 'port_tx', 'port_rx', 'message_tx', 'message_fail', 'seq_err_pct']], headers='keys', tablefmt='psql')}")
-        pytest_assert(n_active >= 1,
-                      f"No uplink carried traffic (> {ACTIVE_UPLINK_THRESH} pkts) on {sender_leaf}; "
-                      f"egress:\n{tabulate(egress_df, headers='keys', tablefmt='psql')}")
-        logger.info(f"*** TC7 hashing/LB [{scenario}] PASSED "
-                    f"({n_active}/{len(uplinks)} uplinks active) ***")
-    finally:
-        start_stop(snappi_api, operation="stop", op_type="traffic", wait_convergence=False)
-        start_stop(snappi_api, operation="stop", op_type="protocols")
+    pytest_assert(n_active >= 1,
+                  f"No uplink carried traffic (> {ACTIVE_UPLINK_THRESH} pkts) on {sender_leaf}; "
+                  f"egress:\n{tabulate(egress_df, headers='keys', tablefmt='psql')}")
+    logger.info(f"*** TC7 hashing/LB [{scenario}] PASSED "
+                f"({n_active}/{len(uplinks)} uplinks active) ***")
