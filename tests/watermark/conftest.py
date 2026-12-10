@@ -303,14 +303,37 @@ def select_random_containers(duthost, ingress_port, container_ports, tc_list, tc
 
 def apply_blocking_scheduler(duthost, egress_ports, queues):
     """
-    For each egress port, sets the scheduler of each specified queue to the blocking scheduler.
+    For each egress port, sets the scheduler of each specified queue to the blocking scheduler
+    and returns a mapping of (port, queue) -> original scheduler name (or empty string if unset).
     """
+    orig_schedulers = {}
     for port in egress_ports:
         for queue in queues:
+            orig = duthost.shell(
+                f"{sonic_db_cli} CONFIG_DB HGET 'QUEUE|{port}|{queue}' 'scheduler'"
+            )["stdout"].strip()
+            orig_schedulers[(port, queue)] = orig
             logger.info(f"Setting the scheduler of {port}|{queue} to '{BLOCKING_SCHEDULER}'...")
             duthost.shell(f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{queue}' 'scheduler' '{BLOCKING_SCHEDULER}'")
     logger.info(f"Waiting {ASIC_DB_SYNC_TIME} seconds for the configuration to take effect...")
     time.sleep(ASIC_DB_SYNC_TIME)  # Wait for the configuration to take effect
+    return orig_schedulers
+
+
+def restore_schedulers(duthost, orig_schedulers):
+    """
+    Restores each queue's original scheduler so buffered packets drain and control-plane
+    traffic (e.g. LACP/BGP on UC7) is not starved across subsequent watermark test cases.
+    """
+    for (port, queue), orig in orig_schedulers.items():
+        if orig:
+            logger.info(f"Restoring the scheduler of {port}|{queue} to '{orig}'...")
+            duthost.shell(f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{queue}' 'scheduler' '{orig}'")
+        else:
+            logger.info(f"Removing blocking scheduler from {port}|{queue}...")
+            duthost.shell(f"{sonic_db_cli} CONFIG_DB HDEL 'QUEUE|{port}|{queue}' 'scheduler'")
+    logger.info(f"Waiting {ASIC_DB_SYNC_TIME} seconds for scheduler restoration to take effect...")
+    time.sleep(ASIC_DB_SYNC_TIME)
 
 
 def get_egress_queues_for_pgs(duthost, ingress_port, egress_ports, pgs):
@@ -429,22 +452,28 @@ def run_watermark_test(duthost, ptfadapter, test_params, watermark_type, contain
     container_to_dscp = test_params["container_to_dscp"]
     containers = list(container_to_dscp.keys())
 
-    for container_id in containers:
-        clear_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix)
+    orig_schedulers = apply_blocking_scheduler(
+        duthost, test_params["egress_ports"], test_params["queues_to_block"]
+    )
+    try:
+        for container_id in containers:
+            clear_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix)
 
-    for container_id, dscp in container_to_dscp.items():
-        logger.info(f"Creating congestion in {column_prefix}{container_id} with DSCP {dscp}.")
-        create_congestion(ptfadapter, test_params["dest_mac"], test_params["ip_version"],
-                          test_params["neigh_ip"], dscp, test_params["ingress_port_index"])
+        for container_id, dscp in container_to_dscp.items():
+            logger.info(f"Creating congestion in {column_prefix}{container_id} with DSCP {dscp}.")
+            create_congestion(ptfadapter, test_params["dest_mac"], test_params["ip_version"],
+                              test_params["neigh_ip"], dscp, test_params["ingress_port_index"])
 
-    min_watermark_value = PACKET_COUNT * PACKET_SIZE * (1 - tolerance / 100)
-    for container_id in containers:
-        py_assert(wait_until(WATERMARK_UPDATE_WAIT_TIME, 10, 0, check_watermarks,
-                             duthost, ports, container_id, watermark_type, container, subtype,
-                             column_prefix, expected_value=min_watermark_value),
-                  f"{watermark_type}s for {column_prefix}{container_id} across ports " +
-                  f"{ports} were not updated correctly after " +
-                  f"{WATERMARK_UPDATE_WAIT_TIME} seconds.")
+        min_watermark_value = PACKET_COUNT * PACKET_SIZE * (1 - tolerance / 100)
+        for container_id in containers:
+            py_assert(wait_until(WATERMARK_UPDATE_WAIT_TIME, 10, 0, check_watermarks,
+                                 duthost, ports, container_id, watermark_type, container, subtype,
+                                 column_prefix, expected_value=min_watermark_value),
+                      f"{watermark_type}s for {column_prefix}{container_id} across ports " +
+                      f"{ports} were not updated correctly after " +
+                      f"{WATERMARK_UPDATE_WAIT_TIME} seconds.")
+    finally:
+        restore_schedulers(duthost, orig_schedulers)
 
 
 class WatermarkTestBase(ABC):
@@ -516,12 +545,11 @@ class WatermarkTestBase(ABC):
         if not container_to_dscp:
             pytest.skip(f"No {traffic_type} PG/queue found on DUT.")
 
-        # The blocking scheduler is always applied to egress queues. If containers are PGs,
-        # the blocking scheduler is applied to the egress queue(s) associated with those PGs.
+        # The blocking scheduler is applied per test case inside run_watermark_test()
+        # and restored immediately afterward so queues drain between tests.
         queues_to_block = self.get_queues_to_block(container_to_dscp.keys(), duthost, ingress_port, egress_ports)
         if not queues_to_block:
             pytest.skip(f"No queues associated with these priorities: {tc_lists[traffic_type]}.")
-        apply_blocking_scheduler(duthost, egress_ports, queues_to_block)
 
         # On t0/dualtor the ingress port may be a VLAN member, in which case the congestion packet must be
         # addressed to the VLAN SVI MAC (the L3 termination MAC) to be routed to the egress queue rather
@@ -534,6 +562,8 @@ class WatermarkTestBase(ABC):
             "container_to_dscp": container_to_dscp,
             # Watermarks for queues are read on the egress ports; watermarks for PGs are read on the ingress port.
             "watermark_ports": container_ports,
+            "egress_ports": egress_ports,
+            "queues_to_block": queues_to_block,
             "dest_mac": get_dest_mac(duthost, tbinfo, minigraph_facts, ingress_port, router_mac),
         }
         logger.info(f"Test parameters: {test_params}")
