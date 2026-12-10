@@ -2,6 +2,7 @@
 
 import logging
 import shlex
+import time
 
 from contextlib import contextmanager
 
@@ -9,7 +10,8 @@ import pytest
 
 
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.helpers.sonic_db import STATE_DB, redis_hget, redis_hgetall, redis_hset
+from tests.common.helpers.sonic_db import CONFIG_DB, STATE_DB, redis_hget, redis_hgetall, redis_hset
+from tests.common.reboot import wait_for_startup
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,26 @@ BMC_INITIATED_REBOOT_CAUSES = (
     CAUSE_POWER_LOSS,
 )
 
+MAX_BMC_CLOCK_SKEW_SECONDS = 60
+
+
+def assert_bmc_clock_in_sync(duthost, max_skew_seconds=MAX_BMC_CLOCK_SKEW_SECONDS):
+    """Fail if the BMC and sonic-mgmt container clocks are too far apart."""
+    container_now = int(time.time())
+    bmc_now = int(duthost.shell("date -u +%s")["stdout"].strip())
+    skew = container_now - bmc_now
+
+    pytest_assert(
+        abs(skew) <= max_skew_seconds,
+        "BMC clock is {}s {} sonic-mgmt container ({} vs {}). "
+        "Synchronize the clocks before running BMC tests.".format(
+            abs(skew),
+            "behind" if skew > 0 else "ahead of",
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(container_now)),
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(bmc_now)),
+        ),
+    )
+
 
 # --- pmon daemon helpers ---------------------------------------------------
 
@@ -42,6 +64,79 @@ def pause_pmon_daemon(duthost, daemon_name):
     finally:
         logger.info("Restarting pmon daemon '%s'", daemon_name)
         duthost.start_pmon_daemon(daemon_name)
+
+
+# Handlers preflight without cycling and return the full-system cycle command.
+PSU_POWER_CYCLE_HANDLERS = {}
+
+
+def register_psu_power_cycle(hwsku):
+    """Register one approved full-system cycle handler for an exact HwSKU."""
+    def register(handler):
+        if hwsku in PSU_POWER_CYCLE_HANDLERS:
+            raise ValueError(f"Duplicate PSU power-cycle handler for {hwsku}")
+        PSU_POWER_CYCLE_HANDLERS[hwsku] = handler
+        return handler
+    return register
+
+
+@register_psu_power_cycle('Arista-7060XE7-64PRS')
+def prepare_psu_power_cycle(bmc):
+    """Preflight the approved full-system API and return its command without cycling."""
+    probe = (
+        'from sonic_platform.chassis import Chassis; '
+        'host = next(module for module in Chassis().get_all_modules() '
+        'if module.get_name() == "SWITCH-HOST"); '
+        'assert callable(getattr(host, "do_system_power_cycle", None)), '
+        '"Platform does not support system power cycle; configure a PDU"; '
+    )
+    bmc.shell("sudo -n python3 -c {}".format(shlex.quote(probe)))
+    return "sudo -n python3 -u -c {}".format(
+        shlex.quote(probe + 'assert host.do_system_power_cycle() is True'))
+
+
+def power_cycle_via_psu(bmc, localhost, startup_timeout, *, bmc_ssh_port, switch_host_ssh_port):
+    """Cycle and verify both devices, or log and return when no approved handler exists."""
+    hwsku = bmc.facts.get('hwsku')
+    handler = PSU_POWER_CYCLE_HANDLERS.get(hwsku)
+    if handler is None:
+        logger.warning("No approved PSU power-cycle handler for %s; no power cycle requested", hwsku)
+        return
+    switch_host = bmc.get_bmc_host()
+    command = handler(bmc)
+    boot_id = get_host_boot_id(bmc)
+    pytest_assert(boot_id, "Could not read boot ID from {}".format(bmc.hostname))
+    switch_boot_id = get_host_boot_id(switch_host)
+    pytest_assert(switch_boot_id, "Could not read boot ID from {}".format(switch_host.hostname))
+    logger.warning("System power cycling %s via BMC API; both BMC and switch host will restart",
+                   bmc.hostname)
+
+    def restarted(device, original_boot_id):
+        try:
+            current = get_host_boot_id(device)
+            return bool(current) and current != original_boot_id
+        except Exception as error:
+            logger.info("Waiting for boot ID from %s: %s", device.hostname, error)
+            return False
+
+    try:
+        result = bmc.shell(command)
+    except Exception as error:
+        logger.info("BMC power-cycle command interrupted; restart verification is authoritative: %s", error)
+    else:
+        if result.get('failed', False) or result.get('rc', 0) != 0:
+            logger.error("BMC power-cycle command failed: %s", result)
+    stopped = localhost.wait_for(
+        host=bmc.mgmt_ip, port=bmc_ssh_port, state='stopped',
+        delay=0, timeout=180, module_ignore_errors=True)
+    pytest_assert(not stopped.get('failed', False) and 'Timeout' not in stopped.get('msg', ''),
+                  f"BMC did not shut down after PSU system cycle: {stopped}")
+    wait_for_startup(bmc, localhost, delay=10, timeout=startup_timeout, port=bmc_ssh_port)
+    pytest_assert(wait_until(120, 5, 0, lambda: restarted(bmc, boot_id)),
+                  "BMC {} boot ID did not change after system power cycle".format(bmc.hostname))
+    wait_for_startup(switch_host, localhost, delay=10, timeout=startup_timeout, port=switch_host_ssh_port)
+    pytest_assert(wait_until(120, 5, 0, lambda: restarted(switch_host, switch_boot_id)),
+                  "Switch host {} boot ID did not change after system power cycle".format(switch_host.hostname))
 
 
 def get_switch_host_or_skip_test(duthost):
@@ -203,14 +298,20 @@ def bmc_log_zgrep(duthost, pattern, tail=20, files='/var/log/syslog*'):
     LogAnalyzer.analyze() instead so the scan is bounded by markers.
 
     Returns the matching lines (tail-N) as a string; empty if no match.
+
+    Ansible logs every shell/command module invocation to syslog, echoing the
+    full command line (including this search pattern) in a line tagged with
+    ``ansible-ansible.legacy.command`` / ``ansible-ansible.legacy.shell``.
+    Those lines are filtered out before ``tail`` so the scan cannot self-match
+    its own command-invocation syslog entry.
     """
     r = duthost.shell(
-        f"zgrep -hI -E '{pattern}' {files} 2>/dev/null | tail -{tail}",
+        f"zgrep -hI -E '{pattern}' {files} 2>/dev/null "
+        f"| grep -vE 'ansible-ansible\\.legacy\\.(command|shell)' "
+        f"| tail -{tail}",
         module_ignore_errors=True,
     )
-    if r.get('rc') == 0:
-        return (r.get('stdout', '') or '').strip()
-    return ''
+    return (r.get('stdout', '') or '').strip()
 
 
 # --- Leak-sensor injection helpers ----------------------------------------
@@ -253,9 +354,86 @@ def get_system_leak_status(duthost):
     return redis_hget(duthost, STATE_DB, 'SYSTEM_LEAK_STATUS|system', 'device_leak_status')
 
 
+def is_real_leak_present(duthost):
+    """True if SYSTEM_LEAK_STATUS|system reports an active leak that is not a test leak.
+
+    A leak left by an earlier injection (test_leak=Enabled) does not count. When the
+    test_leak field is absent, an active status is treated as a real leak."""
+    status = get_system_leak_status(duthost)
+    if status not in ('MINOR', 'MAJOR', 'CRITICAL'):
+        return False
+    return redis_hget(duthost, STATE_DB, 'SYSTEM_LEAK_STATUS|system', 'test_leak') != 'Enabled'
+
+
 def set_system_leak_status(duthost, status):
     """HSET SYSTEM_LEAK_STATUS|system device_leak_status."""
     redis_hset(duthost, STATE_DB, 'SYSTEM_LEAK_STATUS|system', device_leak_status=status)
+
+
+def get_platform_major_leak_num_min_sensors(duthost, default=0):
+    """Return the platform-defined MIN-N from LiquidCoolingBase.get_major_leak_num_min_sensors().
+
+    This is the system-wide default used by thermalctld when there is no user override.
+    A value of 0 means the count-based MAJOR rule is off (the MAX-T escalation rule is
+    independent of MIN-N). Returns `default` if the API is unavailable on this platform.
+    """
+    out = duthost.shell(
+        "python3 -c 'from sonic_platform.chassis import Chassis; "
+        "print(Chassis().get_liquid_cooling().get_major_leak_num_min_sensors())'",
+        module_ignore_errors=True)
+    try:
+        return int((out.get('stdout') or '').strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def is_major_leak_supported(duthost):
+    """True if the image supports MAJOR system leak (read-only probe of the major-leak-threshold CLI)."""
+    out = duthost.shell("config liquid-cool major-leak-threshold --help 2>&1", module_ignore_errors=True)
+    return out['rc'] == 0
+
+
+def power_down_action_configured(duthost, action_field):
+    """True if the effective policy action in `action_field` (for example system_major_leak_action)
+    is a power-down action (power_off or graceful_shutdown), so an injected event would really
+    shut the Switch-Host down. Read-only; LEAK_CONTROL_POLICY is not modified. Unset means the
+    syslog_only default."""
+    action = redis_hget(duthost, CONFIG_DB, 'LEAK_CONTROL_POLICY|policy', action_field)
+    return action in ('power_off', 'graceful_shutdown')
+
+
+def action_is_syslog_only(duthost, action_field):
+    """True if the effective policy action in `action_field` is syslog_only (unset means the
+    syslog_only default). Read-only; LEAK_CONTROL_POLICY is not modified."""
+    action = redis_hget(duthost, CONFIG_DB, 'LEAK_CONTROL_POLICY|policy', action_field)
+    return action in ('', None, 'syslog_only')
+
+
+def get_major_leak_min_sensors(duthost, default=None):
+    """Return the effective MIN-N: the number of concurrent Minor leaks at or above
+    which thermalctld classifies the system as MAJOR_SYSTEM_LEAK.
+
+    Resolution order (mirrors thermalctld):
+      1. User override LEAK_CONTROL_POLICY|policy system_major_leak_num_min_sensors in CONFIG_DB (>= 2)
+      2. Platform API LiquidCoolingBase.get_major_leak_num_min_sensors()
+      3. `default` (None) if neither is available; a missing value is not a configured threshold
+
+    A value of 0 means the count-based MAJOR rule is off; the MAX-T escalation rule is
+    independent of MIN-N.
+    """
+    # LEAK_CONTROL_POLICY is a single-row table; the CLI writes key "policy".
+    # redis_hget returns '' for a missing field, which int() rejects below.
+    val = redis_hget(duthost, CONFIG_DB, 'LEAK_CONTROL_POLICY|policy',
+                     'system_major_leak_num_min_sensors')
+    try:
+        override = int(val)
+    except (TypeError, ValueError):
+        override = None
+    # thermalctld ignores an override below 2 and falls back to the platform value.
+    if override is not None and override >= 2:
+        return override
+    platform_val = get_platform_major_leak_num_min_sensors(duthost, default=None)
+    return platform_val if platform_val is not None else default
 
 
 # --- Switch-Host power-cycle verification ---------------------------------
@@ -263,6 +441,14 @@ def set_system_leak_status(duthost, status):
 def get_host_uptime(host):
     """Return `uptime -s` (boot timestamp) of the paired Switch-Host; '' on failure."""
     return host.shell("uptime -s", module_ignore_errors=True).get('stdout', '').strip()
+
+
+def get_host_boot_id(host):
+    """Return the kernel boot ID; and '' on failure."""
+    return host.shell(
+        "cat /proc/sys/kernel/random/boot_id",
+        module_ignore_errors=True
+    ).get('stdout', '').strip()
 
 
 def wait_host_off(duthost, host, timeout=180, interval=10, delay=30):

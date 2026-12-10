@@ -189,17 +189,44 @@ def get_pg_dropped_packets(duthost, phys_intf, prio, asic_value=None):
 
 def get_addrs_in_subnet(subnet, number_of_ip, exclude_ips=None):
     """
-    Efficiently yield N IPs from a subnet, skipping excluded IPs.
-    Handles large IPv6 subnets quickly.
+    Return up to ``number_of_ip`` host IP strings from ``subnet``, skipping
+    any address in ``exclude_ips``.
+
+    Excluded addresses are parsed with :func:`ipaddress.ip_address`, so IPv6
+    matches are case-insensitive and independent of textual compression
+    (e.g. ``2001:DB8::1`` matches the same host as ``2001:db8::1``).
+
+    Usable hosts follow :meth:`ipaddress.IPv4Network.hosts` /
+    :meth:`ipaddress.IPv6Network.hosts` (including RFC 3021 IPv4 /31).
+
+    Only the first ``number_of_ip`` non-excluded hosts are returned; the list
+    may be shorter if the subnet or exclusions leave fewer candidates.
+
+    Args:
+        subnet: IPv4 or IPv6 network CIDR string.
+        number_of_ip: Maximum number of addresses to return.
+        exclude_ips: Optional iterable of addresses to omit (strings or types
+            accepted by :func:`ipaddress.ip_address`).
+
+    Returns:
+        list of IP strings in the form produced by ``str()`` on the
+        corresponding address object (IPv6 lowercase compressed).
     """
     net = ipaddress.ip_network(subnet, strict=False)
-    exclude_set = set(exclude_ips) if exclude_ips else set()
-    results = []
+    exclude_set = set()
+    if exclude_ips:
+        for raw in exclude_ips:
+            if raw is None:
+                continue
+            token = raw.strip() if isinstance(raw, str) else raw
+            try:
+                exclude_set.add(ipaddress.ip_address(token))
+            except ValueError:
+                continue
 
-    # Calculate the first usable host (for IPv4, skip network & broadcast)
-    hosts = net.hosts() if net.version == 4 else net.hosts()
-    for addr in hosts:
-        if str(addr) not in exclude_set:
+    results = []
+    for addr in net.hosts():
+        if addr not in exclude_set:
             results.append(str(addr))
             if len(results) == number_of_ip:
                 break
@@ -1550,8 +1577,10 @@ def get_queue_scheduler_weight_dict(host_ans, asic_value=None, port=None,
 
     Args:
         host_ans: Ansible host instance of the device.
-        asic_value: asic namespace; pass ``None`` (default) or the string
-            ``"None"`` for single-asic devices.
+            Supports both interface-keyed QUEUE facts and VOQ system-port
+            facts keyed by hostname and ``ASIC|interface|queue``.
+        asic_value: ASIC namespace. With ``None`` (default) or ``"None"``,
+            VOQ entries must identify an unambiguous ASIC for the interface.
         port (str, optional): interface name to read ``QUEUE`` for. Defaults
             to the first interface present in ``QUEUE``.
         qos_map_profile (str, optional): name of the profile inside
@@ -1599,6 +1628,32 @@ def get_queue_scheduler_weight_dict(host_ans, asic_value=None, port=None,
 
     if not queue_cfg_all:
         return result
+
+    if host_ans.hostname in queue_cfg_all:
+        system_port_queues = queue_cfg_all[host_ans.hostname]
+        asic_name = asic_value if asic_value not in (None, "None") else None
+        queue_cfg_all = {}
+        interface_asics = {}
+        for key, value in system_port_queues.items():
+            fields = key.split("|")
+            if len(fields) != 3 or not all(fields):
+                raise ValueError("Invalid QUEUE key {!r} for host {}; expected ASIC|interface|queue".
+                                 format(key, host_ans.hostname))
+            queue_asic, interface, queue = fields
+            if asic_name is not None and queue_asic.lower() != asic_name.lower():
+                continue
+            if port is not None and interface != port:
+                continue
+            previous_asic = interface_asics.setdefault(interface, queue_asic.lower())
+            if previous_asic != queue_asic.lower():
+                raise ValueError("Ambiguous QUEUE entries for port {}; specify an ASIC namespace".format(interface))
+            interface_queues = queue_cfg_all.setdefault(interface, {})
+            if queue in interface_queues:
+                raise ValueError("Ambiguous QUEUE entries for port {}; specify an ASIC namespace".format(interface))
+            interface_queues[queue] = value
+        if not queue_cfg_all:
+            raise KeyError("No QUEUE entries found for host {} ASIC {} port {}".
+                           format(host_ans.hostname, asic_name, port))
 
     if port is None:
         port = next(iter(queue_cfg_all))

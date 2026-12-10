@@ -237,6 +237,13 @@ def setup_vlan(duthosts, rand_one_dut_hostname, vlan_intfs_list):
             dhcp_relay_info_before_test == dhcp_relay_info_after_test,
             "dhcp relay info should be the same after rollback"
         )
+
+        try:
+            # Rollback restarts relay asynchronously; wait before removing its VLANs.
+            wait_dhcp_relay_ready(duthost, ['isc'])
+        finally:
+            logger.info("Rolled back to original checkpoint")
+            rollback_or_reload(duthost)
     finally:
         delete_checkpoint(duthost, SETUP_ENV_CP)
 

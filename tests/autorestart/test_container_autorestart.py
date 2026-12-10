@@ -531,7 +531,11 @@ def postcheck_critical_processes_status(duthost, feature_autorestart_states, up_
         check_all_critical_processes_status, duthost
     )
 
+    disabled_containers = get_disabled_container_list(duthost)
+
     for feature_name in list(feature_autorestart_states.keys()):
+        if feature_name in disabled_containers:
+            continue
         if feature_name in duthost.DEFAULT_ASIC_SERVICES:
             for asic in duthost.asics:
                 service_name = asic.get_service_name(feature_name)
@@ -547,7 +551,8 @@ def postcheck_critical_processes_status(duthost, feature_autorestart_states, up_
     post_check_threshold = POST_CHECK_THRESHOLD_SECS
     if duthost.get_facts().get("modular_chassis"):
         post_check_threshold = POST_CHECK_THRESHOLD_SECS_T2
-    if duthost.sonichost.facts['platform'] == 'x86_64-nokia_ixr7220_h6_128-r0':
+    platform = duthost.sonichost.facts['platform']
+    if platform == 'x86_64-nokia_ixr7220_h6_128-r0' or platform.startswith('x86_64-nexthop_4210'):
         post_check_threshold = POST_CHECK_THRESHOLD_SECS_TH6_128
 
     critical_proceses = wait_until(
@@ -586,6 +591,11 @@ def is_process_running(duthost, container_name, program_name):
 
 
 def run_test_on_single_container(duthost, container_name, service_name, tbinfo):
+    # Reset systemd's restart counter for all services so that cascade restarts
+    # from previous test cases don't cause start-limit-hit
+    # when testing dependent services like teamd.
+    duthost.shell("sudo systemctl reset-failed", module_ignore_errors=True)
+
     feature_autorestart_states = duthost.get_container_autorestart_states()
     disabled_containers = get_disabled_container_list(duthost)
 
@@ -685,7 +695,7 @@ def run_test_on_single_container(duthost, container_name, service_name, tbinfo):
         reload_and_restore_autorestart(duthost)
 
         if (duthost.get_facts().get("modular_chassis") and
-                duthost.facts["asic_type"] == "cisco-8000" and
+                duthost.facts["asic_type"] in ("cisco", "cisco-8000") and
                 "teamd" in container_name and
                 not bgp_check):
             # When teamd container is auto-restarted on Cisco 8800 T2 chassis, BGP sessions may fail to establish
