@@ -690,6 +690,7 @@ t1-lag-vpp:
   - decap/test_decap.py
   - dns/static_dns/test_static_dns.py
   - dns/test_dns_resolv_conf.py
+  - drop_packets/test_configurable_drop_counter_monitor.py
   - drop_packets/test_drop_counters.py
   # ecmp: only test_ecmp_balance.py can run on sonic-vpp today. The others are
   # listed so they are reported as expected skips instead of silently not running:
@@ -711,6 +712,7 @@ t1-lag-vpp:
   - test_interfaces.py
   - hash/test_generic_hash.py
   - http/test_http_copy.py
+  - ip/link_local/test_link_local_ip.py
   - ip/test_ip_packet.py
   - ip/test_mgmt_ipv6_only.py
   - ipfwd/test_dir_bcast.py
@@ -801,6 +803,7 @@ t0-vpp:
   - clock/test_clock.py
   - container_checker/test_container_checker.py
   - container_hardening/test_container_hardening.py
+  - copp/test_copp.py
   - crm/test_crm.py
   - crm/test_crm_available.py
   - database/test_db_config.py
@@ -811,6 +814,8 @@ t0-vpp:
   - dhcp_relay/test_dhcp_relay_stress.py
   - disk/test_disk_exhaustion.py
   - dns/test_dns_resolv_conf.py
+  - drop_packets/test_configurable_drop_counter_monitor.py
+  - drop_packets/test_configurable_drop_counters.py
   - drop_packets/test_drop_counters.py
   - ecmp/inner_hashing/test_inner_hashing.py
   - ecmp/inner_hashing/test_inner_hashing_lag.py
@@ -853,9 +858,11 @@ t0-vpp:
   - http/test_http_copy.py
   - iface_loopback_action/test_iface_loopback_action.py
   - iface_namingmode/test_iface_namingmode.py
+  - ip/link_local/test_link_local_ip.py
   - ip/test_ip_packet.py
   - ip/test_mgmt_ipv6_only.py
   - ipfwd/test_dip_sip.py
+  - ipfwd/test_dir_bcast.py
   - l2/test_l2_configure.py
   - lldp/test_lldp.py
   - lldp/test_lldp_syncd.py
@@ -880,6 +887,7 @@ t0-vpp:
   - route/test_route_perf.py
   - route/test_static_route.py
   - sflow/test_sflow.py
+  - sflow/test_sflow_drop_monitor_limit.py
   - span/test_port_mirroring.py
   - ssh/test_ssh_stress.py
   - srv6/test_srv6_dataplane.py
@@ -1063,9 +1071,12 @@ onboarding_t1_multi_asic:
 dualtor-aa-vpp:
   - arp/test_arp_dualtor.py
   - arp/test_arp_extended.py
+  - dualtor/test_bgp_block_loopback1.py
   - dualtor/test_ipinip.py
   - dualtor/test_mux_port_iptables_entries.py
   - dualtor/test_switchover_failure.py
+  - dualtor/test_tor_ecn.py
+  - dualtor/test_tunnel_term_drop.py
   - dualtor_io/test_grpc_server_failure.py
   - dualtor_io/test_heartbeat_failure.py
   - dualtor_io/test_link_drop.py
@@ -1087,12 +1098,22 @@ dualtor-aa-vpp:
 
 dualtor-vpp:
   - arp/test_arp_dualtor.py
+  - dualtor/test_bgp_block_loopback1.py
+  - dualtor/test_ipinip.py
+  - dualtor/test_mux_port_iptables_entries.py
+  - dualtor/test_orchagent_slb.py
+  - dualtor/test_standalone_tunnel_route.py
+  - dualtor/test_switchover_failure.py
   - dualtor/test_switchover_faulty_ycable.py
+  - dualtor/test_tor_ecn.py
+  - dualtor/test_tunnel_memory_leak.py
+  - dualtor/test_tunnel_term_drop.py
   - dualtor_io/test_heartbeat_failure.py
   - dualtor_io/test_link_drop.py
   - dualtor_io/test_normal_op.py
   - dualtor_io/test_tor_bgp_failure.py
   - dualtor_io/test_tor_failure.py
+  - dualtor_mgmt/test_dualtor_bgp_update_delay.py
   - dualtor_mgmt/test_dualtor_linkmgrd_restart_mux_port_status.py
   - dualtor_mgmt/test_dualtor_setup_mux_ports.py
   - dualtor_mgmt/test_ingress_drop.py
