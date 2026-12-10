@@ -115,6 +115,7 @@ def lab(setup_functions):
     setup_functions["_baseline_restored"] = Mock(return_value=True)
     options = {
         "--bgp-unnumbered-allow-disruptive-restore": True,
+        "--bgp-unnumbered-flap-after-conversion": False,
         "numprocesses": 0,
     }
     finalizers = []
@@ -134,6 +135,40 @@ def _convert(lab):
 
 def _dut_commands(lab):
     return [event[1] for event in lab.events if event[0] == "dut"]
+
+
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_conversion_flaps_by_default_after_creating_peer(lab, enabled):
+    if enabled is None:
+        del lab.options["--bgp-unnumbered-flap-after-conversion"]
+    else:
+        lab.options["--bgp-unnumbered-flap-after-conversion"] = enabled
+    flags = iter([["UP", "LOWER_UP"], [], ["UP", "LOWER_UP"]])
+    shell = lab.dut.shell.side_effect
+
+    def with_link_state(command, module_ignore_errors):
+        if command == "ip -j link show dev Ethernet0":
+            return {"rc": 0, "stdout": json.dumps([{"flags": next(flags)}])}
+        return shell(command, module_ignore_errors)
+
+    lab.dut.shell.side_effect = with_link_state
+    _convert(lab)
+
+    commands = _dut_commands(lab)
+    flap_commands = [cmd for cmd in commands if "interface shutdown" in cmd or "interface startup" in cmd]
+    if enabled is not False:
+        assert flap_commands == ["sudo config interface shutdown Ethernet0", "sudo config interface startup Ethernet0"]
+        created = next(i for i, cmd in enumerate(commands) if "CONFIG_DB HSET" in cmd)
+        assert created < commands.index(flap_commands[0])
+    else:
+        assert not flap_commands
+
+
+def test_flap_attempts_startup_when_down_check_fails(setup_functions):
+    dut = SimpleNamespace(shell=Mock(return_value={"rc": 0, "stdout": '[{"flags": ["UP", "LOWER_UP"]}]'}))
+    with pytest.raises(pytest.fail.Exception, match="did not go down"):
+        setup_functions["_flap_converted_interface"](dut, "Ethernet0")
+    dut.shell.assert_called_with("sudo config interface startup Ethernet0", module_ignore_errors=True)
 
 
 def test_role_trial_checks_each_link_before_next_mutation(lab):

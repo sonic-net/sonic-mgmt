@@ -294,7 +294,14 @@ restore and BGP restart in the shared health checks, not their diagnostics.
 When conversion is necessary, validate the original sessions, exact Loopback
 routes and bidirectional IPv4/IPv6 ping before mutation. Back up the DUT and
 only the EOS peers to be modified before applying the first change. Reuse the
-single-link conversion with two five-second waits and no interface flap.
+single-link conversion with two five-second waits. With
+`--bgp-unnumbered-configure`, the IPv6 neighbor-sync workaround is enabled by
+default. Use `--bgp-unnumbered-no-flap-after-conversion` to test without it.
+The workaround disrupts each converted SONiC port once, after creating the interface BGP
+neighbor and before the next verification stage. It waits for the port to go
+down, attempts startup even if the down check fails, and requires the port to
+come back up. It does not flap the EOS or already-unnumbered ports. Record a
+passing run that flapped a port as workaround-assisted, not a flap-free conversion.
 After each LT2 link change, verify FT2-to-UT2 in both directions before moving
 to the next link. Check expected next hops and, for confed, AS presentation and
 AS_PATH. Two-node verification requires the DUT's own Loopback0 host routes to

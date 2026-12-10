@@ -921,6 +921,20 @@ def pytest_addoption(parser):
         help="Convert the ordinary scenario's peer A link; restore by default unless keep-config is selected",
     )
     parser.addoption(
+        "--bgp-unnumbered-flap-after-conversion",
+        action="store_true",
+        dest="bgp_unnumbered_flap_after_conversion",
+        default=True,
+        help="Bounce only the converted SONiC ports before verification (default)",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-no-flap-after-conversion",
+        action="store_false",
+        dest="bgp_unnumbered_flap_after_conversion",
+        default=True,
+        help="Verify a conversion without the SONiC port flap workaround",
+    )
+    parser.addoption(
         "--bgp-unnumbered-allow-disruptive-restore",
         action="store_true",
         default=False,

@@ -379,6 +379,8 @@ def configure_numbered_link(request, duthost, nbrhosts, names, scenario="plain",
     state["modified"] = True
     for link in plan["links"]:
         _convert_link(duthost, link, plan["dut_asn"], group)
+        if request.config.getoption("--bgp-unnumbered-flap-after-conversion", default=True):
+            _flap_converted_interface(duthost, link["interface"])
         if role_run is not None:
             role_run["after_link"](link["peer"]["name"])
 
@@ -422,6 +424,27 @@ def configure_numbered_link(request, duthost, nbrhosts, names, scenario="plain",
             "retain running configuration and backups" if keep_config or no_rollback else
             "restore original running configuration",
         )
+
+
+def _flap_converted_interface(duthost, interface):
+    def link_flags():
+        result = _dut(duthost, ["ip", "-j", "link", "show", "dev", interface])
+        return set(json.loads(result["stdout"])[0]["flags"])
+
+    pytest_assert("UP" in link_flags(), "{} is already administratively down; not flapping".format(interface))
+    logger.warning("Applying IPv6 neighbor-sync workaround: shutdown/startup on %s", interface)
+    try:
+        _dut(duthost, ["sudo", "config", "interface", "shutdown", interface])
+        pytest_assert(
+            wait_until(TIMEOUT, INTERVAL, 0, lambda: not {"UP", "LOWER_UP"}.intersection(link_flags())),
+            "{} did not go down after shutdown".format(interface),
+        )
+    finally:
+        _dut(duthost, ["sudo", "config", "interface", "startup", interface])
+    pytest_assert(
+        wait_until(TIMEOUT, INTERVAL, 0, lambda: {"UP", "LOWER_UP"} <= link_flags()),
+        "{} did not come up after startup".format(interface),
+    )
 
 
 def _convert_link(duthost, link, dut_asn, group):
