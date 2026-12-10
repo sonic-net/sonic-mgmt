@@ -18,11 +18,14 @@ from collections import defaultdict
 
 import pytest
 import ptf.testutils as testutils
-from netaddr import IPNetwork, EUI
+import ipaddress
+from netaddr import EUI
 
 from . import configurable_drop_counters as cdc
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.constants import ARP_RESPONDER_DEFAULT_CONFIG
 from tests.common.utilities import wait_until
+from tests.common.utilities import is_ipv6_only_topology
 from tests.common.platform.device_utils import fanout_switch_port_lookup
 from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_rand_selected_tor_m    # noqa: F401
 from tests.common.fixtures.ptfhost_utils import copy_arp_responder_py       # noqa: F401
@@ -42,12 +45,14 @@ VLAN_HOSTS = 100
 VLAN_BASE_MAC_PATTERN = "72060001{:04}"
 
 MOCK_DEST_IP = "2.2.2.2"
+MOCK_DEST_IP_V6 = "2001:db8::2"
 LINK_LOCAL_IP = "169.254.0.1"
 
 
 # For dualtor
 @pytest.fixture(scope='module')
-def vlan_mac(duthost):
+def vlan_mac(duthosts, rand_one_dut_hostname):
+    duthost = duthosts[rand_one_dut_hostname]
     config_facts = duthost.config_facts(host=duthost.hostname, source='running')['ansible_facts']
     dut_vlan_mac = None
     for vlan in list(config_facts.get('VLAN', {}).values()):
@@ -74,7 +79,9 @@ def ignore_expected_loganalyzer_exception(duthosts, rand_one_dut_hostname, logan
             ".*ERR syncd[0-9]*#syncd.*SAI_API_DEBUG_COUNTER:_brcm_sai_debug_counter_value_get."
             "*No debug_counter at index.*found.*",
             ".*ERR syncd[0-9]*#syncd.*collectPortDebugCounters: Failed to get stats of port.*",
-            ".* ERR syncd#syncd: :- collectData: Failed to get stats of Port Debug Counter.*"
+            ".* ERR syncd#syncd: :- collectData: Failed to get stats of Port Debug Counter.*",
+            ".*ERR syncd[0-9]*#syncd.*removeCounter: Object type for removal not supported, " +
+            "SAI_OBJECT_TYPE_NULL.*"
 
         ]
         duthost = duthosts[rand_one_dut_hostname]
@@ -119,11 +126,20 @@ def apply_fdb_config(duthost, vlan_id, iface, mac_address, op, type):
     # Set FDB entry
     cmd = "docker exec -i swss swssconfig /fdb.json"
     duthost.command(cmd)
-    time.sleep(3)
 
     cmd = "docker exec -i swss rm -f /fdb.json"
     duthost.command(cmd)
-    time.sleep(5)
+
+    def _check_fdb_applied():
+        fdb_count = int(duthost.shell(
+            "show mac | grep -i {} | wc -l".format(mac_address.replace("-", ":")))["stdout"])
+        if op == "SET":
+            return fdb_count >= 1
+        else:
+            return fdb_count == 0
+
+    pytest_assert(wait_until(10, 1, 0, _check_fdb_applied),
+                  "FDB {} operation for {} was not applied".format(op, mac_address))
 
 
 def verifyFdbArp(duthost, dst_ip, dst_mac, dst_intf):
@@ -131,7 +147,10 @@ def verifyFdbArp(duthost, dst_ip, dst_mac, dst_intf):
     Check if the ARP and FDB entry is present
     """
     logging.info("Verify if the ARP and FDB entry is present for {}".format(dst_ip))
-    result = duthost.command("show arp {}".format(dst_ip))
+    if is_ipv4_address(dst_ip):
+        result = duthost.command("show arp {}".format(dst_ip))
+    else:
+        result = duthost.command("show ndp {}".format(dst_ip))
     pytest_assert("Total number of entries 1" in result['stdout'],
                   "ARP entry for {} missing in ASIC".format(dst_ip))
     result = duthost.shell("ip neigh show {}".format(dst_ip))
@@ -149,7 +168,7 @@ def verifyFdbArp(duthost, dst_ip, dst_mac, dst_intf):
 
 @pytest.mark.parametrize("drop_reason", ["L3_EGRESS_LINK_DOWN"])
 def test_neighbor_link_down(testbed_params, setup_counters, duthosts, rand_one_dut_hostname,
-                            setup_standby_ports_on_rand_unselected_tor,                             # noqa: F811
+                            setup_standby_ports_on_rand_unselected_tor_unconditionally,             # noqa: F811
                             toggle_all_simulator_ports_to_rand_selected_tor_m, mock_server,         # noqa: F811
                             send_dropped_traffic, drop_reason, generate_dropped_packet, tbinfo):
     """
@@ -170,7 +189,10 @@ def test_neighbor_link_down(testbed_params, setup_counters, duthosts, rand_one_d
                              if port != mock_server["server_dst_port"]])
     logging.info("Selected port %s to send traffic", rx_port)
 
-    src_ip = MOCK_DEST_IP
+    if is_ipv6_only_topology(tbinfo):
+        src_ip = MOCK_DEST_IP_V6
+    else:
+        src_ip = MOCK_DEST_IP
     pkt = generate_dropped_packet(rx_port, src_ip, mock_server["server_dst_addr"])
 
     try:
@@ -179,7 +201,13 @@ def test_neighbor_link_down(testbed_params, setup_counters, duthosts, rand_one_d
                          mock_server['server_dst_intf'], mock_server['server_dst_mac'],
                          "SET", "static")
         mock_server["fanout_neighbor"].shutdown(mock_server["fanout_intf"])
-        time.sleep(3)
+
+        def _check_link_down():
+            result = duthost.command("show interfaces status {}".format(mock_server['server_dst_intf']))
+            return "down" in result['stdout'].lower()
+
+        pytest_assert(wait_until(15, 1, 0, _check_link_down),
+                      "Interface {} did not go down".format(mock_server['server_dst_intf']))
         verifyFdbArp(duthost, mock_server['server_dst_addr'],
                      mock_server['server_dst_mac'], mock_server['server_dst_intf'])
         send_dropped_traffic(counter_type, pkt, rx_port)
@@ -354,12 +382,23 @@ def setup_counters(request, device_capabilities, duthosts, rand_one_dut_hostname
     counter_type = request.param
     supported_reasons = device_capabilities["reasons"][counter_type]
 
+    callspec = getattr(request.node, "callspec", None)
+    test_drop_reason = callspec.params.get("drop_reason") if callspec else None
+    if test_drop_reason and test_drop_reason not in supported_reasons:
+        pytest.skip("Drop reason {} not supported for {} on target DUT".format(test_drop_reason, counter_type))
+
     def _setup_counters(drop_reasons):
         if any(reason not in supported_reasons for reason in drop_reasons):
             pytest.skip("Drop reasons not supported on target DUT")
 
         cdc.create_drop_counter(duthost, "TEST", counter_type, drop_reasons)
-        time.sleep(1)
+
+        def _check_counter_exists():
+            result = duthost.command("show dropcounters configuration", module_ignore_errors=True)
+            return "TEST" in result.get('stdout', '')
+
+        pytest_assert(wait_until(10, 1, 0, _check_counter_exists),
+                      "Drop counter TEST was not created successfully")
 
         logging.info("Created counter TEST: type = %s, drop reasons = %s",
                      counter_type, drop_reasons)
@@ -369,7 +408,12 @@ def setup_counters(request, device_capabilities, duthosts, rand_one_dut_hostname
 
     try:
         cdc.delete_drop_counter(duthost, "TEST")
-        time.sleep(1)
+
+        def _check_counter_deleted():
+            result = duthost.command("show dropcounters configuration", module_ignore_errors=True)
+            return "TEST" not in result.get('stdout', '')
+
+        wait_until(10, 1, 0, _check_counter_deleted)
         logging.info("Deleted counter TEST")
     except Exception:
         logging.info("Drop counter does not exist, skipping delete step...")
@@ -387,11 +431,11 @@ def send_dropped_traffic(duthosts, rand_one_dut_hostname, ptfadapter, testbed_pa
     """
     duthost = duthosts[rand_one_dut_hostname]
 
-    def _runner(counter_type, pkt, rx_port):
+    def _runner(counter_type, pkt, rx_port, count=PACKET_COUNT):
         duthost.command("sonic-clear dropcounters")
 
         logging.info("Sending traffic from ptf on port %s", rx_port)
-        _send_packets(duthost, ptfadapter, pkt, rx_port)
+        send_packets(duthost, ptfadapter, pkt, rx_port, count)
 
         def _check_drops():
             dst_port = testbed_params["physical_port_map"][rx_port]
@@ -400,8 +444,8 @@ def send_dropped_traffic(duthosts, rand_one_dut_hostname, ptfadapter, testbed_pa
                                              "TEST",
                                              dst_port)
             logging.info("Received %s drops on port %s, expected %s",
-                         recv_count, dst_port, PACKET_COUNT)
-            return recv_count == PACKET_COUNT
+                         recv_count, dst_port, count)
+            return recv_count == count
 
         pytest_assert(wait_until(10, 2, 0, _check_drops), "Expected {} drops".format(PACKET_COUNT))
 
@@ -409,8 +453,12 @@ def send_dropped_traffic(duthosts, rand_one_dut_hostname, ptfadapter, testbed_pa
 
 
 @pytest.fixture
-def arp_responder(ptfhost, testbed_params, tbinfo):
-    """Set up the ARP responder utility in the PTF container."""
+def arp_responder(ptfhost, testbed_params, tbinfo, setup_counters):
+    """Set up the ARP responder utility in the PTF container.
+
+    setup_counters is requested only to make it run first, so an unsupported drop
+    reason is skipped before the ARP responder is set up. Its value is not used.
+    """
     vlan_network = testbed_params["vlan_interface"]["subnet"]
     is_storage_backend = "backend" in tbinfo["topo"]["name"]
 
@@ -425,26 +473,38 @@ def arp_responder(ptfhost, testbed_params, tbinfo):
     else:
         arp_responder_conf = {"eth%s" % k: v for k, v in list(vlan_host_map.items())}
 
-    logging.info("Copying ARP responder topology to PTF")
-    with open("/tmp/from_t1.json", "w") as ar_config:
-        json.dump(arp_responder_conf, ar_config)
-    ptfhost.copy(src="/tmp/from_t1.json", dest="/tmp/from_t1.json")
+    ready_file = "/tmp/arp_responder_drop_counters.ready"
+    try:
+        logging.info("Copying ARP responder topology to PTF")
+        with open(ARP_RESPONDER_DEFAULT_CONFIG, "w") as ar_config:
+            json.dump(arp_responder_conf, ar_config)
+        ptfhost.copy(src=ARP_RESPONDER_DEFAULT_CONFIG, dest=ARP_RESPONDER_DEFAULT_CONFIG)
 
-    logging.info("Copying ARP responder to PTF container")
+        logging.info("Copying ARP responder to PTF container")
 
-    logging.info("Copying ARP responder config file")
-    ptfhost.host.options["variable_manager"].extra_vars.update({"arp_responder_args": "-e"})
-    ptfhost.template(src="templates/arp_responder.conf.j2",
-                     dest="/etc/supervisor/conf.d/arp_responder.conf")
+        logging.info("Copying ARP responder config file")
+        ptfhost.host.options["variable_manager"].extra_vars.update({
+            "arp_responder_args": "-e --ready-file {}".format(ready_file)
+        })
+        ptfhost.template(src="templates/arp_responder.conf.j2",
+                         dest="/etc/supervisor/conf.d/arp_responder.conf")
 
-    logging.info("Refreshing supervisor and starting ARP responder")
-    ptfhost.shell("supervisorctl reread && supervisorctl update")
-    ptfhost.shell("supervisorctl restart arp_responder")
+        logging.info("Refreshing supervisor and starting ARP responder")
+        ptfhost.shell("supervisorctl reread && supervisorctl update")
+        # Stop any previous instance before removing its readiness marker.
+        ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
+        ptfhost.file(path=ready_file, state="absent")
+        ptfhost.shell("supervisorctl start arp_responder")
+        ptfhost.wait_for(path=ready_file, state="present", timeout=60)
 
-    yield vlan_host_map
-
-    logging.info("Stopping ARP responder")
-    ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
+        yield vlan_host_map
+    finally:
+        logging.info("Stopping ARP responder")
+        ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
+        # Remove readiness and config files even if startup fails, so the next
+        # invocation cannot inherit a stale marker or our IP/MAC mapping.
+        for path in (ready_file, ARP_RESPONDER_DEFAULT_CONFIG):
+            ptfhost.file(path=path, state="absent")
 
 
 @pytest.fixture
@@ -474,7 +534,17 @@ def mock_server(fanouthosts, testbed_params, arp_responder, ptfadapter, duthosts
     # Issue a ping to populate ARP table on DUT
     duthost.command('ping %s -c 3' % server_dst_addr, module_ignore_errors=True)
 
-    time.sleep(5)
+    def _check_arp_populated():
+        if is_ipv4_address(server_dst_addr):
+            duthost.command("ping {} -c 1 -W 1".format(server_dst_addr), module_ignore_errors=True)
+            result = duthost.command("show arp {}".format(server_dst_addr), module_ignore_errors=True)
+        else:
+            duthost.command("ping6 {} -c 1 -W 1".format(server_dst_addr), module_ignore_errors=True)
+            result = duthost.command("show ndp {}".format(server_dst_addr), module_ignore_errors=True)
+        return server_dst_addr in result.get('stdout', '')
+
+    pytest_assert(wait_until(15, 1, 0, _check_arp_populated),
+                  "ARP/NDP entry for {} was not populated".format(server_dst_addr))
     fanout_neighbor, fanout_intf = fanout_switch_port_lookup(fanouthosts, duthost.hostname, server_dst_intf)
 
     return {"server_dst_port": server_dst_port,
@@ -486,7 +556,7 @@ def mock_server(fanouthosts, testbed_params, arp_responder, ptfadapter, duthosts
 
 
 @pytest.fixture
-def generate_dropped_packet(duthosts, rand_one_dut_hostname, testbed_params, vlan_mac):
+def generate_dropped_packet(duthosts, tbinfo, rand_one_dut_hostname, testbed_params, vlan_mac):
 
     def _get_simple_ip_packet(rx_port, src_ip, dst_ip):
         dst_mac = vlan_mac if rx_port in testbed_params["vlan_ports"] \
@@ -494,16 +564,26 @@ def generate_dropped_packet(duthosts, rand_one_dut_hostname, testbed_params, vla
         src_mac = "DE:AD:BE:EF:12:34"
         # send tagged packet for t0-backend whose vlan mode is tagged
         enable_vlan = rx_port in testbed_params["vlan_ports"] and testbed_params["vlan_interface"]["type"] == "tagged"
-        packet_params = dict(
-            eth_src=src_mac,
-            eth_dst=dst_mac,
-            ip_src=src_ip,
-            ip_dst=dst_ip
-        )
+        if is_ipv6_only_topology(tbinfo):
+            packet_params = dict(
+                eth_src=src_mac,
+                eth_dst=dst_mac,
+                ipv6_src=src_ip,
+                ipv6_dst=dst_ip
+            )
+            pkt_func = testutils.simple_ipv6ip_packet
+        else:
+            packet_params = dict(
+                eth_src=src_mac,
+                eth_dst=dst_mac,
+                ip_src=src_ip,
+                ip_dst=dst_ip
+            )
+            pkt_func = testutils.simple_ip_packet
         if enable_vlan:
             packet_params["dl_vlan_enable"] = enable_vlan
             packet_params["vlan_vid"] = int(testbed_params["vlan_interface"]["attachto"].lstrip("Vlan"))
-        pkt = testutils.simple_ip_packet(**packet_params)
+        pkt = pkt_func(**packet_params)
 
         logging.info("Generated simple IP packet (SMAC=%s, DMAC=%s, SIP=%s, DIP=%s)",
                      src_mac, dst_mac, src_ip, dst_ip)
@@ -522,25 +602,27 @@ def _generate_vlan_servers(vlan_network, vlan_ports):
     # - MACs are generated sequentially as offsets from VLAN_BASE_MAC_PATTERN
     # - IP addresses are randomly selected from the given VLAN network
     # - "Hosts" (IP/MAC pairs) are distributed evenly amongst the ports in the VLAN
-    addr_list = list(IPNetwork(vlan_network))
+    network = ipaddress.ip_network(vlan_network, strict=False)
+    # Limit range size to avoid len error in random.sample with large IPv6 networks in Python < 3.9
+    max_range = min(network.num_addresses - 1, VLAN_HOSTS * 1000)
+    offsets = random.sample(range(1, max_range + 1), VLAN_HOSTS)
+
     for counter, i in enumerate(range(2, VLAN_HOSTS + 2)):
         mac = VLAN_BASE_MAC_PATTERN.format(counter)
         port = vlan_ports[i % len(vlan_ports)]
-        addr = random.choice(addr_list)
-        # Ensure that we won't get a duplicate ip address
-        addr_list.remove(addr)
+        addr = network.network_address + offsets[counter]
 
         vlan_host_map[port][str(addr)] = mac
 
     return vlan_host_map
 
 
-def _send_packets(duthost, ptfadapter, pkt, ptf_tx_port_id,
-                  count=PACKET_COUNT):
+def send_packets(duthost, ptfadapter, pkt, ptf_tx_port_id,
+                 count):
     duthost.command("sonic-clear dropcounters")
 
     ptfadapter.dataplane.flush()
-    time.sleep(1)
 
     testutils.send(ptfadapter, ptf_tx_port_id, pkt, count=count)
+    # Allow time for the ASIC to process packets and update drop counters
     time.sleep(1)

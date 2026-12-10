@@ -1,33 +1,4 @@
-# Default values for trimming configuration
-TRIM_SIZE = 256
-TRIM_DSCP = 48
-TRIM_QUEUE = 6
-TRIM_SIZE_MAX = 4084
-
-VALID_TRIMMING_CONFIGS_SYM = [
-    (300, 32, 5),    # Valid values
-    (256, 0, 0),     # Min Boundary values
-    (4084, 63, 7)    # Max Boundary values
-]
-
-INVALID_TRIMMING_CONFIGS_SYM = [
-    (1.1, 32, 5),    # Invalid size value
-    (256, -1, 5),    # Invalid dscp value
-    (256, 63, -3.0)  # Invalid queue value
-]
-
-VALID_TRIMMING_CONFIGS_ASYM = [
-    (300, 'from-tc', 3, 5),     # Valid values
-    (256, 'from-tc', 0, 0),     # Min Boundary values
-    (4084, 'from-tc', 6, 14)    # Max Boundary values
-]
-
-INVALID_TRIMMING_CONFIGS_ASYM = [
-    (1.1, 'from-tc', 3, 5),     # Invalid size value
-    (256, 'test', 3, 5),        # Invalid dscp value
-    (256, 'from-tc', -3.0, 5),  # Invalid queue value
-    (300, 'from-tc', 3, 256)    # Invalid tc value
-]
+from tests.packet_trimming.packet_trimming_config import PacketTrimmingConfig
 
 # ACL configuration constants
 ACL_TABLE_TYPE_NAME = "TRIMMING_L3"
@@ -50,20 +21,29 @@ DEFAULT_TTL = 64
 JUMBO_PACKET_SIZE = 5000
 MIN_PACKET_SIZE = 100
 DUMMY_IP = "8.8.8.8"
+DUMMY_FILL_IP = "9.9.9.9"
 DUMMY_IPV6 = "8000::2"
+DUMMY_FILL_IPV6 = "9000::2"
 DUMMY_MAC = "00:11:22:33:44:55"
-PACKET_COUNT = 10
 BATCH_PACKET_COUNT = 10000
+SEND_MAX_RETRIES = 10
 ECN = 2   # ECN Capable Transport(0), ECT(0)
+PACKET_SIZE_MARGIN = 4
 
 # Buffer configuration constants
-TRIM_QUEUE_PROFILE = "egress_lossy_profile"
+# Dedicated buffer profile for the trim queue
+TRIM_QUEUE_PROFILE = "trim_queue_test_profile"
+TRIM_QUEUE_PROFILE_CONFIG = {
+    "pool": "egress_lossy_pool",
+    "dynamic_th": "-7",
+    "size": "0",
+}
 DYNAMIC_TH = "3"
+FALLBACK_BLOCK_QUEUE_RESERVED_BYTES = 1518
 TRIMMING_CAPABILITY = "SAI_ADAPTIVE_ROUTING_CIRCULATION_PORT=257"
 STATIC_THRESHOLD_MULTIPLIER = 1.5   # Multiplier to ensure the buffer can be fully exhausted
 
 # Asymmetric DSCP constants
-ASYM_TC = TRIM_QUEUE
 ASYM_PORT_1_DSCP = 10
 ASYM_PORT_2_DSCP = 20
 
@@ -74,6 +54,12 @@ MODE_TOGGLE_COUNT = 5     # number of times to toggle Symmetric and Asymmetric m
 NORMAL_PACKET_DSCP = 4    # DSCP value for normal packet
 
 BLOCK_DATA_PLANE_SCHEDULER_NAME = "SCHEDULER_BLOCK_DATA_PLANE"
+SCHEDULER_TYPE = "DWRR"
+SCHEDULER_WEIGHT = 15
+SCHEDULER_PIR = 1
+SCHEDULER_CIR = 1
+SCHEDULER_METER_TYPE = 'packets'
+
 DATA_PLANE_QUEUE_LIST = ["0", "1", "2", "3", "4", "5", "6"]
 DEFAULT_QUEUE_SCHEDULER_CONFIG = {
     "0": "scheduler.0",
@@ -87,7 +73,6 @@ DEFAULT_QUEUE_SCHEDULER_CONFIG = {
 
 PACKET_TYPE = ['ipv4_tcp', 'ipv4_udp', 'ipv6_tcp', 'ipv6_udp']
 SERVICE_PORT = "Ethernet512"
-COUNTERPOLL_INTERVAL = 2000
 
 # Constants for packet trimming with SRv6 tests
 SRV6_INNER_SRC_IP = '1.1.1.1'
@@ -112,7 +97,7 @@ SRV6_PACKETS = [
         'dst_ipv6': '2001:1000:0100:0200::',
         'exp_dst_ipv6': '2001:1000:0200::',
         'exp_inner_dscp_pipe': None,
-        'exp_outer_dscp_uniform': TRIM_DSCP << 2,
+        'exp_outer_dscp_uniform': PacketTrimmingConfig.DSCP << 2,
         'exp_srh_seg_left': None,
         'inner_pkt_ver': '4',
         'exp_process_result': 'forward',
@@ -130,7 +115,7 @@ SRV6_PACKETS = [
         'dst_ipv6': '2001:3000:0500::',
         'exp_dst_ipv6': '2001:3000:0500:0600::',
         'exp_inner_dscp_pipe': None,
-        'exp_outer_dscp_uniform': TRIM_DSCP << 2,
+        'exp_outer_dscp_uniform': PacketTrimmingConfig.DSCP << 2,
         'exp_srh_seg_left': 0,
         'inner_pkt_ver': '4',
         'exp_process_result': 'forward'
@@ -164,3 +149,58 @@ SRV6_MY_SID_LIST = [
     [SRV6_MY_LOCATOR_LIST[8][0], SRV6_MY_LOCATOR_LIST[8][1], SRV6_UN, 'default'],
     [SRV6_MY_LOCATOR_LIST[9][0], SRV6_MY_LOCATOR_LIST[9][1], SRV6_UN, 'default']
 ]
+
+# Static route prefix for SRv6 packets
+SRV6_ROUTE_PREFIX = '2001::/16'
+
+# Ingress ACL on the SRv6 egress interface to drop packets bounced back from the neighbor
+SRV6_LOOP_BREAK_ACL_TABLE_TYPE_NAME = "SRV6_LOOP_BREAK_TYPE"
+SRV6_LOOP_BREAK_ACL_TABLE_NAME = "SRV6_LOOP_BREAK"
+SRV6_LOOP_BREAK_ACL_RULE_NAME = "DROP_BOUNCED_SRV6"
+SRV6_LOOP_BREAK_ACL_RULE_PRIORITY = "999"
+
+# Drop counter
+# The polling interval should be no less than 2 seconds to avoid BGP routes large convergence time.
+TRIMMING_COUNTER_INTERVAL = 2000
+
+COUNTER_TYPE = [
+    ("switch", "SWITCH_STAT", TRIMMING_COUNTER_INTERVAL),
+    ("port", "PORT_STAT", TRIMMING_COUNTER_INTERVAL),
+    ("queue", "QUEUE_STAT", TRIMMING_COUNTER_INTERVAL),
+]
+
+# Platforms that support queue-level TrimSent / TrimDrop counters.
+QUEUE_LEVEL_TRIM_SENT_DROP_SUPPORTED_PLATFORMS = [
+    "nvidia_sn6",
+]
+
+# Constants for the trimming during warm reboot test
+WARM_REBOOT_SCRIPT_NAME = "trim_warm_reboot_traffic.py"
+WARM_REBOOT_SCRIPT_PATH = f"/tmp/{WARM_REBOOT_SCRIPT_NAME}"
+WARM_REBOOT_SENDER_LOG = "/tmp/trim_warm_reboot_sender.log"
+WARM_REBOOT_CAPTURE_LOG = "/tmp/trim_warm_reboot_capture.log"
+WARM_REBOOT_REPORT_FILE = "/tmp/trim_warm_reboot_report.json"
+WARM_REBOOT_PACKET_RATE = 10000  # Packets per second, high enough to make a short disruption countable
+WARM_REBOOT_PACKET_SIZE = 1000  # Payload size, big enough for the packets to always be trimmed
+WARM_REBOOT_CAPTURE_SNAP_LEN = 128  # Only the headers and the counter are needed, IPv6 needs a bit more room
+WARM_REBOOT_CAPTURE_BUFFER_SIZE = 65536  # Capture buffer size in KB, big enough to never drop a packet
+WARM_REBOOT_TRAFFIC_DURATION = 900  # Must cover the whole warm reboot, including the warmboot finalizer
+WARM_REBOOT_STEADY_STATE_WAIT = 10  # Time for the egress queue to fill up, so that all packets are trimmed
+WARM_REBOOT_CAPTURE_START_WAIT = 5  # Time for tcpdump to open its capture socket
+WARM_REBOOT_ANALYZER_WAIT = 15  # Time for the analyzer to drain the capture pipe and write the report
+# The trimming disruption during warm reboot shows up as a single contiguous burst of at least 63 lost
+# packets, so the threshold keeps a large margin below it while tolerating a few packets lost by the capture
+WARM_REBOOT_MAX_CONTIGUOUS_LOSS = 20
+# The disruption lasts about 6 ms, so at this rate it drops at least 30 packets, which stays above
+# WARM_REBOOT_MAX_CONTIGUOUS_LOSS. A slower stream would silently lose the ability to detect it, and an
+# idle stream reports no rate at all, so this guards the measurement against both.
+WARM_REBOOT_MIN_PACKET_RATE = 5000
+
+# Mirror session configuration
+MIRROR_SESSION_NAME = "test_mirror"
+MIRROR_SESSION_SRC_IP = "1.1.1.1"
+MIRROR_SESSION_DST_IP = "2.2.2.2"
+MIRROR_SESSION_DSCP = 8
+MIRROR_SESSION_TTL = 64
+MIRROR_SESSION_GRE = 0x8949
+MIRROR_SESSION_QUEUE = 0

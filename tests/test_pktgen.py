@@ -77,6 +77,9 @@ def test_pktgen(duthosts, enum_dut_hostname, enum_frontend_asic_index, tbinfo, l
     duthost = duthosts[enum_dut_hostname]
     router_mac = duthost.asic_instance(enum_frontend_asic_index).get_router_mac()
 
+    if loganalyzer:
+        loganalyzer[duthost.hostname].ignore_regex.extend(ignoreRegex)
+
     loganalyzer = LogAnalyzer(ansible_host=duthost, marker_prefix='pktgen')
     loganalyzer.load_common_config()
 
@@ -86,6 +89,11 @@ def test_pktgen(duthosts, enum_dut_hostname, enum_frontend_asic_index, tbinfo, l
 
     # Select a random port to run traffic
     port_list = get_port_list(duthost, tbinfo)
+
+    # Skip test if no data ports are available (e.g., on supervisor cards)
+    if not port_list:
+        pytest.skip("No data ports available for packet generation test")
+
     port = random.choice(port_list)
     asichost = duthost.get_port_asic_instance(port)
 

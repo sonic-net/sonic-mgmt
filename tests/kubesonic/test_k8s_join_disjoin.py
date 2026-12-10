@@ -5,6 +5,7 @@ import time
 from datetime import datetime
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import get_image_type
+from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
 
@@ -23,14 +24,23 @@ MINIKUBE_DOWNLOAD_TIMEOUT_SECOND = 360
 MINIKUBE_SETUP_CHECK_INTERVAL = 10
 KUBERNETES_VERSION = "v1.22.2"
 KUBELET_CONFIGMAP = "kubelet-config-1.22"
+KUBELET_DEFAULT_CONFIG = "/etc/default/kubelet"
+KUBELET_DEFAULT_CONFIG_BAK = f"{KUBELET_DEFAULT_CONFIG}.bak"
 DAEMONSET_NODE_LABEL = "deployDaemonset"
 DAEMONSET_POD_LABEL = "test-ds-pod"
 DAEMONSET_CONTAINER_NAME = "mock-ds-container"
+DAEMONSET_POD_TIMEOUT_SECOND = 120
+DAEMONSET_POD_CHECK_INTERVAL = 5
 VMHOST_PARAM_DEFAULT = None
 DUT_CERT_DIR = "/etc/sonic/credentials"
 DUT_CERT_BAK = f"{DUT_CERT_DIR}.bak"
 DUT_HOSTS_FILE = "/etc/hosts"
 DUT_PAUSE_IMAGE = "k8s.gcr.io/pause:3.5"
+BRIDGE_NF_SYSCTLS = (
+    "net.bridge.bridge-nf-call-arptables",
+    "net.bridge.bridge-nf-call-iptables",
+    "net.bridge.bridge-nf-call-ip6tables",
+)
 
 
 def check_dut_k8s_version_supported(duthost):
@@ -68,8 +78,42 @@ def remove_minikube(vmhost):
     logger.info("Minikube is removed")
 
 
+def get_bridge_nf_sysctls(vmhost):
+    """Snapshot effective pre-minikube bridge netfilter sysctl values.
+
+    If br_netfilter is not yet loaded, /proc/sys/net/bridge/bridge-nf-call-*
+    does not exist and bridged frames bypass netfilter (effective value "0").
+    """
+    values = {}
+    for key in BRIDGE_NF_SYSCTLS:
+        res = vmhost.shell(f"sysctl -n {key}", module_ignore_errors=True)
+        val = res.get("stdout", "").strip() if res.get("rc") == 0 else ""
+        values[key] = val if val in ("0", "1") else "0"
+    return values
+
+
+def restore_bridge_nf_sysctls(vmhost, bridge_nf_values):
+    """Restore bridge netfilter sysctls if minikube loaded or flipped br_netfilter.
+
+    Starting minikube can dynamically load br_netfilter, which initializes
+    net.bridge.bridge-nf-call-* to 1 even when /etc/sysctl.conf sets them to 0.
+    On VM hosts where Docker sets ip6tables FORWARD policy to DROP,
+    bridge-nf-call-ip6tables=1 drops bridged IPv6 BGP/NDP traffic across all
+    testbeds sharing the host.
+    """
+    updates = []
+    for key, val in bridge_nf_values.items():
+        res = vmhost.shell(f"sysctl -n {key}", module_ignore_errors=True)
+        if res.get("rc") == 0 and res.get("stdout", "").strip() != val:
+            updates.append(f"{key}={val}")
+    if updates:
+        logger.info(f"Restoring vmhost bridge netfilter sysctls: {' '.join(updates)}")
+        vmhost.shell(f"sysctl -w {' '.join(updates)}")
+
+
 def setup_k8s_master(vmhost, creds):
     logger.info("Start to setup k8s master on vmhost")
+    bridge_nf_before = get_bridge_nf_sysctls(vmhost)
     http_proxy = creds.get("proxy_env", {}).get("http_proxy", "")
     https_proxy = creds.get("proxy_env", {}).get("https_proxy", "")
     http_proxy_param = f"http_proxy={http_proxy}" if http_proxy else ""
@@ -86,7 +130,20 @@ def setup_k8s_master(vmhost, creds):
         --apiserver-ips={vmhost.mgmt_ip} \
         --force \
     '''
-    vmhost.shell(k8s_master_setup_cmd)
+    setup_failed = False
+    try:
+        vmhost.shell(k8s_master_setup_cmd)
+    except Exception:
+        setup_failed = True
+        raise
+    finally:
+        try:
+            restore_bridge_nf_sysctls(vmhost, bridge_nf_before)
+        except Exception:
+            if setup_failed:
+                logger.exception("Failed to restore vmhost bridge netfilter sysctls after minikube start error")
+            else:
+                raise
     logger.info("K8s master setup is done")
 
 
@@ -184,6 +241,38 @@ def remove_minikube_vip_dns(duthost, vmhost):
     logger.info("Minikube vip dns is removed")
 
 
+def remove_node_ip_param(duthost):
+    """Pin kubelet's node IP to the DUT's IPv4 management IP.
+
+    The kubelet default config ships '--node-ip=::' (auto-detect, prefer IPv6). The minikube control
+    plane created by this test is IPv4-only (see setup_k8s_master: --listen-address=0.0.0.0, IPv4
+    apiserver IPs/hosts and 'config kube server ip', MINIKUBE_DEFAULT_IP=192.168.49.2). When the DUT
+    eth0 has a usable global IPv6, kubelet registers an IPv6 InternalIP that the IPv4 master cannot
+    reach, so the join times out. To stay consistent with the IPv4-only master, force the node IP to
+    the DUT IPv4 management address for every SKU.
+
+    Creates a backup of the original file once (if not already present) so it can be restored.
+    """
+    logger.info("Forcing kubelet '--node-ip' to the DUT IPv4 management IP to match the IPv4-only minikube master")
+    duthost.shell(f"sudo cp {KUBELET_DEFAULT_CONFIG} {KUBELET_DEFAULT_CONFIG_BAK}", module_ignore_errors=True)
+    duthost.shell(f"sudo sed -i 's/--node-ip=::/--node-ip={duthost.mgmt_ip}/g' {KUBELET_DEFAULT_CONFIG}")
+    duthost.shell("sudo systemctl daemon-reload")
+    logger.info("Kubelet config '--node-ip' pinned to IPv4")
+
+
+def restore_node_ip_param(duthost):
+    """Restore kubelet config from backup if one was taken."""
+    logger.info("Restoring kubelet config to original state if backup exists")
+    restore_cmd = (
+        f"if [ -f {KUBELET_DEFAULT_CONFIG_BAK} ]; then "
+        f"sudo mv {KUBELET_DEFAULT_CONFIG_BAK} {KUBELET_DEFAULT_CONFIG}; "
+        f"fi"
+    )
+    duthost.shell(restore_cmd)
+    duthost.shell("sudo systemctl daemon-reload")
+    logger.info("Kubelet config node ip param restore completed")
+
+
 def deploy_test_daemonset(vmhost):
     logger.info("Start to deploy daemonset and check the status")
     daemonset_yaml = "/tmp/daemonset.yaml"
@@ -206,6 +295,7 @@ spec:
       hostNetwork: true
       containers:
       - image: {DUT_PAUSE_IMAGE}
+        imagePullPolicy: Never
         name: {DAEMONSET_CONTAINER_NAME}
     '''
 
@@ -330,7 +420,18 @@ def setup_and_teardown(duthost, vmhost, creds):
     # Prepare dns for minikube vip
     prepare_minikube_vip_dns(duthost, vmhost)
 
+    # Remove node-ip param if the sku is needed
+    remove_node_ip_param(duthost)
+
     yield
+
+    # Disable ctrmgrd k8s retry loop after a failed join. Without this,
+    # ctrmgrd retries indefinitely in the background and emits ERR log lines
+    # into subsequent tests' LogAnalyzer windows, causing false failures
+    # (e.g., test_snmp_queues sees match:2, expected:0 in teardown).
+    # This is idempotent: calling 'disable on' when already disjoined is a no-op.
+    duthost.shell("sudo config kube server disable on", module_ignore_errors=True)
+    time.sleep(5)
 
     # Clean up the k8s table in configdb
     clean_configdb_k8s_table(duthost)
@@ -340,6 +441,9 @@ def setup_and_teardown(duthost, vmhost, creds):
 
     # Restore certs for duthost join
     restore_cert(duthost)
+
+    # Restore node-ip param if the sku is needed
+    restore_node_ip_param(duthost)
 
     if asic_type == "vs":
 
@@ -359,12 +463,14 @@ def setup_and_teardown(duthost, vmhost, creds):
 
 def trigger_join_and_check(duthost, vmhost):
     logger.info("Start to join duthost to k8s cluster and check the status")
+    # Kubelet registers node names in lowercase per RFC-1123, regardless of the DUT's actual hostname case.
+    k8s_node_name = duthost.hostname.lower()
     duthost.shell(f"sudo config kube server ip {vmhost.mgmt_ip}")
     duthost.shell("sudo config kube server disable off")
     for _ in range(12):
         time.sleep(10)
-        nodes = vmhost.shell(f"{NO_PROXY} minikube kubectl -- get nodes {duthost.hostname}", module_ignore_errors=True)
-        if duthost.hostname in nodes["stdout"] and "NotReady" not in nodes["stdout"]:
+        nodes = vmhost.shell(f"{NO_PROXY} minikube kubectl -- get nodes {k8s_node_name}", module_ignore_errors=True)
+        if k8s_node_name in nodes["stdout"] and "NotReady" not in nodes["stdout"]:
             logger.info("Duthost is successfully joined to k8s cluster")
             return
     pytest_assert(False, "Failed to join duthost to k8s cluster")
@@ -372,36 +478,74 @@ def trigger_join_and_check(duthost, vmhost):
 
 def trigger_disjoin_and_check(duthost, vmhost):
     logger.info("Start to disjoin duthost from k8s cluster and check the status")
+    # Kubelet registers node names in lowercase per RFC-1123, regardless of the DUT's actual hostname case.
+    k8s_node_name = duthost.hostname.lower()
     duthost.shell("sudo config kube server disable on")
     time.sleep(20)
-    nodes = vmhost.shell(f"{NO_PROXY} minikube kubectl -- get nodes {duthost.hostname}", module_ignore_errors=True)
-    pytest_assert(duthost.hostname not in nodes["stdout"], "Failed to disjoin duthost from k8s cluster")
+    nodes = vmhost.shell(f"{NO_PROXY} minikube kubectl -- get nodes {k8s_node_name}", module_ignore_errors=True)
+    pytest_assert(k8s_node_name not in nodes["stdout"], "Failed to disjoin duthost from k8s cluster")
     pytest_assert("Error from server (NotFound)" in nodes["stderr"], "Failed to disjoin duthost from k8s cluster")
     logger.info(f"Successfully disjoined duthost {duthost.hostname} from k8s cluster")
 
 
+def _get_daemonset_pod_status(duthost, vmhost):
+    # Kubelet registers node names in lowercase per RFC-1123, regardless of the DUT's actual hostname case.
+    k8s_node_name = duthost.hostname.lower()
+    return vmhost.shell(
+        f"{NO_PROXY} minikube kubectl -- get pods -l group={DAEMONSET_POD_LABEL} "
+        f"--field-selector spec.nodeName={k8s_node_name}",
+        module_ignore_errors=True)
+
+
+def _is_daemonset_pod_running(duthost, vmhost):
+    status = _get_daemonset_pod_status(duthost, vmhost)
+    return "1/1" in status["stdout"] and "Running" in status["stdout"]
+
+
+def _is_daemonset_container_present(duthost):
+    result = duthost.shell(f"docker ps | grep {DAEMONSET_CONTAINER_NAME}", module_ignore_errors=True)
+    return result["stdout"].strip() != ""
+
+
+def _is_daemonset_pod_deleted(duthost, vmhost):
+    status = _get_daemonset_pod_status(duthost, vmhost)
+    return "No resources found" in status["stderr"]
+
+
+def _is_daemonset_container_absent(duthost):
+    result = duthost.shell(f"docker ps | grep {DAEMONSET_CONTAINER_NAME}", module_ignore_errors=True)
+    return result["stdout"].strip() == ""
+
+
 def deploy_daemonset_pod_and_check(duthost, vmhost):
     logger.info("Start to label node and check if the daemonset pod is deployed")
-    vmhost.shell(f"{NO_PROXY} minikube kubectl -- label node {duthost.hostname} {DAEMONSET_NODE_LABEL}=true")
-    time.sleep(15)
-    ds_pod_status = vmhost.shell(f"{NO_PROXY} minikube kubectl -- get pods -l group={DAEMONSET_POD_LABEL} \
-                                    --field-selector spec.nodeName={duthost.hostname}")
-    pytest_assert("1/1" in ds_pod_status["stdout"], "Failed to find daemonset pod from k8s")
-    pytest_assert("Running" in ds_pod_status["stdout"], "Failed to find daemonset pod from k8s")
-    container_status = duthost.shell(f"docker ps |grep {DAEMONSET_CONTAINER_NAME}", module_ignore_errors=True)
-    pytest_assert(container_status["stdout"] != "", "Failed to find daemonset pod from duthost")
+    # Kubelet registers node names in lowercase per RFC-1123, regardless of the DUT's actual hostname case.
+    k8s_node_name = duthost.hostname.lower()
+    vmhost.shell(f"{NO_PROXY} minikube kubectl -- label node {k8s_node_name} {DAEMONSET_NODE_LABEL}=true")
+    pytest_assert(
+        wait_until(DAEMONSET_POD_TIMEOUT_SECOND, DAEMONSET_POD_CHECK_INTERVAL, 0,
+                   _is_daemonset_pod_running, duthost, vmhost),
+        "Failed to find daemonset pod from k8s")
+    pytest_assert(
+        wait_until(DAEMONSET_POD_TIMEOUT_SECOND, DAEMONSET_POD_CHECK_INTERVAL, 0,
+                   _is_daemonset_container_present, duthost),
+        "Failed to find daemonset pod from duthost")
     logger.info("Successfully deployed daemonset pod")
 
 
 def delete_daemonset_pod_and_check(duthost, vmhost):
     logger.info("Start to unlabel node and check if the daemonset pod is deleted")
-    vmhost.shell(f"{NO_PROXY} minikube kubectl -- label node {duthost.hostname} {DAEMONSET_NODE_LABEL}-")
-    time.sleep(15)
-    ds_pod_status = vmhost.shell(f"{NO_PROXY} minikube kubectl -- get pods -l group={DAEMONSET_POD_LABEL} \
-                                    --field-selector spec.nodeName={duthost.hostname}")
-    pytest_assert("No resources found" in ds_pod_status["stderr"], "Failed to delete daemonset")
-    container_status = duthost.shell("docker ps |grep {DAEMONSET_CONTAINER_NAME}", module_ignore_errors=True)
-    pytest_assert(container_status["stdout"] == "", "Failed to delete daemonset pod")
+    # Kubelet registers node names in lowercase per RFC-1123, regardless of the DUT's actual hostname case.
+    k8s_node_name = duthost.hostname.lower()
+    vmhost.shell(f"{NO_PROXY} minikube kubectl -- label node {k8s_node_name} {DAEMONSET_NODE_LABEL}-")
+    pytest_assert(
+        wait_until(DAEMONSET_POD_TIMEOUT_SECOND, DAEMONSET_POD_CHECK_INTERVAL, 0,
+                   _is_daemonset_pod_deleted, duthost, vmhost),
+        "Failed to delete daemonset")
+    pytest_assert(
+        wait_until(DAEMONSET_POD_TIMEOUT_SECOND, DAEMONSET_POD_CHECK_INTERVAL, 0,
+                   _is_daemonset_container_absent, duthost),
+        "Failed to delete daemonset pod")
     logger.info("Successfully deleted daemonset pod")
 
 

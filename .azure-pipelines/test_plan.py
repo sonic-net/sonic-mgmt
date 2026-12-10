@@ -35,6 +35,8 @@ PR_TEST_SCRIPTS_FILE = "pr_test_scripts.yaml"
 SPECIFIC_PARAM_KEYWORD = "specific_param"
 MAX_POLL_RETRY_TIMES = 10
 MAX_GET_TOKEN_RETRY_TIMES = 3
+POLL_CONNECT_TIMEOUT_SECONDS = 10
+POLL_READ_TIMEOUT_SECONDS = 60
 TEST_PLAN_STATUS_UNSUCCESSFUL_FINISHED = ["FAILED", "CANCELLED"]
 TEST_PLAN_STEP_STATUS_UNFINISHED = ["EXECUTING", None]
 
@@ -269,6 +271,7 @@ class TestPlanManager(object):
         retry_cases_include = parse_list_from_str(kwargs.get("retry_cases_include", None))
         retry_cases_exclude = parse_list_from_str(kwargs.get("retry_cases_exclude", None))
         ptf_image_tag = kwargs.get("ptf_image_tag", None)
+        ptf_modified = kwargs.get("ptf_modified", False)
         build_reason = kwargs.get("build_reason", "PullRequest")
         lock_wait_timeout_seconds = kwargs.get("lock_wait_timeout_seconds", 0)
         # If not set lock tb timeout, set to 2 hours for pr test plans by default
@@ -298,11 +301,11 @@ class TestPlanManager(object):
         # Add topo and device type args for PR test
         if test_plan_type == "PR":
             # Add topo arg
-            if topology in ["t0", "t0-64-32"]:
+            if topology in ["t0", "t0-64-32", "t0-vpp"]:
                 common_extra_params = common_extra_params + " --topology=t0,any"
             elif topology in ["t1-lag", "t1-8-lag", "t1-vpp", "t1-lag-vpp"]:
                 common_extra_params = common_extra_params + " --topology=t1,any"
-            elif topology == "dualtor":
+            elif topology in ["dualtor", "dualtor-aa-vpp", "dualtor-vpp"]:
                 common_extra_params = common_extra_params + " --topology=t0,dualtor,any"
             elif topology == "dpu":
                 common_extra_params = common_extra_params + " --topology=dpu,any"
@@ -329,6 +332,9 @@ class TestPlanManager(object):
         kvm_image_branch = kwargs.get("kvm_image_branch", "")
         if BUILDIMAGE_REPO_FLAG in kwargs.get("source_repo"):
             kvm_image_build_id = build_id
+            kvm_image_branch = ""
+        # kvm_image_build_id and kvm_image_branch are mutually exclusive; build id takes precedence
+        if kvm_image_build_id:
             kvm_image_branch = ""
         affinity = json.loads(kwargs.get("affinity", "[]"))
         payload = {
@@ -363,8 +369,10 @@ class TestPlanManager(object):
                     "scripts_exclude": scripts_exclude
                 },
                 "ptf_image_tag": ptf_image_tag,
+                "ptf_modified": ptf_modified,
                 "image": {
                     "url": image_url,
+                    "dpu_url": kwargs.get("dpu_image_url", None),
                     "upgrade_image_param": kwargs.get("upgrade_image_param", None),
                     "release": "",
                     "kvm_image_build_id": kvm_image_build_id,
@@ -445,6 +453,31 @@ class TestPlanManager(object):
         print(f"Result of cancelling test plan at {tp_url}:")
         print(str(resp["data"]))
 
+    def cancel_pr(self, pr_id):
+        tp_url = f"{self.scheduler_url}/test_plan/pr/{pr_id}"
+        cancel_url = f"{tp_url}/cancel"
+
+        print(f"Cancelling old PR testplans at {cancel_url}")
+
+        payload = json.dumps({})
+        headers = {
+            "Authorization": f"Bearer {self.get_token()}",
+            "Content-Type": "application/json"
+        }
+
+        raw_resp = {}
+        try:
+            raw_resp = requests.post(cancel_url, headers=headers, data=payload, timeout=10)
+            resp = raw_resp.json()
+        except Exception as exception:
+            raise Exception(f"HTTP execute failure, url: {cancel_url}, raw_resp: {str(raw_resp)}, "
+                            f"exception: {str(exception)}")
+        if not resp["success"]:
+            raise Exception(f"Cancel test PR failed with error: {resp['errmsg']}")
+
+        print(f"Result of cancelling PR testplans at {tp_url}:")
+        print(str(resp["data"]))
+
     def poll(self, test_plan_id, interval=60, timeout=-1, expected_state="", expected_result=None):
         print(f"Polling progress and status of test plan at {self.frontend_url}/scheduler/testplan/{test_plan_id}")
         print(f"Polling interval: {interval} seconds")
@@ -459,9 +492,16 @@ class TestPlanManager(object):
         start_time = time.time()
         poll_retry_times = 0
         while timeout < 0 or (time.time() - start_time) < timeout:
+
             resp = None
             try:
-                resp = requests.get(poll_url, headers=headers, timeout=10).json()
+                raw_resp = requests.get(
+                    poll_url,
+                    headers=headers,
+                    timeout=(POLL_CONNECT_TIMEOUT_SECONDS, POLL_READ_TIMEOUT_SECONDS)
+                )
+                raw_resp.raise_for_status()
+                resp = raw_resp.json()
 
                 if not resp:
                     raise Exception("Poll test plan status failed with request error, no response!")
@@ -473,18 +513,22 @@ class TestPlanManager(object):
                 if not resp_data:
                     raise Exception("No valid data in response.")
 
+                poll_retry_times = 0
+
             except Exception as exception:
                 print(f"Failed to get valid response, url: {poll_url}, raw_resp: {resp}, exception: {str(exception)}")
 
-                # Refresh headers token to address token expiration issue
-                headers = {
-                    "Authorization": f"Bearer {self.get_token()}",
-                    "Content-Type": "application/json"
-                }
+                if isinstance(exception, requests.exceptions.HTTPError):
+                    error_response = exception.response
+                    if error_response is not None and error_response.status_code == requests.codes.unauthorized:
+                        headers = {
+                            "Authorization": f"Bearer {self.get_token()}",
+                            "Content-Type": "application/json"
+                        }
 
                 poll_retry_times = poll_retry_times + 1
                 if poll_retry_times >= MAX_POLL_RETRY_TIMES:
-                    raise Exception("Poll test plan status failed, exceeded the maximum number of retries.")
+                    raise Exception("Poll test plan status failed, exceeded the maximum number of consecutive retries.")
                 else:
                     time.sleep(interval)
                 continue
@@ -818,6 +862,17 @@ if __name__ == "__main__":
         help="PTF image tag"
     )
     parser_create.add_argument(
+        "--ptf-modified",
+        type=ast.literal_eval,
+        dest="ptf_modified",
+        nargs='?',
+        const=False,
+        default=False,
+        required=False,
+        choices=[True, False],
+        help="Whether to use locally modified PTF image"
+    )
+    parser_create.add_argument(
         "--image_url",
         type=str,
         dest="image_url",
@@ -826,6 +881,16 @@ if __name__ == "__main__":
         default=None,
         required=False,
         help="Image url"
+    )
+    parser_create.add_argument(
+        "--dpu_image_url",
+        type=str,
+        dest="dpu_image_url",
+        nargs='?',
+        const=None,
+        default=None,
+        required=False,
+        help="SONiC image url for DPU upgrade on SmartSwitch testbeds"
     )
     parser_create.add_argument(
         "--upgrade-image-param",
@@ -1025,6 +1090,7 @@ if __name__ == "__main__":
 
     parser_poll = subparsers.add_parser("poll", help="Poll test plan status.")
     parser_cancel = subparsers.add_parser("cancel", help="Cancel running test plan.")
+    parser_cancel_pr = subparsers.add_parser("cancel_pr", help="Cancel test plans for a PR.")
 
     for p in [parser_cancel, parser_poll]:
         p.add_argument(
@@ -1105,9 +1171,10 @@ if __name__ == "__main__":
             env["SONIC_AUTOMATION_UMI"]
         )
 
+        pr_id = os.environ.get("SYSTEM_PULLREQUEST_PULLREQUESTNUMBER") or os.environ.get(
+            "SYSTEM_PULLREQUEST_PULLREQUESTID")
+
         if args.action == "create":
-            pr_id = os.environ.get("SYSTEM_PULLREQUEST_PULLREQUESTNUMBER") or os.environ.get(
-                "SYSTEM_PULLREQUEST_PULLREQUESTID")
             build_repo_provider = os.environ.get("BUILD_REPOSITORY_PROVIDER")
             build_reason = args.build_reason if args.build_reason else os.environ.get("BUILD_REASON")
             build_id = os.environ.get("BUILD_BUILDID")
@@ -1174,7 +1241,9 @@ if __name__ == "__main__":
                     vm_type=args.vm_type,
                     testbed_name=args.testbed_name,
                     ptf_image_tag=args.ptf_image_tag,
+                    ptf_modified=args.ptf_modified,
                     image_url=args.image_url,
+                    dpu_image_url=args.dpu_image_url,
                     upgrade_image_param=args.upgrade_image_param,
                     hwsku=args.hwsku,
                     test_plan_type=args.test_plan_type,
@@ -1194,6 +1263,8 @@ if __name__ == "__main__":
             tp.poll(args.test_plan_id, args.interval, args.timeout, args.expected_state, args.expected_result)
         elif args.action == "cancel":
             tp.cancel(args.test_plan_id)
+        elif args.action == "cancel_pr":
+            tp.cancel_pr(pr_id=pr_id)
         sys.exit(0)
     except PollTimeoutException as e:
         print(f"Polling test plan failed with exception: {repr(e)}")

@@ -7,6 +7,7 @@ import logging
 import pytest
 import time
 import os
+import tempfile
 import traceback
 import six
 
@@ -16,6 +17,7 @@ from tests.common.reboot import reboot as rebootDut
 from tests.common.helpers.sad_path import SadOperation
 from tests.ptf_runner import ptf_runner
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.constants import ARP_RESPONDER_PER_SUFFIX_CONFIG_FMT
 from tests.common.utilities import InterruptableThread
 from tests.common.dualtor.data_plane_utils import get_peerhost
 from tests.common.dualtor.dual_tor_utils import show_muxcable_status
@@ -30,6 +32,7 @@ HOST_MAX_COUNT = 126
 TIME_BETWEEN_SUCCESSIVE_TEST_OPER = 420
 PTFRUNNER_QLEN = 1000
 REBOOT_CASE_TIMEOUT = 2100
+PHYSICAL_PORT = "physical_port"
 
 
 class AdvancedReboot:
@@ -41,7 +44,7 @@ class AdvancedReboot:
     Test cases can trigger test start utilizing runRebootTestcase API.
     """
 
-    def __init__(self, request, duthosts, duthost, ptfhost, localhost, tbinfo, creds, **kwargs):
+    def __init__(self, request, duthosts, duthost, ptfhost, localhost, vmhost, tbinfo, creds, **kwargs):
         """
         Class constructor.
         @param request: pytest request object
@@ -86,6 +89,7 @@ class AdvancedReboot:
         self.duthost = duthost
         self.ptfhost = ptfhost
         self.localhost = localhost
+        self.vmhost = vmhost
         self.tbinfo = tbinfo
         self.creds = creds
         self.moduleIgnoreErrors = kwargs["allow_fail"] if "allow_fail" in kwargs else False
@@ -102,6 +106,7 @@ class AdvancedReboot:
         self.lagMemberCnt = 0
         self.vlanMaxCnt = 0
         self.hostMaxCnt = HOST_MAX_COUNT
+        self.packet_capture_location = request.config.getoption("--packet_capture_location")
         if "dualtor" in self.getTestbedType():
             self.dual_tor_mode = True
             peer_duthost = get_peerhost(duthosts, duthost)
@@ -134,6 +139,11 @@ class AdvancedReboot:
         self.new_docker_image = self.request.config.getoption("--new_docker_image")
         self.neighborType = self.request.config.getoption("--neighbor_type")
         self.ceosNeighLacpMultiplier = self.request.config.getoption("--ceos_neighbor_lacp_multiplier")
+        self.csonicNeighLacpMultiplier = self.request.config.getoption("--csonic_neighbor_lacp_multiplier")
+        self.isCsonicNeighbor = self.neighborType == 'csonic'
+        self.csonicNeighPassword = self.creds.get('sonic_password', 'password')
+        if 'sonic' in self.neighborType:
+            self.neighborType = 'sonic'
 
         # Set default reboot limit if it is not given
         if self.rebootLimit is None:
@@ -188,9 +198,20 @@ class AdvancedReboot:
             attr['mgmt_addr'] for dev, attr in list(self.mgFacts['minigraph_devices'].items())
             if attr['hwsku'] == 'Arista-VM'
         ]
+        self.rebootData['packet_capture_location'] = self.packet_capture_location
+
+        if self.packet_capture_location == PHYSICAL_PORT:
+            self.rebootData['vmhost_mgmt_ip'] = self.vmhost.mgmt_ip
+            self.rebootData['vmhost_external_port'] = self.vmhost.external_port
+            self.rebootData['vmhost_username'] = \
+                self.duthost.host.options['variable_manager']._hostvars[self.vmhost.hostname]['vm_host_user']
+            self.rebootData['vmhost_password'] = \
+                self.duthost.host.options['variable_manager']._hostvars[self.vmhost.hostname]['vm_host_password']
 
         self.hostMaxLen = len(self.rebootData['arista_vms']) - 1
-        self.lagMemberCnt = len(list(self.mgFacts['minigraph_portchannels'].values())[0]['members'])
+        portchannels = self.mgFacts.get('minigraph_portchannels', {})
+        if portchannels:
+            self.lagMemberCnt = len(list(portchannels.values())[0]['members'])
         self.vlanMaxCnt = len(list(self.mgFacts['minigraph_vlans'].values())[0]['members']) - 1
 
         self.rebootData['dut_hostname'] = self.mgFacts['minigraph_mgmt_interface']['addr']
@@ -328,7 +349,7 @@ class AdvancedReboot:
         """
         arp_responder_args = '-e'
         if item is not None:
-            arp_responder_args += ' -c /tmp/from_t1_{0}.json'.format(item)
+            arp_responder_args += ' -c ' + ARP_RESPONDER_PER_SUFFIX_CONFIG_FMT % item
         self.ptfhost.host.options['variable_manager'].extra_vars.update({'arp_responder_args': arp_responder_args})
 
         logger.info('Copying arp responder config file to {0}'.format(self.ptfhost.hostname))
@@ -368,6 +389,8 @@ class AdvancedReboot:
 
         logger.info('Remove config_db.json so the new image will reload minigraph')
         self.duthost.shell('rm -f /host/old_config/config_db.json')
+        logger.info('Remove golden_config_db.json so the new image will reload minigraph')
+        self.duthost.shell('rm -f /host/old_config/golden_config_db.json')
         logger.info('Remove downloaded tempfile')
         self.duthost.shell('rm -f {}'.format(tempfile))
 
@@ -636,11 +659,23 @@ class AdvancedReboot:
                 self.ptfhost.shell("pkill -f 'ptftests advanced-reboot.ReloadTest'", module_ignore_errors=True)
                 # the thread might still be running, and to catch any exceptions after pkill allow 10s to join
                 thread.join(timeout=10)
+
+                # The duthost has upgraded at this point and the python interpreter may be different
+                # on this new image. Therefore, clear and refetch any cached facts (which contain the
+                # path to the old python interpreter) to avoid using stale facts that were collected
+                # before the reboot.
+                self.duthost.meta("clear_facts")
+
                 self.__verifyRebootOper(rebootOper)
                 if self.duthost.num_asics() == 1 and not check_bgp_router_id(self.duthost, self.mgFacts):
                     test_results[test_case_name].append("Failed to verify BGP router identifier is Loopback0 on %s" %
                                                         self.duthost.hostname)
             except Exception:
+                # The duthost may or may not have rebooted/upgraded at the time of exception, hence we may not
+                # have cleared the facts yet and still have a non-existant python interpreter in the cached facts.
+                # Therefore, clear the facts cached here as well to avoid any issues with running commands
+                # on the duthost after an exception is caught.
+                self.duthost.meta("clear_facts")
                 traceback_msg = traceback.format_exc()
                 err_msg = "Exception caught while running advanced-reboot test on ptf: \n{}".format(traceback_msg)
                 logger.error(err_msg)
@@ -723,6 +758,12 @@ class AdvancedReboot:
                 # the thread might still be running, and to catch any exceptions after pkill allow 10s to join
                 thread.join(timeout=10)
 
+                # The duthost has upgraded at this point and the python interpreter may be different
+                # on this new image. Therefore, clear and refetch any cached facts (which contain the
+                # path to the old python interpreter) to avoid using stale facts that were collected
+                # before the reboot.
+                self.duthost.meta("clear_facts")
+
                 self.__verifyRebootOper(rebootOper)
                 if self.duthost.num_asics() == 1 and not check_bgp_router_id(self.duthost, self.mgFacts):
                     test_results.append(
@@ -734,6 +775,11 @@ class AdvancedReboot:
                 if self.consistency_checker_provider:
                     self.check_asic_and_db_consistency()
             except Exception:
+                # The duthost may or may not have rebooted/upgraded at the time of exception, hence we may not
+                # have cleared the facts yet and still have a non-existant python interpreter in the cached facts.
+                # Therefore, clear the facts cached here as well to avoid any issues with running commands
+                # on the duthost after an exception is caught.
+                self.duthost.meta("clear_facts")
                 traceback_msg = traceback.format_exc()
                 err_msg = "Exception caught while running advanced-reboot test on ptf during upgrade {}: \n{}".format(
                     upgrade_path_str, traceback_msg)
@@ -870,6 +916,22 @@ class AdvancedReboot:
             logger.info('Running revert handler for reboot operation {}'.format(rebootOper))
             rebootOper.revert()
 
+    def __prepareCsonicCredentials(self):
+        fd, local_path = tempfile.mkstemp(prefix="csonic-neighbor-credentials-", suffix=".json")
+        remote_path = "/tmp/{}".format(os.path.basename(local_path))
+        try:
+            with os.fdopen(fd, 'w') as credential_file:
+                json.dump({
+                    "login": "admin",
+                    "password": self.csonicNeighPassword,
+                }, credential_file)
+            os.chmod(local_path, 0o600)
+            self.ptfhost.copy(src=local_path, dest=remote_path, mode='0600')
+        except Exception:
+            os.unlink(local_path)
+            raise
+        return local_path, remote_path
+
     def __runPtfRunner(self, rebootOper=None, ptf_collect_dir="./logs/ptf_collect/"):
         """
         Run single PTF advanced-reboot.ReloadTest
@@ -914,7 +976,18 @@ class AdvancedReboot:
             "neighbor_type": self.neighborType,
             "kvm_support": True,
             "ceos_neighbor_lacp_multiplier": self.ceosNeighLacpMultiplier,
+            "csonic_neighbor": self.isCsonicNeighbor,
+            "csonic_neighbor_lacp_multiplier": self.csonicNeighLacpMultiplier,
+            "packet_capture_location": self.rebootData['packet_capture_location']
         }
+
+        if self.packet_capture_location == PHYSICAL_PORT:
+            params.update({
+                "vmhost_username": self.rebootData['vmhost_username'],
+                "vmhost_password": self.rebootData['vmhost_password'],
+                "vmhost_mgmt_ip": self.rebootData['vmhost_mgmt_ip'],
+                "vmhost_external_port": self.rebootData['vmhost_external_port']
+            })
 
         if self.dual_tor_mode:
             params.update({
@@ -936,30 +1009,40 @@ class AdvancedReboot:
         else:
             params.update({'logfile_suffix': str(rebootOper)})
 
-        self.__updateAndRestartArpResponder(rebootOper)
+        local_credential_file = None
+        remote_credential_file = None
+        if self.isCsonicNeighbor:
+            local_credential_file, remote_credential_file = self.__prepareCsonicCredentials()
+            params["csonic_neighbor_credentials_file"] = remote_credential_file
 
-        if rebootOper is None and self.other_vendor_nos is True:
-            logger.info('Run advanced-reboot ReloadTest on the PTF host. TestCase: {}, sub-case: '
-                        'Reboot from other vendor nos'.format(self.request.node.name))
-        else:
-            logger.info('Run advanced-reboot ReloadTest on the PTF host. TestCase: {}, '
-                        'sub-case: {}'.format(self.request.node.name, str(rebootOper)))
-        result = ptf_runner(
-            self.ptfhost,
-            "ptftests",
-            "advanced-reboot.ReloadTest",
-            qlen=PTFRUNNER_QLEN,
-            platform_dir="ptftests",
-            platform="remote",
-            params=params,
-            log_file='/tmp/advanced-reboot.ReloadTest.log',
-            ptf_collect_dir=ptf_collect_dir,
-            module_ignore_errors=self.moduleIgnoreErrors,
-            timeout=REBOOT_CASE_TIMEOUT,
-            is_python3=True
-        )
+        try:
+            self.__updateAndRestartArpResponder(rebootOper)
 
-        return result
+            if rebootOper is None and self.other_vendor_nos is True:
+                logger.info('Run advanced-reboot ReloadTest on the PTF host. TestCase: {}, sub-case: '
+                            'Reboot from other vendor nos'.format(self.request.node.name))
+            else:
+                logger.info('Run advanced-reboot ReloadTest on the PTF host. TestCase: {}, '
+                            'sub-case: {}'.format(self.request.node.name, str(rebootOper)))
+            return ptf_runner(
+                self.ptfhost,
+                "ptftests",
+                "advanced-reboot.ReloadTest",
+                qlen=PTFRUNNER_QLEN,
+                platform_dir="ptftests",
+                platform="remote",
+                params=params,
+                log_file='/tmp/advanced-reboot.ReloadTest.log',
+                ptf_collect_dir=ptf_collect_dir,
+                module_ignore_errors=self.moduleIgnoreErrors,
+                timeout=REBOOT_CASE_TIMEOUT,
+                is_python3=True
+            )
+        finally:
+            if local_credential_file:
+                os.unlink(local_credential_file)
+            if remote_credential_file:
+                self.ptfhost.file(path=remote_credential_file, state='absent')
 
     def __restorePrevImage(self):
         """
@@ -1056,8 +1139,8 @@ class AdvancedReboot:
 
 
 @pytest.fixture
-def get_advanced_reboot(request, duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, localhost, tbinfo,
-                        creds):
+def get_advanced_reboot(request, duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, localhost, vmhost,
+                        tbinfo, creds):
     """
     Pytest test fixture that provides access to AdvancedReboot test fixture
         @param request: pytest request object
@@ -1065,6 +1148,7 @@ def get_advanced_reboot(request, duthosts, enum_rand_one_per_hwsku_frontend_host
         @param ptfhost: PTFHost for interacting with PTF through ansible
         @param localhost: Localhost for interacting with localhost through ansible
         @param tbinfo: fixture provides information about testbed
+        @param vmhost: AnsibleHost instance of the test server
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     instances = []
@@ -1074,7 +1158,7 @@ def get_advanced_reboot(request, duthosts, enum_rand_one_per_hwsku_frontend_host
         API that returns instances of AdvancedReboot class
         """
         assert len(instances) == 0, "Only one instance of reboot data is allowed"
-        advancedReboot = AdvancedReboot(request, duthosts, duthost, ptfhost, localhost, tbinfo, creds, **kwargs)
+        advancedReboot = AdvancedReboot(request, duthosts, duthost, ptfhost, localhost, vmhost, tbinfo, creds, **kwargs)
         instances.append(advancedReboot)
         return advancedReboot
 

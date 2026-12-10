@@ -1,5 +1,3 @@
-
-
 def _port_alias_to_name_map_50G(all_ports, s100G_ports,):
     new_map = {}
     # 50G ports
@@ -72,11 +70,21 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
             for i in range(256, 258):
                 alias = "etp{}".format(33 if i == 256 else 34)
                 port_alias_to_name_map[alias] = "Ethernet{}".format(i)
+        elif hwsku == "Cisco-C8220TG-48A-O" or hwsku == "Cisco-C8220TG-G1S2":
+            for i in range(1, 4):
+                port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % i
         elif hwsku == "Arista-7050-QX32":
             for i in range(1, 25):
                 port_alias_to_name_map["Ethernet%d/1" % i] = "Ethernet%d" % ((i - 1) * 4)
             for i in range(25, 33):
                 port_alias_to_name_map["Ethernet%d" % i] = "Ethernet%d" % ((i - 1) * 4)
+        elif hwsku in ["Arista-7050SX3-48YC8", "Arista-7050SX3-48YC8C",
+                       "Arista-7050SX3-48YC8-S48Q8", "Arista-7050SX3-48YC8C-S48Q8"]:
+            for i in range(1, 49):
+                port_alias_to_name_map["Ethernet%d" % i] = "Ethernet%d" % (i - 1)
+            qsfp_ports = [49, 50, 51, 52, 53, 54, 55, 56]
+            for idx, port_num in enumerate(qsfp_ports):
+                port_alias_to_name_map["Ethernet%d/1" % port_num] = "Ethernet%d" % (48 + idx * 4)
         elif hwsku == "Arista-7050-QX-32S" or hwsku == "Arista-7050QX-32S-S4Q31":
             for i in range(0, 4):
                 port_alias_to_name_map["Ethernet%d" % (i + 1)] = "Ethernet%d" % i
@@ -95,12 +103,14 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
             for i in range(33, 41, 2):
                 port_alias_to_name_map["Ethernet%d/1" % i] = "Ethernet%d" % ((i - 1) * 4)
                 port_alias_to_name_map["Ethernet%d/5" % i] = "Ethernet%d" % (i * 4)
-        elif hwsku == "Arista-7260CX3-C64" or hwsku == "Arista-7170-64C" or hwsku == "Arista-7260CX3-Q64":
+        elif hwsku == "Arista-7260CX3-C64" \
+                or hwsku == "Arista-7260CX3-Q44" or hwsku == "Arista-7260CX3-Q64":
             for i in range(1, 65):
                 port_alias_to_name_map["Ethernet%d/1" % i] = "Ethernet%d" % ((i - 1) * 4)
         elif hwsku == "Arista-7060CX-32S-C32" or hwsku == "Arista-7060CX-32S-Q32" \
-                or hwsku == "Arista-7060CX-32S-C32-T1" or hwsku == "Arista-7170-32CD-C32" \
+                or hwsku == "Arista-7060CX-32S-C32-T1" \
                 or hwsku == "Arista-7050CX3-32S-C28S4" \
+                or hwsku == "Arista-7050CX3-32C-C28S4" \
                 or hwsku == "Arista-7050CX3-32S-C32" \
                 or hwsku == "Arista-7050CX3-32C-C32":
             for i in range(1, 33):
@@ -110,21 +120,45 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
                 port_alias_to_name_map["Ethernet%d/1" % i] = "Ethernet%d" % ((i - 1) * 8)
         elif hwsku in ["Arista-7060X6-64DE", "Arista-7060X6-64DE-64x400G",
                        "Arista-7060X6-64PE", "Arista-7060X6-64PE-64x400G",
-                       "Arista-7060X6-64PE-P64", "Arista-7060X6-64PE-B-P64"]:
+                       "Arista-7060X6-64PE-P64", "Arista-7060X6-64PE-B-P64",
+                       "Arista-7060XE7-64PS-M64", "Arista-7060XE7-64PS-P64"]:
             for i in range(1, 65):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % ((i - 1) * 8)
             port_alias_to_name_map["etp65"] = "Ethernet512"
             port_alias_to_name_map["etp66"] = "Ethernet513"
-        elif hwsku in ["Arista-7060X6-64DE-O128S2", "Arista-7060X6-64PE-O128S2", "Arista-7060X6-64PE-B-O128",
-                       "Arista-7060X6-64PE-B-O128S2"]:
+        elif hwsku == "Arista-7060XE7-64PRS-P128X4":
             split_alias_list = ["a", "b"]
             for i in range(1, 65):
                 for j, split_alias in enumerate(split_alias_list):
                     alias = "etp{}{}".format(i, split_alias)
                     port_alias_to_name_map[alias] = "Ethernet%d" % ((i - 1) * 8 + j * 4)
-            if hwsku not in ["Arista-7060X6-64PE-B-O128"]:
+            for j, split_alias in enumerate(["a", "b", "c", "d"]):
+                port_alias_to_name_map["etp65%s" % split_alias] = "Ethernet%d" % (512 + j)
+        elif hwsku == "Arista-7060XE7-64PRS-P64O128X4":
+            split_alias_list = ["a", "b", "c"]
+            for i in range(1, 65):
+                for j, split_alias in enumerate(split_alias_list):
+                    alias = "etp{}{}".format(i, split_alias)
+                    port_alias_to_name_map[alias] = "Ethernet%d" % ((i - 1) * 8 + j * 2)
+            for j, split_alias in enumerate(["a", "b", "c", "d"]):
+                port_alias_to_name_map["etp65%s" % split_alias] = "Ethernet%d" % (512 + j)
+        elif hwsku in ["Arista-7060X6-64DE-O128S2", "Arista-7060X6-64PE-O128S2", "Arista-7060X6-64PE-B-O128",
+                       "Arista-7060X6-64PE-B-O128S2", "Arista-7060X6-64PE-O128", "Arista-7060XE7-64PS-P128"]:
+            split_alias_list = ["a", "b"]
+            for i in range(1, 65):
+                for j, split_alias in enumerate(split_alias_list):
+                    alias = "etp{}{}".format(i, split_alias)
+                    port_alias_to_name_map[alias] = "Ethernet%d" % ((i - 1) * 8 + j * 4)
+            if hwsku not in ["Arista-7060X6-64PE-B-O128", "Arista-7060X6-64PE-O128", "Arista-7060XE7-64PS-P128"]:
                 port_alias_to_name_map["etp65"] = "Ethernet512"
                 port_alias_to_name_map["etp66"] = "Ethernet513"
+        elif hwsku == "Arista-7060XE7-64PS-O256":
+            split_alias_list = ["a", "b", "c", "d"]
+            for i in range(1, 65):
+                for idx, split_alias in enumerate(split_alias_list):
+                    alias = "etp{}{}".format(i, split_alias)
+                    eth_name = "Ethernet{}".format((i - 1) * 8 + idx * 2)
+                    port_alias_to_name_map[alias] = eth_name
         elif hwsku in ["Arista-7060X6-64PE-B-P32O64", "Arista-7060X6-64PE-P32O64"]:
             for i in range(1, 33):
                 port_alias_to_name_map["etp%d" % (i)] = "Ethernet%d" % ((i - 1) * 8)
@@ -133,6 +167,30 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
                     port_alias_to_name_map["etp%d%s" % (i, j)] = "Ethernet%d" % ((i - 1) * 8 + x - 1)
             port_alias_to_name_map["etp65"] = "Ethernet512"
             port_alias_to_name_map["etp66"] = "Ethernet513"
+        elif hwsku in ["Arista-7060X6-64PE-B-P32V128", "Arista-7060X6-64PE-P32V128"]:
+            for i in range(1, 33):
+                port_alias_to_name_map["etp%d" % (i)] = "Ethernet%d" % ((i - 1) * 8)
+            for i in range(33, 65):
+                for x, j in zip([1, 3, 5, 7], ["a", "b", "c", "d"]):
+                    port_alias_to_name_map["etp%d%s" % (i, j)] = "Ethernet%d" % ((i - 1) * 8 + x - 1)
+        elif hwsku in ["NH-4210-F-O256"]:
+            for i in range(1, 129):
+                for x, j in zip([1, 5], ["a", "b"]):
+                    port_alias_to_name_map["etp%d%s" % (i, j)] = "Ethernet%d" % ((i - 1) * 8 + x - 1)
+            port_alias_to_name_map["etp129"] = "Ethernet1024"
+
+        elif hwsku == "Arista-7060X6-32PE-P16V64":
+            for i in range(1, 17):
+                port_alias_to_name_map["Ethernet%d/1" % i] = "Ethernet%d" % ((i - 1) * 8)
+            for i in range(17, 33):
+                for j in [1, 3, 5, 7]:
+                    port_alias_to_name_map["Ethernet%d/%d" % (i, j)] = "Ethernet%d" % ((i - 1) * 8 + j - 1)
+        elif hwsku == "Arista-7060X6-32PE-P20O24":
+            for i in range(1, 21):
+                port_alias_to_name_map["Ethernet%d/1" % i] = "Ethernet%d" % ((i - 1) * 8)
+            for i in range(21, 33):
+                for j in [1, 5]:
+                    port_alias_to_name_map["Ethernet%d/%d" % (i, j)] = "Ethernet%d" % ((i - 1) * 8 + j - 1)
         elif hwsku == "Arista-7060X6-64PE-256x200G":
             for i in range(1, 65):
                 for j in [1, 3, 5, 7]:
@@ -201,6 +259,9 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
                         cur_idx += 4
             port_alias_to_name_map['etp25a'] = "Ethernet512"
             port_alias_to_name_map['etp25b'] = "Ethernet513"
+        elif hwsku == "M2-W6940-64X1-FR4":
+            for i in range(1, 65):
+                port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % ((i - 1) * 8)
         elif hwsku == "Arista-7050QX32S-Q32":
             for i in range(5, 29):
                 port_alias_to_name_map["Ethernet%d/1" % i] = "Ethernet%d" % ((i - 5) * 4)
@@ -321,6 +382,7 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
             for i in range(27, 33):
                 port_alias_to_name_map["Ethernet%d/1" % i] = "Ethernet%d" % ((i - 1) * 4)
             port_alias_to_name_map["Ethernet33"] = "Ethernet128"
+            port_alias_to_name_map["Ethernet34"] = "Ethernet132"
         elif hwsku in ["Arista-7050CX3-32S-C28S16", "Arista-7050CX3-32C-C28S16"]:
             for i in range(1, 5):
                 for j in range(1, 5):
@@ -357,7 +419,11 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
                        "Arista-7800R3A-36DM2-D36"]:
             for i in range(1, 37):
                 sonic_name = "Ethernet%d" % ((i - 1) * 8)
-                port_alias_to_name_map["Ethernet{}/{}".format(i, 1)] = sonic_name
+                port_alias_to_name_map["etp{}".format(i)] = sonic_name
+        elif hwsku in ["Arista-7280R4-32QF-32DF-64O",
+                       "Arista-7280R4K-32QF-32DF-64O"]:
+            for i in range(1, 65):
+                port_alias_to_name_map["Ethernet{}/{}".format(i, 1)] = "Ethernet%d" % ((i - 1) * 4)
         elif hwsku == "Arista-7800R3A-36DM2-C72" or\
                 hwsku == "Arista-7800R3A-36D-C72" or\
                 hwsku == "Arista-7800R3A-36P-C72" or\
@@ -392,9 +458,6 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
         elif hwsku == "Accton-AS7726-32X":
             for i in range(1, 33):
                 port_alias_to_name_map["hundredGigE%d" % i] = "Ethernet%d" % ((i - 1) * 4)
-        elif hwsku == "montara":
-            for i in range(1, 33):
-                port_alias_to_name_map["hundredGigE%d" % i] = "Ethernet%d" % ((i - 1) * 4)
         elif hwsku == "Celestica-DX010-C32":
             for i in range(1, 33):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % ((i - 1) * 4)
@@ -415,9 +478,12 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
         elif hwsku == "Seastone-DX010":
             for i in range(1, 33):
                 port_alias_to_name_map["Eth%d" % i] = "Ethernet%d" % ((i - 1) * 4)
-        elif hwsku in ["Celestica-E1031-T48S4", "Nokia-7215", "Nokia-M0-7215", "Nokia-7215-A1"]:
+        elif hwsku in ["Celestica-E1031-T48S4", "Nokia-7215", "Nokia-M0-7215"] or hwsku.startswith("Nokia-7215-A1"):
             for i in range(1, 53):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % ((i - 1))
+        elif hwsku in ["Nokia-7215-C1", "Nokia-7215-C1-G3"]:
+            for i in range(1, 4):
+                port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % (i - 1)
         elif hwsku == "et6448m":
             for i in range(0, 52):
                 port_alias_to_name_map["Ethernet%d" % i] = "Ethernet%d" % i
@@ -434,9 +500,6 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
                 port_alias_to_name_map["Ethernet{}/{}".format(i, 1)] = sonic_name
         elif hwsku == 'Nokia-IXR7250E-SUP-10':
             port_alias_to_name_map = {}
-        elif hwsku == "newport":
-            for i in range(0, 256, 8):
-                port_alias_to_name_map["Ethernet%d" % i] = "Ethernet%d" % i
         elif hwsku == "32x100Gb":
             for i in range(0, 32):
                 port_alias_to_name_map["Ethernet%d" % i] = "Ethernet%d" % i
@@ -446,7 +509,19 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
         elif hwsku == "Cisco-8102-C64":
             for i in range(0, 64):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % (i * 4)
-        elif hwsku in ["Cisco-8101-O32", "Cisco-8111-C32", "Cisco-8111-O32"]:
+        elif hwsku == "Cisco-8001-48T4Y-G":
+            for i in range(1, 53):
+                port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % i
+        elif hwsku == "Cisco-N9336C-SE1":
+            for i in range(0, 36):
+                port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % (i * 4)
+        elif hwsku == "Cisco-8001-48TX4H-O":
+            for i in range(1, 49):
+                port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % i
+            for i in range(49, 53):
+                port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % (49 + (i - 49) * 4)
+        elif hwsku in ["Cisco-8101-O32", "Cisco-8111-C32", "Cisco-8111-O32", "Cisco-8201-32FH-O",
+                       "Cisco-8101-32FH-O", "Cisco-8101-32FH-O-C01", "Cisco-8101O2-O32"]:
             for i in range(0, 32):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % (i * 8)
         elif hwsku in ["Cisco-8111-O64"]:
@@ -461,14 +536,23 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
             for i in range(20, 32):
                 port_alias_to_name_map["etp%da" % i] = "Ethernet%d" % (i * 4 * 2)
                 port_alias_to_name_map["etp%db" % i] = "Ethernet%d" % ((i * 4 * 2) + 4)
-        elif hwsku in ["Cisco-8101-C64", "Cisco-8101-V64"]:
+        elif hwsku in ["Cisco-8101-C64", "Cisco-8101-V64", "Cisco-8101C01-V64"]:
             for i in range(0, 32):
                 port_alias_to_name_map["etp%da" % i] = "Ethernet%d" % (i * 4 * 2)
                 port_alias_to_name_map["etp%db" % i] = "Ethernet%d" % ((i * 4 * 2) + 4)
-        elif hwsku in ["Cisco-8122-O64", 'Cisco-8122-O64S2']:
+        elif hwsku == "Cisco-8101-DC-V56X16":
+            for i in range(0, 32):
+                if i in (0, 2, 28, 30):
+                    for j, sub in enumerate("abcd"):
+                        port_alias_to_name_map["etp%d%s" % (i, sub)] = "Ethernet%d" % (i * 8 + j)
+                else:
+                    port_alias_to_name_map["etp%da" % i] = "Ethernet%d" % (i * 8)
+                    port_alias_to_name_map["etp%db" % i] = "Ethernet%d" % (i * 8 + 4)
+        elif hwsku in ["Cisco-8122-O64", "Cisco-8122-O64S2", "Cisco-8223-P64S2", "Cisco-8223L-P64S2",
+                       "Cisco-8122-64x800G", "Cisco-8133-M64-S2"]:
             for i in range(0, 64):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % (i * 8)
-        elif hwsku in ["Cisco-8122-O128"]:
+        elif hwsku in ["Cisco-8122-O128", "Cisco-8122-O128S2", "Cisco-N9164E-NS4-O", "Cisco-8122X-O128S2"]:
             for i in range(0, 64):
                 port_alias_to_name_map["etp%da" % i] = "Ethernet%d" % (i * 4 * 2)
                 port_alias_to_name_map["etp%db" % i] = "Ethernet%d" % ((i * 4 * 2) + 4)
@@ -504,13 +588,19 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
         elif hwsku == "RA-B6920-4S":
             for i in range(1, 129):
                 port_alias_to_name_map["hundredGigE%d" % i] = "Ethernet%d" % i
-        elif hwsku in ["Wistron_sw_to3200k_32x100", "Wistron_sw_to3200k"]:
+        elif hwsku in ["Wistron_sw_to3200k"]:
             for i in range(0, 256, 8):
+                port_alias_to_name_map["Ethernet%d" % i] = "Ethernet%d" % i
+        elif hwsku in ["Wistron_sw_to3200k_32x100"]:
+            for i in range(0, 252, 4):
                 port_alias_to_name_map["Ethernet%d" % i] = "Ethernet%d" % i
         elif hwsku in ["dbmvtx9180_64x100G"]:
             for i in range(0, 505, 8):
                 port_alias_to_name_map["Ethernet%d" % i] = "Ethernet%d" % i
-        elif hwsku == "Arista-720DT-48S" or hwsku == "Arista-720DT-G48S4":
+        elif hwsku in ["dbmvtx9180_64osfp_128x400G_lab"]:
+            for i in range(0, 509, 4):
+                port_alias_to_name_map["Ethernet%d" % i] = "Ethernet%d" % i
+        elif hwsku in ["Arista-720DT-48S", "Arista-720DT-G48S4", "Arista-720DT-48S-MGX", "Arista-720DT-MGX-G48S4"]:
             for i in range(1, 53):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % (i - 1)
         elif hwsku in ["Mellanox-SN4700-O8C48", "Mellanox-SN4700-O8V48"]:
@@ -586,12 +676,35 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
             port_alias_to_name_map['etp65'] = "Ethernet512"
             if hwsku == "Mellanox-SN5610N-C224O8":
                 port_alias_to_name_map['etp66'] = "Ethernet520"
-        elif hwsku in ["Mellanox-SN5640-C512S2"]:
+        elif hwsku == "Mellanox-SN5640-C508O1X2":
+            # 63 OSFP x 8x100G; port 64: 4x100G (etp64a-d) + 400G (etp64e -> Ethernet508)
+            split_alias_list = ["a", "b", "c", "d", "e", "f", "g", "h"]
+            for i in range(1, 64):
+                for idx, split_alias in enumerate(split_alias_list):
+                    alias = "etp{}{}".format(i, split_alias)
+                    eth_name = "Ethernet{}".format((i - 1) * 8 + idx)
+                    port_alias_to_name_map[alias] = eth_name
+            for idx, split_alias in enumerate(["a", "b", "c", "d"]):
+                port_alias_to_name_map["etp64{}".format(split_alias)] = "Ethernet{}".format((64 - 1) * 8 + idx)
+            port_alias_to_name_map["etp64e"] = "Ethernet508"
+            port_alias_to_name_map['etp65'] = "Ethernet512"
+            port_alias_to_name_map['etp66'] = "Ethernet520"
+        elif hwsku in ["Mellanox-SN5640-C512S2", "Mellanox-SN5640-C512X2"]:
             split_alias_list = ["a", "b", "c", "d", "e", "f", "g", "h"]
             for i in range(1, 65):
                 for idx, split_alias in enumerate(split_alias_list):
                     alias = "etp{}{}".format(i, split_alias)
                     eth_name = "Ethernet{}".format((i - 1) * 8 + idx)
+                    port_alias_to_name_map[alias] = eth_name
+            port_alias_to_name_map['etp65'] = "Ethernet512"
+            port_alias_to_name_map['etp66'] = "Ethernet520"
+        elif hwsku in ["Mellanox-SN5640-O128X2"]:
+            # 64 OSFP x 2x400G (etpNa/etpNb); mgmt etp65/etp66
+            split_alias_list = ["a", "b"]
+            for i in range(1, 65):
+                for idx, split_alias in enumerate(split_alias_list):
+                    alias = "etp{}{}".format(i, split_alias)
+                    eth_name = "Ethernet{}".format((i - 1) * 8 + idx * 4)
                     port_alias_to_name_map[alias] = eth_name
             port_alias_to_name_map['etp65'] = "Ethernet512"
             port_alias_to_name_map['etp66'] = "Ethernet520"
@@ -612,6 +725,36 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
                         port_alias_to_name_map[alias] = eth_name
             port_alias_to_name_map['etp65'] = "Ethernet512"
             port_alias_to_name_map['etp66'] = "Ethernet520"
+        elif hwsku in ["ACS-SN6600", "Mellanox-SN6600-C512S4",
+                       "Mellanox-SN6600_LD-P128C2", "Mellanox-SN6600_LD-P64O128C2"]:
+            if hwsku in ["ACS-SN6600", "Mellanox-SN6600_LD-P128C2"]:
+                split_alias_list = ["a", "b"]
+                lane_offsets = [0, 4]
+            elif hwsku == "Mellanox-SN6600_LD-P64O128C2":
+                split_alias_list = ["a", "b", "c"]
+                lane_offsets = [0, 2, 4]
+            else:
+                split_alias_list = ["a", "b", "c", "d", "e", "f", "g", "h"]
+                lane_offsets = [0, 1, 2, 3, 4, 5, 6, 7]
+            for i in range(1, 65):
+                for idx, split_alias in enumerate(split_alias_list):
+                    alias = "etp{}{}".format(i, split_alias)
+                    eth_name = "Ethernet{}".format((i - 1) * 8 + lane_offsets[idx])
+                    port_alias_to_name_map[alias] = eth_name
+            port_alias_to_name_map['etp65a'] = "Ethernet512"
+            port_alias_to_name_map['etp65b'] = "Ethernet513"
+            if hwsku not in ["Mellanox-SN6600_LD-P128C2", "Mellanox-SN6600_LD-P64O128C2"]:
+                port_alias_to_name_map['etp66'] = "Ethernet520"
+                port_alias_to_name_map['etp67'] = "Ethernet528"
+        elif hwsku in ["Mellanox-SN6600_LD-V512C2", "Mellanox-SN6600_LD-V448P16C2"]:
+            split_alias_list = ["a", "b", "c", "d", "e", "f", "g", "h"]
+            for i in range(1, 65):
+                for idx, split_alias in enumerate(split_alias_list):
+                    alias = "etp{}{}".format(i, split_alias)
+                    eth_name = "Ethernet{}".format((i - 1) * 8 + idx)
+                    port_alias_to_name_map[alias] = eth_name
+            port_alias_to_name_map['etp65a'] = "Ethernet512"
+            port_alias_to_name_map['etp65b'] = "Ethernet513"
         elif hwsku in ["Mellanox-SN4280-O8C80"]:
             idx = 0
             for i in range(1, 13):
@@ -676,6 +819,12 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
             for i in range(28, 36):
                 port_alias_to_name_map["etp%d" % i] = "Ethernet%d" % idx
                 idx += 8
+        elif hwsku == "Nokia-IXR7220-H6-O256":
+            for i in range(1, 129):
+                port_alias_to_name_map["etp%da" % i] = "Ethernet%d" % ((i - 1) * 8)
+                port_alias_to_name_map["etp%db" % i] = "Ethernet%d" % ((i - 1) * 8 + 4)
+            port_alias_to_name_map["etp129"] = "Ethernet1024"
+            port_alias_to_name_map["etp130"] = "Ethernet1025"
         elif hwsku == "Nokia-IXR7220-D4-36D":
             for i in range(1, 9):
                 port_alias_to_name_map["Ethernet{}/{}".format(i, 1)] = "Ethernet%d" % ((i - 1) * 2)
@@ -692,6 +841,32 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
             port_alias_to_name_map["Port65"] = "Ethernet512"
             port_alias_to_name_map["Port66"] = "Ethernet513"
 
+        elif "NH-4210-F" in hwsku:
+            logical_num = 1
+            max_sub_intfs = 8
+
+            # Default is P128 no subintfs
+            sub_intfs = ("",)
+            if "O256" in hwsku:
+                sub_intfs = ("a", "b")
+
+            for i in range(0, 1017, 8):
+                for idx in range(len(sub_intfs)):
+                    name = f"Ethernet{i + (idx * max_sub_intfs // len(sub_intfs))}"
+                    port_alias_to_name_map[f"etp{logical_num}{sub_intfs[idx]}"] = name
+                logical_num += 1
+            # adding 100G management port
+            if "C1" in hwsku:
+                port_alias_to_name_map["etp129"] = "Ethernet1024"
+
+        elif "NH-5010" in hwsku:
+            logical_num = 1
+            for i in range(0, 256, 4):
+                port_alias_to_name_map["Port%d" % logical_num] = "Ethernet%d" % i
+                logical_num += 1
+            # adding placeholder for 100G ports
+            port_alias_to_name_map["Port65"] = "Ethernet256"
+            port_alias_to_name_map["Port66"] = "Ethernet260"
         else:
             if "Arista-7800" in hwsku:
                 assert False, "Please add port_alias_to_name_map for new modular SKU %s." % hwsku

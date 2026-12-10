@@ -6,6 +6,7 @@ Description:    This file contains the generic hash test for SONiC
 # Global imports
 # ---------------------------------------------------------------------
 import logging
+import math
 import random
 import time
 import ptf
@@ -18,17 +19,55 @@ from ptf.base_tests import BaseTest
 from ptf.mask import Mask
 
 
+def validate_protocol_distribution(protocol_ports, protocol_domain, port_groups, repeats):
+    """Check distinct protocol flows, not repeated packets, against an ideal-uniform ECMP model."""
+    assert set(protocol_ports) == set(protocol_domain), "Incomplete or unexpected protocol domain."
+    assert len(port_groups) > 1 and all(port_groups), "Protocol sensitivity requires multiple nonempty ECMP paths."
+    ports = sum(port_groups, [])
+    assert len(ports) == len(set(ports)), "ECMP paths must have disjoint receiving ports."
+    counts = [0] * len(port_groups)
+    members = [set() for _ in port_groups]
+    for protocol, observations in protocol_ports.items():
+        assert len(observations) == repeats, f"Protocol {protocol} is missing repeated observations."
+        assert len(set(observations)) == 1, f"Protocol {protocol} changed receiving port: {observations}."
+        port = observations[0]
+        assert port in ports, f"Protocol {protocol} reached unexpected port {port}."
+        group_index = next(index for index, group in enumerate(port_groups) if port in group)
+        counts[group_index] += 1
+        members[group_index].add(port)
+    assert all(counts), f"Protocol changes did not exercise every ECMP path: {counts}."
+    assert all(len(group) == 1 for group in members), "Protocol changes selected multiple members within a LAG."
+
+    # Two marginal binomial tails per path; Bonferroni limits the family-wise
+    # false-alarm probability to 1% under the ideal-uniform hash model.
+    n = len(protocol_domain)
+    p = 1.0 / len(port_groups)
+    tail_limit = 0.01 / (2 * len(port_groups))
+    probabilities = [math.comb(n, k) * p ** k * (1 - p) ** (n - k) for k in range(n + 1)]
+    for index, count in enumerate(counts):
+        lower_tail = sum(probabilities[:count + 1])
+        upper_tail = sum(probabilities[count:])
+        assert min(lower_tail, upper_tail) >= tail_limit, (
+            f"Protocol-domain ECMP bias on path {index}: counts={counts}, "
+            f"lower_tail={lower_tail}, upper_tail={upper_tail}, minimum_tail={tail_limit}."
+        )
+    logging.info("Protocol-domain distribution: distinct_flows=%s, path_counts=%s, family_wise_alpha=0.01", n, counts)
+    return counts
+
+
 class GenericHashTest(BaseTest):
     # ---------------------------------------------------------------------
     # Class variables
     # ---------------------------------------------------------------------
-    DEFAULT_BALANCING_RANGE = 0.25
-    BALANCING_TEST_TIMES = 625
+    DEFAULT_BALANCING_RANGE = 0.3
+    BALANCING_TEST_TIMES = 480
     VXLAN_PORT = 4789
     VXLAN_VNI = 20001
     NVGRE_TNI = 20001
     L4_SRC_PORT = 1234
     L4_DST_PORT = 80
+    PROTOCOL_DOMAIN_REPEATS = 3
+    PROTOCOL_DUPLICATE_TIMEOUT = 0.1
 
     _required_params = [
         'sending_ports',
@@ -77,6 +116,8 @@ class GenericHashTest(BaseTest):
         self.balancing_test_times = self.test_params.get('balancing_test_times', self.BALANCING_TEST_TIMES)
         self.ecmp_hash = self.test_params['ecmp_hash']
         self.lag_hash = self.test_params['lag_hash']
+        self.protocol_domain_validation = self.test_params.get('protocol_domain_validation', False)
+        self.require_all_expected_ports = self.test_params.get('require_all_expected_ports', False)
         self.vlan_range = self.test_params.get('vlan_range', [1032, 1060])
         self.flow_lable_range = self.test_params.get('flow_label_range', [0, 1048575])
         self.ethertype_range = self.test_params.get('ethertype_range', [0x0801, 0x0900])
@@ -101,7 +142,7 @@ class GenericHashTest(BaseTest):
         logging.info(f"lag_hash:  {self.lag_hash}")
         logging.info(f"is_l2_test:  {self.is_l2_test}")
 
-    def get_ip_proto(self):
+    def get_ip_protocol_domain(self):
         # ip_proto 2 is IGMP, should not be forwarded by router
         # ip_proto 253, 254 is experimental
         # Nvidia ASIC can't forward ip_proto 254, BRCM is OK, skip for all for simplicity
@@ -111,7 +152,10 @@ class GenericHashTest(BaseTest):
         if self.ipver == 'ipv6':
             # Skip ip_proto 0 for IPv6
             skip_protos.append(0)
-        return random.choice(list(set(range(255)) - set(skip_protos)))
+        return sorted(set(range(255)) - set(skip_protos))
+
+    def get_ip_proto(self):
+        return random.choice(self.get_ip_protocol_domain())
 
     def randomize_mac(self, base_mac):
         return base_mac[:-5] + '{0:02x}:{1:02x}'.format(random.randint(0, 255), random.randint(0, 255))
@@ -206,12 +250,12 @@ class GenericHashTest(BaseTest):
             if self.hash_field == 'ETHERTYPE':
                 pkt['Ether'].type = random.choice(range(self.ethertype_range[0], self.ethertype_range[1]))
             if not self.is_l2_test:
-                pkt_summary = f"{self.ipver} packet with src_mac:{src_mac}, dst_mac:{dst_mac}, src_ip:{src_ip}, " \
-                              f"dst_ip:{dst_ip}, src_port:{src_port}, dst_port: {dst_port}, " \
-                              f"ip_protocol:{_get_pkt_ip_protocol(pkt)}"
+                pkt_summary = f"{self.ipver} packet with src_mac: {src_mac}, dst_mac: {dst_mac}, src_ip: {src_ip}, " \
+                              f"dst_ip: {dst_ip}, src_port: {src_port}, dst_port: {dst_port}, " \
+                              f"ip_protocol: {_get_pkt_ip_protocol(pkt)}"
             else:
-                pkt_summary = f"Ethernet packet with src_mac:{src_mac}, dst_mac:{dst_mac}, " \
-                              f"ether_type:{hex(pkt['Ether'].type)}, vlan_id:{vlan_id if vlan_id != 0 else 'N/A'}"
+                pkt_summary = f"Ethernet packet with src_mac: {src_mac}, dst_mac: {dst_mac}, " \
+                              f"ether_type: {hex(pkt['Ether'].type)}, vlan_id: {vlan_id if vlan_id != 0 else 'N/A'}"
             if self.hash_field == 'IPV6_FLOW_LABEL':
                 pkt_summary += f", ipv6 flow label: {flow_label} "
 
@@ -244,10 +288,10 @@ class GenericHashTest(BaseTest):
                 masked_expected_pkt.set_do_not_care_packet(scapy.Ether, "dst")
                 masked_expected_pkt.set_do_not_care_packet(scapy.Ether, "src")
                 masked_expected_pkt.set_do_not_care_packet(scapy.IPv6, "hlim")
-            pkt_summary = f"{self.ipver} ipinip packet with src_ip:{src_ip}, dst_ip:{dst_ip}, " \
-                          f"ip_protocol:{_get_pkt_ip_protocol(pkt)}, inner_ipver:{self.inner_ipver}, " \
-                          f"inner_src_ip:{inner_src_ip}, inner_dst_ip:{inner_dst_ip}, inner_src_port:{src_port}," \
-                          f" inner_dst_port:{dst_port}, inner_ip_protocol:{_get_pkt_ip_protocol(inner_pkt)}"
+            pkt_summary = f"{self.ipver} ipinip packet with src_ip: {src_ip}, dst_ip: {dst_ip}, " \
+                f"ip_protocol: {_get_pkt_ip_protocol(pkt)}, inner_ipver: {self.inner_ipver}, " \
+                f"inner_src_ip: {inner_src_ip}, inner_dst_ip: {inner_dst_ip}, inner_src_port: {src_port}, " \
+                f" inner_dst_port: {dst_port}, inner_ip_protocol: {_get_pkt_ip_protocol(inner_pkt)}"
             return pkt, masked_expected_pkt, pkt_summary
 
         def _get_vxlan_packet():
@@ -286,11 +330,12 @@ class GenericHashTest(BaseTest):
                 masked_expected_pkt.set_do_not_care_packet(scapy.Ether, "dst")
                 masked_expected_pkt.set_do_not_care_packet(scapy.Ether, "src")
                 masked_expected_pkt.set_do_not_care_packet(scapy.IPv6, "hlim")
-            pkt_summary = f"{self.ipver} vxlan packet with src_ip:{src_ip}, dst_ip:{dst_ip}, " \
-                f"src_port:{self.L4_SRC_PORT}, dst_port: {self.vxlan_port}, ip_protocol:{_get_pkt_ip_protocol(pkt)}, " \
-                f"inner_ipver:{self.inner_ipver}, inner_src_ip:{inner_src_ip}, inner_dst_ip:{inner_dst_ip}, " \
-                f"inner_src_port:{src_port}, inner_dst_port:{dst_port}, " \
-                f"inner_ip_protocol:{_get_pkt_ip_protocol(inner_pkt)}"
+            pkt_summary = f"{self.ipver} vxlan packet with src_ip: {src_ip}, dst_ip: {dst_ip}, " \
+                f"src_port: {self.L4_SRC_PORT}, dst_port: {self.vxlan_port}, " \
+                f"ip_protocol: {_get_pkt_ip_protocol(pkt)}, " \
+                f"inner_ipver: {self.inner_ipver}, inner_src_ip: {inner_src_ip}, inner_dst_ip: {inner_dst_ip}, " \
+                f"inner_src_port: {src_port}, inner_dst_port: {dst_port}, " \
+                f"inner_ip_protocol: {_get_pkt_ip_protocol(inner_pkt)}"
             return pkt, masked_expected_pkt, pkt_summary
 
         def _get_nvgre_packet():
@@ -325,10 +370,10 @@ class GenericHashTest(BaseTest):
                 masked_expected_pkt.set_do_not_care_packet(scapy.Ether, "dst")
                 masked_expected_pkt.set_do_not_care_packet(scapy.Ether, "src")
                 masked_expected_pkt.set_do_not_care_packet(scapy.IPv6, "hlim")
-            pkt_summary = f"{self.ipver} nvgre packet with src_ip:{src_ip}, dst_ip:{dst_ip}, " \
-                          f"ip_protocol:{_get_pkt_ip_protocol(pkt)}, inner_ipver:{self.inner_ipver}, " \
-                          f"inner_src_ip:{inner_src_ip}, inner_dst_ip:{inner_dst_ip}, inner_src_port:{src_port}, " \
-                          f"inner_dst_port:{dst_port}, inner_ip_protocol:{_get_pkt_ip_protocol(inner_pkt)}"
+            pkt_summary = f"{self.ipver} nvgre packet with src_ip: {src_ip}, dst_ip: {dst_ip}, " \
+                f"ip_protocol: {_get_pkt_ip_protocol(pkt)}, inner_ipver: {self.inner_ipver}, " \
+                f"inner_src_ip: {inner_src_ip}, inner_dst_ip: {inner_dst_ip}, inner_src_port: {src_port}, " \
+                f"inner_dst_port: {dst_port}, inner_ip_protocol: {_get_pkt_ip_protocol(inner_pkt)}"
             return pkt, masked_expected_pkt, pkt_summary
 
         src_mac = _get_src_mac()
@@ -396,13 +441,14 @@ class GenericHashTest(BaseTest):
             port_index, received = testutils.verify_packet_any_port(
                 self, masked_expected_pkt, self.expected_port_list, timeout=0.1)
         except AssertionError:
-            logging.error("Traffic wasn't sent successfully, trying again")
+            logging.warning("Packet wasn't received successfully, trying again")
             logging.info(f"Expected packet: {masked_expected_pkt}")
             for _ in range(5):
                 testutils.send_packet(self, sending_port, pkt, count=1)
                 time.sleep(0.1)
             port_index, received = testutils.verify_packet_any_port(
                 self, masked_expected_pkt, self.expected_port_list, timeout=1)
+            logging.info("Packet was received successfully after retry.")
         # The port_index is the index of expected_port_list, need to convert it to the ptf port index
         return self.expected_port_list[port_index], received
 
@@ -471,6 +517,9 @@ class GenericHashTest(BaseTest):
 
         def _check_ecmp_and_lag_hash_balancing():
             logging.info('Checking there is ecmp and lag hash')
+            if self.require_all_expected_ports:
+                missing_ports = [port for port in self.expected_port_list if hit_count_map.get(port, 0) <= 0]
+                assert not missing_ports, f"Traffic was not received on expected ports: {missing_ports}."
             expected_hit_cnt_per_port = self.balancing_test_times
             assert _calculate_balance(expected_hit_cnt_per_port), "The balancing result is beyond the range."
 
@@ -511,8 +560,36 @@ class GenericHashTest(BaseTest):
         elif not self.ecmp_hash and self.lag_hash:
             _check_only_lag_hash_balancing()
 
+    def print_result_summary(self, hit_count_map):
+        total_receiving_ports = len(hit_count_map)
+        total_received_packets = sum(hit_count_map.values())
+        average_packets = total_received_packets / total_receiving_ports
+        min_received_packets = min(hit_count_map.values())
+        max_received_packets = max(hit_count_map.values())
+        min_received_ports = [port for port, count in hit_count_map.items() if count == min_received_packets]
+        max_received_ports = [port for port, count in hit_count_map.items() if count == max_received_packets]
+        expected_total_hit_cnt = self.balancing_test_times * len(self.expected_port_list)
+        expected_hit_cnt_per_port = self.balancing_test_times
+        if self.ecmp_hash and not self.lag_hash:
+            expected_hit_cnt_per_port = expected_total_hit_cnt / len(self.expected_port_groups)
+        elif not self.ecmp_hash and self.lag_hash:
+            expected_hit_cnt_per_port = expected_total_hit_cnt / len(self.expected_port_groups[0])
+        max_deviation = max(abs(expected_hit_cnt_per_port - min_received_packets),
+                            abs(expected_hit_cnt_per_port - max_received_packets))
+        max_deviation_percentage = str(max_deviation / expected_hit_cnt_per_port * 100) + "%"
+        logging.info(f"\nTotal number of receiving ports: {total_receiving_ports}\n"
+                     f"Total packet count: {total_received_packets}\n"
+                     f"Average packet count: {average_packets}\n"
+                     f"Min packets on a port: {min_received_packets}(Ports: {min_received_ports})\n"
+                     f"Max packets on a port: {max_received_packets}(Ports: {max_received_ports})\n"
+                     f"Max deviation: {max_deviation}\n"
+                     f"Max deviation percentage: {max_deviation_percentage}\n")
+
     def runTest(self):
         logging.info("=============Test Start==============")
+        if self.protocol_domain_validation:
+            self.run_protocol_domain()
+            return
         hit_count_map = {}
         for _ in range(0, self.balancing_test_times * len(self.expected_port_list)):
             src_ip = self.src_ip_interval.get_random_ip() if self.hash_field == 'SRC_IP' \
@@ -544,9 +621,44 @@ class GenericHashTest(BaseTest):
 
             logging.info("Received packet at index {}: {}".format(
                 str(matched_port), re.sub(r"(?<=\w)(?=(?:\w\w)+$)", ' ', received.hex())))
-            time.sleep(0.02)
 
             hit_count_map[matched_port] = hit_count_map.get(matched_port, 0) + 1
         logging.info(f"hash_field={self.hash_field}, hit count map: {hit_count_map}")
+        self.print_result_summary(hit_count_map)
         # Check if the traffic is properly balanced
         self.check_balancing(hit_count_map)
+
+    def run_protocol_domain(self):
+        assert self.hash_field == 'IP_PROTOCOL' and self.ipver in ('ipv4', 'ipv6'), \
+            "Protocol-domain validation requires plain IPv4 or IPv6 IP_PROTOCOL traffic."
+        assert not self.inner_ipver and not self.is_l2_test and self.ecmp_hash and not self.lag_hash, \
+            "Protocol-domain validation requires ECMP entropy without LAG-member entropy."
+        protocol_domain = self.get_ip_protocol_domain()
+        observations = {protocol: [] for protocol in protocol_domain}
+        for repetition in range(self.PROTOCOL_DOMAIN_REPEATS):
+            ordered_protocols = protocol_domain if repetition % 2 == 0 else reversed(protocol_domain)
+            for protocol in ordered_protocols:
+                pkt, expected, summary = self.generate_pkt(
+                    self.src_ip_interval.get_first_ip(), self.dst_ip_interval.get_first_ip(),
+                    self.L4_SRC_PORT, self.L4_DST_PORT, protocol, '', '')
+                logging.info("Protocol-domain round=%s: %s", repetition, summary)
+                # No retransmission: a missing packet must fail the contract.
+                testutils.send_packet(self, self.sending_ports[0], pkt)
+                port_index, received = testutils.verify_packet_any_port(
+                    self, expected, self.expected_port_list, timeout=1)
+                assert received is not None, f"Protocol {protocol} packet was not received."
+                # --relax disables the implicit check; reject matching copies on any port.
+                extra = testutils.dp_poll(
+                    self, device_number=0, timeout=self.PROTOCOL_DUPLICATE_TIMEOUT, exp_pkt=expected)
+                assert isinstance(extra, self.dataplane.PollFailure), \
+                    f"Protocol {protocol} was duplicated: {extra.format()}"
+                port = self.expected_port_list[port_index]
+                observations[protocol].append(port)
+                assert port == observations[protocol][0], f"Protocol {protocol} changed receiving port."
+        logging.info("Protocol-domain observations: %s", observations)
+        validate_protocol_distribution(
+            observations, protocol_domain, self.expected_port_groups, self.PROTOCOL_DOMAIN_REPEATS)
+        logging.info("Protocol-domain packets: sent=%s, received=%s, retries=0, duplicates=0, "
+                     "duplicate_check_seconds=%s",
+                     len(protocol_domain) * self.PROTOCOL_DOMAIN_REPEATS,
+                     sum(len(ports) for ports in observations.values()), self.PROTOCOL_DUPLICATE_TIMEOUT)

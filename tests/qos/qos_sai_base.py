@@ -3,6 +3,7 @@ import json
 import logging
 import pytest
 import re
+import shlex
 import yaml
 import random
 import os
@@ -14,14 +15,17 @@ import collections
 
 from tests.common.fixtures.ptfhost_utils import ptf_portmap_file  # noqa: F401
 from tests.common.helpers.assertions import pytest_assert, pytest_require
+from tests.common.helpers.counterpoll_helper import ConterpollHelper
 from tests.common.helpers.multi_thread_utils import SafeThreadPoolExecutor
 from tests.common.mellanox_data import is_mellanox_device as isMellanoxDevice
-from tests.common.cisco_data import is_cisco_device, copy_dshell_script_cisco_8000, run_dshell_command
-from tests.common.dualtor.dual_tor_common import active_standby_ports  # noqa: F401
-from tests.common.dualtor.dual_tor_utils \
-    import upper_tor_host, lower_tor_host, dualtor_ports, is_tunnel_qos_remap_enabled  # noqa: F401
-from tests.common.dualtor.mux_simulator_control \
-    import toggle_all_simulator_ports, check_mux_status, validate_check_result  # noqa: F401
+from tests.common.cisco_data import is_cisco_device, copy_dshell_script_cisco_8000, run_dshell_command, \
+    get_device_property
+from tests.common.dualtor.dual_tor_common import (ActiveActivePortID, active_active_ports,  # noqa: F401
+                                                  active_standby_ports)
+from tests.common.dualtor.dual_tor_utils import (upper_tor_host,  # noqa: F401
+                                                 lower_tor_host, dualtor_ports, is_tunnel_qos_remap_enabled)
+from tests.common.dualtor.mux_simulator_control import (toggle_all_simulator_ports,  # noqa: F401
+                                                        check_mux_status, validate_check_result)
 from tests.common.dualtor.constants import UPPER_TOR, LOWER_TOR  # noqa: F401
 from tests.common.utilities import check_qos_db_fv_reference_with_table
 from tests.common.fixtures.duthost_utils import dut_qos_maps, separated_dscp_to_tc_map_on_uplink  # noqa: F401
@@ -35,6 +39,8 @@ from .qos_helpers import dutBufferConfig, disable_voq_watchdog
 from tests.common.snappi_tests.qos_fixtures import get_pfcwd_config, reapply_pfcwd
 from tests.common.snappi_tests.common_helpers import \
         stop_pfcwd, disable_packet_aging, enable_packet_aging
+from tests.common.utilities import is_ipv6_only_topology
+
 
 logger = logging.getLogger(__name__)
 
@@ -44,22 +50,25 @@ class QosBase:
     Common APIs
     """
     SUPPORTED_T0_TOPOS = [
-        "t0", "t0-56", "t0-56-po2vlan", "t0-64", "t0-116", "t0-118", "t0-35", "dualtor-56", "dualtor-64",
+        "t0", "t0-56", "t0-56-po2vlan", "t0-64", "t0-116", "t0-118", "t0-35", "t0-d18u8s4", "dualtor-56", "dualtor-64",
         "dualtor-120", "dualtor", "dualtor-64-breakout", "dualtor-aa", "dualtor-aa-56", "dualtor-aa-64-breakout",
+        "dualtor-aa-72",
         "t0-120", "t0-80", "t0-backend", "t0-56-o8v48", "t0-8-lag", "t0-standalone-32", "t0-standalone-64",
         "t0-standalone-128", "t0-standalone-256", "t0-28", "t0-isolated-d16u16s1", "t0-isolated-d16u16s2",
-        "t0-isolated-d96u32s2",
-        "t0-88-o8c80"
+        "t0-isolated-d96u32s2",  "t0-isolated-d32u32s2", "t0-isolated-d32u32s2-mix",
+        "t0-88-o8c80", "t0-f2-d40u8", "t0-f2-d40u8-32", "t0-f2-d40u8-po2vlan"
     ]
-    SUPPORTED_T1_TOPOS = ["t1-lag", "t1-64-lag", "t1-56-lag", "t1-backend", "t1-28-lag", "t1-32-lag", "t1-48-lag",
+    SUPPORTED_T1_TOPOS = ["t1", "t1-lag", "t1-64-lag", "t1-56-lag", "t1-backend", "t1-28-lag", "t1-32-lag", "t1-48-lag",
+                          "t1-f2-d10u8", "t1-f2-d10u8-32", "t1-isolated-d32u1s2",
                           "t1-isolated-d28u1", "t1-isolated-v6-d28u1", "t1-isolated-d56u2", "t1-isolated-v6-d56u2",
                           "t1-isolated-d56u1-lag", "t1-isolated-v6-d56u1-lag", "t1-isolated-d128", "t1-isolated-d32",
-                          "t1-isolated-d448u15-lag", "t1-isolated-v6-d448u15-lag"]
+                          "t1-isolated-d448u15-lag", "t1-isolated-v6-d448u15-lag", 't1-d96u4']
     SUPPORTED_PTF_TOPOS = ['ptf32', 'ptf64']
-    SUPPORTED_ASIC_LIST = ["pac", "gr", "gr2", "gb", "td2", "th", "th2", "spc1", "spc2", "spc3", "spc4", "spc5",
-                           "td3", "th3", "j2c+", "jr2", "th5"]
+    SUPPORTED_ASIC_LIST = ["pac", "gr", "gr2", "gr2x", "gb", "p200", "td2", "th", "th2", "spc1", "spc2", "spc3",
+                           "spc4", "spc5", "spc6", "td3", "th3", "j2c+", "jr2", "th5", "th6", "q3d"]
 
     BREAKOUT_SKUS = ['Arista-7050-QX-32S']
+    LOW_SPEED_PORT_SKUS = ['Arista-7050CX3-32S-C28S4', 'Arista-7050CX3-32C-C28S4']
 
     TARGET_QUEUE_WRED = 3
     TARGET_LOSSY_QUEUE_SCHED = 0
@@ -88,7 +97,7 @@ class QosBase:
 
     @pytest.fixture(scope='class', autouse=True)
     def dutTestParams(self, duthosts, dut_test_params_qos, tbinfo, get_src_dst_asic_and_duts,
-                      lossy_queue_traffic_direction):
+                      lossy_queue_traffic_direction, request):
         """
             Prepares DUT host test params
             Returns:
@@ -96,33 +105,40 @@ class QosBase:
         """
         # update router mac
         duthost = get_src_dst_asic_and_duts['src_dut']
+        dualTor = request.config.getoption("--qos_dual_tor")
+        dut_mac = duthost.shell('sonic-db-cli CONFIG_DB hget "DEVICE_METADATA|localhost" mac')['stdout']
         if "t0-backend" in dut_test_params_qos["topo"]:
             dut_test_params_qos["basicParams"]["router_mac"] = duthost.shell(
                     'sonic-db-cli CONFIG_DB hget "DEVICE_METADATA|localhost" mac')['stdout']
 
         elif dut_test_params_qos["topo"] in self.SUPPORTED_T0_TOPOS:
             if lossy_queue_traffic_direction in ["src_uplink_dst_downlink", "src_downlink_dst_uplink"]:
-                dut_test_params_qos["basicParams"]["router_mac"] = duthost.shell(
-                    'sonic-db-cli CONFIG_DB hget "DEVICE_METADATA|localhost" mac')['stdout']
+                dut_test_params_qos["basicParams"]["router_mac"] = dut_mac
             else:
                 dut_test_params_qos["basicParams"]["router_mac"] = ''
 
             if "dualtor" in tbinfo["topo"]["name"]:
-                # For dualtor qos test scenario, DMAC of test traffic is default vlan interface's MAC address.
-                # To reduce duplicated code, put "is_dualtor" and "def_vlan_mac" into dutTestParams['basicParams'].
-                dut_test_params_qos["basicParams"]["is_dualtor"] = True
+                if dualTor:
+                    # If dualTor is True, the source port is the uplink port with additional lossless PGs.
+                    # The router mac is the dut mac
+                    dut_test_params_qos["basicParams"]["router_mac"] = dut_mac
+                else:
+                    # If dualTor is False, the source port is the vlan port, need update the mac.
+                    # For dualtor qos test scenario, DMAC of test traffic is default vlan interface's MAC address.
+                    # To reduce duplicated code, put "is_dualtor" and "def_vlan_mac" into dutTestParams['basicParams'].
+                    dut_test_params_qos["basicParams"]["is_dualtor"] = True
 
-                vlan_cfgs = tbinfo['topo']['properties']['topology']['DUT']['vlan_configs']
-                if vlan_cfgs and 'default_vlan_config' in vlan_cfgs:
-                    default_vlan_name = vlan_cfgs['default_vlan_config']
-                    if default_vlan_name:
-                        for vlan in vlan_cfgs[default_vlan_name].values():
-                            if 'mac' in vlan and vlan['mac']:
-                                dut_test_params_qos["basicParams"]["def_vlan_mac"] = vlan['mac']
-                                break
+                    vlan_cfgs = tbinfo['topo']['properties']['topology']['DUT']['vlan_configs']
+                    if vlan_cfgs and 'default_vlan_config' in vlan_cfgs:
+                        default_vlan_name = vlan_cfgs['default_vlan_config']
+                        if default_vlan_name:
+                            for vlan in vlan_cfgs[default_vlan_name].values():
+                                if 'mac' in vlan and vlan['mac']:
+                                    dut_test_params_qos["basicParams"]["def_vlan_mac"] = vlan['mac']
+                                    break
 
-                pytest_assert(dut_test_params_qos["basicParams"]["def_vlan_mac"] is not None,
-                              "Dual-TOR miss default VLAN MAC address")
+                    pytest_assert(dut_test_params_qos["basicParams"]["def_vlan_mac"] is not None,
+                                  "Dual-TOR miss default VLAN MAC address")
         else:
             try:
                 asic = duthost.asic_instance().asic_index
@@ -134,7 +150,8 @@ class QosBase:
 
         yield dut_test_params_qos
 
-    def runPtfTest(self, ptfhost, testCase='', testParams={}, relax=False, pdb=False):
+    def runPtfTest(self, ptfhost, testCase='', testParams={}, relax=False, pdb=False,
+                   skip_pcap=False, test_subdir='py3'):
         """
             Runs QoS SAI test case on PTF host
 
@@ -143,6 +160,7 @@ class QosBase:
                 testCase (str): SAI tests test case name
                 testParams (dict): Map of test params required by testCase
                 relax (bool): Relax ptf verify packet requirements (default: False)
+                skip_pcap (bool): Skip pcap file generation to avoid OOM with high packet counts (default: False)
 
             Returns:
                 None
@@ -150,26 +168,32 @@ class QosBase:
             Raises:
                 RunAnsibleModuleFail if ptf test fails
         """
-        custom_options = " --disable-ipv6 --disable-vxlan --disable-geneve" \
+        ip_type = testParams.get("ip_type", "ipv4")
+        custom_options = " --disable-vxlan --disable-geneve" \
                          " --disable-erspan --disable-mpls --disable-nvgre"
+        if ip_type != "ipv6":
+            custom_options += " --disable-ipv6"
         # Append a suffix to the logfile name if log_suffix is present in testParams
         log_suffix = testParams.get("log_suffix", "")
         logfile_suffix = "_{0}".format(log_suffix) if log_suffix else ""
 
+        # Skip log_file (and thus pcap generation) if skip_pcap is True
+        log_file = None if skip_pcap else "/tmp/{0}{1}.log".format(testCase, logfile_suffix)
         ptf_runner(
             ptfhost,
             "saitests",
             testCase,
             platform_dir="ptftests",
             params=testParams,
-            log_file="/tmp/{0}{1}.log".format(testCase, logfile_suffix),  # Include suffix in the logfile name,
+            log_file=log_file,
             qlen=10000,
             is_python3=True,
             relax=relax,
             timeout=1850,
             socket_recv_size=16384,
             custom_options=custom_options,
-            pdb=pdb
+            pdb=pdb,
+            test_subdir=test_subdir
         )
 
 
@@ -331,12 +355,11 @@ class QosSaiBase(QosBase):
         )[0]).replace("oid:", '')
         bufferProfile.update({"bufferPoolRoid": bufferPoolRoid})
 
-    def __getBufferProfile(self, request, dut_asic, os_version, table, port, priorityGroup):
+    def __getBufferProfile(self, dut_asic, os_version, table, port, priorityGroup):
         """
             Get buffer profile attribute from Redis db
 
             Args:
-                request (Fixture): pytest request object
                 dut_asic(SonicAsic): Device Under Test (DUT)
                 table (str): Redis table name
                 port (str): DUT port alias
@@ -380,6 +403,7 @@ class QosSaiBase(QosBase):
                     "pool": "ingress_lossless_pool",
                     "xon": "0",
                     "xoff": "0",
+                    "xon_offset": "0",  # Required for Cisco 8000 gr2/gr2x/p200 ASICs
                     "size": "0",
                     "dynamic_th": "0",
                     "pg_q_alpha": "0",
@@ -458,6 +482,13 @@ class QosSaiBase(QosBase):
             Returns:
                 wredProfile (dict): Map of ECN/WRED attributes
         """
+        if table == "QUEUE" and dut_asic.sonichost.facts['switch_type'] == 'voq':
+            # For VoQ chassis, the buffer queues config is based on system port
+            if dut_asic.sonichost.is_multi_asic:
+                port = "{}|{}|{}".format(
+                    dut_asic.sonichost.hostname, dut_asic.namespace, port)
+            else:
+                port = "{}|Asic0|{}".format(dut_asic.sonichost.hostname, port)
         if check_qos_db_fv_reference_with_table(dut_asic):
             out = dut_asic.run_redis_cmd(
                 argv=[
@@ -613,6 +644,205 @@ class QosSaiBase(QosBase):
 
         return dutPortIps
 
+    def replaceNonExistentPortId(self, availablePortIds, portIds, mapDuplicatesToSameAvailable=False):
+        '''
+        if port id of availablePortIds/dst_port_ids is not existing in availablePortIds
+        replace it with correct one, make sure all port id is valid
+        e.g.
+            Given below parameter:
+                availablePortIds: [0, 2, 4, 6, 8, 10, 16, 18, 20, 22, 24, 26,
+                                   28, 30, 32, 34, 36, 38, 44, 46, 48, 50, 52, 54]
+                portIds: [1, 2, 2, 3, 3, 4, 5, 6, 6, 7, 7, 8, 9]
+            get result:
+                portIds: [0, 2, 10, 16, 18, 4, 20, 6, 22, 24, 26, 8, 28]
+        if mapDuplicatesToSameAvailable is True then the resulting portIds is allowed
+        to have duplicate entries and they will be mapped to the same available ports
+        e.g.
+            Given below parameter:
+                availablePortIds: [0, 2, 4, 6, 8, 10, 16, 18, 20, 22, 24, 26,
+                                   28, 30, 32, 34, 36, 38, 44, 46, 48, 50, 52, 54]
+                portIds: [1, 2, 2, 3, 3, 4, 5, 6, 6, 7, 7, 8, 9]
+            get result, the valid duplicates are kept and invalid are mapped to the same value:
+                portIds: [0, 2, 2, 10, 10, 4, 16, 6, 6, 18, 18, 8, 20]
+        '''
+        numNeeded = len(set(portIds)) if mapDuplicatesToSameAvailable else len(portIds)
+        numAvailable = len(availablePortIds)
+        if numNeeded > numAvailable:
+            logger.info(f'not enough ports for test, {numNeeded} ports needed > {numAvailable} ports available')
+            return False
+        if numAvailable != len(set(availablePortIds)):
+            logger.warning(f"duplicate ports found in availablePortIds: {availablePortIds}")
+            return False
+
+        # cache available as free port pool
+        freePorts = [pid for pid in availablePortIds]
+        removedPorts = set()
+
+        # record invalid port
+        # otherwise remove valid port from free port pool
+        invalid = {}
+        for idx, pid in enumerate(portIds):
+            # if we removed the port from freeports then it's still valid
+            if mapDuplicatesToSameAvailable and pid in removedPorts:
+                continue
+            if pid not in freePorts:
+                invalid.setdefault(pid, [])
+                invalid[pid].append(idx)
+            else:
+                freePorts.remove(pid)
+                removedPorts.add(pid)
+
+        # replace invalid port from free port pool
+        for pid, idxs in invalid.items():
+            # either map invalid duplicates to the same port or get a fresh one for all
+            if mapDuplicatesToSameAvailable:
+                newPid = freePorts.pop(0)
+            for idx in idxs:
+                if not mapDuplicatesToSameAvailable:
+                    newPid = freePorts.pop(0)
+                portIds[idx] = newPid
+
+        return True
+
+    def updateTestPortIdIp(self, dutConfig, get_src_dst_asic_and_duts, portSpeedCableLength=None, qosParams=None):
+        src_dut_index = get_src_dst_asic_and_duts['src_dut_index']
+        dst_dut_index = get_src_dst_asic_and_duts['dst_dut_index']
+        src_asic_index = get_src_dst_asic_and_duts['src_asic_index']
+        dst_asic_index = get_src_dst_asic_and_duts['dst_asic_index']
+        src_testPortIds = dutConfig["testPortIds"][src_dut_index][src_asic_index]
+        dst_testPortIds = dutConfig["testPortIds"][dst_dut_index][dst_asic_index]
+        # Keep src and dest ports separate so we can pick a valid replacement from the correct asic
+        src_portIdNames = []
+        src_portIds = []
+        dst_portIdNames = []
+        dst_portIds = []
+
+        for idName in dutConfig["testPorts"]:
+            if re.match(r'src_port\S+id', idName):
+                src_portIdNames.append(idName)
+                ipName = idName.replace('id', 'ip')
+                pytest_assert(
+                    ipName in dutConfig["testPorts"], 'Not find {} for {} in dutConfig'.format(ipName, idName))
+                src_portIds.append(dutConfig["testPorts"][idName])
+            elif re.match(r'dst_port\S+id', idName):
+                dst_portIdNames.append(idName)
+                ipName = idName.replace('id', 'ip')
+                pytest_assert(
+                    ipName in dutConfig["testPorts"], 'Not find {} for {} in dutConfig'.format(ipName, idName))
+                dst_portIds.append(dutConfig["testPorts"][idName])
+
+        # replace src and dst ports with valid choices from the appropriate asic
+        # filter the source ports to those with the correct profile if provided
+        if portSpeedCableLength:
+            dut_asic = get_src_dst_asic_and_duts['src_asic']
+            duthost = get_src_dst_asic_and_duts['src_dut']
+            pgs = None
+            if qosParams and "pgs" in qosParams:
+                pgs = qosParams["pgs"]
+                maxPg = max(pgs)
+                minPg = min(pgs)
+                if minPg == maxPg:
+                    pgs = str(minPg)
+                else:
+                    # valid PG pattern "[0-7]((-)[0-7])?"
+                    expectedRange = set(range(minPg, maxPg + 1))
+                    actualPgs = set(pgs)
+                    pytest_assert(actualPgs == expectedRange,
+                                  f"Invalid PGs {pgs}, should be a continuous range."
+                                  f"Expected {sorted(expectedRange)}, got {sorted(actualPgs)}")
+                    pgs = f"{minPg}-{maxPg}"
+            elif dutConfig.get("dualTor"):
+                pgs = "2-4"
+            else:
+                pgs = "3-4"
+
+            logger.debug(f"src_testPortIds before portSpeedCableLength filtering: {src_testPortIds}")
+            src_testPortIds = [id for id in src_testPortIds
+                               if portSpeedCableLength == self.getPortSpeedCableLength(
+                                    dut_asic,
+                                    duthost,
+                                    dutConfig["dutInterfaces"][id],
+                                    pgs
+                                )]
+            logger.debug(f"src_testPortIds after portSpeedCableLength filtering: {src_testPortIds}")
+
+            pytest_assert(len(src_testPortIds) > 0,
+                          f"No source ports found matching portSpeedCableLength={portSpeedCableLength}")
+
+        has_enough_src_ports = self.replaceNonExistentPortId(src_testPortIds, src_portIds)
+
+        # remove src ports from dst ports to avoid src and dst ports are the same on single asic
+        # if the dut or the asic is different then don't remove the src port ids
+        sameSrcDestDutAndAsic = src_dut_index == dst_dut_index and src_asic_index == dst_asic_index
+        if sameSrcDestDutAndAsic:
+            dst_testPortIds = list(set(dst_testPortIds) - set(src_portIds))
+        has_enough_dst_ports = self.replaceNonExistentPortId(dst_testPortIds, dst_portIds,
+                                                             mapDuplicatesToSameAvailable=True)
+
+        has_enough_ports = has_enough_src_ports and has_enough_dst_ports
+        if not has_enough_ports:
+            message = "Not enough test ports, "
+            if not has_enough_src_ports:
+                message += f"(need {len(src_portIds)} src ports, got {len(src_testPortIds)}) "
+            if not has_enough_dst_ports:
+                message += f"(need {len(dst_portIds)} dst ports, got {len(dst_testPortIds)})"
+            src_dut = get_src_dst_asic_and_duts['src_dut']
+            is_vs = dutConfig.get('dstDutAsic') == 'vs'
+            is_t2 = src_dut.facts.get('switch_type') == 'voq'
+            if is_vs and is_t2:
+                pytest.skip("For T2 VS platform: " + message)
+            pytest_assert(False, message)
+
+        # update dutConfig with corrected src ports and their IPs
+        for idx, idName in enumerate(src_portIdNames):
+            dutConfig["testPorts"][idName] = src_portIds[idx]
+            ipName = idName.replace('id', 'ip')
+            testPortIps = dutConfig["testPortIps"][src_dut_index][src_asic_index]
+            dutConfig["testPorts"][ipName] = testPortIps[src_portIds[idx]]['peer_addr']
+
+        # update dutConfig with corrected dst ports and their IPs
+        for idx, idName in enumerate(dst_portIdNames):
+            dutConfig["testPorts"][idName] = dst_portIds[idx]
+            ipName = idName.replace('id', 'ip')
+            testPortIps = dutConfig["testPortIps"][dst_dut_index][dst_asic_index]
+            dutConfig["testPorts"][ipName] = testPortIps[dst_portIds[idx]]['peer_addr']
+        logger.debug('updateTestPortIdIp dutConfig["testPorts"]: {}'.format(dutConfig["testPorts"]))
+
+        if qosParams is not None:
+            for idName in list(qosParams.keys()):
+                if re.match(r'src_port\S+ids?', idName):
+                    port_list = qosParams[idName]
+                    isList = True
+                    if not isinstance(port_list, list):
+                        port_list = [port_list]
+                        isList = False
+                    pytest_assert(self.replaceNonExistentPortId(src_testPortIds, port_list),
+                                  f"Not enough src test ports in qosParams for {idName}")
+
+                    # update qosParams for this param and remove from available src ports
+                    qosParams[idName] = port_list if isList else port_list[0]
+                    src_testPortIds = list(set(src_testPortIds) - set(port_list))
+                    # if same dut and same asic, then also remove from the dest ports
+                    if sameSrcDestDutAndAsic:
+                        dst_testPortIds = list(set(dst_testPortIds) - set(port_list))
+                elif re.match(r'dst_port\S+ids?', idName):
+                    port_list = qosParams[idName]
+                    isList = True
+                    if not isinstance(port_list, list):
+                        port_list = [port_list]
+                        isList = False
+                    pytest_assert(self.replaceNonExistentPortId(dst_testPortIds, port_list),
+                                  f"Not enough dst test ports in qosParams for {idName}")
+
+                    # update qosParams for this param and remove from available dest ports
+                    qosParams[idName] = port_list if isList else port_list[0]
+                    dst_testPortIds = list(set(dst_testPortIds) - set(port_list))
+                    # if same dut and same asic, then also remove from the src ports
+                    if sameSrcDestDutAndAsic:
+                        src_testPortIds = list(set(src_testPortIds) - set(port_list))
+
+            logger.debug(f'updateTestPortIdIp qosParams: {qosParams}')
+
     @pytest.fixture(scope='module')
     def swapSyncd_on_selected_duts(self, request, duthosts, creds, tbinfo, lower_tor_host,  # noqa: F811
                                    core_dump_and_config_check):  # noqa: F811
@@ -725,8 +955,12 @@ class QosSaiBase(QosBase):
                 pytest.skip(
                     "Did not find any frontend node that is multi-asic - so can't run single_dut_multi_asic tests")
             dst_dut_index = src_dut_index
-            src_asic_index = 0
-            dst_asic_index = 1
+            # Randomize ASIC selection
+            selected_dut = duthosts.frontend_nodes[src_dut_index]
+            num_frontend_asics = len(selected_dut.frontend_asics)
+            asic_indices = list(range(num_frontend_asics))
+            src_asic_index, dst_asic_index = random.sample(asic_indices, 2)
+            logger.info(f"Selected src asic index: {src_asic_index} and dest asic index: {dst_asic_index}")
 
         else:
             # Dealing with multi-dut
@@ -822,15 +1056,32 @@ class QosSaiBase(QosBase):
                       dst_port_ids: {}, get_src_dst_asic_and_duts: {}, uplinkPortIds: {}".format(
                       testPortIds, testPortIps, src_port_ids, dst_port_ids, get_src_dst_asic_and_duts, uplinkPortIds))
 
-        src_dut_port_ids = testPortIds[get_src_dst_asic_and_duts['src_dut_index']]
-        src_test_port_ids = src_dut_port_ids[get_src_dst_asic_and_duts['src_asic_index']]
-        dst_dut_port_ids = testPortIds[get_src_dst_asic_and_duts['dst_dut_index']]
-        dst_test_port_ids = dst_dut_port_ids[get_src_dst_asic_and_duts['dst_asic_index']]
+        # Use dynamic key fallback: some platforms (e.g., SPC2 SN3800 t1) may not have
+        # dut_index=0 as a key in testPortIds/testPortIps dicts
+        src_dut_idx = get_src_dst_asic_and_duts['src_dut_index']
+        dst_dut_idx = get_src_dst_asic_and_duts['dst_dut_index']
+        src_asic_idx = get_src_dst_asic_and_duts['src_asic_index']
+        dst_asic_idx = get_src_dst_asic_and_duts['dst_asic_index']
 
-        src_dut_port_ips = testPortIps[get_src_dst_asic_and_duts['src_dut_index']]
-        src_test_port_ips = src_dut_port_ips[get_src_dst_asic_and_duts['src_asic_index']]
-        dst_dut_port_ips = testPortIps[get_src_dst_asic_and_duts['dst_dut_index']]
-        dst_test_port_ips = dst_dut_port_ips[get_src_dst_asic_and_duts['dst_asic_index']]
+        if src_dut_idx not in testPortIds:
+            src_dut_idx = next(iter(testPortIds))
+            dst_dut_idx = src_dut_idx
+        if src_asic_idx not in testPortIds[src_dut_idx]:
+            src_asic_idx = next(iter(testPortIds[src_dut_idx]))
+            dst_asic_idx = src_asic_idx
+
+        src_dut_port_ids = testPortIds[src_dut_idx]
+        src_test_port_ids = src_dut_port_ids[src_asic_idx]
+        dst_dut_port_ids = testPortIds[dst_dut_idx]
+        dst_test_port_ids = dst_dut_port_ids[dst_asic_idx]
+
+        src_dut_port_ips = testPortIps[src_dut_idx]
+        src_test_port_ips = src_dut_port_ips[src_asic_idx]
+        dst_dut_port_ips = testPortIps[dst_dut_idx]
+        dst_test_port_ips = dst_dut_port_ips[dst_asic_idx]
+
+        # Determine if source and destination are on the same ASIC
+        sameSrcDestDutAndAsic = src_dut_idx == dst_dut_idx and src_asic_idx == dst_asic_idx
 
         if dstPorts is None:
             if dst_port_ids:
@@ -840,15 +1091,24 @@ class QosSaiBase(QosBase):
                     "Dest port id passed in qos.yml not valid"
                 )
                 dstPorts = dst_port_ids
-            elif len(dst_test_port_ids) >= 4:
-                dstPorts = [0, 2, 3]
-                if (get_src_dst_asic_and_duts["src_asic"].sonichost.facts["asic_type"]
-                        in ['cisco-8000']):
-                    dstPorts = [2, 3, 4]
-            elif len(dst_test_port_ids) == 3:
-                dstPorts = [0, 2, 2]
+            # When src and dst are on same ASIC, they share the same port list.
+            elif sameSrcDestDutAndAsic:
+                if len(dst_test_port_ids) >= 4:
+                    dstPorts = [0, 2, 3]
+                    if (get_src_dst_asic_and_duts["src_asic"].sonichost.facts["asic_type"]
+                            in ['cisco-8000']):
+                        dstPorts = [2, 3, 4]
+                elif len(dst_test_port_ids) == 3:
+                    dstPorts = [0, 2, 2]
+                else:
+                    dstPorts = [0, 0, 0]
             else:
-                dstPorts = [0, 0, 0]
+                if len(dst_test_port_ids) >= 3:
+                    dstPorts = [0, 1, 2]
+                elif len(dst_test_port_ids) == 2:
+                    dstPorts = [0, 1, 1]
+                else:
+                    dstPorts = [0, 0, 0]
 
         if srcPorts is None:
             if src_port_ids:
@@ -861,6 +1121,14 @@ class QosSaiBase(QosBase):
                 srcPorts = [random.choice(src_port_ids)]
             else:
                 srcPorts = [1]
+                for dstPortIndex in dstPorts:
+                    if dst_test_port_ips[dst_test_port_ids[dstPortIndex]]['peer_addr'] == \
+                            src_test_port_ips[src_test_port_ids[srcPorts[0]]]['peer_addr']:
+                        # this means the src port and the dst port are the members of the same portchannel
+                        # we try to avoid this as much as possible
+                        srcPorts = [len(src_test_port_ids) - 1]
+                        break
+
         if (get_src_dst_asic_and_duts["src_asic"].sonichost.facts["hwsku"]
                 in ["Cisco-8101-O8C48", "Cisco-8101-O8V48", "Cisco-8102-28FH-DPU-O-T1", "Cisco-8102-28FH-DPU-O"]):
             srcPorts = [testPortIds[0][0].index(uplinkPortIds[0])]
@@ -877,14 +1145,28 @@ class QosSaiBase(QosBase):
         )
         logging.debug("Test Port dst:{}, src:{}".format(dstPorts, srcPorts))
 
-        pytest_assert(
-            len(set(dstPorts).intersection(set(srcPorts))) == 0,
-            "Duplicate destination and source ports '{0}'".format(
-                set(dstPorts).intersection(set(srcPorts))
+        # Only check for port index overlap when source and destination are on the same ASIC.
+        # When on different ASICs, they use separate port lists, so index overlap doesn't
+        # imply physical port overlap.
+        if sameSrcDestDutAndAsic:
+            overlap = set(dstPorts).intersection(set(srcPorts))
+            pytest_assert(
+                len(overlap) == 0,
+                "Port index overlap detected on DUT[{0}] ASIC[{1}]: "
+                "source indices {2}, destination indices {3}, overlap {4}. "
+                "Since source and destination are on the same ASIC, this means the same "
+                "physical port(s) would be used for both source and destination, which is invalid.".format(
+                    src_dut_idx,
+                    src_asic_idx,
+                    set(srcPorts),
+                    set(dstPorts),
+                    overlap
+                )
             )
-        )
 
-        # TODO: Randomize port selection
+        random.shuffle(dstPorts)
+        random.shuffle(srcPorts)
+
         dstPort = dstPorts[0] if dst_port_ids else dst_test_port_ids[dstPorts[0]]
         dstVlan = dst_test_port_ips[dstPort]['vlan_id'] if 'vlan_id' in dst_test_port_ips[dstPort] else None
         dstPort2 = dstPorts[1] if dst_port_ids else dst_test_port_ids[dstPorts[1]]
@@ -959,7 +1241,7 @@ class QosSaiBase(QosBase):
     def dutConfig(
             self, request, duthosts, configure_ip_on_ptf_intfs, get_src_dst_asic_and_duts,
             lower_tor_host, tbinfo, dualtor_ports_for_duts, dut_qos_maps,  # noqa: F811
-            is_supported_per_dir, lossy_queue_traffic_direction
+            is_supported_per_dir, lossy_queue_traffic_direction, ip_type
     ):
         """
             Build DUT host config pertaining to QoS SAI tests
@@ -989,23 +1271,34 @@ class QosSaiBase(QosBase):
         downlinkPortIps = []
         downlinkPortNames = []
         sysPortMap = {}
-
         src_dut_index = get_src_dst_asic_and_duts['src_dut_index']
         src_asic_index = get_src_dst_asic_and_duts['src_asic_index']
         src_dut = get_src_dst_asic_and_duts['src_dut']
         dst_dut = get_src_dst_asic_and_duts['dst_dut']
         src_mgFacts = src_dut.get_extended_minigraph_facts(tbinfo)
         topo = tbinfo["topo"]["name"]
-        src_mgFacts['minigraph_ptf_indices'] = {
+
+        # Build a set of Ethernet ports to exclude (with 18.x.202.0/31 IPs)
+        excluded_ports = set()
+        excluded_ports.update(duthosts[0].get_backplane_ports())
+        # Filter minigraph_ptf_indices to exclude dynamic ports
+        src_mgFacts["minigraph_ptf_indices"] = {
             key: value
-            for key, value in src_mgFacts['minigraph_ptf_indices'].items()
-            if not key.startswith("Ethernet-BP")
-            }
-        src_mgFacts['minigraph_ports'] = {
+            for key, value in src_mgFacts["minigraph_ptf_indices"].items()
+            if key not in excluded_ports
+        }
+
+        # Filter minigraph_ports to exclude dynamic ports
+        src_mgFacts["minigraph_ports"] = {
             key: value
-            for key, value in src_mgFacts['minigraph_ports'].items()
-            if not key.startswith("Ethernet-BP")
-            }
+            for key, value in src_mgFacts["minigraph_ports"].items()
+            if key not in excluded_ports
+        }
+        bgp_peer_ip_key = "peer_ipv6" if ip_type == "ipv6" else "peer_ipv4"
+        ip_version = 6 if ip_type == "ipv6" else 4
+        vlan_info = {}
+
+        dualTor = request.config.getoption("--qos_dual_tor")
 
         # LAG ports in T1 TOPO need to be removed in Mellanox devices
         if topo in self.SUPPORTED_T0_TOPOS or (topo in self.SUPPORTED_PTF_TOPOS and isMellanoxDevice(src_dut)):
@@ -1014,6 +1307,11 @@ class QosSaiBase(QosBase):
             pytest_assert(
                 not src_dut.sonichost.is_multi_asic, "Fixture not supported on T0 multi ASIC"
             )
+            # TH6 lt2 selects test ports from PortChannel members; detect via hwsku hostvars like dutAsic.
+            _vendor = src_dut.facts["asic_type"]
+            _hostvars = src_dut.host.options['variable_manager']._hostvars[src_dut.hostname]
+            _th6_hwskus = "{0}_th6_hwskus".format(_vendor)
+            isBroadcomTH6Device = _th6_hwskus in _hostvars and src_mgFacts["minigraph_hwsku"] in _hostvars[_th6_hwskus]
             dutLagInterfaces = []
             testPortIds[src_dut_index] = {}
             for _, lag in src_mgFacts["minigraph_portchannels"].items():
@@ -1021,21 +1319,30 @@ class QosSaiBase(QosBase):
                     dutLagInterfaces.append(src_mgFacts["minigraph_ptf_indices"][intf])
 
             config_facts = duthosts.config_facts(host=src_dut.hostname, source="running")
+            vlan_info = config_facts[src_dut.hostname].get('VLAN', {})
             port_speeds = self.__buildPortSpeeds(config_facts[src_dut.hostname])
             low_speed_portIds = []
-            if src_dut.facts['hwsku'] in self.BREAKOUT_SKUS and 'backend' not in topo:
+            if src_dut.facts['hwsku'] in self.BREAKOUT_SKUS + self.LOW_SPEED_PORT_SKUS and 'backend' not in topo:
                 for speed, portlist in port_speeds.items():
                     if int(speed) < 40000:
                         for portname in portlist:
-                            low_speed_portIds.append(src_mgFacts["minigraph_ptf_indices"][portname])
+                            if portname in src_mgFacts["minigraph_ptf_indices"]:
+                                low_speed_portIds.append(src_mgFacts["minigraph_ptf_indices"][portname])
 
             testPortIds[src_dut_index][src_asic_index] = set(src_mgFacts["minigraph_ptf_indices"][port]
                                                              for port in src_mgFacts["minigraph_ports"].keys())
             testPortIds[src_dut_index][src_asic_index] -= set(dutLagInterfaces)
             testPortIds[src_dut_index][src_asic_index] -= set(low_speed_portIds)
+
             if isMellanoxDevice(src_dut):
+                if dualTor:
+                    # We need the uplink lag ports for dualtor scenario
+                    testPortIds[src_dut_index][src_asic_index] = \
+                        testPortIds[src_dut_index][src_asic_index].union(set(dutLagInterfaces))
                 # The last port is used for up link from DUT switch
                 testPortIds[src_dut_index][src_asic_index] -= {len(src_mgFacts["minigraph_ptf_indices"]) - 1}
+            if isBroadcomTH6Device:
+                testPortIds[src_dut_index][src_asic_index] = set(dutLagInterfaces)
             testPortIds[src_dut_index][src_asic_index] = sorted(testPortIds[src_dut_index][src_asic_index])
             pytest_require(len(testPortIds[src_dut_index][src_asic_index]) != 0,
                            "Skip test since no ports are available for testing")
@@ -1047,6 +1354,8 @@ class QosSaiBase(QosBase):
             dualTorPortIndexes[src_dut_index][src_asic_index] = []
             if 'backend' in topo:
                 intf_map = src_mgFacts["minigraph_vlan_sub_interfaces"]
+            elif isBroadcomTH6Device:
+                intf_map = src_mgFacts["minigraph_portchannel_interfaces"]
             else:
                 intf_map = src_mgFacts["minigraph_interfaces"]
 
@@ -1054,7 +1363,10 @@ class QosSaiBase(QosBase):
             for portConfig in intf_map:
                 intf = portConfig["attachto"].split(".")[0]
                 portIndex = src_mgFacts["minigraph_ptf_indices"][intf]
-                if ipaddress.ip_interface(portConfig['peer_addr']).ip.version == 4:
+                if ipaddress.ip_interface(portConfig['peer_addr']).ip.version == ip_version:
+                    if isBroadcomTH6Device:
+                        if intf in src_mgFacts["minigraph_portchannels"]:
+                            intf = src_mgFacts["minigraph_portchannels"][intf]['members'][0]
                     if portIndex in testPortIds[src_dut_index][src_asic_index]:
                         portIpMap = {'peer_addr': portConfig["peer_addr"]}
                         if 'vlan' in portConfig:
@@ -1062,19 +1374,6 @@ class QosSaiBase(QosBase):
                         dutPortIps[src_dut_index][src_asic_index].update({portIndex: portIpMap})
                         if intf in dualtor_ports_for_duts:
                             dualTorPortIndexes[src_dut_index][src_asic_index].append(portIndex)
-                    # If the leaf router is using separated DSCP_TO_TC_MAP on uplink/downlink ports.
-                    # we also need to test them separately
-                    # for mellanox device, we run it on t1 topo mocked by ptf32 topo
-                    if use_separated_upkink_dscp_tc_map and isMellanoxDevice(src_dut):
-                        neighName = src_mgFacts["minigraph_neighbors"].get(intf, {}).get("name", "").lower()
-                        if 't0' in neighName:
-                            downlinkPortIds.append(portIndex)
-                            downlinkPortIps.append(portConfig["peer_addr"])
-                            downlinkPortNames.append(intf)
-                        elif 't2' in neighName:
-                            uplinkPortIds.append(portIndex)
-                            uplinkPortIps.append(portConfig["peer_addr"])
-                            uplinkPortNames.append(intf)
                     if is_supported_per_dir:
                         neighName = src_mgFacts["minigraph_neighbors"].get(intf, {}).get("name", "").lower()
                         if 't1' in neighName:
@@ -1082,8 +1381,19 @@ class QosSaiBase(QosBase):
                             uplinkPortIps.append(portConfig["peer_addr"])
                             uplinkPortNames.append(intf)
 
+            # We need the IPs for portchannels in the dualtor scenario
+            src_asic = get_src_dst_asic_and_duts['src_asic']
+            if isMellanoxDevice(src_dut) and dualTor:
+                for iface, addr in src_asic.get_active_ip_interfaces(tbinfo, ip_type=ip_type).items():
+                    if iface.startswith("PortChannel"):
+                        for member in src_mgFacts["minigraph_portchannels"][iface]["members"]:
+                            portIndex = src_mgFacts["minigraph_ptf_indices"][member]
+                            portIpMap = {'peer_addr': addr[bgp_peer_ip_key]}
+                            dutPortIps[src_dut_index][src_asic_index].update({portIndex: portIpMap})
+
             if isMellanoxDevice(src_dut) and not is_supported_per_dir:
-                dualtor_dut_ports = dualtor_ports_for_duts if topo in self.SUPPORTED_PTF_TOPOS else None
+                # We always select the dualtor ports as source ports for dualtor scenario
+                dualtor_dut_ports = dualtor_ports_for_duts if dualTor else None
                 testPortIds[src_dut_index][src_asic_index] = self.select_port_ids_for_mellnaox_device(
                     src_dut, src_mgFacts, testPortIds[src_dut_index][src_asic_index], dualtor_dut_ports)
                 dualTorPortIndexes = testPortIds
@@ -1114,14 +1424,14 @@ class QosSaiBase(QosBase):
             testPortIds[src_dut_index] = {}
             for dut_asic in get_src_dst_asic_and_duts['all_asics']:
                 dutPortIps[src_dut_index][dut_asic.asic_index] = {}
-                for iface, addr in dut_asic.get_active_ip_interfaces(tbinfo).items():
+                for iface, addr in dut_asic.get_active_ip_interfaces(tbinfo, ip_type=ip_type).items():
                     vlan_id = None
                     if iface.startswith("Ethernet"):
                         portName = iface
                         if "." in iface:
                             portName, vlan_id = iface.split(".")
                         portIndex = src_mgFacts["minigraph_ptf_indices"][portName]
-                        portIpMap = {'peer_addr': addr["peer_ipv4"]}
+                        portIpMap = {'peer_addr': addr[bgp_peer_ip_key]}
                         if vlan_id is not None:
                             portIpMap['vlan_id'] = vlan_id
                         dutPortIps[src_dut_index][dut_asic.asic_index].update({portIndex: portIpMap})
@@ -1130,7 +1440,7 @@ class QosSaiBase(QosBase):
                             iter(src_mgFacts["minigraph_portchannels"][iface]["members"])
                         )
                         portIndex = src_mgFacts["minigraph_ptf_indices"][portName]
-                        portIpMap = {'peer_addr': addr["peer_ipv4"]}
+                        portIpMap = {'peer_addr': addr[bgp_peer_ip_key]}
                         dutPortIps[src_dut_index][dut_asic.asic_index].update({portIndex: portIpMap})
                     # If the leaf router is using separated DSCP_TO_TC_MAP on uplink/downlink ports.
                     # we also need to test them separately
@@ -1142,21 +1452,22 @@ class QosSaiBase(QosBase):
                         neighName = src_mgFacts["minigraph_neighbors"].get(portName, {}).get("name", "").lower()
                         if 't0' in neighName:
                             downlinkPortIds.append(portIndex)
-                            downlinkPortIps.append(addr["peer_ipv4"])
+                            downlinkPortIps.append(addr[bgp_peer_ip_key])
                             downlinkPortNames.append(portName)
                         elif 't2' in neighName:
                             uplinkPortIds.append(portIndex)
-                            uplinkPortIps.append(addr["peer_ipv4"])
+                            uplinkPortIps.append(addr[bgp_peer_ip_key])
                             uplinkPortNames.append(portName)
 
                 testPortIds[src_dut_index][dut_asic.asic_index] = sorted(
                     dutPortIps[src_dut_index][dut_asic.asic_index].keys())
 
                 if isMellanoxDevice(src_dut) and not is_supported_per_dir:
-                    # For T1 in dualtor scenario, we always select the dualtor ports as source ports
-                    dualtor_dut_ports = dualtor_ports_for_duts if 't1' in tbinfo['topo']['type'] else None
+                    # We always select the dualtor ports as source ports for mock dualtor t1
+                    dualtor_dut_ports = dualtor_ports_for_duts if dualTor else None
                     testPortIds[src_dut_index][dut_asic.asic_index] = self.select_port_ids_for_mellnaox_device(
                         src_dut, src_mgFacts, testPortIds[src_dut_index][dut_asic.asic_index], dualtor_dut_ports)
+                    dualTorPortIndexes = testPortIds
 
             # Need to fix this
             testPortIps[src_dut_index] = {}
@@ -1186,6 +1497,9 @@ class QosSaiBase(QosBase):
             src_namespace_prefix = src_asic.namespace + '|' if src_asic.namespace else f'Asic{src_asic.asic_index}|'
             for iface, addr in active_ips.items():
                 if iface.startswith("Ethernet") and ("Ethernet-Rec" not in iface):
+                    # Skip ports that are not mapped to a PTF port on this DUT
+                    if iface not in src_mgFacts["minigraph_ptf_indices"]:
+                        continue
                     portIndex = src_mgFacts["minigraph_ptf_indices"][iface]
                     portIpMap = {'peer_addr': addr["peer_ipv4"], 'port': iface}
                     dutPortIps[src_dut_index][src_asic_index].update({portIndex: portIpMap})
@@ -1202,6 +1516,9 @@ class QosSaiBase(QosBase):
                     portName = next(
                         iter(src_mgFacts["minigraph_portchannels"][iface]["members"])
                     )
+                    # Skip portchannels whose members are not mapped to PTF ports on this DUT
+                    if portName not in src_mgFacts["minigraph_ptf_indices"]:
+                        continue
                     portIndex = src_mgFacts["minigraph_ptf_indices"][portName]
                     portIpMap = {'peer_addr': addr["peer_ipv4"], 'port': portName}
                     dutPortIps[src_dut_index][src_asic_index].update({portIndex: portIpMap})
@@ -1241,6 +1558,9 @@ class QosSaiBase(QosBase):
                 active_ips = dst_asic.get_active_ip_interfaces(tbinfo)
                 for iface, addr in active_ips.items():
                     if iface.startswith("Ethernet") and ("Ethernet-Rec" not in iface):
+                        # Skip ports that are not mapped to a PTF port on this DUT
+                        if iface not in dst_mgFacts["minigraph_ptf_indices"]:
+                            continue
                         portIndex = dst_mgFacts["minigraph_ptf_indices"][iface]
                         portIpMap = {'peer_addr': addr["peer_ipv4"], 'port': iface}
                         dutPortIps[dst_dut_index][dst_asic_index].update({portIndex: portIpMap})
@@ -1257,6 +1577,9 @@ class QosSaiBase(QosBase):
                         portName = next(
                             iter(dst_mgFacts["minigraph_portchannels"][iface]["members"])
                         )
+                        # Skip portchannels whose members are not mapped to PTF ports on this DUT
+                        if portName not in dst_mgFacts["minigraph_ptf_indices"]:
+                            continue
                         portIndex = dst_mgFacts["minigraph_ptf_indices"][portName]
                         portIpMap = {'peer_addr': addr["peer_ipv4"], 'port': portName}
                         dutPortIps[dst_dut_index][dst_asic_index].update({portIndex: portIpMap})
@@ -1320,7 +1643,8 @@ class QosSaiBase(QosBase):
                     get_src_dst_asic_and_duts['dst_asic']:
                 dutTopo = dutTopo + "any"
             else:
-                dutTopo = dutTopo + topo
+                # Any t2 variant for gb asic has to use the gb/t2 qos params only.
+                dutTopo = dutTopo + "t2"
         elif dutTopo + topo in qosConfigs['qos_params'].get(dutAsic, {}):
             dutTopo = dutTopo + topo
         else:
@@ -1341,7 +1665,6 @@ class QosSaiBase(QosBase):
         except KeyError:
             pass
 
-        dualTor = request.config.getoption("--qos_dual_tor")
         if dualTor:
             testPortIds = dualTorPortIndexes
         testPorts = self.__buildTestPorts(request, testPortIds, testPortIps, src_port_ids, dst_port_ids,
@@ -1386,8 +1709,10 @@ class QosSaiBase(QosBase):
             "dutTopo": dutTopo,
             "srcDutInstance": src_dut,
             "dstDutInstance": dst_dut,
-            "dualTor": request.config.getoption("--qos_dual_tor"),
-            "dualTorScenario": len(dualtor_ports_for_duts) != 0 and "dualtor" not in tbinfo["topo"]["name"]
+            "dualTor": dualTor,
+            "dualTorScenario": len(dualtor_ports_for_duts) != 0 and "dualtor" not in tbinfo["topo"]["name"],
+            "ip_type": ip_type,
+            "vlan_info": vlan_info
         }
 
     @pytest.fixture(scope='class')
@@ -1423,6 +1748,9 @@ class QosSaiBase(QosBase):
             Returns:
                 None
         """
+        if get_src_dst_asic_and_duts['src_dut'].facts['asic_type'] == "cisco-8000":
+            yield
+            return
         all_asics = get_src_dst_asic_and_duts['all_asics']
 
         ipVersions = [{"ip_version": "ipv4"}, {"ip_version": "ipv6"}]
@@ -1441,11 +1769,198 @@ class QosSaiBase(QosBase):
                 a_asic.bgp_drop_rule(state="absent", **ipVersion)
 
     @pytest.fixture(scope='class')
+    def freeze_mux_for_qos(
+        self, duthosts, get_mux_status, tbinfo, upper_tor_host, lower_tor_host,  # noqa: F811
+        toggle_all_simulator_ports, active_active_ports, active_standby_ports,  # noqa: F811
+        mux_status_from_nic_simulator, nic_simulator_info  # noqa: F811
+    ):
+        """Keep dual-ToR mux ports stable during QoS tests.
+
+        Keep server traffic on the lower ToR and stop mux heartbeats while QoS
+        counters are measured. Restore automatic mux control after the tests.
+        """
+        is_dualtor = 'dualtor' in tbinfo['topo']['name']
+        if not is_dualtor:
+            yield
+            return
+
+        tor_hosts = (lower_tor_host, upper_tor_host)
+        mux_ports = set(active_standby_ports) | set(active_active_ports)
+        removed_session_ports = {tor_host.hostname: set() for tor_host in tor_hosts}
+        has_nic_simulator = nic_simulator_info[0] is not None
+        if active_active_ports and not has_nic_simulator:
+            logger.info('No NIC simulator on %s; verify active-active mux state on both ToRs',
+                        tbinfo['topo']['name'])
+
+        def linkmgrd_running(tor_host):
+            status = tor_host.shell(
+                'docker exec mux supervisorctl status linkmgrd',
+                module_ignore_errors=True)['stdout']
+            return 'RUNNING' in status
+
+        def start_linkmgrd(tor_host):
+            if not linkmgrd_running(tor_host):
+                tor_host.shell('docker exec mux supervisorctl start linkmgrd')
+            if not wait_until(30, 5, 0, linkmgrd_running, tor_host):
+                raise RuntimeError('linkmgrd did not start on {}'.format(tor_host.hostname))
+
+        def icmp_session_keys(tor_host, db):
+            keys = tor_host.shell(
+                "sonic-db-cli {} KEYS 'ICMP_ECHO_SESSION_TABLE:*'".format(db)
+            )['stdout_lines']
+            return [key.strip() for key in keys if key.strip()]
+
+        def mux_icmp_session_keys(tor_host, db):
+            # The ICMP offload key is table:vrf:interface:guid:type. Remove
+            # only sessions belonging to this testbed's mux interfaces.
+            return [key for key in icmp_session_keys(tor_host, db)
+                    if len(key.split(':')) == 5 and key.split(':')[2] in mux_ports]
+
+        def remove_mux_icmp_sessions(tor_host):
+            session_keys = mux_icmp_session_keys(tor_host, 'APPL_DB')
+            removed_session_ports[tor_host.hostname] = {
+                key.split(':')[2] for key in session_keys}
+            for key in session_keys:
+                # ProducerStateTable publishes a delete to icmporch. A plain
+                # Redis DEL would not reliably remove the ASIC session.
+                session_key = key.split(':', 1)[1]
+                script = ("import sys; "
+                          "from swsscommon.swsscommon import APPL_DB, DBConnector, ProducerStateTable; "
+                          "ProducerStateTable(DBConnector(APPL_DB, '/var/run/redis/redis.sock', True), "
+                          "'ICMP_ECHO_SESSION_TABLE')._del(sys.argv[1])")
+                tor_host.shell('docker exec swss python3 -c {} {}'.format(
+                    shlex.quote(script), shlex.quote(session_key)))
+            pytest_assert(
+                wait_until(30, 2, 0,
+                           lambda: not mux_icmp_session_keys(tor_host, 'APPL_DB')
+                           and not mux_icmp_session_keys(tor_host, 'STATE_DB')),
+                'ICMP offload sessions remain on {}'.format(tor_host.hostname))
+
+        def active_active_tor_status(tor_host, expected):
+            status = json.loads(tor_host.shell('show muxcable status --json')['stdout'])['MUX_CABLE']
+            return all(status.get(port, {}).get('STATUS') == expected
+                       and status[port].get('SERVER_STATUS') == expected
+                       for port in active_active_ports)
+
+        def active_active_ports_forward_only_on_lower():
+            if not has_nic_simulator:
+                # Some beds have active-active cables under a plain
+                # dualtor topology. The NIC simulator fixture returns no
+                # client there, so verify the state reported by both ToRs.
+                return (active_active_tor_status(lower_tor_host, 'active')
+                        and active_active_tor_status(upper_tor_host, 'standby'))
+            mux_status = mux_status_from_nic_simulator()
+            return len(mux_status) == len(active_active_ports) and all(
+                port_status.get(ActiveActivePortID.LOWER_TOR, False)
+                and not port_status.get(ActiveActivePortID.UPPER_TOR, True)
+                for port_status in mux_status.values())
+
+        def mux_status_recovered():
+            if active_standby_ports and not check_mux_status(duthosts, LOWER_TOR):
+                return False
+            if active_active_ports:
+                if has_nic_simulator:
+                    mux_status = mux_status_from_nic_simulator()
+                    if len(mux_status) != len(active_active_ports) or not all(
+                            port_status.get(ActiveActivePortID.UPPER_TOR, False)
+                            and port_status.get(ActiveActivePortID.LOWER_TOR, False)
+                            for port_status in mux_status.values()):
+                        return False
+                elif not (active_active_tor_status(lower_tor_host, 'active')
+                          and active_active_tor_status(upper_tor_host, 'active')):
+                    return False
+            for tor_host in tor_hosts:
+                status = json.loads(tor_host.shell('show muxcable status --json')['stdout'])['MUX_CABLE']
+                if not mux_ports.issubset(status) or any(
+                        status[port]['HEALTH'] != 'healthy'
+                        or status[port]['HWSTATUS'] != 'consistent'
+                        for port in mux_ports):
+                    return False
+                recovered_session_ports = {
+                    key.split(':')[2] for key in mux_icmp_session_keys(tor_host, 'APPL_DB')}
+                if not removed_session_ports[tor_host.hostname].issubset(recovered_session_ports):
+                    return False
+            return True
+
+        try:
+            # Recover from an interrupted run that left manual mode or a
+            # stopped linkmgrd behind.
+            for tor_host in tor_hosts:
+                tor_host.shell('sudo config muxcable mode auto all')
+            for tor_host in tor_hosts:
+                start_linkmgrd(tor_host)
+
+            if active_standby_ports:
+                toggle_all_simulator_ports(LOWER_TOR, retries=3)
+                check_result = wait_until(
+                    120, 10, 10, check_mux_status, duthosts, LOWER_TOR)
+                validate_check_result(check_result, duthosts, get_mux_status)
+
+            if active_active_ports:
+                active_commands = [
+                    'sudo config muxcable mode active {}'.format(port)
+                    for port in active_active_ports
+                ]
+                standby_commands = [
+                    'sudo config muxcable mode standby {}'.format(port)
+                    for port in active_active_ports
+                ]
+                lower_tor_host.shell_cmds(cmds=active_commands)
+                upper_tor_host.shell_cmds(cmds=standby_commands)
+
+                pytest_assert(
+                    wait_until(60, 5, 0, active_active_ports_forward_only_on_lower),
+                    'Active-active mux ports did not reach lower active / upper standby')
+
+            for tor_host in tor_hosts:
+                tor_host.shell('sudo config muxcable mode manual all')
+            if active_active_ports:
+                pytest_assert(active_active_ports_forward_only_on_lower(),
+                              'Active-active mux state changed after setting manual mode')
+            for tor_host in tor_hosts:
+                tor_host.shell('docker exec mux supervisorctl stop linkmgrd')
+                pytest_assert(not linkmgrd_running(tor_host),
+                              'linkmgrd is still running on {}'.format(tor_host.hostname))
+                remove_mux_icmp_sessions(tor_host)
+            logger.info('Frozen mux forwarding and stopped mux heartbeats for dual-ToR QoS tests')
+
+            yield
+        finally:
+            cleanup_errors = []
+            for tor_host in tor_hosts:
+                try:
+                    tor_host.shell('sudo config muxcable mode auto all')
+                except Exception as e:
+                    cleanup_errors.append(
+                        "failed to restore mux ports to auto mode on {}: {}".format(
+                            tor_host.hostname, e))
+            for tor_host in tor_hosts:
+                try:
+                    start_linkmgrd(tor_host)
+                except Exception as e:
+                    cleanup_errors.append(
+                        "failed to start linkmgrd on {}: {}".format(
+                            tor_host.hostname, e))
+
+            if not cleanup_errors:
+                try:
+                    if not wait_until(120, 10, 10, mux_status_recovered):
+                        raise RuntimeError('mux status did not recover after QoS tests')
+                except Exception as e:
+                    cleanup_errors.append(str(e))
+
+            if cleanup_errors:
+                raise RuntimeError("Dual-ToR QoS cleanup failed: {}".format(
+                    "; ".join(cleanup_errors)))
+
+            logger.info('Restored automatic mux control after dual-ToR QoS tests')
+
+    @pytest.fixture(scope='class')
     def stopServices(
         self, duthosts, get_src_dst_asic_and_duts, dut_disable_ipv6,
-        swapSyncd_on_selected_duts,
-        enable_container_autorestart, disable_container_autorestart, get_mux_status,  # noqa: F811
-        tbinfo, upper_tor_host, lower_tor_host, toggle_all_simulator_ports, active_standby_ports  # noqa: F811
+        swapSyncd_on_selected_duts, freeze_mux_for_qos,
+        enable_container_autorestart, disable_container_autorestart,
+        tbinfo, upper_tor_host  # noqa: F811
     ):
         """
             Stop services and dockers(lldp, bgpd, etc.) on DUT host prior to test start
@@ -1507,28 +2022,6 @@ class QosSaiBase(QosBase):
             logger.info("Changed feature {} state to {}".format(feature, state))
 
         is_dualtor = 'dualtor' in tbinfo['topo']['name']
-        is_dualtor_active_standby = is_dualtor and active_standby_ports
-        """ Stop mux container for dual ToR Active-Standby """
-        if is_dualtor:
-            if is_dualtor_active_standby:
-                toggle_all_simulator_ports(LOWER_TOR, retries=3)
-                check_result = wait_until(
-                    120, 10, 10, check_mux_status, duthosts, LOWER_TOR)
-                validate_check_result(check_result, duthosts, get_mux_status)
-
-            file = "/usr/local/bin/write_standby.py"
-            backup_file = "/usr/local/bin/write_standby.py.bkup"
-            try:
-                lower_tor_host.shell("ls %s" % file)
-                lower_tor_host.shell("sudo cp {} {}".format(file, backup_file))
-                lower_tor_host.shell("sudo rm {}".format(file))
-                lower_tor_host.shell("sudo touch {}".format(file))
-                lower_tor_host.shell("sudo chmod +x {}".format(file))
-            except Exception as e:
-                pytest.skip('file {} not found. Exception {}'.format(file, str(e)))
-
-            updateFeatureState(upper_tor_host, "mux", "disabled")
-            updateFeatureState(lower_tor_host, "mux", "disabled")
 
         src_services = [
             {"docker": src_asic.get_docker_name("radv"), "service": "radvd"},
@@ -1572,26 +2065,12 @@ class QosSaiBase(QosBase):
 
         src_dut.shell("sudo config bgp start all")
         if src_asic != dst_asic:
-            updateFeatureState(dst_asic, "lldp", "enabled")
+            updateFeatureState(dst_dut, "lldp", "enabled")
             with SafeThreadPoolExecutor(max_workers=8) as executor:
                 for service in dst_services:
                     executor.submit(updateDockerService, dst_dut, action="start", **service)
 
             dst_dut.shell("sudo config bgp start all")
-
-        """ Start mux conatiner for dual ToR """
-        if is_dualtor:
-            try:
-                lower_tor_host.shell("ls %s" % backup_file)
-                lower_tor_host.shell("sudo cp {} {}".format(backup_file, file))
-                lower_tor_host.shell("sudo chmod +x {}".format(file))
-                lower_tor_host.shell("sudo rm {}".format(backup_file))
-            except Exception as e:
-                pytest.skip('file {} not found. Exception {}'.format(backup_file, str(e)))
-
-            updateFeatureState(upper_tor_host, "mux", "enabled")
-            updateFeatureState(lower_tor_host, "mux", "enabled")
-            logger.info("Start mux container for dual ToR testbed")
 
         enable_container_autorestart(src_dut, testcase="test_qos_sai", feature_list=feature_list)
         if src_asic != dst_asic:
@@ -1683,12 +2162,33 @@ class QosSaiBase(QosBase):
                 if 'proxy_arp' in value:
                     logger.info('ARP proxy is {} on {}'.format(value['proxy_arp'], key))
 
+    def getPortSpeedCableLength(self, dut_asic, duthost, srcport, pgs):
+        profileName = self.__getBufferProfile(
+                    dut_asic,
+                    duthost.os_version,
+                    "BUFFER_PG_TABLE" if self.isBufferInApplDb(
+                        dut_asic) else "BUFFER_PG",
+                    srcport,
+                    pgs
+                )["profileName"]
+
+        if self.isBufferInApplDb(dut_asic):
+            profile_pattern = "^BUFFER_PROFILE_TABLE\\:pg_lossless_(.*)_profile$"
+        else:
+            profile_pattern = "^BUFFER_PROFILE\\|pg_lossless_(.*)_profile"
+        m = re.search(profile_pattern, profileName)
+        pytest_assert(m and m.group(1), f"Cannot find port speed/cable length for srcport {srcport} and pgs {pgs}")
+
+        portSpeedCableLength = m.group(1)
+        logger.debug(f"portSpeedCableLength of src port {srcport} is {portSpeedCableLength}")
+        return portSpeedCableLength
+
     @pytest.fixture(scope='class', autouse=True)
     def dutQosConfig(
-        self, duthosts, get_src_dst_asic_and_duts,
+        self, request, duthosts, get_src_dst_asic_and_duts,
         dutConfig, ingressLosslessProfile, ingressLossyProfile,
         egressLosslessProfile, egressLossyProfile, sharedHeadroomPoolSize,
-        tbinfo, lower_tor_host  # noqa: F811
+        tbinfo, lower_tor_host, ecnLosslessProfile  # noqa: F811
     ):
         """
             Prepares DUT host QoS configuration
@@ -1711,14 +2211,9 @@ class QosSaiBase(QosBase):
         logger.info(
             "Lossless Buffer profile selected is {}".format(profileName))
 
-        if self.isBufferInApplDb(dut_asic):
-            profile_pattern = "^BUFFER_PROFILE_TABLE\\:pg_lossless_(.*)_profile$"
-        else:
-            profile_pattern = "^BUFFER_PROFILE\\|pg_lossless_(.*)_profile"
-        m = re.search(profile_pattern, profileName)
-        pytest_assert(m.group(1), "Cannot find port speed/cable length")
-
-        portSpeedCableLength = m.group(1)
+        srcport = dutConfig["dutInterfaces"][dutConfig["testPorts"]["src_port_id"]]
+        portSpeedCableLength = self.getPortSpeedCableLength(dut_asic, duthost,
+                                                            srcport, "3-4")
 
         qosConfigs = dutConfig["qosConfigs"]
         dutAsic = dutConfig["dutAsic"]
@@ -1731,12 +2226,9 @@ class QosSaiBase(QosBase):
             sub_folder_dir = os.path.join(current_file_dir, "files/mellanox/")
             if sub_folder_dir not in sys.path:
                 sys.path.append(sub_folder_dir)
-            # For Mellanox T1, if tunnel qos remap is enabled, we need to enable dualTor flag to cover
-            # T1 in dualTor scenario
-            if is_tunnel_qos_remap_enabled(duthost) and 't1' in tbinfo["topo"]["name"]:
-                dualTor = True
-            else:
-                dualTor = dutConfig["dualTor"]
+
+            dualTor = request.config.getoption("--qos_dual_tor")
+
             import qos_param_generator
             dut_top = dutTopo if dutTopo in qosConfigs['qos_params']['mellanox'] else "topo-any"
             qpm = qos_param_generator.QosParamMellanox(qosConfigs['qos_params']['mellanox'][dut_top], dutAsic,
@@ -1759,8 +2251,8 @@ class QosSaiBase(QosBase):
             if 'platform_asic' in duthost.facts and duthost.facts['platform_asic'] == 'broadcom-dnx':
                 logger.info("THDI_BUFFER_CELL_LIMIT_SP is not valid for broadcom DNX - ignore dynamic buffer config")
                 qosParams = qosConfigs['qos_params'][dutAsic][dutTopo]
-            elif dutAsic == 'th5':
-                logger.info("Generator script not implemented for TH5")
+            elif dutAsic in ['th5', 'th6']:
+                logger.info("Generator script not implemented for TH5/6")
                 qosParams = qosConfigs['qos_params'][dutAsic][dutTopo]
             else:
                 bufferConfig = dutBufferConfig(duthost, dut_asic)
@@ -1823,13 +2315,44 @@ class QosSaiBase(QosBase):
             if dutTopo not in qosConfigs['qos_params'][dutAsic]:
                 qosConfigs['qos_params'][dutAsic][dutTopo] = {}
 
+            # On cross-asic (topo-t2) paths the 200G/1m backplane profile used to size egress
+            # memory lives on the egress ASIC (dst_asic) and the fabric/RP asic0, not src_asic.
+            # Only gb autogenerates egress memory on topo-t2; other asics use qos yaml values.
+            egr_mem_buffer_configs = None
+            if dutTopo == "topo-t2" and dutAsic == "gb":
+                dst_dut = get_src_dst_asic_and_duts['dst_dut']
+                dst_asic = get_src_dst_asic_and_duts['dst_asic']
+                pytest_assert(duthosts.supervisor_nodes,
+                              "No accessible supervisor node to read the fabric (RP asic0) "
+                              "backplane buffer config required to generate pkts_num_egr_mem")
+                rp_dut = duthosts.supervisor_nodes[0]
+                rp_asic = rp_dut.asics[0]
+
+                def _lossless_use_hbm(dut, asic):
+                    # When an ASIC offloads lossless to HBM, its backplane lossless PG lives in
+                    # HBM rather than SMS, so its PFC pause is not bounded by the SMS queue depth.
+                    asic_index = asic.asic_index if asic.get_asic_namespace() else None
+                    return get_device_property(dut, "lossless_use_hbm", asic_index) == "True"
+
+                egr_mem_buffer_configs = {
+                    "egress": {
+                        "bufferConfig": dutBufferConfig(dst_dut, dst_asic),
+                        "lossless_use_hbm": _lossless_use_hbm(dst_dut, dst_asic),
+                    },
+                    "fabric": {
+                        "bufferConfig": dutBufferConfig(rp_dut, rp_asic),
+                        "lossless_use_hbm": _lossless_use_hbm(rp_dut, rp_asic),
+                    },
+                }
+
             qpm = qos_param_generator.QosParamCisco(
                       qosConfigs['qos_params'][dutAsic][dutTopo],
                       duthost,
                       dutAsic,
                       dutTopo,
                       bufferConfig,
-                      portSpeedCableLength)
+                      portSpeedCableLength,
+                      egr_mem_buffer_configs)
 
             qosParams = qpm.run()
         elif dutAsic == 'vs':
@@ -1839,9 +2362,14 @@ class QosSaiBase(QosBase):
                 portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
         else:
             qosParams = qosConfigs['qos_params'][dutAsic][dutTopo]
+
+        # Get buffer config for all devices (not just cisco/broadcom)
+        bufferConfig = dutBufferConfig(duthost, dut_asic)
+
         yield {
             "param": qosParams,
             "portSpeedCableLength": portSpeedCableLength,
+            "bufferConfig": bufferConfig,
         }
 
     @pytest.fixture(scope='class')
@@ -1936,6 +2464,42 @@ class QosSaiBase(QosBase):
                 self.__loadSwssConfig(duthost)
             self.__deleteTmpSwitchConfig(duthost)
 
+    @pytest.fixture(scope='class', autouse=True)
+    def update_delay_first_probe_time_for_v6_top(self, get_src_dst_asic_and_duts, tbinfo, dutConfig):
+        """
+        Update delay first probe time for v6 t0 topology.
+        Because when generating arp by sending NS packet, the default delay first probe time is 5 seconds,
+        which is too short to let the ip neighbor status changed from delay to probe, then to fail.
+        Therefore, we need to update the delay first probe time to a very large value
+        so that the arp entries can work during executing the qos sai case.
+        """
+        ip_type = dutConfig.get('ip_type', 'ipv4')
+        if ip_type != 'ipv6' or 't0' not in tbinfo["topo"]["type"]:
+            yield
+            return
+
+        Vlan_name = list(dutConfig['vlan_info'].keys())[0]
+        dut_asic = get_src_dst_asic_and_duts['src_asic']
+        file_path_v6_delay_first_probe_time = f"/proc/sys/net/ipv6/neigh/{Vlan_name}/delay_first_probe_time"
+        cmd_get_v6_delay_first_probe_time = f"cat {file_path_v6_delay_first_probe_time}"
+
+        # a very large value 100000 seconds which far exceeds the qos sai case execution time
+        # so that the status of tested ip v6 neighbor item not be changed from delay to probe, then to fail.
+        new_v6_delay_first_probe_time = 100000
+
+        original_v6_delay_first_probe_time = dut_asic.shell(cmd_get_v6_delay_first_probe_time)['stdout']
+
+        cmd_update_v6_delay_first_probe_time = \
+            f"echo {new_v6_delay_first_probe_time} | sudo tee {file_path_v6_delay_first_probe_time}"
+        dut_asic.shell(cmd_update_v6_delay_first_probe_time)
+
+        yield
+
+        cmd_restore_v6_delay_first_probe_time = \
+            f"echo {original_v6_delay_first_probe_time} | sudo tee {file_path_v6_delay_first_probe_time}"
+        dut_asic.shell(cmd_restore_v6_delay_first_probe_time)
+        return
+
     @pytest.fixture(scope='function', autouse=True)
     def populateArpEntries_T2(
             self, duthosts, get_src_dst_asic_and_duts, ptfhost, dutTestParams, dutConfig):
@@ -1983,7 +2547,8 @@ class QosSaiBase(QosBase):
     @pytest.fixture(scope='class', autouse=True)
     def populateArpEntries(
         self, duthosts, get_src_dst_asic_and_duts, lossy_queue_traffic_direction,
-        ptfhost, dutTestParams, dutConfig, releaseAllPorts, handleFdbAging, tbinfo, lower_tor_host  # noqa: F811
+        ptfhost, dutTestParams, dutConfig, releaseAllPorts, handleFdbAging, tbinfo, lower_tor_host,  # noqa: F811
+        ip_type, update_delay_first_probe_time_for_v6_top  # noqa: F811
     ):
         """
             Update ARP entries of QoS SAI test ports
@@ -2012,13 +2577,19 @@ class QosSaiBase(QosBase):
 
         self.populate_arp_entries(
             get_src_dst_asic_and_duts, ptfhost, dutTestParams,
-            dutConfig, releaseAllPorts, handleFdbAging, tbinfo, lower_tor_host)
+            dutConfig, releaseAllPorts, handleFdbAging, tbinfo, lower_tor_host, ip_type)
 
         yield
         return
 
     @pytest.fixture(scope='module', autouse=True)
-    def dut_disable_ipv6(self, duthosts, tbinfo, lower_tor_host, swapSyncd_on_selected_duts):  # noqa: F811
+    def dut_disable_ipv6(self, duthosts, tbinfo, lower_tor_host, swapSyncd_on_selected_duts, ip_type):  # noqa: F811
+
+        if ip_type == "ipv6":
+            logger.info("skip dut_disable_ipv6 fixture for ipv6")
+            yield
+            return
+
         if 'dualtor' in tbinfo['topo']['name']:
             dut_list = [lower_tor_host]
         else:
@@ -2052,6 +2623,7 @@ class QosSaiBase(QosBase):
                 executor.submit(
                     config_reload,
                     duthost, config_source='config_db', safe_reload=True, check_intf_up_ports=True,
+                    wait_for_bgp=True,
                 )
 
     @pytest.fixture(scope='module', autouse=True)
@@ -2122,7 +2694,6 @@ class QosSaiBase(QosBase):
             pgs = "3-4"
 
         yield self.__getBufferProfile(
-            request,
             dut_asic,
             duthost.os_version,
             "BUFFER_PG_TABLE" if self.isBufferInApplDb(
@@ -2150,7 +2721,6 @@ class QosSaiBase(QosBase):
         duthost = get_src_dst_asic_and_duts['src_dut']
         dut_asic = get_src_dst_asic_and_duts['src_asic']
         yield self.__getBufferProfile(
-            request,
             dut_asic,
             duthost.os_version,
             "BUFFER_PG_TABLE" if self.isBufferInApplDb(
@@ -2187,7 +2757,6 @@ class QosSaiBase(QosBase):
             queues = "3-4"
 
         yield self.__getBufferProfile(
-            request,
             dut_asic,
             duthost.os_version,
             "BUFFER_QUEUE_TABLE" if self.isBufferInApplDb(
@@ -2238,7 +2807,6 @@ class QosSaiBase(QosBase):
                 queues = "0-2"
 
         egress_lossy_profile = self.__getBufferProfile(
-            request,
             dut_asic,
             duthost.os_version,
             "BUFFER_QUEUE_TABLE" if self.isBufferInApplDb(
@@ -2389,15 +2957,21 @@ class QosSaiBase(QosBase):
             Returns:
                 None
         """
-
-        for dut_asic in get_src_dst_asic_and_duts['all_asics']:
-            dut_asic.command("counterpoll watermark enable")
-            dut_asic.command("counterpoll queue enable")
+        for duthost in get_src_dst_asic_and_duts['all_duts']:
+            for asic in duthost.asics:
+                ConterpollHelper.enable_counterpoll(asic, ['watermark', 'queue'])
 
         time.sleep(70)
-        for dut_asic in get_src_dst_asic_and_duts['all_asics']:
-            dut_asic.command("counterpoll watermark disable")
-            dut_asic.command("counterpoll queue disable")
+
+        for duthost in get_src_dst_asic_and_duts['all_duts']:
+            for asic in duthost.asics:
+                ConterpollHelper.disable_counterpoll(asic, ['watermark', 'queue'])
+
+        yield
+
+        for duthost in get_src_dst_asic_and_duts['all_duts']:
+            for asic in duthost.asics:
+                ConterpollHelper.enable_counterpoll(asic, ['watermark', 'queue'])
 
     @pytest.fixture
     def blockGrpcTraffic(self, tbinfo, lower_tor_host, nic_simulator_info):   # noqa F811
@@ -2591,22 +3165,6 @@ class QosSaiBase(QosBase):
 
         return mapping
 
-    @pytest.fixture(autouse=False)
-    def skip_400g_longlink(
-            self,
-            get_src_dst_asic_and_duts,
-            dutQosConfig):
-        portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
-        m = re.search("([0-9]+)_([0-9]+)m", portSpeedCableLength)
-        if not m:
-            raise RuntimeError(
-                "Format error in portSpeedCableLength:{}".
-                format(portSpeedCableLength))
-        speed = int(m.group(1))
-        cable_length = int(m.group(2))
-        if speed >= 400000 and cable_length >= 120000:
-            pytest.skip("PGDrop test is not supported for 400G longlink.")
-
     def select_port_ids_for_mellnaox_device(self, duthost, mgFacts, testPortIds, dualtor_dut_ports=None):
         """
         For Nvidia devices, the tested ports must have the same cable length and speed.
@@ -2677,7 +3235,8 @@ class QosSaiBase(QosBase):
 
     def populate_arp_entries(
         self, get_src_dst_asic_and_duts,
-        ptfhost, dutTestParams, dutConfig, releaseAllPorts, handleFdbAging, tbinfo, lower_tor_host  # noqa: F811
+        ptfhost, dutTestParams, dutConfig, releaseAllPorts, handleFdbAging, tbinfo, lower_tor_host,  # noqa: F811
+        ip_type='ipv4'
     ):
         """
         Update ARP entries of QoS SAI test ports
@@ -2688,24 +3247,33 @@ class QosSaiBase(QosBase):
         dut_asic.command('sonic-clear arp')
 
         saiQosTest = None
-        if dutTestParams["topo"] in self.SUPPORTED_T0_TOPOS:
-            saiQosTest = "sai_qos_tests.ARPpopulate"
-        elif dutTestParams["topo"] in self.SUPPORTED_PTF_TOPOS:
-            saiQosTest = "sai_qos_tests.ARPpopulatePTF"
+        if ip_type == "ipv6":
+            saiQosTest = "sai_qos_tests.ARPpopulateIPv6"
         else:
-            for dut_asic in get_src_dst_asic_and_duts['all_asics']:
-                result = dut_asic.command("arp -n")
-                pytest_assert(result["rc"] == 0, "failed to run arp command on {0}".format(dut_asic.sonichost.hostname))
-                if result["stdout"].find("incomplete") == -1:
-                    saiQosTest = "sai_qos_tests.ARPpopulate"
+            if dutTestParams["topo"] in self.SUPPORTED_T0_TOPOS:
+                saiQosTest = "sai_qos_tests.ARPpopulate"
+            elif dutTestParams["topo"] in self.SUPPORTED_PTF_TOPOS:
+                saiQosTest = "sai_qos_tests.ARPpopulatePTF"
+            else:
+                for dut_asic in get_src_dst_asic_and_duts['all_asics']:
+                    result = dut_asic.command("arp -n")
+                    pytest_assert(result["rc"] == 0, "failed to run arp command on {0}".format(
+                        dut_asic.sonichost.hostname))
+                    if result["stdout"].find("incomplete") == -1:
+                        saiQosTest = "sai_qos_tests.ARPpopulate"
 
         if saiQosTest:
-            testParams = dutTestParams["basicParams"]
+            testParams = dict(dutTestParams["basicParams"])
             testParams.update(dutConfig["testPorts"])
             testParams.update({
                 "testPortIds": dutConfig["testPortIds"],
                 "testPortIps": dutConfig["testPortIps"],
-                "testbed_type": dutTestParams["topo"]
+                "testbed_type": dutTestParams["topo"],
+                "ip_type": ip_type,
+                # On t2-family topologies ARPpopulate pings from the DUT and needs to know
+                # whether either side is multi-asic to pick the right network namespace.
+                "src_is_multi_asic": get_src_dst_asic_and_duts['src_dut'].sonichost.is_multi_asic,
+                "dst_is_multi_asic": get_src_dst_asic_and_duts['dst_dut'].sonichost.is_multi_asic
             })
             self.runPtfTest(
                 ptfhost, testCase=saiQosTest, testParams=testParams
@@ -2772,16 +3340,6 @@ class QosSaiBase(QosBase):
         yield combined_ips_map
         configRoutePrefix(False)
 
-    @pytest.fixture(scope="function", autouse=False)
-    def skip_longlink(self, dutQosConfig):
-        portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
-        match = re.search("_([0-9]*)m", portSpeedCableLength)
-        if match and int(match.group(1)) > 2000:
-            pytest.skip(
-                "This test is skipped for longlink.")
-        yield
-        return
-
     @pytest.fixture(scope="class", autouse=False)
     def tc_to_dscp_count(self, get_src_dst_asic_and_duts):
         duthost = get_src_dst_asic_and_duts['src_dut']
@@ -2809,6 +3367,37 @@ class QosSaiBase(QosBase):
         return False
 
     @pytest.fixture(scope="function", autouse=False)
+    def disable_lldp_transmit_on_src_vm(self, duthosts, get_src_dst_asic_and_duts, tbinfo, nbrhosts, dutConfig,
+                                        dutTestParams, request):
+        if request.config.getoption("--neighbor_type") == "sonic":
+            yield
+            return
+
+        src_vm_host = None
+        if ('platform_asic' in dutTestParams["basicParams"] and
+                dutTestParams["basicParams"]["platform_asic"] in ["broadcom-dnx", "broadcom", "broadcom-legacy-th"]):
+            src_dut = get_src_dst_asic_and_duts['src_dut']
+            src_mgfacts = src_dut.get_extended_minigraph_facts(tbinfo)
+            src_intf = dutConfig['dutInterfaces'][dutConfig['testPorts']['src_port_id']]
+            src_vm_neighbor = src_mgfacts['minigraph_neighbors'][src_intf]
+            if src_vm_neighbor['name'] not in nbrhosts:
+                logger.info("Source peer %s is not a neighbor VM; no VM LLDP change", src_vm_neighbor['name'])
+                yield
+                return
+            src_vm_host = nbrhosts[src_vm_neighbor['name']]['host']
+            if isinstance(src_vm_host, EosHost):
+                logger.info("Disabling LLDP Transmit for %s's peer on %s" % (src_intf, src_vm_neighbor['name']))
+                src_vm_host.disable_lldp_transmit(src_vm_neighbor['port'])
+
+        yield
+
+        if ('platform_asic' in dutTestParams["basicParams"] and
+                dutTestParams["basicParams"]["platform_asic"] in ["broadcom-dnx", "broadcom", "broadcom-legacy-th"]):
+            if isinstance(src_vm_host, EosHost):
+                logger.info("Re-enabling LLDP Transmit for %s's peer on %s" % (src_intf, src_vm_neighbor['name']))
+                src_vm_host.enable_lldp_transmit(src_vm_neighbor['port'])
+
+    @pytest.fixture(scope="function", autouse=False)
     def change_lag_lacp_timer(self, duthosts, get_src_dst_asic_and_duts, tbinfo, nbrhosts, dutConfig, dutTestParams,
                               request):
         if request.config.getoption("--neighbor_type") == "sonic":
@@ -2816,7 +3405,7 @@ class QosSaiBase(QosBase):
             return
 
         if ('platform_asic' in dutTestParams["basicParams"] and
-                dutTestParams["basicParams"]["platform_asic"] == "broadcom-dnx"):
+                dutTestParams["basicParams"]["platform_asic"] in ["broadcom-dnx", "broadcom"]):
             dst_dut = get_src_dst_asic_and_duts['dst_dut']
             dst_mgfacts = dst_dut.get_extended_minigraph_facts(tbinfo)
             dst_interfaces = []
@@ -2840,7 +3429,14 @@ class QosSaiBase(QosBase):
                 neighbor_lag_intfs = [vm_neighbors[po_intf]['port'] for po_intf in po_interfaces]
                 neigh_intf = next(iter(po_interfaces.keys()))
                 peer_device = vm_neighbors[neigh_intf]['name']
-                vm_host = nbrhosts[peer_device]['host']
+                peer_info = nbrhosts[peer_device]
+                vm_host = peer_info['host']
+                if peer_info['is_multi_vrf_peer']:
+                    multi_vrf_data = nbrhosts[peer_device]['multi_vrf_data']
+                    orig_port = multi_vrf_data['orig_intf_map'][neighbor_lag_intfs[0]]
+                    logger.info("original port: {}".format(orig_port))
+                    neighbor_lag_intfs = []
+                    neighbor_lag_intfs.append(orig_port)
                 vm_host_neighbor_lag_members[vm_host] = []
                 num = 600
                 for neighbor_lag_member in neighbor_lag_intfs:
@@ -2852,12 +3448,430 @@ class QosSaiBase(QosBase):
 
         yield
         if ('platform_asic' in dutTestParams["basicParams"] and
-                dutTestParams["basicParams"]["platform_asic"] == "broadcom-dnx"):
+                dutTestParams["basicParams"]["platform_asic"] in ["broadcom-dnx", "broadcom"]):
             for vm_host, neighbor_lag_intfs in vm_host_neighbor_lag_members.items():
                 for neighbor_lag_member in neighbor_lag_intfs:
                     logger.info(
                         "Changing lacp timer multiplier to default for %s in %s" % (neighbor_lag_member, vm_host))
                     vm_host.no_lacp_time_multiplier(neighbor_lag_member)
+
+    @pytest.fixture(scope="function", autouse=False)
+    def permit_only_test_traffic_on_fanout(
+            self, get_src_dst_asic_and_duts, tbinfo,
+            nbrhosts, dutConfig, dutQosConfig,
+            conn_graph_facts, request):
+        """
+        Block non-test L2 traffic from reaching DUT ingress ports during QoS
+        headroom pool tests to prevent false InDiscard counter increments.
+
+        Configures the fanout switch to suppress noise reaching the DUT:
+        - on EOS via an egress MAC ACL whitelist (permit IP/IPv6/ARP, deny
+          all other ethertypes incl. LLDP 0x88CC, LACP 0x8809) plus
+          ``no lldp transmit/receive`` per interface;
+        - on SONiC via stopping the LLDP container only (partial coverage —
+          full L2 ACL filtering is tracked in #24236, see
+          ``_apply_sonic_filter`` for limitations).
+
+        Steps:
+        1. Stop DUT teamd lacpd (prevents LACP timeout detection)
+        2. Set EOS neighbor LACP timer multiplier to 600 (prevents EOS-side timeout)
+        3. Per-fanout: dispatch by fanout OS to apply the appropriate filter
+
+        Fanout dispatch:
+        - EOS fanout: egress MAC ACL + ``no lldp transmit/receive`` per interface
+        - SONiC fanout: stop LLDP container only (LLDP-stop-only, partial
+          coverage — see ``_apply_sonic_filter`` for limitations and
+          tracked issue #24236)
+
+        Note on change_lag_lacp_timer interaction: that fixture only activates
+        for broadcom-dnx platforms and operates on dst_port LAGs. This fixture
+        operates on src_port LAGs for Broadcom TH (7060CX), so there is no
+        overlap on the affected platform.
+
+        Only configured source ports are filtered. Destination ports are never
+        filtered because they do not contribute to the checked ingress-drop
+        counters. If LACP cannot be paused safely, source LAG members are left
+        unfiltered rather than risking a forwarding outage.
+        """
+        # Skip when neighbors are SONiC: this fixture's LACP-multiplier path is
+        # EOS-only, and physical fanout config does not apply to KVM/virtual
+        # topologies which are the typical --neighbor_type=sonic scenario.
+        if request.config.getoption("--neighbor_type") == "sonic":
+            yield
+            return
+
+        src_dut = get_src_dst_asic_and_duts['src_dut']
+        src_asic = get_src_dst_asic_and_duts['src_asic']
+        src_mgfacts = src_dut.get_extended_minigraph_facts(tbinfo)
+
+        # Only source ingress counters are checked for environmental drops.
+        # Filtering the destination is unnecessary and can break a
+        # single-member destination LAG by suppressing its LACP packets.
+        protected_port_ids = set()
+        try:
+            qos_param = dutQosConfig['param'].get(dutQosConfig['portSpeedCableLength'], {})
+            hdrm = qos_param.get('hdrm_pool_size', {}) or {}
+            for pid in hdrm.get('src_port_ids', []) or []:
+                protected_port_ids.add(int(pid))
+        except (KeyError, TypeError, AttributeError, ValueError) as e:
+            logger.warning("permit_only_test_traffic_on_fanout: "
+                           "failed to read hdrm_pool_size from dutQosConfig: %s", str(e))
+
+        if not protected_port_ids:
+            logger.info("permit_only_test_traffic_on_fanout: no source ports to protect")
+            yield
+            return
+
+        fanouthosts = request.getfixturevalue("fanouthosts")
+        src_interfaces = [dutConfig['dutInterfaces'][idx]
+                          for idx in sorted(protected_port_ids)
+                          if idx in dutConfig.get('dutInterfaces', {})]
+
+        logger.info(
+            "permit_only_test_traffic_on_fanout: protecting %d ports: %s",
+            len(src_interfaces), src_interfaces)
+
+        # Find LAG names containing any of the protected interfaces
+        portchannels = src_mgfacts.get('minigraph_portchannels', {})
+        lag_names = []
+        for port_ch, port_intf in portchannels.items():
+            for member in port_intf.get('members', []):
+                if member in src_interfaces:
+                    if port_ch not in lag_names:
+                        lag_names.append(port_ch)
+                        logger.debug("permit_only_test_traffic_on_fanout: "
+                                     "%s is member of %s", member, port_ch)
+                    break
+
+        # State tracking for teardown
+        eos_restore_list = []
+        fanout_restore_list = []
+        acl_created_fanouts = {}  # fanout_name -> fanout_os (for cleanup dispatch)
+        sonic_lldp_stopped = set()  # fanout names where we stopped lldp container
+        lacpd_stopped = False
+        acl_name = "QOS_TEST_WHITELIST"
+        teamd_docker = src_asic.get_docker_name("teamd")
+
+        try:
+            # --- Step 1 & 2: LACP-specific (only when ports are in LAG) ---
+            if lag_names:
+                logger.info(
+                    "permit_only_test_traffic_on_fanout: found %d LAGs, "
+                    "stopping lacpd and setting timer", len(lag_names))
+
+                # Step 1: Stop DUT teamd lacpd
+                result = src_dut.command(
+                    "docker exec {} supervisorctl stop lacpd".format(teamd_docker),
+                    module_ignore_errors=True)
+                if result.get('failed', False) or result.get('rc', 0) != 0:
+                    lag_members = {
+                        member
+                        for lag_name in lag_names
+                        for member in portchannels[lag_name].get('members', [])
+                    }
+                    src_interfaces = [
+                        interface for interface in src_interfaces
+                        if interface not in lag_members
+                    ]
+                    logger.warning(
+                        "permit_only_test_traffic_on_fanout: failed to stop lacpd "
+                        "(rc=%s); leaving LAG source ports unfiltered: %s",
+                        result.get('rc', '?'), sorted(lag_members))
+                    lag_names = []
+                else:
+                    lacpd_stopped = True
+                # Brief wait for any in-flight LACP PDU to drain
+                time.sleep(2)
+
+                # Step 2: Set EOS neighbor LACP timer multiplier to 600
+                lag_facts = src_dut.lag_facts(
+                    host=src_dut.hostname)['ansible_facts']['lag_facts']
+                vm_neighbors = src_mgfacts.get('minigraph_neighbors', {})
+
+                for lag_name in lag_names:
+                    if lag_name not in lag_facts.get('lags', {}):
+                        continue
+                    po_interfaces = lag_facts['lags'][lag_name]['po_config']['ports']
+                    for po_intf in po_interfaces:
+                        if po_intf not in vm_neighbors:
+                            continue
+                        peer_device = vm_neighbors[po_intf]['name']
+                        neighbor_port = vm_neighbors[po_intf]['port']
+                        if peer_device not in nbrhosts:
+                            continue
+                        vm_host = nbrhosts[peer_device]['host']
+                        if isinstance(vm_host, EosHost):
+                            logger.info(
+                                "permit_only_test_traffic_on_fanout: "
+                                "setting LACP multiplier 600 on %s %s",
+                                peer_device, neighbor_port)
+                            vm_host.set_interface_lacp_time_multiplier(
+                                neighbor_port, 600)
+                            eos_restore_list.append((vm_host, neighbor_port))
+            else:
+                logger.info("permit_only_test_traffic_on_fanout: "
+                            "no LAGs found, skipping LACP steps")
+
+            # --- Step 3: Per-fanout dispatch (LLDP suppression + ACL where supported) ---
+            # EOS path: egress MAC ACL whitelist (permit IP 0x0800 / IPv6 0x86DD /
+            # ARP 0x0806; deny all others including LLDP 0x88CC, LACP 0x8809) plus
+            # `no lldp transmit/receive` per interface.
+            # SONiC path: stop LLDP container only — see _apply_sonic_filter for
+            # limitations and tracked issue #24236.
+            # PFC (0x8808) is DUT-originated and travels DUT→fanout; the EOS
+            # egress ACL does not affect it. SONiC has no port-side filtering
+            # applied here, so PFC is naturally unaffected.
+            dev_conn = conn_graph_facts.get('device_conn', {})
+            # Restrict to only the source DUT's connections to avoid touching
+            # fanout ports of unrelated DUTs in multi-DUT topologies.
+            src_dut_conn = dev_conn.get(src_dut.hostname, {})
+
+            for dut_port, fanout_rec in src_dut_conn.items():
+                if dut_port not in src_interfaces:
+                    continue
+                fanout_name = str(fanout_rec['peerdevice'])
+                fanout_port = str(fanout_rec['peerport'])
+
+                if fanout_name not in fanouthosts:
+                    continue
+
+                fanout = fanouthosts[fanout_name]
+                fanout_os = fanout.get_fanout_os()
+
+                if fanout_os == 'eos':
+                    self._apply_eos_filter(
+                        fanout, fanout_name, fanout_port, acl_name,
+                        fanout_restore_list, acl_created_fanouts)
+                elif fanout_os == 'sonic':
+                    self._apply_sonic_filter(
+                        fanout, fanout_name, fanout_port,
+                        fanout_restore_list, sonic_lldp_stopped)
+                else:
+                    logger.warning(
+                        "permit_only_test_traffic_on_fanout: "
+                        "fanout OS '%s' not supported, skipping %s",
+                        fanout_os, fanout_name)
+
+        except Exception as e:
+            # Setup failed partway — run teardown for anything already configured
+            logger.error(
+                "permit_only_test_traffic_on_fanout: setup failed: %s. "
+                "Running partial teardown.", str(e))
+            self._teardown_test_traffic_filter(
+                src_dut, teamd_docker, lacpd_stopped,
+                eos_restore_list, fanout_restore_list,
+                acl_created_fanouts, sonic_lldp_stopped, acl_name, fanouthosts)
+            raise
+
+        eos_count = sum(1 for e in fanout_restore_list if e[0] == 'eos')
+        sonic_count = sum(1 for e in fanout_restore_list if e[0] == 'sonic')
+        logger.info(
+            "permit_only_test_traffic_on_fanout: setup complete — "
+            "EOS=%d ports (egress MAC ACL), SONiC=%d ports "
+            "(LLDP-stop on %d fanouts), %d LACP timers set",
+            eos_count, sonic_count, len(sonic_lldp_stopped),
+            len(eos_restore_list))
+
+        yield
+
+        self._teardown_test_traffic_filter(
+            src_dut, teamd_docker, lacpd_stopped,
+            eos_restore_list, fanout_restore_list,
+            acl_created_fanouts, sonic_lldp_stopped, acl_name, fanouthosts)
+
+    def _apply_eos_filter(self, fanout, fanout_name, fanout_port, acl_name,
+                          fanout_restore_list, acl_created_fanouts):
+        """Apply LLDP disable + egress MAC ACL on an EOS fanout port."""
+        try:
+            # Disable LLDP first; record immediately for restore
+            fanout.host.eos_config(
+                lines=['no lldp transmit', 'no lldp receive'],
+                parents=['interface %s' % fanout_port])
+            fanout_restore_list.append(
+                ('eos', fanout, fanout_name, fanout_port))
+        except Exception as e:
+            logger.warning(
+                "permit_only_test_traffic_on_fanout: "
+                "LLDP disable failed on EOS %s %s: %s",
+                fanout_name, fanout_port, str(e))
+            return
+
+        try:
+            # Create MAC ACL once per fanout
+            if fanout_name not in acl_created_fanouts:
+                fanout.host.eos_config(
+                    lines=[
+                        'permit any any ip',
+                        'permit any any ipv6',
+                        'permit any any arp',
+                        'deny any any',
+                    ],
+                    parents=['mac access-list %s' % acl_name])
+                acl_created_fanouts[fanout_name] = 'eos'
+            # Bind egress MAC ACL (out = fanout→DUT direction)
+            fanout.host.eos_config(
+                lines=['mac access-group %s out' % acl_name],
+                parents=['interface %s' % fanout_port])
+            logger.info(
+                "permit_only_test_traffic_on_fanout: protected EOS %s %s",
+                fanout_name, fanout_port)
+        except Exception as e:
+            logger.warning(
+                "permit_only_test_traffic_on_fanout: "
+                "ACL config failed on EOS %s %s: %s",
+                fanout_name, fanout_port, str(e))
+
+    def _apply_sonic_filter(self, fanout, fanout_name, fanout_port,
+                            fanout_restore_list, sonic_lldp_stopped):
+        """Apply partial filter on SONiC fanout: stop LLDP container only.
+
+        Why partial: Broadcom SONiC does not support egress ACL, so we
+        cannot replicate the EOS "egress on DUT-facing port" approach.
+        Applying ingress ACL on the DUT-facing port would filter the wrong
+        direction (DUT->fanout, blocking PFC). Applying ingress ACL on
+        VM-facing ports requires multi-tier topology discovery that is
+        out of scope for this PR.
+
+        What this DOES cover:
+        - Fanout-self originated LLDP, but only when the LLDP container is
+          running before the test. Fanouts where LLDP is already stopped
+          (e.g. Cisco 8101) are left untouched and are NOT restarted on
+          teardown, so the fixture never changes their LLDP state.
+
+        What this does NOT cover (limitation, tracked in #24236):
+        - VM-originated LLDP/LACP that transits through the SONiC fanout
+
+        Mitigations for the uncovered cases come from the existing
+        DUT-side defenses already applied by this fixture and stopServices:
+        - DUT teamd lacpd stopped (no LAG flap from blocked LACP)
+        - EOS neighbor LACP multiplier 600 (no EOS-side LAG flap)
+        - DUT LLDP/BGP/radvd stopped by stopServices fixture
+        """
+        # Stop the LLDP container only when it is *currently running*, and
+        # only restart in teardown the fanouts we actually stopped (tracked
+        # via sonic_lldp_stopped). Rationale: on some SONiC fanouts (e.g.
+        # Cisco 8101) LLDP is intentionally kept stopped/disabled; a symmetric
+        # "docker start" in teardown would wrongly turn it back on. Gating on
+        # the live running state means we (a) never start a container that was
+        # already down, and (b) leave such fanouts untouched. On fanouts where
+        # LLDP runs by default (e.g. Broadcom SONiC) behaviour is unchanged:
+        # it is stopped for the test and restored afterwards.
+        if fanout_name not in sonic_lldp_stopped:
+            try:
+                running = fanout.host.command(
+                    "docker ps -q --filter name=lldp --filter status=running",
+                    module_ignore_errors=True)
+                lldp_running = (not running.get('failed', False)
+                                and running.get('rc', 0) == 0
+                                and bool((running.get('stdout') or '').strip()))
+                if not lldp_running:
+                    logger.info(
+                        "permit_only_test_traffic_on_fanout: lldp already "
+                        "stopped on SONiC %s; leaving fanout untouched",
+                        fanout_name)
+                else:
+                    result = fanout.host.command(
+                        "docker stop lldp", module_ignore_errors=True)
+                    if result.get('failed', False) or result.get('rc', 0) != 0:
+                        logger.warning(
+                            "permit_only_test_traffic_on_fanout: "
+                            "docker stop lldp on SONiC %s returned rc=%s, "
+                            "output=%s", fanout_name, result.get('rc', '?'),
+                            result.get('stdout', result.get('stderr', '')))
+                    else:
+                        sonic_lldp_stopped.add(fanout_name)
+                        logger.info(
+                            "permit_only_test_traffic_on_fanout: stopped lldp "
+                            "container on SONiC %s", fanout_name)
+            except Exception as e:
+                logger.warning(
+                    "permit_only_test_traffic_on_fanout: "
+                    "failed to stop lldp on SONiC %s: %s",
+                    fanout_name, str(e))
+
+        # Track this port for restore symmetry. The actual SONiC defense is
+        # one-shot per fanout (LLDP container stop above); this per-port
+        # entry is bookkeeping for log-symmetry with the EOS path.
+        fanout_restore_list.append(
+            ('sonic', fanout, fanout_name, fanout_port))
+        logger.debug(
+            "permit_only_test_traffic_on_fanout: SONiC fanout %s associated "
+            "DUT port %s recorded; LLDP-stop already applied at fanout level",
+            fanout_name, fanout_port)
+
+    def _teardown_test_traffic_filter(
+            self, src_dut, teamd_docker, lacpd_stopped,
+            eos_restore_list, fanout_restore_list,
+            acl_created_fanouts, sonic_lldp_stopped, acl_name, fanouthosts):
+        """Reverse all changes made by permit_only_test_traffic_on_fanout."""
+        # Step 1 reverse: restart DUT lacpd FIRST (before timer restore)
+        if lacpd_stopped:
+            logger.info("permit_only_test_traffic_on_fanout: "
+                        "restarting lacpd in %s", teamd_docker)
+            result = src_dut.command(
+                "docker exec {} supervisorctl start lacpd".format(teamd_docker),
+                module_ignore_errors=True)
+            if result.get('failed', False) or result.get('rc', 0) != 0:
+                logger.error(
+                    "permit_only_test_traffic_on_fanout: lacpd restart "
+                    "FAILED — DUT may be left without LACP. Output: %s",
+                    result.get('stdout', result.get('stderr', 'unknown')))
+
+        # Step 2 reverse: restore EOS LACP timer
+        for vm_host, neighbor_port in eos_restore_list:
+            try:
+                vm_host.no_lacp_time_multiplier(neighbor_port)
+            except Exception as e:
+                logger.warning(
+                    "permit_only_test_traffic_on_fanout: "
+                    "failed to restore LACP timer: %s", str(e))
+
+        # Step 3 reverse: per-port LLDP/ACL teardown (dispatch by fanout_os)
+        for entry in fanout_restore_list:
+            fanout_os, fanout, fanout_name, fanout_port = entry
+            try:
+                if fanout_os == 'eos':
+                    fanout.host.eos_config(
+                        lines=['lldp transmit', 'lldp receive',
+                               'no mac access-group %s out' % acl_name],
+                        parents=['interface %s' % fanout_port])
+                elif fanout_os == 'sonic':
+                    # No per-port action: SONiC path only stops LLDP container
+                    # (see _apply_sonic_filter); LLDP container restart is
+                    # handled below per fanout, not per port.
+                    pass
+            except Exception as e:
+                logger.warning(
+                    "permit_only_test_traffic_on_fanout: "
+                    "failed to restore %s %s: %s",
+                    fanout_name, fanout_port, str(e))
+
+        # Delete ACL definition once per fanout (dispatch by recorded os)
+        for fanout_name, fanout_os in acl_created_fanouts.items():
+            try:
+                fanout = fanouthosts[fanout_name]
+                if fanout_os == 'eos':
+                    fanout.host.eos_config(
+                        lines=['no mac access-list %s' % acl_name])
+                # SONiC: no ACL was created in this version (see _apply_sonic_filter)
+            except Exception as e:
+                logger.warning(
+                    "permit_only_test_traffic_on_fanout: "
+                    "failed to delete ACL on %s: %s", fanout_name, str(e))
+
+        # Restart LLDP container on SONiC fanouts where we stopped it
+        for fanout_name in sonic_lldp_stopped:
+            try:
+                fanout = fanouthosts[fanout_name]
+                fanout.host.command(
+                    "docker start lldp", module_ignore_errors=True)
+            except Exception as e:
+                logger.warning(
+                    "permit_only_test_traffic_on_fanout: "
+                    "failed to restart lldp on SONiC %s: %s",
+                    fanout_name, str(e))
+
+        logger.info("permit_only_test_traffic_on_fanout: teardown complete")
 
     def copy_set_cir_script_cisco_8000(self, dut, ports, asic="", speed="10000000"):
         dshell_script = '''
@@ -2870,10 +3884,27 @@ def set_port_cir(interface, rate):
     sch.set_credit_cir(rate)
     sch.set_credit_eir_or_pir(rate, False)
 
+def get_sysport_macport(interface):
+  sai_lane = port_to_sai_lane_map[interface]
+  slice_id, ifg_id, serdes_id = sai_lane_to_slice_ifg_serdes(sai_lane)
+  mac_port = d0.get_mac_port(slice_id, ifg_id, serdes_id)
+  sys_port = find_system_port(slice_id, ifg_id, serdes_id)
+  return sys_port, mac_port
+
+
+def set_shaper_rate(interface, pir=5_000_000_000, ifpir=5_000_000_000):
+    sp, mp = get_sysport_macport(interface)
+    spsch = sp.get_scheduler()
+    sch = mp.get_scheduler()
+    for oq in range(8):
+        spsch.set_credit_pir(oq, pir)
+    sch.set_credit_cir(ifpir)
+    sch.set_credit_eir_or_pir(ifpir, False)
+
 '''
 
         for intf in ports:
-            dshell_script += f'\nset_port_cir("{intf}", {speed})'
+            dshell_script += f'\nset_shaper_rate("{intf}", {speed}, {speed})'
 
         copy_dshell_script_cisco_8000(dut, asic, dshell_script, script_name="set_scheduler.py")
 
@@ -2994,6 +4025,7 @@ def set_queue_pir(interface, queue, rate):
     @pytest.fixture(scope='class', autouse=True)
     def is_supported_per_dir(self, get_src_dst_asic_and_duts, tbinfo):  # noqa F811
         supported_per_dir_platform = ["Mellanox-SN5640-C448O16", "Mellanox-SN5640-C512S2",
+                                      "Mellanox-SN5640-C508O1X2", "Mellanox-SN5640-C512X2",
                                       "Mellanox-SN5600-C224O8", "Mellanox-SN5600-C256S1",
                                       "Arista-7060X6-16PE-384C-B-O128S2"]
         is_supported_per_dir = \
@@ -3012,6 +4044,11 @@ def set_queue_pir(interface, queue, rate):
             lossy_queue_dir_test = 'not care the traffic direction'
             logging.info(f"Device not support per dir: {lossy_queue_dir_test}")
         yield lossy_queue_dir_test
+
+    @pytest.fixture(scope='module', autouse=True)
+    def ip_type(self, tbinfo):
+        ip_type = "ipv6" if is_ipv6_only_topology(tbinfo) else "ipv4"
+        yield ip_type
 
     def get_src_and_dst_ports_when_support_per_dir(self, uplinkPortIds, downlinkPortIds, lossy_queue_traffic_direction):
         if 'src_uplink_dst_downlink' == lossy_queue_traffic_direction:
@@ -3069,7 +4106,7 @@ def set_queue_pir(interface, queue, rate):
         queue_dynamic_th_map = {}
         weights_list = []
         for queue in queue_table_postfix_list:
-            key_str = f"BUFFER_PROFILE_TABLE:queue{queue}_downlink_lossy_profile"
+            key_str = f"BUFFER_PROFILE_TABLE:queue{queue}_downlink_lossy_profile"  # noqa: E231
             dynamic_th_res = duthost.run_redis_cmd(argv=["redis-cli", "-n", 0, "HGET", key_str, "dynamic_th"])
             if dynamic_th_res:
                 queue_dynamic_th_map[queue] = dynamic_th_res[0]
@@ -3091,3 +4128,118 @@ def set_queue_pir(interface, queue, rate):
         sai_profile_content = duthost.shell(get_sai_profile_cmd)['stdout']
         logging.info(f"sai_profile_content: {sai_profile_content}")
         return "SAI_KEY_DISABLE_PORT_ALPHA=1" not in sai_profile_content
+
+    def copy_clear_pg_wm_script_cisco_8000(self, dut, ports, asic=""):
+        dshell_script = '''
+from common import *
+from sai_utils import *
+def clear_pg_watermark(interface):
+  port_oid = get_port_oid(interface)
+  port_api = sai_api_query(SAI_API_PORT)
+  num_ipgs_attr = sai_attribute_t(SAI_PORT_ATTR_NUMBER_OF_INGRESS_PRIORITY_GROUPS, 0)
+  port_api.get_port_attribute(port_oid, 1, num_ipgs_attr)
+  ipg_list = sai_object_list_t([0] * num_ipgs_attr.value.u32)
+  attr = sai_attribute_t(SAI_PORT_ATTR_INGRESS_PRIORITY_GROUP_LIST, ipg_list)
+  port_api.get_port_attribute(port_oid, 1, attr)
+  ipg_pylist  = ipg_list.to_pylist()
+  ipg_attr_ids = ingressPriorityGroupStatVec(1)
+  ipg_attr_ids[0] = SAI_INGRESS_PRIORITY_GROUP_STAT_SHARED_WATERMARK_BYTES
+  for ipg_oid in ipg_pylist:
+    getIngressPriorityGroupCountersExt(ipg_oid, ipg_attr_ids, SAI_STATS_MODE_READ_AND_CLEAR)
+'''
+
+        for intf in ports:
+            dshell_script += f'\nclear_pg_watermark("{intf}")'
+
+        copy_dshell_script_cisco_8000(dut, asic, dshell_script, script_name="clear_pg_wm.py")
+
+    @pytest.fixture(scope="function", autouse=False)
+    def clear_pg_wm(self, get_src_dst_asic_and_duts, dutConfig):
+        src_port = dutConfig['dutInterfaces'][dutConfig["testPorts"]["src_port_id"]]
+        src_dut = get_src_dst_asic_and_duts['src_dut']
+        src_asic = get_src_dst_asic_and_duts['src_asic']
+        src_index = src_asic.asic_index
+
+        if src_dut.facts['asic_type'] != "cisco-8000" or dutConfig["dutAsic"] not in ["gr2", "gr2x"]:
+            yield
+            return
+
+        interfaces = self.get_port_channel_members(src_dut, src_port)
+
+        self.copy_clear_pg_wm_script_cisco_8000(
+            dut=src_dut,
+            ports=interfaces,
+            asic=src_index)
+
+        src_dut.shell('sudo show platform npu script -s clear_pg_wm.py')
+
+        yield
+        return
+
+    @pytest.fixture(scope='class', autouse=True)
+    def ecnLosslessProfile(
+            self, request, duthosts, get_src_dst_asic_and_duts, dutConfig, tbinfo, lower_tor_host  # noqa F811
+    ):
+        """
+                   Retreives ecn lossless profile
+
+                   Args:
+                       request (Fixture): pytest request object
+                       duthost (AnsibleHost): Device Under Test (DUT)
+                       dutConfig (Fixture, dict): Map of DUT config containing dut interfaces,
+                       test port IDs, test port IPs,
+                       and test ports
+
+                   Returns:
+                       ecnLosslessProfile (dict): Map of ecn marking for lossless queue
+               """
+
+        dut_asic = get_src_dst_asic_and_duts['dst_asic']
+        dstport = dutConfig["dutInterfaces"][dutConfig["testPorts"]["dst_port_id"]]
+
+        yield self.__getEcnWredParam(
+            dut_asic,
+            "QUEUE",
+            dstport
+        )
+
+    @pytest.fixture(scope='class', autouse=True)
+    def enableECN(self, duthosts, get_src_dst_asic_and_duts):
+        """
+        By default WRED_ECN_QUEUE and WRED_ECN_PORT are disabled for polling.
+        Enable flexcounter groups WRED_ECN_QUEUE and WRED_ECN_PORT using counterpoll CLI
+        """
+        if get_src_dst_asic_and_duts['all_duts'][0].facts["asic_type"] == 'cisco-8000':
+            yield
+            return
+        counterpoll_configs = []
+        for duthost in get_src_dst_asic_and_duts['all_duts']:
+            for dut_asic in duthost.asics:
+                for group in ('WRED_ECN_QUEUE', 'WRED_ECN_PORT'):
+                    key = 'FLEX_COUNTER_TABLE|{}'.format(group)
+                    fields = dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'hgetall', key])
+                    counterpoll_configs.append((dut_asic, key, fields))
+
+        try:
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                for dut_asic in duthost.asics:
+                    try:
+                        ConterpollHelper.enable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
+                    except Exception as e:  # VS/KVM counterpoll may not support -n namespace
+                        logging.error(f"Failed to enable counterpoll for {dut_asic.hostname} with error: {e}")
+                duthost.command("sudo config save -y")
+
+            yield
+        finally:
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                for dut_asic in duthost.asics:
+                    try:
+                        ConterpollHelper.disable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
+                    except Exception as e:  # VS/KVM counterpoll may not support -n namespace
+                        logging.error(f"Failed to disable counterpoll for {dut_asic.hostname} with error: {e}")
+            for dut_asic, key, fields in counterpoll_configs:
+                dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'del', key])
+                if fields:
+                    dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'hset', key] + fields)
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                duthost.command("sudo config save -y")

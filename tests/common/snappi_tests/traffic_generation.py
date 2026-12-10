@@ -1,27 +1,41 @@
 """
 This module allows various snappi based tests to generate various traffic configurations.
 """
+import pytest
 import time
 import logging
 import re
+import sys
+import random
 import pandas as pd
 from datetime import datetime
+from pathlib import Path
+from tests.common.utilities import (wait, wait_until)   # noqa: F401
+from tabulate import tabulate
 
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.snappi_tests.common_helpers import get_egress_queue_count, pfc_class_enable_vector, \
-    get_lossless_buffer_size, get_pg_dropped_packets, \
+from tests.common.snappi_tests.common_helpers import config_capture_settings, get_egress_queue_count, \
+    pfc_class_enable_vector, get_lossless_buffer_size, get_pg_dropped_packets, \
     sec_to_nanosec, get_pfc_frame_count, packet_capture, get_tx_frame_count, get_rx_frame_count, \
     traffic_flow_mode, get_pfc_count, clear_counters, get_interface_stats, get_queue_count_all_prio, \
     get_pfcwd_stats, get_interface_counters_detailed
 from tests.common.snappi_tests.port import select_ports, select_tx_port
-from tests.common.snappi_tests.snappi_helpers import wait_for_arp, fetch_snappi_flow_metrics
-from .variables import pfcQueueGroupSize, pfcQueueValueDict
+from tests.common.snappi_tests.snappi_helpers import wait_for_arp, fetch_snappi_flow_metrics, \
+    fetch_flow_metrics_for_macsec, set_flow_transmit_state, are_flows_stopped    # noqa: F401
+from .variables import pfcQueueValueDict
+from .common_helpers import pfc_queue_group_size
 from tests.common.snappi_tests.snappi_fixtures import gen_data_flow_dest_ip
 from tests.common.cisco_data import is_cisco_device
 from tests.common.reboot import reboot
+from tests.common.macsec.macsec_helper import clear_macsec_counters, \
+    get_dict_macsec_counters  # noqa: F401
+from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
+from tests.common.snappi_tests.port import SnappiPortConfig
 
 # Imported to support rest_py in ixnetwork
+from ixnetwork_restpy import BadRequestError, IxNetworkError
 from ixnetwork_restpy.assistants.statistics.statviewassistant import StatViewAssistant
+from random import getrandbits
 
 
 logger = logging.getLogger(__name__)
@@ -30,6 +44,7 @@ SNAPPI_POLL_DELAY_SEC = 2
 CONTINUOUS_MODE = -5
 ANSIBLE_POLL_DELAY_SEC = 4
 UDP_PORT_START = 5000
+ECN_CAPABLE_TRANSPORT_1 = 1
 
 
 def setup_base_traffic_config(testbed_config,
@@ -201,41 +216,68 @@ def generate_test_flows(testbed_config,
         else:
             test_flow_name = "{} Prio {} Stream {}".format(data_flow_config["flow_name"], prio, flow_index)
         test_flow = testbed_config.flows.flow(name=test_flow_name)[-1]
-        test_flow.tx_rx.port.tx_name = base_flow_config["tx_port_name"]
-        test_flow.tx_rx.port.rx_name = base_flow_config["rx_port_name"]
-
-        eth, ipv4, udp = test_flow.packet.ethernet().ipv4().udp()
-        global UDP_PORT_START
-        src_port = UDP_PORT_START
-        UDP_PORT_START += number_of_streams
-        udp.src_port.increment.start = src_port
-        udp.src_port.increment.step = 1
-        udp.src_port.increment.count = number_of_streams
-
-        eth.src.value = base_flow_config["tx_mac"]
-        eth.dst.value = base_flow_config["rx_mac"]
-        if pfcQueueGroupSize == 8:
-            eth.pfc_queue.value = prio
+        ptype = "--snappi_macsec" in sys.argv
+        # Assign TX and RX port names to the flow
+        if ptype:
+            test_flow.tx_rx.device.tx_names = [
+                testbed_config.devices[len(testbed_config.devices)-1].ethernets[0].ipv4_addresses[0].name
+            ]
+            test_flow.tx_rx.device.rx_names = [
+                testbed_config.devices[prio].ethernets[0].ipv4_addresses[0].name
+            ]
+            test_flow.tx_rx.device.mode = test_flow.tx_rx.device.ONE_TO_ONE
+            test_flow.packet.ethernet().ipv4()
+            ip = test_flow.packet[-1]
+            eth = test_flow.packet[-2]
+            if pfc_queue_group_size() == 8:
+                eth.pfc_queue.value = prio
+            else:
+                eth.pfc_queue.value = pfcQueueValueDict[prio]
+            ip.priority.choice = ip.priority.DSCP
+            ip.priority.dscp.phb.value = random.choice(prio_dscp_map[prio])
+            ip.priority.dscp.ecn.value = (
+                ip.priority.dscp.ecn.CONGESTION_ENCOUNTERED if congested else
+                ip.priority.dscp.ecn.CAPABLE_TRANSPORT_1
+            )
+            snappi_extra_params.flow_name_prio_map[test_flow_name] = prio
         else:
-            eth.pfc_queue.value = pfcQueueValueDict[prio]
+            test_flow.tx_rx.port.tx_name = base_flow_config["tx_port_name"]
+            test_flow.tx_rx.port.rx_name = base_flow_config["rx_port_name"]
 
-        ipv4.src.value = base_flow_config["tx_port_config"].ip
-        ipv4.dst.value = gen_data_flow_dest_ip(base_flow_config["rx_port_config"].ip)
-        ipv4.priority.choice = ipv4.priority.DSCP
-        ipv4.priority.dscp.phb.values = prio_dscp_map[prio]
-        ipv4.priority.dscp.ecn.value = (ipv4.priority.dscp.ecn.CONGESTION_ENCOUNTERED if congested else
-                                        ipv4.priority.dscp.ecn.CAPABLE_TRANSPORT_1)
+            eth, ipv4, udp = test_flow.packet.ethernet().ipv4().udp()
+            global UDP_PORT_START
+            src_port = UDP_PORT_START
+            UDP_PORT_START += number_of_streams
+            udp.src_port.increment.start = src_port
+            udp.src_port.increment.step = 1
+            udp.src_port.increment.count = number_of_streams
+
+            eth.src.value = base_flow_config["tx_mac"]
+            eth.dst.value = base_flow_config["rx_mac"]
+            if pfc_queue_group_size() == 8:
+                eth.pfc_queue.value = prio
+            else:
+                eth.pfc_queue.value = pfcQueueValueDict[prio]
+
+            ipv4.src.value = base_flow_config["tx_port_config"].ip
+            ipv4.dst.value = gen_data_flow_dest_ip(base_flow_config["rx_port_config"].ip)
+            ipv4.priority.choice = ipv4.priority.DSCP
+            ipv4.priority.dscp.phb.values = prio_dscp_map[prio]
+            ipv4.priority.dscp.ecn.value = (ipv4.priority.dscp.ecn.CONGESTION_ENCOUNTERED if congested else
+                                            ipv4.priority.dscp.ecn.CAPABLE_TRANSPORT_1)
 
         test_flow.size.fixed = data_flow_config["flow_pkt_size"]
         test_flow.rate.percentage = data_flow_config["flow_rate_percent"][prio]
         if data_flow_config["flow_traffic_type"] == traffic_flow_mode.FIXED_DURATION:
             test_flow.duration.fixed_seconds.seconds = data_flow_config["flow_dur_sec"]
-            test_flow.duration.fixed_seconds.delay.nanoseconds = int(sec_to_nanosec
-                                                                     (data_flow_config["flow_delay_sec"]))
+            test_flow.duration.fixed_seconds.delay.nanoseconds = int(
+                sec_to_nanosec(data_flow_config["flow_delay_sec"])
+            )
         elif data_flow_config["flow_traffic_type"] == traffic_flow_mode.FIXED_PACKETS:
             test_flow.duration.fixed_packets.packets = data_flow_config["flow_pkt_count"]
-            test_flow.duration.fixed_packets.delay.nanoseconds = int(sec_to_nanosec
-                                                                     (data_flow_config["flow_delay_sec"]))
+            test_flow.duration.fixed_packets.delay.nanoseconds = int(
+                sec_to_nanosec(data_flow_config["flow_delay_sec"])
+            )
 
         test_flow.metrics.enable = True
         test_flow.metrics.loss = True
@@ -263,14 +305,14 @@ def generate_test_flows(testbed_config,
         test_flow_name_dut_rx_port_map[test_flow_name] = [base_flow_config["tx_port_config"].peer_port]
         test_flow_name_dut_tx_port_map[test_flow_name] = [base_flow_config["rx_port_config"].peer_port]
 
-    base_flow_config["test_flow_name_dut_rx_port_map"] = test_flow_name_dut_rx_port_map
-    base_flow_config["test_flow_name_dut_tx_port_map"] = test_flow_name_dut_tx_port_map
+        base_flow_config["test_flow_name_dut_rx_port_map"] = test_flow_name_dut_rx_port_map
+        base_flow_config["test_flow_name_dut_tx_port_map"] = test_flow_name_dut_tx_port_map
 
-    # If base_flow_config_list, exists, re-assign updated base_flow_config to it using flow_index.
-    if not snappi_extra_params.base_flow_config_list:
-        snappi_extra_params.base_flow_config = base_flow_config
-    else:
-        snappi_extra_params.base_flow_config_list[flow_index] = base_flow_config
+        # If base_flow_config_list, exists, re-assign updated base_flow_config to it using flow_index.
+        if not snappi_extra_params.base_flow_config_list:
+            snappi_extra_params.base_flow_config = base_flow_config
+        else:
+            snappi_extra_params.base_flow_config_list[flow_index] = base_flow_config
 
 
 def generate_background_flows(testbed_config,
@@ -303,41 +345,66 @@ def generate_background_flows(testbed_config,
     for prio in bg_flow_prio_list:
         # If flow_index exists, then flow name uses it to identify Stream-name.
         if flow_index is None:
-            bg_flow = testbed_config.flows.flow(name='{} Prio {}'.format(bg_flow_config["flow_name"], prio))[-1]
+            bg_flow_name = '{} Prio {}'.format(bg_flow_config["flow_name"], prio)
         else:
-            bg_flow = testbed_config.flows.flow(name='{} Prio {} Stream {}'.
-                                                format(bg_flow_config["flow_name"], prio, flow_index))[-1]
-
-        bg_flow.tx_rx.port.tx_name = base_flow_config["tx_port_name"]
-        bg_flow.tx_rx.port.rx_name = base_flow_config["rx_port_name"]
-
-        eth, ipv4, udp = bg_flow.packet.ethernet().ipv4().udp()
-        global UDP_PORT_START
-        src_port = UDP_PORT_START
-        UDP_PORT_START += number_of_streams
-        udp.src_port.increment.start = src_port
-        udp.src_port.increment.step = 1
-        udp.src_port.increment.count = number_of_streams
-
-        eth.src.value = base_flow_config["tx_mac"]
-        eth.dst.value = base_flow_config["rx_mac"]
-        if pfcQueueGroupSize == 8:
-            eth.pfc_queue.value = prio
+            bg_flow_name = '{} Prio {} Stream {}'.format(bg_flow_config["flow_name"], prio, flow_index)
+        bg_flow = testbed_config.flows.flow(name=bg_flow_name)[-1]
+        ptype = "--snappi_macsec" in sys.argv
+        # Assign TX and RX port names to the flow
+        if ptype:
+            bg_flow.tx_rx.device.tx_names = [
+                testbed_config.devices[len(testbed_config.devices)-1].ethernets[0].ipv4_addresses[0].name
+            ]
+            bg_flow.tx_rx.device.rx_names = [
+                testbed_config.devices[prio].ethernets[0].ipv4_addresses[0].name
+            ]
+            bg_flow.tx_rx.device.mode = bg_flow.tx_rx.device.ONE_TO_ONE
+            bg_flow.packet.ethernet().ipv4()
+            ip = bg_flow.packet[-1]
+            eth = bg_flow.packet[-2]
+            if pfc_queue_group_size() == 8:
+                eth.pfc_queue.value = prio
+            else:
+                eth.pfc_queue.value = pfcQueueValueDict[prio]
+            ip.priority.choice = ip.priority.DSCP
+            ip.priority.dscp.phb.value = random.choice(prio_dscp_map[prio])
+            ip.priority.dscp.ecn.value = (
+                ip.priority.dscp.ecn.CAPABLE_TRANSPORT_1)
+            snappi_extra_params.flow_name_prio_map[bg_flow_name] = prio
         else:
-            eth.pfc_queue.value = pfcQueueValueDict[prio]
+            bg_flow.tx_rx.port.tx_name = base_flow_config["tx_port_name"]
+            bg_flow.tx_rx.port.rx_name = base_flow_config["rx_port_name"]
 
-        ipv4.src.value = base_flow_config["tx_port_config"].ip
-        ipv4.dst.value = gen_data_flow_dest_ip(base_flow_config["rx_port_config"].ip)
-        ipv4.priority.choice = ipv4.priority.DSCP
-        ipv4.priority.dscp.phb.values = prio_dscp_map[prio]
-        ipv4.priority.dscp.ecn.value = (
-            ipv4.priority.dscp.ecn.CAPABLE_TRANSPORT_1)
+            eth, ipv4, udp = bg_flow.packet.ethernet().ipv4().udp()
+            global UDP_PORT_START
+            src_port = UDP_PORT_START
+            UDP_PORT_START += number_of_streams
+            udp.src_port.increment.start = src_port
+            udp.src_port.increment.step = 1
+            udp.src_port.increment.count = number_of_streams
+
+            eth.src.value = base_flow_config["tx_mac"]
+            eth.dst.value = base_flow_config["rx_mac"]
+            if pfc_queue_group_size() == 8:
+                eth.pfc_queue.value = prio
+            else:
+                eth.pfc_queue.value = pfcQueueValueDict[prio]
+
+            ipv4.src.value = base_flow_config["tx_port_config"].ip
+            ipv4.dst.value = gen_data_flow_dest_ip(base_flow_config["rx_port_config"].ip)
+            ipv4.priority.choice = ipv4.priority.DSCP
+            ipv4.priority.dscp.phb.values = prio_dscp_map[prio]
+            ipv4.priority.dscp.ecn.value = (
+                ipv4.priority.dscp.ecn.CAPABLE_TRANSPORT_1)
 
         bg_flow.size.fixed = bg_flow_config["flow_pkt_size"]
         bg_flow.rate.percentage = bg_flow_config["flow_rate_percent"]
-        bg_flow.duration.fixed_seconds.seconds = bg_flow_config["flow_dur_sec"]
-        bg_flow.duration.fixed_seconds.delay.nanoseconds = int(sec_to_nanosec
-                                                               (bg_flow_config["flow_delay_sec"]))
+        if bg_flow_config.get("flow_traffic_type") == traffic_flow_mode.FIXED_PACKETS:
+            bg_flow.duration.fixed_packets.packets = bg_flow_config["flow_pkt_count"]
+            bg_flow.duration.fixed_packets.delay.nanoseconds = int(sec_to_nanosec(bg_flow_config["flow_delay_sec"]))
+        else:
+            bg_flow.duration.fixed_seconds.seconds = bg_flow_config["flow_dur_sec"]
+            bg_flow.duration.fixed_seconds.delay.nanoseconds = int(sec_to_nanosec(bg_flow_config["flow_delay_sec"]))
 
         bg_flow.metrics.enable = True
         bg_flow.metrics.loss = True
@@ -429,6 +496,92 @@ def generate_pause_flows(testbed_config,
     pause_flow.metrics.loss = True
 
 
+def _rand_ipv6():
+    # 2007:db8::/32 is documentation range
+    return "2007:db8:%x:%x:%x:%x:%x:%x" % tuple(getrandbits(16) for _ in range(6))
+
+
+def generate_srv6_encap_flow(testbed_config,
+                             snappi_test_params: SnappiTestParams):
+    """
+    Create a single or multiple SRv6 (IPv6-in-IPv6) encapsulated flow based
+    on the snappi_test_params passed in.
+    Outer IPv6 header encapsulates an inner IPv6 packet.
+
+    Args:
+        testbed_config (obj): testbed L1/L2/L3 configuration
+        snappi_test_params (SnappiTestParams obj): additional parameters for Snappi
+                                                    traffic
+    """
+
+    base_flow_config = snappi_test_params.base_flow_config
+    pytest_assert(base_flow_config is not None, "Cannot find base flow configuration")
+    data_flow_config = snappi_test_params.traffic_flow_config.data_flow_config
+    pytest_assert(data_flow_config is not None, "Cannot find data flow configuration")
+
+    # Split flow rate equally amongst each dscp stream
+    per_dscp_stream_flow_rate = data_flow_config['flow_rate_percent'] // len(snappi_test_params.tx_dscp_values)
+    unique_tgen_rx_ports = set()
+
+    if isinstance(base_flow_config["tx_port_id"], int):
+        # If tx_port_id is an int, force a list type for easier access
+        base_flow_config["tx_port_id"] = [base_flow_config["tx_port_id"]]
+    if isinstance(base_flow_config["tx_port_config"], SnappiPortConfig):
+        base_flow_config["tx_port_config"] = [base_flow_config["tx_port_config"]]
+
+    for tx_config_idx in range(len(base_flow_config["tx_port_config"])):
+        for tx_dscp in snappi_test_params.tx_dscp_values:
+            tx_port_config = base_flow_config["tx_port_config"][tx_config_idx]
+            flow_name = f"{tx_port_config.peer_port} SRv6 Flow DSCP {tx_dscp}"
+            flow = testbed_config.flows.flow(name=flow_name)[-1]
+            flow.tx_rx.port.tx_name = base_flow_config["tx_port_name"][tx_config_idx]
+            rx_port_names = base_flow_config["rx_port_name"]
+            if isinstance(rx_port_names, list):
+                flow.tx_rx.port.rx_name = rx_port_names[tx_config_idx % len(rx_port_names)]
+            else:
+                flow.tx_rx.port.rx_name = rx_port_names
+
+            eth, outer_ipv6, inner_ipv6 = flow.packet.ethernet().ipv6().ipv6()
+            unique_tgen_rx_ports.add(flow.tx_rx.port.rx_name)
+
+            # Ethernet addressing (reuse existing base flow macs)
+            eth.src.value = base_flow_config["tx_mac"] if isinstance(base_flow_config["tx_mac"], str) else \
+                base_flow_config["tx_mac"][tx_config_idx]
+            eth.dst.value = base_flow_config["rx_mac"] if isinstance(base_flow_config["rx_mac"], str) else \
+                base_flow_config["rx_mac"][tx_config_idx]
+
+            # Outer IPv6 (SRv6 transport)
+            outer_ipv6.src.value = tx_port_config.ipv6
+            pytest_assert(outer_ipv6.src.value is not None, "Outer IPv6 source address is None")
+            outer_ipv6.dst.value = base_flow_config["rx_port_config"].ipv6
+            pytest_assert(outer_ipv6.dst.value is not None, "Outer IPv6 destination address is None")
+            ecn = ECN_CAPABLE_TRANSPORT_1  # ECN ECT(1)=1 ECN-capable
+            outer_ipv6.traffic_class.value = (tx_dscp << 2) | ecn
+            outer_ipv6.flow_label.value = getrandbits(20)
+
+            # Inner IPv6
+            inner_ipv6.src.value = _rand_ipv6()
+            inner_ipv6.dst.value = _rand_ipv6()
+            inner_ipv6.traffic_class.value = 0
+            inner_ipv6.flow_label.value = getrandbits(20)
+
+            flow.size.fixed = data_flow_config["flow_pkt_size"]
+            flow.rate.percentage = per_dscp_stream_flow_rate
+            if data_flow_config["flow_traffic_type"] == traffic_flow_mode.FIXED_DURATION:
+                flow.duration.fixed_seconds.seconds = data_flow_config["flow_dur_sec"]
+                flow.duration.fixed_seconds.delay.nanoseconds = int(sec_to_nanosec
+                                                                    (data_flow_config["flow_delay_sec"]))
+            elif data_flow_config["flow_traffic_type"] == traffic_flow_mode.FIXED_PACKETS:
+                flow.duration.fixed_packets.packets = data_flow_config["flow_pkt_count"]
+                flow.duration.fixed_packets.delay.nanoseconds = int(sec_to_nanosec
+                                                                    (data_flow_config["flow_delay_sec"]))
+            flow.metrics.enable = True
+            flow.metrics.loss = True
+
+    if snappi_test_params.packet_capture_type != packet_capture.NO_CAPTURE:
+        snappi_test_params.packet_capture_ports = list(unique_tgen_rx_ports)
+
+
 def clear_dut_interface_counters(duthost):
     """
     Clears the dut interface counter.
@@ -478,6 +631,289 @@ def clear_pfc_counter_after_storm(dut, port, pri):
     return False
 
 
+def check_for_crc_errors(api, snappi_extra_params):
+    """
+    Check for CRC errors in port statistics.
+    Args:
+        api (obj): snappi session
+    Returns:
+        None
+    """
+    ixnetwork = api._ixnetwork
+    port_metrics = StatViewAssistant(ixnetwork, 'Port Statistics')
+    for row in port_metrics.Rows:
+        if int(row['CRC Errors']) > 0:
+            for m_port in snappi_extra_params.multi_dut_params.multi_dut_ports:
+                if row['Stat Name'] == m_port['location']:
+                    pytest.fail("{} CRC Errors detected on Peer Port: {}, Peer Device: {}, snappi port: {}".format(
+                                row['CRC Errors'], m_port['peer_port'], m_port['peer_device'], row['Port Name']))
+
+
+def _configure_macsec_dut_sci_macs(ixnet, multi_dut_ports):
+    """
+    Set DutSciMac on each configured TGEN MACsec endpoint to the interface MAC
+    of the DUT or line-card that owns the corresponding ingress MACsec port.
+    """
+    ports_by_id = {int(port['port_id']): port for port in multi_dut_ports}
+    configured_endpoints = 0
+
+    eths = ixnet.Topology.find().DeviceGroup.find().Ethernet.find()
+    for eth in eths:
+        static_macsec_list = eth.StaticMacsec.find()
+        if not static_macsec_list:
+            continue
+
+        match = re.match(r'Ethernet Port (\d+)$', str(eth.Name))
+        pytest_assert(match, "Unable to determine port_id for TGEN MACsec endpoint {}".format(eth.Name))
+        port_id = int(match.group(1))
+        port = ports_by_id.get(port_id)
+        pytest_assert(port, "No DUT port information found for TGEN MACsec port_id {}".format(port_id))
+
+        sci_mac = port['duthost'].get_dut_iface_mac(port['peer_port'])
+        pytest_assert(
+            sci_mac,
+            "dut_sci_mac not found for port_id {} peer_port {} on {}".format(
+                port_id, port['peer_port'], port['duthost'].hostname))
+        static_macsec_list[0].DutSciMac.Single(sci_mac)
+        configured_endpoints += 1
+        logger.info(
+            "Set DutSciMac to %s for port_id %s (%s on %s)",
+            sci_mac, port_id, port['peer_port'], port['duthost'].hostname)
+
+    pytest_assert(configured_endpoints, "No TGEN MACsec endpoints found for DutSciMac configuration")
+
+
+def _apply_ixnetwork_traffic(ixnet):
+    try:
+        ixnet.Traffic.Apply()
+    except BadRequestError:
+        app_errors = ixnet.Globals.AppErrors.find().Error.find()
+        error_rows = []
+        for app_error in app_errors:
+            instances = [
+                ', '.join(instance.SourceValues)
+                for instance in app_error.Instance.find()
+            ]
+            error_rows.append([
+                app_error.ErrorLevel,
+                app_error.Name,
+                app_error.Description,
+                app_error.Provider,
+                '; '.join(instances),
+            ])
+        if error_rows:
+            logger.error(
+                "IxNetwork application errors:\n%s",
+                tabulate(
+                    error_rows,
+                    headers=["Level", "Name", "Description", "Provider", "Source"],
+                    tablefmt="psql",
+                ),
+            )
+        else:
+            logger.error("IxNetwork did not report application-error details")
+        raise
+
+
+def _log_in_flight_tgen_stats(tgen_stats, data_flow_names):
+    """Log per-flow TX/RX frame counts and throughput from ``tgen_curr_stats`` output."""
+    rows = []
+    for flow_name in data_flow_names:
+        key = flow_name.replace(' ', '_').lower()
+        rows.append([
+            flow_name,
+            tgen_stats.get(key + '_tx_pkts', 'n/a'),
+            tgen_stats.get(key + '_rx_pkts', 'n/a'),
+            tgen_stats.get(key + '_txrate_Gbps', 'n/a'),
+            tgen_stats.get(key + '_rxrate_Gbps', 'n/a'),
+        ])
+    logger.info(
+        "In-flight traffic statistics for flows:\n%s",
+        tabulate(rows, headers=["Flow", "Tx", "Rx", "Tx Gbps", "Rx Gbps"], tablefmt="psql"),
+    )
+
+
+def _capture_in_flight_tgen_stats(api, all_flow_names, ptype):
+    """Sample in-flight TGEN statistics for downstream verification.
+
+    Non-MACsec: Snappi flow metric objects (``.name``, ``.frames_tx``, etc.).
+    MACsec: dictionaries snapshotting the flow identity and frame counters.
+    """
+    if not ptype:
+        return fetch_snappi_flow_metrics(api, all_flow_names)
+    fields = ('Tx Port', 'Rx Port', 'PGID', 'Tx Frames', 'Rx Frames')
+    return [
+        {field: row[field] for field in fields}
+        for row in fetch_flow_metrics_for_macsec(api).Rows
+    ]
+
+
+def _log_in_flight_stats(api, in_flight_flow_metrics, data_flow_names, ptype, snappi_extra_params):
+    """Log in-flight traffic statistics (format depends on MACsec vs non-MACsec)."""
+    if not ptype:
+        traf_metrics = StatViewAssistant(
+            api._ixnetwork, 'Traffic Item Statistics').Rows
+        log_stats = tgen_curr_stats(traf_metrics, in_flight_flow_metrics, data_flow_names)
+        _log_in_flight_tgen_stats(log_stats, data_flow_names)
+    else:
+        _log_in_flight_macsec_flow_stats(in_flight_flow_metrics, data_flow_names, snappi_extra_params)
+
+
+def _macsec_row_identity(row):
+    """(Tx Port, Rx Port, PGID) of an IxNetwork Flow Statistics row, as stored in flow_name_stats_identity_map."""
+    return (row['Tx Port'], row['Rx Port'], int(row['PGID']))
+
+
+def _to_number(value):
+    """int value of a statistics cell, or None when the cell is blank (e.g. rows without a transmit side)."""
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _log_macsec_counter_diagnostics(api, flow_rows):
+    """Capture independent counter views without masking the original statistics failure."""
+    for caption in ('Flow Statistics', 'Traffic Item Statistics', 'Port Statistics'):
+        try:
+            if caption == 'Flow Statistics':
+                rows = flow_rows
+            else:
+                view = api._ixnetwork.Statistics.View.find(Caption='^{}$'.format(caption))
+                if not view:
+                    logger.error('MACsec counter diagnostics: %s view is unavailable', caption)
+                    continue
+                rows = StatViewAssistant(api._ixnetwork, caption).Rows
+            logger.error('MACsec counter diagnostics, %s:\n%s', caption,
+                         tabulate(rows.RawData, headers=rows.Columns, tablefmt='psql'))
+        except IxNetworkError:
+            logger.exception('Could not collect MACsec counter diagnostics for %s', caption)
+
+
+def _wait_for_macsec_flow_statistics(api, identity_map, max_attempts=20):
+    """Wait for engine completion and stable, consistent final counters for all registered flows."""
+    tracked_identities = set(identity_map.values())
+    previous_counts = None
+    fields = ('Tx Frames', 'Rx Frames', 'Tx Frame Rate', 'Rx Frame Rate')
+    for attempt in range(max_attempts):
+        rows = fetch_flow_metrics_for_macsec(api).Rows
+        traffic_state = api._ixnetwork.Traffic.State
+        counts = {}
+        pending = []
+        nonzero_rates = []
+        if traffic_state not in ('stopped', 'stoppedWaitingForStats'):
+            pending.append('Traffic engine has not stopped: {}'.format(traffic_state))
+        for row in rows:
+            identity = _macsec_row_identity(row)
+            if identity not in tracked_identities:
+                continue
+            try:
+                tx_frames, rx_frames = (int(row[field]) for field in fields[:2])
+                tx_rate, rx_rate = (float(row[field]) for field in fields[2:])
+            except (TypeError, ValueError):
+                pending.append('{} has incomplete counters or rates'.format(identity))
+                continue
+            if identity in counts:
+                pending.append('{} has duplicate statistics rows'.format(identity))
+            counts[identity] = (tx_frames, rx_frames)
+            if (tx_frames <= 0 or not 0 <= rx_frames <= tx_frames
+                    or not 0 <= tx_rate < float('inf') or not 0 <= rx_rate < float('inf')):
+                pending.append('{}: TX={}, RX={}, TX rate={}, RX rate={}'.format(
+                    identity, tx_frames, rx_frames, tx_rate, rx_rate))
+            elif tx_rate != 0 or rx_rate != 0:
+                nonzero_rates.append('{}: TX rate={}, RX rate={}'.format(identity, tx_rate, rx_rate))
+
+        missing = tracked_identities - counts.keys()
+        if missing:
+            pending.append('Missing statistics for {}'.format(sorted(missing)))
+        if not pending and counts == previous_counts:
+            if nonzero_rates:
+                logger.warning(
+                    'MACsec Flow Statistics retains nonzero rates after engine completion (%s); '
+                    'using stable final frame counters: %s', traffic_state, '; '.join(nonzero_rates))
+            return rows
+        previous_counts = counts if not pending else None
+        logger.info('Waiting for final MACsec statistics, snapshot %s/%s: %s',
+                    attempt + 1, max_attempts, '; '.join(pending) or 'checking counter stability')
+        if attempt + 1 < max_attempts:
+            time.sleep(SNAPPI_POLL_DELAY_SEC)
+
+    _log_macsec_counter_diagnostics(api, rows)
+    pytest_assert(False, 'MACsec flow statistics did not settle after {} snapshots: {}'.format(
+        max_attempts, '; '.join(pending) or 'counters are still changing'))
+
+
+def _log_in_flight_macsec_flow_stats(in_flight_flow_metrics, data_flow_names, snappi_extra_params):
+    """Log per-flow TX/RX frame counts from in-flight MACsec TGEN flow statistics."""
+    prio_count = 7
+    flow_names, pgids, tx_frames, rx_frames = [], [], [], []
+    identity_map = snappi_extra_params.flow_name_stats_identity_map
+    if identity_map:
+        # Tests that register their flows per (Tx Port, Rx Port, PGID), e.g. the M2O tests
+        identity_to_flow_name = {identity: name for name, identity in identity_map.items()}
+        for fs in in_flight_flow_metrics:
+            identity = _macsec_row_identity(fs)
+            if identity in identity_to_flow_name and (_to_number(fs['Tx Frames']) or 0) != 0:
+                flow_names.append(identity_to_flow_name[identity])
+                pgids.append(identity[2] % prio_count)
+                tx_frames.append(fs['Tx Frames'])
+                rx_frames.append(fs['Rx Frames'])
+    else:
+        for fs in in_flight_flow_metrics:
+            if int(fs['PGID']) % prio_count in snappi_extra_params.flow_name_prio_map.values() and \
+               fs['Rx Port'] == snappi_extra_params.base_flow_config["rx_port_name"] and \
+               int(fs['Tx Frames']) != 0:
+                flow_names.append(fs['Tx Port'] + "->" + fs['Rx Port'])
+                pgids.append(int(fs['PGID']) % prio_count)
+                tx_frames.append(fs['Tx Frames'])
+                rx_frames.append(fs['Rx Frames'])
+    rows = list(zip(flow_names, pgids, tx_frames, rx_frames))
+    logger.info(
+        "In-flight traffic statistics for flows:\n%s",
+        tabulate(rows, headers=["Flow", "Prio", "Tx", "Rx"], tablefmt="psql"),
+    )
+
+
+def _stop_macsec_data_flows(api, all_flow_names, data_flow_names):
+    ixnet = api._ixnetwork
+    pause_flow_names = set(all_flow_names) - set(data_flow_names)
+    pytest_assert(pause_flow_names,
+                  "Cannot stop MACsec data flows without identifying the pause flow")
+
+    traffic_items = list(ixnet.Traffic.TrafficItem.find())
+    pause_traffic_items = [
+        traffic_item for traffic_item in traffic_items
+        if traffic_item.Name in pause_flow_names
+    ]
+    pytest_assert(
+        len(pause_traffic_items) == len(pause_flow_names),
+        "Expected MACsec pause traffic items {}, found {}".format(
+            sorted(pause_flow_names),
+            sorted(traffic_item.Name for traffic_item in pause_traffic_items)
+        )
+    )
+
+    data_traffic_items = [
+        traffic_item for traffic_item in traffic_items
+        if traffic_item.Name not in pause_flow_names
+    ]
+    pytest_assert(data_traffic_items, "No MACsec data traffic items found to stop")
+
+    # IxNetwork does not reliably quiesce Quick Flow Group rates when traffic
+    # items are stopped individually. Stop everything so the pause is released
+    # and buffered data can drain before final loss verification. Restarting the
+    # pause item resets the Quick Flow Group counters returned by IxNetwork.
+    in_flight_flow_metrics = _capture_in_flight_tgen_stats(api, all_flow_names, ptype=True)
+    ixnet.Traffic.StopStatelessTrafficBlocking()
+    traffic_state = ixnet.Traffic.State
+    logger.info("IxNetwork traffic state after blocking stop: %s", traffic_state)
+    pytest_assert(
+        traffic_state in ('stopped', 'stoppedWaitingForStats'),
+        "IxNetwork traffic did not stop; current state is {}".format(traffic_state)
+    )
+    return in_flight_flow_metrics
+
+
 def run_traffic(duthost,
                 api,
                 config,
@@ -501,11 +937,90 @@ def run_traffic(duthost,
         switch_device_results (dict): statistics from DUT on both TX and RX and per priority
         in_flight_flow_metrics (snappi metrics object): in-flight statistics per flow from TGEN
                                                         (right before flows end)
+            None when registered MACsec flows defer counter reads until traffic completion.
     """
 
+    # snappi-ixnetwork applies LAGs before it removes topologies left over from a previous test
+    # in the same (module-scoped) session. Vports that are still part of a stale "Topology Port N"
+    # cannot be imported into a LAG ("Ports already assigned to a Topology cannot be used as part
+    # of a LAG"), so the LAG ends up empty and StartAllProtocols fails with
+    # "No ports assigned to topology 'Topology Lag ...'". Start from a clean config in that case.
+    _ixn = getattr(api, '_ixnetwork', None)
+    if _ixn is not None and len(config.lags) > 0:
+        _lag_topos = {"Topology " + lg.name for lg in config.lags}
+        _stale = [t.Name for t in _ixn.Topology.find() if t.Name not in _lag_topos]
+        if _stale:
+            logger.info("Clearing stale IxNetwork topologies {} before applying LAG config".format(_stale))
+            api.set_config(api.config())
+
     api.set_config(config)
-    logger.info("Wait for Arp to Resolve ...")
-    wait_for_arp(api, max_attempts=30, poll_interval_sec=2)
+    ptype = "--snappi_macsec" in sys.argv
+    if ptype:
+        ixnet = api._ixnetwork
+        for topology in ixnet.Topology.find():
+            for device_group in topology.DeviceGroup.find():
+                for ethernet in device_group.Ethernet.find():
+                    for mka in ethernet.Mka.find():
+                        mka.DelayProtect.Single(False)
+                    for static_macsec in ethernet.StaticMacsec.find():
+                        static_macsec.SendGratArp = False
+        _configure_macsec_dut_sci_macs(
+            ixnet, snappi_extra_params.multi_dut_params.multi_dut_ports)
+        for ti in ixnet.Traffic.TrafficItem.find():
+            ti.EnableMacsecEgressOnlyAutoConfig = False
+            ti.Tracking.find()[0].TrackBy = []
+        ixnet.Traffic.EgressOnlyTracking.find().SignatureLengthType = 'twelveByte'
+        mac_str = config.devices[0].ethernets[0].mac
+        mac_bytes = mac_str.split(':')[-3:]
+        final_bytes = ['00'] + mac_bytes + ['00'] * 6 + ['08', '00']
+        for index, et in enumerate(ixnet.Traffic.EgressOnlyTracking.find()):
+            et.SignatureValue = ' '.join(final_bytes)
+            et.SignatureOffset = 2
+            et.SignatureMask = 'FF 00 00 00 FF FF FF FF FF FF 00 00'
+            if index == 0:
+                et.Egress = [
+                    {'arg1': 0, 'arg2': 'FF 00 FF FF'}
+                ]
+            else:
+                et.Egress = [
+                    {'arg1': 0, 'arg2': 'FF 03 FF FF'}
+                ]
+
+    clear_macsec_counters(duthost)
+    """ Starting Protocols """
+    logger.info("Starting all protocols ...")
+    cs = api.control_state()
+    cs.protocol.all.state = cs.protocol.all.START
+    api.set_control_state(cs)
+    wait(30, "For Protocols To start")
+
+    if not ptype:
+        logger.info("Wait for Arp to Resolve ...")
+        wait_for_arp(api, max_attempts=30, poll_interval_sec=2)
+    else:
+        protocolsSummary = StatViewAssistant(ixnet, 'Protocols Summary')
+        protocol_fields = ("Protocol Type", "Sessions Total", "Sessions Up",
+                           "Sessions Down", "Sessions Not Started")
+        protocol_rows = [{field: row[field] for field in protocol_fields}
+                         for row in protocolsSummary.Rows]
+        logger.info("MACsec protocol session statistics: %s", protocol_rows)
+        for row in protocol_rows:
+            if row['Sessions Not Started'] != '0' or row['Sessions Down'] != '0':
+                pytest_assert(False, "Not all protocol sessions are up: {}".format(row))
+        rx_dut_port = snappi_extra_params.base_flow_config["rx_port_config"].peer_port
+        for i in range(7 * (len(config.ports) - 1)):
+            eth_stack = config.devices[i].ethernets[0]
+            mac_address = eth_stack.mac
+            ip_address = eth_stack.ipv4_addresses[0].address
+            if duthost.facts["num_asic"] > 1:
+                asic_value = duthost.get_port_asic_instance(rx_dut_port).namespace
+                cmd = ("sudo ip netns exec {} arp -i {} -s {} {}".
+                       format(asic_value, rx_dut_port, ip_address, mac_address))
+            else:
+                cmd = "sudo arp -i {} -s {} {}".format(rx_dut_port, ip_address, mac_address)
+            logger.info(cmd)
+            duthost.command(cmd)
+
     pcap_type = snappi_extra_params.packet_capture_type
     base_flow_config = snappi_extra_params.base_flow_config
     switch_tx_lossless_prios = sum(base_flow_config["dut_port_config"]["Tx"][0].values(), [])
@@ -528,9 +1043,15 @@ def run_traffic(duthost,
         clear_dut_pfc_counters(host)
 
     logger.info("Starting transmit on all flows ...")
-    cs = api.control_state()
-    cs.traffic.flow_transmit.state = cs.traffic.flow_transmit.START
-    api.set_control_state(cs)
+    if not ptype:
+        set_flow_transmit_state(api, "start")
+    else:
+        trafficItems = ixnet.Traffic.TrafficItem.find()
+        for trafficItem in trafficItems:
+            trafficItem.Generate()
+        _apply_ixnetwork_traffic(ixnet)
+        ixnet.Traffic.StartStatelessTrafficBlocking()
+
     if snappi_extra_params.reboot_type:
         logger.info(f"Issuing a {snappi_extra_params.reboot_type} reboot on the dut {duthost.hostname}")
         # The following reboot command waits until the DUT is accessible by SSH. It does not wait for
@@ -540,6 +1061,13 @@ def run_traffic(duthost,
         # set it to a very small positive value instead.
         reboot(duthost, snappi_extra_params.localhost, reboot_type=snappi_extra_params.reboot_type,
                delay=0, wait=0.01, return_after_reconnect=True)
+
+    defer_macsec_flow_stats = (
+        ptype and bool(snappi_extra_params.flow_name_stats_identity_map)
+        and not snappi_extra_params.stop_data_flows_before_final_stats
+    )
+    if defer_macsec_flow_stats:
+        logger.info("Deferring the first MACsec Flow Statistics read until the traffic engine has completed")
 
     # Test needs to run for at least 10 seconds to allow successive device polling
     if snappi_extra_params.poll_device_runtime and exp_dur_sec > 10:
@@ -561,42 +1089,115 @@ def run_traffic(duthost,
                                                                                                 lossless_prio)[0])
             time.sleep(poll_freq_sec)
 
-            if poll_iter == 5:
+            if poll_iter == 5 and not defer_macsec_flow_stats:
                 logger.info("Polling TGEN for in-flight traffic statistics...")
-                in_flight_flow_metrics = fetch_snappi_flow_metrics(api, all_flow_names)
-                flow_names = [metric.name for metric in in_flight_flow_metrics if metric.name in data_flow_names]
-                tx_frames = [metric.frames_tx for metric in in_flight_flow_metrics if metric.name in data_flow_names]
-                rx_frames = [metric.frames_rx for metric in in_flight_flow_metrics if metric.name in data_flow_names]
-                logger.info("In-flight traffic statistics for flows: {}".format(flow_names))
-                logger.info("In-flight TX frames: {}".format(tx_frames))
-                logger.info("In-flight RX frames: {}".format(rx_frames))
+                in_flight_flow_metrics = _capture_in_flight_tgen_stats(
+                    api, all_flow_names, ptype)
+                _log_in_flight_stats(
+                    api, in_flight_flow_metrics, data_flow_names, ptype, snappi_extra_params)
+
         logger.info("DUT polling complete")
     else:
         time.sleep(exp_dur_sec*(2/5))  # no switch polling required, only TGEN polling
-        logger.info("Polling TGEN for in-flight traffic statistics...")
-        in_flight_flow_metrics = fetch_snappi_flow_metrics(api, all_flow_names)  # fetch in-flight metrics from TGEN
+        if not defer_macsec_flow_stats:
+            logger.info("Polling TGEN for in-flight traffic statistics...")
+            in_flight_flow_metrics = _capture_in_flight_tgen_stats(api, all_flow_names, ptype)
+            _log_in_flight_stats(
+                api, in_flight_flow_metrics, data_flow_names, ptype, snappi_extra_params)
         time.sleep(exp_dur_sec*(3/5))
 
-    attempts = 0
-    max_attempts = 20
-
-    while attempts < max_attempts:
-        logger.info("Checking if all flows have stopped. Attempt #{}".format(attempts + 1))
-        flow_metrics = fetch_snappi_flow_metrics(api, data_flow_names)
-
-        # If all the data flows have stopped
-        transmit_states = [metric.transmit for metric in flow_metrics]
-        if len(flow_metrics) == len(data_flow_names) and\
-           list(set(transmit_states)) == ['stopped']:
-            logger.info("All test and background traffic flows stopped")
-            time.sleep(SNAPPI_POLL_DELAY_SEC)
-            break
+    # A flow held under pause flow control never transitions to 'stopped' on its own.
+    # In MACsec mode IxNetwork must stop all traffic to quiesce its Quick Flow Groups;
+    # this also releases the pause storm so buffered data can drain.
+    if snappi_extra_params.stop_data_flows_before_final_stats:
+        logger.info("Stopping transmit on data flows after in-flight stats collection")
+        if ptype:
+            in_flight_flow_metrics = _stop_macsec_data_flows(api, all_flow_names, data_flow_names)
+            _log_in_flight_stats(
+                api, in_flight_flow_metrics, data_flow_names, ptype, snappi_extra_params)
         else:
-            time.sleep(1)
-            attempts += 1
+            set_flow_transmit_state(api, "stop", flow_names=data_flow_names)
 
-    pytest_assert(attempts < max_attempts,
-                  "Flows do not stop in {} seconds".format(max_attempts))
+    if ptype and snappi_extra_params.stop_data_flows_before_final_stats:
+        logger.info("All MACsec traffic stopped by the blocking IxNetwork operation")
+        time.sleep(SNAPPI_POLL_DELAY_SEC)
+    else:
+        attempts = 0
+        max_attempts = 20
+        while attempts < max_attempts:
+            logger.info("Checking if all flows have stopped. Attempt #{}".format(attempts + 1))
+            if defer_macsec_flow_stats:
+                traffic_state = ixnet.Traffic.State
+                logger.info("IxNetwork traffic engine state before first statistics read: %s", traffic_state)
+                if traffic_state in ('stopped', 'stoppedWaitingForStats'):
+                    logger.info("MACsec traffic engine completed without an in-flight Flow Statistics read")
+                    break
+                time.sleep(SNAPPI_POLL_DELAY_SEC)
+                attempts += 1
+            elif not ptype:
+                # If all the data flows have stopped
+                if are_flows_stopped(api, data_flow_names):
+                    logger.info("All test and background traffic flows stopped")
+                    time.sleep(SNAPPI_POLL_DELAY_SEC)
+                    break
+                else:
+                    time.sleep(1)
+                    attempts += 1
+            else:
+                flow_stat_view = api._ixnetwork.Statistics.View.find(Caption='Flow Statistics')
+                if flow_stat_view:
+                    flow_stat_view.Page.PageSize = 1000
+                    logger.info("Flow Statistics page size set to %s", flow_stat_view.Page.PageSize)
+                else:
+                    logger.warning("'Flow Statistics' view not found, page size not changed")
+                flow_metrics = fetch_flow_metrics_for_macsec(api).Rows
+                identity_map = snappi_extra_params.flow_name_stats_identity_map
+                if identity_map:
+                    # Watch every registered flow (all ingress ports), matched by (Tx Port, Rx Port, PGID)
+                    tracked_identities = set(identity_map.values())
+                    transmit_states = [
+                        _to_number(metric['Tx Frame Rate'])
+                        for metric in flow_metrics
+                        if _macsec_row_identity(metric) in tracked_identities
+                    ]
+                    transmit_states = [state for state in transmit_states if state is not None]
+                    flows_stopped = len(transmit_states) > 0 and all(state == 0 for state in transmit_states)
+                else:
+                    transmit_states = [
+                        int(float(metric['Tx Frame Rate']))
+                        for metric in flow_metrics
+                        if int(metric['PGID']) in snappi_extra_params.flow_name_prio_map.values()
+                        and metric['Tx Port'] == snappi_extra_params.base_flow_config["tx_port_name"]
+                    ]
+                    flows_stopped = all(state == 0 for state in transmit_states)
+                if flows_stopped:
+                    logger.info("All test and background traffic flows stopped")
+                    time.sleep(SNAPPI_POLL_DELAY_SEC)
+                    break
+                else:
+                    time.sleep(1)
+                    attempts += 1
+
+        if defer_macsec_flow_stats:
+            pytest_assert(attempts < max_attempts,
+                          "MACsec traffic engine did not finish after {} completion checks; last state: {}".format(
+                              max_attempts, traffic_state))
+        else:
+            pytest_assert(attempts < max_attempts,
+                          "Flows do not stop in {} seconds".format(max_attempts))
+
+    # Capture stop + retrieval is slow enough to outlast the pause storm, which would let the
+    # DUT drain buffered frames and push a paused flow's rx_frames above 0. Read metrics first.
+    read_stats_before_capture_stop = (
+        snappi_extra_params.stop_data_flows_before_final_stats
+        and not ptype
+        and pcap_type != packet_capture.NO_CAPTURE
+    )
+
+    flow_metrics = None
+    if read_stats_before_capture_stop:
+        logger.info("Dumping per-flow statistics")
+        flow_metrics = fetch_snappi_flow_metrics(api, all_flow_names)
 
     if pcap_type != packet_capture.NO_CAPTURE:
         logger.info("Stopping packet capture ...")
@@ -610,15 +1211,258 @@ def run_traffic(duthost,
         with open(snappi_extra_params.packet_capture_file + ".pcapng", 'wb') as fid:
             fid.write(pcap_bytes.getvalue())
 
+    # Dump per-flow statistics (unless already collected above before capture teardown)
+    if flow_metrics is None:
+        logger.info("Dumping per-flow statistics")
+        if not ptype:
+            flow_metrics = fetch_snappi_flow_metrics(api, all_flow_names)
+        elif snappi_extra_params.flow_name_stats_identity_map:
+            # A final-statistics timeout must not prevent the blocking traffic stop.
+            if ixnet.Traffic.State not in ('stopped', 'stoppedWaitingForStats'):
+                logger.info("Stopping MACsec traffic before collecting final flow statistics")
+                ixnet.Traffic.StopStatelessTrafficBlocking()
+            traffic_state = ixnet.Traffic.State
+            pytest_assert(
+                traffic_state in ('stopped', 'stoppedWaitingForStats'),
+                "IxNetwork traffic did not stop before final statistics; current state is {}".format(traffic_state))
+            flow_metrics = _wait_for_macsec_flow_statistics(
+                api, snappi_extra_params.flow_name_stats_identity_map)
+        else:
+            flow_metrics = fetch_flow_metrics_for_macsec(api).Rows
+    logger.info("Stopping transmit on all remaining flows")
+    if ptype:
+        if ixnet.Traffic.State not in ('stopped', 'stoppedWaitingForStats'):
+            ixnet.Traffic.StopStatelessTrafficBlocking()
+    else:
+        set_flow_transmit_state(api, "stop")
+    check_for_crc_errors(api, snappi_extra_params)
+    return flow_metrics, switch_device_results, in_flight_flow_metrics
+
+
+def verify_pause_flow_for_macsec(flow_metrics,
+                                 pause_flow_tx_port_name):
+    """
+    Verify pause flow statistics i.e. all pause frames should be dropped
+
+    Args:
+        flow_metrics (list): per-flow statistics
+        pause_flow_tx_port_name (str): Tx port name of the pause flow
+    Returns:
+    """
+    pause_flow_row = next(fs for fs in flow_metrics if fs['Tx Port'] == pause_flow_tx_port_name)
+    pause_flow_tx_frames = int(pause_flow_row['Tx Frames'])
+    pause_flow_rx_frames = int(pause_flow_row['Rx Frames'])
+
+    pytest_assert(pause_flow_tx_frames > 0 and pause_flow_rx_frames == 0,
+                  "All the pause frames should be dropped")
+
+
+def verify_background_flow_stats_for_macsec(flow_metrics,
+                                            speed_gbps,
+                                            tolerance,
+                                            snappi_extra_params):
+    """
+    Verify if the background flows doesnt see any loss and all flows are received.
+    Args:
+        api (obj): snappi session
+    Returns:
+
+    """
+    bg_flow_config = snappi_extra_params.traffic_flow_config.background_flow_config
+    for flow_name, prio in snappi_extra_params.flow_name_prio_map.items():
+        if bg_flow_config["flow_name"] not in flow_name:
+            logger.info("Skipping flow {} as it does not match background flow name {}".
+                        format(flow_name, bg_flow_config["flow_name"]))
+            continue
+        for metric in flow_metrics:
+            if int(metric['PGID']) == int(prio) and metric['Tx Port'] == \
+               snappi_extra_params.base_flow_config["tx_port_name"]:
+                tx_frames = int(metric['Tx Frames'])
+                rx_frames = int(metric['Rx Frames'])
+
+                if bg_flow_config["flow_traffic_type"] == traffic_flow_mode.FIXED_PACKETS:
+                    exp_bg_flow_rx_pkts = bg_flow_config["flow_pkt_count"]
+                else:
+                    exp_bg_flow_rx_pkts = bg_flow_config["flow_rate_percent"] / 100.0 * speed_gbps \
+                        * 1e9 * bg_flow_config["flow_dur_sec"] / 8.0 / bg_flow_config["flow_pkt_size"]
+                deviation = (rx_frames - exp_bg_flow_rx_pkts) / float(exp_bg_flow_rx_pkts)
+
+                pytest_assert(tx_frames == rx_frames,
+                              "{} should not have any dropped packet".format(flow_name))
+
+                pytest_assert(abs(deviation) < tolerance,
+                              "{} should receive {} packets (actual {})".
+                              format(flow_name, exp_bg_flow_rx_pkts, rx_frames))
+            else:
+                continue
+
+
+def verify_test_flow_stats_for_macsec(flow_metrics,
+                                      speed_gbps,
+                                      tolerance,
+                                      test_flow_pause,
+                                      snappi_extra_params):
+    """
+    Verify test flows are paused in-flight or forwarded without loss.
+
+    Paused-flow metrics must be captured before stopping the PFC pause storm.
+    Args:
+        api (obj): snappi session
+    Returns:
+
+    """
+    test_tx_frames = []
+    data_flow_config = snappi_extra_params.traffic_flow_config.data_flow_config
+    for flow_name, prio in snappi_extra_params.flow_name_prio_map.items():
+        if data_flow_config["flow_name"] not in flow_name:
+            continue
+        matched_flow = False
+        for metric in flow_metrics:
+            if int(metric['PGID']) == int(prio) and \
+                    metric['Tx Port'] == snappi_extra_params.base_flow_config["tx_port_name"]:
+                matched_flow = True
+                tx_frames = int(metric['Tx Frames'])
+                rx_frames = int(metric['Rx Frames'])
+                test_tx_frames.append(tx_frames)
+                if test_flow_pause:
+                    pytest_assert(tx_frames > 0 and rx_frames == 0,
+                                  "{} should be paused".format(flow_name))
+                else:
+                    pytest_assert(tx_frames == rx_frames,
+                                  "{} should not have any dropped packet".format(flow_name))
+
+                    # Check if flow_rate_percent is a dictionary
+                    if isinstance(data_flow_config["flow_rate_percent"], dict):
+                        # Extract the priority number from metric.name
+                        match = re.search(r'Prio (\d+)', flow_name)
+                        prio = int(match.group(1)) if match else None
+                        flow_rate_percent = data_flow_config["flow_rate_percent"].get(prio, 0)
+                    else:
+                        # Use the flow rate percent as is
+                        flow_rate_percent = data_flow_config["flow_rate_percent"]
+
+                    if data_flow_config["flow_traffic_type"] == traffic_flow_mode.FIXED_PACKETS:
+                        exp_test_flow_rx_pkts = data_flow_config["flow_pkt_count"]
+                    else:
+                        exp_test_flow_rx_pkts = flow_rate_percent / 100.0 * speed_gbps \
+                            * 1e9 * data_flow_config["flow_dur_sec"] / 8.0 / data_flow_config["flow_pkt_size"]
+
+                    deviation = (rx_frames - exp_test_flow_rx_pkts) / float(exp_test_flow_rx_pkts)
+                    pytest_assert(abs(deviation) < tolerance,
+                                  "{} should receive {} packets (actual {})".
+                                  format(data_flow_config["flow_name"], exp_test_flow_rx_pkts, rx_frames))
+            else:
+                continue
+        pytest_assert(matched_flow, "No MACsec statistics found for {}".format(flow_name))
+    snappi_extra_params.test_tx_frames = test_tx_frames
+
+
+def run_basic_traffic(
+    duthost,
+    api,
+    config,
+    data_flow_names,
+    all_flow_names,
+    exp_dur_sec,
+    snappi_extra_params,
+):
+    """
+    Run a basic traffic and return per-flow statistics, and capture packets if needed.
+    Suitable for T0/T1 topologies.
+
+    Args:
+        duthost (obj): DUT host object
+        api (obj): snappi session
+        config (obj): experiment config (testbed config + flow config)
+        data_flow_names (list): list of names of data (test and background) flows
+        all_flow_names (list): list of names of all the flows
+        exp_dur_sec (int): experiment duration in second
+        snappi_extra_params (SnappiTestParams obj): additional parameters for Snappi traffic
+    Returns:
+        flow_metrics (snappi metrics object): per-flow statistics from TGEN (right after flows end)
+        switch_device_results (dict): statistics from DUT on both TX and RX and per priority
+        in_flight_flow_metrics (snappi metrics object): in-flight statistics per flow from TGEN
+                                                        (right before flows end)
+    """
+    api.set_config(config)
+    logger.info("Wait for Arp to Resolve ...")
+    wait_for_arp(api, max_attempts=30, poll_interval_sec=2)
+    pcap_type = snappi_extra_params.packet_capture_type
+
+    if pcap_type != packet_capture.NO_CAPTURE:
+        if snappi_extra_params.ip_capture_filter:
+            logger.info("Configuring packet capture filters with IP filter")
+            config_capture_settings(api=api,
+                                    port_names=snappi_extra_params.packet_capture_ports,
+                                    capture_type=snappi_extra_params.packet_capture_type,
+                                    ip_filter=snappi_extra_params.ip_capture_filter,
+                                    )
+        logger.info("Starting packet capture ...")
+        cs = api.control_state()
+        cs.port.capture.port_names = snappi_extra_params.packet_capture_ports
+        cs.port.capture.state = cs.port.capture.START
+        api.set_control_state(cs)
+
+    logger.info("Starting transmit on all flows ...")
+    cs = api.control_state()
+    cs.traffic.flow_transmit.state = cs.traffic.flow_transmit.START
+    api.set_control_state(cs)
+
+    time.sleep(exp_dur_sec * (2 / 5))
+    logger.info("Polling TGEN for in-flight traffic statistics...")
+    tgen_in_flight_flow_metrics = fetch_snappi_flow_metrics(
+        api, all_flow_names
+    )  # fetch in-flight metrics from TGEN
+    time.sleep(exp_dur_sec * (3 / 5))
+
+    attempts = 0
+    max_attempts = 20
+
+    while attempts < max_attempts:
+        logger.info(
+            "Checking if all flows have stopped. Attempt #{}".format(attempts + 1)
+        )
+        flow_metrics = fetch_snappi_flow_metrics(api, data_flow_names)
+
+        # If all the data flows have stopped
+        transmit_states = [metric.transmit for metric in flow_metrics]
+        if len(flow_metrics) == len(data_flow_names) and list(set(transmit_states)) == [
+            "stopped"
+        ]:
+            logger.info("All test and background traffic flows stopped")
+            time.sleep(SNAPPI_POLL_DELAY_SEC)
+            break
+        else:
+            time.sleep(1)
+            attempts += 1
+
+    pytest_assert(
+        attempts < max_attempts, "Flows do not stop in {} seconds".format(max_attempts)
+    )
+
+    if pcap_type != packet_capture.NO_CAPTURE:
+        logger.info("Stopping packet capture ...")
+        request = api.capture_request()
+        request.port_name = snappi_extra_params.packet_capture_ports[0]
+        cs = api.control_state()
+        cs.port.capture.state = cs.port.capture.STOP
+        api.set_control_state(cs)
+        logger.info(
+            f"Retrieving and saving packet capture to {snappi_extra_params.packet_capture_file}.pcapng"
+        )
+        pcap_bytes = api.get_capture(request)
+        with open(snappi_extra_params.packet_capture_file + ".pcapng", "wb") as fid:
+            fid.write(pcap_bytes.getvalue())
+
     # Dump per-flow statistics
     logger.info("Dumping per-flow statistics")
-    flow_metrics = fetch_snappi_flow_metrics(api, all_flow_names)
+    tgen_flow_metrics = fetch_snappi_flow_metrics(api, all_flow_names)
     logger.info("Stopping transmit on all remaining flows")
     cs = api.control_state()
     cs.traffic.flow_transmit.state = cs.traffic.flow_transmit.STOP
     api.set_control_state(cs)
 
-    return flow_metrics, switch_device_results, in_flight_flow_metrics
+    return tgen_flow_metrics, tgen_in_flight_flow_metrics
 
 
 def verify_pause_flow(flow_metrics,
@@ -637,6 +1481,35 @@ def verify_pause_flow(flow_metrics,
 
     pytest_assert(pause_flow_tx_frames > 0 and pause_flow_rx_frames == 0,
                   "All the pause frames should be dropped")
+
+
+def verify_macsec_stats(
+                        flow_metrics,
+                        ingress_duthost,
+                        egress_duthost,
+                        ingress_port,
+                        egress_port,
+                        api,
+                        snappi_extra_params):
+    """
+    Verify macsec statistics
+
+    Args:
+        flow_metrics (list): per-flow statistics
+        ingress_duthost (obj): ingress DUT host object
+        egress_duthost (obj): egress DUT host object
+        ingress_port (list): list of ingress ports
+        egress_port (list): list of egress ports
+        api (obj): snappi session
+        snappi_extra_params (SnappiTestParams obj): additional parameters for Snappi traffic
+    Returns:
+    """
+    macsec_stats = {}
+    final_port_list = [ingress_port] + [egress_port]
+    for item in final_port_list:
+        macsec_stats.update(flatten_dict(get_dict_macsec_counters(item['duthost'], item['peer_port'])))
+    logger.info("Macsec stats: {}".format(macsec_stats))
+    # TODO: Need to add code to use macsec_stats(dictionary) and compare with flow metrics
 
 
 def verify_background_flow(flow_metrics,
@@ -664,8 +1537,11 @@ def verify_background_flow(flow_metrics,
         tx_frames = metric.frames_tx
         rx_frames = metric.frames_rx
 
-        exp_bg_flow_rx_pkts = bg_flow_config["flow_rate_percent"] / 100.0 * speed_gbps \
-            * 1e9 * bg_flow_config["flow_dur_sec"] / 8.0 / bg_flow_config["flow_pkt_size"]
+        if bg_flow_config.get("flow_traffic_type") == traffic_flow_mode.FIXED_PACKETS:
+            exp_bg_flow_rx_pkts = bg_flow_config["flow_pkt_count"]
+        else:
+            exp_bg_flow_rx_pkts = bg_flow_config["flow_rate_percent"] / 100.0 * speed_gbps \
+                * 1e9 * bg_flow_config["flow_dur_sec"] / 8.0 / bg_flow_config["flow_pkt_size"]
         deviation = (rx_frames - exp_bg_flow_rx_pkts) / float(exp_bg_flow_rx_pkts)
 
         pytest_assert(tx_frames == rx_frames,
@@ -721,8 +1597,11 @@ def verify_basic_test_flow(flow_metrics,
                 # Use the flow rate percent as is
                 flow_rate_percent = data_flow_config["flow_rate_percent"]
 
-            exp_test_flow_rx_pkts = flow_rate_percent / 100.0 * speed_gbps \
-                * 1e9 * data_flow_config["flow_dur_sec"] / 8.0 / data_flow_config["flow_pkt_size"]
+            if data_flow_config.get("flow_traffic_type") == traffic_flow_mode.FIXED_PACKETS:
+                exp_test_flow_rx_pkts = data_flow_config["flow_pkt_count"]
+            else:
+                exp_test_flow_rx_pkts = flow_rate_percent / 100.0 * speed_gbps \
+                    * 1e9 * data_flow_config["flow_dur_sec"] / 8.0 / data_flow_config["flow_pkt_size"]
 
             deviation = (rx_frames - exp_test_flow_rx_pkts) / float(exp_test_flow_rx_pkts)
             pytest_assert(abs(deviation) < tolerance,
@@ -748,8 +1627,21 @@ def verify_in_flight_buffer_pkts(egress_duthost,
     Returns:
 
     """
+    ptype = "--snappi_macsec" in sys.argv
     data_flow_config = snappi_extra_params.traffic_flow_config.data_flow_config
-    tx_frames_total = sum(metric.frames_tx for metric in flow_metrics if data_flow_config["flow_name"] in metric.name)
+    if not ptype:
+        tx_frames_total = sum(
+            metric.frames_tx for metric in flow_metrics if data_flow_config["flow_name"] in metric.name
+        )
+    else:
+        tx_frames_total = 0
+        for flow_name, prio in snappi_extra_params.flow_name_prio_map.items():
+            if data_flow_config["flow_name"] not in flow_name:
+                continue
+            for metric in flow_metrics:
+                if (int(metric["PGID"]) == prio and
+                   metric['Tx Port'] == snappi_extra_params.base_flow_config["tx_port_name"]):
+                    tx_frames_total += int(metric['Tx Frames'])
     tx_bytes_total = tx_frames_total * data_flow_config["flow_pkt_size"]
     dut_buffer_size = get_lossless_buffer_size(host_ans=ingress_duthost)
     headroom_test_params = snappi_extra_params.headroom_test_params
@@ -844,6 +1736,14 @@ def verify_pause_frame_count_dut(rx_dut,
                               "PFC pause frames should not be transmitted and counted in TX PFC counters")
 
 
+def _int_if_str(v):
+    """
+    Converts string to integer if value is string.
+    No change if value is integer.
+    """
+    return int(v) if isinstance(v, str) else v
+
+
 def verify_tx_frame_count_dut(duthost,
                               api,
                               snappi_extra_params,
@@ -862,6 +1762,7 @@ def verify_tx_frame_count_dut(duthost,
     Returns:
 
     """
+    ptype = "--snappi_macsec" in sys.argv
     dut_port_config = snappi_extra_params.base_flow_config["dut_port_config"]
     pytest_assert(dut_port_config is not None, 'Flow port config is not provided')
     test_flow_name_dut_tx_port_map = snappi_extra_params.base_flow_config["test_flow_name_dut_tx_port_map"]
@@ -871,12 +1772,25 @@ def verify_tx_frame_count_dut(duthost,
         # Collect metrics from TGEN once all flows have stopped
         test_flow_name = next((test_flow_name for test_flow_name, dut_tx_ports in test_flow_name_dut_tx_port_map.items()
                                if peer_port in dut_tx_ports), None)
-        tgen_test_flow_metrics = fetch_snappi_flow_metrics(api, [test_flow_name])
+        if not ptype:
+            tgen_test_flow_metrics = fetch_snappi_flow_metrics(api, [test_flow_name])
+        else:
+            tgen_test_flow_metrics = fetch_flow_metrics_for_macsec(api).Rows
         pytest_assert(tgen_test_flow_metrics, "TGEN test flow metrics is not provided")
-        tgen_tx_frames = tgen_test_flow_metrics[0].frames_tx
+        if not ptype:
+            tgen_tx_frames = tgen_test_flow_metrics[0].frames_tx
+        else:
+            for tgen_test_flow_metric in tgen_test_flow_metrics:
+                if tgen_test_flow_metric['Tx Port'] == snappi_extra_params.base_flow_config["tx_port_name"] and \
+                   int(tgen_test_flow_metric['PGID']) == snappi_extra_params.flow_name_prio_map[test_flow_name]:
+                    tgen_tx_frames = tgen_test_flow_metric['Tx Frames']
+                    break
 
         # Collect metrics from DUT once all flows have stopped
         tx_dut_frames, tx_dut_drop_frames = get_tx_frame_count(duthost, peer_port)
+
+        tgen_tx_frames = _int_if_str(tgen_tx_frames)
+        tx_dut_frames = _int_if_str(tx_dut_frames)
 
         # Verify metrics between TGEN and DUT
         pytest_assert(abs(tgen_tx_frames - tx_dut_frames)/tgen_tx_frames <= tx_frame_count_deviation,
@@ -901,6 +1815,7 @@ def verify_rx_frame_count_dut(duthost,
     Returns:
 
     """
+    ptype = "--snappi_macsec" in sys.argv
     dut_port_config = snappi_extra_params.base_flow_config["dut_port_config"]
     pytest_assert(dut_port_config is not None, 'Flow port config is not provided')
     test_flow_name_dut_rx_port_map = snappi_extra_params.base_flow_config["test_flow_name_dut_rx_port_map"]
@@ -910,15 +1825,28 @@ def verify_rx_frame_count_dut(duthost,
         # Collect metrics from TGEN once all flows have stopped
         test_flow_name = next((test_flow_name for test_flow_name, dut_rx_ports in test_flow_name_dut_rx_port_map.items()
                                if peer_port in dut_rx_ports), None)
-        tgen_test_flow_metrics = fetch_snappi_flow_metrics(api, [test_flow_name])
+        if not ptype:
+            tgen_test_flow_metrics = fetch_snappi_flow_metrics(api, [test_flow_name])
+        else:
+            tgen_test_flow_metrics = fetch_flow_metrics_for_macsec(api).Rows
         pytest_assert(tgen_test_flow_metrics, "TGEN test flow metrics is not provided")
-        tgen_rx_frames = tgen_test_flow_metrics[0].frames_rx
+        if not ptype:
+            tgen_rx_frames = tgen_test_flow_metrics[0].frames_rx
+        else:
+            for tgen_test_flow_metric in tgen_test_flow_metrics:
+                if tgen_test_flow_metric['Tx Port'] == snappi_extra_params.base_flow_config["tx_port_name"] and \
+                   int(tgen_test_flow_metric['PGID']) == snappi_extra_params.flow_name_prio_map[test_flow_name]:
+                    tgen_rx_frames = tgen_test_flow_metric['Rx Frames']
+                    break
 
         # Collect metrics from DUT once all flows have stopped
-        rx_frames, rx_drop_frames = get_rx_frame_count(duthost, peer_port)
+        rx_dut_frames, rx_drop_frames = get_rx_frame_count(duthost, peer_port)
+
+        tgen_rx_frames = _int_if_str(tgen_rx_frames)
+        rx_dut_frames = _int_if_str(rx_dut_frames)
 
         # Verify metrics between TGEN and DUT
-        pytest_assert(abs(tgen_rx_frames - rx_frames)/tgen_rx_frames <= rx_frame_count_deviation,
+        pytest_assert(abs(tgen_rx_frames - rx_dut_frames)/tgen_rx_frames <= rx_frame_count_deviation,
                       "Additional frames are received outside of deviation. Possible PFC frames are counted.")
         pytest_assert(rx_drop_frames <= rx_drop_frame_count_tol, "No frames should be dropped")
 
@@ -1033,6 +1961,11 @@ def tgen_curr_stats(traf_metrics, flow_metrics, data_flow_names):
         stats[metric_name+'_avg_latency_ns'] = metric.latency.average_ns
         stats[metric_name+'_max_latency_ns'] = metric.latency.maximum_ns
         stats[metric_name+'_min_latency_ns'] = metric.latency.minimum_ns
+        # Populate rate stats for STC/OTG backends where traf_metrics is empty.
+        # traf_metrics (IXIA-only) already sets _rxrate_Gbps; don't override it.
+        if metric_name+'_rxrate_Gbps' not in stats:
+            stats[metric_name+'_rxrate_Gbps'] = round(metric.rx_l1_rate_bps / 1e9, 2)
+            stats[metric_name+'_txrate_Gbps'] = round(metric.tx_l1_rate_bps / 1e9, 2)
     return stats
 
 
@@ -1105,11 +2038,10 @@ def run_traffic_and_collect_stats(rx_duthost,
         cs.port.capture.state = cs.port.capture.START
         api.set_control_state(cs)
 
-    # Returns the rest API object for features not present in Snappi
-    ixnet_rest_api = api._ixnetwork
-
     # If imix flag is set, IMIX packet-profile is enabled.
     if (imix):
+        # Returns the rest API object for features not present in Snappi (IxNetwork only)
+        ixnet_rest_api = api._ixnetwork
         logger.info('Test packet-profile setting to IMIX')
         for traff_item in ixnet_rest_api.Traffic.TrafficItem.find():
             config_ele = traff_item.ConfigElement.find()[0].FrameSize
@@ -1164,7 +2096,7 @@ def run_traffic_and_collect_stats(rx_duthost,
         logger.info('----------- Collecting Stats for Iteration : {} ------------'.format(m+1))
         f_stats[m] = {'Date': datetime.now().strftime('%Y-%m-%d-%H-%M-%S')}
         flow_metrics = fetch_snappi_flow_metrics(api, data_flow_names)
-        traf_metrics = StatViewAssistant(ixnet_rest_api, 'Traffic Item Statistics').Rows
+        traf_metrics = StatViewAssistant(ixnet_rest_api, 'Traffic Item Statistics').Rows if imix else []
         tx_frame = sum([metric.frames_tx for metric in flow_metrics if metric.name in data_flow_names])
         f_stats[m]['tgen_tx_frames'] = tx_frame
         rx_frame = sum([metric.frames_rx for metric in flow_metrics if metric.name in data_flow_names])
@@ -1260,7 +2192,7 @@ def run_traffic_and_collect_stats(rx_duthost,
     m = iter_count
     f_stats[m] = {'Date': datetime.now().strftime('%Y-%m-%d-%H-%M-%S')}
     flow_metrics = fetch_snappi_flow_metrics(api, data_flow_names)
-    traf_metrics = StatViewAssistant(ixnet_rest_api, 'Traffic Item Statistics').Rows
+    traf_metrics = StatViewAssistant(ixnet_rest_api, 'Traffic Item Statistics').Rows if imix else []
     tx_frame = sum([metric.frames_tx for metric in flow_metrics if metric.name in data_flow_names])
     rx_frame = sum([metric.frames_rx for metric in flow_metrics if metric.name in data_flow_names])
     f_stats[m]['tgen_tx_frames'] = tx_frame
@@ -1283,6 +2215,8 @@ def run_traffic_and_collect_stats(rx_duthost,
         flow_list.append(item.replace(' ', '_').lower())
     results = list(df_t.columns)
     fname = fname + '-' + datetime.now().strftime('%Y-%m-%d-%H-%M')
+    # Callers compose fname from nested log dirs that may not exist yet.
+    Path(fname).parent.mkdir(parents=True, exist_ok=True)
     with open(fname+'.txt', 'w') as f:
         f.write('Captured data for {} iterations at {} seconds interval \n'.format(m, stats_interval))
         test_stats = {}
@@ -1363,15 +2297,13 @@ def run_traffic_and_collect_stats(rx_duthost,
         f.write('Total DUT Loss Pkts:{} \n'.format(test_stats['dut_loss_pkts']))
         test_stats['dut_lossless_pkts'] = 0
         test_stats['dut_lossy_pkts'] = 0
-        prio_key = ['_prio_']
         for dut, port in dutport_list:
-            new_key = (dut.hostname + '_' + port).lower()
+            new_key = (dut.hostname + '_' + port).lower() + '_prio_'
             prio_dict = {}
             for item in results:
-                for key in prio_key:
-                    if (new_key in item and key in item.split(new_key)[1]):
-                        prio_dict[item.split(new_key)[1]] = df_t[item].max()
-            f.write('Egress Queue Count for {} : \n'.format(new_key))
+                if (new_key in item):
+                    prio_dict[item] = df_t[item].max()
+            f.write('Egress Queue Count for {} : \n'.format((dut.hostname + '_' + port).lower()))
             for key, val in prio_dict.items():
                 if val != 0:
                     # Checking for lossless priorities in the key.
@@ -1404,7 +2336,7 @@ def run_traffic_and_collect_stats(rx_duthost,
     fname = fname + '.csv'
     logger.info('Writing statistics to file : {}'.format(fname))
     df_t.to_csv(fname, index=False)
-
+    check_for_crc_errors(api, snappi_extra_params)
     return flow_metrics, switch_device_results, test_stats
 
 
@@ -1451,13 +2383,20 @@ def multi_base_traffic_config(testbed_config,
                 rx_mac (str): MAC address of ixia RX port ex. '00:00:fa:ce:fa:ce'
                 tx_port_name (str): name of ixia TX port ex. 'Port 1'
                 rx_port_name (str): name of ixia RX port ex. 'Port 2'
-                dut_port_config (list): a list of two dictionaries of tx and rx ports on the peer (switch) side,
-                                        and the associated test priorities
-                                        ex. [{'Ethernet4':[3, 4]}, {'Ethernet8':[3, 4]}]
+                dut_port_config (dict): a dictionary with "Tx" and "Rx" keys, each containing a list of dictionaries
+                                        of tx and rx ports on the peer (switch) side, and the associated test
+                                        priorities ex. {"Tx": [{'Ethernet4':[3, 4]}],
+                                        "Rx": [{'Ethernet8':[3, 4]}]}
                 test_flow_name_dut_rx_port_map (dict): Mapping of test flow name to DUT RX port(s)
                                                   ex. {'flow1': [Ethernet4, Ethernet8]}
                 test_flow_name_dut_tx_port_map (dict): Mapping of test flow name to DUT TX port(s)
                                                   ex. {'flow1': [Ethernet4, Ethernet8]}
+
+    Note:
+        This helper currently creates a single port-mapping dictionary under each
+        of the "Tx" and "Rx" lists. In contrast, setup_base_traffic_config() may
+        produce multiple port-mapping dictionaries per direction. Both helpers
+        follow the same {"Tx", "Rx"} contract.
     """
     base_flow_config = {}
     base_flow_config["rx_port_id"] = rx_port_id
@@ -1469,11 +2408,11 @@ def multi_base_traffic_config(testbed_config,
     base_flow_config["rx_port_config"] = rx_port_config
 
     # Instantiate peer ports in dut_port_config
-    dut_port_config = []
+    dut_port_config = {"Tx": [], "Rx": []}
     tx_dict = {str(tx_port_config.peer_port): []}
     rx_dict = {str(rx_port_config.peer_port): []}
-    dut_port_config.append(tx_dict)
-    dut_port_config.append(rx_dict)
+    dut_port_config["Tx"].append(tx_dict)
+    dut_port_config["Rx"].append(rx_dict)
     base_flow_config["dut_port_config"] = dut_port_config
 
     base_flow_config["tx_mac"] = tx_port_config.mac

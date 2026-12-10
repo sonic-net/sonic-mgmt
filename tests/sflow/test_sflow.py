@@ -5,6 +5,7 @@
         --enable_sflow_feature: Enable sFlow feature on DUT. Default is disabled
 """
 
+import ast
 import pytest
 import logging
 import time
@@ -20,8 +21,12 @@ from tests.common.utilities import wait_until
 from tests.common.utilities import get_upstream_neigh_type
 from tests.common.utilities import get_neighbor_port_list
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.dualtor import mux_simulator_control
 
 SFLOW_RATE_DEFAULT = 512
+# Seconds to wait for hsflowd to quiesce counter polling after it is disabled.
+# See TestSflowPolling.testDisablePolling for the rationale.
+SFLOW_DISABLE_POLL_SETTLE_TIME = 40
 
 pytestmark = [
     pytest.mark.topology('t0', 'm0', 'mx')
@@ -31,13 +36,16 @@ logger = logging.getLogger(__name__)
 
 
 @pytest.fixture(scope='module', autouse=True)
-def setup(duthosts, rand_one_dut_hostname, ptfhost, tbinfo, config_sflow_feature):
-    duthost = duthosts[rand_one_dut_hostname]
+def setup(rand_selected_dut, ptfhost, tbinfo, config_sflow_feature):
+    duthost = rand_selected_dut
     global var
     var = {}
 
-    feature_status, _ = duthost.get_feature_status()
-    if 'sflow' not in feature_status or feature_status['sflow'] == 'disabled':
+    def _sflow_feature_enabled():
+        feature_status, _ = duthost.get_feature_status()
+        return 'sflow' in feature_status and feature_status['sflow'] in ('enabled', 'always_enabled')
+
+    if not wait_until(30, 5, 0, _sflow_feature_enabled):
         pytest.skip("sflow feature is not enabled")
 
     mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
@@ -61,8 +69,7 @@ def setup(duthosts, rand_one_dut_hostname, ptfhost, tbinfo, config_sflow_feature
 
     upstream_ports = []
     if len(mg_facts["minigraph_portchannels"]) == 0:
-        topo = tbinfo["topo"]["type"]
-        upstream_neigh_type = get_upstream_neigh_type(topo)
+        upstream_neigh_type = get_upstream_neigh_type(tbinfo)
         upstream_ports = get_neighbor_port_list(duthost, upstream_neigh_type)
     else:
         for port_channel, interfaces in list(mg_facts['minigraph_portchannels'].items()):
@@ -87,12 +94,23 @@ def setup(duthosts, rand_one_dut_hostname, ptfhost, tbinfo, config_sflow_feature
         var['collector%s' % i]['port'] = udp_port
         udp_port += 1
     collector_ports = var['ptf_test_indices'][0:2]
-    setup_ptf(ptfhost, collector_ports)
+    try:
+        setup_ptf(ptfhost, collector_ports)
 
-    # -------- Testing ----------
-    yield
-    # -------- Teardown ----------
-    config_reload(duthost, config_source='minigraph', wait=120)
+        # -------- Testing ----------
+        yield
+    finally:
+        # -------- Teardown ----------
+        try:
+            teardown_ptf(ptfhost, collector_ports)
+        finally:
+            config_reload(
+                duthost,
+                config_source='running_golden_config',
+                wait=120,
+                safe_reload=True
+            )
+            duthost.command('sudo config save -y')
 
 # ----------------------------------------------------------------------------------
 
@@ -112,18 +130,28 @@ def setup_ptf(ptfhost, collector_ports):
 # ----------------------------------------------------------------------------------
 
 
+def teardown_ptf(ptfhost, collector_ports):
+    # Undo setup_ptf: stale collector IPs on the PTF ports break later modules (e.g. bgp/test_bgp_dual_asn.py)
+    for i in range(len(collector_ports)):
+        ptfhost.shell('ip addr del %s/24 dev eth%s' %
+                      (var['collector%s' % i]['ip_addr'], collector_ports[i]), module_ignore_errors=True)
+    ptfhost.file(path="/etc/supervisor/conf.d/arp_responder.conf", state="absent")
+    ptfhost.shell('supervisorctl reread && supervisorctl update', module_ignore_errors=True)
+
+# ----------------------------------------------------------------------------------
+
+
 def config_dut_ports(duthost, ports, vlan):
-    # https://github.com/sonic-net/sonic-buildimage/issues/2665
-    # Introducing config vlan member add and remove for the test port due to above mentioned PR.
-    # Even though port is deleted from vlan , the port shows its master as Bridge upon assigning ip address.
-    # Hence config reload is done as workaround. ##FIXME
     for i in range(len(ports)):
-        duthost.command('config vlan member del %s %s' % (vlan, ports[i]))
+        duthost.command('config vlan member del %s %s' % (vlan, ports[i]), module_ignore_errors=True)
         duthost.command('config interface ip add %s %s/24' %
                         (ports[i], var['dut_intf_ips'][i]))
-    duthost.command('config save -y')
-    config_reload(duthost, config_source='config_db', wait=120)
-    time.sleep(5)
+    # Wait for interface IPs to be applied
+    wait_until(30, 5, 0, lambda: all(
+        duthost.command(
+            'ip addr show %s' % ports[i],
+            module_ignore_errors=True)['stdout'].find(var['dut_intf_ips'][i]) >= 0
+        for i in range(len(ports))))
 
 # ----------------------------------------------------------------------------------$
 
@@ -150,9 +178,33 @@ def get_default_agent(duthost):
 # ----------------------------------------------------------------------------------
 
 
+def wait_until_hsflowd_applied_agent(duthost, expected_agent_ip):
+    # hsflowd (host-sflow >= 2.1.26, pulled in by sonic-buildimage PR #27806) applies a
+    # runtime "config sflow agent-id" change asynchronously: it rewrites /etc/hsflowd.auto
+    # through its tick-driven reconfig state machine. verify_show_sflow only confirms that
+    # CONFIG_DB was updated, so a trailing counter-poll round can still emit the previously
+    # auto-selected agent right after the change. Wait until hsflowd.auto advertises the
+    # expected agentIP before running the PTF check so any in-flight sample drains first.
+    read_agent_cmd = "docker exec sflow grep -w 'agentIP' /etc/hsflowd.auto 2>/dev/null | cut -d '=' -f 2"
+    pytest_assert(
+        wait_until(60, 2, 0, lambda: duthost.shell(
+            read_agent_cmd, module_ignore_errors=True)['stdout'].strip() == expected_agent_ip),
+        "hsflowd did not apply agentIP {} in /etc/hsflowd.auto".format(expected_agent_ip))
+
+# ----------------------------------------------------------------------------------
+
+
 def get_ifindex(duthost, port):
     ifindex = duthost.shell('cat /sys/class/net/%s/ifindex' % port)['stdout']
     return ifindex
+
+
+def sflow_intfs_exist(duthost, interfaces):
+    for intf in interfaces:
+        res = duthost.shell(f"test -e /sys/class/net/{intf}", module_ignore_errors=True)
+        if res['rc'] != 0:
+            return False
+    return True
 
 # ----------------------------------------------------------------------------------
 
@@ -190,18 +242,38 @@ def config_sflow_agent(duthosts, rand_one_dut_hostname):
 
 def config_sflow(duthost, sflow_status='enable'):
     duthost.shell('config sflow %s' % sflow_status)
-    time.sleep(2)
+    if sflow_status == 'enable':
+        wait_for_hsflowd(duthost)
+    else:
+        wait_until(30, 5, 0, lambda: re.search(
+            r"sFlow Admin State:\s+down",
+            duthost.shell('show sflow')['stdout']))
 # ----------------------------------------------------------------------------------
 
 
 @pytest.fixture(scope='module')
-def config_sflow_feature(request, duthost):
-    # Enable sFlow feature on DUT if enable_sflow_feature argument was passed
-    if request.config.getoption("--enable_sflow_feature"):
-        feature_status, _ = duthost.get_feature_status()
-        if feature_status['sflow'] == 'disabled':
-            duthost.shell("sudo config feature state sflow enabled")
-            time.sleep(2)
+def config_sflow_feature(request, duthosts, rand_one_dut_hostname):
+    duthost = duthosts[rand_one_dut_hostname]
+    feature_status, _ = duthost.get_feature_status()
+
+    if 'sflow' not in feature_status:
+        pytest.skip("sflow feature is not supported")
+
+    sflow_disabled_by_default = feature_status['sflow'] == 'disabled'
+    if sflow_disabled_by_default:
+        logger.info("sflow feature is disabled by default, enabling it for this test run")
+        duthost.shell("sudo config feature state sflow enabled")
+        duthost.shell("sudo config feature autorestart sflow enabled")
+        if not wait_until(60, 5, 0, duthost.is_service_fully_started, 'sflow'):
+            pytest.fail("sflow container did not start within 60 seconds")
+        logger.info("sflow container is up and running")
+
+    yield
+
+    if sflow_disabled_by_default:
+        logger.info("Disabling sflow feature")
+        duthost.shell("sudo config feature state sflow disabled")
+        duthost.shell("sudo config feature autorestart sflow disabled")
 # ----------------------------------------------------------------------------------
 
 
@@ -213,6 +285,101 @@ def config_sflow_interfaces(duthost, intf, **kwargs):
     if 'sample_rate' in kwargs:
         duthost.shell('config sflow interface sample-rate %s %s' %
                       (intf, str(kwargs['sample_rate'])))
+
+    def _intf_config_applied():
+        show_intf = duthost.shell('show sflow interface')['stdout']
+        if 'status' in kwargs:
+            state = 'up' if kwargs['status'] == 'enable' else 'down'
+            if not re.search(r"%s\s+\|\s+%s\s+\|" % (intf, state), show_intf):
+                return False
+        if 'sample_rate' in kwargs:
+            if not re.search(r"%s\s+\|\s+\w+\s+\|\s+%s\b" % (intf, kwargs['sample_rate']), show_intf):
+                return False
+        return True
+
+    wait_until(30, 2, 0, _intf_config_applied)
+
+# ----------------------------------------------------------------------------------
+
+
+def is_hsflowd_running(duthost):
+    """Check if hsflowd process is running inside the sflow container."""
+    result = duthost.shell('docker exec sflow ps aux | grep -v grep | grep hsflowd',
+                           module_ignore_errors=True)
+    return result['rc'] == 0
+
+
+def wait_for_hsflowd(duthost, timeout=120):
+    """Wait for hsflowd to be spawned by sflowmgrd after sflow is enabled."""
+    logger.info("Waiting up to %d seconds for hsflowd to start...", timeout)
+    if not wait_until(timeout, 5, 0, is_hsflowd_running, duthost):
+        pytest.fail("hsflowd did not start within %d seconds" % timeout)
+    logger.info("hsflowd is running")
+
+
+def wait_for_sflow_emission(duthost, ports, timeout=120, min_datagrams=1):
+    """Wait until hsflowd emits at least `min_datagrams` sFlow datagrams on each given UDP port."""
+    window = 20
+    for port in ports:
+        deadline = time.time() + timeout
+        confirmed = False
+        while not confirmed and time.time() < deadline:
+            wnd = min(window, max(1, int(deadline - time.time())))
+            cmd = ("sudo timeout {t} tcpdump -i any -c {c} -nn 'udp dst port {p}' 2>&1"
+                   .format(t=wnd, c=min_datagrams, p=port))
+            result = duthost.shell(cmd, module_ignore_errors=True)
+            out = "{}\n{}".format(result.get('stdout', ''), result.get('stderr', ''))
+            match = re.search(r'(\d+)\s+packets?\s+captured', out)
+            captured = int(match.group(1)) if match else 0
+            if captured >= min_datagrams:
+                logger.info("sFlow emission confirmed on UDP port %s (%d datagrams captured)",
+                            port, captured)
+                confirmed = True
+        if not confirmed:
+            logger.warning("No sFlow datagrams (need %d) on UDP port %s within %ss",
+                           min_datagrams, port, timeout)
+            return False
+    return True
+
+
+def verify_hsflowd_ready(duthost, collector_ips):
+    """Check that hsflowd has applied exactly the expected collectors."""
+    result = duthost.shell("docker exec sflow cat /etc/hsflowd.auto", module_ignore_errors=True)
+    if result['rc'] != 0:
+        return False
+    applied_collectors = set(re.findall(r"^collector=(\S+)", result['stdout'], re.MULTILINE))
+    return applied_collectors == set(collector_ips)
+
+
+def wait_until_hsflowd_ready(duthost, collector_ips):
+    """
+    Wait until hsflowd has applied exactly the specified collector configurations.
+
+    Retries every 10 seconds for up to 240 seconds (4 minutes). This timeout accounts for
+    cases where hsflowd takes over 3 minutes to initialize (e.g., first-time sflow config
+    enable or device reboot).
+
+    Args:
+        duthost: DUT host object
+        collector_ips: Expected collector IP addresses in hsflowd.auto
+
+    Raises:
+        AssertionError: If the expected collectors are not applied within 240 seconds
+    """
+    logger.info(f"Waiting for hsflowd to apply collector(s): {collector_ips}")
+    start_time = time.time()
+    pytest_assert(
+        wait_until(
+            240, 10, 0,  # 4 minutes max, check every 10 seconds
+            verify_hsflowd_ready,
+            duthost,
+            collector_ips,
+        ),
+        f"hsflowd failed to apply collector(s) {collector_ips} within 240 seconds. "
+        f"Check /etc/hsflowd.auto in sflow container."
+    )
+    elapsed = time.time() - start_time
+    logger.info("hsflowd initialized with all collector(s) after {:.1f} seconds".format(elapsed))
 
 # ----------------------------------------------------------------------------------
 
@@ -228,7 +395,18 @@ def config_sflow_collector(duthost, collector, config):
 
 
 def verify_show_sflow(duthost, status, **kwargs):
-    show_sflow = duthost.shell('show sflow')['stdout']
+    result = {}
+
+    def _show_sflow_ready():
+        try:
+            result['stdout'] = duthost.shell('show sflow')['stdout']
+            return True
+        except Exception as e:
+            logger.warning("show sflow failed: %s, retrying...", e)
+            return False
+
+    pytest_assert(wait_until(30, 5, 0, _show_sflow_ready), "show sflow command did not succeed within 30s")
+    show_sflow = result['stdout']
     assert re.search(r"sFlow Admin State:\s+%s" %
                      status, show_sflow), "Sflow Admin State is not %s" % status
     if 'polling_int' in kwargs:
@@ -261,6 +439,78 @@ def verify_sflow_config_apply(duthost):
     return False
 
 
+def are_mux_ports_initialized(duthost, interfaces):
+    """Check that linkmgrd has populated APPL_DB state for the required MUX ports."""
+    for intf in interfaces:
+        result = duthost.shell(
+            'redis-cli -n 0 HGET "MUX_CABLE_TABLE:{}" "state"'.format(intf),
+            module_ignore_errors=True
+        )
+        if result['rc'] != 0 or result['stdout'].strip() not in ('active', 'standby'):
+            return False
+    return True
+
+
+def are_mux_ports_active(duthost, interfaces):
+    """Check that all required MUX ports are fully active and consistent."""
+    result = duthost.shell('show muxcable status --json', module_ignore_errors=True)
+    if result['rc'] != 0:
+        return False
+
+    try:
+        mux_status = json.loads(result['stdout'])['MUX_CABLE']
+        return all(
+            mux_status[intf]['STATUS'] == 'active'
+            and mux_status[intf]['SERVER_STATUS'] == 'active'
+            and mux_status[intf]['HWSTATUS'] == 'consistent'
+            for intf in interfaces
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def are_mux_ports_forwarding(duthost, interfaces):
+    """Check that the required ports are forwarding on an active-active ToR."""
+    result = duthost.shell('show muxcable status --json', module_ignore_errors=True)
+    if result['rc'] != 0:
+        return False
+
+    try:
+        mux_status = json.loads(result['stdout'])['MUX_CABLE']
+        return all(mux_status[intf]['STATUS'] == 'active' for intf in interfaces)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def restore_mux_ports_after_reboot(duthost, duthosts, target_dut_hostname,
+                                   tbinfo, mux_server_url, interfaces,
+                                   force_active_tor):
+    """Restore and verify the dual-ToR MUX path to the rebooted DUT."""
+    if 'dualtor' not in tbinfo['topo']['name']:
+        return
+
+    pytest_assert(
+        wait_until(120, 5, 0, are_mux_ports_initialized, duthost, interfaces),
+        "Required MUX ports were not initialized after reboot: {}".format(interfaces)
+    )
+
+    if 'dualtor-aa' in tbinfo['topo']['name']:
+        force_active_tor(duthost, interfaces)
+        pytest_assert(
+            wait_until(120, 5, 0, are_mux_ports_forwarding, duthost, interfaces),
+            "Required MUX ports did not become active after reboot: {}".format(interfaces)
+        )
+        return
+
+    mux_simulator_control._toggle_all_simulator_ports_to_target_dut(
+        target_dut_hostname, duthosts, mux_server_url, tbinfo
+    )
+    pytest_assert(
+        wait_until(120, 5, 0, are_mux_ports_active, duthost, interfaces),
+        "Required MUX ports did not become active after reboot: {}".format(interfaces)
+    )
+
+
 def verify_sflow_interfaces(duthost, intf, status, sampling_rate):
     show_sflow_intf = duthost.shell('show sflow interface')['stdout']
     assert re.search(r"%s\s+\|\s+%s\s+\|\s+%s" % (intf, status, sampling_rate),
@@ -270,15 +520,26 @@ def verify_sflow_interfaces(duthost, intf, status, sampling_rate):
 
 
 @pytest.fixture
-def partial_ptf_runner(request, ptfhost, tbinfo):
+def partial_ptf_runner(request, duthosts, rand_one_dut_hostname, ptfhost, tbinfo):
+    duthost = duthosts[rand_one_dut_hostname]
+
     def _partial_ptf_runner(**kwargs):
         logger.info(f'The enabled sflow interface is: {kwargs}')
         params = {'testbed_type': tbinfo['topo']['name'],
                   'router_mac': var['router_mac'],
                   'dst_port': var['ptf_test_indices'][2],
                   'agent_id': var['lo_ip'],
-                  'sflow_ports_file': "/tmp/sflow_ports.json"}
+                  'sflow_ports_file': "/tmp/sflow_ports.json",
+                  'kvm_support': True}
         params.update(kwargs)
+
+        # Wait for the applied collector set before checking traffic.
+        collectors = kwargs.get('active_collectors', '[]')
+        collector_list = ast.literal_eval(collectors or '[]') if isinstance(collectors, str) else collectors
+        collector_ips = [var[collector]['ip_addr'] for collector in collector_list]
+        if collector_ips:
+            wait_until_hsflowd_ready(duthost, collector_ips)
+
         ptf_runner(host=ptfhost,
                    testdir="ptftests",
                    platform_dir="ptftests",
@@ -304,7 +565,7 @@ def sflowbase_config(duthosts, rand_one_dut_hostname):
     for port in var['sflow_ports']:
         config_sflow_interfaces(
             duthost, port, status='enable', sample_rate=SFLOW_RATE_DEFAULT)
-    time.sleep(2)
+    wait_until(30, 5, 0, verify_sflow_config_apply, duthost)
     verify_show_sflow(duthost, status='up', collector=[
                       'collector0', 'collector1'])
     for intf in var['sflow_ports']:
@@ -314,7 +575,8 @@ def sflowbase_config(duthosts, rand_one_dut_hostname):
 # ----------------------------------------------------------------------------------
 
 @pytest.fixture
-def selected_portchannel_members(duthost, tbinfo):
+def selected_portchannel_members(duthosts, rand_one_dut_hostname, tbinfo):
+    duthost = duthosts[rand_one_dut_hostname]
     """
     Get the sflow interface
 
@@ -342,7 +604,8 @@ def selected_portchannel_members(duthost, tbinfo):
 
 
 @pytest.fixture
-def restore_sflow_interface_status_and_rate(duthost, selected_portchannel_members):
+def restore_sflow_interface_status_and_rate(duthosts, rand_one_dut_hostname, selected_portchannel_members):
+    duthost = duthosts[rand_one_dut_hostname]
 
     yield
 
@@ -372,10 +635,15 @@ class TestSflowCollector():
         for port in var['sflow_ports']:
             config_sflow_interfaces(
                 duthost, port, status='enable', sample_rate=SFLOW_RATE_DEFAULT)
+        wait_until(30, 5, 0, verify_sflow_config_apply, duthost)
         verify_show_sflow(duthost, status='up', collector=['collector0'])
         for intf in var['sflow_ports']:
             verify_sflow_interfaces(duthost, intf, 'up', SFLOW_RATE_DEFAULT)
-        time.sleep(5)
+        duthost.shell("config sflow polling-interval 20")
+        # One datagram seen is enough to show hsflowd is fully initialized
+        assert wait_for_sflow_emission(
+            duthost, [var['collector0']['port']], timeout=300, min_datagrams=1), (
+            "hsflowd did not emit any sFlow datagram on collector0 within 300s of cold start")
         partial_ptf_runner(
             enabled_sflow_interfaces=list(var['sflow_ports'].keys()),
             active_collectors="['collector0']")
@@ -384,16 +652,20 @@ class TestSflowCollector():
         duthost = duthosts[rand_one_dut_hostname]
         # Delete a collector and check samples are not received in collectors
         config_sflow_collector(duthost, 'collector0', 'del')
-        time.sleep(2)
+        wait_until(30, 5, 0, lambda: "0 Collectors configured" in
+                   duthost.shell('show sflow')['stdout']
+                   or len(re.findall(r"Name:", duthost.shell(
+                       'show sflow')['stdout'])) == 0)
         verify_show_sflow(duthost, status='up', collector=[])
-        time.sleep(5)
+        wait_until(30, 5, 0, verify_sflow_config_apply, duthost)
+        wait_until_hsflowd_ready(duthost, [])
         partial_ptf_runner(
             enabled_sflow_interfaces=list(var['sflow_ports'].keys()),
             active_collectors="[]")
         # re-add collector
         config_sflow_collector(duthost, 'collector0', 'add')
         verify_show_sflow(duthost, status='up', collector=['collector0'])
-        time.sleep(2)
+        wait_until(30, 5, 0, verify_sflow_config_apply, duthost)
         partial_ptf_runner(
             enabled_sflow_interfaces=list(var['sflow_ports'].keys()),
             active_collectors="['collector0']")
@@ -403,7 +675,7 @@ class TestSflowCollector():
         # add 2 collectors with 2 different udp ports and check samples are received in both collectors
         verify_show_sflow(duthost, status='up', collector=[
                           'collector0', 'collector1'])
-        time.sleep(2)
+        wait_until(30, 5, 0, verify_sflow_config_apply, duthost)
         partial_ptf_runner(
             enabled_sflow_interfaces=list(var['sflow_ports'].keys()),
             active_collectors="['collector0','collector1']")
@@ -411,7 +683,7 @@ class TestSflowCollector():
         # Remove second collector anc check samples are received in only 1st collector
         config_sflow_collector(duthost, 'collector1', 'del')
         verify_show_sflow(duthost, status='up', collector=['collector0'])
-        time.sleep(5)
+        wait_until(30, 5, 0, verify_sflow_config_apply, duthost)
         partial_ptf_runner(
             enabled_sflow_interfaces=list(var['sflow_ports'].keys()),
             active_collectors="['collector0']")
@@ -420,7 +692,7 @@ class TestSflowCollector():
         config_sflow_collector(duthost, 'collector1', 'add')
         verify_show_sflow(duthost, status='up', collector=[
                           'collector0', 'collector1'])
-        time.sleep(5)
+        wait_until(30, 5, 0, verify_sflow_config_apply, duthost)
         partial_ptf_runner(
             enabled_sflow_interfaces=list(var['sflow_ports'].keys()),
             active_collectors="['collector0','collector1']")
@@ -433,7 +705,7 @@ class TestSflowCollector():
         # remove first collector and check DUT sends samples to collector 2 with non default port number (6344)
         config_sflow_collector(duthost, 'collector0', 'del')
         verify_show_sflow(duthost, status='up', collector=['collector1'])
-        time.sleep(10)
+        wait_until(30, 5, 0, verify_sflow_config_apply, duthost)
         partial_ptf_runner(
             enabled_sflow_interfaces=list(var['sflow_ports'].keys()),
             active_collectors="['collector1']")
@@ -449,22 +721,33 @@ class TestSflowPolling():
     Disable polling and check the dut doesn't send counter samples .
     """
 
-    def testPolling(self, duthost, partial_ptf_runner):
+    def testPolling(self, duthosts, rand_one_dut_hostname, partial_ptf_runner):
+        duthost = duthosts[rand_one_dut_hostname]
         duthost.shell("config sflow polling-interval 20")
         verify_show_sflow(duthost, status='up', polling_int=20)
         partial_ptf_runner(
             polling_int=20,
             active_collectors="['collector0','collector1']")
 
-    def testDisablePolling(self, duthost, partial_ptf_runner):
+    def testDisablePolling(self, duthosts, rand_one_dut_hostname, partial_ptf_runner):
+        duthost = duthosts[rand_one_dut_hostname]
         duthost.shell("config sflow polling-interval 0")
 
         verify_show_sflow(duthost, status='up', polling_int=0)
+        # verify_show_sflow only confirms CONFIG_DB was updated. hsflowd (host-sflow
+        # >= 2.1.26, sonic-buildimage PR #27806) applies a runtime polling-interval
+        # change asynchronously via its tick-driven reconfig state machine, so counter
+        # polling is not torn down instantly. The preceding testPolling leaves 20s
+        # counter pollers active, so wait for at least the previous polling interval
+        # plus hsflowd settling time to let any trailing counter-poll round drain
+        # before verifying that the DUT sends no counter samples.
+        time.sleep(SFLOW_DISABLE_POLL_SETTLE_TIME)
         partial_ptf_runner(
             polling_int=0,
             active_collectors="['collector0','collector1']")
 
-    def testDifferentPollingInt(self, duthost, partial_ptf_runner):
+    def testDifferentPollingInt(self, duthosts, rand_one_dut_hostname, partial_ptf_runner):
+        duthost = duthosts[rand_one_dut_hostname]
         duthost.shell("config sflow polling-interval 60")
 
         verify_show_sflow(duthost, status='up', polling_int=60)
@@ -481,8 +764,10 @@ class TestSflowInterface():
     Test interfaces with different sampling rates
     """
 
-    def testIntfRemoval(self, sflowbase_config, duthost, partial_ptf_runner, selected_portchannel_members,
+    def testIntfRemoval(self, sflowbase_config, duthosts, rand_one_dut_hostname,
+                        partial_ptf_runner, selected_portchannel_members,
                         restore_sflow_interface_status_and_rate):
+        duthost = duthosts[rand_one_dut_hostname]
         disabled_sflow_intf_list = selected_portchannel_members[0]
         enabled_sflow_intf_list = [intf for intf_list in selected_portchannel_members[1:] for intf in intf_list]
 
@@ -500,8 +785,10 @@ class TestSflowInterface():
             enabled_sflow_interfaces=enabled_sflow_intf_list,
             active_collectors="['collector0','collector1']")
 
-    def testIntfSamplingRate(self, sflowbase_config, duthost, ptfhost, partial_ptf_runner, selected_portchannel_members,
+    def testIntfSamplingRate(self, sflowbase_config, duthosts, rand_one_dut_hostname,
+                             ptfhost, partial_ptf_runner, selected_portchannel_members,
                              restore_sflow_interface_status_and_rate):
+        duthost = duthosts[rand_one_dut_hostname]
         first_portchannel_members = selected_portchannel_members[0]
         second_portchannel_members = selected_portchannel_members[1]
 
@@ -522,7 +809,7 @@ class TestSflowInterface():
 
         # Traffic test for the enabled sflow interfaces
         ptfhost.copy(content=var['portmap'], dest="/tmp/sflow_ports.json")
-        time.sleep(2)
+        wait_until(30, 5, 0, verify_sflow_config_apply, duthost)
         partial_ptf_runner(
             enabled_sflow_interfaces=enabled_sflow_intf_list,
             active_collectors="['collector0','collector1']")
@@ -555,20 +842,29 @@ class TestAgentId():
     Add eth0 ip as the agent ip and check the samples are received with intended agent-id.
     """
 
-    def testNonDefaultAgent(self, duthost, partial_ptf_runner):
+    def testNonDefaultAgent(self, duthosts, rand_one_dut_hostname, partial_ptf_runner):
+        duthost = duthosts[rand_one_dut_hostname]
         agent_ip = var['lo_ip']
         duthost.shell(" config sflow agent-id del")
         duthost.shell(" config sflow agent-id  add Loopback0")
         verify_show_sflow(duthost, status='up', agent_id='Loopback0')
+        wait_until_hsflowd_applied_agent(duthost, agent_ip)
         partial_ptf_runner(
             polling_int=20,
             agent_id=agent_ip,
             active_collectors="['collector0','collector1']")
 
-    def testDelAgent(self, duthost, partial_ptf_runner):
+    def testDelAgent(self, duthosts, rand_one_dut_hostname, partial_ptf_runner):
+        duthost = duthosts[rand_one_dut_hostname]
+        read_agent_cmd = "docker exec sflow grep -w 'agentIP' /etc/hsflowd.auto 2>/dev/null | cut -d '=' -f 2"
+        previous_agent_ip = duthost.shell(read_agent_cmd, module_ignore_errors=True)['stdout'].strip()
         duthost.shell(" config sflow agent-id del")
         verify_show_sflow(duthost, status='up', agent_id='default')
-        time.sleep(5)
+        wait_until(30, 5, 0, verify_sflow_config_apply, duthost)
+        # Wait for hsflowd to rewrite /etc/hsflowd.auto with the new agentIP,
+        # otherwise get_default_agent below reads the stale previous value.
+        wait_until(60, 2, 0, lambda: duthost.shell(
+            read_agent_cmd, module_ignore_errors=True)['stdout'].strip() not in ('', previous_agent_ip))
         agent_ip = get_default_agent(duthost)
         # Verify  whether the samples are received with previously configured agent ip
         partial_ptf_runner(
@@ -576,10 +872,12 @@ class TestAgentId():
             agent_id=agent_ip,
             active_collectors="['collector0','collector1']")
 
-    def testAddAgent(self, duthost, partial_ptf_runner):
+    def testAddAgent(self, duthosts, rand_one_dut_hostname, partial_ptf_runner):
+        duthost = duthosts[rand_one_dut_hostname]
         agent_ip = var['mgmt_ip']
         duthost.shell(" config sflow agent-id  add  eth0")
         verify_show_sflow(duthost, status='up', agent_id='eth0')
+        wait_until_hsflowd_applied_agent(duthost, agent_ip)
         partial_ptf_runner(
             polling_int=20,
             agent_id=agent_ip,
@@ -591,14 +889,21 @@ class TestAgentId():
 @pytest.mark.disable_loganalyzer
 class TestReboot():
 
-    def testRebootSflowEnable(self, sflowbase_config, config_sflow_agent, duthost,
-                              localhost, partial_ptf_runner, ptfhost):
+    def testRebootSflowEnable(self, sflowbase_config, config_sflow_agent,
+                              duthosts, rand_one_dut_hostname, localhost,
+                              partial_ptf_runner, ptfhost, tbinfo, mux_server_url,
+                              force_active_tor):
+        duthost = duthosts[rand_one_dut_hostname]
         duthost.command("config sflow polling-interval 80")
         verify_show_sflow(duthost, status='up', polling_int=80)
         duthost.command('sudo config save -y')
         reboot(duthost, localhost)
         assert wait_until(
             300, 20, 0, duthost.critical_services_fully_started), "Not all critical services are fully started"
+        restore_mux_ports_after_reboot(
+            duthost, duthosts, rand_one_dut_hostname,
+            tbinfo, mux_server_url, var['test_ports'], force_active_tor
+        )
         assert wait_until(60, 5, 0, verify_sflow_config_apply, duthost)
         verify_show_sflow(duthost, status='up', collector=[
                           'collector0', 'collector1'], polling_int=80)
@@ -617,7 +922,10 @@ class TestReboot():
             polling_int=80,
             active_collectors="['collector0','collector1']")
 
-    def testRebootSflowDisable(self, sflowbase_config, duthost, localhost, partial_ptf_runner, ptfhost):
+    def testRebootSflowDisable(self, sflowbase_config, duthosts, rand_one_dut_hostname,
+                               localhost, partial_ptf_runner, ptfhost, tbinfo, mux_server_url,
+                               force_active_tor):
+        duthost = duthosts[rand_one_dut_hostname]
         config_sflow(duthost, sflow_status='disable')
         verify_show_sflow(duthost, status='down')
         partial_ptf_runner(
@@ -627,6 +935,10 @@ class TestReboot():
         reboot(duthost, localhost)
         assert wait_until(
             300, 20, 0, duthost.critical_services_fully_started), "Not all critical services are fully started"
+        restore_mux_ports_after_reboot(
+            duthost, duthosts, rand_one_dut_hostname,
+            tbinfo, mux_server_url, var['test_ports'], force_active_tor
+        )
         verify_show_sflow(duthost, status='down')
         for intf in var['sflow_ports']:
             var['sflow_ports'][intf]['ifindex'] = get_ifindex(duthost, intf)
@@ -638,7 +950,9 @@ class TestReboot():
             enabled_sflow_interfaces=list(var['sflow_ports'].keys()),
             active_collectors="[]")
 
-    def testFastreboot(self, sflowbase_config, config_sflow_agent, duthost, localhost, partial_ptf_runner, ptfhost):
+    def testFastreboot(self, sflowbase_config, config_sflow_agent, duthosts,
+                       rand_one_dut_hostname, localhost, partial_ptf_runner, ptfhost):
+        duthost = duthosts[rand_one_dut_hostname]
 
         config_sflow(duthost, sflow_status='enable')
         verify_show_sflow(duthost, status='up', collector=[
@@ -649,6 +963,8 @@ class TestReboot():
             300, 20, 0, duthost.critical_services_fully_started), "Not all critical services are fully started"
         verify_show_sflow(duthost, status='up', collector=[
                           'collector0', 'collector1'])
+        all_intfs_present = wait_until(120, 10, 0, sflow_intfs_exist, duthost, list(var['sflow_ports'].keys()))
+        assert all_intfs_present, "Not all sflow interfaces present in sysfs after fast reboot"
         for intf in var['sflow_ports']:
             var['sflow_ports'][intf]['ifindex'] = get_ifindex(duthost, intf)
             var['sflow_ports'][intf]['port_index'] = get_port_index(
@@ -656,11 +972,20 @@ class TestReboot():
             verify_sflow_interfaces(duthost, intf, 'up', SFLOW_RATE_DEFAULT)
         var['portmap'] = json.dumps(var['sflow_ports'])
         ptfhost.copy(content=var['portmap'], dest="/tmp/sflow_ports.json")
+        wait_for_hsflowd(duthost, timeout=180)
+        # One datagram seen is enough to show hsflowd is fully initialized
+        assert wait_for_sflow_emission(
+            duthost,
+            [var['collector0']['port'], var['collector1']['port']],
+            timeout=300, min_datagrams=1), \
+            "hsflowd did not emit any sFlow datagram on both collectors after fast reboot within 300s"
         partial_ptf_runner(
             enabled_sflow_interfaces=list(var['sflow_ports'].keys()),
             active_collectors="['collector0','collector1']")
 
-    def testWarmreboot(self, sflowbase_config, duthost, localhost, partial_ptf_runner, ptfhost):
+    def testWarmreboot(self, sflowbase_config, duthosts, rand_one_dut_hostname,
+                       localhost, partial_ptf_runner, ptfhost):
+        duthost = duthosts[rand_one_dut_hostname]
 
         config_sflow(duthost, sflow_status='enable')
         verify_show_sflow(duthost, status='up', collector=[
@@ -671,6 +996,8 @@ class TestReboot():
             300, 20, 0, duthost.critical_services_fully_started), "Not all critical services are fully started"
         verify_show_sflow(duthost, status='up', collector=[
                           'collector0', 'collector1'])
+        all_intfs_present = wait_until(120, 10, 0, sflow_intfs_exist, duthost, list(var['sflow_ports'].keys()))
+        assert all_intfs_present, "Not all sflow interfaces present in sysfs after warm reboot"
         for intf in var['sflow_ports']:
             var['sflow_ports'][intf]['ifindex'] = get_ifindex(duthost, intf)
             var['sflow_ports'][intf]['port_index'] = get_port_index(

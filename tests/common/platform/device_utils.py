@@ -19,7 +19,8 @@ from tests.common.mellanox_data import is_mellanox_device
 from tests.common.platform.reboot_timing_constants import SERVICE_PATTERNS, OTHER_PATTERNS, SAIREDIS_PATTERNS, \
     OFFSET_ITEMS, TIME_SPAN_ITEMS, REQUIRED_PATTERNS
 from tests.common.devices.duthosts import DutHosts
-from tests.common.plugins.ansible_fixtures import ansible_adhoc  # noqa F401
+from tests.common.plugins.ansible_fixtures import ansible_adhoc  # noqa: F401
+from tests.common.platform.controlplane_gating import controlplane_gating
 
 """
 Helper script for fanout switch operations
@@ -34,12 +35,15 @@ LOGS_ON_TMPFS_PLATFORMS = [
     "x86_64-arista_7060_cx32s",
     "x86_64-arista_7260cx3_64",
     "x86_64-arista_7050cx3_32s",
+    "x86_64-arista_7050cx3_32c",
     "x86_64-mlnx_msn2700-r0",
     "x86_64-dell_s6100_c2538-r0",
     "armhf-nokia_ixs7215_52x-r0"
 ]
 
-MGFX_HWSKU = ["Arista-720DT-G48S4", "Nokia-7215", "Nokia-M0-7215", "Celestica-E1031-T48S4"]
+MGFX_HWSKU = ["Arista-720DT-G48S4", "Arista-720DT-MGX-G48S4",
+              "Nokia-7215", "Nokia-M0-7215", "Nokia-7215-A1-MGX-G48S4",
+              "Celestica-E1031-T48S4"]
 MGFX_XCVR_INTF = ['Ethernet48', 'Ethernet49', 'Ethernet50', 'Ethernet51']
 
 TEMPLATES_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "templates")
@@ -52,7 +56,14 @@ FMT_ALT = "%Y-%m-%dT%H:%M:%S.%f%z"
 SERVER_FILE = 'platform_api_server.py'
 SERVER_PORT = 8000
 IPTABLES_PREPEND_RULE_CMD = 'iptables -I INPUT 1 -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
+IP6TABLES_PREPEND_RULE_CMD = 'ip6tables -I INPUT 1 -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
+IPTABLES_DELETE_RULE_CMD = 'iptables -D INPUT -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
+IP6TABLES_DELETE_RULE_CMD = 'ip6tables -D INPUT -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
 
+# Upper bound on how many copies of the rule we try to remove. start_platform_api_service
+# is function scoped and re-adds the rule every time the server is unreachable, so a server
+# that dies part way through a module can leave more than one copy behind.
+MAX_RULE_DELETE_ATTEMPTS = 10
 test_report = dict()
 
 
@@ -85,7 +96,9 @@ def get_dut_psu_line_pattern(dut):
     elif dut.facts['platform'] == "x86_64-dellemc_z9332f_d1508-r0":
         psu_line_pattern = re.compile(r"PSU\s+(\d+).*?(OK|NOT OK|NOT PRESENT|WARNING)\s+(N/A)")
     elif dut.facts["asic_type"] in ["mellanox"]:
-        psu_line_pattern = re.compile(r"PSU\s+(\d+).*?(OK|NOT OK|NOT PRESENT|WARNING)\s+(green|amber|red|off|N/A)")
+        psu_line_pattern = re.compile(
+            r"(?:PSU|PDB)\s+(\d+).*?(OK|NOT OK|NOT PRESENT|WARNING)\s+(green|amber|red|off|N/A)"
+        )
     else:
         # Changed the pattern to match different PSU name formats and status patterns.
         # Supports various PSU naming conventions:
@@ -98,9 +111,10 @@ def get_dut_psu_line_pattern(dut):
         #     psutray0.psu1  N/A      N/A               12.01           4.12        49.50  OK        green
         # example 3:
         #     PSU 9  PSU6.3KW-20A-HV  DTM273501QU      1.00  55.052         11.359         626.386      OK        green
-        #
+        # Supports PSU and PDB naming conventions:
+        #   PSU 1, PSU 9, PDB 1, PDB 2, psu1, etc.
         psu_line_pattern = re.compile(
-            r"^(PSU\s+\d+|\S+)\s+.*?(OK|NOT OK|NOT PRESENT|WARNING)\s+(green|amber|red|off|N/A)")
+            r"^(PSU\s+\d+|PDB\s+\d+|\S+)\s+.*?(OK|NOT OK|NOT PRESENT|WARNING)\s+(green|amber|red|off|N/A)")
     return psu_line_pattern
 
 
@@ -127,6 +141,41 @@ def list_dut_fanout_connections(dut, fanouthosts):
             candidates.append((dut_port, fanout, fanout_port))
 
     return candidates
+
+
+def eos_to_linux_intf(eos_intf_name, hwsku=None):
+    """
+    @Summary: Map EOS's interface name to Linux's interface name
+    @param eos_intf_name: Interface name in EOS
+    @return: Return the interface name in Linux
+    """
+    if hwsku == "MLNX-OS":
+        linux_intf_name = eos_intf_name.replace(
+            "ernet 1/", "sl1p").replace("/", "sp")
+    elif hwsku and "Nokia" in hwsku:
+        linux_intf_name = eos_intf_name
+    else:
+        linux_intf_name = eos_intf_name.replace(
+            'Ethernet', 'et').replace('/', '_')
+    return linux_intf_name
+
+
+def nxos_to_linux_intf(nxos_intf_name):
+    """
+        @Summary: Map NxOS's interface name to Linux's interface name
+        @param nxos_intf_name: Interface name in NXOS
+        @return: Return the interface name in Linux
+    """
+    return nxos_intf_name.replace('Ethernet', 'Eth').replace('/', '-')
+
+
+def sonic_to_linux_intf(sonic_intf_name):
+    """
+    @Summary: Map SONiC's interface name to Linux's interface name
+    @param sonic_intf_name: Interface name in SONiC
+    @return: Return the interface name in Linux
+    """
+    return sonic_intf_name
 
 
 def watch_system_status(dut):
@@ -231,6 +280,72 @@ def toggle_one_link(dut, dut_port, fanout, fanout_port, watch=False, check_statu
             fanout.no_shutdown(fanout_port)
             if check_status:
                 wait_until(sleep_time, 1, 0, __check_if_status, dut, dut_port, 'up', True)
+
+
+def __check_ports_status(dut, ports, expected_state):
+    """
+    Check interface status on the DUT for multiple ports.
+
+    Args:
+        dut: DUT host object
+        ports: List of DUT ports
+        expected_state: State of DUT ports ('up' or 'down')
+
+    Returns:
+        Bool value which confirm all ports state
+    """
+    status = __get_dut_if_status(dut)
+    mismatched = {port: status[port]['oper_state'] for port in ports
+                  if status[port]['oper_state'] != expected_state}
+    if mismatched:
+        logger.info("DUT ports expected %s, actual states: %s", expected_state, mismatched)
+    return not mismatched
+
+
+def toggle_fanout_links(dut, fanout, ports, watch=False):
+    """
+    Toggle multiple links on a fanout.
+
+    Args:
+        dut: DUT host object
+        fanout: Fanout host object
+        ports: List of (DUT port, fanout port) pairs
+        watch: Logging system state
+    """
+
+    sleep_time = 90
+    dut_ports, fanout_ports = map(list, zip(*ports))
+    logger.info("Testing link flap on DUT ports %s via fanout %s", dut_ports, fanout.hostname)
+    pytest_assert(__check_ports_status(dut, dut_ports, 'up'),
+                  "Fail: dut ports {}: link operational down".format(dut_ports))
+
+    logger.info("Shutting down fanout switch %s ports %s connecting to %s", fanout.hostname, fanout_ports, dut_ports)
+
+    need_recovery = True
+    try:
+        fanout.shutdown(fanout_ports)
+        pytest_assert(wait_until(sleep_time, 1, 0, __check_ports_status, dut, dut_ports, 'down'),
+                      "dut ports {} didn't go down as expected".format(dut_ports))
+
+        if watch:
+            time.sleep(1)
+            watch_system_status(dut)
+
+        logger.info("Bring up fanout switch %s ports %s connecting to %s", fanout.hostname, fanout_ports, dut_ports)
+        fanout.no_shutdown(fanout_ports)
+        pytest_assert(wait_until(sleep_time, 1, 0, __check_ports_status, dut, dut_ports, 'up'),
+                      "dut ports {} didn't go up as expected".format(dut_ports))
+        need_recovery = False
+    finally:
+        if need_recovery:
+            # Restore all ports individually in case the multiport operation partially failed.
+            for port in fanout_ports:
+                try:
+                    fanout.no_shutdown(port)
+                except Exception:
+                    logger.exception("Failed to restore fanout %s port %s", fanout.hostname, port)
+            if not wait_until(sleep_time, 1, 0, __check_ports_status, dut, dut_ports, 'up'):
+                logger.error("dut ports %s did not recover", dut_ports)
 
 
 class RebootHealthError(Exception):
@@ -341,8 +456,17 @@ def check_neighbors(duthost, tbinfo):
 
     mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
 
+    # Check if this topo includes confed peer
+    confed_peer_topo = False
+    for v in bgp_facts['bgp_neighbors'].values():
+        if v.get('confed_peer', False):
+            confed_peer_topo = True
+            break
+
     for value in list(bgp_facts['bgp_neighbors'].values()):
         # Verify locat ASNs in bgp sessions
+        if confed_peer_topo and (not value.get("confed_peer", False)):
+            continue
         if (value['local AS'] != mg_facts['minigraph_bgp_asn']):
             raise RebootHealthError("Local ASNs not found in BGP session.\
                 Minigraph: {}. Found {}".format(value['local AS'], mg_facts['minigraph_bgp_asn']))
@@ -408,14 +532,20 @@ def verify_yang(duthost):
         raise RebootHealthError("Yang validation failed")
 
 
-@pytest.fixture
-def verify_dut_health(request, duthosts, rand_one_dut_hostname, tbinfo):
+def _verify_dut_health_for_host(request, duthost, tbinfo):
     """
-    Performs health check on single DUT defined by rand_one_dut_hostname before and after a test
+    Perform health checks on a DUT before and after a test.
+
+    Args:
+        request: Pytest request object.
+        duthost: DUT host to check.
+        tbinfo: Testbed information.
+
+    Returns:
+        Iterator that performs post-test checks during fixture teardown.
     """
     global test_report
     test_report = {}
-    duthost = duthosts[rand_one_dut_hostname]
     check_services(duthost)
     check_interfaces_and_transceivers(duthost, request)
     check_neighbors(duthost, tbinfo)
@@ -438,6 +568,46 @@ def verify_dut_health(request, duthosts, rand_one_dut_hostname, tbinfo):
     check_all = all([check is True for check in list(test_report.values())])
     pytest_assert(check_all, "Health check failed after reboot: {}"
                   .format(test_report))
+
+
+@pytest.fixture
+def verify_dut_health(request, duthosts, rand_one_dut_hostname, tbinfo):
+    """
+    Perform health checks on the randomly selected DUT.
+
+    Args:
+        request: Pytest request object.
+        duthosts: Available DUT hosts.
+        rand_one_dut_hostname: Randomly selected DUT hostname.
+        tbinfo: Testbed information.
+
+    Returns:
+        Iterator that performs post-test checks during fixture teardown.
+    """
+    duthost = duthosts[rand_one_dut_hostname]
+    yield from _verify_dut_health_for_host(request, duthost, tbinfo)
+
+
+@pytest.fixture
+def verify_dut_health_enum_frontend(
+        request, duthosts, enum_rand_one_per_hwsku_frontend_hostname,
+        tbinfo, setup_dualtor_mux_ports):
+    """
+    Perform health checks on the enumerated frontend DUT.
+
+    Args:
+        request: Pytest request object.
+        duthosts: Available DUT hosts.
+        enum_rand_one_per_hwsku_frontend_hostname: Enumerated frontend DUT hostname.
+        tbinfo: Testbed information.
+        setup_dualtor_mux_ports: Keeps the dual-ToR mux setup active
+            throughout the health checks.
+
+    Returns:
+        Iterator that performs post-test checks during fixture teardown.
+    """
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+    yield from _verify_dut_health_for_host(request, duthost, tbinfo)
 
 
 @pytest.fixture
@@ -988,6 +1158,17 @@ def advanceboot_loganalyzer_factory(duthost, request, marker_postfix=None):
             report_file_name = request.node.name + "_report.json"
             summary_file_name = request.node.name + "_summary.json"
 
+        # Prepare minimal dict for control plane gating logic
+        gating_input = {
+            "lacp_session_max_wait": result_summary.get("controlplane", {}).get("lacp_session_max_wait"),
+            "bgp": result_summary.get("time_span", {}).get("bgp"),
+            "HwSku": result_summary.get("hwsku"),
+            "BaseImage": result_summary.get("base_ver"),
+            "TargetImage": result_summary.get("target_ver")
+        }
+        # Run control plane gating
+        gating_failures = controlplane_gating(gating_input)
+
         report_file_dir = os.path.realpath((os.path.join(os.path.dirname(__file__),
                                            "../../logs/platform_tests/")))
         report_file_path = report_file_dir + "/" + report_file_name
@@ -1001,6 +1182,9 @@ def advanceboot_loganalyzer_factory(duthost, request, marker_postfix=None):
 
         # After generating timing data report, do some checks on the timing data
         verification_errors = list()
+        # Append the gating failures
+        if gating_failures:
+            verification_errors.extend(gating_failures)
         verify_mac_jumping(test_name, analyze_result, verification_errors)
         if duthost.facts['platform'] != 'x86_64-kvm_x86_64-r0':
             # TBD: expand this verification to KVM - extra port events in KVM which need to be filtered
@@ -1080,9 +1264,16 @@ def advanceboot_neighbor_restore(duthosts, enum_rand_one_per_hwsku_frontend_host
 
 
 @pytest.fixture(scope='function')
-def start_platform_api_service(duthosts, enum_rand_one_per_hwsku_hostname, localhost, request):
-    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-    dut_ip = duthost.mgmt_ip
+def start_platform_api_service(duthosts, enum_rand_one_per_hwsku_hostname,
+                               localhost, request):
+    start_platform_api_server(duthosts[enum_rand_one_per_hwsku_hostname], localhost)
+
+
+def start_platform_api_server(duthost, localhost):
+    """Start the platform API test server in pmon unless it is already listening."""
+    duthost_mgmt_info = duthost.get_mgmt_ip()
+    dut_ip = duthost_mgmt_info['mgmt_ip']
+    dut_mgmt_ver = duthost_mgmt_info['version']
 
     res = localhost.wait_for(host=dut_ip,
                              port=SERVER_PORT,
@@ -1097,12 +1288,15 @@ def start_platform_api_service(duthosts, enum_rand_one_per_hwsku_hostname, local
 
         supervisor_conf = [
             '[program:platform_api_server]',
-            'command=/usr/bin/python{} /opt/platform_api_server.py --port {}'.format('3' if py3_platform_api_available
-                                                                                     else '2', SERVER_PORT),
+            'command=/usr/bin/python{} /opt/platform_api_server.py --port {} {}'.format(
+                '3' if py3_platform_api_available else '2',
+                SERVER_PORT,
+                '--ipv6' if dut_mgmt_ver == 'v6' else ''),
             'autostart=True',
             'autorestart=True',
             'stdout_logfile=syslog',
             'stderr_logfile=syslog',
+            'startsec=0',
         ]
         dest_path = os.path.join(os.sep, 'tmp', 'platform_api_server.conf')
         pmon_path = os.path.join(os.sep, 'etc', 'supervisor', 'conf.d', 'platform_api_server.conf')
@@ -1116,7 +1310,10 @@ def start_platform_api_service(duthosts, enum_rand_one_per_hwsku_hostname, local
         duthost.command('docker cp {} pmon:{}'.format(dest_path, pmon_path))
 
         # Prepend an iptables rule to allow incoming traffic to the HTTP server
-        duthost.command(IPTABLES_PREPEND_RULE_CMD)
+        if dut_mgmt_ver == 'v6':
+            duthost.command(IP6TABLES_PREPEND_RULE_CMD)
+        else:
+            duthost.command(IPTABLES_PREPEND_RULE_CMD)
 
         # Reload the supervisor config and Start the HTTP server
         duthost.command('docker exec -i pmon supervisorctl reread')
@@ -1126,10 +1323,75 @@ def start_platform_api_service(duthosts, enum_rand_one_per_hwsku_hostname, local
         assert res['failed'] is False
 
 
+def remove_platform_api_server_port_rules(duthost):
+    """
+    Remove every copy of the port 8000 ACCEPT rule this test run may have added.
+
+    start_platform_api_service adds either the IPv4 or the IPv6 rule depending on the
+    management address family, never both, so one of these deletes is expected to be a
+    no-op. "iptables -D" removes a single matching rule, so keep deleting until there is
+    nothing left to remove.
+
+    Errors are ignored throughout: after a reboot test the DUT has power cycled and the
+    rule is already gone, which is not a failure.
+    """
+    for delete_cmd in (IPTABLES_DELETE_RULE_CMD, IP6TABLES_DELETE_RULE_CMD):
+        for _ in range(MAX_RULE_DELETE_ATTEMPTS):
+            result = duthost.command(delete_cmd, module_ignore_errors=True)
+            # Default to non-zero so anything that does not report an rc, such as an
+            # unreachable host, stops the loop instead of raising KeyError.
+            if result.get('rc', 1) != 0:
+                break
+
+
+def stop_platform_api_server(duthost):
+    """Undo start_platform_api_server: close port 8000, stop the server and remove its supervisor config."""
+    # Remove the port 8000 rules first. The checks below can raise, for example when
+    # pmon is not running and the supervisorctl status output is empty, and the rules
+    # have to come off regardless or they leak into the rest of the session and trip a
+    # later cacl run. Nothing after this point needs the port: the remaining commands
+    # all go over SSH via "docker exec".
+    remove_platform_api_server_port_rules(duthost)
+
+    # Stop the server and remove our supervisor config changes
+    pmon_path_supervisor = os.path.join(os.sep, 'etc', 'supervisor', 'conf.d', 'platform_api_server.conf')
+    pmon_path_script = os.path.join(os.sep, 'opt', SERVER_FILE)
+
+    # Check if platform_api_server running in the pmon docker and only then stop it. Else we would fail,
+    # and not stop on other DUT's
+    out = duthost.shell('docker exec pmon supervisorctl status platform_api_server',
+                        module_ignore_errors=True)
+
+    # ensure pmon is still up
+    if out.get('stderr_lines') and "Error response from daemon" in out['stderr_lines']:
+        pytest.fail(f"pmon is not running after tests {out['stderr_lines']}")
+
+    platform_api_service_state = [line.strip().split()[1] for line in out['stdout_lines']][0]
+    if platform_api_service_state == 'RUNNING':
+        duthost.command('docker exec -i pmon supervisorctl stop platform_api_server')
+        duthost.command('docker exec -i pmon rm -f {}'.format(pmon_path_supervisor))
+        duthost.command('docker exec -i pmon rm -f {}'.format(pmon_path_script))
+        duthost.command('docker exec -i pmon supervisorctl reread')
+        duthost.command('docker exec -i pmon supervisorctl update')
+
+
+@pytest.fixture(scope='module', autouse=True)
+def stop_platform_api_service(duthosts):
+    """Stop the platform API server and close port 8000 once the module is done with them.
+
+    Import this fixture into any test module or conftest that starts the server via platform_api_conn.
+    """
+    try:
+        yield
+    finally:
+        for duthost in duthosts:
+            stop_platform_api_server(duthost)
+
+
 @pytest.fixture(scope='function')
 def platform_api_conn(duthosts, enum_rand_one_per_hwsku_hostname, start_platform_api_service):
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-    dut_ip = duthost.mgmt_ip
+    dut_ip = duthost.get_mgmt_ip()["mgmt_ip"]
 
     conn = http.client.HTTPConnection(dut_ip, 8000)
     try:
@@ -1140,7 +1402,7 @@ def platform_api_conn(duthosts, enum_rand_one_per_hwsku_hostname, start_platform
 
 @pytest.fixture(scope='module')
 def add_platform_api_server_port_nat_for_dpu(
-        ansible_adhoc, tbinfo, request, duthosts, enum_rand_one_per_hwsku_hostname):  # noqa F811
+        ansible_adhoc, tbinfo, request, duthosts, enum_rand_one_per_hwsku_hostname):  # noqa: F811
     '''
     This fixture is used to add a NAT rule to the DPU's eth0-midplane interface
     to forward traffic from NPU to the platform API server on DPU.
@@ -1168,7 +1430,7 @@ def add_platform_api_server_port_nat_for_dpu(
                 {SERVER_PORT} -j DNAT --to-destination {dpu_ip}:{SERVER_PORT}')
 
 
-def get_ansible_ssh_port(duthost, ansible_adhoc):  # noqa F811
+def get_ansible_ssh_port(duthost, ansible_adhoc):  # noqa: F811
     host = ansible_adhoc(become=True, args=[], kwargs={})[duthost.hostname]
     vm = host.options["inventory_manager"].get_host(duthost.hostname).vars
     ansible_ssh_port = vm.get("ansible_ssh_port", None)
@@ -1176,7 +1438,7 @@ def get_ansible_ssh_port(duthost, ansible_adhoc):  # noqa F811
     return ansible_ssh_port
 
 
-def create_npu_host_based_on_dpu_info(ansible_adhoc, tbinfo, request, duthost): # noqa F811
+def create_npu_host_based_on_dpu_info(ansible_adhoc, tbinfo, request, duthost):  # noqa: F811
     '''
     Create a NPU host object based on DPU info
     E.g
@@ -1200,3 +1462,207 @@ def create_npu_host_based_on_dpu_info(ansible_adhoc, tbinfo, request, duthost): 
         pytest.fail('No NPU host found in testbed')
     npu_host = DutHosts(ansible_adhoc, tbinfo, request, npu_host_name)[0]
     return npu_host
+
+
+def get_dpu_ip(duthost, dpu_index):
+    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+    if not config_facts:
+        logging.error("Failed to retrieve config_facts from DUT")
+        return None
+
+    dhcp_server_ipv4_port = config_facts.get('DHCP_SERVER_IPV4_PORT', {})
+    if not dhcp_server_ipv4_port:
+        logging.error("DHCP_SERVER_IPV4_PORT not found in config_facts")
+        return None
+
+    # Navigate through the nested structure: bridge-midplane -> dpu{index} -> ips
+    bridge_midplane = dhcp_server_ipv4_port.get('bridge-midplane', {})
+    if not bridge_midplane:
+        logging.error("bridge-midplane not found in DHCP_SERVER_IPV4_PORT")
+        return None
+
+    dpu_config = bridge_midplane.get('dpu{}'.format(dpu_index), {})
+    if not dpu_config:
+        logging.error("dpu{} not found in bridge-midplane".format(dpu_index))
+        return None
+
+    ips = dpu_config.get('ips', [])
+    if not ips:
+        logging.error("IP address not found in config_facts for dpu_index {}".format(dpu_index))
+        return None
+
+    # Take the first IP and remove any CIDR notation
+    ip = ips[0]
+    return ip.split('/')[0]
+
+
+def get_dpu_port(duthost, dpu_index):
+    """Return the gNMI port for a DPU index from the CONFIG_DB 'DPU' table.
+
+    gnmi_port is a 'DPU' table attribute; 'DPUS' is only the name-to-midplane
+    mapping and never carries gnmi_port. So gNMI-port lookup uses 'DPU'
+    exclusively, kept separate from inventory discovery.
+    """
+    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+    if not config_facts:
+        logger.error("Failed to retrieve config_facts from DUT")
+        return None
+
+    # gnmi_port lives only in the 'DPU' table; do not fall back to 'DPUS'.
+    dpu_section = config_facts.get('DPU') or {}
+    if not dpu_section:
+        logger.error("DPU table not found in config_facts (gnmi_port needs 'DPU')")
+        return None
+
+    # DPU keys may be plain (dpu0) or hostname-prefixed (<host>-dpu0) -> match trailing index.
+    dpu_config = None
+    for name, cfg in dpu_section.items():
+        # Grab the trailing number of the key (dpu3 / <host>-dpu3 -> 3).
+        m = re.search(r'(\d+)$', str(name))
+        if m and int(m.group(1)) == int(dpu_index):
+            dpu_config = cfg
+            break
+    if dpu_config is None:
+        logger.error("DPU index %s not found in DPU table. Available: %s",
+                     dpu_index, list(dpu_section.keys()))
+        return None
+
+    # Extract the gNMI port for this DPU.
+    port = dpu_config.get('gnmi_port', None)
+    if port is None:
+        logger.error("gnmi_port not found in config_facts for dpu_index {}".format(dpu_index))
+        return None
+    return port
+
+
+def get_configured_dpu_names(duthost):
+    """
+    Return DPU names configured in the DUT running config (e.g. ["dpu0","dpu1"]).
+
+    This is used by tests to avoid targeting chassis modules that are present in
+    platform API but are not configured for DPU management (and thus have no
+    gNMI/gNOI settings in config DB).
+    """
+    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+    if not config_facts:
+        logger.error("Failed to retrieve config_facts from DUT")
+        return []
+
+    # DPU names may live under the singular 'DPU' table or the plural 'DPUS'
+    # table depending on the platform/config schema (e.g. Cisco 8102 uses 'DPUS').
+    dpu_section = config_facts.get('DPU') or config_facts.get('DPUS') or {}
+    if not dpu_section:
+        return []
+
+    # Keep deterministic ordering (dpu0, dpu1, ...)
+    def _dpu_sort_key(name):
+        m = re.search(r'(\d+)$', str(name))
+        return int(m.group(1)) if m else 10**9
+
+    names = [str(k) for k in dpu_section.keys()]
+    return sorted(names, key=_dpu_sort_key)
+
+
+def get_configured_dpu_indices(duthost, include_admin_down=False):
+    """
+    Return the actual DPU indices configured on the DUT (e.g. dpu3 -> 3).
+
+    Indices are parsed from the real DPU identities, not a positional count,
+    so a non-contiguous table (dpu1, dpu3) yields [1, 3] rather than [0, 1].
+    By default only DPUs whose CHASSIS_MODULE admin_status is affirmatively
+    'up' are returned (fail closed): entries that are admin-down, missing
+    from CHASSIS_MODULE, or missing admin_status are skipped so unverified
+    DPUs are never selected implicitly. Pass include_admin_down=True to
+    return every configured index regardless of admin state.
+    """
+    # Reuse the DPU/DPUS table selection + ordering from get_configured_dpu_names.
+    names = get_configured_dpu_names(duthost)
+    if not names:
+        return []
+
+    # Admin state lives in the CHASSIS_MODULE table, keyed by 'DPU<index>'.
+    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+    chassis_modules = (config_facts or {}).get('CHASSIS_MODULE') or {}
+
+    indices = []
+    for name in names:
+        # Parse the trailing number so dpu3 / <host>-dpu3 both map to 3.
+        m = re.search(r'(\d+)$', str(name))
+        if not m:
+            logger.warning("Skipping DPU entry without a numeric index: %r", name)
+            continue
+        idx = int(m.group(1))
+        if include_admin_down:
+            # Caller explicitly asked for every configured index.
+            indices.append(idx)
+            continue
+        # Fail closed: only an affirmative admin_status == 'up' selects a DPU
+        # for discovery. A missing CHASSIS_MODULE entry or missing/unexpected
+        # admin_status means the DPU's state cannot be verified, and it must
+        # not be picked up implicitly (e.g. for a firmware upgrade); use
+        # include_admin_down=True or explicit target indices to override.
+        admin_status = chassis_modules.get('DPU{}'.format(idx), {}).get('admin_status')
+        if admin_status is None:
+            logger.warning("Skipping DPU%d: no admin_status in CHASSIS_MODULE; state cannot be verified", idx)
+            continue
+        if str(admin_status).lower() != 'up':
+            logger.info("Skipping DPU%d with admin_status=%r", idx, admin_status)
+            continue
+        indices.append(idx)
+
+    # Deduplicate and keep deterministic ascending order.
+    return sorted(set(indices))
+
+
+def resolve_upgrade_dpu_indices(duthost, ss_target_indices=None):
+    """
+    Resolve which DPU indices a SmartSwitch upgrade should target.
+
+    Precedence: an explicit --ss_target_indices selection always wins and is
+    honored exactly as given; only when it is absent do we fall back to the
+    admin-up DPUs auto-discovered from CONFIG_DB.
+
+    ss_target_indices is the raw option value (comma-separated string such as
+    "0,3,5"); returns a list of ints. Kept as a standalone helper so this
+    precedence is unit-testable without importing the pytest test module.
+    """
+    # Operator explicitly selected DPUs -> honor exactly that selection, never override.
+    if ss_target_indices:
+        return [int(x.strip()) for x in ss_target_indices.split(",") if x.strip()]
+    # No explicit selection -> upgrade the actual admin-up DPUs discovered from CONFIG_DB.
+    return get_configured_dpu_indices(duthost)
+
+
+def check_dpu_reachable_from_npu(duthost, dpuhost_name, dpu_index):
+    # Check DPU ping status
+    logging.info("Checking DPU ping status")
+    dpu_ip = get_dpu_ip(duthost, dpu_index)
+    if not dpu_ip:
+        logging.error(f"Failed to retrieve IP address for DPU {dpuhost_name}")
+        return False
+
+    ping_status = duthost.command(f"ping -c 3 {dpu_ip}", module_ignore_errors=True)
+    if ping_status['rc'] != 0:
+        logging.error(f"Failed to ping DPU {dpuhost_name} at IP {dpu_ip}")
+        return False
+    return True
+
+
+def reboot_dpu_and_wait_for_start_up(duthost, dpuhost_name, dpu_index):
+    logging.info(f"Rebooting DPU {dpuhost_name} (DPU index: {dpu_index})")
+    reboot_status = duthost.command(f"sudo reboot -d dpu{dpu_index}")
+    if reboot_status['rc'] != 0:
+        logging.error(f"Failed to initiate reboot for DPU {dpuhost_name} (DPU index: {dpu_index}). "
+                      f"Command output: {reboot_status}")
+        return False
+
+    logging.info(f"DPU {dpuhost_name} (DPU index: {dpu_index}) reboot initiated successfully")
+
+    # Wait until the system is back up
+    wait_until(180, 15, 0, check_dpu_reachable_from_npu, duthost, dpuhost_name, dpu_index)
+    is_dpu_reachable = check_dpu_reachable_from_npu(duthost, dpuhost_name, dpu_index)
+    if not is_dpu_reachable:
+        logging.error(f"DPU {dpuhost_name} (DPU index: {dpu_index}) is not reachable from NPU after reboot")
+        return False
+
+    return True

@@ -252,8 +252,14 @@ class Mux(object):
             self.error('No NIC port, found ports:\n{}'.format(out))
             return False
 
-        # Sort the ToR ports. Assume the upper ToR is assigned with lower VLAN.
-        tor_ports.sort()
+        # Sort ToR ports naturally so VLAN subinterfaces are ordered by their
+        # numeric VLAN ID (for example, .880 before .1000). A plain string
+        # sort reverses upper/lower ToR ports whenever VLAN IDs have different
+        # digit lengths.
+        tor_ports.sort(key=lambda port: tuple(
+            int(part) if part.isdigit() else part
+            for part in re.split(r'(\d+)', port)
+        ))
         self.ports = {
             NIC: nic_port,
             UPPER_TOR: tor_ports[0],
@@ -576,6 +582,18 @@ class Muxes(object):
             mux = Mux(vm_set, port_index)
             if mux.isvalid:
                 self.muxes[bridge] = mux
+
+        self._recover_unhealthy_muxes()
+
+    def _recover_unhealthy_muxes(self):
+        """Recover unhealthy muxes by resetting their flows."""
+        unhealthy_muxes = [mux for mux in self.muxes.values() if not mux.status['healthy']]
+        if len(unhealthy_muxes) == 0:
+            return
+
+        app.logger.info('Recovering unhealthy muxes: {}'.format(
+            [mux.bridge for mux in unhealthy_muxes]))
+        list(self.thread_pool.map(lambda mux: mux.reset_flows(), unhealthy_muxes))
 
     def _mux_bridges(self):
         """Only collect bridges belong to self.vm_set

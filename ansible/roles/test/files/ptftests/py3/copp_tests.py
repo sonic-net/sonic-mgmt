@@ -56,6 +56,7 @@ class ControlPlaneBaseTest(BaseTest):
     DEFAULT_PRE_SEND_INTERVAL_SEC = 1
     DEFAULT_SEND_INTERVAL_SEC = 30
     DEFAULT_RECEIVE_WAIT_TIME = 3
+    PTF_TIMEOUT = 30
 
     def __init__(self):
         BaseTest.__init__(self)
@@ -88,6 +89,7 @@ class ControlPlaneBaseTest(BaseTest):
         self.topo_type = test_params.get('topo_type', None)
         self.ip_version = test_params.get('ip_version', None)
         self.neighbor_miss_trap_supported = test_params.get('neighbor_miss_trap_supported', False)
+        self.is_smartswitch_light_mode = test_params.get('is_smartswitch_light_mode', False)
 
     def log(self, message, debug=False):
         current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -151,52 +153,62 @@ class ControlPlaneBaseTest(BaseTest):
                 pre_send_count += 1
 
             rcv_pkt_cnt = testutils.count_matched_packets_all_ports(
-                self, packet, [recv_intf[1]], recv_intf[0], timeout=5)
+                self, packet, [recv_intf[1]], recv_intf[0], timeout=self.PTF_TIMEOUT)
             self.log("Send %d and receive %d packets in the first second (PolicyTest)" % (
                 pre_send_count, rcv_pkt_cnt))
 
-        pre_test_ptf_tx_counter = self.dataplane.get_counters(*send_intf)
-        pre_test_ptf_rx_counter = self.dataplane.get_counters(*recv_intf)
-        pre_test_nn_tx_counter = self.dataplane.get_nn_counters(*send_intf)
-        pre_test_nn_rx_counter = self.dataplane.get_nn_counters(*recv_intf)
-
-        start_time = datetime.datetime.now()
-        end_time = datetime.datetime.now(
-        ) + datetime.timedelta(seconds=self.DEFAULT_SEND_INTERVAL_SEC)
-
         send_count = 0
+        first_capture_complete = False
+        second_capture_complete = False
+        datetime_five_seconds = datetime.timedelta(seconds=5)
+        datetime_fifteen_seconds = datetime.timedelta(seconds=15)
         self.dataplane.flush()
-        while datetime.datetime.now() < end_time:
+        start_time = datetime.datetime.now()
+        end_time = start_time + datetime.timedelta(seconds=self.DEFAULT_SEND_INTERVAL_SEC)
+        while datetime.datetime.now() < end_time + datetime_fifteen_seconds:
             testutils.send_packet(self, send_intf, packet)
             send_count += 1
+
+            if not first_capture_complete and datetime.datetime.now() > start_time + datetime_five_seconds:
+                first_capture_complete = True
+                pre_test_ptf_tx_counter = self.dataplane.get_counters(*send_intf)
+                pre_test_ptf_rx_counter = self.dataplane.get_counters(*recv_intf)
+                pre_test_nn_tx_counter = self.dataplane.get_nn_counters(*send_intf)
+                pre_test_nn_rx_counter = self.dataplane.get_nn_counters(*recv_intf)
+                first_capture_time = datetime.datetime.now()
+            elif not second_capture_complete and datetime.datetime.now() > end_time - datetime_five_seconds:
+                second_capture_complete = True
+                post_test_ptf_tx_counter = self.dataplane.get_counters(*send_intf)
+                post_test_ptf_rx_counter = self.dataplane.get_counters(*recv_intf)
+                post_test_nn_tx_counter = self.dataplane.get_nn_counters(*send_intf)
+                post_test_nn_rx_counter = self.dataplane.get_nn_counters(*recv_intf)
+                second_capture_time = datetime.datetime.now()
 
             # Depending on the server/platform combination it is possible for the server to
             # overwhelm the DUT, so we add an artificial delay here to rate-limit the server.
             time.sleep(1.0 / float(self.default_server_send_rate_limit_pps))
 
-        self.log("Sent out %d packets in %ds" %
-                 (send_count, self.DEFAULT_SEND_INTERVAL_SEC))
-
+        self.log("Sent out %d packets in %ds" % (send_count, self.DEFAULT_SEND_INTERVAL_SEC))
+        # Measure PPS over the active send window; the drain below is only for collection.
+        window_end_time = datetime.datetime.now()
         # Wait a little bit for all the packets to make it through
         time.sleep(self.DEFAULT_RECEIVE_WAIT_TIME)
         recv_count = testutils.count_matched_packets_all_ports(
-            self, packet, [recv_intf[1]], recv_intf[0], timeout=10)
-        self.log("Received %d packets after sleep %ds" %
-                 (recv_count, self.DEFAULT_RECEIVE_WAIT_TIME))
+            self, packet, [recv_intf[1]], recv_intf[0], timeout=self.PTF_TIMEOUT)
+        self.log("Received %d packets after sleep %ds" % (recv_count, self.DEFAULT_RECEIVE_WAIT_TIME))
 
-        post_test_ptf_tx_counter = self.dataplane.get_counters(*send_intf)
-        post_test_ptf_rx_counter = self.dataplane.get_counters(*recv_intf)
-        post_test_nn_tx_counter = self.dataplane.get_nn_counters(*send_intf)
-        post_test_nn_rx_counter = self.dataplane.get_nn_counters(*recv_intf)
+        # Content-matched PPS: recv_count only counts packets that match the packet template
+        # we sent, so unlike the raw NN interface counter it is immune to unrelated background
+        # traffic sharing the same port.
+        content_matched_window_sec = (window_end_time - start_time).total_seconds()
+        self.content_matched_rx_pps = int(recv_count / content_matched_window_sec)
+        self.log("Content-matched RX PPS (recv_count/%.1fs): %d" % (
+            content_matched_window_sec, self.content_matched_rx_pps))
 
-        ptf_tx_count = int(
-            post_test_ptf_tx_counter[1] - pre_test_ptf_tx_counter[1])
-        nn_tx_count = int(
-            post_test_nn_tx_counter[1] - pre_test_nn_tx_counter[1])
-        ptf_rx_count = int(
-            post_test_ptf_rx_counter[0] - pre_test_ptf_rx_counter[0])
-        nn_rx_count = int(
-            post_test_nn_rx_counter[0] - pre_test_nn_rx_counter[0])
+        ptf_tx_count = int(post_test_ptf_tx_counter[1] - pre_test_ptf_tx_counter[1])
+        nn_tx_count = int(post_test_nn_tx_counter[1] - pre_test_nn_tx_counter[1])
+        ptf_rx_count = int(post_test_ptf_rx_counter[0] - pre_test_ptf_rx_counter[0])
+        nn_rx_count = int(post_test_nn_rx_counter[0] - pre_test_nn_rx_counter[0])
 
         self.log("", True)
         self.log("Counters before the test:", True)
@@ -216,11 +228,10 @@ class ControlPlaneBaseTest(BaseTest):
         self.log("Recv from If on remote ptf_nn_agent:      %d" % ptf_rx_count)
         self.log("Recv from NN on from remote ptf_nn_agent: %d" % nn_rx_count)
 
-        time_delta = end_time - start_time
-        time_delta_ms = (time_delta.microseconds +
-                         time_delta.seconds * 10**6) / 1000
-        tx_pps = int(send_count / (float(time_delta_ms) / 1000))
-        rx_pps = int(recv_count / (float(time_delta_ms) / 1000))
+        time_delta = second_capture_time - first_capture_time
+        time_delta_ms = (time_delta.microseconds + time_delta.seconds * 10**6) / 1000
+        tx_pps = int(nn_tx_count / (float(time_delta_ms) / 1000))
+        rx_pps = int(nn_rx_count / (float(time_delta_ms) / 1000))
 
         return send_count, recv_count, time_delta, time_delta_ms, tx_pps, rx_pps
 
@@ -275,14 +286,9 @@ class PolicyTest(ControlPlaneBaseTest):
                 "Actual PPS: {} Expected PPS range: {} - {}".format(rx_pps, self.PPS_LIMIT_MIN, self.PPS_LIMIT_MAX)
         else:
             self.log("Checking constraints (NoPolicyApplied):")
-            self.log(
-                "rx_pps (%d) <= PPS_LIMIT_MIN (%d): %s" %
-                (int(rx_pps),
-                 int(self.PPS_LIMIT_MIN),
-                 str(rx_pps <= self.PPS_LIMIT_MIN))
-            )
-            assert rx_pps <= self.PPS_LIMIT_MIN, "Copp policer constraint check failed, Actual PPS: {} " \
-                "Expected PPS range: 0 - {}".format(rx_pps, self.PPS_LIMIT_MIN)
+            # for no traps case, check on the recevied packets instead of port level counters
+            assert recv_count == 0, "Copp policer constraint check failed, Actual Received Packets: {} " \
+                "Expected Received Packets: {}".format(recv_count, 0)
 
 
 # SONIC config contains policer CIR=600 for ARP
@@ -297,7 +303,7 @@ class ARPTest(PolicyTest):
     def construct_packet(self, port_number):
         src_mac = self.my_mac[port_number]
         src_ip = self.myip
-        dst_ip = self.peerip
+        dst_ip = self.myip  # GARP to avoid triggering ARP response trap
 
         packet = testutils.simple_arp_packet(
             eth_dst='ff:ff:ff:ff:ff:ff',
@@ -319,10 +325,44 @@ class DHCPTopoT1Test(PolicyTest):
         # T1 DHCP no packet to packet to CPU so police rate is 0
         self.PPS_LIMIT_MIN = 0
         self.PPS_LIMIT_MAX = 0
+        if self.is_smartswitch_light_mode:
+            self.PPS_LIMIT_MIN = 90
+            self.PPS_LIMIT_MAX = 130
 
     def runTest(self):
         self.log("DHCPTopoT1Test")
         self.run_suite()
+
+    def check_constraints(self, send_count, recv_count, time_delta_ms, rx_pps):
+        """
+        Use packet-matched recv_count instead of unfiltered NN counter rx_pps.
+        The NN counter (AF_PACKET ETH_P_ALL) captures all traffic on the interface
+        including BGP keepalives, LLDP, and TCP ACKs that are unrelated to DHCP.
+        recv_count is matched against the exact DHCP packet template and correctly
+        verifies that DHCP is not being punted to CPU on T1 topology.
+        """
+        self.log("")
+        if self.is_smartswitch_light_mode:
+            self.log("Checking constraints (PolicyApplied - SmartSwitch):")
+            self.log(
+                "PPS_LIMIT_MIN (%d) <= rx_pps (%d) <= PPS_LIMIT_MAX (%d): %s" %
+                (int(self.PPS_LIMIT_MIN),
+                 int(rx_pps),
+                 int(self.PPS_LIMIT_MAX),
+                 str(self.PPS_LIMIT_MIN <= rx_pps <= self.PPS_LIMIT_MAX))
+            )
+            assert self.PPS_LIMIT_MIN <= rx_pps <= self.PPS_LIMIT_MAX, (
+                "Copp policer constraint check failed, Actual PPS: {} "
+                "Expected PPS range: {} - {}".format(
+                    rx_pps, self.PPS_LIMIT_MIN, self.PPS_LIMIT_MAX))
+        else:
+            self.log("Checking constraints (NoPolicyApplied - T1 DHCP):")
+            self.log(
+                "DHCP-matched recv_count (%d) should be 0 (DHCP not punted on T1)" % recv_count
+            )
+            assert recv_count == 0, (
+                "Copp policer constraint check failed, Expected 0 DHCP packets punted "
+                "to CPU on T1, but received {} packets".format(recv_count))
 
     def construct_packet(self, port_number):
         src_mac = self.my_mac[port_number]
@@ -354,13 +394,10 @@ class DHCPTest(PolicyTest):
     def __init__(self):
         PolicyTest.__init__(self)
         # Marvell based platforms have cir/cbs in steps of 125
-        if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215", "Nokia-7215-A1"}:
+        if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215"} or self.hw_sku.startswith("Nokia-7215-A1"):
             self.PPS_LIMIT = 250
-        # Cisco G100 based platform has CIR 600
-        elif self.asic_type == "cisco-8000" and "8111" in self.platform:
-            self.PPS_LIMIT = 600
         elif self.asic_type == "cisco-8000":
-            self.PPS_LIMIT = 400
+            self.PPS_LIMIT = 600
         # M0 devices have CIR of 300 for DHCP
         elif self.topo_type in {"m0", "mx", "m1"}:
             self.PPS_LIMIT = 300
@@ -403,13 +440,10 @@ class DHCP6Test(PolicyTest):
     def __init__(self):
         PolicyTest.__init__(self)
         # Marvell based platforms have cir/cbs in steps of 125
-        if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215", "Nokia-7215-A1"}:
+        if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215"} or self.hw_sku.startswith("Nokia-7215-A1"):
             self.PPS_LIMIT = 250
-        # Cisco G100 based platform has CIR 600
-        elif self.asic_type == "cisco-8000" and "8111" in self.platform:
-            self.PPS_LIMIT = 600
         elif self.asic_type == "cisco-8000":
-            self.PPS_LIMIT = 400
+            self.PPS_LIMIT = 600
         # M0 devices have CIR of 300 for DHCP
         elif self.topo_type in {"m0", "mx", "m1"}:
             self.PPS_LIMIT = 300
@@ -445,10 +479,44 @@ class DHCP6TopoT1Test(PolicyTest):
         # T1 DHCP6 no packet to packet to CPU so police rate is 0
         self.PPS_LIMIT_MIN = 0
         self.PPS_LIMIT_MAX = 0
+        if self.is_smartswitch_light_mode:
+            self.PPS_LIMIT_MIN = 90
+            self.PPS_LIMIT_MAX = 130
 
     def runTest(self):
         self.log("DHCP6TopoT1Test")
         self.run_suite()
+
+    def check_constraints(self, send_count, recv_count, time_delta_ms, rx_pps):
+        """
+        Use packet-matched recv_count instead of unfiltered NN counter rx_pps.
+        The NN counter (AF_PACKET ETH_P_ALL) captures all traffic on the interface
+        including BGP keepalives, LLDP, and TCP ACKs that are unrelated to DHCP.
+        recv_count is matched against the exact DHCP packet template and correctly
+        verifies that DHCP is not being punted to CPU on T1 topology.
+        """
+        self.log("")
+        if self.is_smartswitch_light_mode:
+            self.log("Checking constraints (PolicyApplied - SmartSwitch):")
+            self.log(
+                "PPS_LIMIT_MIN (%d) <= rx_pps (%d) <= PPS_LIMIT_MAX (%d): %s" %
+                (int(self.PPS_LIMIT_MIN),
+                 int(rx_pps),
+                 int(self.PPS_LIMIT_MAX),
+                 str(self.PPS_LIMIT_MIN <= rx_pps <= self.PPS_LIMIT_MAX))
+            )
+            assert self.PPS_LIMIT_MIN <= rx_pps <= self.PPS_LIMIT_MAX, (
+                "Copp policer constraint check failed, Actual PPS: {} "
+                "Expected PPS range: {} - {}".format(
+                    rx_pps, self.PPS_LIMIT_MIN, self.PPS_LIMIT_MAX))
+        else:
+            self.log("Checking constraints (NoPolicyApplied - T1 DHCP):")
+            self.log(
+                "DHCP-matched recv_count (%d) should be 0 (DHCP not punted on T1)" % recv_count
+            )
+            assert recv_count == 0, (
+                "Copp policer constraint check failed, Expected 0 DHCP packets punted "
+                "to CPU on T1, but received {} packets".format(recv_count))
 
     def construct_packet(self, port_number):
         src_mac = self.my_mac[port_number]
@@ -471,13 +539,10 @@ class LLDPTest(PolicyTest):
     def __init__(self):
         PolicyTest.__init__(self)
         # Marvell based platforms have cir/cbs in steps of 125
-        if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215", "Nokia-7215-A1"}:
+        if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215"} or self.hw_sku.startswith("Nokia-7215-A1"):
             self.PPS_LIMIT = 250
-        # Cisco G100 based platform has CIR 600
-        elif self.asic_type == "cisco-8000" and "8111" in self.platform:
-            self.PPS_LIMIT = 600
         elif self.asic_type == "cisco-8000":
-            self.PPS_LIMIT = 400
+            self.PPS_LIMIT = 600
         # M0 devices have CIR of 300 for DHCP
         elif self.topo_type in {"m0", "mx", "m1"}:
             self.PPS_LIMIT = 300
@@ -507,13 +572,10 @@ class UDLDTest(PolicyTest):
     def __init__(self):
         PolicyTest.__init__(self)
         # Marvell based platforms have cir/cbs in steps of 125
-        if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215", "Nokia-7215-A1"}:
+        if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215"} or self.hw_sku.startswith("Nokia-7215-A1"):
             self.PPS_LIMIT = 250
-        # Cisco G100 based platform has CIR 600
-        elif self.asic_type == "cisco-8000" and "8111" in self.platform:
-            self.PPS_LIMIT = 600
         elif self.asic_type == "cisco-8000":
-            self.PPS_LIMIT = 400
+            self.PPS_LIMIT = 600
         # M0 devices have CIR of 300 for DHCP
         elif self.topo_type in {"m0", "mx", "m1"}:
             self.PPS_LIMIT = 300
@@ -526,19 +588,27 @@ class UDLDTest(PolicyTest):
         self.log("UDLDTest")
         self.run_suite()
 
-    # UDLD uses Ethernet multicast address 01-00-0c-cc-cc-cc
-    # as its destination MAC address. eth_type is to indicate
-    # the length of the data in Ethernet 802.3 frame. pktlen
-    # = 117 = 103 (0x67) + 6 (dst MAC) + 6 (dst MAC) + 2 (len)
+    # Build UDLD packet in a standard manner rather than a synthetic
+    # ethernet packet. UDLD uses Ethernet multicast destination address
+    # 01-00-0c-cc-cc-cc and is an 802.3 length-framed LLC/SNAP frame - LLC
+    # dsap=ssap=0xAA (SNAP), control=0x03, followed by a SNAP header carrying
+    # Cisco's OUI (00:00:0c) and protocol 0x0111
+    # (unidirectional_link_detection)
     def construct_packet(self, port_number):
         src_mac = self.my_mac[port_number]
 
-        packet = testutils.simple_eth_packet(
-            pktlen=117,
-            eth_dst='01:00:0c:cc:cc:cc',
-            eth_src=src_mac,
-            eth_type=0x0067
-        )
+        pktlen = 117
+        eth = scapy.Ether(dst='01:00:0c:cc:cc:cc', src=src_mac,
+                          type=pktlen - 14)
+        llc = scapy.LLC(dsap=0xAA, ssap=0xAA, ctrl=0x03)
+        snap = scapy.SNAP(OUI=0x00000C, code=0x0111)
+        packet = eth / llc / snap
+
+        # Pad to the same 117-byte total length the previous
+        # synthetic frame used, so PPS/CIR accounting is unchanged.
+        pad_len = pktlen - len(packet)
+        if pad_len > 0:
+            packet = packet / (b"\x00" * pad_len)
 
         return packet
 
@@ -547,18 +617,24 @@ class UDLDTest(PolicyTest):
 class BGPTest(PolicyTest):
     def __init__(self):
         PolicyTest.__init__(self)
+        test_params = testutils.test_params_get()
+        self.packet_size = int(test_params.get('packet_size', 100))
 
     def runTest(self):
-        self.log("BGPTest")
+        self.log("BGPTest with packet size: {}".format(self.packet_size))
         self.run_suite()
 
     def construct_packet(self, port_number):
         dst_mac = self.peer_mac[port_number]
+        # Default unroutable source IP fails VPP's uRPF check and gets silently dropped
+        src_ip = self.myip
         dst_ip = self.peerip
 
         packet = testutils.simple_tcp_packet(
+            pktlen=self.packet_size,
             eth_dst=dst_mac,
             ip_dst=dst_ip,
+            ip_src=src_ip,
             ip_ttl=1,
             tcp_dport=179
         )
@@ -567,18 +643,28 @@ class BGPTest(PolicyTest):
 
     def check_constraints(self, send_count, recv_count, time_delta_ms, rx_pps):
         self.log("")
+        # BGPTest sends real BGP traffic on testbeds that also run genuine live BGP
+        # sessions on the same port. The NN interface counter (rx_pps) counts that
+        # background BGP traffic alongside our own synthetic packets, inflating the
+        # measured rate. Use the content-matched count instead, which is immune to that
+        # contamination.
+        effective_rx_pps = getattr(self, "content_matched_rx_pps", rx_pps)
         if self.has_trap:
             self.log("Checking constraints (PolicyApplied):")
+            self.log("Using content-matched rx_pps (%d) instead of raw NN counter rx_pps (%d) "
+                     "to avoid counting real background BGP traffic" % (effective_rx_pps, rx_pps))
             self.log(
                 "PPS_LIMIT_MIN (%d) <= rx_pps (%d) <= PPS_LIMIT_MAX (%d): %s" %
                 (int(self.PPS_LIMIT_MIN),
-                 int(rx_pps),
+                 int(effective_rx_pps),
                  int(self.PPS_LIMIT_MAX),
-                 str(self.PPS_LIMIT_MIN <= rx_pps <= self.PPS_LIMIT_MAX))
+                 str(self.PPS_LIMIT_MIN <= effective_rx_pps <= self.PPS_LIMIT_MAX))
             )
-            assert self.PPS_LIMIT_MIN <= rx_pps <= self.PPS_LIMIT_MAX, "Copp policer constraint check failed, " \
-                "Actual PPS: {} Expected PPS range: {} - {}".format(rx_pps, self.PPS_LIMIT_MIN, self.PPS_LIMIT_MAX)
-        elif self.asic_type not in ['broadcom', 'marvell-teralynx']:
+            assert self.PPS_LIMIT_MIN <= effective_rx_pps <= self.PPS_LIMIT_MAX, \
+                "Copp policer constraint check failed, " \
+                "Actual PPS: {} Expected PPS range: {} - {}".format(
+                    effective_rx_pps, self.PPS_LIMIT_MIN, self.PPS_LIMIT_MAX)
+        elif self.asic_type not in ['broadcom', 'marvell-teralynx', 'vpp']:
             self.log("Checking constraints (NoPolicyApplied):")
             self.log(
                 "rx_pps (%d) <= PPS_LIMIT_MIN (%d): %s" %
@@ -590,16 +676,18 @@ class BGPTest(PolicyTest):
                 "Expected PPS range: 0 - {}".format(rx_pps, self.PPS_LIMIT_MIN)
         else:
             self.log("Checking constraints (DefaultPolicyApplied):")
+            self.log("Using content-matched rx_pps (%d) instead of raw NN counter rx_pps (%d) "
+                     "to avoid counting real background BGP traffic" % (effective_rx_pps, rx_pps))
             self.log(
                 "PPS_LIMIT_MIN (%d) <= rx_pps (%d) <= PPS_LIMIT_MAX (%d): %s" %
                 (int(self.PPS_LIMIT_MIN),
-                 int(rx_pps),
+                 int(effective_rx_pps),
                  int(self.PPS_LIMIT_MAX),
-                 str(self.PPS_LIMIT_MIN <= rx_pps <= self.PPS_LIMIT_MAX))
+                 str(self.PPS_LIMIT_MIN <= effective_rx_pps <= self.PPS_LIMIT_MAX))
             )
-            assert self.PPS_LIMIT_MIN <= rx_pps <= self.PPS_LIMIT_MAX, "Copp policer constraint " \
+            assert self.PPS_LIMIT_MIN <= effective_rx_pps <= self.PPS_LIMIT_MAX, "Copp policer constraint " \
                 "check failed, Actual PPS: {} Expected PPS range: {} - {}".format(
-                    rx_pps, self.PPS_LIMIT_MIN, self.PPS_LIMIT_MAX)
+                    effective_rx_pps, self.PPS_LIMIT_MIN, self.PPS_LIMIT_MAX)
 
 
 # SONIC config contains policer CIR=6000 for LACP
@@ -634,19 +722,21 @@ class SNMPTest(PolicyTest):  # FIXME: trapped as ip2me. mellanox should add supp
     def construct_packet(self, port_number):
         src_mac = self.my_mac[port_number]
         dst_mac = self.peer_mac[port_number]
+        # Default unroutable source IP fails VPP's uRPF check and gets silently dropped
+        src_ip = self.myip
         dst_ip = self.peerip
 
         packet = testutils.simple_udp_packet(
             eth_dst=dst_mac,
-            ip_dst=dst_ip,
             eth_src=src_mac,
+            ip_src=src_ip,
+            ip_dst=dst_ip,
             udp_dport=161
         )
 
         return packet
 
 
-# SONIC config contains policer CIR=600 for SSH
 class SSHTest(PolicyTest):
     def __init__(self):
         PolicyTest.__init__(self)
@@ -676,9 +766,11 @@ class SSHTest(PolicyTest):
 class IP2METest(PolicyTest):
     def __init__(self):
         PolicyTest.__init__(self)
+        test_params = testutils.test_params_get()  # Get a fresh copy to be safe
+        self.packet_size = int(test_params.get('packet_size', 100))
 
     def runTest(self):
-        self.log("IP2METest")
+        self.log("IP2METest with packet size: {}".format(self.packet_size))
         self.run_suite()
 
     def one_port_test(self, port_number):
@@ -697,11 +789,15 @@ class IP2METest(PolicyTest):
     def construct_packet(self, port_number):
         src_mac = self.my_mac[port_number]
         dst_mac = self.peer_mac[port_number]
+        # Default unroutable source IP fails VPP's uRPF check and gets silently dropped
+        src_ip = self.myip
         dst_ip = self.peerip
 
         packet = testutils.simple_tcp_packet(
+            pktlen=self.packet_size,
             eth_src=src_mac,
             eth_dst=dst_mac,
+            ip_src=src_ip,
             ip_dst=dst_ip
         )
 
@@ -741,7 +837,10 @@ class VlanSubnetTest(PolicyTest):
 
         # Verify with different PPS if neighbor miss trap is supported by the platform
         if self.neighbor_miss_trap_supported:
-            self.PPS_LIMIT = 200
+            if self.asic_type == "cisco-8000":
+                self.PPS_LIMIT = 600
+            else:
+                self.PPS_LIMIT = 200
             self.PPS_LIMIT_MIN = self.PPS_LIMIT * 0.9
             self.PPS_LIMIT_MAX = self.PPS_LIMIT * 1.3
 
@@ -783,7 +882,10 @@ class VlanSubnetIPinIPTest(PolicyTest):
 
         # Verify with different PPS if neighbor miss trap is supported by the platform
         if self.neighbor_miss_trap_supported:
-            self.PPS_LIMIT = 200
+            if self.asic_type == "cisco-8000":
+                self.PPS_LIMIT = 600
+            else:
+                self.PPS_LIMIT = 200
             self.PPS_LIMIT_MIN = self.PPS_LIMIT * 0.9
             self.PPS_LIMIT_MAX = self.PPS_LIMIT * 1.3
 

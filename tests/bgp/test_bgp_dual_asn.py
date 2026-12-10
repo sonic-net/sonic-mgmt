@@ -4,14 +4,15 @@ import logging
 import ipaddress
 import random
 import re
+import json
 
 from tests.common import constants
-from datetime import datetime, timedelta
 from tests.common.utilities import skip_release
 from tests.common.utilities import wait_tcp_connection
 from tests.common.utilities import wait_until
 from tests.common.helpers.assertions import pytest_assert
-from bgp_helpers import update_routes
+from tests.common.helpers.bgp import namespace_cli_arg
+from tests.common2.routing.bgp.bgp_route_control import update_routes
 from tests.common.gu_utils import get_bgp_speaker_runningconfig
 from tests.common.gu_utils import apply_patch, expect_op_success
 from tests.common.gu_utils import generate_tmpfile, delete_tmpfile
@@ -28,15 +29,17 @@ pytestmark = [pytest.mark.topology("t0")]
 
 
 @pytest.fixture(autouse=True, scope="module")
-def check_image_version(duthost):
+def check_image_version(duthosts, rand_one_dut_hostname):
     """Skips this test if the SONiC image installed on DUT is older than 202205
 
     Args:
-        duthost: Hostname of DUT.
+        duthosts: DUT host objects.
+        rand_one_dut_hostname: Hostname selected for this test module.
 
     Returns:
         None.
     """
+    duthost = duthosts[rand_one_dut_hostname]
     skip_release(duthost, ["201811", "201911", "202012", "202106", "202111"])
 
 
@@ -110,6 +113,7 @@ class BgpDualAsn:
         self.peer_subnets_v6 = []
         self.peer_addrs = []
         self.peer_addrs_v6 = []
+        self.ptf_ports = []
 
     def __gen_vlan_subnets(self, vlan_ipv4_entry, vlan_ipv6_entry):
         # Generate peer ipv4 addresses
@@ -170,16 +174,16 @@ class BgpDualAsn:
             str(
                 ipaddress.IPv4Address(
                     random.randint(
-                        int(self.peer_subnets[0].network_address),
-                        int(self.peer_subnets[0].broadcast_address),
+                        int(self.peer_subnets[0].network_address) + 1,
+                        int(self.peer_subnets[0].broadcast_address) - 1,
                     )
                 )
             ),
             str(
                 ipaddress.IPv4Address(
                     random.randint(
-                        int(self.peer_subnets[1].network_address),
-                        int(self.peer_subnets[1].broadcast_address),
+                        int(self.peer_subnets[1].network_address) + 1,
+                        int(self.peer_subnets[1].broadcast_address) - 1,
                     )
                 )
             ),
@@ -238,6 +242,8 @@ class BgpDualAsn:
 
         # setup ip addr and routes on ptf
         # config ip addresses on one ptf port to avoid FDB, ND Cache mismatch issue
+        # flush addresses left on the port by other modules (e.g. sflow collector IPs) first
+        ptfhost.shell("ip addr flush dev {} scope global".format(self.ptf_ports[0]))
         for i in range(0, 2):
             ptfhost.shell(
                 "ip addr add %s/%d dev %s:%s"
@@ -271,9 +277,11 @@ class BgpDualAsn:
         except Exception:
             logger.info("route may already exists, ignore error !")
 
-        # Issue a ping command to populate entry for next_hop
+        # Issue a ping command to populate entry for next_hop. Set the sender IP explicitly:
+        # by default arping uses the port's first IPv4 address, and the DUT (arp_ignore=2)
+        # ignores requests whose sender is not in the Vlan subnet.
         for port in self.ptf_ports:
-            ptfhost.shell("arping %s -I %s -c 6" % (vlan_addr, port))
+            ptfhost.shell("arping %s -I %s -S %s -c 6" % (vlan_addr, port, self.peer_addrs[0]))
 
     def dual_asn_teardown(self, duthosts, rand_one_dut_hostname, ptfhost):
         logger.info("########### Teardown for bgp dual-asn testing ###########")
@@ -283,6 +291,18 @@ class BgpDualAsn:
         for i in range(0, 2):
             ptfhost.exabgp(name="bgps%d" % i, state="absent")
         logger.info("exabgp stopped")
+
+        # Delete test-specific BGP_PEER_RANGE entries so rollback can
+        # restore BGPVac without listen-range overlap
+        test_peer_ranges = [BGPSLB, BGPSLB_2, BGPSLB_V6, BGPSLB_V6_2]
+        del_keys = " ".join('"BGP_PEER_RANGE|{}"'.format(n) for n in test_peer_ranges)
+        ns_list = duthost.get_frontend_asic_namespace_list() or [None]
+        for ns in ns_list:
+            ns_flag = namespace_cli_arg(ns)
+            duthost.shell(
+                "sonic-db-cli {} CONFIG_DB del {}".format(ns_flag, del_keys),
+                module_ignore_errors=True
+            )
 
         for port in self.ptf_ports:
             ptfhost.shell("ip addr flush dev {} scope global".format(port))
@@ -457,21 +477,31 @@ def verify_bgp_session(duthost, bgp_neighbor):
     )
 
 
-def get_bgp_uptime(duthost, bgp_neighbor):
-    # it's a work around for show ip bgp neighbors <ipaddress>, it can not show
-    # neighbors which are not configured
+def get_bgp_connection_count(duthost, bgp_neighbor):
+    """Get the established/dropped connection counts for a dynamic BGP neighbor."""
     output = duthost.shell(
-        "show ip bgp neighbors | grep -A 10 {} | grep 'Established'".format(
-            bgp_neighbor
-        )
+        'vtysh -c "show bgp neighbors {} json"'.format(bgp_neighbor),
+        module_ignore_errors=True,
     )
-    if not output["stdout"]:
-        pytest_assert(True, "Bgp neighbor {} is not up".format(bgp_neighbor))
-    time_string = re.search(r"up for (\d{2}:\d{2}:\d{2})", output["stdout"]).group(1)
-    t = datetime.strptime(time_string, "%H:%M:%S").time()
-    return int(
-        timedelta(hours=t.hour, minutes=t.minute, seconds=t.second).total_seconds()
+    pytest_assert(
+        output["rc"] == 0 and output["stdout"],
+        "Could not find connection info for {} (rc={})".format(
+            bgp_neighbor, output["rc"]
+        ),
     )
+    bgp_info = json.loads(output["stdout"])
+    pytest_assert(
+        bgp_neighbor in bgp_info,
+        "Neighbor {} not found in vtysh JSON output".format(bgp_neighbor),
+    )
+    neighbor_info = bgp_info[bgp_neighbor]
+    established = neighbor_info.get("connectionsEstablished", 0)
+    dropped = neighbor_info.get("connectionsDropped", 0)
+    pytest_assert(
+        established > 0,
+        "connectionsEstablished is 0 for {} — session was never established".format(bgp_neighbor),
+    )
+    return established, dropped
 
 
 def check_bgp_routes_exist(duthost, prefix):
@@ -492,9 +522,10 @@ def test_bgp_dual_asn_v4(
     duthost = duthosts[rand_one_dut_hostname]
 
     dualAsn = BgpDualAsn()
-    dualAsn.dual_asn_setup(duthosts, rand_one_dut_hostname, ptfhost, localhost, tbinfo)
 
     try:
+        dualAsn.dual_asn_setup(duthosts, rand_one_dut_hostname, ptfhost, localhost, tbinfo)
+
         # peer range group cleanup
         bgp_peer_range_config_cleanup(duthost)
 
@@ -525,8 +556,7 @@ def test_bgp_dual_asn_v4(
             30, 5, 10, verify_bgp_session, duthost, dualAsn.peer_addrs[0]
         ):
             pytest.fail("bgp peer %s should up" % dualAsn.peer_addrs[0])
-        current_bgp_uptime = get_bgp_uptime(duthost, dualAsn.peer_addrs[0])
-        current_time = time.time()
+        initial_established, initial_dropped = get_bgp_connection_count(duthost, dualAsn.peer_addrs[0])
         # announce route from valid bgp peer
         announce_route(ptfhost, NEIGHBOR_PORT_LIST[0], PREFIX, dualAsn.peer_addrs[0])
         # bgp peer which is not in peer range group should not up
@@ -589,10 +619,19 @@ def test_bgp_dual_asn_v4(
         check_bgp_routes_exist(duthost, PREFIX_2)
 
         # check original bgp neighbor no flapping
-        latest_time = time.time()
-        latest_bgp_uptime = get_bgp_uptime(duthost, dualAsn.peer_addrs[0])
-        if latest_time - current_time > latest_bgp_uptime - current_bgp_uptime:
-            pytest.fail("bgp %s flapped during testing" % dualAsn.peer_addrs[0])
+        # Verify the original BGP peer did not flap by comparing FRR connection counters.
+        # Uses established/dropped counts instead of uptime to avoid false positives
+        # from wall-clock vs BGP-uptime measurement drift over SSH.
+        # Note: Any change in either counter (established or dropped) is treated as unexpected,
+        # including reconnections (e.g. graceful restart). This is intentional, during
+        # this test window, the original peer should maintain a single stable session without any flap.
+        final_established, final_dropped = get_bgp_connection_count(duthost, dualAsn.peer_addrs[0])
+        if final_established != initial_established or final_dropped != initial_dropped:
+            pytest.fail(
+                "bgp %s flapped during testing (established: %d->%d, dropped: %d->%d)"
+                % (dualAsn.peer_addrs[0], initial_established, final_established,
+                   initial_dropped, final_dropped)
+            )
 
         # remove first peer range group configuration, check it's neighbor's bgp state
         bgp_peer_range_delete_config(

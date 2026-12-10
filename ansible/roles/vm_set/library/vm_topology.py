@@ -232,13 +232,15 @@ def adaptive_temporary_interface(vm_set_name, interface_name, reserved_space=0):
 
 class VMTopology(object):
 
-    def __init__(self, vm_names, vm_properties, fp_mtu, max_fp_num, topo, worker,
+    def __init__(self, vm_names, vm_properties, fp_mtu, max_fp_num, topo, worker, current_vm_name=None,
                  is_dpu=False, is_vs_chassis=False, dut_interfaces=None):
         self.vm_names = vm_names
+        self.current_vm_name = current_vm_name
         self.vm_properties = vm_properties
         self.fp_mtu = fp_mtu
         self.max_fp_num = max_fp_num
         self.topo = topo
+        self.pid = None
         self.dut_interfaces = dut_interfaces
         self._host_interfaces = None
         self._disabled_host_interfaces = None
@@ -269,9 +271,17 @@ class VMTopology(object):
                 if self.dut_interfaces:
                     topo_vms = MultiServersUtils.get_vms_by_dut_interfaces(topo_vms, self.dut_interfaces)
 
-                for k, v in topo_vms.items():
-                    if self.vm_base_index + v['vm_offset'] < len(self.vm_names):
-                        self.VMs[k] = v
+                # This parameter is used for parallel
+                if self.current_vm_name:
+                    for k, v in topo_vms.items():
+                        expected_vm_name = self.vm_names[self.vm_base_index + v['vm_offset']]
+                        if expected_vm_name == self.current_vm_name:
+                            self.VMs[k] = v
+                            break
+                else:
+                    for k, v in topo_vms.items():
+                        if self.vm_base_index + v['vm_offset'] < len(self.vm_names):
+                            self.VMs[k] = v
         else:
             if 'DPUs' in self.topo and len(self.topo['DPUs']) > 0:
                 self.vm_base = vm_base
@@ -308,6 +318,7 @@ class VMTopology(object):
         # For now distinguish a cable topology since it does not contain any vms and there are two ToR's
         self._is_cable = True if len(
             self.duts_name) > 1 and 'VMs' not in self.topo else False
+        self._is_smartswitch_ha = self.topo.get('topo_type') == 't1-smartswitch-ha'
 
         self.host_interfaces = self.topo.get('host_interfaces', [])
         if self.dut_interfaces:
@@ -452,6 +463,9 @@ class VMTopology(object):
         """Create a network namespace."""
         self.delete_network_namespace()
         VMTopology.cmd("ip netns add %s" % self.netns)
+        # The simulated NIC is an endpoint. Forwarding downstream copies can
+        # send them back through both ToRs and create a packet amplification loop.
+        VMTopology.cmd("ip netns exec %s sysctl -w net.ipv4.ip_forward=0" % self.netns)
 
     def delete_network_namespace(self):
         """Delete a network namespace."""
@@ -486,14 +500,58 @@ class VMTopology(object):
         VMTopology.cmd('ifconfig %s up' % bridge_name)
 
     def destroy_bridges(self):
+        bridge_count = 0
         for vm in self.vm_names:
             for fp_num in range(self.max_fp_num):
                 fp_br_name = adaptive_name(OVS_FP_BRIDGE_TEMPLATE, vm, fp_num)
+                bridge_count += 1
                 self.destroy_ovs_bridge(fp_br_name)
+
+        # Wait the bridges to be cleaned up
+        self.wait_for_bridges_cleanup(bridge_count)
 
     def destroy_ovs_bridge(self, bridge_name):
         logging.info('=== Destroy bridge %s ===' % bridge_name)
         VMTopology.cmd('ovs-vsctl --if-exists del-br %s' % bridge_name)
+
+    def wait_for_bridges_cleanup(self, bridge_count):
+        """
+        Wait the bridges to be cleaned up.
+        """
+        if bridge_count == 0:
+            logging.info('No bridges to clean up')
+            return
+
+        max_wait = bridge_count * 2
+        check_interval = 5
+        elapsed = 0
+
+        while elapsed < max_wait:
+            # Get remaining bridges
+            out = VMTopology.cmd('ovs-vsctl list-br', ignore_errors=True)
+            all_bridges = [br.strip() for br in out.split('\n') if br.strip()]
+
+            remaining_bridges = []
+            for vm in self.vm_names:
+                vm_bridge_pattern = OVS_FP_BRIDGE_REGEX % vm
+                for br in all_bridges:
+                    if re.match(vm_bridge_pattern, br):
+                        remaining_bridges.append(br)
+
+            remaining_count = len(remaining_bridges)
+
+            if remaining_count == 0:
+                logging.info('All bridges cleaned up successfully in %d seconds' % elapsed)
+                return
+
+            # Log progress every check interval
+            logging.info('Progress: Total %d bridges, %d remaining' % (bridge_count, remaining_count))
+
+            time.sleep(check_interval)
+            elapsed += check_interval
+
+        # Timeout
+        logging.error('Timeout after %d seconds, %d bridges may still exist' % (max_wait, remaining_count))
 
     def add_injected_fp_ports_to_docker(self):
         """
@@ -538,8 +596,10 @@ class VMTopology(object):
     def add_mgmt_port_to_docker(self, mgmt_bridge, mgmt_ip, mgmt_gw,
                                 mgmt_ipv6_addr=None, mgmt_gw_v6=None, extra_mgmt_ip_addr=None,
                                 api_server_pid=None):
-        if api_server_pid:
+        if api_server_pid is not None:
             self.pid = api_server_pid
+        if not self.pid:
+            raise RuntimeError("Cannot configure Docker management interface without a container PID")
         if VMTopology.intf_not_exists(MGMT_PORT_NAME, pid=self.pid):
             if api_server_pid is None:
                 self.add_br_if_to_docker(
@@ -556,6 +616,56 @@ class VMTopology(object):
             self.bp_bridge, PTF_BP_IF_TEMPLATE % self.vm_set_name, BP_PORT_NAME)
         self.add_ip_to_docker_if(BP_PORT_NAME, mgmt_ip, mgmt_ipv6)
         VMTopology.iface_disable_txoff(BP_PORT_NAME, self.pid)
+
+    def add_bp_port_with_vlans_to_docker(self, vlan_data, vrf_map, multi_vrf_config,
+                                         ptf_bp_ip_addr=None, ptf_bp_ipv6_addr=None):
+        rev_vrf_map = {}
+        for peer, vrfs in vrf_map.items():
+            for vrf in vrfs:
+                rev_vrf_map[vrf] = peer
+
+        self.add_br_if_to_docker(
+            self.bp_bridge, PTF_BP_IF_TEMPLATE % self.vm_set_name, BP_PORT_NAME)
+
+        # Stock-compat: also give the parent backplane the legacy
+        # ptf_bp_ip address (e.g. 10.10.246.254/22, fc0a::ff/64) so untagged
+        # backplane-based tests (e.g. bgp_stress_link_flap monitor) keep working
+        # on converged VRF topologies. Per-VRF VLAN sub-interfaces are added below.
+        if ptf_bp_ip_addr or ptf_bp_ipv6_addr:
+            self.add_ip_to_docker_if(BP_PORT_NAME, ptf_bp_ip_addr, ptf_bp_ipv6_addr)
+
+        for vrf, data in vlan_data.items():
+            vlan_id = data.get("vlan")
+            addr = data.get("ipv4")
+            addr6 = data.get("ipv6")
+
+            if vlan_id:
+                peer = rev_vrf_map[vrf]
+                vlan_intf_name = "%s.%d" % (BP_PORT_NAME, vlan_id)
+
+                if VMTopology.intf_exists(vlan_intf_name,  pid=self.pid):
+                    VMTopology.cmd("nsenter -t %s -n ip addr flush dev %s" % (self.pid, vlan_intf_name))
+                else:
+                    VMTopology.cmd("nsenter -t %s -n ip link add link %s name %s type vlan id %d" %
+                                   (self.pid, BP_PORT_NAME, vlan_intf_name, vlan_id))
+                if addr:
+                    VMTopology.cmd(
+                        "nsenter -t %s -n ip address add %s dev %s" % (self.pid, addr, vlan_intf_name))
+                if addr6:
+                    VMTopology.cmd(
+                        "nsenter -t %s -n ip -6 address add %s dev %s" % (self.pid, addr6, vlan_intf_name))
+
+                VMTopology.iface_up(vlan_intf_name, pid=self.pid)
+
+        VMTopology.iface_disable_txoff(BP_PORT_NAME, self.pid)
+
+    def remove_bp_vlans_from_docker(self, vlan_data):
+        for _, data in vlan_data.items():
+            vlan_id = data.get("vlan")
+            if vlan_id:
+                vlan_intf_name = "%s.%d" % (BP_PORT_NAME, vlan_id)
+                if VMTopology.intf_exists(vlan_intf_name, pid=self.pid):
+                    VMTopology.cmd("nsenter -t %s -n ip link del %s" % (self.pid, vlan_intf_name))
 
     def add_br_if_to_docker(self, bridge, ext_if, int_if):
         # add unique suffix to int_if to support multiple tasks run concurrently
@@ -586,9 +696,9 @@ class VMTopology(object):
             VMTopology._generate_fingerprint(ext_if, MAX_INTF_LEN - len(int_if))
         logging.info('=== For veth pair, add %s to bridge %s, set %s to netns, tmp intf %s' % (
             ext_if, bridge, int_if, tmp_int_if))
-        if VMTopology.intf_not_exists(ext_if):
-            VMTopology.cmd("ip link add %s type veth peer name %s" %
-                           (ext_if, tmp_int_if))
+        VMTopology.cmd("ip link del dev %s" % ext_if, ignore_errors=True)
+        VMTopology.cmd("ip link add %s type veth peer name %s" %
+                       (ext_if, tmp_int_if))
 
         _, if_to_br = VMTopology.brctl_show(bridge)
         if ext_if not in if_to_br:
@@ -609,8 +719,12 @@ class VMTopology(object):
             self.pid = api_server_pid
 
         if VMTopology.intf_exists(int_if, pid=self.pid):
-            VMTopology.cmd("nsenter -t %s -n ip addr flush dev %s" %
-                           (self.pid, int_if))
+            if mgmt_ipv6_addr:
+                # An interface that is given an IPv6 address has to keep its link-local address
+                VMTopology.flush_intf_addrs(int_if, pid=self.pid)
+            else:
+                VMTopology.cmd("nsenter -t %s -n ip addr flush dev %s" %
+                               (self.pid, int_if))
             VMTopology.cmd("nsenter -t %s -n ip addr replace %s dev %s" %
                            (self.pid, mgmt_ip_addr, int_if))
             if extra_mgmt_ip_addr is not None:
@@ -625,8 +739,7 @@ class VMTopology(object):
                 VMTopology.cmd(
                     "nsenter -t %s -n ip route add default via %s dev %s" % (self.pid, mgmt_gw, int_if))
             if mgmt_ipv6_addr:
-                VMTopology.cmd(
-                    "nsenter -t %s -n ip -6 addr flush dev %s" % (self.pid, int_if))
+                VMTopology.flush_intf_addrs(int_if, pid=self.pid, ipv6_only=True)
                 VMTopology.cmd("nsenter -t %s -n ip -6 addr replace %s dev %s" %
                                (self.pid, mgmt_ipv6_addr, int_if))
             if mgmt_ipv6_addr and mgmt_gw_v6:
@@ -638,8 +751,12 @@ class VMTopology(object):
     def add_ip_to_netns_if(self, int_if, ip_addr, ipv6_addr=None, default_gw=None, default_gw_v6=None):
         """Add ip address to netns interface."""
         if VMTopology.intf_exists(int_if, netns=self.netns):
-            VMTopology.cmd("ip netns exec %s ip addr flush dev %s" %
-                           (self.netns, int_if))
+            if ipv6_addr:
+                # An interface that is given an IPv6 address has to keep its link-local address
+                VMTopology.flush_intf_addrs(int_if, netns=self.netns)
+            else:
+                VMTopology.cmd("ip netns exec %s ip addr flush dev %s" %
+                               (self.netns, int_if))
             VMTopology.cmd("ip netns exec %s ip addr add %s dev %s" %
                            (self.netns, ip_addr, int_if))
             if default_gw:
@@ -648,8 +765,7 @@ class VMTopology(object):
                 VMTopology.cmd("ip netns exec %s ip route add default via %s dev %s" % (
                     self.netns, default_gw, int_if))
             if ipv6_addr:
-                VMTopology.cmd(
-                    "ip netns exec %s ip -6 addr flush dev %s" % (self.netns, int_if))
+                VMTopology.flush_intf_addrs(int_if, netns=self.netns, ipv6_only=True)
                 VMTopology.cmd("ip netns exec %s ip -6 addr replace %s dev %s" %
                                (self.netns, ipv6_addr, int_if))
                 if default_gw_v6:
@@ -731,6 +847,13 @@ class VMTopology(object):
         if VMTopology.intf_exists(t_int_if):
             VMTopology.cmd("ip link del dev %s" % t_int_if)
 
+        if VMTopology.intf_exists(ext_if) \
+                and VMTopology.intf_not_exists(t_int_if, pid=self.pid) \
+                and VMTopology.intf_not_exists(int_if, pid=self.pid):
+            # ext_if is peered into a stale/previous namespace rather than the
+            # target container; remove it so a fresh veth pair is created.
+            VMTopology.cmd("ip link del dev %s" % ext_if, ignore_errors=True)
+
         if VMTopology.intf_not_exists(ext_if):
             VMTopology.cmd("ip link add %s type veth peer name %s" %
                            (ext_if, t_int_if))
@@ -796,6 +919,12 @@ class VMTopology(object):
 
         if VMTopology.intf_exists(t_int_if):
             VMTopology.cmd("ip link del dev %s" % t_int_if)
+
+        if VMTopology.intf_exists(ext_if) \
+                and VMTopology.intf_not_exists(t_int_if, netns=self.netns) \
+                and VMTopology.intf_not_exists(int_if, netns=self.netns):
+            # ext_if is peered into a stale/previous namespace rather than self.netns.
+            VMTopology.cmd("ip link del dev %s" % ext_if, ignore_errors=True)
 
         if VMTopology.intf_not_exists(ext_if):
             VMTopology.cmd("ip link add %s type veth peer name %s" %
@@ -938,6 +1067,7 @@ class VMTopology(object):
 
             self.bind_vm_link(br_name, port1, port2)
 
+        bind_ovs_links_args = []
         for k, attr in self.OVS_LINKs.items():
             logging.info("Create OVS links for {} : {}".format(k, attr))
             br_name = "br_{}".format(k.lower())
@@ -954,7 +1084,11 @@ class VMTopology(object):
             for vlan in vlans:
                 (_, _, ptf_index) = VMTopology.parse_vm_vlan_port(vlan)
                 injected_iface = adaptive_name(INJECTED_INTERFACES_TEMPLATE, self.vm_set_name, ptf_index)
-                self.bind_ovs_ports(br_name, port1, injected_iface, port2, disconnect_vm)
+                bind_ovs_links_args.append((br_name, port1, injected_iface, port2, disconnect_vm))
+
+        with VMTopologyWorker.safe_subprocess_manager() as [processes, tmpdir]:
+            self.worker.map(lambda args: self.bind_ovs_ports(*args, processes=processes, tmpdir=tmpdir),
+                            bind_ovs_links_args)
 
     def unbind_fp_ports(self):
         logging.info("=== unbind front panel ports ===")
@@ -988,6 +1122,7 @@ class VMTopology(object):
             else:
                 self.unbind_vm_link(br_name, port1, port2)
 
+        unbind_ovs_links_args = []
         for k, attr in self.OVS_LINKs.items():
             logging.info("Remove OVS links for {} : {}".format(k, attr))
             br_name = "br_{}".format(k.lower())
@@ -1004,9 +1139,12 @@ class VMTopology(object):
             for vlan in vlans:
                 (_, _, ptf_index) = VMTopology.parse_vm_vlan_port(vlan)
                 injected_iface = adaptive_name(INJECTED_INTERFACES_TEMPLATE, self.vm_set_name, ptf_index)
-                self.unbind_ovs_ports(br_name, port1)
-                self.unbind_ovs_ports(br_name, port2)
-                self.unbind_ovs_ports(br_name, injected_iface)
+                unbind_ovs_links_args.append((br_name, port1))
+                unbind_ovs_links_args.append((br_name, port2))
+                unbind_ovs_links_args.append((br_name, injected_iface))
+
+        with VMTopologyWorker.safe_subprocess_manager() as [processes, _]:
+            self.worker.map(lambda args: self.unbind_ovs_ports(*args, processes=processes), unbind_ovs_links_args)
 
     def unbind_vm_link(self, br_name, port1, port2):
         _, if_to_br = VMTopology.brctl_show()
@@ -1129,15 +1267,19 @@ class VMTopology(object):
             VMTopology.cmd('ovs-vsctl --if-exists del-port %s %s' % (br, vm_iface))
 
         ports = VMTopology.get_ovs_br_ports(br_name)
-        if injected_iface not in ports:
-            VMTopology.cmd('ovs-vsctl --may-exist add-port %s %s' %
-                           (br_name, injected_iface))
+        # Combine all pending "add-port" operations into a single ovs-vsctl
+        # transaction instead of issuing them one at a time. Each write
+        # transaction to ovsdb-server/ovs-vswitchd triggers a bridge
+        # reconfiguration whose cost scales with the total number of
+        # bridges/ports on the switch, so batching them cuts that overhead
+        # roughly by the number of ports batched together.
+        add_port_args = []
+        for iface in (injected_iface, dut_iface, vm_iface):
+            if iface not in ports:
+                add_port_args.append('--may-exist add-port %s %s' % (br_name, iface))
 
-        if dut_iface not in ports:
-            VMTopology.cmd('ovs-vsctl --may-exist add-port %s %s' % (br_name, dut_iface))
-
-        if vm_iface not in ports:
-            VMTopology.cmd('ovs-vsctl --may-exist add-port %s %s' % (br_name, vm_iface))
+        if add_port_args:
+            VMTopology.cmd('ovs-vsctl -- %s' % (' -- '.join(add_port_args)))
 
         bindings = VMTopology.get_ovs_port_bindings(br_name, [dut_iface])
         dut_iface_id = bindings[dut_iface]
@@ -1147,24 +1289,32 @@ class VMTopology(object):
         # clear old bindings
         VMTopology.cmd('ovs-ofctl del-flows %s' % br_name)
 
+        # Collect all flow rules and install them with a single batched
+        # "ovs-ofctl add-flows" call instead of one "add-flow" call per
+        # rule. Note: "ovs-ofctl replace-flows" was tried here to also
+        # fold in the "del-flows" above, but it additionally requires the
+        # switch to support the NXM/OXM flow formats (it needs to dump the
+        # current flow table to compute a diff), which freshly created
+        # bridges do not always support, causing bind failures. Keep the
+        # separate "del-flows" call and only batch the "add-flow"s.
+        all_cmds = []
+        bind_helper = lambda cmd: \
+            all_cmds.append(cmd.split()[-1])  # noqa: E731
+
         if disconnect_vm:
             # Drop packets from VM
-            VMTopology.cmd(
+            bind_helper(
                 "ovs-ofctl add-flow %s table=0,in_port=%s,action=drop" % (br_name, vm_iface_id))
         else:
             # Add flow from a VM to an external iface
-            VMTopology.cmd("ovs-ofctl add-flow %s table=0,in_port=%s,action=output:%s" %
-                           (br_name, vm_iface_id, dut_iface_id))
+            bind_helper("ovs-ofctl add-flow %s table=0,in_port=%s,action=output:%s" %
+                        (br_name, vm_iface_id, dut_iface_id))
 
         if disconnect_vm:
             # Add flow from external iface to ptf container
-            VMTopology.cmd("ovs-ofctl add-flow %s table=0,in_port=%s,action=output:%s" %
-                           (br_name, dut_iface_id, injected_iface_id))
+            bind_helper("ovs-ofctl add-flow %s table=0,in_port=%s,action=output:%s" %
+                        (br_name, dut_iface_id, injected_iface_id))
         else:
-            all_cmds = []
-            bind_helper = lambda cmd: \
-                all_cmds.append(cmd.split()[-1])  # noqa: E731
-
             # Add flow from external iface to a VM and a ptf container
             # Allow BGP, IPinIP, fragmented packets, ICMP, SNMP packets and layer2 packets from DUT to neighbors
             # Block other traffic from DUT to EOS for EOS's stability,
@@ -1203,8 +1353,12 @@ class VMTopology(object):
                         (br_name, dut_iface_id, vm_iface_id, injected_iface_id))
             bind_helper("ovs-ofctl add-flow %s table=0,priority=6,udp6,in_port=%s,udp_dst=4784,action=output:%s" %
                         (br_name, dut_iface_id, injected_iface_id))
-            bind_helper("ovs-ofctl add-flow %s table=0,priority=5,ip,in_port=%s,action=output:%s" %
-                        (br_name, dut_iface_id, injected_iface_id))
+            if self._is_smartswitch_ha:
+                bind_helper("ovs-ofctl add-flow %s table=0,priority=5,ip,in_port=%s,action=output:%s,%s" %
+                            (br_name, dut_iface_id, vm_iface_id, injected_iface_id))
+            else:
+                bind_helper("ovs-ofctl add-flow %s table=0,priority=5,ip,in_port=%s,action=output:%s" %
+                            (br_name, dut_iface_id, injected_iface_id))
             bind_helper("ovs-ofctl add-flow %s table=0,priority=5,ipv6,in_port=%s,action=output:%s,%s" %
                         (br_name, dut_iface_id, vm_iface_id, injected_iface_id))
             bind_helper("ovs-ofctl add-flow %s table=0,priority=3,in_port=%s,action=output:%s,%s" %
@@ -1214,42 +1368,46 @@ class VMTopology(object):
             bind_helper("ovs-ofctl add-flow %s table=0,priority=10,ipv6,in_port=%s,nw_proto=89,action=output:%s,%s" %
                         (br_name, dut_iface_id, vm_iface_id, injected_iface_id))
             # added ovs rules for HA
-            bind_helper("ovs-ofctl add-flow %s table=0,priority=10,udp,in_port=%s,action=output:%s" %
-                        (br_name, dut_iface_id, vm_iface_id))
-            bind_helper("ovs-ofctl add-flow %s table=0,priority=10,tcp,in_port=%s,action=output:%s" %
-                        (br_name, dut_iface_id, vm_iface_id))
-            bind_helper("ovs-ofctl add-flow %s table=0,priority=10,udp,in_port=%s,action=output:%s" %
-                        (br_name, vm_iface_id, dut_iface_id))
-            bind_helper("ovs-ofctl add-flow %s table=0,priority=10,tcp,in_port=%s,action=output:%s" %
-                        (br_name, vm_iface_id, dut_iface_id))
-
+            # cp_data_channel_port: 11362, dp_channel_dst_port: 11364
+            # swbus_port: 23606-23613 (one per DPU)
+            # Match dst and src ports, for both TCP and UDP
+            for ha_port in [11362, 11364, 11367, 11368,
+                            23606, 23607, 23608, 23609, 23610, 23611, 23612, 23613]:
+                for proto in ['tcp', 'udp', 'tcp6', 'udp6']:
+                    bind_helper("ovs-ofctl add-flow %s table=0,priority=10,%s,in_port=%s,tp_dst=%d,action=output:%s,%s" %  # noqa: E501
+                                (br_name, proto, dut_iface_id, ha_port, vm_iface_id, injected_iface_id))
+                    bind_helper("ovs-ofctl add-flow %s table=0,priority=10,%s,in_port=%s,tp_src=%d,action=output:%s,%s" %  # noqa: E501
+                                (br_name, proto, dut_iface_id, ha_port, vm_iface_id, injected_iface_id))
+                    bind_helper("ovs-ofctl add-flow %s table=0,priority=10,%s,in_port=%s,tp_dst=%d,action=output:%s" %
+                                (br_name, proto, vm_iface_id, ha_port, dut_iface_id))
+                    bind_helper("ovs-ofctl add-flow %s table=0,priority=10,%s,in_port=%s,tp_src=%d,action=output:%s" %
+                                (br_name, proto, vm_iface_id, ha_port, dut_iface_id))
         # Add flow for BFD Control packets (UDP port 3784)
-            bind_helper("ovs-ofctl add-flow %s 'table=0,priority=10,udp,in_port=%s,\
-                        udp_dst=3784,action=output:%s,%s'" %
+            bind_helper("ovs-ofctl add-flow %s table=0,priority=10,udp,in_port=%s,"
+                        "udp_dst=3784,action=output:%s,%s" %
                         (br_name, dut_iface_id, vm_iface_id, injected_iface_id))
-            bind_helper("ovs-ofctl add-flow %s 'table=0,priority=10,udp6,in_port=%s,\
-                        udp_dst=3784,action=output:%s,%s'" %
+            bind_helper("ovs-ofctl add-flow %s table=0,priority=10,udp6,in_port=%s,"
+                        "udp_dst=3784,action=output:%s,%s" %
                         (br_name, dut_iface_id, vm_iface_id, injected_iface_id))
             # Add flow for BFD Control packets (UDP port 3784)
-            bind_helper("ovs-ofctl add-flow %s 'table=0,priority=10,udp,in_port=%s,\
-                        udp_src=49152,udp_dst=3784,action=output:%s,%s'" %
+            bind_helper("ovs-ofctl add-flow %s table=0,priority=10,udp,in_port=%s,"
+                        "udp_src=49152,udp_dst=3784,action=output:%s,%s" %
                         (br_name, dut_iface_id, vm_iface_id, injected_iface_id))
-            bind_helper("ovs-ofctl add-flow %s 'table=0,priority=10,udp6,in_port=%s,\
-                        udp_src=49152,udp_dst=3784,action=output:%s,%s'" %
+            bind_helper("ovs-ofctl add-flow %s table=0,priority=10,udp6,in_port=%s,"
+                        "udp_src=49152,udp_dst=3784,action=output:%s,%s" %
                         (br_name, dut_iface_id, vm_iface_id, injected_iface_id))
 
         # Add flow from a ptf container to an external iface
-            bind_helper("ovs-ofctl add-flow %s 'table=0,in_port=%s,action=output:%s'" %
+            bind_helper("ovs-ofctl add-flow %s table=0,in_port=%s,action=output:%s" %
                         (br_name, injected_iface_id, dut_iface_id))
 
-            if all_cmds:
-                processes = kwargs.get("processes")
-                tmpdir = kwargs.get("tmpdir")
-                with tempfile.NamedTemporaryFile("w", dir=tmpdir, delete=False) as f:
-                    for rule in all_cmds:
-                        f.write(rule.strip("'") + "\n")
+        processes = kwargs.get("processes")
+        tmpdir = kwargs.get("tmpdir")
+        with tempfile.NamedTemporaryFile("w", dir=tmpdir, delete=False) as f:
+            for rule in all_cmds:
+                f.write(rule.strip("'") + "\n")
 
-                processes.append(VMTopology.fire_and_forget("ovs-ofctl add-flows {} {}".format(br_name, f.name)))
+        processes.append(VMTopology.fire_and_forget("ovs-ofctl add-flows {} {}".format(br_name, f.name)))
 
     def unbind_ovs_ports(self, br_name, vm_port, **kwargs):
         """unbind all ports except the vm port from an ovs bridge"""
@@ -1314,7 +1472,8 @@ class VMTopology(object):
             if intf not in ports:
                 VMTopology.cmd('ovs-vsctl --may-exist add-port %s %s' % (br_name, intf))
 
-        bridge_ports = [upper_if, lower_if]
+        # get_ovs_port_bindings only retries for the interfaces listed here
+        bridge_ports = [host_if, upper_if, lower_if]
         if nic_if is not None:
             bridge_ports.append(nic_if)
         bindings = VMTopology.get_ovs_port_bindings(br_name, bridge_ports)
@@ -1419,7 +1578,41 @@ class VMTopology(object):
                     ptf_if = PTF_FP_IFACE_TEMPLATE % host_ifindex
                     self.add_dut_if_to_docker(ptf_if, fp_port)
             else:
-                fp_port = self.duts_fp_ports[self.duts_name[0]][str(intf)]
+                # --- GUARD: check that this host-interface index actually has
+                #     a front-panel port mapping before we try to use it.
+                #
+                # WHY THIS IS NEEDED:
+                #   device_vlan_map_list is built from sonic_lab_links.csv.
+                #   If a DUT port (e.g. Ethernet200) is not cabled to the
+                #   fanout in a given lab, it will NOT appear as a link in
+                #   the CSV.  That creates a gap in the index->VLAN mapping,
+                #   which means duts_fp_ports[dut][intf_key] has no entry
+                #   for that index.
+                #
+                #   The topology usually marks such indices as disabled
+                #   (disabled_host_interfaces), but the lookup below would
+                #   dereference the mapping BEFORE the disabled list is
+                #   checked, so we would hit a KeyError.
+                #
+                # WHAT WE DO:
+                #   - If the key is missing AND the index is disabled
+                #     -> skip gracefully (warning log + return).
+                #   - If the key is missing AND the index is NOT disabled
+                #     -> raise ValueError so a real mis-configuration is
+                #       caught immediately rather than silently ignored.
+                dut_name = self.duts_name[0]
+                if str(intf) not in self.duts_fp_ports[dut_name]:
+                    if intf in self.disabled_host_interfaces:
+                        logging.warning(
+                            "add_host_ports: interface index %d is disabled and has "
+                            "no fp_port mapping for DUT %s, skipping.", intf, dut_name)
+                        return
+                    else:
+                        raise ValueError(
+                            "add_host_ports: interface index %d has no fp_port mapping "
+                            "for DUT %s and is NOT in disabled_host_interfaces. Check "
+                            "sonic_lab_links.csv / topo file." % (intf, dut_name))
+                fp_port = self.duts_fp_ports[dut_name][str(intf)]
                 ptf_if = PTF_FP_IFACE_TEMPLATE % intf
                 self.add_dut_if_to_docker(ptf_if, fp_port)
                 # only create sub interface for enabled ports defined in t0-backend
@@ -1507,6 +1700,15 @@ class VMTopology(object):
                     is_active_active = intf in self.host_interfaces_active_active
                     self.remove_dualtor_cable(
                         host_ifindex, is_active_active=is_active_active)
+                    if not self._is_cable:
+                        dual_if_template = ACTIVE_ACTIVE_INTERFACES_TEMPLATE \
+                            if is_active_active else MUXY_INTERFACES_TEMPLATE
+                        dual_if = adaptive_name(
+                            dual_if_template, self.vm_set_name, host_ifindex)
+                        ptf_if = PTF_FP_IFACE_TEMPLATE % host_ifindex
+                        tmp_name = ptf_if + VMTopology._generate_fingerprint(
+                            dual_if, MAX_INTF_LEN - len(ptf_if))
+                        self.remove_veth_if_from_docker(dual_if, ptf_if, tmp_name)
                 else:
                     host_ifindex = intf[2] if len(intf) == 3 else i
                     fp_port = self.duts_fp_ports[self.duts_name[intf[0]]][str(
@@ -1514,7 +1716,26 @@ class VMTopology(object):
                     ptf_if = PTF_FP_IFACE_TEMPLATE % host_ifindex
                     self.remove_dut_if_from_docker(ptf_if, fp_port)
             else:
-                fp_port = self.duts_fp_ports[self.duts_name[0]][str(intf)]
+                # --- GUARD (mirror of the add_host_ports guard above).
+                #
+                # The same gap in device_vlan_map_list that can cause a
+                # KeyError during add_host_ports will also cause one
+                # during remove_host_ports when the topology is torn
+                # down.  Apply the identical "missing-key + disabled"
+                # logic so that teardown succeeds cleanly.
+                dut_name = self.duts_name[0]
+                if str(intf) not in self.duts_fp_ports[dut_name]:
+                    if intf in self.disabled_host_interfaces:
+                        logging.warning(
+                            "remove_host_ports: interface index %d is disabled and has "
+                            "no fp_port mapping for DUT %s, skipping.", intf, dut_name)
+                        return
+                    else:
+                        raise ValueError(
+                            "remove_host_ports: interface index %d has no fp_port mapping "
+                            "for DUT %s and is NOT in disabled_host_interfaces. Check "
+                            "sonic_lab_links.csv / topo file." % (intf, dut_name))
+                fp_port = self.duts_fp_ports[dut_name][str(intf)]
                 ptf_if = PTF_FP_IFACE_TEMPLATE % intf
                 self.remove_dut_if_from_docker(ptf_if, fp_port)
                 if self.dut_type == BACKEND_TOR_TYPE:
@@ -1531,7 +1752,13 @@ class VMTopology(object):
         Remove veth interface from docker
         """
         logging.info("=== Cleanup port, int_if: %s, ext_if: %s, tmp_name: %s ===" % (ext_if, int_if, tmp_name))
-        if VMTopology.intf_exists(int_if, pid=self.pid):
+        # When the PTF container is absent, self.pid is None and the interface that used to live
+        # inside the container (e.g. eth0/mgmt/backplane) is already gone with the container. The
+        # in-container manipulation below must be skipped in that case: intf_exists()/iface_down()
+        # with pid=None fall back to the host root namespace and would operate on a same-named host
+        # interface (e.g. eth0), knocking the host off the network. Only the host-side peer (ext_if,
+        # which is uniquely named per vm_set) still needs to be cleaned up.
+        if self.pid is not None and VMTopology.intf_exists(int_if, pid=self.pid):
             # Name it back to temp name in PTF container to avoid potential conflicts
             VMTopology.iface_down(int_if, pid=self.pid)
             VMTopology.cmd("nsenter -t %s -n ip link set dev %s name %s" % (self.pid, int_if, tmp_name))
@@ -1660,6 +1887,36 @@ class VMTopology(object):
             return VMTopology.cmd('ip link set %s %s' % (iface_name, state))
 
     @staticmethod
+    def flush_intf_addrs(intf, pid=None, netns=None, ipv6_only=False):
+        """Flush the configured IP addresses of an interface and keep its IPv6 link-local address.
+
+        "ip addr flush dev <intf>" also removes the IPv6 link-local address, and the kernel does not generate it again
+        while the interface stays up. Without a link-local address the kernel can not send the neighbor solicitations
+        of its reachability probes on this interface, so IPv6 connections through a gateway fail from time to time
+        with "No route to host". The IPv6 addresses are flushed by scope to leave the link-local address in place.
+
+        Only used for interfaces that are given an IPv6 address. An interface without an IPv6 address is still flushed
+        completely by its caller, so it does not start to send router solicitations.
+
+        Args:
+            intf (str): Name of the interface.
+            pid (str, optional): Pid of docker. Defaults to None.
+            netns (str, optional): netns name. Defaults to None.
+            ipv6_only (bool, optional): Flush only the IPv6 addresses. Defaults to False.
+        """
+        if pid:
+            ip_cmd = 'nsenter -t %s -n ip' % pid
+        elif netns:
+            ip_cmd = 'ip netns exec %s ip' % netns
+        else:
+            raise ValueError("A Docker PID or network namespace is required to flush interface addresses")
+
+        if not ipv6_only:
+            VMTopology.cmd('%s -4 addr flush dev %s' % (ip_cmd, intf))
+        for scope in ('global', 'site'):
+            VMTopology.cmd('%s -6 addr flush dev %s scope %s' % (ip_cmd, intf, scope))
+
+    @staticmethod
     def iface_disable_txoff(iface_name, pid=None):
         if pid is None:
             return VMTopology.cmd('ethtool -K %s tx off' % (iface_name))
@@ -1781,15 +2038,26 @@ class VMTopology(object):
         # Vlan interface addition may take few secs to reflect in OVS Command,
         # Let`s retry few times in that case.
         for retries in range(RETRIES):
-            out = VMTopology.cmd('ovs-ofctl show %s' % bridge)
-            lines = out.split('\n')
+            ports = list(VMTopology.get_ovs_br_ports(bridge))
             result = {}
-            for line in lines:
-                matched = re.match(r'^\s+(\S+)\((\S+)\):\s+addr:.+$', line)
-                if matched:
-                    port_id = matched.group(1)
-                    iface_name = matched.group(2)
-                    result[iface_name] = port_id
+            if ports:
+                # Query the OpenFlow port number (ofport) of every port on
+                # this bridge from the OVSDB directly, batched into a
+                # single "ovs-vsctl" transaction. This avoids "ovs-ofctl
+                # show", which goes through the OpenFlow control channel of
+                # ovs-vswitchd and can be much slower to respond when
+                # ovs-vswitchd is busy (e.g. many bridges/ports on the
+                # host).
+                get_cmd = 'ovs-vsctl ' + ' -- '.join(
+                    'get Interface %s ofport' % port for port in ports)
+                out = VMTopology.cmd(get_cmd)
+                ofports = out.strip('\n').split('\n')
+                for iface_name, ofport in zip(ports, ofports):
+                    ofport = ofport.strip()
+                    # ofport is empty/negative if the interface hasn't been
+                    # fully set up in the datapath yet.
+                    if ofport and ofport != '[]' and int(ofport) >= 0:
+                        result[iface_name] = ofport
             # Check if we have vlan_iface populated
             if len(vlan_iface) == 0 or all([intf in result for intf in vlan_iface]):
                 return result
@@ -2176,6 +2444,7 @@ def main():
             vm_set_name=dict(required=False, type='str'),
             topo=dict(required=False, type='dict'),
             vm_names=dict(required=True, type='list'),
+            current_vm_name=dict(required=False, type='str'),
             vm_base=dict(required=False, type='str'),
             vm_type=dict(required=False, type='str'),
             vm_properties=dict(required=False, type='dict', default={}),
@@ -2203,12 +2472,16 @@ def main():
             thread_worker_count=dict(required=False, type='int',
                                      default=max(MIN_THREAD_WORKER_COUNT,
                                                  multiprocessing.cpu_count() // 8)),
+            multi_vrf=dict(required=False, type='bool', default=False),
+            multi_vrf_data=dict(required=False, type='dict', default={}),
+            topo_config=dict(required=False, type='dict', default={})
         ),
         supports_check_mode=False)
 
     cmd = module.params['cmd']
     vm_set_name = module.params['vm_set_name']
     vm_names = module.params['vm_names']
+    current_vm_name = module.params['current_vm_name']
     fp_mtu = module.params['fp_mtu']
     max_fp_num = module.params['max_fp_num']
     vm_properties = module.params['vm_properties']
@@ -2226,7 +2499,7 @@ def main():
     try:
         topo = module.params['topo']
         worker = VMTopologyWorker(use_thread_worker, thread_worker_count)
-        net = VMTopology(vm_names, vm_properties, fp_mtu, max_fp_num, topo, worker,
+        net = VMTopology(vm_names, vm_properties, fp_mtu, max_fp_num, topo, worker, current_vm_name,
                          is_dpu, is_vs_chassis, dut_interfaces)
 
         if cmd == 'create':
@@ -2244,7 +2517,10 @@ def main():
                                   'ptf_bp_ip_addr',
                                   'ptf_bp_ipv6_addr',
                                   'mgmt_bridge',
-                                  'duts_fp_ports'], cmd)
+                                  'duts_fp_ports',
+                                  'multi_vrf',
+                                  'multi_vrf_data',
+                                  'topo_config'], cmd)
 
             vm_set_name = module.params['vm_set_name']
             duts_fp_ports = module.params['duts_fp_ports']
@@ -2252,6 +2528,8 @@ def main():
             duts_inband_ports = module.params['duts_inband_ports']
             duts_name = module.params['duts_name']
             is_multi_duts = True if len(duts_name) > 1 else False
+            is_multi_vrf = module.params['multi_vrf']
+            multi_vrf_data = module.params['multi_vrf_data']
 
             if len(vm_set_name) > VM_SET_NAME_MAX_LEN:
                 raise Exception("vm_set_name can't be longer than %d characters: %s (%d)" % (
@@ -2295,7 +2573,17 @@ def main():
                 net.add_injected_VM_ports_to_docker()
                 net.bind_fp_ports()
                 net.bind_vm_backplane()
-                net.add_bp_port_to_docker(ptf_bp_ip_addr, ptf_bp_ipv6_addr)
+                if is_multi_vrf:
+                    vlan_data = multi_vrf_data.get("ptf_backplane_addrs", {})
+                    vrf_map = multi_vrf_data.get("convergence_mapping", {})
+                    multi_vrf_config = multi_vrf_data.get("converged_peers", {})
+                    net.add_bp_port_with_vlans_to_docker(
+                        vlan_data, vrf_map, multi_vrf_config,
+                        ptf_bp_ip_addr=ptf_bp_ip_addr,
+                        ptf_bp_ipv6_addr=ptf_bp_ipv6_addr,
+                    )
+                else:
+                    net.add_bp_port_to_docker(ptf_bp_ip_addr, ptf_bp_ipv6_addr)
                 if is_vs_chassis:
                     net.bind_vs_chassis_ports(duts_midplane_ports, duts_inband_ports)
 
@@ -2339,7 +2627,10 @@ def main():
         elif cmd == 'unbind':
             check_params(module, ['vm_set_name',
                                   'topo',
-                                  'duts_fp_ports'], cmd)
+                                  'duts_fp_ports',
+                                  'multi_vrf',
+                                  'multi_vrf_data',
+                                  ], cmd)
 
             vm_set_name = module.params['vm_set_name']
             topo = module.params['topo']
@@ -2348,6 +2639,8 @@ def main():
             duts_inband_ports = module.params['duts_inband_ports']
             duts_name = module.params['duts_name']
             is_multi_duts = True if len(duts_name) > 1 else False
+            is_multi_vrf = module.params['multi_vrf']
+            multi_vrf_data = module.params['multi_vrf_data']
 
             if len(vm_set_name) > VM_SET_NAME_MAX_LEN:
                 raise Exception("vm_set_name can't be longer than %d characters: %s (%d)" % (
@@ -2378,6 +2671,10 @@ def main():
                 if is_vs_chassis:
                     net.unbind_vs_chassis_ports(duts_midplane_ports, duts_inband_ports)
 
+                if is_multi_vrf:
+                    vlan_data = multi_vrf_data.get("ptf_backplane_addrs", {})
+                    net.remove_bp_vlans_from_docker(vlan_data)
+
             if hostif_exists:
                 net.remove_host_ports()
 
@@ -2402,13 +2699,19 @@ def main():
                                   'ptf_bp_ip_addr',
                                   'ptf_bp_ipv6_addr',
                                   'mgmt_bridge',
-                                  'duts_fp_ports'], cmd)
+                                  'duts_fp_ports',
+                                  'multi_vrf',
+                                  'multi_vrf_data'], cmd)
 
             vm_set_name = module.params['vm_set_name']
             topo = module.params['topo']
             duts_fp_ports = module.params['duts_fp_ports']
+            duts_midplane_ports = module.params['duts_midplane_ports']
+            duts_inband_ports = module.params['duts_inband_ports']
             duts_name = module.params['duts_name']
             is_multi_duts = True if len(duts_name) > 1 else False
+            is_multi_vrf = module.params['multi_vrf']
+            multi_vrf_data = module.params['multi_vrf_data']
 
             if len(vm_set_name) > VM_SET_NAME_MAX_LEN:
                 raise Exception("vm_set_name can't be longer than %d characters: %s (%d)" % (
@@ -2440,6 +2743,13 @@ def main():
             ptf_bp_ip_addr = module.params['ptf_bp_ip_addr']
             ptf_bp_ipv6_addr = module.params['ptf_bp_ipv6_addr']
 
+            if module.params['duts_mgmt_port']:
+                for dut_mgmt_port in module.params['duts_mgmt_port']:
+                    if dut_mgmt_port != "":
+                        # For VS setup: rebind the DUT mgmt tap that the prior
+                        # unbind step detached from the mgmt bridge.
+                        net.bind_mgmt_port(mgmt_bridge, dut_mgmt_port)
+
             if net.netns:
                 net.unbind_mgmt_port(NETNS_MGMT_IF_TEMPLATE % net.vm_set_name)
                 net.delete_network_namespace()
@@ -2452,7 +2762,19 @@ def main():
                 net.add_injected_VM_ports_to_docker()
                 net.bind_fp_ports()
                 net.bind_vm_backplane()
-                net.add_bp_port_to_docker(ptf_bp_ip_addr, ptf_bp_ipv6_addr)
+
+                if is_multi_vrf:
+                    vlan_data = multi_vrf_data.get("ptf_backplane_addrs", {})
+                    vrf_map = multi_vrf_data.get("convergence_mapping", {})
+                    multi_vrf_config = multi_vrf_data.get("converged_peers", {})
+                    net.add_bp_port_with_vlans_to_docker(
+                        vlan_data, vrf_map, multi_vrf_config,
+                        ptf_bp_ip_addr=ptf_bp_ip_addr,
+                        ptf_bp_ipv6_addr=ptf_bp_ipv6_addr,
+                    )
+                else:
+                    net.add_bp_port_to_docker(ptf_bp_ip_addr, ptf_bp_ipv6_addr)
+
                 if is_vs_chassis:
                     net.bind_vs_chassis_ports(duts_midplane_ports, duts_inband_ports)
 

@@ -36,6 +36,21 @@
   become: yes
   when: "'mellanox' in fanout_sonic_version.asic_type"
 
+- name: Ensure TPID enabled in SAI
+  lineinfile:
+    path: /usr/share/sonic/device/{{ fanout_platform }}/{{ fanout_hwsku }}/ivm.sai.config.yaml
+    line: 'IVM_SAI_PARAM_A0057: "TRUE"'
+    state: present
+  become: yes
+  when: "'marvell-teralynx' in fanout_sonic_version.asic_type"
+
+- name: Override topo.conf file with def_lossy content
+  copy:
+    content: "def_lossy\n"
+    dest: "/usr/share/sonic/device/{{ fanout_platform }}/topo.conf"
+  become: yes
+  when: "'marvell-teralynx' in fanout_sonic_version.asic_type"
+
 - name: Disable software control module function
   block:
     - name: Disable software control module function in SAI
@@ -82,7 +97,7 @@
     content: "{}"
     dest: "/usr/share/sonic/templates/copp_cfg.j2"
   become: yes
-  when: "'mellanox' not in fanout_sonic_version.asic_type"
+  when: "fanout_sonic_version.asic_type not in ['marvell-teralynx', 'mellanox']"
 
 - name: Overwrite copp rules for Mellanox FanoutLeaf
   copy:
@@ -90,6 +105,13 @@
     dest: "/usr/share/sonic/templates/copp_cfg.j2"
   become: yes
   when: "'mellanox' in fanout_sonic_version.asic_type"
+
+- name: Overwrite copp rules for Marvell-Teralynx FanoutLeaf
+  copy:
+    src: "copp_cfg_mrvl_teralynx.j2"
+    dest: "/usr/share/sonic/templates/copp_cfg.j2"
+  become: yes
+  when: "'marvell-teralynx' in fanout_sonic_version.asic_type"
 
 - name: Disable feature teamd and remove teamd container (avoid swss crash after config reload)
   block:
@@ -119,16 +141,49 @@
   shell: config reload -y -f
   become: true
 
-- name: wait for SONiC update config db finish
-  pause:
-    seconds: 180
+- name: wait for swss container to be running after config reload
+  shell: docker ps --filter name=swss --format '{{ '{{' }}.Status{{ '}}' }}' | grep -q '^Up'
+  become: true
+  register: swss_status
+  until: swss_status.rc == 0
+  retries: 24
+  delay: 15
+
+- name: Save configurations back to config db
+  shell: config save -y
+  become: true
+  when: "'marvell-teralynx' in fanout_sonic_version.asic_type"
+
 
 - name: Shutdown arp_update process in swss (avoid fanout broadcasting it's MAC address)
   shell: docker exec -i swss supervisorctl stop arp_update
   become: yes
+  retries: 3
+  delay: 30
+  register: arp_update_result
+  until: arp_update_result.rc == 0
 
 - name: Setup broadcom based fanouts
   block:
+    - name: Wait for SWSS CoppOrch default trap initialization
+      # syncd publishes VIDTORID after SAI create succeeds; cold SWSS startup clears ASIC_DB.
+      shell: |
+        set -e
+        trap_keys=$(sonic-db-cli ASIC_DB KEYS 'ASIC_STATE:SAI_OBJECT_TYPE_HOSTIF_TRAP:*')
+        for key in $trap_keys; do
+          trap_type=$(sonic-db-cli ASIC_DB HGET "$key" SAI_HOSTIF_TRAP_ATTR_TRAP_TYPE)
+          [ "$trap_type" = "SAI_HOSTIF_TRAP_TYPE_TTL_ERROR" ] || continue
+          rid=$(sonic-db-cli ASIC_DB HGET VIDTORID "${key#ASIC_STATE:SAI_OBJECT_TYPE_HOSTIF_TRAP:}")
+          [ -n "$rid" ] && [ "$rid" != "oid:0x0" ] && exit 0
+        done
+        exit 1
+      become: yes
+      changed_when: false
+      register: copp_init_result
+      until: copp_init_result.rc == 0
+      retries: 12
+      delay: 5
+
     - name: reinit fp entries
       shell: "bcmcmd 'fp detach' && bcmcmd 'fp init'"
       become: yes
@@ -153,4 +208,31 @@
     shell: "sysctl -p"
     become: yes
 
-  when: "'mellanox' in fanout_sonic_version.asic_type"
+  when: "fanout_sonic_version.asic_type in ['marvell-teralynx', 'mellanox', 'broadcom']"
+
+- name: Stop lldp container
+  block:
+    - name: Check if lldp container exists
+      shell: "docker ps -a -q -f name=lldp"
+      register: lldp_container
+
+    - name: Stop lldp and remove container
+      block:
+        - name: ensure lldp container is stopped
+          docker_container:
+            name: lldp
+            state: stopped
+          become: true
+        - name: remove lldp container
+          docker_container:
+            name: lldp
+            state: absent
+          become: true
+      when: lldp_container.stdout != "" and "marvell-teralynx" in fanout_sonic_version.asic_type
+
+- name: Increase Redis busy threshold on 7215 and 720DT fanouts
+  shell: docker exec database redis-cli CONFIG SET lua-time-limit 15000 && docker exec database redis-cli CONFIG REWRITE
+  become: yes
+  when: >-
+    '7215' in device_info[inventory_hostname]['HwSku'] or
+    '720DT' in device_info[inventory_hostname]['HwSku']
