@@ -15,12 +15,20 @@ GOLDEN_CONFIG = "/etc/sonic/golden_config_db.json"
 GOLDEN_CONFIG_BACKUP = "/etc/sonic/golden_config_db.json_before_override"
 CONFIG_DB = "/etc/sonic/config_db.json"
 CONFIG_DB_BACKUP = "/etc/sonic/config_db.json_before_override"
+BACKUP_SUFFIX = "_before_override"
 
 logger = logging.getLogger(__name__)
 
 
 def file_exists_on_dut(duthost, filename):
     return duthost.stat(path=filename).get('stat', {}).get('exists', False)
+
+
+def get_asic_config_db_files(duthost):
+    """Per-ASIC config files, which load_minigraph also regenerates on multi-ASIC"""
+    if not duthost.is_multi_asic:
+        return []
+    return ["/etc/sonic/config_db{}.json".format(asic.asic_index) for asic in duthost.asics]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -31,11 +39,10 @@ def setup_env(duthost):
         duthost: DUT.
         golden_config_exists_on_dut: Check if golden config exists on DUT.
     """
-    if duthost.is_multi_asic:
-        pytest.skip("Skip test on multi-asic platforms as it is designed for single asic.")
-
     # Backup configDB
     backup_config(duthost, CONFIG_DB, CONFIG_DB_BACKUP)
+    for config_file in get_asic_config_db_files(duthost):
+        backup_config(duthost, config_file, config_file + BACKUP_SUFFIX)
     if file_exists_on_dut(duthost, GOLDEN_CONFIG):
         backup_config(duthost, GOLDEN_CONFIG, GOLDEN_CONFIG_BACKUP)
 
@@ -48,6 +55,8 @@ def setup_env(duthost):
 
     # Restore configDB after test.
     restore_config(duthost, CONFIG_DB, CONFIG_DB_BACKUP)
+    for config_file in get_asic_config_db_files(duthost):
+        restore_config(duthost, config_file, config_file + BACKUP_SUFFIX)
     if file_exists_on_dut(duthost, GOLDEN_CONFIG_BACKUP):
         restore_config(duthost, GOLDEN_CONFIG, GOLDEN_CONFIG_BACKUP)
     else:
