@@ -160,7 +160,7 @@ def get_ospf_neighbor_ip(asic, interface_name):
     for line in ospf_neighbor_output.split('\n'):
         columns = line.split()
         if len(columns) >= 6 and columns[5].split(':', 1)[0] == interface_name:
-            return columns[0]
+            return columns[4]
     return None
 
 
