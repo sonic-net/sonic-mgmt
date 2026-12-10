@@ -117,7 +117,8 @@ class AutoTechSupportCliDefault:
         """
         with allure.step('Parsing "show auto-techsupport history" output'):
             result_dict = {}
-            regexp = r'(sonic_dump_.*)\s+(\w+|\w+\W\w+|\w+\W\w+\W\w+)\s+(\w+)\s+(\w+\.\d+\.\d+\.core\.gz)'
+            # Cores from per-ASIC containers carry the namespace id: <process>.<time>.<pid>.<ns_id>.core.gz
+            regexp = r'(sonic_dump_.*)\s+(\w+|\w+\W\w+|\w+\W\w+\W\w+)\s+(\w+)\s+(\w+\.\d+\.\d+(?:\.\d+)?\.core\.gz)'
             cmd_output = self.show_auto_techsupport_history()
 
             dump_name_index = 0

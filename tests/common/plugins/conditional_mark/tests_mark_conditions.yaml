@@ -5329,10 +5329,10 @@ sflow/test_sflow.py::TestReboot::testWarmreboot:
 #######################################
 show_techsupport/test_auto_techsupport.py:
   skip:
-    reason: "auto techsupport on multi asic platforms doesnt work"
+    reason: "auto techsupport on multi asic platforms is only validated on t0 topologies"
     strict: True
     conditions:
-      - (is_multi_asic==True)
+      - "is_multi_asic==True and topo_type not in ['t0']"
 
 show_techsupport/test_auto_techsupport.py::TestAutoTechSupport::test_max_limit[core]:
   xfail:

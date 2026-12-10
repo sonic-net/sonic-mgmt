@@ -21,6 +21,8 @@ GOLDEN_CONFIG = "/etc/sonic/golden_config_db.json"
 GOLDEN_CONFIG_BACKUP = "/etc/sonic/golden_config_db.json_before_override"
 CONFIG_DB = "/etc/sonic/config_db.json"
 CONFIG_DB_BACKUP = "/etc/sonic/config_db.json_before_override"
+ASIC_CONFIG_DB = "/etc/sonic/config_db{}.json"
+ASIC_CONFIG_DB_BACKUP = "/etc/sonic/config_db{}.json_before_override"
 
 
 def file_exists_on_dut(duthost, filename):
@@ -36,15 +38,19 @@ def setup_env(duthosts, rand_one_dut_hostname, tbinfo):
         golden_config_exists_on_dut: Check if golden config exists on DUT.
     """
     duthost = duthosts[rand_one_dut_hostname]
-    if duthost.is_multi_asic:
-        pytest.skip("Skip test on multi-asic platforms as it is designed for single asic.")
 
     topo_type = tbinfo["topo"]["type"]
+    if duthost.is_multi_asic and topo_type != "t0":
+        pytest.skip("Golden config override on multi-asic platforms is only validated on t0 topologies")
     if topo_type in ["m0", "mx"]:
         original_pfcwd_value = update_pfcwd_default_state(duthost, "/etc/sonic/init_cfg.json", "disable")
 
     # Backup configDB
     backup_config(duthost, CONFIG_DB, CONFIG_DB_BACKUP)
+    if duthost.is_multi_asic:
+        for asic in duthost.asics:
+            backup_config(duthost, ASIC_CONFIG_DB.format(asic.asic_index),
+                          ASIC_CONFIG_DB_BACKUP.format(asic.asic_index))
     if file_exists_on_dut(duthost, GOLDEN_CONFIG):
         backup_config(duthost, GOLDEN_CONFIG, GOLDEN_CONFIG_BACKUP)
 
@@ -58,6 +64,10 @@ def setup_env(duthosts, rand_one_dut_hostname, tbinfo):
 
     # Restore configDB after test.
     restore_config(duthost, CONFIG_DB, CONFIG_DB_BACKUP)
+    if duthost.is_multi_asic:
+        for asic in duthost.asics:
+            restore_config(duthost, ASIC_CONFIG_DB.format(asic.asic_index),
+                           ASIC_CONFIG_DB_BACKUP.format(asic.asic_index))
     if file_exists_on_dut(duthost, GOLDEN_CONFIG_BACKUP):
         restore_config(duthost, GOLDEN_CONFIG, GOLDEN_CONFIG_BACKUP)
     else:
@@ -118,9 +128,6 @@ def golden_config_override_with_specific_template(duthost, safe_reload_ignored_d
 
 def test_rendered_golden_config_override(duthosts, rand_one_dut_hostname, setup_env):
     duthost = duthosts[rand_one_dut_hostname]
-    if duthost.is_multi_asic:
-        pytest.skip("Skip this test on multi-asic platforms, \
-                    since golden config format here is not compatible with multi-asics")
 
     safe_reload_ignored_dockers = []
     if duthost.dut_basic_facts()['ansible_facts']['dut_basic_facts'].get("is_smartswitch"):

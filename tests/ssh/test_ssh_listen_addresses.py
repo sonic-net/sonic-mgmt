@@ -108,6 +108,16 @@ def _sshd_bindings_match(duthost, expected_addrs, port="22"):
     return _sshd_bound_addrs(duthost, port) == set(expected_addrs)
 
 
+def _get_host_namespace_addresses(duthost):
+    """ Return the set of IP addresses assigned in the host namespace. """
+    addresses = set()
+    for line in duthost.shell("ip -o addr show")['stdout_lines']:
+        fields = line.split()
+        if len(fields) > 3 and fields[2] in ('inet', 'inet6'):
+            addresses.add(str(ipaddress.ip_address(fields[3].split('/')[0])))
+    return addresses
+
+
 def _pick_assigned_addresses(duthost):
     """ Identify assigned management/loopback addresses to keep working, and
         an assigned VLAN interface (gateway) address to intentionally omit. """
@@ -126,6 +136,12 @@ def _pick_assigned_addresses(duthost):
             # Skip the all-zeros loopback key entries (interface-only rows)
             if str(addr) not in keep_addresses:
                 keep_addresses.append(str(addr))
+
+    if duthost.is_multi_asic:
+        # sshd/hostcfgd run in the host namespace, while Loopback addresses live in the ASIC namespaces;
+        # hostcfgd rejects listen_addresses that are not assigned in the host namespace.
+        host_addresses = _get_host_namespace_addresses(duthost)
+        keep_addresses = [addr for addr in keep_addresses if addr in host_addresses]
 
     omit_address = None
     for vlan_name, vlan_ips in config_facts.get('VLAN_INTERFACE', {}).items():
