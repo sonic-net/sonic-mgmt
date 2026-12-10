@@ -151,7 +151,7 @@ def _run_one_iteration(
     config = create_traffic_items(config, snappi_extra_params)
 
     pcap_file = f"ecn_accuracy_iter{iteration}"
-    pcap_ports = ["Port_2"]
+    pcap_ports = [f"Port_{rx_ports[0]['port_id']}"]
     config_capture_pkt(
         testbed_config=config,
         port_names=pcap_ports,
@@ -279,7 +279,7 @@ def test_ecn_accuracy_scheduler(
             for iteration in range(1, ITERATIONS + 1):
                 logger.info("--- Iteration %d / %d ---", iteration, ITERATIONS)
 
-                ip_pkts = _run_one_iteration(
+                captured_pkts = _run_one_iteration(
                     snappi_api=snappi_api,
                     egress_duthost=egress_duthost,
                     egress_port=egress_port,
@@ -295,9 +295,14 @@ def test_ecn_accuracy_scheduler(
                     snappi_extra_params=snappi_extra_params,
                     create_snappi_config_fn=create_snappi_config,
                     iteration=iteration,
-                )[10:]  # Observed first 10 packets getting leaked with scheduler blocking, so ignoring them
+                )
+                # Observed first 10 packets getting leaked with scheduler blocking, so ignoring them
+                ip_pkts = captured_pkts[10:]
                 logger.info("Iteration %d: received %d packets : Total packets sent: %d",
                             iteration, len(ip_pkts), total_pkts)
+                pytest_assert(len(ip_pkts) == total_pkts,
+                              "Iteration {}: captured {} packets, expected {}".format(
+                                  iteration, len(ip_pkts), total_pkts))
                 for i, pkt in enumerate(ip_pkts):
                     recv_counts[i] += 1
                     if is_ecn_marked(pkt):

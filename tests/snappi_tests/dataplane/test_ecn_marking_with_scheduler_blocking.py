@@ -135,7 +135,7 @@ def test_ecn_marking_lossless_queue(
         config = create_traffic_items(config, snappi_extra_params)
 
         pcap_file = "ECN_lossless_queue"
-        pcap_ports = ["Port_2"]
+        pcap_ports = [f"Port_{rx_ports[0]['port_id']}"]
         config_capture_pkt(
             testbed_config=config,
             port_names=pcap_ports,
