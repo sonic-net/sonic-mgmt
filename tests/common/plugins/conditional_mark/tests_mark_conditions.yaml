@@ -472,18 +472,6 @@ bgp/test_bgp_gr_helper.py::test_bgp_gr_helper_routes_perserved:
       - "'t0-isolated-d256u256s2' in topo_name and platform in ['x86_64-nvidia_sn5640-r0']"
       - "https://github.com/sonic-net/sonic-mgmt/issues/27135 and topo_name in ['t1-d96u4']"
 
-bgp/test_bgp_link_local.py::test_bgp_link_local[ethernet]:
-  skip:
-    reason: "bgpcfgd lacks unnumbered BGP support via CONFIG_DB (sonic-buildimage#26960)"
-    conditions:
-      - https://github.com/sonic-net/sonic-buildimage/issues/26960
-
-bgp/test_bgp_link_local.py::test_bgp_link_local[portchannel]:
-  skip:
-    reason: "bgpcfgd lacks unnumbered BGP support via CONFIG_DB (sonic-buildimage#26960)"
-    conditions:
-      - https://github.com/sonic-net/sonic-buildimage/issues/26960
-
 bgp/test_bgp_max_route.py::test_bgp_max_prefix_behavior:
   xfail:
     reason: "Test failed on multi-asic PR tests"
@@ -3002,6 +2990,15 @@ gnmi/test_pygnmi_client.py::test_pygnmi_subscribe_sample_queue_counters:
     reason: "Queue flex counters are intentionally disabled on management devices (sonic-buildimage#16937)"
     conditions:
       - "type in ['BmcMgmtToRRouter', 'MgmtToRRouter', 'MgmtTsToR']"
+
+###############################################
+#####       golden_config_infra           #####
+###############################################
+golden_config_infra/test_config_reload_with_rendered_golden_config.py::test_rendered_golden_config_override:
+  xfail:
+    reason: "Ports not operationally up after golden config override on t0-f2-d40u8 / t0-f2-d40u8-po2vlan"
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/23198 and topo_name in ['t0-f2-d40u8', 't0-f2-d40u8-32', 't0-f2-d40u8-po2vlan']"
 
 #######################################
 #####           ha              #####

@@ -56,10 +56,10 @@ class QosBase:
         "t0-120", "t0-80", "t0-backend", "t0-56-o8v48", "t0-8-lag", "t0-standalone-32", "t0-standalone-64",
         "t0-standalone-128", "t0-standalone-256", "t0-28", "t0-isolated-d16u16s1", "t0-isolated-d16u16s2",
         "t0-isolated-d96u32s2",  "t0-isolated-d32u32s2", "t0-isolated-d32u32s2-mix",
-        "t0-88-o8c80", "t0-f2-d40u8", "t0-f2-d40u8-po2vlan"
+        "t0-88-o8c80", "t0-f2-d40u8", "t0-f2-d40u8-32", "t0-f2-d40u8-po2vlan"
     ]
     SUPPORTED_T1_TOPOS = ["t1", "t1-lag", "t1-64-lag", "t1-56-lag", "t1-backend", "t1-28-lag", "t1-32-lag", "t1-48-lag",
-                          "t1-f2-d10u8", "t1-isolated-d32u1s2",
+                          "t1-f2-d10u8", "t1-f2-d10u8-32", "t1-isolated-d32u1s2",
                           "t1-isolated-d28u1", "t1-isolated-v6-d28u1", "t1-isolated-d56u2", "t1-isolated-v6-d56u2",
                           "t1-isolated-d56u1-lag", "t1-isolated-v6-d56u1-lag", "t1-isolated-d128", "t1-isolated-d32",
                           "t1-isolated-d448u15-lag", "t1-isolated-v6-d448u15-lag", 't1-d96u4']
@@ -3458,7 +3458,7 @@ class QosSaiBase(QosBase):
     @pytest.fixture(scope="function", autouse=False)
     def permit_only_test_traffic_on_fanout(
             self, get_src_dst_asic_and_duts, tbinfo,
-            nbrhosts, dutConfig, dutQosConfig, fanouthosts,
+            nbrhosts, dutConfig, dutQosConfig,
             conn_graph_facts, request):
         """
         Block non-test L2 traffic from reaching DUT ingress ports during QoS
@@ -3522,6 +3522,7 @@ class QosSaiBase(QosBase):
             yield
             return
 
+        fanouthosts = request.getfixturevalue("fanouthosts")
         src_interfaces = [dutConfig['dutInterfaces'][idx]
                           for idx in sorted(protected_port_ids)
                           if idx in dutConfig.get('dutInterfaces', {})]
@@ -4211,19 +4212,34 @@ def clear_pg_watermark(interface):
         if get_src_dst_asic_and_duts['all_duts'][0].facts["asic_type"] == 'cisco-8000':
             yield
             return
+        counterpoll_configs = []
         for duthost in get_src_dst_asic_and_duts['all_duts']:
             for dut_asic in duthost.asics:
-                try:
-                    ConterpollHelper.enable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
-                except Exception as e:  # VS/KVM counterpoll may not support -n namespace
-                    logging.error(f"Failed to enable counterpoll for {dut_asic.hostname} with error: {e}")
-            duthost.command("sudo config save -y")
+                for group in ('WRED_ECN_QUEUE', 'WRED_ECN_PORT'):
+                    key = 'FLEX_COUNTER_TABLE|{}'.format(group)
+                    fields = dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'hgetall', key])
+                    counterpoll_configs.append((dut_asic, key, fields))
 
-        yield
-        for duthost in get_src_dst_asic_and_duts['all_duts']:
-            for dut_asic in duthost.asics:
-                try:
-                    ConterpollHelper.disable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
-                except Exception as e:  # VS/KVM counterpoll may not support -n namespace
-                    logging.error(f"Failed to disable counterpoll for {dut_asic.hostname} with error: {e}")
-            duthost.command("sudo config save -y")
+        try:
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                for dut_asic in duthost.asics:
+                    try:
+                        ConterpollHelper.enable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
+                    except Exception as e:  # VS/KVM counterpoll may not support -n namespace
+                        logging.error(f"Failed to enable counterpoll for {dut_asic.hostname} with error: {e}")
+                duthost.command("sudo config save -y")
+
+            yield
+        finally:
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                for dut_asic in duthost.asics:
+                    try:
+                        ConterpollHelper.disable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
+                    except Exception as e:  # VS/KVM counterpoll may not support -n namespace
+                        logging.error(f"Failed to disable counterpoll for {dut_asic.hostname} with error: {e}")
+            for dut_asic, key, fields in counterpoll_configs:
+                dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'del', key])
+                if fields:
+                    dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'hset', key] + fields)
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                duthost.command("sudo config save -y")
