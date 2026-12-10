@@ -18,25 +18,36 @@ logger = logging.getLogger(__name__)
 
 _BFD_FIREWALL_RULE = "! -i eth0 -p udp -m multiport --dports 3784,4784 -j ACCEPT"
 _BFD_FAULT_ACL_PREFIX = "SONIC_MGMT_BFD_"
+_SUPPORTED_NEIGHBOR_BACKENDS = (
+    (EosHost, "eos"),
+    (CsonicHost, "csonic"),
+    (SonicHost, "sonic"),
+)
 
 
 def is_standard_t0(tbinfo):
     return tbinfo["topo"]["name"] == "t0"
 
 
+def is_supported_neighbor_host(host):
+    return any(
+        isinstance(host, host_type)
+        for host_type, _ in _SUPPORTED_NEIGHBOR_BACKENDS
+    )
+
+
 def neighbor_backend(nbrhosts):
     """Return the one backend implemented by the resolved neighbor host objects."""
     assert nbrhosts, "OSPF requires at least one neighbor"
-    backend_types = (
-        (EosHost, "eos"),
-        (CsonicHost, "csonic"),
-        (SonicHost, "sonic"),
-    )
     backends = set()
     for info in nbrhosts.values():
         host = info["host"]
         backend = next(
-            (name for host_type, name in backend_types if isinstance(host, host_type)),
+            (
+                name
+                for host_type, name in _SUPPORTED_NEIGHBOR_BACKENDS
+                if isinstance(host, host_type)
+            ),
             None,
         )
         assert backend is not None, "Unsupported OSPF neighbor host class: {}".format(
@@ -126,6 +137,46 @@ def _routed_interface(nbr_info, dut_ip):
             if name.startswith(prefix):
                 return name
     raise AssertionError("No routed interface contains DUT peer {}".format(dut_ip))
+
+
+def _dut_ipv4_for_neighbor(nbr_info, neighbor_ip):
+    """Select the DUT-side BGP peer in the selected neighbor link's subnet."""
+    neighbor_address = ipaddress.ip_address(str(neighbor_ip).split("/", 1)[0])
+    link_networks = []
+    for name, facts in nbr_info["conf"]["interfaces"].items():
+        if name.startswith("Loopback"):
+            continue
+        address = _interface_ipv4(facts)
+        if not address:
+            continue
+        interface = ipaddress.ip_interface(address)
+        if neighbor_address in interface.network:
+            link_networks.append(interface.network)
+
+    assert link_networks, "No neighbor interface contains selected peer {}".format(
+        neighbor_ip
+    )
+
+    peer_values = []
+    for values in nbr_info["conf"]["bgp"]["peers"].values():
+        if isinstance(values, (list, tuple, set)):
+            peer_values.extend(values)
+        else:
+            peer_values.append(values)
+
+    candidates = set()
+    for value in peer_values:
+        try:
+            address = ipaddress.ip_address(str(value).split("/", 1)[0])
+        except ValueError:
+            continue
+        if address.version == 4 and any(address in network for network in link_networks):
+            candidates.add(str(address))
+
+    assert len(candidates) == 1, (
+        "Expected one DUT IPv4 peer in the selected neighbor subnet for {}, found {}"
+    ).format(neighbor_ip, sorted(candidates))
+    return next(iter(candidates))
 
 
 def _linux_interface_for_peer(duthost, peer_ip):
@@ -254,7 +305,7 @@ def neighbor_ospf_setup(duthost, nbrhosts, peers, tbinfo, enable_bfd=False):
         for name in sorted(peers):
             nbr_info = nbrhosts[name]
             host = nbr_info["host"]
-            dut_ip = _ipv4(list(nbr_info["conf"]["bgp"]["peers"].values())[0])
+            dut_ip = _dut_ipv4_for_neighbor(nbr_info, peers[name])
             loopback = nbr_info["conf"]["interfaces"]["Loopback0"]["ipv4"]
             assert dut_ip, "No IPv4 DUT peer address for {}".format(host.hostname)
             routed_interface = _routed_interface(nbr_info, dut_ip)

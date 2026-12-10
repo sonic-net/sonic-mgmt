@@ -45,6 +45,11 @@ EOF
 
 
 def _validate_selection(duthost, nbrhosts, tbinfo):
+    if nbrhosts and any(
+        not ospf_helpers.is_supported_neighbor_host(info["host"])
+        for info in nbrhosts.values()
+    ):
+        pytest.skip("Neighbor type must support OSPF configuration")
     backend = ospf_helpers.neighbor_backend(nbrhosts)
     if backend == "eos" and not ospf_helpers.is_qualified_eos_backend(
         duthost, nbrhosts, tbinfo
