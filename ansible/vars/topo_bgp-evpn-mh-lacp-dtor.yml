@@ -116,23 +116,6 @@ topology:
           prefix: 192.168.0.1/21
           prefix_v6: fc02:1000::1/64
           tag: 1000
-    tunnel_configs:
-      default_tunnel_config: tunnel_vxlan_evpn
-      tunnel_vxlan_evpn:
-        VxlanTunnel0:
-          type: Vxlan
-          attach_to: Loopback0
-          src_ip: Loopback0
-          evpn_nvo: nvo
-    lacp_configs:
-      # DUT side of each host LAG. The PTF side is ptf_emulated_lacp_hosts above.
-      default_lacp_config: server_lacp
-      server_lacp:
-        mode: active
-        rate: fast
-        min_links: 1
-        system_priority: 32768
-        portchannels: [PortChannel1, PortChannel2]
 
 configuration_properties:
   common:

@@ -60,6 +60,7 @@ UPSTREAM_NEIGHBOR_MAP = {
 UPSTREAM_ALL_NEIGHBOR_MAP = {
     "t0": ["t1", "pt0"],
     "t1": ["t2"],
+    "bgp-evpn-mh-lacp-dtor": ["t2"],
     "m1": ["ma", "mb"],
     "m0": ["m1"],
     "mx": ["m0"],

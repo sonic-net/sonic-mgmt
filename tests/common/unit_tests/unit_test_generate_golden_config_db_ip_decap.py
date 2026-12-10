@@ -255,3 +255,28 @@ def test_multi_asic_supervisor_without_port_config_does_not_fail():
     for asic in range(3):
         ns = "asic{}".format(asic)
         assert result[ns]["SYSTEM_DEFAULTS"]["ip_decap"]["status"] == "enabled"
+
+
+EVPN_MH_TABLES = {"VXLAN_TUNNEL": {"vtep": {}}, "VXLAN_EVPN_NVO": {"nvo": {}}, "EVPN_ETHERNET_SEGMENT": {"PortChannel1": {}}}
+
+
+def make_evpn_mh_module(generated_tables):
+    inst = make_module(metadata={"subtype": "L3EvpnMH"})
+    config = {"DEVICE_METADATA": {"localhost": {"subtype": "L3EvpnMH"}}}
+    config.update(generated_tables)
+    inst.get_config_from_minigraph = lambda: json.dumps(config)
+    inst.generate_default_init_config_db = lambda: "{}"
+    return inst
+
+
+def test_evpn_mh_golden_config_accepts_image_with_l3evpnmh_support():
+    inst = make_evpn_mh_module(EVPN_MH_TABLES)
+    assert inst.generate_evpn_mh_golden_config_db() == "{}"
+
+
+@pytest.mark.parametrize("missing", sorted(EVPN_MH_TABLES))
+def test_evpn_mh_golden_config_rejects_image_without_l3evpnmh_support(missing):
+    tables = {name: value for name, value in EVPN_MH_TABLES.items() if name != missing}
+    inst = make_evpn_mh_module(tables)
+    with pytest.raises(AssertionError, match=missing):
+        inst.generate_evpn_mh_golden_config_db()
