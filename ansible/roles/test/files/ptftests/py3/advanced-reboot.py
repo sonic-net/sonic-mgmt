@@ -2263,7 +2263,8 @@ class ReloadTest(BaseTest):
         """
         self.tcpdump_data_ifaces = [
             iface for iface in scapyall.get_if_list() if iface.startswith('eth')]
-        process_args = ['dumpcap', '-w', pcap_path, '-f', tcpdump_filter, '-Z', 'none', '-s', '1514', '-t']
+        process_args = ['dumpcap', '-w', pcap_path, '-f', tcpdump_filter,
+                        '-Z', 'none', '-s', '1514', '-B', '10', '-t']
         for iface in self.tcpdump_data_ifaces:
             process_args += ['-i', iface]
 
@@ -2423,6 +2424,8 @@ class ReloadTest(BaseTest):
                         flooded_pkts.append(sent_payload)
                     sent_packets[sent_payload] = float(packet.time)
                     sent_counter += 1
+            for packet in packets:
+                if packet[scapyall.Ether].dst == self.dut_mac or packet[scapyall.Ether].dst == self.vlan_mac:
                     continue
                 if packet[scapyall.Ether].src == self.dut_mac or packet[scapyall.Ether].src == self.vlan_mac:
                     # This is a received packet.
@@ -2431,22 +2434,21 @@ class ReloadTest(BaseTest):
                     #   and server->t1 rcvd pkt will have src MAC as dut_mac
                     received_time = float(packet.time)
                     received_payload = int(bytes(packet[scapyall.TCP].payload))
+                    if received_payload not in sent_packets:
+                        received_but_not_sent_packets.add(received_payload)
                     if (received_payload % 5) == 0:   # From vlan to T1.
                         received_vlan_to_t1 += 1
                     else:
                         received_t1_to_vlan += 1
                     received_counter += 1
+                else:
+                    continue
                 if not (received_payload and received_time):
                     # This is the first valid received packet.
                     prev_payload = received_payload
                     prev_time = received_time
                     continue
                 if received_payload - prev_payload > 1:
-                    if received_payload not in sent_packets:
-                        self.log("Ignoring received packet with payload {}, as it was not sent".format(
-                            received_payload))
-                        received_but_not_sent_packets.add(received_payload)
-                        continue
                     # Packets in a row are missing, a potential disruption.
                     self.log(
                         "received_payload: {} (at {}), prev_payload: {} (at {}), "
@@ -2463,14 +2465,16 @@ class ReloadTest(BaseTest):
                     missing_sent_and_received_pkt_count = 0
                     prev_pkt_pt = prev_payload + 1
                     prev_sent_packet_time = None
+                    last_lost_sent_packet_time = None
                     while prev_pkt_pt < received_payload:
                         if prev_pkt_pt in sent_packets:
-                            prev_sent_packet_time = sent_packets[prev_pkt_pt]
-                            break  # Found it
+                            if prev_sent_packet_time is None:
+                                prev_sent_packet_time = sent_packets[prev_pkt_pt]
+                            last_lost_sent_packet_time = sent_packets[prev_pkt_pt]
                         else:
                             if prev_pkt_pt not in received_but_not_sent_packets:
                                 missing_sent_and_received_pkt_count += 1
-                            prev_pkt_pt += 1
+                        prev_pkt_pt += 1
                     if missing_sent_and_received_pkt_count > 0:
                         missing_sent_and_received_packet_id_sequences_fmtd = \
                             str(prev_payload + 1) if missing_sent_and_received_pkt_count == 1\
@@ -2481,8 +2485,11 @@ class ReloadTest(BaseTest):
                         # Disruption occurred - some sent packets were not received
 
                         # How long disrupt lasted.
-                        this_sent_packet_time = sent_packets[received_payload]
-                        disrupt = this_sent_packet_time - prev_sent_packet_time
+                        if received_payload in sent_packets:
+                            this_sent_packet_time = sent_packets[received_payload]
+                            disrupt = this_sent_packet_time - prev_sent_packet_time
+                        else:
+                            disrupt = (last_lost_sent_packet_time - prev_sent_packet_time) + self.send_interval
 
                         # Add disrupt to the dict:
                         self.lost_packets[prev_payload] = (
@@ -2556,12 +2563,16 @@ class ReloadTest(BaseTest):
             self.fails["dut"].add("Data traffic loss not found but reboot test type is '%s' which "
                                   "must have data traffic loss" % self.reboot_type)
 
-        if self.sent_packet_count > sent_counter:
+        accounted_sent_packets = len(sent_packets) + len(received_but_not_sent_packets)
+        if self.sent_packet_count > accounted_sent_packets:
             self.dataplane_loss_checked_successfully = False
             self.fails["dut"].add("Not all sent packets counted by receiver process. "
                                   "Could be issue with sniffer performance")
+        elif self.sent_packet_count > len(sent_packets):
+            self.log("Sniffer missed {} TX packet(s) that were captured on RX after DUT forwarding".format(
+                self.sent_packet_count - len(sent_packets)))
 
-        total_validation_packets = received_t1_to_vlan + \
+        total_validation_packets = (received_t1_to_vlan - len(received_but_not_sent_packets)) + \
             received_vlan_to_t1 + missed_t1_to_vlan + missed_vlan_to_t1
         # In some cases DUT may flood original packet to all members of VLAN, we do check that we do not flood too much
         allowed_number_of_flooded_original_packets = 250
