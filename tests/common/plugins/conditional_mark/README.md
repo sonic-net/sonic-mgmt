@@ -190,23 +190,6 @@ A new pytest command line option is added for specifying location of the conditi
         help="Ignore the conditional mark plugin. No conditional mark will be added.")
 ```
 
-## Coverage reporting annotations
-
-`coverage_annotations.yaml` records reviewed, case-specific coverage dispositions
-for `t1-lag-vpp`. It is not a conditional-mark file and is deliberately outside
-the default `tests_mark_conditions*.yaml` glob. It does not change test execution,
-selection, skips, or allowlists.
-
-Each module lists exact base case names (including the class when applicable),
-a reason, a tracking link, and an existing conditional rule or fixture as
-evidence. Reporting reads annotations and evidence from the same pinned source
-revision. `not_applicable` and `unsupported` exclude only those reviewed cases
-from applicable coverage counts. `required` and `unresolved` remain coverage
-gaps when not selected. Unlisted cases remain in scope; a runtime skip alone is
-not an exclusion. Review annotations when changing the referenced restrictions
-or adding newly applicable cases. Keep raw source counts and exclusion reasons
-available for audit, and do not relabel an exclusion as a test pass.
-
 ## Possible extensions
 The plugin is open for extension in couple of areas:
 * Collect more facts. Then more variables can be used in condition string for evaluation.

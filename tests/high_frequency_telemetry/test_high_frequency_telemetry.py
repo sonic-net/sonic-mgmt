@@ -20,6 +20,8 @@ from tests.high_frequency_telemetry.utilities import (
 logger = logging.getLogger(__name__)
 
 pytestmark = [
+    # Existing platform restriction: sonic-net/sonic-buildimage#25787.
+    pytest.mark.asic("mellanox", "broadcom"),
     pytest.mark.topology("any"),
 ]
 
