@@ -161,7 +161,7 @@ def test_console_stress_input(duthost_console):
     elif is_telnet_console(duthost_console):
         with console_write_timeout(duthost_console, stress_timeout):
             duthost_console.send_command(f"rm -f {INPUT_FILE}", expect_string=PROMPT_PATTERN,
-                                          cmd_verify=False)
+                                        cmd_verify=False)
 
             for offset in range(0, len(large_string), INPUT_CHUNK_SIZE):
                 chunk = large_string[offset:offset + INPUT_CHUNK_SIZE]
