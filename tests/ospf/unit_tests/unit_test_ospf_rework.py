@@ -100,6 +100,10 @@ class CsonicHostStub:
     pass
 
 
+class CiscoHostStub:
+    pass
+
+
 def _load_helpers():
     tests_package = ModuleType("tests")
     common_package = ModuleType("tests.common")
@@ -326,6 +330,37 @@ def test_mixed_actual_neighbor_backends_are_rejected():
         helpers.neighbor_backend(neighbors)
 
 
+def test_unsupported_neighbor_host_skips_before_strict_backend_validation():
+    helpers = _load_helpers()
+    validate_selection = _extract_function(
+        _CONFTEST_PATH,
+        "_validate_selection",
+        {"ospf_helpers": helpers, "pytest": pytest},
+    )
+    neighbors = {"cisco": {"host": CiscoHostStub()}}
+    dut = SimpleNamespace(facts={"asic_type": "broadcom"})
+
+    with pytest.raises(pytest.skip.Exception, match="must support OSPF"):
+        validate_selection(dut, neighbors, {"topo": {"name": "t0"}})
+
+
+def test_selection_still_rejects_mixed_supported_neighbor_backends():
+    helpers = _load_helpers()
+    validate_selection = _extract_function(
+        _CONFTEST_PATH,
+        "_validate_selection",
+        {"ospf_helpers": helpers, "pytest": pytest},
+    )
+    neighbors = {
+        "eos": {"host": EosHostStub()},
+        "csonic": {"host": CsonicHostStub()},
+    }
+    dut = SimpleNamespace(facts={"asic_type": "vpp"})
+
+    with pytest.raises(AssertionError, match="Mixed OSPF neighbor backends"):
+        validate_selection(dut, neighbors, {"topo": {"name": "t0"}})
+
+
 class FakeNeighbor(SonicHostStub):
     hostname = "neighbor"
 
@@ -372,6 +407,46 @@ def _neighbor_info(host):
             },
         },
     }
+
+
+def test_dualtor_setup_selects_peer_in_selected_dut_neighbor_subnet():
+    helpers = _load_helpers()
+    neighbor = FakeNeighbor()
+    neighbor_info = {
+        "host": neighbor,
+        "conf": {
+            "bgp": {
+                "peers": {
+                    "65100": (
+                        "10.0.0.56",
+                        "fc00::71",
+                        "10.0.1.56",
+                        "fc00::1:71",
+                    )
+                }
+            },
+            "interfaces": {
+                "Port-Channel1": {"ipv4": "10.0.0.57/31"},
+                "Port-Channel2": {"ipv4": "10.0.1.57/31"},
+                "Loopback0": {"ipv4": "100.1.0.29/32"},
+            },
+        },
+    }
+    dut = SimpleNamespace(facts={"asic_type": "broadcom"})
+
+    with helpers.neighbor_ospf_setup(
+        dut,
+        {"neighbor": neighbor_info},
+        {"neighbor": "10.0.1.57"},
+        {"topo": {"name": "dualtor"}},
+    ) as configured:
+        assert configured[0]["dut_ip"] == "10.0.1.56"
+        assert configured[0]["routed_interface"] == "Port-Channel2"
+        assert configured[0]["interfaces"][0] == {
+            "name": "Port-Channel2",
+            "network": "10.0.1.56/31",
+            "mtu_ignore": False,
+        }
 
 
 @pytest.mark.parametrize("configure_result,raises", [
@@ -564,6 +639,34 @@ def test_ceos_interface_status_uses_link_status_json(link_status, expected):
     })
 
     assert helpers._ceos_interface_connected(host, "Ethernet1") is expected
+
+
+def test_legacy_frr_neighbor_parsers_read_interface_column_not_retransmission():
+    output = """\
+Neighbor ID     Pri State           Dead Time Address         Interface                        RXmtL RqstL DBsmL
+1.1.1.1           1 Full/DR           33.447s 10.0.0.1       PortChannel1:10.0.0.0             0     0     0
+2.2.2.2           1 Full/Backup       31.112s 10.0.0.3       Ethernet8:10.0.0.2                0     0     0
+"""
+
+    class Asic:
+        @staticmethod
+        def get_vtysh_cmd_for_namespace(command):
+            return command
+
+        @staticmethod
+        def shell(command):
+            return {"stdout": output}
+
+    get_neighbor_ip = _extract_function(_TEST_BFD_PATH, "get_ospf_neighbor_ip")
+    get_interfaces = _extract_function(_TEST_BFD_PATH, "get_ospf_dut_interfaces")
+
+    assert get_neighbor_ip(Asic(), "PortChannel1") == "1.1.1.1"
+    assert get_interfaces(Asic()) == {
+        "1.1.1.1": {
+            "interface": "PortChannel1",
+            "ip": "10.0.0.0",
+        }
+    }
 
 
 def test_non_bfd_test_waits_before_snapshots_even_with_existing_rows():

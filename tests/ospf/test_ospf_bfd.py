@@ -159,7 +159,7 @@ def get_ospf_neighbor_ip(asic, interface_name):
 
     for line in ospf_neighbor_output.split('\n'):
         columns = line.split()
-        if len(columns) >= 7 and columns[6].split(':', 1)[0] == interface_name:
+        if len(columns) >= 6 and columns[5].split(':', 1)[0] == interface_name:
             return columns[0]
     return None
 
@@ -171,8 +171,8 @@ def get_ospf_dut_interfaces(asic):
 
     for line in ospf_neighbor_output.split('\n'):
         columns = line.split()
-        if len(columns) >= 7 and 'PortChannel' in columns[6]:
-            interface_info = columns[6].split(':', 1)
+        if len(columns) >= 6 and 'PortChannel' in columns[5]:
+            interface_info = columns[5].split(':', 1)
             dut_int_info[columns[0]] = {
                 'interface': interface_info[0],
                 'ip': interface_info[1] if len(interface_info) == 2 else '',
