@@ -214,8 +214,7 @@ def test_pfcwd_drop_90_10(snappi_api,                  # noqa: F811
                                           egress_count=port_map[0])
         verify_pfcwd_storm_increment(bef_pfcwd_stats, aft_pfcwd_stats)
 
-        for dut in duthosts:
-            check_fabric_counters(dut)
+        check_fabric_counters(fabric_counter_context)
     finally:
         cleanup_config(dut_list, snappi_ports)
 
@@ -318,8 +317,7 @@ def test_pfcwd_drop_uni(snappi_api,                  # noqa: F811
                                           egress_count=port_map[0])
         verify_pfcwd_storm_increment(bef_pfcwd_stats, aft_pfcwd_stats)
 
-        for dut in duthosts:
-            check_fabric_counters(dut)
+        check_fabric_counters(fabric_counter_context)
     finally:
         cleanup_config(dut_list, snappi_ports)
 
@@ -425,8 +423,7 @@ def test_pfcwd_frwd_90_10(snappi_api,                  # noqa: F811
                                           egress_count=port_map[0])
         verify_pfcwd_storm_increment(bef_pfcwd_stats, aft_pfcwd_stats)
 
-        for dut in duthosts:
-            check_fabric_counters(dut)
+        check_fabric_counters(fabric_counter_context)
     finally:
         cleanup_config(dut_list, snappi_ports)
 
@@ -534,8 +531,7 @@ def test_pfcwd_drop_over_subs_40_09(snappi_api,                  # noqa: F811
                                           egress_count=port_map[0])
         verify_pfcwd_storm_increment(bef_pfcwd_stats, aft_pfcwd_stats)
 
-        for dut in duthosts:
-            check_fabric_counters(dut)
+        check_fabric_counters(fabric_counter_context)
     finally:
         cleanup_config(dut_list, snappi_ports)
 
@@ -644,8 +640,7 @@ def test_pfcwd_frwd_over_subs_40_09(snappi_api,                  # noqa: F811
         aft_pfcwd_stats = log_pfcwd_stats(test_prio_list, snappi_ports, dut_list, when='end',
                                           egress_count=port_map[0])
         verify_pfcwd_storm_increment(bef_pfcwd_stats, aft_pfcwd_stats)
-        for dut in duthosts:
-            check_fabric_counters(dut)
+        check_fabric_counters(fabric_counter_context)
     finally:
         cleanup_config(dut_list, snappi_ports)
 
@@ -755,7 +750,6 @@ def test_pfcwd_disable_pause_cngtn(snappi_api,                  # noqa: F811
                        test_def=test_def,
                        snappi_extra_params=snappi_extra_params)
 
-        for dut in duthosts:
-            check_fabric_counters(dut)
+        check_fabric_counters(fabric_counter_context)
     finally:
         cleanup_config(dut_list, snappi_ports)
