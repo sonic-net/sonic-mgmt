@@ -108,10 +108,6 @@ platform_tests/api/test_chassis.py::TestChassisApi::test_get_watchdog:
       - "'Force10-S6000' in hwsku"
       - "asic_type in ['vs']"
       - "is_multi_asic==True and release in ['201911']"
-  xfail:
-    reason: "Watchdog API issue on BMC"
-    conditions:
-      - "'bmc' in topo_type and https://github.com/sonic-net/sonic-buildimage/issues/28185"
 
 platform_tests/api/test_chassis.py::TestChassisApi::test_status_led:
   skip:
@@ -1089,12 +1085,6 @@ platform_tests/daemon:
     conditions:
       - "asic_type in ['vs']"
 
-platform_tests/daemon/test_bmc_watchdog.py::TestBmcWatchdog::test_watchdog_bmc_integration:
-  xfail:
-    reason: "BMC watchdog not supported yet: watchdog-keepalive.sh persistent log sink is missing"
-    conditions:
-      - "'bmc' in topo_type and https://github.com/sonic-net/sonic-buildimage/issues/28185"
-
 platform_tests/daemon/test_chassisd.py:
   skip:
     reason: "chassisd platform daemon introduced in 202106 / Temporarily skip in PR testing"
@@ -1526,11 +1516,6 @@ platform_tests/test_reboot.py::test_fast_reboot:
       - "hwsku in ['Mellanox-SN4700-O32', 'Mellanox-SN4600C-C64', 'Nokia-M0-7215', 'Nokia-7215']"
       - "'f2' in topo_name"
       - "'x86_64-nexthop_' in platform and not platform.startswith('x86_64-nexthop_4010')"
-  xfail:
-    reason: "case failed and waiting for fix"
-    conditions:
-      - "hwsku in ['Celestica-DX010-C32']"
-      - https://github.com/sonic-net/sonic-mgmt/issues/6767
 
 platform_tests/test_reboot.py::test_soft_reboot:
   skip:
@@ -1548,11 +1533,6 @@ platform_tests/test_reboot.py::test_warm_reboot:
       - "hwsku in ['Arista-7050CX3-32S-C28S4']"
       - "'f2' in topo_name"
       - "'x86_64-nexthop_' in platform and not platform.startswith('x86_64-nexthop_4010')"
-  xfail:
-    reason: "case failed and waiting for fix"
-    conditions:
-      - "hwsku in ['Celestica-DX010-C32']"
-      - https://github.com/sonic-net/sonic-mgmt/issues/6767
 
 platform_tests/test_reboot.py::test_watchdog_reboot:
   skip:

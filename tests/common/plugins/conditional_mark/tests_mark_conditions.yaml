@@ -182,13 +182,6 @@ arp/test_arp_dualtor.py::test_arp_update_for_failed_standby_neighbor[IPv6]:
     conditions:
       - "asic_type == 'vpp' and https://github.com/sonic-net/sonic-mgmt/issues/29501"
 
-arp/test_arp_dualtor.py::test_ipv6_na_after_failed_neighbor_moves_to_incomplete:
-  xfail:
-    reason: "Deleting a resolved IPv6 VLAN neighbor can leave a stale NEIGH_FAILED_TABLE entry, which fails the
-             failed-neighbor check in setup or teardown. See https://github.com/sonic-net/sonic-swss/issues/5074"
-    conditions:
-      - "https://github.com/sonic-net/sonic-swss/issues/5074"
-
 arp/test_arp_dualtor.py::test_standby_unsolicited_neigh_learning[IPv4-active-standby]:
   skip:
     reason: "This testcase has low passing rate in KVM PR test, skip with issue to unblock PR test."
@@ -1380,12 +1373,6 @@ dns/static_dns/test_static_dns.py::TestStaticMgmtPortIP::test_dynamic_dns_not_wo
     conditions:
       - "'bmc' in topo_type and https://github.com/sonic-net/sonic-mgmt/issues/27308"
 
-dns/static_dns/test_static_dns.py::test_static_dns_basic:
-  skip:
-    reason: "Found regression issue on multi-asic platform, need to skip for multi-asic platform until the issue is fixed."
-    conditions:
-      - "(is_multi_asic==True) and (asic_type in ['vs']) and https://github.com/sonic-net/sonic-mgmt/issues/23880"
-
 #######################################
 #####         drop_packets        #####
 #######################################
@@ -1896,7 +1883,7 @@ everflow/test_everflow_per_interface.py::test_everflow_packet_format\[(ipv6-ersp
     reason: "Skip everflow packet integrity IPv6 test on unsupported platforms"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco', 'cisco-8000', 'marvell', 'mellanox', 'marvell-prestera'] or (asic_subtype in ['broadcom-dnx'] and https://github.com/sonic-net/sonic-swss/issues/2204)"
+      - "asic_type in ['cisco', 'cisco-8000', 'marvell', 'mellanox', 'marvell-prestera']"
       - "'dualtor' in topo_name"
       - "platform in ['x86_64-8800_lc_48h_o-r0', 'x86_64-8800_lc_48h-r0']"
       - "(is_multi_asic==True) and https://github.com/sonic-net/sonic-buildimage/issues/11776"
@@ -1948,7 +1935,7 @@ everflow/test_everflow_per_interface.py::test_everflow_per_interface\[(ipv6-ersp
     reason: "Skip everflow per interface IPv6 test on unsupported platforms"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco', 'cisco-8000', 'marvell', 'mellanox', 'marvell-prestera'] or (asic_subtype in ['broadcom-dnx'] and https://github.com/sonic-net/sonic-swss/issues/2204)"
+      - "asic_type in ['cisco', 'cisco-8000', 'marvell', 'mellanox', 'marvell-prestera']"
       - "'dualtor' in topo_name"
       - "platform in ['x86_64-8800_lc_48h_o-r0', 'x86_64-8800_lc_48h-r0']"
       - "(is_multi_asic==True) and https://github.com/sonic-net/sonic-buildimage/issues/11776"
@@ -3015,15 +3002,6 @@ gnmi/test_pygnmi_client.py::test_pygnmi_subscribe_sample_queue_counters:
     reason: "Queue flex counters are intentionally disabled on management devices (sonic-buildimage#16937)"
     conditions:
       - "type in ['BmcMgmtToRRouter', 'MgmtToRRouter', 'MgmtTsToR']"
-
-###############################################
-#####       golden_config_infra           #####
-###############################################
-golden_config_infra/test_config_reload_with_rendered_golden_config.py::test_rendered_golden_config_override:
-  xfail:
-    reason: "Ports not operationally up after golden config override on t0-f2-d40u8 / t0-f2-d40u8-po2vlan"
-    conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/23198 and topo_name in ['t0-f2-d40u8', 't0-f2-d40u8-po2vlan']"
 
 #######################################
 #####           ha              #####
@@ -4316,12 +4294,6 @@ platform_tests/api/test_sfp.py::TestSfpApi::test_reset:
     conditions:
       - "platform in ['x86_64-micas_m2-w6940-128x1-fr4-r0']"
 
-platform_tests/counterpoll/test_counterpoll_watermark.py:
-  xfail:
-    reason: "Testcase fails sporadically due to github issue: https://github.com/sonic-net/sonic-mgmt/issues/24900"
-    conditions:
-    - "https://github.com/sonic-net/sonic-mgmt/issues/24900 and 'ptf' in topo_name and 'sn5640' in platform"
-
 platform_tests/test_intf_fec.py::test_verify_fec_stats_counters:
   skip:
     reason: "Broadcom TH does not support FEC_SYMBOL_ERR at 50G"
@@ -4354,13 +4326,13 @@ platform_tests/test_reboot.py::test_watchdog_reboot:
 
 platform_tests/test_reload_config.py::test_reload_configuration:
   xfail:
-    reason: "Test case has issue on the t0-isolated-d256u256s2 topo or smartswitch platform"
+    reason: "Test case has issue on the t0-isolated-d256u256s2 topo"
     conditions:
       - "'t0-isolated-d256u256s2' in topo_name and platform in ['x86_64-nvidia_sn5640-r0']"
 
 platform_tests/test_reload_config.py::test_reload_configuration_checks:
   xfail:
-    reason: "Test case has issue on the t0-isolated-d256u256s2 topo or smartswitch platform"
+    reason: "Test case has issue on the t0-isolated-d256u256s2 topo"
     conditions:
       - "'t0-isolated-d256u256s2' in topo_name and platform in ['x86_64-nvidia_sn5640-r0']"
 
@@ -4528,24 +4500,6 @@ qos/test_qos_probe.py:
     reason: "Buffer threshold probing tests need platform-specific validation. Tracked by per-ASIC GitHub issues."
     conditions_logical_operator: or
     conditions:
-      # Virtual Switch support
-      - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-mgmt/issues/22599"
-      # Cisco-8000 GB series (8102/8101 GB SKUs)
-      - "hwsku in ['Cisco-8102-C64', 'Cisco-8101-O8C48', 'Cisco-8102-28FH-DPU-O'] and https://github.com/sonic-net/sonic-mgmt/issues/22601"
-      # Cisco-8000 GR/GR2 series (8101 GR/GR2 SKUs)
-      - "hwsku in ['Cisco-8101-O32', 'Cisco-8101-O8V48'] and https://github.com/sonic-net/sonic-mgmt/issues/22602"
-      # Broadcom TD3 (Trident 3)
-      - "hwsku in ['Arista-7050CX3-32C-C32', 'Arista-7050CX3-32S-C32'] and https://github.com/sonic-net/sonic-mgmt/issues/22603"
-      # Broadcom TH (Tomahawk)
-      - "hwsku in ['Arista-7060CX-32S-C32', 'Arista-7060CX-32S-Q32'] and https://github.com/sonic-net/sonic-mgmt/issues/22604"
-      # Broadcom TH2 (Tomahawk 2)
-      - "hwsku in ['Arista-7260CX3-C64', 'Arista-7260CX3-D108C8', 'Arista-7260CX3-D108C10'] and https://github.com/sonic-net/sonic-mgmt/issues/22605"
-      # Broadcom TH5 (Tomahawk 5)
-      - "hwsku in ['Arista-7060X6-16PE-384C-B-O128S2', 'Arista-7060X6-64PE-B-O128'] and https://github.com/sonic-net/sonic-mgmt/issues/22606"
-      # Mellanox SPC1 (Spectrum 1)
-      - "hwsku in ['Mellanox-SN2700'] and https://github.com/sonic-net/sonic-mgmt/issues/22607"
-      # Mellanox SPC3 (Spectrum 3)
-      - "hwsku in ['Mellanox-SN4600C-C64'] and https://github.com/sonic-net/sonic-mgmt/issues/22608"
       # Broadcom-DNX - Test provides duplicate coverage to test_qos_sai.py so disabling on DNX to avoid longer runtimes
       # If we do want to run this on DNX SKUs we'll need https://github.com/sonic-net/sonic-mgmt/issues/27076 fixed
       - "asic_subtype in ['broadcom-dnx']"
@@ -5901,6 +5855,19 @@ voq/test_fabric_reach.py:
       - "(asic_subtype not in ['broadcom-dnx'])"
       - "not any(i in platform for i in ['arista_7800', 'x86_64-nokia_ixr7250e'])"
       - "(asic_type in ['cisco', 'cisco-8000'])"
+
+voq/test_voq_counter.py::TestVoqCounter::test_voq_queue_counter[multi_dut_shortlink_to_longlink]:
+  skip:
+    reason: "Testcase ignored due to sonic-mgmt issue: https://github.com/sonic-net/sonic-buildimage/issues/21098"
+    conditions:
+      - "(switch_type=='voq')"
+      - "('t2' in topo_name or topo_type in ['lrh', 'urh'])"
+
+voq/test_voq_counter.py::test_voq_drop_counter:
+  skip:
+    reason: "Testcase ignored due to sonic-mgmt issue: https://github.com/sonic-net/sonic-mgmt/issues/16140"
+    conditions:
+      - "('t2' in topo_name or topo_type in ['lrh', 'urh'])"
 
 voq/test_voq_counter.py::test_voq_queue_counter:
   skip:
