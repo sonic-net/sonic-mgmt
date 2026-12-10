@@ -8,6 +8,7 @@ import traceback
 from tests.common.config_reload import config_reload
 from tests.common.utilities import wait_until
 from ipaddress import IPv4Address
+from pathlib import Path
 from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.ptf_runner import ptf_runner
 from tests.common.vxlan_ecmp_utils import Ecmp_Utils
@@ -19,12 +20,16 @@ ecmp_utils = Ecmp_Utils()
 PTF_VTEP = "100.0.1.10"
 TUNNEL_NAME = "tunnel_v4"
 VNI_BUCKET_SIZE = 1000
+VPP_ROUTE_PROGRAMMING_TIMEOUT = 15 * 60
+VPP_MAC_VNI_PROGRAMMING_TIMEOUT = 40 * 60
+VPP_RELOAD_TRAFFIC_READY_TIMEOUT = 60
 
 pytestmark = [
     pytest.mark.topology('t0'),
     pytest.mark.disable_loganalyzer,
     pytest.mark.device_type('physical'),
-    pytest.mark.asic('cisco-8000')
+    pytest.mark.device_type('vs'),
+    pytest.mark.asic('cisco-8000', 'vpp')
 ]
 
 
@@ -89,6 +94,47 @@ def all_vnet_routes_in_state_db(duthost, num_vnets, routes_per_vnet):
     except Exception as e:
         logger.warning(f"Error checking STATE_DB route readiness: {e}")
         return False
+
+
+def wait_for_mac_vni_routes(duthost, setup, probe_dir, route_updates, phase):
+    if probe_dir is None:
+        ready = wait_until(
+            180, 15, 0, all_vnet_routes_in_state_db, duthost, setup["num_vnets"], setup["routes_per_vnet"]
+        )
+        if not ready:
+            pytest.fail(f"Routes failed to update in STATE_DB after {phase}")
+        total_routes = setup["num_vnets"] * setup["routes_per_vnet"]
+        time.sleep(max(30, min(180, (total_routes // 500) * 10)))
+        return
+
+    wait_for_vpp_routes(
+        duthost, setup, probe_dir, route_updates, phase, VPP_MAC_VNI_PROGRAMMING_TIMEOUT
+    )
+
+
+def wait_for_vpp_routes(duthost, setup, probe_dir, routes, phase, timeout, *, check_state_db=False):
+    manifest = {
+        "dut_vtep": setup["dut_vtep"],
+        "vnet_prefixes": {
+            f"{mapping['dut_intf_ip']}/32": vnet for vnet, mapping in setup["vnet_ptf_map"].items()
+        },
+        "routes": routes,
+    }
+    expected_path = f"{probe_dir}/expected.json"
+    duthost.copy(content=json.dumps(manifest), dest=expected_path)
+
+    def routes_ready():
+        if check_state_db and not all_vnet_routes_in_state_db(duthost, setup["num_vnets"], setup["routes_per_vnet"]):
+            return False
+        result = duthost.command(
+            f"python3 {probe_dir}/vpp_route_scale_check.py {expected_path}", module_ignore_errors=True
+        )
+        return result["rc"] == 0 and int(result["stdout"]) == len(routes)
+
+    interval = 30 if check_state_db else 60
+    logger.info("Waiting up to %d s for VPP VXLAN forwarding state after %s", timeout, phase)
+    if not wait_until(timeout, interval, 0, routes_ready):
+        pytest.fail(f"VPP did not install the expected VXLAN forwarding state within {timeout} s after {phase}")
 
 
 def get_available_vlan_id_and_ports(cfg_facts, num_ports_needed):
@@ -181,18 +227,9 @@ def generate_routes_to_test_file(ptfhost, num_samples, num_routes, vnet, routes,
     return file_dest
 
 
-def get_vxlan_router_mac(duthost):
-    """Get VXLAN router MAC from SWITCH_TABLE or fall back to router_mac"""
-    res = duthost.shell("redis-cli -n 0 hget 'SWITCH_TABLE:switch' vxlan_router_mac")
-    vxlan_router_mac = res["stdout"].strip()
-    if not vxlan_router_mac:
-        vxlan_router_mac = duthost.facts["router_mac"]
-    return vxlan_router_mac
-
-
 def configure_vxlan_switch_with_mac(duthost, vxlan_port, vxlan_sport=None, vxlan_mask=None):
     """Configure VXLAN switch and return the MAC address used"""
-    vxlan_router_mac = get_vxlan_router_mac(duthost)
+    vxlan_router_mac = ecmp_utils.get_vxlan_router_mac(duthost)
     logger.info(f"Using VXLAN router MAC: {vxlan_router_mac}")
     ecmp_utils.configure_vxlan_switch(duthost, vxlan_port=vxlan_port, dutmac=vxlan_router_mac,
                                       vxlan_sport=vxlan_sport, vxlan_mask=vxlan_mask)
@@ -216,6 +253,11 @@ def vxlan_setup_config(config_facts, cfg_facts, duthost, dut_indx, ptfhost,
 
     for p in ports:
         duthost.shell(f"config vlan member del all {p} || true")
+
+    is_vpp = duthost.facts["asic_type"] == "vpp"
+    if is_vpp:
+        # VPP consumes switch defaults when creating each tunnel and neighbor.
+        vxlan_router_mac = configure_vxlan_switch_with_mac(duthost, vxlan_port)
 
     dut_vtep = get_loopback_ip(cfg_facts)
     ptf_vtep = PTF_VTEP
@@ -243,6 +285,7 @@ def vxlan_setup_config(config_facts, cfg_facts, duthost, dut_indx, ptfhost,
         vnet_ptf_map[vnet_name] = {
             "vnet_id": vnet_id,
             "dut_intf": iface,
+            "dut_intf_ip": dut_intf_ip,
             "ptf_intf": port_name,
             "ptf_ifindex": ptf_port_index,
         }
@@ -318,20 +361,19 @@ def vxlan_setup_config(config_facts, cfg_facts, duthost, dut_indx, ptfhost,
     pytest_assert(egress_ptf_if, "No egress PTF interfaces discovered from PortChannels")
     logger.info(f"Egress PTF interfaces: {egress_ptf_if}")
 
-    vxlan_router_mac = configure_vxlan_switch_with_mac(duthost, vxlan_port,
-                                                       vxlan_sport=vxlan_sport, vxlan_mask=vxlan_mask)
+    if not is_vpp:
+        vxlan_router_mac = configure_vxlan_switch_with_mac(duthost, vxlan_port,
+                                                           vxlan_sport=vxlan_sport, vxlan_mask=vxlan_mask)
 
-    logger.info("Waiting for all VNET routes to appear in STATE_DB (max 120s)")
+    route_timeout = VPP_ROUTE_PROGRAMMING_TIMEOUT if is_vpp else 120
+    poll_interval = 30 if is_vpp else 10
+    logger.info("Waiting up to %d s for all VNET routes to appear in STATE_DB", route_timeout)
     ready_state = wait_until(
-        120, 10, 0,
-        all_vnet_routes_in_state_db,
-        duthost,
-        num_vnets,
-        routes_per_vnet
+        route_timeout, poll_interval, 0, all_vnet_routes_in_state_db, duthost, num_vnets, routes_per_vnet
     )
     if not ready_state:
         logger.warning("Timeout waiting for all VNET routes in STATE_DB")
-        pytest.fail("STATE_DB route programming incomplete after 120 s")
+        pytest.fail(f"STATE_DB route programming incomplete after {route_timeout} s")
     else:
         logger.info("All VNET routes detected in STATE_DB")
 
@@ -348,6 +390,7 @@ def vxlan_setup_config(config_facts, cfg_facts, duthost, dut_indx, ptfhost,
         "vxlan_mask": vxlan_mask,
         "router_mac": duthost.facts["router_mac"],
         "mac_switch": vxlan_router_mac,
+        "outer_ipv4_df": not is_vpp,
         "samples_per_vnet": samples_per_vnet,
         "routes_to_test_file_paths": routes_to_test_file_paths
     }
@@ -429,7 +472,7 @@ def test_vxlan_scale_traffic(vxlan_scale_setup_teardown, ptfhost):
     logger.info("VXLAN traffic test completed successfully")
 
 
-def test_vxlan_scale_config_reload(vxlan_scale_setup_teardown, ptfhost, duthosts, rand_one_dut_hostname):
+def test_vxlan_scale_config_reload(vxlan_scale_setup_teardown, ptfhost, vpp_route_probe):
     setup_params, duthost = vxlan_scale_setup_teardown
     logger.info("Running VXLAN scale config reload test")
 
@@ -443,27 +486,35 @@ def test_vxlan_scale_config_reload(vxlan_scale_setup_teardown, ptfhost, duthosts
     duthost.shell("config reload -y")
     time.sleep(10)
 
-    logger.info("Waiting for VNET routes to repopulate STATE_DB after reload (max 120s)")
-    ready = wait_until(
-        120, 30, 0,
-        all_vnet_routes_in_state_db,
-        duthost,
-        num_vnets,
-        routes_per_vnet
-    )
-
-    if not ready:
-        pytest.fail("State DB VNET routes failed to repopulate after config reload")
-
-    logger.info("All VNET routes restored in STATE_DB after reload")
-
-    # Reconfigure VXLAN switch with correct MAC after reload
-    logger.info("Reconfiguring VXLAN switch after config reload")
     vxlan_port = setup_params["vxlan_port"]
-    vxlan_router_mac = configure_vxlan_switch_with_mac(duthost, vxlan_port,
-                                                       vxlan_sport=setup_params.get("vxlan_sport"),
-                                                       vxlan_mask=setup_params.get("vxlan_mask"))
-    setup_params["mac_switch"] = vxlan_router_mac
+    ptf_params = setup_params
+    if vpp_route_probe:
+        # Restore the test's APPL_DB switch settings before checking route replay.
+        ecmp_utils.configure_vxlan_switch(duthost, vxlan_port, setup_params["mac_switch"])
+        expected_routes = {}
+        for vnet, mapping in setup_params["vnet_ptf_map"].items():
+            vnet_id = mapping["vnet_id"]
+            routes, endpoints = generate_routes_and_endpoint(vnet_id, routes_per_vnet)
+            vni = setup_params["vnet_base"] + vnet_id
+            for route, endpoint in zip(routes, endpoints):
+                expected_routes[f"{vnet}|{route}"] = {
+                    "endpoint": endpoint,
+                    "vni": vni,
+                    "mac_address": setup_params["mac_switch"],
+                }
+        wait_for_vpp_routes(
+            duthost, setup_params, vpp_route_probe, expected_routes, "config replay",
+            VPP_ROUTE_PROGRAMMING_TIMEOUT, check_state_db=True,
+        )
+        ptf_params = {**setup_params, "reload_readiness_timeout": VPP_RELOAD_TRAFFIC_READY_TIMEOUT}
+    else:
+        logger.info("Waiting up to 120 s for VNET routes to repopulate STATE_DB after reload")
+        if not wait_until(120, 30, 0, all_vnet_routes_in_state_db, duthost, num_vnets, routes_per_vnet):
+            pytest.fail("State DB VNET routes failed to repopulate after config reload")
+        logger.info("All VNET routes restored in STATE_DB after reload")
+        setup_params["mac_switch"] = configure_vxlan_switch_with_mac(
+            duthost, vxlan_port, vxlan_sport=setup_params.get("vxlan_sport"), vxlan_mask=setup_params.get("vxlan_mask")
+        )
 
     logger.info("Running PTF traffic after config reload")
 
@@ -472,7 +523,7 @@ def test_vxlan_scale_config_reload(vxlan_scale_setup_teardown, ptfhost, duthosts
         "ptftests",
         "vxlan_traffic_scale.VXLANScaleTest",
         platform_dir="ptftests",
-        params=setup_params,
+        params=ptf_params,
         qlen=1000,
         log_file="/tmp/vxlan_traffic_scale_reload.log",
         is_python3=True
@@ -481,7 +532,22 @@ def test_vxlan_scale_config_reload(vxlan_scale_setup_teardown, ptfhost, duthosts
     logger.info("VXLAN scale config-reload test PASSED")
 
 
-def test_vxlan_scale_mac_vni(vxlan_scale_setup_teardown, ptfhost):
+@pytest.fixture
+def vpp_route_probe(vxlan_scale_setup_teardown):
+    _, duthost = vxlan_scale_setup_teardown
+    if duthost.facts["asic_type"] != "vpp":
+        yield None
+        return
+    probe_dir = duthost.tempfile(state="directory", prefix="vxlan-route-scale-")["path"]
+    try:
+        src = Path(__file__).with_name("vpp_route_scale_check.py")
+        duthost.copy(src=str(src), dest=f"{probe_dir}/vpp_route_scale_check.py")
+        yield probe_dir
+    finally:
+        duthost.file(path=probe_dir, state="absent", module_ignore_errors=True)
+
+
+def test_vxlan_scale_mac_vni(vxlan_scale_setup_teardown, ptfhost, vpp_route_probe):
     """
     Modify all /32 VNET routes created in setup:
     - Assign unique deterministic MAC per route
@@ -504,6 +570,7 @@ def test_vxlan_scale_mac_vni(vxlan_scale_setup_teardown, ptfhost):
         bucket = idx // group_size
         return vnet_base + (vnet_id * group_size) + bucket + offset
 
+    expected_updates = {}
     # Add mac and vni to routes and run datapath test
     for vnet_name, mapping in setup["vnet_ptf_map"].items():
         vnet_id = mapping["vnet_id"]
@@ -522,6 +589,7 @@ def test_vxlan_scale_mac_vni(vxlan_scale_setup_teardown, ptfhost):
                 "vni": str(all_vnis_for_vnet[i])
             }
 
+        expected_updates.update(route_updates)
         # Write JSON file
         cfg_file = f"/tmp/{vnet_name}_route_macvni.json"
         duthost.copy(content=json.dumps({"VNET_ROUTE_TUNNEL": route_updates}, indent=2),
@@ -545,22 +613,7 @@ def test_vxlan_scale_mac_vni(vxlan_scale_setup_teardown, ptfhost):
             vnis=all_vnis_for_vnet
         )
 
-    # Two-stage verification: STATE_DB + Hardware programming delay
-    # Stage 1: Wait for STATE_DB (software layer)
-    ready = wait_until(
-        180, 15, 0,
-        all_vnet_routes_in_state_db,
-        duthost,
-        setup["num_vnets"],
-        routes_per_vnet
-    )
-    if not ready:
-        pytest.fail("Routes failed to update in STATE_DB after MAC/VNI change")
-
-    # Stage 2: Hardware programming delay (scale-aware)
-    total_routes = setup["num_vnets"] * routes_per_vnet
-    hw_delay = max(30, min(180, (total_routes // 500) * 10))
-    time.sleep(hw_delay)
+    wait_for_mac_vni_routes(duthost, setup, vpp_route_probe, expected_updates, "MAC/VNI change")
 
     logger.info("All route MAC+VNI updates applied via batch cfggen.")
 
@@ -581,6 +634,7 @@ def test_vxlan_scale_mac_vni(vxlan_scale_setup_teardown, ptfhost):
         is_python3=True
     )
 
+    expected_updates.clear()
     # Modify mac, vni, and endpoint and rerun datapath test
     for vnet_name, mapping in setup["vnet_ptf_map"].items():
         vnet_id = mapping["vnet_id"]
@@ -598,6 +652,7 @@ def test_vxlan_scale_mac_vni(vxlan_scale_setup_teardown, ptfhost):
                 "vni": str(all_vnis_for_vnet[i]),
             }
 
+        expected_updates.update(route_updates)
         # Write JSON file
         cfg_file = f"/tmp/{vnet_name}_route_macvni.json"
         duthost.copy(content=json.dumps({"VNET_ROUTE_TUNNEL": route_updates}, indent=2),
@@ -621,19 +676,7 @@ def test_vxlan_scale_mac_vni(vxlan_scale_setup_teardown, ptfhost):
             vnis=all_vnis_for_vnet
         )
 
-    ready = wait_until(
-        180, 15, 0,
-        all_vnet_routes_in_state_db,
-        duthost,
-        setup["num_vnets"],
-        routes_per_vnet
-    )
-    if not ready:
-        pytest.fail("Routes failed to update in STATE_DB after second MAC/VNI change")
-
-    total_routes = setup["num_vnets"] * routes_per_vnet
-    hw_delay = max(30, min(180, (total_routes // 500) * 10))
-    time.sleep(hw_delay)
+    wait_for_mac_vni_routes(duthost, setup, vpp_route_probe, expected_updates, "second MAC/VNI change")
 
     logger.info("All route MAC+VNI updates applied via batch cfggen.")
 

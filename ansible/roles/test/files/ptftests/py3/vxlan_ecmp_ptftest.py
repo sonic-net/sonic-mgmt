@@ -50,6 +50,7 @@ class VxlanEcmpTest(BaseTest):
         self.src_ip = params.get("ptf_src_ip")
         self.dut_vtep = params.get("dut_vtep")
         self.router_mac = params.get("router_mac")
+        self.outer_ipv4_df = params.get("outer_ipv4_df", True)
         self.num_packets = int(params.get("num_packets", 6))
         self.vxlan_port = int(params.get("vxlan_port", 4789))
         self.send_port = int(params.get("ptf_ingress_port", 0))
@@ -112,7 +113,7 @@ class VxlanEcmpTest(BaseTest):
             vxlan_vni=self.vni,
             inner_frame=inner_exp,
         )
-        encap[scapy.IP].flags = 0x2
+        encap[scapy.IP].flags = 0x2 if self.outer_ipv4_df else 0
 
         m = Mask(encap)
         m.set_ignore_extra_bytes()
