@@ -339,7 +339,7 @@ class MultiAsicSonicHost(object):
         Connectivity is explicit topology configuration, not BGP session state.
         Existing topologies allow inter-ASIC forwarding by default.
         """
-        dut_topology = tbinfo['topo']['properties']['topology'].get('DUT', {})
+        dut_topology = tbinfo['topo']['properties'].get('topology', {}).get('DUT', {})
         return dut_topology.get('inter_asic_forwarding', True)
 
     def has_disconnected_asics(self, tbinfo):
