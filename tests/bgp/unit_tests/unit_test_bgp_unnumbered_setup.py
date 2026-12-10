@@ -202,14 +202,14 @@ def test_conversion_order_and_numbered_restoration(lab):
     enable = next(index for index, command in enumerate(commands) if "enable use-link-local-only" in command)
     removals = [index for index, command in enumerate(commands) if "interface ip remove" in command]
     create = next(index for index, command in enumerate(commands) if "CONFIG_DB HSET" in command)
-    assert enable < min(removals) <= max(removals) < create
+    assert min(removals) < max(removals) < enable < create
     link_local = next(index for index, event in enumerate(lab.events)
                       if event[0] == "dut" and "enable use-link-local-only" in event[1])
-    assert lab.events[link_local + 1:link_local + 5] == [
-        ("sleep", 5),
+    assert lab.events[link_local - 4:link_local] == [
         ("dut", "sudo config interface ip remove Ethernet0 10.1.0.0/31"),
         ("sleep", 5),
         ("dut", "sudo config interface ip remove Ethernet0 2001:db8:1::/64"),
+        ("sleep", 5),
     ]
     assert all("/etc/sonic/config_db.json" not in command for command in commands)
     assert any("config save -y /tmp/sonic-mgmt-bgp-unnumbered-" in command for command in commands)

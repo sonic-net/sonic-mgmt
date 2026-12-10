@@ -436,11 +436,10 @@ missing configuration by guessing from an old topology file.
    overwrite startup configurations.
 3. Delete only peer A's two numbered CONFIG_DB neighbor entries and wait for
    bgpcfgd to remove them from FRR.
-4. Enable SONiC link-local-only mode **before** removing the final global link
-   address, preserving the routed interface needed by unnumbered peering. Wait
-   five seconds before removing IPv4, then another five seconds before removing
-   IPv6. These waits let the interface updates settle; they do not verify ASIC
-   route programming.
+4. Remove the SONiC IPv4 link address, wait five seconds, remove the IPv6 link
+   address, then wait another five seconds before enabling link-local-only mode.
+   The interface temporarily has no configured global address. This order and
+   the waits do not verify ASIC route programming.
 5. Remove the selected EOS numbered neighbors and link addresses. Enable
    IPv6/RA and configure a uniquely named interface peer group, dual AF
    activation and IPv4 IPv6-next-hop origination. Leave peer B unchanged.
@@ -624,7 +623,8 @@ peer as an established IPv6 transport session, with no idle or administratively
 down peers. A dual-address-family interface session appears in both FRR AF
 summaries but is counted only once in the transport statistics. This verifies
 native facts parsing, not the route/ping suite or automatic conversion/restoration.
-Later ordinary runs with the two five-second waits passed route/forwarding and
+Earlier ordinary runs with the two five-second waits and link-local-only
+enabled before address removal passed route/forwarding and
 automatic conversion twice without a flap, with verified numbered restoration
 after each run. The timing result does not establish the root cause of the earlier
 transient IPv6 ASIC route-programming failure.

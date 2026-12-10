@@ -436,12 +436,11 @@ def _convert_link(duthost, link, dut_asn, group):
 
     pytest_assert(wait_until(TIMEOUT, INTERVAL, 0, old_peers_removed),
                   "bgpcfgd did not remove the old numbered peers")
-    _dut(duthost, ["sudo", "config", "interface", "ipv6", "enable", "use-link-local-only", link["interface"]])
-    # Separate the interface updates to test whether their timing affects route programming.
     for prefix in sorted(link["prefixes"], key=lambda prefix: prefix.version):
-        logger.info("Waiting 5 seconds before removing %s from %s", prefix, link["interface"])
-        time.sleep(5)
         _dut(duthost, ["sudo", "config", "interface", "ip", "remove", link["interface"], str(prefix)])
+        logger.info("Waiting 5 seconds after removing %s from %s", prefix, link["interface"])
+        time.sleep(5)
+    _dut(duthost, ["sudo", "config", "interface", "ipv6", "enable", "use-link-local-only", link["interface"]])
     _eos_config(source["host"], ["no neighbor " + value for value in source["locals"].values()],
                 parents="router bgp " + str(source["asn"]))
     _eos_config(source["host"], ["ip routing ipv6 interfaces", "ipv6 unicast-routing"])
