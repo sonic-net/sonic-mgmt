@@ -45,6 +45,11 @@ FILE_DIR = "everflow/files"
 EVERFLOW_V4_RULES = "ipv4_test_rules.yaml"
 EVERFLOW_DSCP_RULES = "dscp_test_rules.yaml"
 IP_TYPE_RULE_V6 = "test_rules_ip_type_v6.json"
+# Qualifiers an ASIC silently drops when programming an ACL rule.
+# SwitchVppAcl::acl_rule_field_update has no case for SAI_ACL_ENTRY_ATTR_FIELD_DSCP
+# or SAI_ACL_ENTRY_ATTR_FIELD_ETHER_TYPE; both fall through to default and are
+# logged as unhandled while the rule is still created.
+IGNORED_ACL_QUALIFIERS = {"vpp": {"dscp", "ethertype"}}
 
 DUT_RUN_DIR = "/tmp/everflow"
 EVERFLOW_RULE_CREATE_FILE = "acl-erspan.json"
@@ -576,11 +581,19 @@ def skip_ipv6_everflow_tests(setup_info, erspan_ip_ver):
         pytest.skip("Skipping IPv6 Everflow tests to speed up PR test execution.")
 
 
-def validate_asic_route(duthost, prefix):
+def validate_asic_route(duthost, prefix, namespace=None):
     """
     Check if a route exists in the routing table of the asic.
+
+    Args:
+        duthost: DUT fixture
+        prefix: route prefix to verify
+        namespace: optional namespace for multi-asic platforms; if omitted, search all frontend ASICs
     """
-    if duthost.is_multi_asic:
+    if namespace and getattr(duthost, "is_multi_asic", False):
+        asic_id = duthost.get_asic_id_from_namespace(namespace)
+        asic_instances = [duthost.asic_instance(asic_id)]
+    elif getattr(duthost, "is_multi_asic", False):
         asic_instances = [duthost.asic_instance(asic_id) for asic_id in duthost.get_frontend_asic_ids()]
     else:
         asic_instances = [duthost]
@@ -1288,6 +1301,19 @@ class BaseEverflowTest(object):
 
         duthost.get_asic_or_sonic_host_from_namespace(bind_namespace).command(command)
 
+    @staticmethod
+    def _drop_unprogrammable_rules(duthost, rules):
+        """Drop rules whose every qualifier this ASIC ignores."""
+        ignored = IGNORED_ACL_QUALIFIERS.get(duthost.facts["asic_type"])
+        if not ignored:
+            return rules
+
+        kept = [r for r in rules
+                if not {f for s in r.get("qualifiers", {}).values() for f in s}.issubset(ignored)]
+        pytest_assert(kept, "Every ACL rule was dropped as unprogrammable on {}"
+                            .format(duthost.facts["asic_type"]))
+        return kept
+
     def apply_acl_rule_config(
             self,
             duthost,
@@ -1297,6 +1323,7 @@ class BaseEverflowTest(object):
             rules=EVERFLOW_V4_RULES
     ):
         rules_config = load_acl_rules_config(table_name, os.path.join(FILE_DIR, rules))
+        rules_config["rules"] = self._drop_unprogrammable_rules(duthost, rules_config["rules"])
         duthost.host.options["variable_manager"].extra_vars.update(rules_config)
 
         if config_method == CONFIG_MODE_CLI:
@@ -1634,6 +1661,14 @@ class BaseEverflowTest(object):
                     else:
                         mirror_packet_sent[packet.Ether].src = setup[direction]["egress_router_mac"]
 
+                    if 't2' in setup['topo']:
+                        if duthost.facts['switch_type'] == "chassis-packet":
+                            # On non-VOQ T2, payload SMAC depends on forwarding path.
+                            # ttl_dec==1 corresponds to cross-namespace path; ttl_dec==0 to same-namespace path.
+                            if src_port_metadata_map[src_port][1] == 1:
+                                mirror_packet_sent[packet.Ether].src = setup[direction]["ingress_router_mac"]
+                            else:
+                                mirror_packet_sent[packet.Ether].src = setup[direction]["egress_router_mac"]
                 if multi_binding_acl:
                     inner_packet.set_do_not_care_scapy(packet.Ether, "dst")
                     inner_packet.set_do_not_care_scapy(packet.Ether, "src")
@@ -1666,7 +1701,7 @@ class BaseEverflowTest(object):
                         bytes(padded)[24:]
                 else:
                     padded = binascii.unhexlify("0" * 44) + bytes(padded)
-        if asic_type in ["barefoot", "cisco-8000", "marvell-teralynx"] \
+        if asic_type in ["cisco", "cisco-8000", "marvell-teralynx"] \
            or platform_asic == "broadcom-dnx" \
            or hwsku in ["rd98DX35xx", "rd98DX35xx_cn9131"] \
            or hwsku.startswith("Nokia-7215-A1"):
@@ -1705,7 +1740,7 @@ class BaseEverflowTest(object):
         expected_packet.set_do_not_care_packet(packet.IP, "chksum")
         if duthost.facts["asic_type"] in ["marvell-prestera", "marvell"]:
             expected_packet.set_do_not_care_packet(packet.IP, "id")
-        if asic_type in ["marvell", "cisco-8000", "marvell-teralynx", "marvell-prestera"] or \
+        if asic_type in ["marvell", "cisco", "cisco-8000", "marvell-teralynx", "marvell-prestera"] or \
            platform_asic == "broadcom-dnx":
             expected_packet.set_do_not_care_packet(packet.GRE, "seqnum_present")
 
@@ -1742,7 +1777,7 @@ class BaseEverflowTest(object):
         expected_packet.set_do_not_care_packet(packet.Ether, "dst")
         expected_packet.set_do_not_care_packet(packet.IPv6, "plen")
         expected_packet.set_do_not_care_packet(packet.IPv6, "fl")
-        if (asic_type in ["marvell", "cisco-8000", "marvell-teralynx", "marvell-prestera"] or
+        if (asic_type in ["marvell", "cisco", "cisco-8000", "marvell-teralynx", "marvell-prestera"] or
                 platform_asic == "broadcom-dnx"):
             expected_packet.set_do_not_care_packet(packet.GRE, "seqnum_present")
         # The fanout switch may modify this value en route to the PTF so we should ignore it, even
@@ -1793,8 +1828,6 @@ class BaseEverflowTest(object):
 
         if "mellanox" == asic_type:
             session_gre = 0x8949
-        elif "barefoot" == asic_type:
-            session_gre = 0x22EB
         else:
             session_gre = 0x88BE
 

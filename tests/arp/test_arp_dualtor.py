@@ -502,7 +502,8 @@ def get_neighbor_test_duthosts(
 @pytest.mark.dualtor_active_standby_toggle_to_enum_tor_manual_mode
 def test_proxy_arp_for_standby_neighbor(proxy_arp_enabled, ip_and_intf_info, restore_mux_auto_config,
                                         ptfadapter, packets_for_test, duthosts,         # noqa: F811
-                                        enum_rand_one_per_hwsku_frontend_hostname):     # noqa: F811
+                                        enum_rand_one_per_hwsku_frontend_hostname,      # noqa: F811
+                                        intfs_for_test, config_facts):
     """
     Send an ARP request or neighbor solicitation (NS) to the DUT for an IP address
     within the subnet of the DUT's VLAN that is routed via the IPinIP tunnel
@@ -528,6 +529,12 @@ def test_proxy_arp_for_standby_neighbor(proxy_arp_enabled, ip_and_intf_info, res
 
     if ip_version == 'v4':
         pytest_require(ptf_intf_ipv4_addr is not None, 'No IPv4 VLAN address configured on device')
+        # Send the request as the sending port's server. If it claimed another mux server's IP, linkmgrd would send
+        # that server's heartbeats to this PTF port's MAC, the PTF would echo them back from the other port, and the
+        # ToR could learn this MAC there before the kernel sends its proxy ARP reply, delayed by up to 0.8 s.
+        sender_ip = str(ip_interface(config_facts['MUX_CABLE'][intfs_for_test[0]]['server_ipv4']).ip)
+        outgoing_packet[ARP].psrc = sender_ip
+        expected_packet[ARP].pdst = sender_ip
         target_ip = outgoing_packet[ARP].pdst
         intf_name_cmd = "show arp | awk '$1 == \"{}\" {{ print $3; exit }}'".format(target_ip)
     elif ip_version == 'v6':
@@ -849,8 +856,7 @@ def test_standby_unsolicited_neigh_learning(
     ip_version = ip_address(neighbor_ip).version
     if ip_version == 6 and rand_unselected_dut.facts["asic_type"] == "vs":
         pytest.skip("Temporarily skipped to let the sonic-swss submodule be updated.")
-    # IPv6 NUD can spend five seconds in DELAY, and arp_update processes IPv4
-    # neighbors before refreshing IPv6. Allow both paths time to converge.
+    # IPv6 NUD can spend five seconds in DELAY before probing.
     reachable_timeout = 15 if ip_version == 6 else 5
     ping_cmd = "timeout 0.2 ping -c1 -W1 -i0.2 -n -q {}".format(neighbor_ip)
 
@@ -864,6 +870,8 @@ def test_standby_unsolicited_neigh_learning(
     arp_update_cmd = "docker exec -t swss supervisorctl start arp_update"
     rand_selected_dut.shell(arp_update_cmd)
 
+    # arp_update scans existing neighbors before sending ARP/NDP refreshes.
+    # Its startup does not mean the standby has received the first refresh yet.
     pytest_assert(
-        wait_until(reachable_timeout, 1, 0, verify_neighbor_status, rand_unselected_dut, neighbor_ip, REACHABLE),
+        wait_until(15, 1, 0, verify_neighbor_status, rand_unselected_dut, neighbor_ip, REACHABLE),
         "Neighbor {} did not become REACHABLE on standby ToR {}".format(neighbor_ip, rand_unselected_dut.hostname))

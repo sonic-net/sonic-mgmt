@@ -113,6 +113,7 @@ class BgpDualAsn:
         self.peer_subnets_v6 = []
         self.peer_addrs = []
         self.peer_addrs_v6 = []
+        self.ptf_ports = []
 
     def __gen_vlan_subnets(self, vlan_ipv4_entry, vlan_ipv6_entry):
         # Generate peer ipv4 addresses
@@ -173,16 +174,16 @@ class BgpDualAsn:
             str(
                 ipaddress.IPv4Address(
                     random.randint(
-                        int(self.peer_subnets[0].network_address),
-                        int(self.peer_subnets[0].broadcast_address),
+                        int(self.peer_subnets[0].network_address) + 1,
+                        int(self.peer_subnets[0].broadcast_address) - 1,
                     )
                 )
             ),
             str(
                 ipaddress.IPv4Address(
                     random.randint(
-                        int(self.peer_subnets[1].network_address),
-                        int(self.peer_subnets[1].broadcast_address),
+                        int(self.peer_subnets[1].network_address) + 1,
+                        int(self.peer_subnets[1].broadcast_address) - 1,
                     )
                 )
             ),
@@ -241,6 +242,8 @@ class BgpDualAsn:
 
         # setup ip addr and routes on ptf
         # config ip addresses on one ptf port to avoid FDB, ND Cache mismatch issue
+        # flush addresses left on the port by other modules (e.g. sflow collector IPs) first
+        ptfhost.shell("ip addr flush dev {} scope global".format(self.ptf_ports[0]))
         for i in range(0, 2):
             ptfhost.shell(
                 "ip addr add %s/%d dev %s:%s"
@@ -274,9 +277,11 @@ class BgpDualAsn:
         except Exception:
             logger.info("route may already exists, ignore error !")
 
-        # Issue a ping command to populate entry for next_hop
+        # Issue a ping command to populate entry for next_hop. Set the sender IP explicitly:
+        # by default arping uses the port's first IPv4 address, and the DUT (arp_ignore=2)
+        # ignores requests whose sender is not in the Vlan subnet.
         for port in self.ptf_ports:
-            ptfhost.shell("arping %s -I %s -c 6" % (vlan_addr, port))
+            ptfhost.shell("arping %s -I %s -S %s -c 6" % (vlan_addr, port, self.peer_addrs[0]))
 
     def dual_asn_teardown(self, duthosts, rand_one_dut_hostname, ptfhost):
         logger.info("########### Teardown for bgp dual-asn testing ###########")
@@ -517,9 +522,10 @@ def test_bgp_dual_asn_v4(
     duthost = duthosts[rand_one_dut_hostname]
 
     dualAsn = BgpDualAsn()
-    dualAsn.dual_asn_setup(duthosts, rand_one_dut_hostname, ptfhost, localhost, tbinfo)
 
     try:
+        dualAsn.dual_asn_setup(duthosts, rand_one_dut_hostname, ptfhost, localhost, tbinfo)
+
         # peer range group cleanup
         bgp_peer_range_config_cleanup(duthost)
 
