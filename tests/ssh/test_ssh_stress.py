@@ -334,23 +334,49 @@ def setup_teardown(duthosts, rand_one_dut_hostname, request):
     _teardown_stress(duthost, context)
 
 
-def get_system_stats(duthost):
-    """Return the DUT's current memory and CPU usage, each as a fraction (0-1).
+def _system_stats_command(*, single_sample=False):
+    """Pair live vmstat intervals with available memory from procfs."""
+    command = "env LC_ALL=C vmstat -n -y 1"
+    if single_sample:
+        # Capture the finite producer's output and exit status before formatting.
+        command = f"rows=$({command} 1) || exit $?\nprintf '%s\\n' \"$rows\""
 
-    Plain ``vmstat`` reports CPU usage averaged since boot. Over a short test
-    that average barely moves, so the peak seen during the test and the reading
-    taken afterwards look almost the same. ``vmstat 1 2`` adds a second row
-    measured over one second, so we read that last row to get the load right
-    now.
-    """
-    # The last line is the 1-second sample; line [2] is the boot average.
-    stdout_lines = duthost.command("vmstat 1 2")["stdout_lines"]
-    return _parse_vmstat_line(stdout_lines[-1])
+    # Use shell read so a buffered pipe reader cannot delay live CPU samples.
+    return command + r""" | (
+set -f
+while IFS= read -r sample; do
+    set -- $sample
+    case "${1:-}" in
+        ''|procs|r) continue ;;
+    esac
+    total= available=
+    while read -r key value unit; do
+        case "$key" in
+            MemTotal:) total=$value ;;
+            MemAvailable:) available=$value ;;
+        esac
+        [ -n "$total" ] && [ -n "$available" ] && break
+    done < /proc/meminfo
+    printf '%s %s %s %s %s\n' "$total" "$available" "${13}" "${14}" "${15}" || exit 1
+done
+)
+"""
+
+
+def get_system_stats(duthost):
+    """Return memory and CPU usage (0-1) from one live interval."""
+    samples = duthost.shell(_system_stats_command(single_sample=True))["stdout_lines"]
+    if len(samples) != 1:
+        raise ValueError("Expected one interval usage sample, got {!r}".format(samples))
+    return _parse_system_stats(samples[0])
 
 
 def _get_usage_baseline(duthost, sample_count=RESOURCE_BASELINE_SAMPLES):
     """Return median current memory and CPU usage from multiple samples."""
-    samples = [get_system_stats(duthost) for _ in range(sample_count)]
+    samples = [
+        get_system_stats(duthost)
+        for _ in range(sample_count)
+    ]
     baseline_mem = statistics.median(sample[0] for sample in samples)
     baseline_cpu = statistics.median(sample[1] for sample in samples)
     logging.info(
@@ -360,18 +386,17 @@ def _get_usage_baseline(duthost, sample_count=RESOURCE_BASELINE_SAMPLES):
     return baseline_mem, baseline_cpu
 
 
-def _parse_vmstat_line(line):
-    data = list(map(float, line.split()))
-    if len(data) < 15:
-        raise ValueError("Unexpected vmstat output: {!r}".format(line))
-
-    total_memory = sum(data[2:6])
-    used_memory = sum(data[4:6])
-
-    total_cpu = sum(data[12:15])
-    used_cpu = sum(data[12:14])
-
-    return used_memory/total_memory, used_cpu/total_cpu
+def _parse_system_stats(line):
+    try:
+        total, available, user, system, idle = map(int, line.split())
+    except ValueError as error:
+        raise ValueError(
+            "Expected MemTotal, MemAvailable and vmstat CPU fields: {!r}".format(line)
+        ) from error
+    if total <= 0 or not 0 <= available <= total:
+        raise ValueError("Unexpected MemTotal or MemAvailable: {!r}".format(line))
+    used_cpu = user + system
+    return 1 - available / total, used_cpu / (used_cpu + idle)
 
 
 def start_SSH_connection(dut_mgmt_ip, username, password):
@@ -523,14 +548,13 @@ def _start_command_runner(
 
 
 def monitor_system(ssh, stop_event, failures, ready, metrics):
-    """Monitor system usage through one persistent vmstat process."""
+    """Monitor system usage through one persistent sampling stream."""
     stdout = None
 
     try:
         _, stdout, _ = ssh.exec_command(
-            "env LC_ALL=C vmstat -n 1", timeout=COMMAND_TIMEOUT
+            _system_stats_command(), timeout=COMMAND_TIMEOUT
         )
-        skipped_since_boot_sample = False
         while True:
             with metrics["lock"]:
                 sample_epoch = metrics["epoch"]
@@ -538,20 +562,11 @@ def monitor_system(ssh, stop_event, failures, ready, metrics):
             if not line:
                 if stop_event.is_set():
                     break
-                raise RuntimeError(
-                    "vmstat monitoring stream ended unexpectedly"
-                )
+                raise RuntimeError("System usage monitoring stream ended unexpectedly")
             if stop_event.is_set():
                 break
-            try:
-                dut_stats = _parse_vmstat_line(line)
-            except ValueError:
-                continue
 
-            if not skipped_since_boot_sample:
-                skipped_since_boot_sample = True
-                continue
-
+            dut_stats = _parse_system_stats(line)
             ready.set()
             logging.info("Memory Usage: {}% | CPU Usage: {}%".format(
                 dut_stats[0]*100, dut_stats[1]*100))
@@ -1187,7 +1202,7 @@ def test_ssh_stress(duthosts, rand_one_dut_hostname, setup_teardown):
 
         pytest_assert(
             monitor_ready.wait(COMMAND_TIMEOUT),
-            "System monitor did not produce a live vmstat sample",
+            "System monitor did not produce a live usage sample",
         )
         monitor_startup_failures = _drain_failures(worker_failures)
         pytest_assert(
@@ -1317,7 +1332,7 @@ def test_ssh_stress(duthosts, rand_one_dut_hostname, setup_teardown):
         monitor_thread.start()
         pytest_assert(
             monitor_ready.wait(COMMAND_TIMEOUT),
-            "System monitor did not produce a live vmstat sample",
+            "System monitor did not produce a live usage sample",
         )
         startup_failures = _drain_failures(monitor_failures)
         pytest_assert(
