@@ -101,6 +101,29 @@ class TestEgressDropProbingInstance:
 # Now import the class under test
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../probe"))
 from egress_drop_probing import EgressDropProbing  # noqa: E402
+from probing_result import ThresholdResult  # noqa: E402
+
+
+@pytest.mark.parametrize("dst_asic, lower, upper, valid", [
+    ("mellanox", 1006, 1020, True),
+    ("mellanox", 1007, 1020, False),
+    ("mellanox", 980, 999, False),
+    ("mellanox", 1006, 1057, False),
+    ("mellanox", 1100, 1100, False),
+    ("broadcom", 1006, 1020, False),
+    (None, 1006, 1020, False),
+])
+def test_egress_range_allowance(dst_asic, lower, upper, valid):
+    probe = object.__new__(EgressDropProbing)
+    probe.asic_type = 'broadcom' if dst_asic == 'mellanox' else 'mellanox'
+    if dst_asic is not None:
+        probe.dst_asic_type = dst_asic
+    result = ThresholdResult.from_bounds(lower, upper)
+    if valid:
+        assert probe.assert_probing_result(result, (1000, "Egress Drop"))
+    else:
+        with pytest.raises(AssertionError):
+            probe.assert_probing_result(result, (1000, "Egress Drop"))
 
 
 #

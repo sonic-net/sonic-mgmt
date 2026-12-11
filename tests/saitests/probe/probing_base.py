@@ -397,17 +397,19 @@ class ProbingBase(sai_base_test.ThriftInterfaceDataPlane):
         # 2. Default to physical
         return 'physical'
 
-    def assert_probing_result(self, result, expected_info):
+    def assert_probing_result(self, result, expected_info, margin=0):
         """
         Assert probing result against expected value.
 
         Validation criteria:
-        - If Point: |point - expected_value| <= expected_value * PRECISION_TARGET_RATIO
-        - If Range: lower <= expected <= upper AND (upper - lower) <= expected * PRECISION_TARGET_RATIO
+        - If Point: |point - expected_value| < PRECISE_DETECTION_RANGE_LIMIT
+        - If Range: (lower - margin <= expected <= upper) AND
+          ((upper - lower) <= round(expected * PRECISION_TARGET_RATIO))
 
         Args:
             result: ThresholdResult from probing
             expected_info: Tuple[int, str] as (expected_value, threshold_name), or None to skip
+            margin: Packet allowance for a higher measured lower bound; default is 0.
 
         Returns:
             bool: True if validation passes or skipped
@@ -440,10 +442,11 @@ class ProbingBase(sai_base_test.ThriftInterfaceDataPlane):
             )
         else:
             # Range validation: containment check + range size check
-            # Check 1: Range contains expected value
-            assert result.lower_bound <= expected_value <= result.upper_bound, (
+            # Allow positive overshoot without relaxing the upper bound or range precision.
+            assert result.lower_bound - margin <= expected_value <= result.upper_bound, (
                 f"{threshold_name} validation failed: "
-                f"expected {expected_value} not in range [{result.lower_bound}, {result.upper_bound}]"
+                f"expected {expected_value} not in range [{result.lower_bound}, {result.upper_bound}] "
+                f"with overshoot margin={margin} packets"
             )
 
             # Check 2: Range size meets precision requirement
