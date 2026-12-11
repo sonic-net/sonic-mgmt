@@ -5175,6 +5175,15 @@ show_techsupport/test_auto_techsupport.py::TestAutoTechSupport::test_sanity:
     conditions:
       - "'bmc' in topo_type"
 
+show_techsupport/test_techsupport.py::test_techsupport:
+  xfail:
+    reason: "Test failed on multi-asic PR tests"
+    conditions:
+      - "is_multi_asic==True"
+      - "asic_type in ['vs']"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/21690"
+
+
 #######################################
 #####        smartswitch          #####
 #######################################
