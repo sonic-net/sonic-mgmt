@@ -23,10 +23,19 @@ from tests.redfish.redfish_utils import (
     SERVER_CERT_NAME, SERVER_KEY_NAME,
 )
 
-# sonic-buildimage ff1d809c3b79bc43881aa7be858bf731dece68fd,
-# dockers/docker-sonic-redfish/stage-credentials.sh. Checked on the device on
-# EVERY inspection, not inferred from image name or a cached in_sync bit.
-STAGING_SCRIPT_SHA256 = "69fefdcb115db8caa307ff1ec9a6fdd008f888358346e7adf0b060b9c2fd4306"
+# Verified dockers/docker-sonic-redfish/stage-credentials.sh digests:
+#   - sonic-buildimage #28276
+#   - sonic-buildimage #30461 (e23c83050e64dbafc21b01ef36b77ac78f8c7372)
+# Checked on the device on EVERY inspection, not inferred from image name or a
+# cached in_sync bit.
+STAGING_SCRIPT_SHA256S = (
+    "69fefdcb115db8caa307ff1ec9a6fdd008f888358346e7adf0b060b9c2fd4306",
+    "c566e7022c40e79c91f450d12143fab53baa2bff74da2c75055a9c6a0790d7b8",
+)
+
+
+class LocalCleanupError(ValueError):
+    """Fixed-string local cleanup error safe to report directly."""
 
 # Run inside the container (host-mounted delivery/marker paths). Capture all
 # subprocess output privately. Failure output contains only a fixed check code.
@@ -73,7 +82,7 @@ try:
     # status equality and live authenticated access.
     reason = 'staging_script'
     if expected['require_script']:
-        if hashlib.sha256(read('/usr/bin/stage-credentials.sh')).hexdigest() != expected['script']:
+        if hashlib.sha256(read('/usr/bin/stage-credentials.sh')).hexdigest() not in expected['scripts']:
             raise ValueError("unknown staging implementation")
     reason = 'configuration'
     certs = row('CONFIG_DB', 'REDFISH|certs')
@@ -186,7 +195,7 @@ def freeze_expected(certs, destination, raw_port):
     config = {"server_crt": DELIVERED_SERVER_CRT, "server_key": DELIVERED_SERVER_KEY,
               "ca_crt": DELIVERED_CA_CRT, "client_crt_cname": CLIENT_CN}
     # Store immutable JSON, not a mutable baseline a teardown could refresh.
-    remote = json.dumps({"script": STAGING_SCRIPT_SHA256, "config": config, "port": raw_port,
+    remote = json.dumps({"scripts": list(STAGING_SCRIPT_SHA256S), "config": config, "port": raw_port,
                          "files": [hashlib.sha256(b).hexdigest() for b in data[:3]],
                          "fingerprint": hashlib.sha256(b"".join(data[:3])).hexdigest()})
     return MappingProxyType({"remote": remote, "dir": destination, "port": certs["port"],
@@ -214,17 +223,17 @@ def restore_local_generation(expected, metrics):
     refusing symlink/foreign-owner substitutions and modified frozen sources.
     """
     if not _local_intact(expected):
-        raise ValueError("Frozen Redfish generation changed")
+        raise LocalCleanupError("Frozen Redfish generation changed")
     directory = expected["canonical"]
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-        raise ValueError("Unsafe Redfish artifact directory")
+        raise LocalCleanupError("Unsafe Redfish artifact directory")
     names = (SERVER_CERT_NAME, SERVER_KEY_NAME, CA_CERT_NAME, CLIENT_CERT_NAME, CLIENT_KEY_NAME)
     for name, digest in zip(names, expected["digests"]):
         target = directory / name
         info = target.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise ValueError("Unsafe Redfish artifact target")
+            raise LocalCleanupError("Unsafe Redfish artifact target")
         if hashlib.sha256(target.read_bytes()).digest() == digest:
             continue
         with tempfile.NamedTemporaryFile(dir=str(directory), delete=False) as handle:

@@ -33,7 +33,8 @@ import pytest
 import requests
 
 from tests.redfish.certificate_cleanup import (
-    expected_ready, restore_expected_config, restore_local_generation, _local_intact,
+    expected_ready, LocalCleanupError, restore_expected_config,
+    restore_local_generation, _local_intact,
 )
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
@@ -144,15 +145,6 @@ def local_serial(path):
     return out.strip().split("=")[-1]
 
 
-def restore_session_port(duthost, port):
-    """Put the Redfish port back to the one the session started on."""
-    if port == DEFAULT_PORT:
-        duthost.shell('sonic-db-cli CONFIG_DB hdel "{}" port'.format(REDFISH_CONFIG_TABLE),
-                      module_ignore_errors=True)
-    else:
-        db_set(duthost, "CONFIG_DB", REDFISH_CONFIG_TABLE, port=str(port))
-
-
 def restart_service(duthost):
     """Restart the redfish service, the way an operator applies a port change."""
     duthost.shell("systemctl reset-failed redfish.service", module_ignore_errors=True)
@@ -258,6 +250,8 @@ def _restore_certificate_profile(duthost, certs, profile):
                                  expected_ready, duthost, expected, metrics, False),
                       "Redfish cleanup could not verify expected provisioned state")
         restore_local_generation(expected, metrics)
+    except (AssertionError, LocalCleanupError):
+        raise
     except Exception:
         # Do not publish arbitrary remote failure payloads in teardown reports.
         raise AssertionError("Redfish certificate cleanup failed ({})".format(profile)) from None
