@@ -1768,11 +1768,11 @@ class QosSaiBase(QosBase):
             for a_asic in all_asics:
                 a_asic.bgp_drop_rule(state="absent", **ipVersion)
 
-    @pytest.fixture(scope='class')
+    @pytest.fixture(scope='module')
     def freeze_mux_for_qos(
         self, duthosts, get_mux_status, tbinfo, upper_tor_host, lower_tor_host,  # noqa: F811
-        toggle_all_simulator_ports, active_active_ports, active_standby_ports,  # noqa: F811
-        mux_status_from_nic_simulator, nic_simulator_info  # noqa: F811
+        swapSyncd_on_selected_duts, toggle_all_simulator_ports, active_active_ports,  # noqa: F811
+        active_standby_ports, mux_status_from_nic_simulator, nic_simulator_info  # noqa: F811
     ):
         """Keep dual-ToR mux ports stable during QoS tests.
 
@@ -1930,9 +1930,14 @@ class QosSaiBase(QosBase):
             for tor_host in tor_hosts:
                 try:
                     tor_host.shell('sudo config muxcable mode auto all')
+                    # stopServices calls enable/disable_container_autorestart which runs
+                    # "config save -y" while mux ports are in manual mode; re-save auto mode
+                    # so subsequent config_reload (e.g. restore_default_syncd) does not revert
+                    # MUX_CABLE back to manual.
+                    tor_host.shell('sudo config save -y')
                 except Exception as e:
                     cleanup_errors.append(
-                        "failed to restore mux ports to auto mode on {}: {}".format(
+                        "failed to restore and save mux auto mode on {}: {}".format(
                             tor_host.hostname, e))
             for tor_host in tor_hosts:
                 try:
@@ -2583,7 +2588,10 @@ class QosSaiBase(QosBase):
         return
 
     @pytest.fixture(scope='module', autouse=True)
-    def dut_disable_ipv6(self, duthosts, tbinfo, lower_tor_host, swapSyncd_on_selected_duts, ip_type):  # noqa: F811
+    def dut_disable_ipv6(
+        self, duthosts, tbinfo, lower_tor_host, swapSyncd_on_selected_duts,  # noqa: F811
+        freeze_mux_for_qos, ip_type
+    ):
 
         if ip_type == "ipv6":
             logger.info("skip dut_disable_ipv6 fixture for ipv6")
