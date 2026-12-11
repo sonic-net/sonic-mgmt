@@ -6,6 +6,11 @@ from tests.common.helpers.voq_helpers import verify_no_routes_from_nexthop
 from tests.common.platform.device_utils import fanout_switch_port_lookup
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
+from tests.generic_config_updater.add_cluster.portchannel_helpers import (
+    get_peer_portchannel_min_links,
+    restore_peer_portchannel_min_links,
+    set_peer_portchannel_min_links,
+)
 import logging
 logger = logging.getLogger(__name__)
 
@@ -36,8 +41,27 @@ def _get_random_asic_with_pc(duthost):
         pytest.fail("{} has no ASICs with portchannels".format(duthost))
 
 
+def _select_portchannel(duthost, min_members):
+    if min_members == 1:
+        asic = _get_random_asic_with_pc(duthost)
+        config_facts = duthost.config_facts(source='persistent', asic_index=asic.asic_index)['ansible_facts']
+        portchannel = random.choice(list(config_facts['PORTCHANNEL']))
+        return asic, config_facts, portchannel, config_facts['PORTCHANNEL'][portchannel].get('members')
+
+    candidates = []
+    for asic in duthost.asics:
+        config_facts = duthost.config_facts(source='persistent', asic_index=asic.asic_index)['ansible_facts']
+        for name, config in config_facts.get('PORTCHANNEL', {}).items():
+            members = config.get('members') or []
+            if len(members) >= min_members:
+                candidates.append((asic, config_facts, name, members))
+    if not candidates:
+        pytest.skip("{} has no PortChannel with at least {} members".format(duthost, min_members))
+    return random.choice(candidates)
+
+
 @pytest.fixture(scope='module')
-def setup_teardown(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
+def setup_teardown(request, duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """
     Setup:
     Create a temporary test portchannel, moves members and IP from an existing portchannel
@@ -54,17 +78,8 @@ def setup_teardown(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
-    candidates = []
-    for candidate_asic in duthost.asics:
-        candidate_facts = duthost.config_facts(source='persistent',
-                                               asic_index=candidate_asic.asic_index)['ansible_facts']
-        for name, portchannel_config in candidate_facts.get('PORTCHANNEL', {}).items():
-            members = portchannel_config.get('members') or []
-            if len(members) > 1:
-                candidates.append((candidate_asic, candidate_facts, name, members))
-    if not candidates:
-        pytest.fail("{} has no PortChannel with at least two members".format(duthost))
-    asic, config_facts, portchannel, portchannel_members = random.choice(candidates)
+    asic, config_facts, portchannel, portchannel_members = _select_portchannel(
+        duthost, min_members=getattr(request, "param", 1))
 
     portchannel_ip = None
     if 'PORTCHANNEL_INTERFACE' in config_facts:
@@ -124,22 +139,24 @@ def single_member_peer(setup_teardown, duthosts, enum_rand_one_per_hwsku_fronten
 
     peer_lag = peer.get_portchannel_by_member(neighbors[members[0]]["port"])
     pytest_assert(peer_lag, "Could not determine the peer LAG for {}".format(members))
-    parent = ["interface {}".format(peer_lag)]
-    running_config = peer.eos_command(commands=["show running-config interfaces {}".format(peer_lag)])["stdout"][0]
-    original = [line.strip() for line in running_config.splitlines()
-                if line.strip().startswith("port-channel min-links ")]
-    pytest_assert(len(original) <= 1, "Ambiguous peer min-links configuration: {}".format(original))
-    if not original or int(original[0].split()[-1]) == 1:
+    original = get_peer_portchannel_min_links(peer, peer_lag)
+    logger.info("Original peer %s %s min_links=%s", peer.hostname, peer_lag, original)
+    if original in (None, 1):
         yield
         return
 
-    logger.info("Temporarily setting %s on %s to min-links 1; restoring %s afterward",
-                peer_lag, peer.hostname, original)
+    context = {
+        "host": peer,
+        "name": peer.hostname,
+        "portchannel": peer_lag,
+        "original_min_links": original,
+        "changed": True,
+    }
     try:
-        peer.eos_config(lines=["port-channel min-links 1"], parents=parent)
+        set_peer_portchannel_min_links(context, 1)
         yield
     finally:
-        peer.eos_config(lines=original, parents=parent)
+        restore_peer_portchannel_min_links(context)
 
 
 def test_voq_po_update(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
@@ -318,6 +335,7 @@ def test_voq_po_down_via_cli_update(duthosts, enum_rand_one_per_hwsku_frontend_h
 
 
 @pytest.mark.parametrize("flap_method", ["local", "remote"])
+@pytest.mark.parametrize("setup_teardown", [pytest.param(2, id="multi-member")], indirect=True)
 def test_voq_po_member_down_update(duthosts, enum_rand_one_per_hwsku_frontend_hostname,
                                    setup_teardown, single_member_peer, fanouthosts, flap_method):
     """
