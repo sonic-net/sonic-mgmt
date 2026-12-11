@@ -3,9 +3,11 @@
 """
     Scripts for getting test scripts in impacted area
     Example:
-        python impacted_area_testing/get_test_scripts.py vrf,gnmi ../tests
+        python impacted_area_testing/get_test_scripts.py --features vrf,gnmi --location ../tests
+        python impacted_area_testing/get_test_scripts.py --diff-base origin/master --location ../tests
 
-    It will get all test scripts in specific impacted area.
+    It will get all test scripts in specific impacted area, or the scripts impacted by the changes
+    from the diff base to HEAD (see impact_rules.py).
 """
 import os
 import re
@@ -14,10 +16,16 @@ import json
 import argparse
 import functools
 from natsort import natsorted
-from constant import PR_TOPOLOGY_TYPE, EXCLUDE_TEST_SCRIPTS, CONTROL_PLANE_DEDUP_RULES
+from constant import (PR_TOPOLOGY_TYPE, EXCLUDE_TEST_SCRIPTS, CONTROL_PLANE_DEDUP_RULES,
+                      REQUIRED_PR_CHECKER_JOBS, MULTI_ASIC_T1_CHECKER)
+from impact_rules import job_enabled, select_impacted_scripts
 
-VPP_TOPOLOGY = "t1-lag-vpp"
-VPP_CHECKER = "t1-lag-vpp_checker"
+VPP_TOPOLOGY_CHECKERS = {
+    "t0-vpp": "t0-vpp_checker",
+    "t1-lag-vpp": "t1-lag-vpp_checker",
+    "dualtor-aa-vpp": "dualtor-aa-vpp_checker",
+    "dualtor-vpp": "dualtor-vpp_checker",
+}
 
 
 def topo_name_to_topo_checker(topo_name):
@@ -59,7 +67,7 @@ def distribute_scripts_to_PR_checkers(match, script_name, test_scripts_per_topol
                 test_scripts_per_topology_checker[topology_checker].append(script_name)
 
 
-def load_vpp_test_scripts_allowlist():
+def load_vpp_test_scripts_allowlist(vpp_topology):
     pr_test_scripts_path = os.path.abspath(os.path.join(
         os.path.dirname(os.path.dirname(__file__)),
         "pr_test_scripts.yaml"
@@ -81,18 +89,18 @@ def load_vpp_test_scripts_allowlist():
             )
         )
 
-    if not isinstance(pr_test_scripts, dict) or VPP_TOPOLOGY not in pr_test_scripts:
+    if not isinstance(pr_test_scripts, dict) or vpp_topology not in pr_test_scripts:
         raise Exception(
             "Missing {} allowlist in {}".format(
-                VPP_TOPOLOGY, pr_test_scripts_path
+                vpp_topology, pr_test_scripts_path
             )
         )
 
-    vpp_scripts = pr_test_scripts[VPP_TOPOLOGY]
+    vpp_scripts = pr_test_scripts[vpp_topology]
     if not isinstance(vpp_scripts, list):
         raise Exception(
             "{} allowlist in {} must be a list".format(
-                VPP_TOPOLOGY, pr_test_scripts_path
+                vpp_topology, pr_test_scripts_path
             )
         )
 
@@ -160,23 +168,32 @@ def collect_scripts_by_topology_type(features: str, location: str) -> dict:
         except Exception as e:
             raise Exception('Exception occurred while trying to get topology in {}, error {}'.format(s, e))
 
-    vpp_scripts = build_vpp_impacted_scripts(
-        raw_impacted_scripts,
-        load_vpp_test_scripts_allowlist()
-    )
-    if vpp_scripts:
-        test_scripts_per_topology_checker[VPP_CHECKER] = vpp_scripts
+    for vpp_topology, vpp_checker in VPP_TOPOLOGY_CHECKERS.items():
+        vpp_scripts = build_vpp_impacted_scripts(
+            raw_impacted_scripts,
+            load_vpp_test_scripts_allowlist(vpp_topology)
+        )
+        if vpp_scripts:
+            test_scripts_per_topology_checker[vpp_checker] = vpp_scripts
 
     return {k: v for k, v in test_scripts_per_topology_checker.items() if v}
 
 
-def dedup_control_plane_tests(scripts_per_checker, location):
+def dedup_control_plane_tests(scripts_per_checker, location, include_jobs="all"):
     """
     Remove control-plane tests from checkers based on CONTROL_PLANE_DEDUP_RULES.
 
     For each (keep_in, remove_from) rule, control-plane tests that appear in both
     checkers are removed from 'remove_from'. Data-plane tests (PTF/Scapy traffic)
     are always kept in both because forwarding behavior differs across topologies.
+
+    A rule only applies when *include_jobs* (the pipeline's INCLUDE_JOBS) enables
+    a job of REQUIRED_PR_CHECKER_JOBS for 'keep_in', so a script is never dropped
+    in favour of a job that will not run or whose failures do not fail the build.
+
+    The multi-asic-t1 job also reads t1_checker. If the dedup changes t1_checker,
+    its original list is kept under MULTI_ASIC_T1_CHECKER for that job, so only
+    the t1-lag job loses the deduped scripts.
 
     Rules are evaluated against a snapshot of the original checker contents so that
     rule ordering does not affect the result.
@@ -193,10 +210,17 @@ def dedup_control_plane_tests(scripts_per_checker, location):
         if keep_in == remove_from:
             logging.warning("Dedup rule has identical keep_in and remove_from '%s', skipping", keep_in)
             continue
+        if not any(job_enabled(job, include_jobs) for job in REQUIRED_PR_CHECKER_JOBS.get(keep_in, [])):
+            logging.info(
+                "INCLUDE_JOBS '%s' runs no required job for %s, skipping dedup of %s",
+                include_jobs, keep_in, remove_from
+            )
+            continue
         validated_rules.append((keep_in, remove_from))
 
     # Snapshot original checker contents so rules are order-independent
     original_contents = {k: set(v) for k, v in scripts_per_checker.items()}
+    original_t1 = list(scripts_per_checker.get("t1_checker", []))
 
     for keep_in, remove_from in validated_rules:
         keep_scripts = original_contents.get(keep_in, set())
@@ -229,6 +253,9 @@ def dedup_control_plane_tests(scripts_per_checker, location):
             logging.debug(
                 "Dedup %s: dropping %s", remove_from, dropped
             )
+
+    if original_t1 and scripts_per_checker.get("t1_checker") != original_t1:
+        scripts_per_checker[MULTI_ASIC_T1_CHECKER] = original_t1
 
     # Remove empty checkers to avoid spawning empty PR jobs
     return {k: v for k, v in scripts_per_checker.items() if v}
@@ -389,16 +416,20 @@ def _collect_conftest_files(filepath, location):
 
     pytest discovers fixtures by walking up the directory tree; a test
     file implicitly imports fixtures from every conftest.py above it.
+
+    The conftest.py directly in *location* is skipped. It applies to every
+    test, so it cannot tell data-plane tests from control-plane ones, and
+    tests/conftest.py imports ptf, which would mark every test as data-plane.
     """
     conftests = []
     directory = os.path.dirname(os.path.abspath(filepath))
     location_abs = os.path.abspath(location) if location else ""
     while location_abs and directory.startswith(location_abs):
+        if directory == location_abs:
+            break
         conftest = os.path.join(directory, "conftest.py")
         if os.path.isfile(conftest) and conftest != os.path.abspath(filepath):
             conftests.append(conftest)
-        if directory == location_abs:
-            break
         parent = os.path.dirname(directory)
         if parent == directory:
             break
@@ -415,7 +446,7 @@ def _has_traffic_pattern(filepath, location="", depth=0):
     to avoid accidentally deduping tests we can't inspect.
 
     At depth 0 (the test file itself), also scans conftest.py files in
-    the directory chain up to *location*, since pytest fixtures defined
+    the directory chain below *location*, since pytest fixtures defined
     there are implicitly available to the test.
     """
     if depth > 2:
@@ -471,18 +502,34 @@ def _detect_data_plane_tests(script_names, location):
     return data_plane
 
 
-def main(features, location):
-    scripts_list = collect_scripts_by_topology_type(features, location)
-    scripts_list = dedup_control_plane_tests(scripts_list, location)
+def main(features, location, dedup_control_plane=False, include_jobs="all", diff_base=""):
+    if diff_base:
+        scripts_list = select_impacted_scripts(collect_scripts_by_topology_type("", location), diff_base, location,
+                                               include_jobs)
+    else:
+        scripts_list = collect_scripts_by_topology_type(features, location)
+    if dedup_control_plane:
+        scripts_list = dedup_control_plane_tests(scripts_list, location, include_jobs)
     print(json.dumps(scripts_list))
 
 
 if __name__ == '__main__':
+    # Logs go to stderr, the pipeline reads the scripts from stdout.
+    logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser()
-    parser.add_argument("--features", help="Impacted area", nargs='?', const="", type=str, default="")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--features", help="Impacted area", nargs='?', const="", type=str, default="")
+    selection.add_argument("--diff-base", type=str, default="",
+                           help="Select the scripts impacted by the changes from this commit to HEAD.")
     parser.add_argument("--location", help="The location of folder `tests`", type=str, default="")
+    parser.add_argument("--dedup-control-plane", action="store_true",
+                        help="Apply CONTROL_PLANE_DEDUP_RULES. PR builds use this; the baseline keeps every script.")
+    parser.add_argument("--include-jobs", type=str, default="all",
+                        help="INCLUDE_JOBS of the pipeline. A changed topology that no enabled job of "
+                             "REQUIRED_PR_CHECKER_JOBS deploys is checked against the testbed file, and a dedup "
+                             "rule only applies when this enables such a job for the rule's keep_in checker.")
     args = parser.parse_args()
 
     features = args.features
     location = args.location
-    main(features, location)
+    main(features, location, args.dedup_control_plane, args.include_jobs, args.diff_base)

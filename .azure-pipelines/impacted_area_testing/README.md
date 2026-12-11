@@ -28,7 +28,7 @@ sonic-mgmgt
            | - ......      -----|
 ```
 Under sonic-mgmt, there are several top-level folders such as `.azure-pipelines`, `ansible`, `docs`, `tests`, and more.
-Except for the `tests` folder, we classify all other folders as part of the shared section of the repo.
+Except for the `tests` folder and the files whose impact is known (see Design), we classify all other folders as part of the shared section of the repo.
 
 Within the `tests` folder, there are multiple second-level directories.
 Among them, the common folder is also considered part of the shared section.
@@ -46,14 +46,55 @@ To achieve our goal, we carried out some preparatory work by eliminating these c
 ## Design
 ### Impcated Area
 To take advantage of such code structure, we introduce a new term called `impacted area`, which represents the scope of PR testing.
-The `impacted area` can be defined by specific features, so that we can narrow down the scope into folders.
+`get_test_scripts.py --diff-base <commit>` keeps, from the full list of each PR checker, only the scripts that the changed files can impact.
+The rules are in `impact_rules.py`.
 
-This term can be elaborated as follows:
-- If the changes are confined to a specific feature folder, we can narrow the scope of testing to only include files within that folder.
-As files in other feature folders remain unaffected and do not require testing.
-- If the changes affect the common components, we cannot narrow the testing scope and must run all test scripts to ensure comprehensive coverage, as they are commonly used by other features.
+We can determine the changed files using command `git diff`.
+In a PR build, the diff is taken against the first parent of the PR's merge commit, which is the target branch tip.
+A pipeline of another repository, such as sonic-buildimage, runs the PR tests on a checkout of sonic-mgmt whose diff has nothing to do with the change under test.
+`get-impacted-area.yml` passes no diff base when the checked-out commit is not the source version of the build, so such a build runs every script.
+The diff uses `--no-renames`, so it lists both the old path and the new path of a moved file.
+Files excluded from the PR trigger in `azure-pipelines.yml` (`.github`, `docs`, `sdn_tests`, `LICENSE` and `*.md`) cannot affect test results, so they are ignored (`EXCLUDED_PATHS`).
+Each other file is classified by the first matching rule:
 
-We can determine the impcated area using command `git diff`.
+| Changed file | Selected scripts |
+|---|---|
+| Unit tests of the pipelines, such as `test_get_test_scripts.py` | None |
+| Files that build and run the PR test plans, such as `azure-pipelines.yml`, `pr_test_template.yml`, `test_plan.py` and this folder | Every script |
+| `pr_test_scripts.yaml` | The scripts added to a test set, and the scripts of a changed `specific_param` entry, on the checkers whose jobs read the test set. `test_plan.py` reads the test set named by the job's topology (`PR_CHECKER_TOPOLOGIES`) |
+| Files that do not affect a test run, such as other pipelines, linter settings, `spytest`, `tools` and the unit tests of ansible modules | None |
+| `ansible/vars/topo_*.yml` | The full lists of the checkers deploying the topology, directly or through a symlink. Every test plan parses the topology of every testbed in `ansible/vtestbed.yaml` (`tests/common/testbed.py`), so a topology that no enabled required job deploys selects every script if a testbed there uses it or if that file cannot be read. No checker deploying such a topology has scripts and a job of `REQUIRED_PR_CHECKER_JOBS` that `INCLUDE_JOBS` enables, as for `t0-64` and `dualtor-vpp`, or for `t0` with `INCLUDE_JOBS` `t0_csonic_job,t1_job`. A HwSKU topology file, which has no `topology` key, also selects every script |
+| `ansible/roles/eos/templates/*` | The full lists of the cEOS neighbour checkers whose topologies render the template |
+| Other files of `ansible/roles/eos` or `ansible/roles/sonic` | The full lists of the cEOS or SONiC neighbour checkers |
+| `tests/common/plugins/conditional_mark/tests_mark_conditions*.yaml` | The scripts matched by the changed keys |
+| A script in the list of a checker | The script |
+| Another test module, or a unit test | None |
+| Shared test code: files at the top of `tests`, under `tests/common*` or `tests/scripts`, or in a folder without test scripts, such as `saitests` and `ptftests` | Every script |
+| Any other file under `tests` | The scripts of its feature folder |
+| Any other file | Every script |
+
+A changed file under `tests` also selects what the files depending on it select, transitively, so a file that shared test code depends on selects every script:
+- The importers of a python file, following imports and the `pytest_plugins` of conftest files.
+  A star import of a package also imports the submodules that its `__all__` names, so it may load any of them.
+- The callers of `importlib.import_module`, `__import__` and `pytest.importorskip` that may load a python file.
+  The module name is traced through str literals, f-strings, `+`, `%`, `str.format`, conditional expressions and the assignments of the names it uses.
+  A part that cannot be traced matches any name, a name that cannot be traced at all matches any module under the folder of the caller, and more than 16 possible names match any module.
+  The fromlist of `__import__` also imports the submodules it names, or any submodule of the package for a `*` or a fromlist that cannot be traced.
+- The files that name the path relative to `tests` of a helper or data file of a feature folder, such as `tests/common/arp_utils.py` naming `arp/files/ferret.py`.
+  Only the str literals of a python file count, not its docstrings or comments. The conditional mark files only name the scripts they mark, so they do not count.
+
+A file that a symlink under `tests` points to is also classified as the symlink's path.
+For example, `tests/acl/templates/acltb_table.j2` also selects the `show_techsupport` scripts.
+
+An empty diff, as in a build of the target branch, or a failure to classify the changes selects every script.
+If every changed file is ignored or has no impact, no checker runs.
+`get_test_scripts.py` logs the rule matched by each file to stderr, so the "Get impacted area" step shows why each script was selected.
+
+The rules cannot follow a path built from parts, a reference from outside `tests`, a module loaded from a computed file path, such as by `importlib.util.spec_from_file_location`, or a module name passed between functions.
+A bare import that only resolves with the folder of the running script on `sys.path`, such as `import proto_utils` in `tests/common/ha/smartswitch_ha_gnmi_utils.py`, loads a module of the feature folder of that script, which a change to the module selects.
+Baseline testing (see Safeguard) still runs every script.
+
+The `Pre_test` stage of `azure-pipelines.yml` runs the unit tests of this folder, so a change that breaks the rules fails before any test plan is created.
 
 ### Distribute scripts to PR checkers
 In our new PR test, we will have multiple PR checkers classified by topology type.
@@ -94,6 +135,10 @@ ensuring that the workload is balanced of each instance.
 Ideally, each instance will run its assigned scripts in approximately 1.5 hours,
 leaving additional time for tasks such as testbed preparation and clean-up and keeping the total runtime within 2 hours.
 
+`calculate-instance-numbers.yml` reuses `jq` when it is already available on the agent.
+Otherwise it installs `jq` with the existing APT lock timeout and fails the step immediately if installation fails.
+Preinstalling `jq` on agents avoids per-job APT operations and contention with background updates.
+
 ## Advantages
 Impacted area based PR testing runs test scripts on demand, reducing the overall scale of the PR test and saving execution time.
 And instances will be allocated as needed, resulting in more cost-efficient resource usage.
@@ -103,4 +148,7 @@ Additionally, the PR testing will be more flexible as we can collect test script
 As impacted area based PR testing would not cover all test scripts, we need a safeguard to run all test scripts daily to prevent any unforeseen issues.
 Fortunately, we have Baseline testing to do so.
 Baseline testing involves running all test scripts in the test plan daily to ensure the overall stability of the system and identify potential issues.
+For the same reason, the control-plane dedup in `CONTROL_PLANE_DEDUP_RULES` only applies to PR builds, so baseline testing still runs every script on every topology.
+Within a PR build, a dedup rule only applies when `INCLUDE_JOBS` enables a job that runs the checker keeping the script (see `PR_CHECKER_JOBS`). Jobs with `continueOnError: true` (`OPTIONAL_PR_JOBS`, such as the t0 cSONiC job) do not count, because their failures do not fail the build.
+The dedup also only affects the t1-lag job: the multi-asic-t1 job keeps the original `t1_checker` list, which is passed as `multi-asic-t1-lag_checker` when the dedup changes `t1_checker`.
 We conduct five rounds of baseline testing each day, and if any issues are detected, an ADO is automatically created, and email alerts are sent to notify the relevant teams.

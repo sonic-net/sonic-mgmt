@@ -52,7 +52,6 @@ rules_per_platform = {
     '7060CX': 256,
     '7060DX5': DEFAULT_MAX_ACL_ENTRIES,
     '7060X6': 767,
-    '7170': DEFAULT_MAX_ACL_ENTRIES,
     '7260CX3': 512,
     '7280CR3': DEFAULT_MAX_ACL_ENTRIES,
     '7800R3': DEFAULT_MAX_ACL_ENTRIES,
@@ -177,7 +176,15 @@ def prepare_test_port(rand_selected_dut, tbinfo):
 
     ports = list(mg_facts['minigraph_portchannels'])
     if not ports:
-        ports = mg_facts["minigraph_acls"]["DataAcl"]
+        # minigraph_acls only contains a data-plane ACL entry when that ACL has
+        # front-panel members attached, so the key can be legitimately absent.
+        # Match case-insensitively and default to an empty list so we fall through
+        # to the pytest.skip below instead of raising KeyError.
+        ports = next(
+            (members for name, members in mg_facts["minigraph_acls"].items()
+             if name.lower() == "dataacl"),
+            [],
+        )
 
     dut_port = ports[0] if ports else None
 
@@ -212,7 +219,7 @@ def prepare_test_port(rand_selected_dut, tbinfo):
 
     dst_ip_addr = None
     if tbinfo["topo"]['name'] in ["t1-isolated-d28u1", "t1-isolated-d56u2", "t1-isolated-d448u15-lag",
-                                  "t1-isolated-d56u1-lag", "t1-f2-d10u8"] or topo == "m1":
+                                  "t1-isolated-d56u1-lag", "t1-f2-d10u8", "t1-f2-d10u8-32"] or topo == "m1":
         dst_ip_addr = random.choices(list(upstream_port_neighbor_ips.values()))
     return ptf_src_port, upstream_port_ids, dut_port, dst_ip_addr
 

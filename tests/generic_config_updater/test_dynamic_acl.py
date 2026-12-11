@@ -23,9 +23,10 @@ from tests.common import constants
 
 import ptf.testutils as testutils
 
-from ipaddress import ip_network, IPv6Network, IPv4Network
+from ipaddress import ip_interface, ip_network, IPv6Network, IPv4Network
 
 from tests.common.fixtures.ptfhost_utils import remove_ip_addresses     # noqa: F401
+from tests.common.fixtures.ptfhost_utils import run_icmp_responder     # noqa: F401
 from tests.common.gu_utils import expect_op_success, expect_op_failure
 from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
 from tests.common.gu_utils import apply_formed_json_patch
@@ -35,8 +36,10 @@ from tests.generic_config_updater.gu_utils import format_and_apply_template, loa
 from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_rand_selected_tor  # noqa: F401
 from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports  # noqa: F401
 from tests.common.dualtor.dual_tor_utils import setup_standby_ports_on_rand_unselected_tor  # noqa: F401
+from tests.common.dualtor.dual_tor_utils import show_muxcable_status
+from tests.common.dualtor.dual_tor_common import mux_config  # noqa: F401
 from tests.common.utilities import get_all_upstream_neigh_type, get_all_downstream_neigh_type, \
-    increment_ipv4_addr, increment_ipv6_addr, is_ipv6_only_topology
+    increment_ipv4_addr, increment_ipv6_addr, is_ipv6_only_topology, wait_until
 from tests.common.dualtor.dual_tor_utils import rand_selected_interface  # noqa: F401
 from tests.common.dualtor.dual_tor_mock import set_mux_state  # noqa: F401
 
@@ -49,6 +52,8 @@ logger = logging.getLogger(__name__)
 CREATE_CUSTOM_TABLE_TYPE_FILE = "create_custom_table_type.json"
 CREATE_CUSTOM_TABLE_TEMPLATE = "create_custom_table.j2"
 CREATE_FORWARD_RULES_TEMPLATE = "create_forward_rules.j2"
+CREATE_SRC_IP_FORWARD_RULE_TEMPLATE = "create_src_ip_forward_rule.j2"
+CREATE_SRC_IPV6_FORWARD_RULE_TEMPLATE = "create_src_ipv6_forward_rule.j2"
 CREATE_FORWARD_RULES_SAME_PRIORITY_TEMPLATE = "create_forward_rules_same_priority.j2"
 CREATE_SECONDARY_FORWARD_RULES_TEMPLATE = "create_secondary_forward_rules.j2"
 CREATE_INITIAL_DROP_RULE_TEMPLATE = "create_initial_drop_rule.j2"
@@ -57,6 +62,7 @@ CREATE_THREE_DROP_RULES_TEMPLATE = "create_three_drop_rules.j2"
 CREATE_ARP_FORWARD_RULE_FILE = "create_arp_forward_rule.json"
 CREATE_NDP_FORWARD_RULE_FILE = "create_ndp_forward_rule.json"
 CREATE_DHCP_FORWARD_RULE_FILE = "create_dhcp_forward_rule_both.json"
+CREATE_ICMP_IPV4V6_DST_IP_FORWARD_RULES_TEMPLATE = "create_icmp_ipv4v6_dst_ip_forward_rules.j2"
 REPLACE_RULES_TEMPLATE = "replace_rules.j2"
 REPLACE_NONEXISTENT_RULE_FILE = "replace_nonexistent_rule.json"
 REMOVE_RULE_TEMPLATE = "remove_rule.j2"
@@ -666,19 +672,20 @@ def verify_expected_packet_behavior_standby(exp_pkt, ptfadapter, setup, itfs, ex
         testutils.verify_packet_any_port(ptfadapter, exp_pkt, rx_ports, timeout=20)
 
 
-def generate_packets(setup, tbinfo, dst_ip=DST_IP_FORWARDED_ORIGINAL, dst_ipv6=DST_IPV6_FORWARDED_ORIGINAL):
-    """Generate packets that match the destination IP of given ips.
+def generate_packets(setup, tbinfo, dst_ip=DST_IP_FORWARDED_ORIGINAL, dst_ipv6=DST_IPV6_FORWARDED_ORIGINAL,
+                     src_ip=IP_SOURCE, src_ipv6=IPV6_SOURCE):
+    """Generate packets that match the source and destination IPs of given ips.
     If no IP is given, default to our original forwarding ips"""
 
     packets = {}
     if not is_ipv6_only_topology(tbinfo):
         packets["IPV4"] = testutils.simple_tcp_packet(eth_dst=setup["router_mac"],
-                                                      ip_src=IP_SOURCE,
+                                                      ip_src=src_ip,
                                                       ip_dst=dst_ip,
                                                       ip_ttl=64)
 
     packets["IPV6"] = testutils.simple_tcpv6_packet(eth_dst=setup["router_mac"],
-                                                    ipv6_src=IPV6_SOURCE,
+                                                    ipv6_src=src_ipv6,
                                                     ipv6_dst=dst_ipv6)
 
     return packets
@@ -768,6 +775,44 @@ def dynamic_acl_create_forward_rules(duthost, setup):
         expect_op_success(duthost, output)
 
     expect_acl_rule_match(duthost, "RULE_1", expected_rule_1_content, setup)
+    expect_acl_rule_match(duthost, "RULE_2", expected_rule_2_content, setup)
+
+
+def dynamic_acl_create_src_ip_forward_rule(duthost, setup):
+    """Create a source IPv4 forward ACL rule"""
+
+    IPV4_SUBNET = IP_SOURCE + "/32"
+
+    extra_vars = {
+        'ipv4_subnet': IPV4_SUBNET
+        }
+
+    outputs = format_and_apply_template(duthost, CREATE_SRC_IP_FORWARD_RULE_TEMPLATE, extra_vars, setup)
+
+    expected_rule_1_content = ["DYNAMIC_ACL_TABLE", "RULE_1", "900", "FORWARD", "SRC_IP: " + IPV4_SUBNET, "Active"]
+
+    for output in outputs:
+        expect_op_success(duthost, output)
+
+    expect_acl_rule_match(duthost, "RULE_1", expected_rule_1_content, setup)
+
+
+def dynamic_acl_create_src_ipv6_forward_rule(duthost, setup):
+    """Create a source IPv6 forward ACL rule"""
+
+    IPV6_SUBNET = IPV6_SOURCE + "/128"
+
+    extra_vars = {
+        'ipv6_subnet': IPV6_SUBNET
+        }
+
+    outputs = format_and_apply_template(duthost, CREATE_SRC_IPV6_FORWARD_RULE_TEMPLATE, extra_vars, setup)
+
+    expected_rule_2_content = ["DYNAMIC_ACL_TABLE", "RULE_2", "899", "FORWARD", "SRC_IPV6: " + IPV6_SUBNET, "Active"]
+
+    for output in outputs:
+        expect_op_success(duthost, output)
+
     expect_acl_rule_match(duthost, "RULE_2", expected_rule_2_content, setup)
 
 
@@ -913,16 +958,37 @@ def dynamic_acl_create_arp_forward_rule(duthost, setup):
 
 
 def dynamic_acl_create_ndp_forward_rule(duthost, setup):
-    "Create an NDP forwarding rule with high priority"
+    """Create high priority forwarding rules for ICMPv6 types 133, 135, and 136"""
 
     outputs = load_and_apply_json_patch(duthost, CREATE_NDP_FORWARD_RULE_FILE, setup, is_asic_specific=True)
 
     for output in outputs:
         expect_op_success(duthost, output)
 
-    expected_rule_content = ["DYNAMIC_ACL_TABLE", "NDP_RULE", "897", "FORWARD", "IP_PROTOCOL: 58", "Active"]
+    expected_rule_9100_content = ["DYNAMIC_ACL_TABLE",
+                                  "RULE_9100", "900",
+                                  "FORWARD",
+                                  "IP_PROTOCOL: 58",
+                                  "ICMPV6_TYPE: 133",
+                                  "Active"]
 
-    expect_acl_rule_match(duthost, "NDP_RULE", expected_rule_content, setup)
+    expected_rule_9101_content = ["DYNAMIC_ACL_TABLE",
+                                  "RULE_9101", "899",
+                                  "FORWARD",
+                                  "IP_PROTOCOL: 58",
+                                  "ICMPV6_TYPE: 135",
+                                  "Active"]
+
+    expected_rule_9102_content = ["DYNAMIC_ACL_TABLE",
+                                  "RULE_9102", "898",
+                                  "FORWARD",
+                                  "IP_PROTOCOL: 58",
+                                  "ICMPV6_TYPE: 136",
+                                  "Active"]
+
+    expect_acl_rule_match(duthost, "RULE_9100", expected_rule_9100_content, setup)
+    expect_acl_rule_match(duthost, "RULE_9101", expected_rule_9101_content, setup)
+    expect_acl_rule_match(duthost, "RULE_9102", expected_rule_9102_content, setup)
 
 
 def dynamic_acl_create_dhcp_forward_rule(duthost, setup):
@@ -1089,7 +1155,73 @@ def dynamic_acl_apply_forward_scale_rules(duthost, setup):
         expect_op_success(duthost, output)
 
     for rule_name, expected_content in expected_rule_contents.items():
-        expect_acl_rule_match(duthost, rule_name, expected_content, setup)
+        # Scale patch adds ~150 rules at once; orchagent programs them to the ASIC
+        # asynchronously in lexicographic order, so allow a longer settle window.
+        expect_acl_rule_match(duthost, rule_name, expected_content, setup, timeout=60)
+
+
+def dynamic_acl_create_icmp_dst_ip_forward_rules(duthost, setup):
+    """Allow IPv4 and IPv6 heartbeat traffic above the scale rules."""
+    if not setup["is_dualtor"]:
+        return
+
+    # Render and verify each ToR separately; the shared helpers otherwise also target its peer.
+    dut_setup = dict(setup, is_dualtor=False)
+    for dut in [duthost, setup["rand_unselected_dut"]]:
+        config_facts = dut.get_running_config_facts()
+        loopback_config = config_facts.get("LOOPBACK_INTERFACE", {}).get("Loopback2", {})
+        extra_vars = {}
+        for subnet in loopback_config:
+            if "/" not in subnet:
+                continue
+            address = ip_interface(subnet).ip
+            extra_vars["ipv{}_subnet".format(address.version)] = "{}/{}".format(address, address.max_prefixlen)
+
+        pytest_assert("ipv4_subnet" in extra_vars and "ipv6_subnet" in extra_vars,
+                      "{} requires IPv4 and IPv6 Loopback2 heartbeat addresses".format(dut.hostname))
+        outputs = format_and_apply_template(
+            dut, CREATE_ICMP_IPV4V6_DST_IP_FORWARD_RULES_TEMPLATE, extra_vars, dut_setup)
+        for output in outputs:
+            expect_op_success(dut, output)
+
+        expected_rules = {
+            "ICMP_IPV4_DST_IP": [
+                "DYNAMIC_ACL_TABLE", "ICMP_IPV4_DST_IP", "900", "FORWARD",
+                "IP_PROTOCOL: 1", "DST_IP: " + extra_vars["ipv4_subnet"], "Active"
+            ],
+            "ICMP_IPV6_DST_IP": [
+                "DYNAMIC_ACL_TABLE", "ICMP_IPV6_DST_IP", "899", "FORWARD",
+                "IP_PROTOCOL: 58", "DST_IPV6: " + extra_vars["ipv6_subnet"], "Active"
+            ]
+        }
+        for rule_name, expected_content in expected_rules.items():
+            expect_acl_rule_match(dut, rule_name, expected_content, dut_setup, timeout=60)
+
+
+def dynamic_acl_verify_mux_health(duthost, setup, mux_config):  # noqa: F811
+    """Check all configured MUX ports on both ToRs within one polling window."""
+    if not setup["is_dualtor"]:
+        return
+
+    pytest_assert(mux_config, "No configured MUX ports found on dual-ToR testbed")
+    failed_ports = {}
+
+    def mux_ports_healthy():
+        failed_ports.clear()
+        for dut in [duthost, setup["rand_unselected_dut"]]:
+            mux_status = show_muxcable_status(dut)
+            failed_ports[dut.hostname] = {
+                port: mux_status.get(port)
+                for port in mux_config
+                if mux_status.get(port, {}).get("health") != "healthy"
+            }
+        if any(failed_ports.values()):
+            logger.warning("MUX ports unhealthy or missing: %s", failed_ports)
+            return False
+        return True
+
+    pytest_assert(wait_until(10, 1, 0, mux_ports_healthy),
+                  "MUX ports unhealthy or missing after ACL scale test: {}".format(failed_ports))
 
 
 def dynamic_acl_apply_drop_scale_rules(duthost, setup):
@@ -1120,7 +1252,7 @@ def dynamic_acl_apply_drop_scale_rules(duthost, setup):
 
         expect_op_success(duthost, output)
 
-    expect_acl_rule_match(duthost, rule_name, expected_content, setup)
+    expect_acl_rule_match(duthost, rule_name, expected_content, setup, timeout=60)
 
 
 def dynamic_acl_remove_ip_forward_rule(duthost, ip_type, setup):
@@ -1177,8 +1309,8 @@ def test_gcu_acl_arp_rule_creation(rand_selected_dut,
                                    dynamic_acl_create_table,
                                    prepare_ptf_intf_and_ip,
                                    toggle_all_simulator_ports_to_rand_selected_tor, tbinfo):  # noqa: F811
-    """Test that we can create a blanket ARP/NDP packet forwarding rule with GCU, and that ARP/NDP packets
-    are correctly forwarded while all others are dropped."""
+    """Test that we can create ARP and type-specific NDP packet forwarding rules with GCU, and that ARP/NDP packets
+    are correctly forwarded while other test traffic is dropped."""
 
     ip_address_for_test, _, ptf_intf_index, port_name = prepare_ptf_intf_and_ip
 
@@ -1298,6 +1430,53 @@ def test_gcu_acl_forward_rule_priority_respected(rand_selected_dut,
                                packets_dropped=True)
 
 
+def test_gcu_acl_src_ip_forward_rule_priority_respected(rand_selected_dut,
+                                                        rand_unselected_dut,
+                                                        ptfadapter,
+                                                        setup,
+                                                        dynamic_acl_create_table,
+                                                        toggle_all_simulator_ports_to_rand_selected_tor,  # noqa: F811
+                                                        tbinfo):
+    """Test that packets matching a source IPv4 forward rule are forwarded despite a lower priority drop rule,
+    and that packets with a different source IPv4 address are dropped"""
+
+    if is_ipv6_only_topology(tbinfo):
+        pytest.skip("IPv4 traffic is not supported on IPv6-only topologies, skipping test.")
+
+    dynamic_acl_create_src_ip_forward_rule(rand_selected_dut, setup)
+    dynamic_acl_create_secondary_drop_rule(rand_selected_dut, setup)
+
+    forward_packets = generate_packets(setup, tbinfo)
+    drop_packets = generate_packets(setup, tbinfo, src_ip=increment_ipv4_addr(IP_SOURCE, 1))
+
+    dynamic_acl_verify_packets(setup, ptfadapter, packets={"IPV4": forward_packets["IPV4"]},
+                               packets_dropped=False)
+    dynamic_acl_verify_packets(setup, ptfadapter, packets={"IPV4": drop_packets["IPV4"]},
+                               packets_dropped=True)
+
+
+def test_gcu_acl_src_ipv6_forward_rule_priority_respected(rand_selected_dut,
+                                                          rand_unselected_dut,
+                                                          ptfadapter,
+                                                          setup,
+                                                          dynamic_acl_create_table,
+                                                          toggle_all_simulator_ports_to_rand_selected_tor,  # noqa: F811
+                                                          tbinfo):
+    """Test that packets matching a source IPv6 forward rule are forwarded despite a lower priority drop rule,
+    and that packets with a different source IPv6 address are dropped"""
+
+    dynamic_acl_create_src_ipv6_forward_rule(rand_selected_dut, setup)
+    dynamic_acl_create_secondary_drop_rule(rand_selected_dut, setup)
+
+    forward_packets = generate_packets(setup, tbinfo)
+    drop_packets = generate_packets(setup, tbinfo, src_ipv6=increment_ipv6_addr(IPV6_SOURCE, 1))
+
+    dynamic_acl_verify_packets(setup, ptfadapter, packets={"IPV6": forward_packets["IPV6"]},
+                               packets_dropped=False)
+    dynamic_acl_verify_packets(setup, ptfadapter, packets={"IPV6": drop_packets["IPV6"]},
+                               packets_dropped=True)
+
+
 def test_gcu_acl_forward_rule_same_priority(rand_selected_dut,
                                             rand_unselected_dut,
                                             ptfadapter,
@@ -1378,13 +1557,15 @@ def test_gcu_acl_forward_rule_removal(rand_selected_dut,
 
 
 def test_gcu_acl_scale_rules(rand_selected_dut, rand_unselected_dut, ptfadapter, setup, dynamic_acl_create_table,
-                             toggle_all_simulator_ports_to_rand_selected_tor, tbinfo):  # noqa:F811
+                             toggle_all_simulator_ports_to_rand_selected_tor, tbinfo, mux_config):  # noqa:F811
     """Perform a scale test, creating 150 forward rules with top priority,
     and then creating a drop rule for every single VLAN port on our device.
     Select any one of our blocked ports, as well as the ips for two of our forward rules,
-    and confirm that packet forwarding and dropping works as expected even with this large amount of rules"""
+    and confirm that packet forwarding and dropping works as expected even with this large amount of rules.
+    Allow heartbeat traffic with higher-priority rules and verify MUX health on dual-ToR testbeds."""
 
     dynamic_acl_apply_forward_scale_rules(rand_selected_dut, setup)
+    dynamic_acl_create_icmp_dst_ip_forward_rules(rand_selected_dut, setup)
     dynamic_acl_apply_drop_scale_rules(rand_selected_dut, setup)
 
     # select one of our src ports blocked by these scale rules
@@ -1404,6 +1585,8 @@ def test_gcu_acl_scale_rules(rand_selected_dut, rand_unselected_dut, ptfadapter,
                                generate_packets(setup, tbinfo, DST_IP_BLOCKED, DST_IPV6_BLOCKED),
                                packets_dropped=True,
                                src_port=blocked_scale_port)
+
+    dynamic_acl_verify_mux_health(rand_selected_dut, setup, mux_config)
 
 
 @pytest.mark.topology("dualtor")
