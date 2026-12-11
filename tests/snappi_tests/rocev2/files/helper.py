@@ -515,7 +515,8 @@ def run_rocev2_step(api, base_config, port_config_list, topology, *, traffic_dur
 # 3. DUT-side data (counters + scheduler config)
 # ===========================================================================
 def ecn_queue_latency_caps(snappi_dut_port_map, lossless_queues,
-                           avg_margin=3.0, max_margin=20.0, overhead_ns=10000):
+                           avg_margin=3.0, max_margin=20.0, overhead_ns=10000,
+                           required=True):
     """
     Derive congestion-appropriate latency caps (ns) from the DUT's OWN config for the
     given lossless egress queues, so TC3's "avg/max latency within DUT spec" is checked
@@ -534,6 +535,10 @@ def ecn_queue_latency_caps(snappi_dut_port_map, lossless_queues,
     (Mbps) from CONFIG_DB via config_facts (per-ASIC). Returns
     {"avg_latency_max": int, "max_latency_max": int} (over all lossless (port, queue)
     pairs): avg = base*avg_margin + overhead, max = base*max_margin + overhead.
+
+    required=True (default) asserts when no cap can be derived; required=False returns
+    None instead, so a caller can skip (e.g. a VOQ chassis that keys QUEUE by system
+    port and exposes no resolvable WRED profile).
     """
     qnums = _q_nums(lossless_queues)
     worst_ns = 0.0
@@ -562,6 +567,11 @@ def ecn_queue_latency_caps(snappi_dut_port_map, lossless_queues,
                     worst_ns = max(worst_ns, lat_ns)
                     details.append((getattr(duthost, "hostname", str(duthost)), intf, q,
                                     prof, int(thr), speed_mbps, int(lat_ns)))
+    if worst_ns <= 0 and not required:
+        logger.info(f"No derivable ECN latency cap for lossless queues {qnums} "
+                    f"(no WRED green_max_threshold / PORT speed - e.g. VOQ QUEUE keying); "
+                    f"returning None")
+        return None
     pytest_assert(worst_ns > 0,
                   "Could not derive ECN latency cap: missing WRED green_max_threshold or "
                   f"PORT speed for lossless queues {qnums}")
