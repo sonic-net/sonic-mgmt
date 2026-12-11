@@ -8,9 +8,10 @@ Objective:
     with DCQCN enabled; the per-rank achieved rate must be fair.
 
 Topology:
-    Test Topology 1 (single DUT). Unidirectional N:1 incast, every Tx is a
-    lossless rank (no lossy last-Tx here - the test is about lossless QP
-    fairness). DCQCN enabled, ECT data, CNP -> queue 5.
+    Test Topology 1 (single DUT). Unidirectional N:1 incast: the lossless ranks
+    (>=2 per queue) are under test, and the LAST Tx is a lossy rank (one QP per
+    lossy queue) so the lossless ranks contend with lossy traffic. DCQCN enabled,
+    ECT data, CNP -> queue 5.
 
 Scenarios (parametrized):
     single_q3  - every rank on Q3 (shared queue -> QP fairness within a queue).
@@ -18,10 +19,12 @@ Scenarios (parametrized):
 ECN-CE bit (parametrized): ect_0 / ect_1.
 
 Expected results (per the test plan) -> encoded as checks:
-    * Zero unrecovered loss; sequence errors within tolerance (recovered).
+    * Lossless: no loss, all messages complete, strict no NAK / sequence errors.
+    * ACK present and matching the DUT Q6 counter (lossless senders).
     * Few or no PFC (DCQCN, not PFC, controls).
     * ECN-CE and CNP observed on the lossless queue(s); CNP matches DUT Q5.
-    * Tx rate of the ranks is FAIR: deviation < 30%.
+    * Rank Tx rate is FAIR: within-queue (equal) and DWRR-weighted cross-queue,
+      deviation <= 30%.
 """
 import pytest
 import logging
@@ -46,9 +49,10 @@ FAIRNESS_SCENARIOS = {
     "single_q3": [(3, 1)],
     "dual_q3q4": [(3, 1), (4, 1)],
 }
-LOSSY_QUEUES = [0, 1]    # plan: rank2 lossy, one QP per lossy queue (Q0/Q1/Q2); this DUT's
-#                          DSCP_TO_TC_MAP has no DSCP for TC2, so only Q0/Q1 are usable (same
-#                          as the sibling TC4/congestion tests).
+LOSSY_QUEUES = [0, 1]    # plan: rank2 lossy, one QP per lossy queue (Q0/Q1/Q2). On the
+#                          validated DUT, DSCP_TO_TC_MAP has no DSCP for TC2 (the upstream
+#                          AZURE map does: DSCP 5 -> TC2), so only Q0/Q1 are usable here
+#                          (same as the sibling TC4/congestion tests).
 
 
 def _conn(q, ecn_value, priority_to_dscp):
@@ -77,14 +81,23 @@ def test_rocev2_qp_fairness_dcqcn(
                                     scenario,
                                 ):
     """
-    N:1 incast, all lossless ranks, DCQCN on. Validate DCQCN keeps the queues
-    loss-free (recovered transients only) and shares bandwidth fairly across the
-    ranks (deviation < FAIRNESS_DEVIATION_PCT).
+    N:1 incast with a lossy last-Tx, DCQCN on. Validate DCQCN keeps the lossless
+    queues loss-free (strict: no loss, no NAK/sequence errors) and shares bandwidth
+    fairly - within-queue and DWRR-weighted cross-queue (deviation <= FAIRNESS_DEVIATION_PCT).
     """
     snappi_port_list = get_snappi_ports
     pytest_require(len(snappi_port_list) >= 4, "Need minimum of 4 ports")
+    # The IxNetwork session is long-lived and survives across pytest runs. Push an EMPTY
+    # config first to fully tear down any prior session. snappi_ixnetwork applies config
+    # incrementally, so a run resembling the previous one reuses its traffic items and
+    # inherits their cumulative RX counts (message_complete_rx > message_tx,
+    # data_frames_rx > data_frames_tx -> false "lossless loss" on Checks 1/2). An empty
+    # config deletes the traffic items; the real set_config then rebuilds them from zero.
     snappi_api.set_config(snappi_api.config())
 
+    # Guarantee the tester is left idle at the end of THIS test, even if the step or a check
+    # raises mid-run. Runs at teardown (before the loganalyzer fixture's post-yield). Best-
+    # effort so it never masks the real failure.
     def _stop_tester():
         for _op in ("traffic", "protocols"):
             try:
@@ -93,11 +106,36 @@ def test_rocev2_qp_fairness_dcqcn(
                 logger.warning(f"cleanup stop {_op} failed (ignored): {_e}")
     request.addfinalizer(_stop_tester)
 
+    # TC6 is Test Topology 1: ONE logical DUT - a single box, or a modular chassis (one switch;
+    # it may appear as several per-linecard duthosts, so allow it through). For a NON-modular
+    # multi-box testbed, scope the incast to ONE box's >=4 tester ports (a cross-box path =
+    # Topology 2 / fabric). Must run BEFORE snappi_dut_base_config so config is built on the subset.
+    is_modular = bool(duthosts[0].get_facts().get("modular_chassis"))
+    if not is_modular:
+        by_host = {}
+        for p in snappi_port_list:
+            by_host.setdefault(getattr(p["duthost"], "hostname", str(p["duthost"])), []).append(p)
+        one_box = next((ps for ps in by_host.values() if len(ps) >= 4), None)
+        pytest_require(one_box is not None,
+                       f"TC6 Topology 1 needs >=4 tester ports on one non-modular box; "
+                       f"per-box counts: {[(h, len(ps)) for h, ps in by_host.items()]}")
+        snappi_port_list = one_box
+
     tconfig, plist, sports = snappi_dut_base_config(duthosts, snappi_port_list, snappi_api)
     snappi_dut_port_map = snappi_dut_port_mapping(sports)
     port_ids = [pc.id for pc in plist]
     priority_to_dscp = derive_priority_to_dscp(prio_dscp_map)
     lossless_spec = FAIRNESS_SCENARIOS[scenario]
+
+    # Within-queue fairness is only meaningful with >=2 ranks sharing a queue; with 1 rank
+    # build_rank_fairness reports deviation 0 and the check passes vacuously (brb #2). Each
+    # lossless queue in the scenario needs >=2 ranks: n_lossless_senders (= ports - rx -
+    # lossy last_tx) >= 2 * (number of lossless queues in the scenario).
+    n_lossless_senders = len(port_ids) - 2
+    pytest_require(n_lossless_senders >= 2 * len(lossless_spec),
+                   f"Scenario {scenario} needs >=2 ranks per lossless queue "
+                   f"(>= {2 * len(lossless_spec) + 2} tester ports); have "
+                   f"{n_lossless_senders} lossless senders")
 
     port_cfg = {"transmit_type": "target_line_rate", "target_line_rate": LINE_RATE_PCT}
     cnp_dscp = priority_to_dscp[CNP_QUEUE]
@@ -163,7 +201,8 @@ def test_rocev2_qp_fairness_dcqcn(
     ack_q_col = f"UC{ACK_QUEUE} totalpacket"
 
     # --- Fairness oracle: weight-aware, Tx-rate, lossless-only (yxieca P2; vmittal #2) ----
-    # DWRR gives the lossless queues different weights (Q3:Q4 = 20:10 on the device), so one
+    # DWRR gives the lossless queues different weights (Q3:Q4 = 20:10 on the validated DUT;
+    # the upstream AZURE map shares weight 15), so one
     # flat RAW bound is invalid (a correct 2:1 split would false-fail). Split it:
     #   (1) CROSS-queue - each lossless queue vs its DWRR-weighted, offered-aware share, and
     #   (2) WITHIN-queue - senders on ONE queue flat-fair among themselves (equal entitlement)
@@ -267,7 +306,7 @@ def test_rocev2_qp_fairness_dcqcn(
                 "Cross-queue DWRR-weighted rate fairness",
                 f"each lossless queue must be within {FAIRNESS_DEVIATION_PCT}% of its DWRR-weighted share",
                 override_df=byq_df),
-        make_check(f"deviation_pct > {FAIRNESS_DEVIATION_PCT}",
+        make_check(f"n_ranks < 2 or deviation_pct > {FAIRNESS_DEVIATION_PCT}",
                 ["tc", "n_ranks", "min_rate", "max_rate", "mean_rate", "deviation_pct"],
                 "Within-queue rank Tx-rate fairness",
                 f"rank Tx-rate deviation within each lossless queue must be <= {FAIRNESS_DEVIATION_PCT}%",
