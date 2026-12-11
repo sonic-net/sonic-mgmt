@@ -232,6 +232,26 @@ def setup_bgp_graceful_restart(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo
             })
         results[node['host'].hostname] = node_results
 
+    # Capture installed PT0 paths before enabling GR can reset BGP sessions.
+    is_v6_topo = is_ipv6_only_topology(tbinfo)
+    pt0_peers = {
+        addr for addr, details in bgp_neighbors.items()
+        if details.get("name", "").upper().endswith("PT0")
+    }
+    pt0_default_nexthops = {}
+    if pt0_peers:
+        pt0_peer_ips = {ipaddress.ip_address(addr) for addr in pt0_peers}
+        default_prefixes = ("::/0",) if is_v6_topo else ("0.0.0.0/0", "::/0")
+        for prefix in default_prefixes:
+            network = ipaddress.ip_network(prefix)
+            if not any(peer.version == network.version for peer in pt0_peer_ips):
+                continue
+            route = duthost.get_ip_route_info(network)
+            nexthops = {nh for nh in route["nexthops"] if nh[0] in pt0_peer_ips}
+            if nexthops:
+                pt0_default_nexthops[network] = nexthops
+        logger.info(f"PT0 default-route next hops before GR setup: {pt0_default_nexthops}")
+
     # enable graceful restart on neighbors
     results = parallel_run(configure_nbr_gr, (), {}, list(gr_neighbors.values()), timeout=120, concurrent_tasks=cct)
 
@@ -245,7 +265,6 @@ def setup_bgp_graceful_restart(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo
         err_msg = "not all bgp sessions are up after enable graceful restart"
 
     is_backend_topo = "backend" in tbinfo["topo"]["name"]
-    is_v6_topo = is_ipv6_only_topology(tbinfo)
     if not is_backend_topo and res and not wait_until(100, 5, 0, duthost.check_bgp_default_route, ipv4=not is_v6_topo):
         res = False
         if is_v6_topo:
@@ -258,7 +277,7 @@ def setup_bgp_graceful_restart(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo
         parallel_run(restore_nbr_gr, (), {}, list(gr_neighbors.values()), timeout=120, concurrent_tasks=cct)
         pytest.fail(err_msg)
 
-    yield
+    yield pt0_default_nexthops
 
     results = parallel_run(restore_nbr_gr, (), {}, list(gr_neighbors.values()), timeout=120, concurrent_tasks=cct)
 
