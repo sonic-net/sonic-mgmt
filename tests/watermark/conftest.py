@@ -22,14 +22,19 @@ WATERMARK_UPDATE_WAIT_TIME = 120  # Updating watermarks can take much longer
 # ASIC DB key patterns
 SCHEDULER_PATTERN = "ASIC_STATE:SAI_OBJECT_TYPE_SCHEDULER:oid:*"
 
-PACKET_COUNT = 1000
-PACKET_SIZE = 128  # total size of each packet in bytes
 BLOCKING_SCHEDULER = "SCHEDULER_BLOCK_DATA_PLANE"
 # Number of containers (queues/PGs) to randomly select and test for each traffic_type/watermark_type combination.
 NUM_CONTAINERS_TO_TEST = 3
 
 # Traffic types the watermark tests are parametrized over.
 TRAFFIC_TYPES = ["lossy", "lossless"]
+
+# The user watermark and persistent watermark variants that the watermark checks are run for.
+WATERMARK_TYPES = ["persistent-watermark", "watermark"]
+WATERMARK_TYPE_TO_STR = {
+    "persistent-watermark": "persistent-watermark",
+    "watermark": "user-watermark"
+}
 
 sonic_db_cli = "sonic-db-cli"
 namespace = ""
@@ -62,6 +67,16 @@ def get_namespace_option():
         return ""
 
 
+def get_namespace():
+    """Return the current ASIC namespace (e.g. 'asic0'), or '' for single-ASIC."""
+    return namespace
+
+
+def get_sonic_db_cli():
+    """Return the namespaced 'sonic-db-cli' command prefix for the current ASIC."""
+    return f"sonic-db-cli {get_namespace_option()}"
+
+
 @pytest.fixture(scope="module", autouse=True)
 def set_sonic_db_cli(set_namespace):
     global sonic_db_cli
@@ -85,8 +100,24 @@ def count_keys(duthost, db, pattern):
     return len(result.splitlines())
 
 
+def normalize(value):
+    """Strip an object reference such as '[BUFFER_PROFILE_TABLE:name]' or '[BUFFER_PROFILE|name]' to 'name'."""
+    value = value.strip()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+        for sep in (":", "|"):
+            if sep in value:
+                value = value.split(sep, 1)[1]
+                break
+    return value
+
+
 @pytest.fixture(scope="module")
-def create_blocking_scheduler(duthost):
+def create_blocking_scheduler(duthost, config_facts):
+    exists = config_facts.get("SCHEDULER", {}).get(BLOCKING_SCHEDULER) is not None
+    if exists:
+        logger.warning(f"Blocking scheduler '{BLOCKING_SCHEDULER}' already exists on the DUT.")
+        return
     old_scheduler_count = count_keys(duthost, "ASIC_DB", SCHEDULER_PATTERN)
     logger.info(f"Creating the blocking scheduler '{BLOCKING_SCHEDULER}' on the DUT.")
     cmd = f"{sonic_db_cli} CONFIG_DB HSET 'SCHEDULER|{BLOCKING_SCHEDULER}' 'type' 'DWRR' 'weight' '15'" + \
@@ -178,10 +209,11 @@ def get_dest_mac(duthost, tbinfo, minigraph_facts, ingress_port, router_mac):
     return router_mac
 
 
-def find_qos_mapping_table_name(duthost, ports, qos_mapping):
+def find_qos_mapping_table_name(config_facts, ports, qos_mapping):
+    port_qos_map = config_facts.get("PORT_QOS_MAP", {})
     qos_table_name = ""
     for port in ports:
-        table = duthost.shell(f"{sonic_db_cli} CONFIG_DB HGET 'PORT_QOS_MAP|{port}' '{qos_mapping}'")["stdout"].strip()
+        table = normalize(port_qos_map.get(port, {}).get(qos_mapping, ""))
         if not table:
             continue
         if qos_table_name and qos_table_name != table:
@@ -189,19 +221,19 @@ def find_qos_mapping_table_name(duthost, ports, qos_mapping):
         qos_table_name = table
     if not qos_table_name:
         # Check the global table
-        table = duthost.shell(f"{sonic_db_cli} CONFIG_DB HGET 'PORT_QOS_MAP|global' '{qos_mapping}'")["stdout"].strip()
+        table = normalize(port_qos_map.get("global", {}).get(qos_mapping, ""))
         if not table:
             pytest.fail(f"{qos_mapping} is not defined for any port in {ports} or globally.")
         qos_table_name = table
     return qos_table_name
 
 
-def collect_dut_all_prio(duthost, config_facts, ports):
+def collect_dut_all_prio(config_facts, ports):
     dscp_to_tc_map_lists = config_facts.get("DSCP_TO_TC_MAP")
     if not dscp_to_tc_map_lists:
         return []
 
-    profile = find_qos_mapping_table_name(duthost, ports, "dscp_to_tc_map")
+    profile = find_qos_mapping_table_name(config_facts, ports, "dscp_to_tc_map")
     dscp_to_tc_map = dscp_to_tc_map_lists[profile]
 
     tc = [int(p) for p in list(dscp_to_tc_map.values())]
@@ -223,18 +255,18 @@ def collect_dut_lossless_prio(config_facts, ports):
     return list(lossless_prios)
 
 
-def collect_dut_lossy_prio(duthost, config_facts, ports):
+def collect_dut_lossy_prio(config_facts, ports):
     lossless_prio = collect_dut_lossless_prio(config_facts, ports)
-    all_prio = collect_dut_all_prio(duthost, config_facts, ports)
+    all_prio = collect_dut_all_prio(config_facts, ports)
     return list(set(all_prio) - set(lossless_prio))
 
 
-def get_tc_to_container_mapping(duthost, ports, tc_map_name, tc_map_table):
+def get_tc_to_container_mapping(config_facts, ports, tc_map_name, tc_map_table):
     """
     Get the full mapping from traffic class (TC) to container (queue or priority group).
 
     Args:
-        duthost: The DUT host object.
+        config_facts: The cached CONFIG_DB config facts.
         ports: Ports whose PORT_QOS_MAP is used to locate the TC-to-container map table.
         tc_map_name: The PORT_QOS_MAP field name of the TC-to-container map (e.g., "tc_to_queue_map").
         tc_map_table: The CONFIG_DB table name of the TC-to-container map (e.g., "TC_TO_QUEUE_MAP").
@@ -242,21 +274,19 @@ def get_tc_to_container_mapping(duthost, ports, tc_map_name, tc_map_table):
     Returns:
         A dictionary mapping each TC to its corresponding container.
     """
-    tc_to_container_table = find_qos_mapping_table_name(duthost, ports, tc_map_name)
-    tc_to_container_str = \
-        duthost.shell(f"{sonic_db_cli} CONFIG_DB HGETALL '{tc_map_table}|{tc_to_container_table}'")["stdout"].strip()
-    tc_to_container = ast.literal_eval(tc_to_container_str)
+    tc_to_container_table = find_qos_mapping_table_name(config_facts, ports, tc_map_name)
+    tc_to_container = config_facts.get(tc_map_table, {}).get(tc_to_container_table, {})
     tc_to_container = {int(tc): int(cont) for tc, cont in tc_to_container.items()}
-    logger.info(f"TC to container mapping: {tc_to_container}.")
+    logger.info(f"{tc_map_name} mapping: {tc_to_container}.")
     return tc_to_container
 
 
-def get_container_to_dscp_mapping(duthost, ingress_port, container_ports, tc_list, tc_map_name, tc_map_table):
+def get_container_to_dscp_mapping(config_facts, ingress_port, container_ports, tc_list, tc_map_name, tc_map_table):
     """
     Get the mapping from container (queue or priority group) to DSCP values for the specified traffic classes (TCs).
 
     Args:
-        duthost: The DUT host object.
+        config_facts: The cached CONFIG_DB config facts.
         ingress_port: The ingress port.
         container_ports: Ports whose PORT_QOS_MAP is used to locate the TC-to-container map table.
         tc_list: List of traffic classes to retrieve the mapping for.
@@ -266,11 +296,9 @@ def get_container_to_dscp_mapping(duthost, ingress_port, container_ports, tc_lis
     Returns:
         A dictionary mapping each container to a list of DSCP values that map to that container.
     """
-    tc_to_container = get_tc_to_container_mapping(duthost, container_ports, tc_map_name, tc_map_table)
-    dscp_to_tc_table = find_qos_mapping_table_name(duthost, [ingress_port], "dscp_to_tc_map")
-    dscp_to_tc_map_str = \
-        duthost.shell(f"{sonic_db_cli} CONFIG_DB HGETALL 'DSCP_TO_TC_MAP|{dscp_to_tc_table}'")["stdout"].strip()
-    dscp_to_tc_map = ast.literal_eval(dscp_to_tc_map_str)
+    tc_to_container = get_tc_to_container_mapping(config_facts, container_ports, tc_map_name, tc_map_table)
+    dscp_to_tc_table = find_qos_mapping_table_name(config_facts, [ingress_port], "dscp_to_tc_map")
+    dscp_to_tc_map = config_facts.get("DSCP_TO_TC_MAP", {}).get(dscp_to_tc_table, {})
     dscp_to_tc_map = {int(dscp): int(tc) for dscp, tc in dscp_to_tc_map.items() if int(tc) in tc_list}
     container_to_dscp = {}  # Each container will be mapped to a list of DSCP values
     for dscp, tc in dscp_to_tc_map.items():
@@ -283,7 +311,7 @@ def get_container_to_dscp_mapping(duthost, ingress_port, container_ports, tc_lis
     return container_to_dscp
 
 
-def select_random_containers(duthost, ingress_port, container_ports, tc_list, tc_map_name, tc_map_table):
+def select_random_containers(config_facts, ingress_port, container_ports, tc_list, tc_map_name, tc_map_table):
     """
     Returns a dictionary mapping each randomly-selected container (queue or priority group) to a DSCP value
     associated with that container.
@@ -291,7 +319,7 @@ def select_random_containers(duthost, ingress_port, container_ports, tc_list, tc
     if not tc_list:
         return {}
 
-    container_to_dscp = get_container_to_dscp_mapping(duthost, ingress_port, container_ports, tc_list,
+    container_to_dscp = get_container_to_dscp_mapping(config_facts, ingress_port, container_ports, tc_list,
                                                       tc_map_name, tc_map_table)
     containers = list(container_to_dscp.keys())
     if not containers:
@@ -301,42 +329,13 @@ def select_random_containers(duthost, ingress_port, container_ports, tc_list, tc
     return {container: random.choice(container_to_dscp[container]) for container in selected_containers}
 
 
-def apply_blocking_scheduler(duthost, egress_ports, queues):
-    """
-    For each egress port, sets the scheduler of each specified queue to the blocking scheduler.
-    """
-    for port in egress_ports:
-        for queue in queues:
-            logger.info(f"Setting the scheduler of {port}|{queue} to '{BLOCKING_SCHEDULER}'...")
-            duthost.shell(f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{queue}' 'scheduler' '{BLOCKING_SCHEDULER}'")
-    logger.info(f"Waiting {ASIC_DB_SYNC_TIME} seconds for the configuration to take effect...")
-    time.sleep(ASIC_DB_SYNC_TIME)  # Wait for the configuration to take effect
-
-
-def get_egress_queues_for_pgs(duthost, ingress_port, egress_ports, pgs):
-    """
-    Returns the sorted list of egress queues that carry traffic for the given priority groups (PGs).
-
-    Blocking these queues creates congestion in the shared buffers of those PGs on the ingress port. Each PG
-    is mapped back to the traffic classes that use it (via the ingress port's TC-to-PG map), and each such
-    traffic class is mapped to its egress queue (via the egress ports' TC-to-queue map).
-    """
-    tc_to_pg = get_tc_to_container_mapping(duthost, [ingress_port], "tc_to_pg_map", "TC_TO_PRIORITY_GROUP_MAP")
-    tc_to_queue = get_tc_to_container_mapping(duthost, egress_ports, "tc_to_queue_map", "TC_TO_QUEUE_MAP")
-    queues = set()
-    for tc, pg in tc_to_pg.items():
-        if pg in pgs and tc in tc_to_queue:
-            queues.add(tc_to_queue[tc])
-    logger.info(f"Egress queues associated with PGs {pgs}: {queues}.")
-    return list(queues)
-
-
 def get_congestion_packet(dest_mac, ip_version, dest_ip, dscp, pkt_len):
     if ip_version == "ipv4":
         pkt = testutils.simple_udp_packet(
             eth_dst=dest_mac,
             ip_dst=dest_ip,
             ip_dscp=dscp,
+            ip_ecn=1,  # To prevent WRED drops
             pktlen=pkt_len
         )
     else:
@@ -344,16 +343,10 @@ def get_congestion_packet(dest_mac, ip_version, dest_ip, dscp, pkt_len):
             eth_dst=dest_mac,
             ipv6_dst=dest_ip,
             ipv6_dscp=dscp,
+            ipv6_ecn=1,  # To prevent WRED drops
             pktlen=pkt_len
         )
     return pkt
-
-
-def create_congestion(ptfadapter, dest_mac, ip_version, neigh_ip, dscp, ingress_port_index):
-    pkt = get_congestion_packet(dest_mac, ip_version, neigh_ip, dscp, pkt_len=PACKET_SIZE)
-    logger.info(f"Congestion packet: {pkt}")
-    logger.info(f"Sending {PACKET_COUNT} packets of size {PACKET_SIZE} to ingress port {ingress_port_index}...")
-    testutils.send(ptfadapter, ingress_port_index, pkt, count=PACKET_COUNT)
 
 
 def get_watermarks(duthost, watermark_type, container, subtype):
@@ -391,16 +384,17 @@ def get_watermarks(duthost, watermark_type, container, subtype):
 def check_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix,
                      expected_value):
     watermarks = get_watermarks(duthost, watermark_type, container, subtype)
-    watermark_str = "user-watermark" if watermark_type == "watermark" else watermark_type
     count = 0
     for port in ports:
         watermark_val_str = watermarks[port].get(f"{column_prefix}{container_id}", "N/A").replace(",", "")
-        logger.info(f"{watermark_str} for {port}|{column_prefix}{container_id} is {watermark_val_str}.")
+        logger.info(f"{WATERMARK_TYPE_TO_STR[watermark_type]} for {port}|{column_prefix}{container_id} "
+                    f"is {watermark_val_str}.")
         py_assert(watermark_val_str.isdigit(),
-                  f"Could not get the {watermark_str} for {port}|{column_prefix}{container_id}.")
+                  f"Could not get the {WATERMARK_TYPE_TO_STR[watermark_type]} for "
+                  f"{port}|{column_prefix}{container_id}.")
         count += int(watermark_val_str)
-    logger.info(f"Sum of {watermark_str}s for {column_prefix}{container_id} across ports "
-                f"{ports} is {count}.")
+    logger.info(f"Sum of {subtype} {WATERMARK_TYPE_TO_STR[watermark_type]}s for {column_prefix}{container_id} "
+                f"across ports {ports} is {count}.")
     logger.info(f"Expected sum is {expected_value}.")
     if expected_value == 0:
         return count == 0
@@ -408,43 +402,17 @@ def check_watermarks(duthost, ports, container_id, watermark_type, container, su
         return count >= expected_value
 
 
-def clear_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix):
-    watermark_str = "user-watermark" if watermark_type == "watermark" else watermark_type
-    logger.info(f"Clearing {container} {watermark_str}s...")
+def clear_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix, verify=True):
+    logger.info(f"Clearing {container} {WATERMARK_TYPE_TO_STR[watermark_type]}s...")
     duthost.shell(f"sudo sonic-clear {container} {watermark_type} {subtype} {get_namespace_option()}")
-    py_assert(wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks,
-                         duthost, ports, container_id, watermark_type, container, subtype, column_prefix,
-                         expected_value=0),
-              f"{watermark_str}s for {column_prefix}{container_id} across ports {ports} were not " +
-              f"cleared after {WATERMARK_CLEAR_WAIT_TIME} seconds.")
-
-
-def run_watermark_test(duthost, ptfadapter, test_params, watermark_type, container, subtype, column_prefix, tolerance):
-    """
-    Sends IPv4/IPv6 packets to blocked queues and verifies that the persistent/user watermarks for the
-    corresponding containers (queues or priority groups) are increased as expected. It also checks that the
-    watermarks can be cleared using the `sonic-clear` command.
-    """
-    ports = test_params["watermark_ports"]
-    container_to_dscp = test_params["container_to_dscp"]
-    containers = list(container_to_dscp.keys())
-
-    for container_id in containers:
-        clear_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix)
-
-    for container_id, dscp in container_to_dscp.items():
-        logger.info(f"Creating congestion in {column_prefix}{container_id} with DSCP {dscp}.")
-        create_congestion(ptfadapter, test_params["dest_mac"], test_params["ip_version"],
-                          test_params["neigh_ip"], dscp, test_params["ingress_port_index"])
-
-    min_watermark_value = PACKET_COUNT * PACKET_SIZE * (1 - tolerance / 100)
-    for container_id in containers:
-        py_assert(wait_until(WATERMARK_UPDATE_WAIT_TIME, 10, 0, check_watermarks,
-                             duthost, ports, container_id, watermark_type, container, subtype,
-                             column_prefix, expected_value=min_watermark_value),
-                  f"{watermark_type}s for {column_prefix}{container_id} across ports " +
-                  f"{ports} were not updated correctly after " +
-                  f"{WATERMARK_UPDATE_WAIT_TIME} seconds.")
+    if verify:
+        py_assert(wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks,
+                             duthost, ports, container_id, watermark_type, container, subtype, column_prefix,
+                             expected_value=0),
+                  f"{WATERMARK_TYPE_TO_STR[watermark_type]}s for {column_prefix}{container_id} across ports "
+                  f"{ports} were not cleared after {WATERMARK_CLEAR_WAIT_TIME} seconds.")
+    else:
+        time.sleep(WATERMARK_CLEAR_WAIT_TIME)  # Wait for the clear to take effect without verifying
 
 
 class WatermarkTestBase(ABC):
@@ -456,31 +424,18 @@ class WatermarkTestBase(ABC):
     for every parameter combination:
       - `minigraph_facts` and `config_facts` (module-scoped) are collected once per test module.
       - `egress_interface`, `ingress_port`, and `tc_lists` (class-scoped) are computed once per IP version.
-    Only the container selection and blocking-scheduler application (which depend on the traffic type) are
-    done per traffic type, and they are shared across the two watermark types via the class-scoped `setup`.
+    Only the PG/queue selection and blocking-scheduler application (which depend on the traffic type) are
+    done per traffic type, and they are shared across the watermark checks via the class-scoped `setup`.
     """
     # These are overridden by the concrete subclasses.
     IP_VERSION = None
-    CONTAINER = None
-    SUBTYPE = None
-    COLUMN_PREFIX = None
     TC_MAP_NAME = None
     TC_MAP_TABLE = None
-    # Percentage tolerance for the watermark values (meaning that watermark values after sending all of the
-    # congestion packets should be at most TOLERANCE% less than the number of bytes sent).
-    TOLERANCE = None
 
     @abstractmethod
     def get_container_ports(self, ingress_port, egress_ports):
         """
-        Returns one of the two arguments based on the container type.
-        """
-        raise NotImplementedError()
-
-    @abstractmethod
-    def get_queues_to_block(self, container_ids, duthost, ingress_port, egress_ports):
-        """
-        Returns the list of queues to block for the given container IDs.
+        Returns one of the two arguments based on the container type (PG or queue).
         """
         raise NotImplementedError()
 
@@ -495,37 +450,27 @@ class WatermarkTestBase(ABC):
         return select_ingress_port(duthost, exclude_ports=egress_ports)
 
     @pytest.fixture(scope="class")
-    def tc_lists(self, duthost, config_facts, ingress_port):
+    def tc_lists(self, config_facts, ingress_port):
         """Lossy/lossless traffic classes for the ingress port. Collected once per class."""
         return {
             "lossless": collect_dut_lossless_prio(config_facts, [ingress_port]),
-            "lossy": collect_dut_lossy_prio(duthost, config_facts, [ingress_port]),
+            "lossy": collect_dut_lossy_prio(config_facts, [ingress_port]),
         }
 
     @pytest.fixture(scope="class", params=TRAFFIC_TYPES)
     def setup(self, request, duthost, tbinfo, minigraph_facts, egress_interface, ingress_port, tc_lists,
-              create_blocking_scheduler):
+              config_facts, create_blocking_scheduler):  # noqa F811
         traffic_type = request.param
         ptf_indices = minigraph_facts["minigraph_ptf_indices"]
         neigh_ip, egress_ports = egress_interface
 
         # Queues are associated with egress ports; PGs are associated with the ingress port.
         container_ports = self.get_container_ports(ingress_port, egress_ports)
-        container_to_dscp = select_random_containers(duthost, ingress_port, container_ports,
+        container_to_dscp = select_random_containers(config_facts, ingress_port, container_ports,
                                                      tc_lists[traffic_type], self.TC_MAP_NAME, self.TC_MAP_TABLE)
         if not container_to_dscp:
             pytest.skip(f"No {traffic_type} PG/queue found on DUT.")
 
-        # The blocking scheduler is always applied to egress queues. If containers are PGs,
-        # the blocking scheduler is applied to the egress queue(s) associated with those PGs.
-        queues_to_block = self.get_queues_to_block(container_to_dscp.keys(), duthost, ingress_port, egress_ports)
-        if not queues_to_block:
-            pytest.skip(f"No queues associated with these priorities: {tc_lists[traffic_type]}.")
-        apply_blocking_scheduler(duthost, egress_ports, queues_to_block)
-
-        # On t0/dualtor the ingress port may be a VLAN member, in which case the congestion packet must be
-        # addressed to the VLAN SVI MAC (the L3 termination MAC) to be routed to the egress queue rather
-        # than flooded in the VLAN.
         router_mac = duthost.facts["router_mac"]
         test_params = {
             "ip_version": self.IP_VERSION,
@@ -534,20 +479,12 @@ class WatermarkTestBase(ABC):
             "container_to_dscp": container_to_dscp,
             # Watermarks for queues are read on the egress ports; watermarks for PGs are read on the ingress port.
             "watermark_ports": container_ports,
+            "egress_ports": egress_ports,
+            # On t0/dualtor the ingress port may be a VLAN member, in which case the congestion packet's
+            # destination MAC must be set to the VLAN SVI MAC (the L3 termination MAC) to be routed to
+            # the egress queue rather than flooded in the VLAN.
             "dest_mac": get_dest_mac(duthost, tbinfo, minigraph_facts, ingress_port, router_mac),
+            "traffic_type": traffic_type,
         }
         logger.info(f"Test parameters: {test_params}")
         return test_params
-
-    @pytest.mark.dualtor_active_standby_toggle_to_upper_tor
-    @pytest.mark.dualtor_active_active_setup_standby_on_lower_tor
-    @pytest.mark.parametrize("watermark_type", ["persistent-watermark", "watermark"],
-                             ids=["persistent-watermark", "user-watermark"])
-    def test_watermarks(self, duthost, ptfadapter, setup, watermark_type):
-        """
-        Sends IPv4/IPv6 packets to blocked queues and verifies that the persistent/user watermarks for the
-        corresponding containers (queues or priority groups) are increased as expected. It also checks that
-        the watermarks can be cleared using the `sonic-clear` command.
-        """
-        run_watermark_test(duthost, ptfadapter, setup, watermark_type,
-                           self.CONTAINER, self.SUBTYPE, self.COLUMN_PREFIX, self.TOLERANCE)
