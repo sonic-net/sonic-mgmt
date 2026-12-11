@@ -292,9 +292,13 @@ def _churn_round(duthost, ptfhost, conf_facts, dut_ports, ptf_ifaces, label, fir
             except (Exception, OutcomeException) as e:
                 logger.exception("%s: teardown step failed", label)
                 teardown_errors.append(e)
-        # Do not let a teardown error replace the round's own failure.
+        # Do not let a teardown error replace the round's own failure. Report every
+        # teardown error together with any new core, since a crash during the
+        # reload is the usual reason the reload fails.
         if teardown_errors and not round_failed:
-            raise teardown_errors[0]
+            pytest.fail("{}: teardown failed; new syncd or orchagent cores {}; errors:\n{}".format(
+                label, sorted(_crash_cores(duthost) - baseline["crash_cores"]),
+                "\n".join("{}: {}".format(type(e).__name__, e) for e in teardown_errors)))
     # Counted after the reload: a core can be written after syncd exits. The churn
     # checks already failed on any earlier core, so new ones are from the teardown or reload.
     return cycle, failure_lines, missed_cycles, sorted(_crash_cores(duthost) - baseline["crash_cores"])
