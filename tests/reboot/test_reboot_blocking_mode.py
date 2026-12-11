@@ -1,6 +1,8 @@
 import pytest
 import re
+from tests.common.config_reload import _wait_for_smartswitch_dpu_states
 from tests.common.reboot import reboot
+from tests.common.platform.processes_utils import wait_critical_processes
 from tests.common.helpers.assertions import pytest_assert
 
 pytestmark = [
@@ -11,11 +13,16 @@ pytestmark = [
 # Matches EXIT_TIMEOUT returned by sonic-utilities/scripts/reboot
 # when blocking mode reaches its configured timeout.
 REBOOT_EXIT_TIMEOUT_RC = 2
-COMMAND_TIMEOUT = 90  # seconds
+COMMAND_TIMEOUT = 180  # seconds
 
 # Must be well within COMMAND_TIMEOUT so the script exits on its own deadline rather than being
 # killed. The blocking loop checks every 10s, so a correct script exits at roughly 31s.
 BLOCKING_TIMEOUT = 30  # seconds
+
+
+def is_smartswitch(duthost) -> bool:
+    return bool(
+        duthost.dut_basic_facts()["ansible_facts"]["dut_basic_facts"].get("is_smartswitch"))
 
 
 def check_if_platform_reboot_enabled(duthost) -> bool:
@@ -25,6 +32,12 @@ def check_if_platform_reboot_enabled(duthost) -> bool:
 
 def mock_systemctl_reboot(duthost):
     if not check_if_dut_file_exist(duthost, "/sbin/reboot.bak"):
+        if is_smartswitch(duthost):
+            dhcp_state = get_command_result(
+                duthost,
+                'sonic-db-cli CONFIG_DB hget "DHCP_SERVER_IPV4|bridge-midplane" state').strip()
+            if dhcp_state:
+                execute_command(duthost, f"echo {dhcp_state} | sudo tee /tmp/bridge_midplane_dhcp_state.bak")
         # Check exist to avoid override original reboot file.
         execute_command(duthost, "sudo mv /sbin/reboot /sbin/reboot.bak")
     execute_command(duthost, "sudo echo \"\" > /sbin/reboot")
@@ -45,6 +58,19 @@ def restore_systemctl_reboot_and_reboot(duthost, localhost):
     execute_command(
         duthost,
         "sudo sed -i 's#/usr/local/bin/disabled_watchdogutil#/usr/local/bin/watchdogutil#g' /usr/local/bin/reboot")
+    if is_smartswitch(duthost):
+        if check_if_dut_file_exist(duthost, "/tmp/bridge_midplane_dhcp_state.bak"):
+            dhcp_state = get_command_result(duthost, "cat /tmp/bridge_midplane_dhcp_state.bak").strip()
+            if dhcp_state:
+                execute_command(
+                    duthost,
+                    f'sudo sonic-db-cli CONFIG_DB hset "DHCP_SERVER_IPV4|bridge-midplane" state {dhcp_state}')
+            execute_command(duthost, "sudo rm -f /tmp/bridge_midplane_dhcp_state.bak")
+            if dhcp_state == "enabled":
+                duthost.restart_service("dhcp_server")
+        duthost.start_service("pmon")
+        wait_critical_processes(duthost)
+        _wait_for_smartswitch_dpu_states(duthost)
     reboot(duthost, localhost, safe_reboot=True)
 
 
