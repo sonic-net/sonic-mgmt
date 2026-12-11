@@ -22,7 +22,7 @@ Queues: lossless Q3/Q4, lossy Q0/Q1/Q2, CNP -> Q5, ACK/NAK -> Q6.
 Scenarios (parametrized):
     q3_single  - lossless Tx all on Q3, 128KB.            [TC3 Scenario 1]
     q3q4_dual  - lossless Tx split Q3/Q4, 128KB each.     [TC3 Scenario 2]
-ECN-CE bit (parametrized): ect_0 / ect_1 (01/10) / ce (11).
+ECN-CE bit (parametrized): ect_0 / ect_1 (10/01) / ce (11).
 4K IB MTU, 128KB message size (32 packets per message burst).
 Traffic is duration-based (sustained 100% incast) rather than the plan's fixed 4 GB
 per rank pair (see TRAFFIC_DURATION) - 4 GB is exceeded in <1 s at line rate.
@@ -36,8 +36,9 @@ Expected results (per the test plan) -> encoded as checks below:
     * ECN-CE observed on the lossless queue(s) -> ecn_ce_rx > 0 (see NOTE: the
       DUT does not expose a per-queue ECN-CE counter, so only presence is checked).
     * CNP observed on queue 5, matching the tester CNP counter (sum(cnp_rx) == UC5).
-    * Avg/Max latency is logged (informational) and WARNs if above the AI profile;
-      not asserted, since DCQCN queuing raises latency above the no-congestion cap.
+    * Avg/Max latency is asserted against the DUT under-congestion spec (caps derived
+      from the DUT WRED/ECN threshold + port speed); strict in the functional scenarios
+      and informational only at ep4k scale (deeper queues/PFC expected at 4K incast).
     * DWRR rate split is logged for visibility but NOT asserted (under DCQCN the
       senders back off, so egress rate is set by the control loop, not DWRR).
 Successful results indicate the DUT forwards RoCEv2 AI traffic and control
@@ -162,11 +163,12 @@ def test_rocev2_dcqcn_congestion_ai(
                     f"IxNetwork {MAX_QP_PER_PORT} QP/port limit ({num_lossless_senders} lossless "
                     f"senders -> 1 rx, {len(LOSSY_QUEUES)} lossy QPs)")
         n_qp = qp_cap
+    orig_recursion_limit = sys.getrecursionlimit()
     if n_qp > 100:
         # snappi_ixnetwork validates the config object graph recursively (validation.py
         # __check_config_objects); a large QP count (e.g. the 4K stress scenario) exceeds
         # Python's default recursion limit (1000) and raises RecursionError in set_config.
-        sys.setrecursionlimit(50000)
+        sys.setrecursionlimit(50000)   # restored in the finally so it doesn't leak to later tests
     logger.info(f"[{scenario}/{ecn_ce}/{endpoints}] endpoints(QPs) per lossless pair = {n_qp}")
 
     def lossless_cfg(q, size_kb):
@@ -332,11 +334,11 @@ def test_rocev2_dcqcn_congestion_ai(
                     f"and DUT Q{ACK_QUEUE} counter must be > 0 where ACKs were received",
                     override_df=ack_agg_df),
             # ECN-CE check (built above; presence for ect_0/ect_1, CE-preservation for ce).
-            # NOTE: the plan asks to match ECN-CE against a DUT ECN-CE counter, but this
-            # requires a per-queue ECN-marked SAI stat
-            # (SAI_QUEUE_STAT_WRED_ECN_MARKED_PACKETS) which many ASICs (e.g. Broadcom
-            # s6100/Tomahawk) do NOT expose in COUNTERS_DB, so the comparison is
-            # tester-side (ecn_ce_rx vs data_frames_rx).
+            # NOTE: the plan asks to match ECN-CE against a DUT ECN-CE counter. The per-queue
+            # ECN-marked stat (SAI_QUEUE_STAT_WRED_ECN_MARKED_PACKETS) is surfaced by
+            # 'show queue wredcounters' only where the ASIC supports it; on this DUT
+            # (Arista-7060X6-64PE) it reports N/A, so the comparison stays tester-side
+            # (ecn_ce_rx vs data_frames_rx).
             ecn_ce_check,
             # Latency within the DUT's under-congestion spec (strict in functional runs;
             # informational at ep4k scale - see after the list). Built above as latency_check.
@@ -372,5 +374,6 @@ def test_rocev2_dcqcn_congestion_ai(
         assert_queries(merged_df, checks)
         logger.info(f"*** TC3 DCQCN [{scenario}/{ecn_ce}] PASSED ***")
     finally:
+        sys.setrecursionlimit(orig_recursion_limit)
         start_stop(snappi_api, operation="stop", op_type="traffic")
         start_stop(snappi_api, operation="stop", op_type="protocols")
