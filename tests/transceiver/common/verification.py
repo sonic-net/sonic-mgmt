@@ -262,11 +262,12 @@ def assert_no_flap_since(
 # ──────────────────────────────────────────────────────────────────────
 
 
-def _wait_for_fresh_cmis_status(duthost, requests_by_ns, deadline):
-    """Return accepted snapshots and freshness errors under one deadline.
+def _wait_for_fresh_cmis_status(duthost, requests_by_ns, deadline, adoption_lanes):
+    """Return fresh snapshots, freshness errors, and per-port adoption results under one deadline.
 
     requests_by_ns maps namespaces to {logical_port: (parent, UTC boundary)}.
-    Each accepted snapshot supplies both its timestamp and its state fields.
+    For ports in adoption_lanes, read proof as soon as the selected lanes are
+    fresh, activated and uniformly Undefined; do not wait for stale peers.
     A None deadline performs one read per pending namespace without polling.
     """
     pending_by_ns = {
@@ -274,6 +275,8 @@ def _wait_for_fresh_cmis_status(duthost, requests_by_ns, deadline):
         for namespace, port_requests in requests_by_ns.items()
     }
     fresh_status = {}
+    adoptions = {}
+    boot_id = ""  # Not read yet; None means the boot ID could not be verified.
     errors = {
         port: f"no status observation within the freshness deadline (namespace={namespace!r})"
         for namespace, pending in pending_by_ns.items()
@@ -294,6 +297,7 @@ def _wait_for_fresh_cmis_status(duthost, requests_by_ns, deadline):
                     if status_err is not None:
                         errors[port] += f"; late read error: {status_err}"
                 break
+            candidates = []
             for port, (parent, boundary) in list(pending.items()):
                 if status_err is not None:
                     errors[port] = f"status read failed (namespace={namespace!r}): {status_err}"
@@ -314,13 +318,22 @@ def _wait_for_fresh_cmis_status(duthost, requests_by_ns, deadline):
                     fresh_status[port] = status
                     errors.pop(port, None)
                     del pending[port]
+                    if port in adoption_lanes and all(
+                            status.get(f"DP{lane}State") == "DataPathActivated" and
+                            status.get(f"config_state_hostlane{lane}") == "ConfigUndefined"
+                            for lane in adoption_lanes[port]):
+                        candidates.append(port)
+            if candidates:
+                if boot_id == "" and (deadline is None or time.monotonic() <= deadline):
+                    boot_id = _read_current_boot_id(duthost)
+                adoptions.update(_check_cmis_adoption_proof(duthost, namespace, candidates, boot_id, deadline))
         if deadline is None or not any(pending_by_ns.values()):
             break
         remaining_sec = deadline - time.monotonic()
         if remaining_sec <= 0:
             break
         time.sleep(min(_CMIS_POLL_INTERVAL_SEC, remaining_sec))
-    return fresh_status, errors
+    return fresh_status, errors, adoptions
 
 
 def _read_current_boot_id(duthost):
@@ -336,6 +349,34 @@ def _read_current_boot_id(duthost):
     except ValueError:
         return None
     return text if boot.int and str(boot) == text else None
+
+
+def _check_cmis_adoption_proof(duthost, namespace, candidates, boot_id, deadline):
+    """Check one newly eligible batch against one software table snapshot."""
+    rows, reason = {}, None
+    if deadline is not None and time.monotonic() > deadline:
+        reason = "adoption proof read exceeded the freshness deadline"
+    elif not boot_id:
+        reason = "current DUT boot ID unavailable or invalid"
+    else:
+        rows, reason = db_helpers.get_state_db_table(
+            duthost, db_helpers.TRANSCEIVER_STATUS_SW_TABLE, namespace=namespace)
+        if not isinstance(rows, dict) and not reason:
+            reason = "invalid software status table"
+        if deadline is not None and time.monotonic() > deadline:
+            reason = "adoption proof read exceeded the freshness deadline"
+    results = {}
+    for port in candidates:
+        row = {} if reason else rows.get(port, {})
+        adopted = (not reason and isinstance(row, dict) and row.get("cmis_state") == "READY" and
+                   row.get("cmis_default_adopted_boot_id") == boot_id)
+        results[port] = {
+            "passed": adopted,
+            "details": (f"{port}: CMIS DataPathActivated + verified startup default" if adopted else
+                        f"{port}: ConfigUndefined without current-boot READY adoption proof: "
+                        f"{reason or 'logical-port marker missing or stale'}"),
+        }
+    return results
 
 
 def check_cmis_state(
@@ -436,9 +477,12 @@ def check_cmis_state(
                 lport_to_first_subport_mapping[port], boundary,
             )
 
-    fresh_status, freshness_errors = _wait_for_fresh_cmis_status(duthost, requests_by_ns, deadline)
-    adoption_candidates = set()
+    fresh_status, freshness_errors, adoptions = _wait_for_fresh_cmis_status(
+        duthost, requests_by_ns, deadline, {} if require_config_success else active_lanes_by_port)
+    per_port.update(adoptions)
     for port, active_lanes in active_lanes_by_port.items():
+        if port in adoptions:
+            continue
         parent = lport_to_first_subport_mapping[port]
         if port in freshness_errors:
             per_port[port] = {
@@ -452,23 +496,16 @@ def check_cmis_state(
             }
             continue
         status = fresh_status[port]
-        verified_config = "ConfigSuccess"
-        if not require_config_success and all(status.get(f"config_state_hostlane{lane}") == "ConfigUndefined"
-                                              for lane in active_lanes):
-            verified_config = "ConfigUndefined"
         problems = []
         for lane in active_lanes:
             for field, expected in (
                 (f"DP{lane}State", "DataPathActivated"),
-                (f"config_state_hostlane{lane}", verified_config),
+                (f"config_state_hostlane{lane}", "ConfigSuccess"),
             ):
                 if field not in status:
                     problems.append(f"{field} missing")
                 elif status[field] != expected:
                     problems.append(f"{field}={status[field]} (expected {expected})")
-        if not problems and verified_config == "ConfigUndefined":
-            adoption_candidates.add(port)
-            continue
         per_port[port] = {
             "passed": not problems,
             "details": (
@@ -476,34 +513,6 @@ def check_cmis_state(
                 if problems else f"{port} (parent {parent}) CMIS DataPathActivated + ConfigSuccess"
             ),
         }
-    if adoption_candidates:
-        boot_id = _read_current_boot_id(duthost)
-        for namespace, namespace_ports in ports_by_ns.items():
-            candidates = adoption_candidates.intersection(namespace_ports)
-            if not candidates:
-                continue
-            rows, reason = {}, None
-            if boot_id is None:
-                reason = "current DUT boot ID unavailable or invalid"
-            elif deadline is not None and time.monotonic() > deadline:
-                reason = "adoption proof read exceeded the freshness deadline"
-            else:
-                rows, reason = db_helpers.get_state_db_table(
-                    duthost, db_helpers.TRANSCEIVER_STATUS_SW_TABLE, namespace=namespace)
-                if not isinstance(rows, dict) and not reason:
-                    reason = "invalid software status table"
-                if deadline is not None and time.monotonic() > deadline:
-                    reason = "adoption proof read exceeded the freshness deadline"
-            for port in candidates:
-                row = {} if reason else rows.get(port, {})
-                adopted = (not reason and isinstance(row, dict) and row.get("cmis_state") == "READY" and
-                           row.get("cmis_default_adopted_boot_id") == boot_id)
-                per_port[port] = {
-                    "passed": adopted,
-                    "details": (f"{port}: CMIS DataPathActivated + verified startup default" if adopted else
-                                f"{port}: ConfigUndefined without current-boot READY adoption proof: "
-                                f"{reason or 'logical-port marker missing or stale'}"),
-                }
     return {port: per_port[port] for port in ports}
 
 

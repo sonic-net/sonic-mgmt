@@ -22,7 +22,7 @@ def telemetry(*configs):
     return row
 
 
-def verify(status, software, *, boot=BOOT, strict=False, deadline=0, software_error=None):
+def verify(status, software, *, boot=BOOT, strict=False, deadline=0, software_error=None, on_proof_read=None):
     dut = Mock()
     dut.shell.return_value = {"rc": int(boot is None), "stdout": boot}
     attrs = {"Ethernet2": {v.BASE_ATTRIBUTES_KEY: {"host_lane_mask": "0xc"}}}
@@ -33,6 +33,8 @@ def verify(status, software, *, boot=BOOT, strict=False, deadline=0, software_er
         if table == "TRANSCEIVER_STATUS":
             return {"Ethernet0": status}, None
         assert table == "TRANSCEIVER_STATUS_SW"
+        if on_proof_read:
+            on_proof_read()
         return software, software_error
 
     with patch.object(v.db_helpers, "get_state_db_table", side_effect=snapshot):
@@ -94,13 +96,65 @@ def test_freshness_still_required():
     dut.shell.assert_not_called()
 
 
-def test_late_proof_fails():
+@pytest.fixture
+def clock(monkeypatch):
+    class Clock:
+        now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    timer = Clock()
+    monkeypatch.setattr(v, "time", timer)
+    return timer
+
+
+def test_late_proof_fails(clock):
     """The extra software evidence must arrive within the existing freshness deadline."""
-    with patch.object(v.time, "monotonic", side_effect=[0, 0, 0, 0, 0, 2]):
-        result, _, _ = verify(telemetry(*["ConfigUndefined"] * 4),
-                              {"Ethernet2": {"cmis_state": "READY", MARKER: BOOT}}, deadline=1)
+    result, _, _ = verify(telemetry(*["ConfigUndefined"] * 4),
+                          {"Ethernet2": {"cmis_state": "READY", MARKER: BOOT}}, deadline=1,
+                          on_proof_read=lambda: clock.sleep(2))
     assert result["passed"] is False
     assert "deadline" in result["details"]
+
+
+@pytest.mark.parametrize("stale_namespace", ["asic0", "asic1"])
+@pytest.mark.parametrize("second_proof_late", [False, True])
+def test_stale_peer_does_not_delay_adoption_proof(clock, stale_namespace, second_proof_late):
+    """Verify each fresh batch immediately, including a candidate arriving on the next poll."""
+    namespaces = {"Ethernet0": "asic0", "Ethernet4": stale_namespace, "Ethernet8": "asic0"}
+    dut = Mock()
+    dut.shell.return_value = {"rc": 0, "stdout": BOOT}
+    proof_times = []
+    attrs = {p: {v.BASE_ATTRIBUTES_KEY: {"host_lane_mask": "1"}} for p in namespaces}
+
+    def snapshot(_dut, table, namespace):
+        clock.sleep(0.1)
+        if table == "TRANSCEIVER_STATUS":
+            fresh = telemetry("ConfigUndefined")
+            stale = dict(fresh, last_update_time=LINK_UP)
+            rows = {"Ethernet0": fresh, "Ethernet4": stale, "Ethernet8": fresh if clock.now >= 3 else stale}
+            return {p: r for p, r in rows.items() if namespaces[p] == namespace}, None
+        assert table == "TRANSCEIVER_STATUS_SW" and namespace == "asic0"
+        proof_times.append(clock.now)
+        if second_proof_late and len(proof_times) == 2:
+            clock.sleep(7)
+        return {p: {"cmis_state": "READY", MARKER: BOOT} for p in ("Ethernet0", "Ethernet8")}, None
+
+    with patch.object(v.db_helpers, "get_state_db_table", side_effect=snapshot):
+        results = v.check_cmis_state(dut, list(namespaces), {p: p for p in namespaces}, namespaces,
+                                     port_attributes_dict=attrs, timeout_sec=7,
+                                     link_up_times=dict.fromkeys(namespaces, LINK_UP))
+    assert results["Ethernet0"]["passed"]
+    assert results["Ethernet8"]["passed"] is (not second_proof_late)
+    if second_proof_late:
+        assert "deadline" in results["Ethernet8"]["details"]
+    assert not results["Ethernet4"]["passed"] and "freshness" in results["Ethernet4"]["details"]
+    assert len(proof_times) == 2 and proof_times[0] < 3 <= proof_times[1] < 7
+    dut.shell.assert_called_once()
 
 
 def test_proof_is_batched_and_scoped_by_namespace():
