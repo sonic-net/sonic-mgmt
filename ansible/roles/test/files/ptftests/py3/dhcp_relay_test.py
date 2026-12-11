@@ -154,6 +154,10 @@ class DHCPTest(DataplaneBaseTest):
         # These are the interfaces we are injected into that link to out leaf switches
         self.server_port_indices = ast.literal_eval(
             self.test_params['leaf_port_indices'])
+        self.standby_server_port_indices = []
+        if 'standby_leaf_port_indices' in self.test_params:
+            self.standby_server_port_indices = ast.literal_eval(
+                self.test_params['standby_leaf_port_indices'])
         self.num_dhcp_servers = int(self.test_params['num_dhcp_servers'])
 
         self.assertTrue(self.num_dhcp_servers > 0,
@@ -1253,6 +1257,17 @@ class DHCPTest(DataplaneBaseTest):
         # Count the number of these packets received on the ports connected to our leaves
         self.check_relayed_pkts_on_server_side(masked_request, dhcp_request_relayed, "Inform")
 
+    def is_relayed_client_request(self, packet, expected_bootp):
+        frame = scapy.Ether(packet)
+        if not frame.haslayer(scapy.BOOTP) or frame[scapy.UDP].dport != self.DHCP_SERVER_PORT:
+            return False
+
+        bootp = frame[scapy.BOOTP]
+        # Compare only the client address, without BOOTP field padding.
+        hlen = expected_bootp.hlen
+        return (bootp.op == expected_bootp.op and bootp.xid == expected_bootp.xid
+                and bootp.hlen == hlen and bootp.chaddr[:hlen] == expected_bootp.chaddr[:hlen])
+
     def check_relayed_pkts_on_server_side(self, mask, pkt, packet_type):
         logger.info("Expect receiving {} packets from port [{}]".format(packet_type, self.server_port_indices))
         log_dhcp_packet_info(pkt)
@@ -1260,8 +1275,32 @@ class DHCPTest(DataplaneBaseTest):
         if self.agent_relay_mode == "discard" or self.dhcpv4_disable_flag or self.max_hop_count == self.MAX_HOP_COUNT:
             # Expected result: No packet sent
             num_expected_packets = 0
-        captured_count = testutils.count_matched_packets_all_ports(
-            self, mask, self.server_port_indices)
+        # Classify both port sets in a single drain: dp_poll consumes every packet it
+        # returns, so counting the active ports first would discard the standby copies
+        # this check exists to detect.
+        captured_count = 0
+        standby_count = 0
+        timeout = ptf.ptfutils.default_timeout
+        last_matched_packet_time = time.time()
+        while time.time() - last_matched_packet_time <= timeout:
+            result = testutils.dp_poll(self, device_number=0, timeout=timeout)
+            if not isinstance(result, self.dataplane.PollSuccess):
+                break
+
+            if (result.port in self.server_port_indices
+                    and ptf.dataplane.match_exp_pkt(mask, result.packet)):
+                captured_count += 1
+                last_matched_packet_time = time.time()
+            elif (result.port in self.standby_server_port_indices
+                    and self.is_relayed_client_request(result.packet, pkt[scapy.BOOTP])):
+                standby_count += 1
+                last_matched_packet_time = time.time()
+
+        self.assertEqual(
+            standby_count,
+            0,
+            "Failed: standby ToR relayed {} matching {} packet(s)".format(
+                standby_count, packet_type))
         self.assertTrue(captured_count == num_expected_packets,
                         "Failed: %s packet counts are not equal %d != %d"
                         % (packet_type, captured_count, num_expected_packets))

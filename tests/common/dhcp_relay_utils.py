@@ -3,6 +3,8 @@ import ipaddress
 import time
 import json
 import logging
+from contextlib import ExitStack
+
 import pytest
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
@@ -621,32 +623,37 @@ def sonic_dhcpv4_flag_config_and_unconfig(duthost, dhcpv4_config_flag=False):
     restart_dhcp_service(duthost, relay_types)
 
 
+def is_classic_dualtor(tbinfo):
+    topo_name = tbinfo["topo"]["name"]
+    return topo_name.startswith("dualtor") and not topo_name.startswith(("dualtor-aa", "dualtor-mixed"))
+
+
 @pytest.fixture()
-def enable_sonic_dhcpv4_relay_agent(rand_selected_dut, request):
-    """
-    Fixture to enable the DHCP relay feature flag and restart the service.
-    """
-    if "skip_config_dhcpv4_relay_agent" in request.keywords:
+def enable_sonic_dhcpv4_relay_agent(rand_selected_dut, duthosts, tbinfo, request):
+    """Enable dhcp4relay on the selected DUT, or on both ToRs for an opted-in classic dual-ToR case."""
+    if ("skip_config_dhcpv4_relay_agent" in request.keywords
+            or request.getfixturevalue("relay_agent") != "sonic-relay-agent"):
         yield
         return
-
-    duthost = rand_selected_dut
 
     if "dut_dhcp_relay_data" in request.fixturenames:
         dut_dhcp_relay_data = request.getfixturevalue("dut_dhcp_relay_data")
     else:
         dut_dhcp_relay_data = None
 
-    try:
-        if request.getfixturevalue("relay_agent") == "sonic-relay-agent":
+    duthosts_to_configure = [rand_selected_dut]
+    if request.node.get_closest_marker("sonic_dhcpv4_relay_on_both_tors") and is_classic_dualtor(tbinfo):
+        duthosts_to_configure = duthosts.frontend_nodes
+
+    # Each setup step can change the DUT before it raises. Register its undo
+    # first so cleanup still runs for both ToRs if setup or teardown fails.
+    with ExitStack() as cleanup:
+        for duthost in duthosts_to_configure:
+            cleanup.callback(sonic_dhcpv4_flag_config_and_unconfig, duthost, False)
             sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
+            cleanup.callback(sonic_dhcp_relay_unconfig, duthost, dut_dhcp_relay_data)
             sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data, True)
         yield
-    finally:
-        # Cleanup: disable the feature flag
-        if request.getfixturevalue("relay_agent") == "sonic-relay-agent":
-            sonic_dhcpv4_flag_config_and_unconfig(duthost, False)
-            sonic_dhcp_relay_unconfig(duthost, dut_dhcp_relay_data)
 
 
 def check_dhcpv4_socket_status(duthost, dut_dhcp_relay_data=None, process_and_socket_check=None):
