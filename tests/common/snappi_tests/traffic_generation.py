@@ -171,6 +171,57 @@ def setup_base_traffic_config(testbed_config,
     return base_flow_config
 
 
+def _macsec_flow_endpoints(testbed_config, base_flow_config, prio):
+    """
+    Device-flow endpoints for a MACsec data flow.
+    Args:
+        testbed_config (obj): testbed L1/L2/L3 configuration
+        base_flow_config (dict): base flow configuration (see setup_base_traffic_config)
+        prio (int): flow priority
+    Returns:
+        tuple: (tx_names, rx_names) lists of IPv4 names
+    """
+    if "--snappi_macsec_hw" in sys.argv:
+        # One MACsec device per port, IPv4 named ip_<port_id> by __intf_config_macsec
+        return (["ip_{}".format(base_flow_config["tx_port_config"].id)],
+                ["ip_{}".format(base_flow_config["rx_port_config"].id)])
+    # SW: last device is the MACsec ingress; egress device <prio> keeps PGID == prio
+    return ([testbed_config.devices[len(testbed_config.devices)-1].ethernets[0].ipv4_addresses[0].name],
+            [testbed_config.devices[prio].ethernets[0].ipv4_addresses[0].name])
+
+
+def _verify_macsec_card_mode(api, config):
+    """
+    Fail fast when a test port's Ixia resource group is not in a MACsec mode (HW MACsec only).
+    Check only: snappi layer1.mode cannot select it. snappi-ixnetwork 1.66 matches
+    mode_macsec_128/256 on "macsec128"/"macsec256", which the AresONE 100G
+    "...MacSecFanOut" modes do not contain.
+    Args:
+        api (pytest fixture): snappi API
+        config (obj): snappi config that was applied
+    Returns:
+        None
+    """
+    url = "{}/availableHardware/operations/getChassisWithDetailedResouceGroupsInfo".format(api._ixnetwork.href)
+    response = api._request("POST", url, {"arg1": "/availableHardware", "arg2": []})
+    port_modes = {}  # "chassis/port" -> current resource group mode
+    for chassis in response["result"]:
+        for card in chassis["cards"]:
+            for group in card.get("supportedGroups", []):
+                mode = group["currentSetting"]["resourceGroupMode"]
+                for setting in group["availableSettings"]:
+                    if setting["resourceGroupMode"] == mode:
+                        for panel in setting["panelInfo"]:
+                            for name in panel["activePortsDisplayNames"]:
+                                port_modes["{}/{}".format(chassis["dns"], name)] = mode
+    for port in config.ports:
+        mode = port_modes.get(port.location)
+        logger.info("Port %s (%s) resource mode: %s", port.name, port.location, mode)
+        pytest_assert(mode is None or "macsec" in mode.lower(),
+                      "Port {} ({}) is in resource mode {}, not a MACsec mode; switch it in IxNetwork".
+                      format(port.name, port.location, mode))
+
+
 def generate_test_flows(testbed_config,
                         test_flow_prio_list,
                         prio_dscp_map,
@@ -219,12 +270,8 @@ def generate_test_flows(testbed_config,
         ptype = "--snappi_macsec" in sys.argv
         # Assign TX and RX port names to the flow
         if ptype:
-            test_flow.tx_rx.device.tx_names = [
-                testbed_config.devices[len(testbed_config.devices)-1].ethernets[0].ipv4_addresses[0].name
-            ]
-            test_flow.tx_rx.device.rx_names = [
-                testbed_config.devices[prio].ethernets[0].ipv4_addresses[0].name
-            ]
+            test_flow.tx_rx.device.tx_names, test_flow.tx_rx.device.rx_names = \
+                _macsec_flow_endpoints(testbed_config, base_flow_config, prio)
             test_flow.tx_rx.device.mode = test_flow.tx_rx.device.ONE_TO_ONE
             test_flow.packet.ethernet().ipv4()
             ip = test_flow.packet[-1]
@@ -352,12 +399,8 @@ def generate_background_flows(testbed_config,
         ptype = "--snappi_macsec" in sys.argv
         # Assign TX and RX port names to the flow
         if ptype:
-            bg_flow.tx_rx.device.tx_names = [
-                testbed_config.devices[len(testbed_config.devices)-1].ethernets[0].ipv4_addresses[0].name
-            ]
-            bg_flow.tx_rx.device.rx_names = [
-                testbed_config.devices[prio].ethernets[0].ipv4_addresses[0].name
-            ]
+            bg_flow.tx_rx.device.tx_names, bg_flow.tx_rx.device.rx_names = \
+                _macsec_flow_endpoints(testbed_config, base_flow_config, prio)
             bg_flow.tx_rx.device.mode = bg_flow.tx_rx.device.ONE_TO_ONE
             bg_flow.packet.ethernet().ipv4()
             ip = bg_flow.packet[-1]
@@ -954,8 +997,13 @@ def run_traffic(duthost,
             api.set_config(api.config())
 
     api.set_config(config)
-    ptype = "--snappi_macsec" in sys.argv
-    if ptype:
+    macsec = "--snappi_macsec" in sys.argv
+    # ptype selects the SW (encrypt_only) IxNetwork path: egress-only tracking and PGID Flow Statistics.
+    # The HW (inline_crypto) engine decrypts on the TGEN, so it uses the standard snappi traffic/metrics path.
+    ptype = macsec and "--snappi_macsec_hw" not in sys.argv
+    if macsec and not ptype:
+        _verify_macsec_card_mode(api, config)
+    if macsec:
         ixnet = api._ixnetwork
         for topology in ixnet.Topology.find():
             for device_group in topology.DeviceGroup.find():
@@ -964,6 +1012,7 @@ def run_traffic(duthost,
                         mka.DelayProtect.Single(False)
                     for static_macsec in ethernet.StaticMacsec.find():
                         static_macsec.SendGratArp = False
+    if ptype:
         _configure_macsec_dut_sci_macs(
             ixnet, snappi_extra_params.multi_dut_params.multi_dut_ports)
         for ti in ixnet.Traffic.TrafficItem.find():
@@ -994,10 +1043,11 @@ def run_traffic(duthost,
     api.set_control_state(cs)
     wait(30, "For Protocols To start")
 
-    if not ptype:
+    if not macsec:
         logger.info("Wait for Arp to Resolve ...")
         wait_for_arp(api, max_attempts=30, poll_interval_sec=2)
     else:
+        # MKA and SecY sessions must be up; the HW engine refuses traffic until then
         protocolsSummary = StatViewAssistant(ixnet, 'Protocols Summary')
         protocol_fields = ("Protocol Type", "Sessions Total", "Sessions Up",
                            "Sessions Down", "Sessions Not Started")
@@ -1008,7 +1058,9 @@ def run_traffic(duthost,
             if row['Sessions Not Started'] != '0' or row['Sessions Down'] != '0':
                 pytest_assert(False, "Not all protocol sessions are up: {}".format(row))
         rx_dut_port = snappi_extra_params.base_flow_config["rx_port_config"].peer_port
-        for i in range(7 * (len(config.ports) - 1)):
+        # SW egress device bank; HW egress ARP is set in __intf_config_macsec
+        num_sw_egress_devices = 7 * (len(config.ports) - 1) if ptype else 0
+        for i in range(num_sw_egress_devices):
             eth_stack = config.devices[i].ethernets[0]
             mac_address = eth_stack.mac
             ip_address = eth_stack.ipv4_addresses[0].address
