@@ -1,5 +1,7 @@
 import logging
 
+from tests.common.utilities import wait_until
+
 logger = logging.getLogger(__name__)
 
 
@@ -16,13 +18,26 @@ def run_yang_validation(duthost, stage="validation"):
     """
     logger.info(f"Running YANG validation on {duthost.hostname} ({stage})")
     try:
-        result = duthost.shell(
-            'echo "[]" | sudo config apply-patch /dev/stdin',
-            module_ignore_errors=True
-        )
+        command = 'echo "[]" | sudo config apply-patch /dev/stdin'
+        mismatch = "after applying patch to config, there are still some parts not updated"
+        result = None
+
+        def apply_patch_until_no_mismatch():
+            nonlocal result
+            result = None  # Do not reuse the previous result if this attempt raises.
+            result = duthost.shell(command, module_ignore_errors=True)
+
+            if result['rc'] != 0 and any(
+                mismatch in " ".join((result.get(stream) or "").lower().split()) for stream in ("stderr", "stdout")
+            ):
+                logger.warning(f"CONFIG_DB changed during YANG validation on {duthost.hostname}")
+                return False
+            return True
+
+        wait_until(30, 5, 0, apply_patch_until_no_mismatch)
 
         if result['rc'] != 0:
-            error = result.get('stderr', result.get('stdout', 'Unknown error'))
+            error = result.get('stderr') or result.get('stdout') or 'Unknown error'
             logger.error(f"YANG validation failed on {duthost.hostname} ({stage}): {error}")
             return {'failed': True, 'error': error}
         else:
