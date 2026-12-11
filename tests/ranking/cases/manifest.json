@@ -1,0 +1,182 @@
+{
+  "modules": {
+    "ext_sai_counter_stress_test": {
+      "cases": {
+        "CollectACLCountersTest": {
+          "priority": "P2"
+        },
+        "CollectPGCountersTest": {
+          "priority": "P2"
+        },
+        "CollectPGWaterMarkCountersTest": {
+          "priority": "P2"
+        },
+        "CollectPolicerCountersTest": {
+          "priority": "P2"
+        },
+        "CollectPortCountersTest": {
+          "priority": "P2"
+        },
+        "CollectQueueCountersTest": {
+          "priority": "P2"
+        },
+        "CollectQueueWaterMarkCountersTest": {
+          "priority": "P2"
+        }
+      }
+    },
+    "ext_sai_l2_scale_test": {
+      "cases": {
+        "L2FdbBurstTest": {
+          "priority": "P0"
+        },
+        "L2FdbStressTest": {
+          "priority": "P0"
+        },
+        "L2VlanStressTest": {
+          "priority": "P0"
+        }
+      }
+    },
+    "ext_sai_l3_ecmp_scale_test": {
+      "cases": {
+        "L3IPv4EcmpMemberOperPerformanceTest": {
+          "priority": "P2"
+        },
+        "L3IPv4EcmpRouteFlapTest": {
+          "priority": "P2"
+        },
+        "L3IPv4MaxEcmpGroupScaleTest": {
+          "priority": "P0"
+        },
+        "L3IPv4MaxEcmpMemberPerGroupScaleTest": {
+          "priority": "P0"
+        },
+        "L3IPv4MaxRouteEcmpScaleTest": {
+          "priority": "P0"
+        },
+        "L3IPv6EcmpMemberOperPerformanceTest": {
+          "priority": "P2"
+        },
+        "L3IPv6EcmpRouteFlapTest": {
+          "priority": "P2"
+        },
+        "L3IPv6MaxEcmpGroupScaleTest": {
+          "priority": "P0"
+        },
+        "L3IPv6MaxEcmpMemberPerGroupScaleTest": {
+          "priority": "P0"
+        },
+        "L3IPv6MaxRouteEcmpScaleTest": {
+          "priority": "P0"
+        }
+      }
+    },
+    "ext_sai_l3_neighbor_scale_test": {
+      "cases": {
+        "L3NeighborTableScaleIPv4Test": {
+          "priority": "P0"
+        },
+        "L3NeighborTableScaleIPv6Test": {
+          "priority": "P0"
+        },
+        "L3NeighborTableScaleTest": {
+          "priority": "P0"
+        }
+      }
+    },
+    "ext_sai_l3_nexthop_scale_test": {
+      "cases": {
+        "L3IPv4IPv6NexthopScaleTest": {
+          "priority": "P0"
+        },
+        "L3IPv4NexthopScaleTest": {
+          "priority": "P0"
+        },
+        "L3IPv6NexthopScaleTest": {
+          "priority": "P0"
+        }
+      }
+    },
+    "ext_sai_l3_route_scale_test": {
+      "cases": {
+        "L3IPv4IPv6MixSingleHopScale1Test": {
+          "priority": "P0"
+        },
+        "L3IPv4IPv6MixSingleHopScale2Test": {
+          "priority": "P0"
+        },
+        "L3IPv4SingleHopMixScale1Test": {
+          "priority": "P0"
+        },
+        "L3IPv4SingleHopMixScale2Test": {
+          "priority": "P0"
+        },
+        "L3IPv4SingleHopScaleIterate1Test": {
+          "priority": "P0"
+        },
+        "L3IPv4SingleHopScaleIterate2Test": {
+          "priority": "P0"
+        },
+        "L3IPv4SingleHopScaleIterate4Test": {
+          "priority": "P0"
+        },
+        "L3IPv4SingleHopScaleMask16Test": {
+          "priority": "P0"
+        },
+        "L3IPv4SingleHopScaleMask24Test": {
+          "priority": "P0"
+        },
+        "L3IPv4SingleHopScaleMask26Test": {
+          "priority": "P0"
+        },
+        "L3IPv4SingleHopScaleMask32Test": {
+          "priority": "P0"
+        },
+        "L3IPv4SingleHopScaleSetTest": {
+          "priority": "P0"
+        },
+        "L3IPv6SingleHopMixScale1Test": {
+          "priority": "P0"
+        },
+        "L3IPv6SingleHopScaleIterate1Test": {
+          "priority": "P0"
+        },
+        "L3IPv6SingleHopScaleIterate2Test": {
+          "priority": "P0"
+        },
+        "L3IPv6SingleHopScaleIterate4Test": {
+          "priority": "P0"
+        },
+        "L3IPv6SingleHopScaleMask48Test": {
+          "priority": "P0"
+        },
+        "L3IPv6SingleHopScaleMask56Test": {
+          "priority": "P0"
+        },
+        "L3IPv6SingleHopScaleMask64Test": {
+          "priority": "P0"
+        },
+        "L3IPv6SingleHopScaleSetTest": {
+          "priority": "P0"
+        }
+      }
+    },
+    "ext_sai_l3_scale_base": {
+      "cases": {
+        "L3SubIntfScaleTest": {
+          "priority": "P0"
+        },
+        "L3VrfScaleTest": {
+          "priority": "P0"
+        }
+      }
+    }
+  },
+  "schema_version": 2,
+  "source_identity": {
+    "branch": "v1.10-pdx-capability",
+    "commit": "3e2e3631b57d8ce9f461ece2e14e451295cb520b",
+    "repo": "SONiC/SAI"
+  }
+}
