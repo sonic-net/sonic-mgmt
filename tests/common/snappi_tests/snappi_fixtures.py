@@ -522,6 +522,8 @@ def rand_one_dut_snappi_portname_oper_up(conn_graph_facts, fanout_graph_facts,  
                                             dut_hostname=rand_one_dut_hostname)
     pytest_assert(snappi_fanout is not None,
                   'No Snappi chassis found for DUT {}'.format(rand_one_dut_hostname))
+    # get_peer_snappi_chassis returns a list of chassis names; use the first one.
+    snappi_fanout = snappi_fanout[0]
 
     snappi_fanout_id = list(fanout_graph_facts.keys()).index(snappi_fanout)
     snappi_fanout_list = SnappiFanoutManager(fanout_graph_facts)
