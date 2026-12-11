@@ -5,6 +5,7 @@ from contextlib import contextmanager, ExitStack, nullcontext
 import json
 from pathlib import Path
 import re
+import shlex
 import sys
 from unittest.mock import Mock, call
 
@@ -12,6 +13,7 @@ import pytest
 
 
 MODULE_PATH = Path(__file__).resolve().parents[2] / "platform_tests" / "daemon" / "test_bmcctld.py"
+BMC_UTILS_PATH = Path(__file__).resolve().parents[1] / "platform" / "bmc_utils.py"
 ONLINE = "STARTUP: Switch-Host already ONLINE (daemon restart); skipping boot sequence"
 IMMEDIATE = "STARTUP: non-liquid-cooled system \u2014 immediate power_on, no additional checks"
 DELAYED = "STARTUP: Switch-Host OFFLINE \u2014 issuing power_on"
@@ -38,8 +40,18 @@ def startup_namespace():
                and node.name in ("test_bmcctld_power_on_delay", "test_bmc_reboot_does_not_affect_switch_host",
                                  "test_bmcctld_event_trigger", "test_bmcctld_rack_manager_command")]
     namespace = dict(json=json, re=re, pytest_assert=_assert, pytest=pytest,
+                     shlex=shlex,
                      sys=sys, contextmanager=contextmanager, ExitStack=ExitStack,
                      logger=Mock(), CAUSE_POWER_LOSS="power loss")
+    shared_tree = ast.parse(BMC_UTILS_PATH.read_text(encoding="utf-8"))
+    shared_helpers = [node for node in shared_tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name in ("power_cycle_via_psu",
+                                        "register_psu_power_cycle", "prepare_psu_power_cycle")
+                      or isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name) and target.id == "PSU_POWER_CYCLE_HANDLERS"
+                              for target in node.targets)]
+    exec(compile(ast.Module(body=shared_helpers, type_ignores=[]),
+                 str(BMC_UTILS_PATH), "exec"), namespace)
     exec(compile(ast.Module(body=helpers + methods, type_ignores=[]), str(MODULE_PATH), "exec"), namespace)
     return namespace
 
@@ -53,6 +65,138 @@ def production_assert_namespace(startup_namespace):
                      and node.name == "pytest_assert")
     exec(compile(ast.Module(body=[assertion], type_ignores=[]), str(assertion_path), "exec"), startup_namespace)
     return startup_namespace
+
+
+def test_arista_handler_preflight_does_not_cycle(startup_namespace, monkeypatch):
+    """Only the returned cycle command invokes Arista's full-system power-cycle API."""
+    namespace = startup_namespace
+    bmc, host = Mock(), Mock()
+    bmc.facts = {"hwsku": "Arista-7060XE7-64PRS"}
+    host.get_name.return_value = "SWITCH-HOST"
+    host.do_system_power_cycle.return_value = True
+    platform = Mock()
+    platform.Chassis.return_value.get_all_modules.return_value = [host]
+    monkeypatch.setitem(sys.modules, "sonic_platform", Mock())
+    monkeypatch.setitem(sys.modules, "sonic_platform.chassis", platform)
+
+    command = namespace["PSU_POWER_CYCLE_HANDLERS"][bmc.facts["hwsku"]](bmc)
+    bmc.shell.assert_called_once()
+    preflight = shlex.split(bmc.shell.call_args.args[0])
+    assert preflight[:4] == ["sudo", "-n", "python3", "-c"]
+    exec(preflight[-1], {})
+    host.do_system_power_cycle.assert_not_called()
+    request = shlex.split(command)
+    assert request[:5] == ["sudo", "-n", "python3", "-u", "-c"]
+    exec(request[-1], {})
+    host.do_system_power_cycle.assert_called_once_with()
+    host.do_power_cycle.assert_not_called()
+
+
+@pytest.mark.parametrize("hwsku", [None, "unlisted", "arista-7060xe7-64prs"])
+def test_unapproved_psu_handler_cannot_probe_or_cycle(production_assert_namespace, hwsku):
+    """Unknown and case-mismatched SKUs log and return without device operations."""
+    namespace = production_assert_namespace
+    bmc = Mock(facts={"hwsku": hwsku})
+    localhost = Mock()
+    result = namespace["power_cycle_via_psu"](bmc, localhost, 1200, bmc_ssh_port=22, switch_host_ssh_port=22)
+    assert result is None
+    namespace["logger"].warning.assert_called_once_with(
+        "No approved PSU power-cycle handler for %s; no power cycle requested", hwsku)
+    bmc.get_bmc_host.assert_not_called()
+    bmc.shell.assert_not_called()
+    localhost.wait_for.assert_not_called()
+
+
+def test_registered_psu_handler_dispatch_and_preflight_failure(production_assert_namespace):
+    """Another approved handler supplies its own command and cannot hide preflight errors."""
+    namespace = production_assert_namespace
+    bmc = Mock(facts={"hwsku": "another-approved-sku"})
+    handler = Mock(return_value="platform-specific-system-cycle")
+    namespace["register_psu_power_cycle"]("another-approved-sku")(handler)
+    namespace.update(
+        get_host_boot_id=Mock(side_effect=["bmc-before", "host-before", "bmc-after", "host-after"]),
+        wait_for_startup=Mock(),
+        wait_until=lambda timeout, interval, delay, condition: condition(),
+    )
+    bmc.shell.return_value = {"rc": 0}
+    localhost = Mock(wait_for=Mock(return_value={"failed": False}))
+    namespace["power_cycle_via_psu"](bmc, localhost, 1200, bmc_ssh_port=22, switch_host_ssh_port=22)
+    handler.assert_called_once_with(bmc)
+    bmc.shell.assert_called_once_with("platform-specific-system-cycle")
+    bmc.shell.reset_mock()
+    error = RuntimeError("Platform preflight failed")
+    handler.side_effect = error
+    with pytest.raises(RuntimeError) as failure:
+        namespace["power_cycle_via_psu"](bmc, localhost, 1200, bmc_ssh_port=22, switch_host_ssh_port=22)
+    assert failure.value is error
+    bmc.shell.assert_not_called()
+
+
+def test_duplicate_psu_handler_registration_preserves_original(startup_namespace):
+    """Duplicate registration must fail without replacing an approved handler."""
+    namespace = startup_namespace
+    replacement = Mock()
+    with pytest.raises(ValueError, match="Duplicate PSU power-cycle handler"):
+        namespace["register_psu_power_cycle"]("Arista-7060XE7-64PRS")(replacement)
+    original = namespace["PSU_POWER_CYCLE_HANDLERS"]["Arista-7060XE7-64PRS"]
+    assert original is namespace["prepare_psu_power_cycle"]
+    replacement.assert_not_called()
+
+
+@pytest.mark.parametrize("command_outcome", ["success", "disconnect", "failed"])
+@pytest.mark.parametrize("recovery_failure", [None, "shutdown", "host-startup", "bmc-boot-id", "host-boot-id"])
+def test_psu_cycle_requires_reboot_evidence_after_command(startup_namespace, command_outcome, recovery_failure):
+    """Command completion or disconnect alone never proves that both devices rebooted."""
+    namespace = startup_namespace
+    bmc, host = Mock(), Mock()
+    bmc.get_bmc_host.return_value = host
+    bmc.facts = {"hwsku": "Arista-7060XE7-64PRS"}
+    outcome = RuntimeError("old SSH disconnected") if command_outcome == "disconnect" else (
+        {"rc": 1, "failed": True} if command_outcome == "failed" else {"rc": 0})
+    bmc.shell.side_effect = [{"rc": 0}, outcome]
+    namespace.update(
+        get_host_boot_id=Mock(side_effect=["bmc-before", "host-before", "bmc-after", "host-after"]),
+        wait_for_startup=Mock(),
+        wait_until=lambda timeout, interval, delay, condition: condition(),
+    )
+    localhost = Mock(wait_for=Mock(return_value={"failed": False}))
+    error = RuntimeError("recovery failed")
+    if recovery_failure == "shutdown":
+        localhost.wait_for.side_effect = error
+    elif recovery_failure == "host-startup":
+        namespace["wait_for_startup"].side_effect = [None, error]
+    elif recovery_failure == "bmc-boot-id":
+        namespace["get_host_boot_id"].side_effect = ["bmc-before", "host-before", "bmc-before"]
+    elif recovery_failure == "host-boot-id":
+        namespace["get_host_boot_id"].side_effect = ["bmc-before", "host-before", "bmc-after", "host-before"]
+    operations = Mock()
+    operations.attach_mock(bmc.shell, "shell")
+    operations.attach_mock(localhost.wait_for, "shutdown")
+    operations.attach_mock(namespace["wait_for_startup"], "startup")
+    expected_error = AssertionError if recovery_failure in ("bmc-boot-id", "host-boot-id") else RuntimeError
+    with pytest.raises(expected_error) if recovery_failure else nullcontext() as failure:
+        namespace["power_cycle_via_psu"](bmc, localhost, 1200,
+                                         bmc_ssh_port=2222, switch_host_ssh_port=2200)
+    command = bmc.shell.call_args_list[1].args[0]
+    assert "assert host.do_system_power_cycle() is True" in shlex.split(command)[-1]
+    if recovery_failure in ("shutdown", "host-startup"):
+        assert failure.value is error
+    calls = operations.mock_calls
+    dispatch = calls.index(call.shell(command))
+    shutdown = next(i for i, c in enumerate(calls) if c[0] == "shutdown")
+    assert dispatch < shutdown
+    localhost.wait_for.assert_called_once_with(
+        host=bmc.mgmt_ip, port=2222, state="stopped", delay=0, timeout=180, module_ignore_errors=True)
+    if command_outcome == "disconnect":
+        namespace["logger"].info.assert_called_once()
+    if command_outcome == "failed":
+        namespace["logger"].error.assert_called_once()
+    if not recovery_failure:
+        assert namespace["get_host_boot_id"].call_count == 4
+        assert namespace["wait_for_startup"].call_args_list == [
+            call(bmc, localhost, delay=10, timeout=1200, port=2222),
+            call(host, localhost, delay=10, timeout=1200, port=2200),
+        ]
 
 
 @pytest.mark.parametrize("liquid,lines,expected", [
@@ -75,6 +219,23 @@ def production_assert_namespace(startup_namespace):
 def test_startup_requires_cooling_specific_evidence(startup_namespace, liquid, lines, expected):
     """Missing, blocked, unrelated, and wrong-cooling startup entries cannot pass."""
     assert startup_namespace["_startup_power_on_observed"](lines, liquid) is expected
+
+
+@pytest.mark.parametrize("stopped", [{"failed": True}, {"msg": "Timeout waiting for port to stop"}])
+def test_psu_shutdown_probe_failure_blocks_startup(startup_namespace, stopped):
+    """A failed port-aware shutdown probe cannot proceed to startup."""
+    namespace = startup_namespace
+    bmc, host = Mock(), Mock()
+    bmc.get_bmc_host.return_value = host
+    bmc.facts = {"hwsku": "Arista-7060XE7-64PRS"}
+    bmc.shell.return_value = {"rc": 0}
+    namespace.update(get_host_boot_id=Mock(side_effect=["bmc-before", "host-before"]),
+                     wait_for_startup=Mock())
+    localhost = Mock(wait_for=Mock(return_value=stopped))
+    with pytest.raises(AssertionError, match="did not shut down"):
+        namespace["power_cycle_via_psu"](bmc, localhost, 1200,
+                                         bmc_ssh_port=2222, switch_host_ssh_port=2200)
+    namespace["wait_for_startup"].assert_not_called()
 
 
 @pytest.mark.parametrize("uptime", [29.001, 30, 90])
@@ -112,6 +273,7 @@ def test_liquid_delay_does_not_hide_invalid_evidence(startup_namespace, entry, e
 
 def _integration_context(namespace, cooling=False, startup=ONLINE):
     bmc, host, pdu, analyzer = Mock(), Mock(), Mock(), Mock()
+    bmc.facts = {"hwsku": "unlisted"}
 
     def shell(command, **kwargs):
         if command == "true":
@@ -142,8 +304,11 @@ def _integration_context(namespace, cooling=False, startup=ONLINE):
         wait_host_on=Mock(return_value=True),
         get_ansible_ssh_port=Mock(return_value=None),
         wait_for_startup=Mock(),
+        prepare_psu_power_cycle=Mock(),
+        power_cycle_via_psu=Mock(),
     )
     namespace["chassis"].is_liquid_cooled.return_value = cooling
+    namespace["PSU_POWER_CYCLE_HANDLERS"]["Arista-7060XE7-64PRS"] = namespace["prepare_psu_power_cycle"]
     return Mock(duthost=bmc), host, pdu
 
 
@@ -165,6 +330,8 @@ def test_integration_keeps_reboot_and_health_checks(startup_namespace, cooling, 
     assert pdu.turn_on_outlet.call_count == 2
     assert instance.duthost.shell.call_args_list.count(call(JOURNAL_COMMAND)) == int(cooling)
     startup_namespace["logger"].warning.assert_not_called()
+    startup_namespace["prepare_psu_power_cycle"].assert_not_called()
+    startup_namespace["power_cycle_via_psu"].assert_not_called()
 
 
 @pytest.mark.parametrize("records", [
@@ -1091,59 +1258,117 @@ def test_cleanup_preserves_skip_after_successful_restoration(production_assert_n
     namespace["logger"].exception.assert_not_called()
 
 
-@pytest.mark.parametrize("original", ["", "45"])
-@pytest.mark.parametrize("pdu_unavailable", [False, True])
-@pytest.mark.parametrize("cleanup_stage,cleanup_type", [
-    (None, None), ("restore", RuntimeError), ("save", pytest.fail.Exception),
-])
-def test_power_cycle_missing_pdu_reports_cleanup_failure(
-        production_assert_namespace, original, pdu_unavailable, cleanup_stage, cleanup_type):
-    """Missing-PDU skips must fail if restoring or saving the original delay fails."""
+@pytest.mark.parametrize("hwsku", ["unlisted", "arista-7060xe7-64prs"])
+def test_power_cycle_missing_pdu_skips_before_configuration(
+        production_assert_namespace, hwsku):
+    """Unlisted no-PDU cases skip without reading, mutating, saving, or restoring configuration."""
     namespace = production_assert_namespace
     instance, host, pdu = _integration_context(namespace)
+    instance.duthost.facts["hwsku"] = hwsku
     get_pdu = Mock(return_value=None)
-    if pdu_unavailable:
-        get_pdu.side_effect = RuntimeError("PDU unavailable")
-    restore_command = (
-        f"config chassis modules power-on-delay SWITCH-HOST {original}" if original else
-        "sonic-db-cli CONFIG_DB HDEL 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay")
-    cleanup_error = cleanup_type("Cleanup failed") if cleanup_type else None
-    reads, saves = 0, 0
-
-    def shell(command, **kwargs):
-        nonlocal reads, saves
-        if "HGET" in command:
-            reads += 1
-            return {"stdout": original if reads == 1 else "30"}
-        if cleanup_stage == "restore" and command == restore_command:
-            raise cleanup_error
-        if command == "sudo config save -y":
-            saves += 1
-            if cleanup_stage == "save" and saves == 2:
-                raise cleanup_error
-        return {"stdout": ""}
-
-    instance.duthost.shell.side_effect = shell
-    with pytest.raises((cleanup_type or pytest.skip.Exception, pytest.skip.Exception)) as outcome:
+    with pytest.raises(pytest.skip.Exception, match="not allowlisted"):
         namespace["test_bmcctld_power_on_delay"](instance, Mock(), get_pdu, Mock(), Mock())
-    if cleanup_error:
-        assert outcome.value is cleanup_error
-        namespace["logger"].exception.assert_called_once()
-    else:
-        assert "PDU controller" in str(outcome.value)
-        namespace["logger"].exception.assert_not_called()
-    get_pdu.assert_called_once_with(host)
-    expected_commands = [
-        "sonic-db-cli CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay",
-        "config chassis modules power-on-delay SWITCH-HOST 30",
-        "sonic-db-cli CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay",
-        "sudo config save -y", restore_command,
-    ]
-    if cleanup_stage != "restore":
-        expected_commands.append("sudo config save -y")
-    assert [c.args[0] for c in instance.duthost.shell.call_args_list] == expected_commands
+    namespace["logger"].warning.assert_not_called()
+    namespace["logger"].exception.assert_not_called()
+    get_pdu.assert_called_once_with(host, require_complete=True)
+    instance.duthost.shell.assert_not_called()
     pdu.turn_off_outlet.assert_not_called()
     namespace["wait_for_startup"].assert_not_called()
+    namespace["prepare_psu_power_cycle"].assert_not_called()
+    namespace["power_cycle_via_psu"].assert_not_called()
+
+
+@pytest.mark.parametrize("hwsku", ["Arista-7060XE7-64PRS", "unlisted", "arista-7060xe7-64prs"])
+@pytest.mark.parametrize("error_type", [RuntimeError, ValueError])
+def test_pdu_lookup_failure_aborts_before_configuration(production_assert_namespace, hwsku, error_type):
+    """Unresolved or incomplete PDU wiring must never select the disruptive PSU fallback."""
+    namespace = production_assert_namespace
+    instance, host, pdu = _integration_context(namespace)
+    instance.duthost.facts["hwsku"] = hwsku
+    error = error_type("PDU resolution failed")
+    get_pdu = Mock(side_effect=error)
+    with pytest.raises(error_type) as failure:
+        namespace["test_bmcctld_power_on_delay"](instance, Mock(), get_pdu, Mock(), Mock())
+    assert failure.value is error
+    get_pdu.assert_called_once_with(host, require_complete=True)
+    namespace["logger"].warning.assert_called_once_with(
+        "PDU controller lookup failed for %s: %s", host.hostname, error)
+    instance.duthost.shell.assert_not_called()
+    pdu.turn_off_outlet.assert_not_called()
+    pdu.turn_on_outlet.assert_not_called()
+    namespace["wait_for_startup"].assert_not_called()
+    namespace["prepare_psu_power_cycle"].assert_not_called()
+    namespace["power_cycle_via_psu"].assert_not_called()
+
+
+@pytest.mark.parametrize("hwsku", ["Arista-7060XE7-64PRS", "unlisted", "arista-7060xe7-64prs"])
+def test_strict_pdu_lookup_takes_precedence_over_psu_cycle(production_assert_namespace, hwsku):
+    """A completely resolved controller remains preferred regardless of PSU allowlist membership."""
+    namespace = production_assert_namespace
+    instance, host, pdu = _integration_context(namespace)
+    instance.duthost.facts["hwsku"] = hwsku
+    get_pdu = Mock(return_value=pdu)
+    localhost = Mock(wait_for=Mock(return_value={"failed": False}))
+    namespace["test_bmcctld_power_on_delay"](instance, localhost, get_pdu, Mock(), Mock())
+    get_pdu.assert_called_once_with(host, require_complete=True)
+    assert pdu.turn_off_outlet.call_count == 2
+    namespace["prepare_psu_power_cycle"].assert_not_called()
+    namespace["power_cycle_via_psu"].assert_not_called()
+
+
+def test_psu_preflight_failure_precedes_configuration(production_assert_namespace):
+    """An allowlisted chassis must pass capability preflight before configuration access."""
+    namespace = production_assert_namespace
+    instance, _, _ = _integration_context(namespace)
+    instance.duthost.facts["hwsku"] = "Arista-7060XE7-64PRS"
+    error = RuntimeError("Full-system API unavailable")
+    namespace["prepare_psu_power_cycle"].side_effect = error
+    with pytest.raises(RuntimeError) as failure:
+        _run_power_cycle(namespace, instance, None)
+    assert failure.value is error
+    namespace["prepare_psu_power_cycle"].assert_called_once_with(instance.duthost)
+    instance.duthost.shell.assert_not_called()
+    namespace["power_cycle_via_psu"].assert_not_called()
+    namespace["wait_for_startup"].assert_not_called()
+
+
+@pytest.mark.parametrize("cycle_error", [False, True])
+@pytest.mark.parametrize("bmc_port,host_port", [(None, None), (2222, 2200), (None, 2200), (2222, None)])
+def test_allowlisted_psu_cycle_recovers_before_delay_cleanup(
+        production_assert_namespace, cycle_error, bmc_port, host_port):
+    """The fallback uses the shared cycle helper and recovers before restoring configuration."""
+    namespace = production_assert_namespace
+    instance, _, _ = _integration_context(namespace)
+    instance.duthost.facts["hwsku"] = "Arista-7060XE7-64PRS"
+    namespace["get_ansible_ssh_port"].side_effect = [bmc_port, host_port]
+    error = RuntimeError("PSU cycle failed")
+    if cycle_error:
+        namespace["power_cycle_via_psu"].side_effect = error
+    operations = Mock()
+    for name in ("prepare_psu_power_cycle", "power_cycle_via_psu", "wait_for_startup",
+                 "wait_critical_processes"):
+        operations.attach_mock(namespace[name], name)
+    operations.attach_mock(instance.duthost.shell, "shell")
+    localhost = Mock()
+    ansible_adhoc = Mock()
+    with pytest.raises(RuntimeError) if cycle_error else nullcontext() as failure:
+        _run_power_cycle(namespace, instance, None, localhost=localhost, ansible_adhoc=ansible_adhoc)
+    if cycle_error:
+        assert failure.value is error
+    host = namespace["get_switch_host_or_skip_test"].return_value
+    namespace["get_ansible_ssh_port"].assert_has_calls([
+        call(instance.duthost, ansible_adhoc), call(host, ansible_adhoc)])
+    namespace["power_cycle_via_psu"].assert_called_once_with(
+        instance.duthost, localhost, startup_timeout=1200,
+        bmc_ssh_port=bmc_port or 22, switch_host_ssh_port=host_port or 22)
+    namespace["wait_for_startup"].assert_called_once_with(
+        instance.duthost, localhost, delay=10, timeout=600, port=bmc_port or 22)
+    calls = operations.mock_calls
+    assert calls.index(call.prepare_psu_power_cycle(instance.duthost)) < calls.index(
+        call.shell("config chassis modules power-on-delay SWITCH-HOST 30"))
+    assert calls.index(call.wait_critical_processes(instance.duthost, timeout=600)) < len(calls) - 2
+    assert calls[-2:] == [
+        call.shell("config chassis modules power-on-delay SWITCH-HOST 30"), call.shell("sudo config save -y")]
 
 
 @pytest.mark.parametrize("present", [False, True])
