@@ -93,22 +93,39 @@ def test_reporting_renews_tokens_across_multiple_hours(reporting_client, capsys,
     assert cli.os.environ["GITHUB_TOKEN"] == "job-token"
 
 
-def test_graphql_retry_rechecks_token_expiry(reporting_client, monkeypatch) -> None:
+@pytest.mark.parametrize("status", [503, 200, 403, 429])
+def test_graphql_retry_rechecks_token_expiry(reporting_client, monkeypatch, status) -> None:
     """A retry after a long delay must not resend a now-expired token."""
     reporter, clock, minted, sent = reporting_client
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        clock.now += timedelta(seconds=seconds)
 
     def post(url, **kwargs):
         sent.append(kwargs["headers"]["Authorization"])
         if len(sent) == 1:
-            clock.now += timedelta(hours=1)
-            return _response(503, {})
+            if status == 503:
+                clock.now += timedelta(hours=1)
+                return _response(status, {})
+            response = _response(status, {"errors": [{"type": "RATE_LIMIT", "message": "API rate limit exceeded"}]})
+            response.headers.update({
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(int((clock.now + timedelta(hours=1)).timestamp())),
+                "Retry-After": "1",
+            })
+            return response
         return _response(200, {"data": {"ok": True}})
 
     monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(reporting.time, "time", lambda: clock.now.timestamp())
+    monkeypatch.setattr(reporting.time, "sleep", sleep)
 
     assert reporter.graphql_request("query { test }", {}) == {"ok": True}
     assert len(minted) == 2
     assert sent == ["Bearer fresh-token-1", "Bearer fresh-token-2"]
+    assert waits == ([1] if status == 503 else [3605])
 
 
 def test_failed_renewal_does_not_send_an_expired_token(reporting_client) -> None:

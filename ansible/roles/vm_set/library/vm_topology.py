@@ -847,6 +847,13 @@ class VMTopology(object):
         if VMTopology.intf_exists(t_int_if):
             VMTopology.cmd("ip link del dev %s" % t_int_if)
 
+        if VMTopology.intf_exists(ext_if) \
+                and VMTopology.intf_not_exists(t_int_if, pid=self.pid) \
+                and VMTopology.intf_not_exists(int_if, pid=self.pid):
+            # ext_if is peered into a stale/previous namespace rather than the
+            # target container; remove it so a fresh veth pair is created.
+            VMTopology.cmd("ip link del dev %s" % ext_if, ignore_errors=True)
+
         if VMTopology.intf_not_exists(ext_if):
             VMTopology.cmd("ip link add %s type veth peer name %s" %
                            (ext_if, t_int_if))
@@ -912,6 +919,12 @@ class VMTopology(object):
 
         if VMTopology.intf_exists(t_int_if):
             VMTopology.cmd("ip link del dev %s" % t_int_if)
+
+        if VMTopology.intf_exists(ext_if) \
+                and VMTopology.intf_not_exists(t_int_if, netns=self.netns) \
+                and VMTopology.intf_not_exists(int_if, netns=self.netns):
+            # ext_if is peered into a stale/previous namespace rather than self.netns.
+            VMTopology.cmd("ip link del dev %s" % ext_if, ignore_errors=True)
 
         if VMTopology.intf_not_exists(ext_if):
             VMTopology.cmd("ip link add %s type veth peer name %s" %
@@ -1687,6 +1700,15 @@ class VMTopology(object):
                     is_active_active = intf in self.host_interfaces_active_active
                     self.remove_dualtor_cable(
                         host_ifindex, is_active_active=is_active_active)
+                    if not self._is_cable:
+                        dual_if_template = ACTIVE_ACTIVE_INTERFACES_TEMPLATE \
+                            if is_active_active else MUXY_INTERFACES_TEMPLATE
+                        dual_if = adaptive_name(
+                            dual_if_template, self.vm_set_name, host_ifindex)
+                        ptf_if = PTF_FP_IFACE_TEMPLATE % host_ifindex
+                        tmp_name = ptf_if + VMTopology._generate_fingerprint(
+                            dual_if, MAX_INTF_LEN - len(ptf_if))
+                        self.remove_veth_if_from_docker(dual_if, ptf_if, tmp_name)
                 else:
                     host_ifindex = intf[2] if len(intf) == 3 else i
                     fp_port = self.duts_fp_ports[self.duts_name[intf[0]]][str(
