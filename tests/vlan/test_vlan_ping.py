@@ -106,8 +106,12 @@ def vlan_ping_setup(duthosts, rand_one_dut_hostname, ptfhost, nbrhosts, tbinfo, 
     py_assert('ipv4' in vm_host_info or 'ipv6' in vm_host_info,
               "VM interface {} has neither IPv4 nor IPv6 address".format(interface_name))
 
-    output = vm_info['host'].command("ip addr show dev {}".format(dev_name))
-    vm_host_info["mac"] = output['stdout_lines'][1].split()[1]
+    if isinstance(vm_info['host'], EosHost):
+        # Get interface MAC address by its name if possible
+        vm_host_info["mac"] = vm_info['host'].get_dut_iface_mac(interface_name)
+    else:
+        output = vm_info['host'].command("ip addr show dev {}".format(dev_name))
+        vm_host_info["mac"] = output['stdout_lines'][1].split()[1]
     duthost = duthosts[rand_one_dut_hostname]
     mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
     if "dualtor-aa" in tbinfo["topo"]["name"]:
