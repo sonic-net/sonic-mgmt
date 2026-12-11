@@ -31,10 +31,18 @@ Expected results (per the test plan) -> encoded as checks below:
     * All messages complete, no loss on the tester (strict: message_fail == 0
       and frame_delta == 0).
     * No NAK / sequence errors (strict).
-    * Few or no PFC on the lossless queue(s) -> DUT Tx PFC <= tolerance.
+    * Few or no PFC on the lossless queue(s) -> DUT Tx PFC <= tolerance (NOTE: meaningful
+      only where the tested ports have a lossless PG; on a buffer profile with an empty
+      BUFFER_PG no PFC is generated and this check passes vacuously).
     * ACK observed on the lossless queue(s) and matching the DUT Q6 counter.
-    * ECN-CE observed on the lossless queue(s) -> ecn_ce_rx > 0 (see NOTE: the
-      DUT does not expose a per-queue ECN-CE counter, so only presence is checked).
+    * ECN-CE on the lossless queue(s): for ect_0/ect_1 the DUT MARKS under congestion,
+      checked as presence (tester ecn_ce_rx > 0); for the ce input the DUT must PRESERVE
+      CE on all data packets, checked as ecn_ce_rx >= CE_PRESERVE_FRAC * data_frames_rx.
+      Additionally, for ect_0/ect_1 the tester-observed count is cross-checked against the
+      DUT's OWN per-queue ECN-CE (EcnMarked) counter on the congested egress port: the test
+      enables `counterpoll wredqueue` (the stat reads N/A otherwise) and asserts the DUT
+      EcnMarked > 0 and >= the tester CE (within tolerance). Where the SKU/build leaves
+      it N/A, that cross-check logs and falls back to the tester-side count.
     * CNP observed on queue 5, matching the tester CNP counter (sum(cnp_rx) == UC5).
     * Avg/Max latency is asserted against the DUT under-congestion spec (caps derived
       from the DUT WRED/ECN threshold + port speed); strict in the functional scenarios
@@ -59,7 +67,7 @@ pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
 # exercise DCQCN. A fixed window keeps congestion sustained so ECN/CNP/PFC are driven
 # for the whole test; 60 s is sufficient (a longer duration adds no coverage).
 TRAFFIC_DURATION = 60      # seconds
-LOSSY_QUEUES = [0, 1, 2]  # lossy rank drives one QP per lossy queue (plan: Q0/Q1/Q2)
+LOSSY_QUEUES = [0, 1, 2]
 ACK_QUEUE = 6              # common queue carrying ACK/NAK for all (lossless + lossy) flows
 CNP_QUEUE = 5              # CNP control queue; its DSCP comes from the DUT DSCP->TC map
 LINE_RATE_PCT = 100           # % - each Tx sends at full rate to create the incast
@@ -129,20 +137,28 @@ def test_rocev2_dcqcn_congestion_ai(
     """
     snappi_port_list = get_snappi_ports
     pytest_require(len(snappi_port_list) >= 4, "Need minimum of 4 ports")
-    # N:1 incast across ALL connected tester ports on the single DUT - a superset of the
-    # plan's 3:1 / four-port case. build_incast_topology picks 1 Rx, the rest Tx (last
-    # Tx = lossy); single-DUT (Topology 1) is enforced below.
+
+    # TC3 is Topology 1 (single DUT). get_snappi_ports can span multiple boxes on a multi-DUT
+    # testbed; a cross-box incast would traverse the fabric (not Topology 1), and the ECN
+    # latency-cap derivation also cannot key QUEUE on a VOQ/modular chassis (keyed by system
+    # port, not front-panel interface). So skip a modular/VOQ chassis for now, and scope the
+    # incast to ONE non-modular box's tester ports (the first box with >=4). build_incast_topology
+    # then picks 1 Rx and the rest Tx (last Tx = lossy) within that single box.
+    is_modular = bool(duthosts[0].get_facts().get("modular_chassis"))
+    pytest_require(not is_modular,
+                   "TC3 latency-cap derivation does not support a VOQ/modular chassis yet "
+                   "(QUEUE keyed by system port); non-modular DUT required")
+    by_host = {}
+    for p in snappi_port_list:
+        by_host.setdefault(getattr(p["duthost"], "hostname", str(p["duthost"])), []).append(p)
+    one_box = next((ps for ps in by_host.values() if len(ps) >= 4), None)
+    pytest_require(one_box is not None,
+                   f"TC3 Topology 1 needs >=4 tester ports on one box; per-box counts: "
+                   f"{[(h, len(ps)) for h, ps in by_host.items()]}")
+    snappi_port_list = one_box
 
     tconfig, plist, sports = snappi_dut_base_config(duthosts, snappi_port_list, snappi_api)
     snappi_dut_port_map = snappi_dut_port_mapping(sports)
-    # TC3 is Test Topology 1: ONE logical DUT - either a single box, or a modular chassis
-    # (which may appear as several per-linecard duthosts but is one switch; its V1/V2/V3
-    # internal datapaths are valid TC3 targets). Skip only a multi-BOX fabric (Topology 2:
-    # non-modular with >1 DUT).
-    is_modular = bool(duthosts[0].get_facts().get("modular_chassis"))
-    pytest_require(len(duthosts) == 1 or is_modular,
-                   f"TC3 is Topology 1 (single DUT or one modular chassis); got "
-                   f"{len(duthosts)} separate DUTs (Topology 2)")
     port_ids = [pc.id for pc in plist]
     priority_to_dscp = derive_priority_to_dscp(prio_dscp_map)
     lossless_spec = DCQCN_SCENARIOS[scenario]
@@ -198,7 +214,16 @@ def test_rocev2_dcqcn_congestion_ai(
     used_lossless = sorted({q for q, _ in used})
     logger.info(f"[{scenario}/{ecn_ce}] incast rx={rx} last_tx={last_tx} lossless_qs={used_lossless}\n{topology}")
 
+    # match the tester's ECN-CE against the DUT's OWN per-queue ECN-marked
+    # counter ('show queue wredcounters'). Populated only with the 'wredqueue' poll
+    # enabled AND only on SKUs that implement the stat. Meaningful only for ect_0/ect_1
+    # (DUT is the marker); for the `ce` input the DUT PRESERVES CE rather than marking,
+    # so EcnMarked stays ~0 and is not compared.
+    ecn_poll_saved = enable_ecn_marked_counterpoll(snappi_dut_port_map)
     try:
+        # wred counters keep a separate snapshot; sonic-clear queuecounters (in
+        # run_rocev2_step) does NOT clear them, so clear here for a per-run reading.
+        clear_ecn_marked_counters(snappi_dut_port_map)
         # ---- run incast + collect DUT-side data (universal collector) ----------
         qids = [f"UC{q}" for q in used_lossless + LOSSY_QUEUES + [ACK_QUEUE, CNP_QUEUE]]
         merged_df, _, dut_queue_df, _, _ = collect_flow_queue_stats(
@@ -206,6 +231,7 @@ def test_rocev2_dcqcn_congestion_ai(
             snappi_dut_port_map=snappi_dut_port_map, topology=topology,
             prio_dscp_map=prio_dscp_map, queue_ids=qids, traffic_duration=TRAFFIC_DURATION,
             sample_start=RATE_SAMPLE_START, config_name=request.node.name)
+        ecn_marked_df = ecn_marked_counters(snappi_dut_port_map, used_lossless)
 
         # Rate split is logged for visibility but NOT asserted here: under DCQCN the
         # senders back off in response to CNP, so the lossless queues are not kept
@@ -292,6 +318,38 @@ def test_rocev2_dcqcn_congestion_ai(
                 f"Lossless: ECN-CE observed {lossless_dscps}",
                 f"ecn_ce_rx > 0 required for lossless DSCPs {lossless_dscps} (DCQCN marking)")
 
+        # cross-check the DUT per-queue EcnMarked count against the tester's
+        # ecn_ce_rx on the congested egress port (the DUT interface facing the single
+        # rx). Only for ect_0/ect_1 (DUT marks); only asserted where the counter is
+        # populated - on a SKU/build where it stays N/A we log and rely on the
+        # tester-side ecn_ce check above.
+        logger.info(f"DUT ECN-marked (wredcounters):\n"
+                    f"{tabulate(ecn_marked_df, headers='keys', tablefmt='psql')}")
+        rx_label = f"Port {rx}"
+        if ecn_ce in ("ect_0", "ect_1") and not ecn_marked_df.empty:
+            marked = ecn_marked_df.set_index("snappi_port")
+            for q in used_lossless:
+                col = f"EcnMarked{q}"
+                dut_marked = marked.loc[rx_label, col] if rx_label in marked.index else None
+                if pd.isna(dut_marked):
+                    logger.info(f"[{scenario}/{ecn_ce}] DUT EcnMarked for {rx_label} Q{q} is N/A "
+                                f"(wredqueue poll unsupported on this SKU) - relying on tester "
+                                f"ecn_ce_rx check")
+                    continue
+                dut_marked = int(dut_marked)
+                tester_ce = int(merged_df[(merged_df["port_rx"] == rx_label) &
+                                          (merged_df["ip_dscp"] == priority_to_dscp[q])]
+                                ["ecn_ce_rx"].sum())
+                logger.info(f"[{scenario}/{ecn_ce}] Q{q} DUT EcnMarked={dut_marked} "
+                            f"vs tester ecn_ce_rx={tester_ce} on {rx_label}")
+                pytest_assert(dut_marked > 0,
+                              f"DUT EcnMarked did not increment on {rx_label} Q{q} under DCQCN "
+                              f"(expected > 0 with wredqueue poll enabled)")
+                # Tester CE should not exceed what the DUT marked (plus in-flight skew).
+                pytest_assert(tester_ce <= dut_marked * (1 + COUNTER_TOLERANCE_PCT / 100.0) + 1,
+                              f"tester ecn_ce_rx ({tester_ce}) exceeds DUT EcnMarked "
+                              f"({dut_marked}) on {rx_label} Q{q} beyond tolerance")
+
         # Latency + PFC are STRICT in functional runs but INFORMATIONAL at large scale
         # (ep4k): at 4K-endpoint incast, deeper queues and PFC engagement are expected -
         # DCQCN and PFC together keep traffic lossless - so only loss/NAK/ACK/CNP/ECN stay
@@ -334,11 +392,11 @@ def test_rocev2_dcqcn_congestion_ai(
                     f"and DUT Q{ACK_QUEUE} counter must be > 0 where ACKs were received",
                     override_df=ack_agg_df),
             # ECN-CE check (built above; presence for ect_0/ect_1, CE-preservation for ce).
-            # NOTE: the plan asks to match ECN-CE against a DUT ECN-CE counter. The per-queue
-            # ECN-marked stat (SAI_QUEUE_STAT_WRED_ECN_MARKED_PACKETS) is surfaced by
-            # 'show queue wredcounters' only where the ASIC supports it; on this DUT
-            # (Arista-7060X6-64PE) it reports N/A, so the comparison stays tester-side
-            # (ecn_ce_rx vs data_frames_rx).
+            # The plan also asks to match ECN-CE against the DUT's own ECN-marked counter
+            # (SAI_QUEUE_STAT_WRED_ECN_MARKED_PACKETS): that is done just above for
+            # ect_0/ect_1 after enabling the 'wredqueue' counter poll, scoped to the
+            # congested egress (rx) port. Where the SKU/build leaves it N/A that compare
+            # logs and falls back to this tester-side check.
             ecn_ce_check,
             # Latency within the DUT's under-congestion spec (strict in functional runs;
             # informational at ep4k scale - see after the list). Built above as latency_check.
@@ -374,6 +432,7 @@ def test_rocev2_dcqcn_congestion_ai(
         assert_queries(merged_df, checks)
         logger.info(f"*** TC3 DCQCN [{scenario}/{ecn_ce}] PASSED ***")
     finally:
+        restore_ecn_marked_counterpoll(ecn_poll_saved)
         sys.setrecursionlimit(orig_recursion_limit)
         start_stop(snappi_api, operation="stop", op_type="traffic")
         start_stop(snappi_api, operation="stop", op_type="protocols")
