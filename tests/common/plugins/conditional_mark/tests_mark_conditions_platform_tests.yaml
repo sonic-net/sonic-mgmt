@@ -106,7 +106,6 @@ platform_tests/api/test_chassis.py::TestChassisApi::test_get_watchdog:
     reason: "Unsupported platform API"
     conditions_logical_operator: 'OR'
     conditions:
-      - "asic_type in ['barefoot'] and hwsku in ['newport']"
       - "'sw_to3200k' in hwsku"
       - "'Force10-S6000' in hwsku"
       - "asic_type in ['vs']"
@@ -179,7 +178,7 @@ platform_tests/api/test_chassis_fans.py::TestChassisFans::test_get_serial:
     reason: "Unsupported platform API in mellanox or retrieving fan tray serial number is not supported in Cisco 8000"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['mellanox', 'cisco-8000', 'vs']"
+      - "asic_type in ['mellanox', 'cisco', 'cisco-8000', 'vs']"
       - "is_multi_asic==True and release in ['201911']"
 
 platform_tests/api/test_chassis_fans.py::TestChassisFans::test_set_fans_led:
@@ -187,7 +186,7 @@ platform_tests/api/test_chassis_fans.py::TestChassisFans::test_set_fans_led:
     reason: "Unsupported platform API in mellanox or Cisco 8000 platform the leds belong to the fan_tray and are set through the fan_tray API"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['mellanox', 'cisco-8000', 'vs']"
+      - "asic_type in ['mellanox', 'cisco', 'cisco-8000', 'vs']"
       - "is_multi_asic==True and release in ['201911']"
   xfail:
     reason: "Testcase consistently fails, raised issue to track"
@@ -352,7 +351,7 @@ platform_tests/api/test_fan_drawer.py::TestFanDrawerApi::test_get_serial:
     reason: "Retrieving fan tray serial number is not supported in Cisco 8000 and mellanox platform"
     conditions_logical_operator: or
     conditions:
-       - "asic_type in ['mellanox', 'cisco-8000', 'vs']"
+       - "asic_type in ['mellanox', 'cisco', 'cisco-8000', 'vs']"
        - "is_multi_asic==True and release in ['201911']"
 
 platform_tests/api/test_fan_drawer.py::TestFanDrawerApi::test_get_status:
@@ -395,7 +394,7 @@ platform_tests/api/test_fan_drawer_fans.py::TestFanDrawerFans::test_get_serial:
     reason: "Retrieving fan tray serial number is not supported in Cisco 8000 and mellanox platform"
     conditions_logical_operator: or
     conditions:
-       - "asic_type in ['mellanox', 'cisco-8000', 'vs']"
+       - "asic_type in ['mellanox', 'cisco', 'cisco-8000', 'vs']"
        - "is_multi_asic==True and release in ['201911']"
 
 platform_tests/api/test_fan_drawer_fans.py::TestFanDrawerFans::test_set_fans_led:
@@ -403,7 +402,7 @@ platform_tests/api/test_fan_drawer_fans.py::TestFanDrawerFans::test_set_fans_led
     reason: "On Cisco 8000 and mellanox platform, fans do not have their own leds."
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['mellanox', 'cisco-8000', 'vs']"
+      - "asic_type in ['mellanox', 'cisco', 'cisco-8000', 'vs']"
       - "is_multi_asic==True and release in ['201911']"
 
 platform_tests/api/test_fan_drawer_fans.py::TestFanDrawerFans::test_set_fans_speed:
@@ -427,7 +426,7 @@ platform_tests/api/test_liquid_cooling_leakage.py:
     reason: "Unsupported platform API on Cisco 8000, and liquid cooling leakage tests are not applicable to m0, mx, m1, c0 topologies"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco-8000']"
+      - "asic_type in ['cisco', 'cisco-8000']"
       - "topo_type in ['m0', 'mx', 'm1', 'c0']"
 
 #######################################
@@ -461,7 +460,7 @@ platform_tests/api/test_module.py::TestModuleApi::test_reboot:
             / Only support T2"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco-8000', 'vs']"
+      - "asic_type in ['cisco', 'cisco-8000', 'vs']"
       - "topo_type not in ['t2', 'lrh', 'urh']"
       - "is_multi_asic==True and release in ['201911']"
 
@@ -535,7 +534,7 @@ platform_tests/api/test_psu.py::TestPsuApi::test_led:
     reason: "On Cisco 8000, mellanox and Nokia 7215 platform, PSU led are unable to be controlled by software"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['mellanox', 'cisco-8000', 'vs'] or platform in ['armhf-nokia_ixs7215_52x-r0']"
+      - "asic_type in ['mellanox', 'cisco', 'cisco-8000', 'vs'] or platform in ['armhf-nokia_ixs7215_52x-r0']"
       - "is_multi_asic==True and release in ['201911']"
 
 platform_tests/api/test_psu.py::TestPsuApi::test_power:
@@ -543,7 +542,7 @@ platform_tests/api/test_psu.py::TestPsuApi::test_power:
     reason: "Unsupported platform API"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['vs'] or (asic_type in ['barefoot'] and hwsku in ['newport']) or platform in ['armhf-nokia_ixs7215_52x-r0']"
+      - "asic_type in ['vs'] or platform in ['armhf-nokia_ixs7215_52x-r0']"
       - "is_multi_asic==True and release in ['201911']"
 
 platform_tests/api/test_psu.py::TestPsuApi::test_temperature:
@@ -624,7 +623,7 @@ platform_tests/api/test_psu_fans.py::TestPsuFans::test_set_fans_led:
     reason: "On Cisco 8000 and mellanox platform, PSU led are unable to be controlled by software"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['mellanox', 'cisco-8000', 'vs']"
+      - "asic_type in ['mellanox', 'cisco', 'cisco-8000', 'vs']"
       - "is_multi_asic==True and release in ['201911']"
   xfail:
     reason: "Testcase consistently fails on Celestica, raised issue to track"
@@ -709,7 +708,7 @@ platform_tests/api/test_sfp.py::TestSfpApi::test_get_rx_los:
     reason: "Unsupported platform API"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['vs'] or (asic_type in ['cisco-8000'] and release in ['202012'])"
+      - "asic_type in ['vs'] or (asic_type in ['cisco', 'cisco-8000'] and release in ['202012'])"
       - "is_multi_asic==True and release in ['201911']"
 
 platform_tests/api/test_sfp.py::TestSfpApi::test_get_rx_power:
@@ -761,7 +760,7 @@ platform_tests/api/test_sfp.py::TestSfpApi::test_get_transceiver_threshold_info:
     reason: "Unsupported platform API"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco-8000'] and release in ['202012']"
+      - "asic_type in ['cisco', 'cisco-8000'] and release in ['202012']"
       - "is_multi_asic==True and release in ['201911']"
       - "asic_type in ['vs']"
   xfail:
@@ -782,7 +781,7 @@ platform_tests/api/test_sfp.py::TestSfpApi::test_get_tx_fault:
     reason: "Unsupported platform API"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['mellanox', 'vs'] or (asic_type in ['cisco-8000'] and release in ['202012'])"
+      - "asic_type in ['mellanox', 'vs'] or (asic_type in ['cisco', 'cisco-8000'] and release in ['202012'])"
       - "is_multi_asic==True and release in ['201911']"
 
 platform_tests/api/test_sfp.py::TestSfpApi::test_get_tx_power:
@@ -862,7 +861,7 @@ platform_tests/api/test_sfp.py::TestSfpApi::test_tx_disable_channel:
     reason: "Unsupported platform API"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['vs'] or (asic_type in ['barefoot'] and hwsku in ['newport']) or platform in ['armhf-nokia_ixs7215_52x-r0', 'x86_64-cel_e1031-r0']"
+      - "asic_type in ['vs'] or platform in ['armhf-nokia_ixs7215_52x-r0', 'x86_64-cel_e1031-r0']"
       - "is_multi_asic==True and release in ['201911']"
 
 #######################################
@@ -935,7 +934,7 @@ platform_tests/api/test_thermal.py::TestThermalApi::test_get_model:
     reason: "test_get_model is not supported in cisco and mellanox platform. Unsupported on BMC"
     conditions_logical_operator: or
     conditions:
-       - "asic_type in ['mellanox', 'cisco-8000', 'vs']"
+       - "asic_type in ['mellanox', 'cisco', 'cisco-8000', 'vs']"
        - "is_multi_asic==True and release in ['201911']"
        - "platform.startswith('arm64-c8220tg_48a_o')"
        - "'bmc' in topo_type"
@@ -955,7 +954,7 @@ platform_tests/api/test_thermal.py::TestThermalApi::test_get_serial:
     reason: "test_get_serial is not supported in cisco and mellanox platform. Unsupported on BMC"
     conditions_logical_operator: or
     conditions:
-       - "asic_type in ['mellanox', 'cisco-8000', 'vs']"
+       - "asic_type in ['mellanox', 'cisco', 'cisco-8000', 'vs']"
        - "is_multi_asic==True and release in ['201911']"
        - "platform.startswith('arm64-c8220tg_48a_o')"
        - "'bmc' in topo_type"
@@ -1012,7 +1011,7 @@ platform_tests/api/test_watchdog.py:
     reason: "Unsupported platform API"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['barefoot'] and hwsku in ['newport', 'montara'] or ('sw_to3200k' in hwsku)"
+      - "'sw_to3200k' in hwsku"
       - "platform in ['x86_64-nokia_ixr7250e_sup-r0', 'x86_64-nokia_ixr7250e_36x400g-r0', 'x86_64-dell_s6000_s1220-r0', 'arm64-elba-asic-flash128-r0']"
       - "asic_type in ['vs']"
       - "is_multi_asic==True and release in ['201911']"
@@ -1085,6 +1084,7 @@ platform_tests/cli/test_show_platform.py::test_show_platform_current:
 platform_tests/cli/test_show_platform.py::test_show_platform_fan:
   skip:
     reason: "Unsupported platform API"
+    conditions_logical_operator: or
     conditions:
       - "is_multi_asic==True and release in ['201911']"
       - "'bmc' in topo_type"
@@ -1336,7 +1336,7 @@ platform_tests/mgmt/test_mgmt_flap.py::test_mgmt_interface_stress_flap_console:
     reason: "Skip test unless it is Cisco t2 and eth_mgmt_ctrl available"
     conditions_logical_operator: or
     conditions:
-      - "asic_type not in ['cisco-8000']"
+      - "asic_type not in ['cisco', 'cisco-8000']"
       - "topo_type not in ['t2', 'lrh', 'urh']"
       - "eth_mgmt_ctrl_available==False"
 
@@ -1379,7 +1379,7 @@ platform_tests/sfp/test_sfputil.py::test_check_sfputil_reset:
     reason: "platform does not support sfp reset"
     conditions_logical_operator: or
     conditions:
-      - "(platform in ['x86_64-cel_e1031-r0'] or 't2' in topo_name or topo_type in ['lrh', 'urh']) and https://github.com/sonic-net/sonic-mgmt/issues/6218"
+      - "(platform in ['x86_64-cel_e1031-r0'] or ('t2' in topo_name and topo_type != 'lt2') or topo_type in ['lrh', 'urh']) and https://github.com/sonic-net/sonic-mgmt/issues/6218"
       - "asic_type in ['nvidia-bluefield']"
 
 #######################################
@@ -1387,13 +1387,12 @@ platform_tests/sfp/test_sfputil.py::test_check_sfputil_reset:
 #######################################
 platform_tests/test_advanced_reboot.py:
   skip:
-    reason: "Unsupported platform / Skip in PR testing as taking too much time. / Warm reboot is not required for 202412 and this test is not run on this topology currently"
+    reason: "Unsupported platform / Skip in PR testing as taking too much time. / Advanced reboot is not supported on dualtor topology."
     conditions_logical_operator: or
     conditions:
       - "platform in ['x86_64-arista_7050_qx32s']"
-      - "'dualtor' in topo_name and release in ['202012']"
+      - "'dualtor' in topo_name"
       - "asic_type in ['vs']"
-      - "'isolated' in topo_name"
       - "'f2' in topo_name"
       - "topo_type not in ['t0','t0-sonic']"
 
@@ -1414,7 +1413,6 @@ platform_tests/test_advanced_reboot.py::test_fast_reboot_from_other_vendor:
       - "https://github.com/sonic-net/sonic-mgmt/issues/6794"
       - "platform in ['x86_64-arista_7050_qx32s']"
       - "'dualtor' in topo_name and release in ['202012']"
-      - "'isolated' in topo_name"
       - "'f2' in topo_name"
 
 platform_tests/test_advanced_reboot.py::test_warm_reboot:
@@ -1423,7 +1421,6 @@ platform_tests/test_advanced_reboot.py::test_warm_reboot:
     conditions_logical_operator: or
     conditions:
       - "asic_type in ['vs'] and 't0' not in topo_name"
-      - "'isolated' in topo_name"
       - "is_smartswitch==True"
       - "'f2' in topo_name"
 
@@ -1433,7 +1430,6 @@ platform_tests/test_advanced_reboot.py::test_warm_reboot_mac_jump:
     conditions_logical_operator: or
     conditions:
       - "asic_type in ['vs']"
-      - "'isolated' in topo_name"
       - "'f2' in topo_name"
 
 platform_tests/test_advanced_reboot.py::test_warm_reboot_sad:
@@ -1442,7 +1438,6 @@ platform_tests/test_advanced_reboot.py::test_warm_reboot_sad:
     conditions_logical_operator: or
     conditions:
       - "asic_type in ['vs']"
-      - "'isolated' in topo_name"
       - "'f2' in topo_name"
       - "is_smartswitch==True"
 
@@ -1475,8 +1470,8 @@ platform_tests/test_cont_warm_reboot.py:
     conditions_logical_operator: or
     conditions:
       - "'dualtor' in topo_name"
-      - "'isolated' in topo_name"
       - "topo_type not in ['t0']"
+      - "'x86_64-nexthop_' in platform and not platform.startswith('x86_64-nexthop_4010')"
       - "is_smartswitch==True"
 
 #######################################
@@ -1563,7 +1558,7 @@ platform_tests/test_platform_info.py::test_thermal_control_load_invalid_format_j
     reason: "Skip on Cisco platform and multi-asic platform running 201911 release / Test not required on Mellanox Platforms as all thermal policies have been removed from thermalctld"
     conditions_logical_operator: or
     conditions:
-      - "asic_type=='cisco-8000' or (is_multi_asic==True and release in ['201911']) or ('dell_s6100' in platform) or ('sw_to3200k' in hwsku)"
+      - "asic_type in ('cisco', 'cisco-8000') or (is_multi_asic==True and release in ['201911']) or ('dell_s6100' in platform) or ('sw_to3200k' in hwsku)"
       - "asic_type in ['mellanox']"
 
 platform_tests/test_platform_info.py::test_thermal_control_load_invalid_value_json:
@@ -1576,7 +1571,7 @@ platform_tests/test_platform_info.py::test_thermal_control_load_invalid_value_js
     reason: "Skip on Cisco platform and multi-asic platform running 201911 release / Test not required on Mellanox Platforms as all thermal policies have been removed from thermalctld"
     conditions_logical_operator: or
     conditions:
-      - "asic_type=='cisco-8000' or (is_multi_asic==True and release in ['201911']) or ('dell_s6100' in platform) or ('sw_to3200k' in hwsku)"
+      - "asic_type in ('cisco', 'cisco-8000') or (is_multi_asic==True and release in ['201911']) or ('dell_s6100' in platform) or ('sw_to3200k' in hwsku)"
       - "asic_type in ['mellanox']"
 
 platform_tests/test_platform_info.py::test_turn_on_off_psu_and_check_psustatus:
@@ -1630,6 +1625,7 @@ platform_tests/test_reboot.py::test_fast_reboot:
       - "is_smartswitch==True"
       - "hwsku in ['Mellanox-SN4700-O32', 'Mellanox-SN4600C-C64', 'Nokia-M0-7215', 'Nokia-7215']"
       - "'f2' in topo_name"
+      - "'x86_64-nexthop_' in platform and not platform.startswith('x86_64-nexthop_4010')"
   xfail:
     reason: "case failed and waiting for fix"
     conditions:
@@ -1655,8 +1651,8 @@ platform_tests/test_reboot.py::test_warm_reboot:
       - "topo_type in ['m0', 'mx', 'm1', 't1', 't2', 'lrh', 'urh', 'lt2', 'ft2', 'c0']"
       - "'dualtor' in topo_name and https://github.com/sonic-net/sonic-buildimage/issues/16502"
       - "hwsku in ['Arista-7050CX3-32S-C28S4']"
-      - "'isolated' in topo_name"
       - "'f2' in topo_name"
+      - "'x86_64-nexthop_' in platform and not platform.startswith('x86_64-nexthop_4010')"
   xfail:
     reason: "case failed and waiting for fix"
     conditions:
@@ -1682,7 +1678,6 @@ platform_tests/test_reload_config.py::test_reload_configuration:
     reason: "Unsupported platform API / Service watchdog-control can not load on kvm testbed."
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['barefoot'] and hwsku in ['newport']"
       - "https://github.com/sonic-net/sonic-buildimage/issues/19879 and asic_type in ['vs']"
   xfail:
     reason: "timemaster.service fails benignly on Cisco-8102 lab DUTs (no reachable NTP/PTP source), causing 'systemctl is-system-running' to report 'degraded' and trip config_system_checks_passed. Data plane is unaffected."
@@ -1694,7 +1689,6 @@ platform_tests/test_reload_config.py::test_reload_configuration_checks:
     reason: "Unsupported platform API / Service watchdog-control can not load on kvm testbed."
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['barefoot'] and hwsku in ['newport']"
       - "https://github.com/sonic-net/sonic-buildimage/issues/19879 and asic_type in ['vs']"
 
 #######################################
@@ -1741,10 +1735,10 @@ platform_tests/test_sequential_restart.py::test_restart_syncd:
 #######################################
 platform_tests/test_service_warm_restart.py:
   skip:
-    reason: "Skipped on mellanox and nvidia asic from 202411 and later / This test is not run on this topology currently"
+    reason: "Skipped on mellanox, nvidia, and cisco-8000 asic from 202411 and later / This test is not run on this topology currently"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['mellanox', 'nvidia']"
+      - "asic_type in ['mellanox', 'nvidia', 'cisco-8000']"
       - "topo_type not in ['t0']"
 
 ##########################################
@@ -1755,6 +1749,15 @@ platform_tests/test_sfp_thermal_state_db.py:
     reason: "SFP thermal state DB test is not supported on BMC"
     conditions:
       - "'bmc' in topo_type"
+
+#######################################
+#####      test_tmpfiles.py        #####
+#######################################
+platform_tests/test_tmpfiles.py::test_tmpfiles_age_disabled:
+  skip:
+    reason: "These older SONiC releases predate the Debian 13 tmpfiles aging policy"
+    conditions:
+      - "release < '202511'"
 
 #######################################
 #####   test_xcvr_info_in_db.py   #####

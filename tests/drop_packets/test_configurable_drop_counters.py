@@ -79,7 +79,9 @@ def ignore_expected_loganalyzer_exception(duthosts, rand_one_dut_hostname, logan
             ".*ERR syncd[0-9]*#syncd.*SAI_API_DEBUG_COUNTER:_brcm_sai_debug_counter_value_get."
             "*No debug_counter at index.*found.*",
             ".*ERR syncd[0-9]*#syncd.*collectPortDebugCounters: Failed to get stats of port.*",
-            ".* ERR syncd#syncd: :- collectData: Failed to get stats of Port Debug Counter.*"
+            ".* ERR syncd#syncd: :- collectData: Failed to get stats of Port Debug Counter.*",
+            ".*ERR syncd[0-9]*#syncd.*removeCounter: Object type for removal not supported, " +
+            "SAI_OBJECT_TYPE_NULL.*"
 
         ]
         duthost = duthosts[rand_one_dut_hostname]
@@ -429,11 +431,11 @@ def send_dropped_traffic(duthosts, rand_one_dut_hostname, ptfadapter, testbed_pa
     """
     duthost = duthosts[rand_one_dut_hostname]
 
-    def _runner(counter_type, pkt, rx_port):
+    def _runner(counter_type, pkt, rx_port, count=PACKET_COUNT):
         duthost.command("sonic-clear dropcounters")
 
         logging.info("Sending traffic from ptf on port %s", rx_port)
-        _send_packets(duthost, ptfadapter, pkt, rx_port)
+        send_packets(duthost, ptfadapter, pkt, rx_port, count)
 
         def _check_drops():
             dst_port = testbed_params["physical_port_map"][rx_port]
@@ -442,8 +444,8 @@ def send_dropped_traffic(duthosts, rand_one_dut_hostname, ptfadapter, testbed_pa
                                              "TEST",
                                              dst_port)
             logging.info("Received %s drops on port %s, expected %s",
-                         recv_count, dst_port, PACKET_COUNT)
-            return recv_count == PACKET_COUNT
+                         recv_count, dst_port, count)
+            return recv_count == count
 
         pytest_assert(wait_until(10, 2, 0, _check_drops), "Expected {} drops".format(PACKET_COUNT))
 
@@ -471,29 +473,38 @@ def arp_responder(ptfhost, testbed_params, tbinfo, setup_counters):
     else:
         arp_responder_conf = {"eth%s" % k: v for k, v in list(vlan_host_map.items())}
 
-    logging.info("Copying ARP responder topology to PTF")
-    with open(ARP_RESPONDER_DEFAULT_CONFIG, "w") as ar_config:
-        json.dump(arp_responder_conf, ar_config)
-    ptfhost.copy(src=ARP_RESPONDER_DEFAULT_CONFIG, dest=ARP_RESPONDER_DEFAULT_CONFIG)
+    ready_file = "/tmp/arp_responder_drop_counters.ready"
+    try:
+        logging.info("Copying ARP responder topology to PTF")
+        with open(ARP_RESPONDER_DEFAULT_CONFIG, "w") as ar_config:
+            json.dump(arp_responder_conf, ar_config)
+        ptfhost.copy(src=ARP_RESPONDER_DEFAULT_CONFIG, dest=ARP_RESPONDER_DEFAULT_CONFIG)
 
-    logging.info("Copying ARP responder to PTF container")
+        logging.info("Copying ARP responder to PTF container")
 
-    logging.info("Copying ARP responder config file")
-    ptfhost.host.options["variable_manager"].extra_vars.update({"arp_responder_args": "-e"})
-    ptfhost.template(src="templates/arp_responder.conf.j2",
-                     dest="/etc/supervisor/conf.d/arp_responder.conf")
+        logging.info("Copying ARP responder config file")
+        ptfhost.host.options["variable_manager"].extra_vars.update({
+            "arp_responder_args": "-e --ready-file {}".format(ready_file)
+        })
+        ptfhost.template(src="templates/arp_responder.conf.j2",
+                         dest="/etc/supervisor/conf.d/arp_responder.conf")
 
-    logging.info("Refreshing supervisor and starting ARP responder")
-    ptfhost.shell("supervisorctl reread && supervisorctl update")
-    ptfhost.shell("supervisorctl restart arp_responder")
+        logging.info("Refreshing supervisor and starting ARP responder")
+        ptfhost.shell("supervisorctl reread && supervisorctl update")
+        # Stop any previous instance before removing its readiness marker.
+        ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
+        ptfhost.file(path=ready_file, state="absent")
+        ptfhost.shell("supervisorctl start arp_responder")
+        ptfhost.wait_for(path=ready_file, state="present", timeout=60)
 
-    yield vlan_host_map
-
-    logging.info("Stopping ARP responder")
-    ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
-    # Drop the rendered config we wrote earlier in this fixture so the next
-    # arp_responder invocation cannot inherit our IP/MAC mapping by default.
-    ptfhost.file(path=ARP_RESPONDER_DEFAULT_CONFIG, state="absent")
+        yield vlan_host_map
+    finally:
+        logging.info("Stopping ARP responder")
+        ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
+        # Remove readiness and config files even if startup fails, so the next
+        # invocation cannot inherit a stale marker or our IP/MAC mapping.
+        for path in (ready_file, ARP_RESPONDER_DEFAULT_CONFIG):
+            ptfhost.file(path=path, state="absent")
 
 
 @pytest.fixture
@@ -606,8 +617,8 @@ def _generate_vlan_servers(vlan_network, vlan_ports):
     return vlan_host_map
 
 
-def _send_packets(duthost, ptfadapter, pkt, ptf_tx_port_id,
-                  count=PACKET_COUNT):
+def send_packets(duthost, ptfadapter, pkt, ptf_tx_port_id,
+                 count):
     duthost.command("sonic-clear dropcounters")
 
     ptfadapter.dataplane.flush()
