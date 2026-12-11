@@ -1,7 +1,7 @@
 # Copyright 2026 Nexthop Systems Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """
-Unit tests for the rif_port_down fixture in tests/drop_packets/drop_packets.py.
+Unit tests for the rif_port_down fixture in drop_packets.py.
 
 Setup shuts a fanout port and checks the DUT logs oper-down (LogAnalyzer).
 A finalizer turns the port back on. These tests cover the setup failure paths:
