@@ -435,14 +435,14 @@ def generate_ipv4_addresses(subnet):
 
 def generate_acl_rules(table_name, n_rules):
     # Generate rules with various destination IP addresses
-    # based on the subnets below.
+    # outside podset 0, whose T1 routes use downstream rather than upstream ports.
     subnets = [
-        '192.168.8.0/25',
-        '192.168.8.128/25',
-        '192.168.16.0/25',
-        '192.168.16.128/25',
-        '192.168.24.0/25',
-        '192.168.24.128/25',
+        '193.11.152.0/25',
+        '193.11.152.128/25',
+        '193.11.160.0/25',
+        '193.11.160.128/25',
+        '193.11.168.0/25',
+        '193.11.168.128/25',
         '193.11.176.0/25',
         '193.11.176.128/25',
         '193.11.184.0/25',
@@ -489,7 +489,7 @@ def generate_acl_rules(table_name, n_rules):
             # toggle actions
             if action == 'FORWARD':
                 action = 'DROP'
-            if action == 'DROP':
+            elif action == 'DROP':
                 action = 'FORWARD'
             if j == n_rules:
                 finish = True
