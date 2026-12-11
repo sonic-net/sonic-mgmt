@@ -17,7 +17,6 @@ from tests.transceiver.common.db_helpers import (
 )
 from tests.transceiver.common.attribute_helpers import resolve_breakout_lanes
 from tests.transceiver.attribute_parser.attribute_keys import (
-    BASE_ATTRIBUTES_KEY,
     DOM_ATTRIBUTES_KEY,
     SYSTEM_ATTRIBUTES_KEY,
 )
@@ -101,6 +100,7 @@ def max_system_wait(port_attributes_dict, ports, attr_name):
         else:
             values.append(value)
     return (max(values) if values else None), errors
+
 
 INTERFACE_STATE_TABLES = (
     ("sensor", STATE_DB_SENSOR_TABLE),
@@ -413,7 +413,14 @@ def validate_dom_baseline_flags(port, tables, active_host_lanes, active_media_la
     return failures
 
 
-def validate_sensor_freshness_after(duthost, port, sensor_data, max_age_min, operation_time, label):
+def validate_sensor_freshness_after(
+    port,
+    sensor_data,
+    max_age_min,
+    update_after_time,
+    now_time,
+    label,
+):
     """Return freshness and operation-window failures for one post-operation sensor snapshot."""
     if sensor_data is None:
         return ["{}: could not read {} for port (namespace read failed)".format(label, STATE_DB_SENSOR_TABLE)]
@@ -421,7 +428,10 @@ def validate_sensor_freshness_after(duthost, port, sensor_data, max_age_min, ope
         return ["{}: no {} entry published for port".format(label, STATE_DB_SENSOR_TABLE)]
 
     freshness = check_entry_freshness(
-        sensor_data, max_age_min, duthost.get_now_time(utc_timezone=True), table_name=STATE_DB_SENSOR_TABLE
+        sensor_data,
+        max_age_min,
+        normalize_datetime(now_time),
+        table_name=STATE_DB_SENSOR_TABLE,
     )
     failures = ["{}: {}".format(label, failure) for failure in freshness["failures"]]
     update_time = parse_update_time(sensor_data.get(STATE_DB_UPDATE_TIME_FIELD))
@@ -429,22 +439,24 @@ def validate_sensor_freshness_after(duthost, port, sensor_data, max_age_min, ope
         return failures + ["{}: {} missing or unparsable (raw={!r})".format(
             label, STATE_DB_UPDATE_TIME_FIELD, sensor_data.get(STATE_DB_UPDATE_TIME_FIELD)
         )]
-    earliest = normalize_datetime(operation_time) - timedelta(seconds=DOM_EVENT_TIME_TOLERANCE_SEC)
-    if update_time < earliest:
-        failures.append("{}: {}={!r} did not advance into operation window starting {}".format(
-            label, STATE_DB_UPDATE_TIME_FIELD, sensor_data.get(STATE_DB_UPDATE_TIME_FIELD), operation_time
+    if update_time <= normalize_datetime(update_after_time):
+        failures.append("{}: {}={!r} did not advance past post-operation time {}".format(
+            label,
+            STATE_DB_UPDATE_TIME_FIELD,
+            sensor_data.get(STATE_DB_UPDATE_TIME_FIELD),
+            update_after_time,
         ))
     return failures
 
 
-def wait_for_dom_sensor_update(duthost, ports, baseline_update_times, operation_time, timeout_sec, label):
+def wait_for_dom_sensor_update(duthost, ports, baseline_update_times, update_after_time, timeout_sec, label):
     """Poll until every port has a distinct, post-operation DOM sensor timestamp."""
     state = {"sensor_by_port": {}, "failures": []}
 
     def _all_ports_updated():
         sensor_by_port, read_errors = read_dom_sensor_data(duthost, ports)
         failures = ["{} STATE_DB read:\n  {}".format(label, error) for error in read_errors]
-        earliest = normalize_datetime(operation_time) - timedelta(seconds=DOM_EVENT_TIME_TOLERANCE_SEC)
+        required_after = normalize_datetime(update_after_time)
         for port in ports:
             sensor_data = sensor_by_port.get(port)
             if sensor_data is None:
@@ -477,9 +489,9 @@ def wait_for_dom_sensor_update(duthost, ports, baseline_update_times, operation_
                     label, port, STATE_DB_UPDATE_TIME_FIELD, baseline_raw
                 ))
                 continue
-            if parsed_update_time < earliest:
-                failures.append("{} {}: {}={!r} is still older than operation start {}".format(
-                    label, port, STATE_DB_UPDATE_TIME_FIELD, current_raw, operation_time
+            if parsed_update_time <= required_after:
+                failures.append("{} {}: {}={!r} did not advance past post-operation time {}".format(
+                    label, port, STATE_DB_UPDATE_TIME_FIELD, current_raw, update_after_time
                 ))
 
         state["sensor_by_port"] = sensor_by_port
@@ -496,13 +508,16 @@ def numeric_sensor_value(sensor_data, field):
     return value if value is not None and math.isfinite(value) else None
 
 
-def validate_sensor_below_threshold(port, sensor_data, field, threshold, label):
-    value = numeric_sensor_value(sensor_data, field)
-    if value is None:
-        raw_value = sensor_data.get(field) if isinstance(sensor_data, dict) else None
-        return ["{} {} missing/non-finite in {} state (raw={!r})".format(label, field, port, raw_value)]
-    if value >= threshold:
-        return ["{} {} value {} is not below shutdown threshold {}".format(
+def validate_sensor_at_or_below_threshold(port, sensor_data, field, threshold, label):
+    """Validate a shutdown sensor value, accepting negative infinity and equality."""
+    raw_value = sensor_data.get(field) if isinstance(sensor_data, dict) else None
+    value = parse_numeric(raw_value)
+    if value is None or math.isnan(value):
+        return ["{} {} on {} is missing or unparsable (raw={!r})".format(
+            label, field, port, raw_value
+        )]
+    if value > threshold:
+        return ["{} {} value {} is above shutdown threshold {}".format(
             label, field, format_optional_float(value), format_optional_float(threshold)
         )]
     return []

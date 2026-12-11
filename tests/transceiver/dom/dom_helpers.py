@@ -38,7 +38,14 @@ DomMappedField = namedtuple("DomMappedField", ("source_attr", "attr_value"))
 DomThresholdMappedField = namedtuple("DomThresholdMappedField", ("source_attr", "attr_value", "threshold_key"))
 DomQuantitySpec = namedtuple(
     "DomQuantitySpec",
-    ("threshold_db_prefix", "sensor_field_template", "operational_attr", "consistency_unit", "consistency_mode", "deviation_unit"),
+    (
+        "threshold_db_prefix",
+        "sensor_field_template",
+        "operational_attr",
+        "consistency_unit",
+        "consistency_mode",
+        "deviation_unit",
+    ),
 )
 
 THRESHOLD_FIELD_SUFFIXES = ("lowalarm", "lowwarning", "highwarning", "highalarm")
@@ -89,18 +96,6 @@ THRESHOLD_TO_OPERATIONAL_ATTR = {
     for base_name, spec in DOM_QUANTITY_REGISTRY.items()
 }
 THRESHOLD_VALUE_TOLERANCE = 0.01
-CONSISTENCY_FIELD_TEMPLATES_BY_BASE = {
-    base_name: spec.sensor_field_template
-    for base_name, spec in DOM_QUANTITY_REGISTRY.items()
-}
-CONSISTENCY_UNITS_BY_BASE = {
-    base_name: spec.consistency_unit
-    for base_name, spec in DOM_QUANTITY_REGISTRY.items()
-}
-CONSISTENCY_MODES_BY_BASE = {
-    base_name: spec.consistency_mode
-    for base_name, spec in DOM_QUANTITY_REGISTRY.items()
-}
 
 DOM_RECOVERY_POLL_INTERVAL_SEC = 20
 
@@ -171,30 +166,6 @@ def _operational_attr_for_threshold(attr_name):
     """Return the configured operational-range attribute paired with a threshold attribute."""
     base_name = attr_name[:-len(THRESHOLD_SUFFIX)]
     return THRESHOLD_TO_OPERATIONAL_ATTR.get(base_name)
-
-
-def consistency_field_template_for_attr(attr_name):
-    """Return the STATE_DB sensor field template for a consistency attribute."""
-    if not attr_name.endswith(CONSISTENCY_SUFFIX):
-        return None
-    base_name = attr_name[:-len(CONSISTENCY_SUFFIX)]
-    return CONSISTENCY_FIELD_TEMPLATES_BY_BASE.get(base_name)
-
-
-def consistency_unit_for_attr(attr_name):
-    """Return the output unit for a configured consistency attribute."""
-    if not attr_name.endswith(CONSISTENCY_SUFFIX):
-        return None
-    base_name = attr_name[:-len(CONSISTENCY_SUFFIX)]
-    return CONSISTENCY_UNITS_BY_BASE.get(base_name)
-
-
-def consistency_mode_for_attr(attr_name):
-    """Return the validation mode for a configured consistency attribute."""
-    if not attr_name.endswith(CONSISTENCY_SUFFIX):
-        return None
-    base_name = attr_name[:-len(CONSISTENCY_SUFFIX)]
-    return CONSISTENCY_MODES_BY_BASE.get(base_name)
 
 
 def spec_for_attr(attr_name, suffix):
@@ -694,18 +665,18 @@ def validate_dom_plan_fields(
     plan_by_port,
     field_check,
     include_freshness_only=False,
+    now_utc=None,
 ):
     """Drive primary-port DOM sensor validation and delegate per-field rules.
 
     ``field_check(field, mapped_field, raw_value)`` returns an error string or
     ``None``. The driver owns freshness, empty-sensor handling, missing-field
-    handling, aggregation, and checked field/port counts.
+    handling, aggregation, and checked field/port counts. Callers that already
+    sampled DUT time can pass ``now_utc`` to avoid another remote command.
     """
     failures = []
     checked_field_count = 0
     checked_port_count = 0
-    now_utc = None
-
     for port in dom_primary_ports:
         sensor_data = sensor_by_port.get(port, {})
         plan = plan_by_port.get(port, {})

@@ -5,8 +5,13 @@ import pytest
 
 from tests.transceiver.attribute_parser.attribute_keys import (
     DOM_ATTRIBUTES_KEY,
+    EEPROM_ATTRIBUTES_KEY,
 )
 from tests.transceiver.common import scenario_ops
+from tests.transceiver.common.attribute_helpers import (
+    MEDIA_LANE_MASK_KEY,
+    resolve_breakout_lanes,
+)
 from tests.transceiver.common.db_helpers import STATE_DB_UPDATE_TIME_FIELD
 from tests.transceiver.common.topology import (
     _get_lport_to_first_subport_mapping,
@@ -26,7 +31,7 @@ from tests.transceiver.dom.advanced.helpers import (
     validate_dom_baseline_flags,
     validate_dom_deviation_checks,
     validate_dom_flag_lifecycle,
-    validate_sensor_below_threshold,
+    validate_sensor_at_or_below_threshold,
     validate_sensor_freshness_after,
     validate_sensor_operational_fields,
     wait_for_dom_sensor_update,
@@ -53,11 +58,21 @@ LOCAL_DEVIATION_ATTRS = (
     "txLANE_NUMpower_deviation_range",
 )
 REMOTE_DEVIATION_ATTRS = ("rxLANE_NUMpower_deviation_range",)
+REMOTE_RX_OPERATIONAL_ATTR = "rxLANE_NUMpower_operational_range"
 LOCAL_SHUTDOWN_OPERATIONAL_FIELDS = ("temperature", "voltage")
 DOM_UPDATE_MARGIN_SEC = 30
 
 
-def _validate_local(context, baseline_tables, phase_baseline_tables, current_tables, operation_time, phase):
+def _validate_local(
+    context,
+    baseline_tables,
+    phase_baseline_tables,
+    current_tables,
+    event_time,
+    update_after_time,
+    now_time,
+    phase,
+):
     """Return local DOM validation failures for one shutdown or startup phase."""
     local_port = context["local_port"]
     sensor_data = current_tables["sensor"].get(local_port)
@@ -66,12 +81,18 @@ def _validate_local(context, baseline_tables, phase_baseline_tables, current_tab
     label = "local {}".format(phase)
 
     failures.extend(validate_sensor_freshness_after(
-        context["duthost"], local_port, sensor_data, plan.get("max_age_min"), operation_time, label
+        local_port,
+        sensor_data,
+        plan.get("max_age_min"),
+        update_after_time,
+        now_time,
+        label,
     ))
     if phase == "startup":
         field_failures, _checked_fields, _checked_ports = validate_dom_plan_fields(
             context["duthost"], [local_port], current_tables["sensor"], {local_port: plan},
             dom_field_in_operational_range,
+            now_utc=now_time,
         )
         failures.extend(field_failures)
 
@@ -79,11 +100,11 @@ def _validate_local(context, baseline_tables, phase_baseline_tables, current_tab
         if not isinstance(sensor_data, dict) or not sensor_data:
             return failures
         for lane in plan["active_media_lanes"]:
-            failures.extend(validate_sensor_below_threshold(
+            failures.extend(validate_sensor_at_or_below_threshold(
                 local_port, sensor_data, "tx{}bias".format(lane),
                 context["shutdown_tx_bias_threshold"], label,
             ))
-            failures.extend(validate_sensor_below_threshold(
+            failures.extend(validate_sensor_at_or_below_threshold(
                 local_port, sensor_data, "tx{}power".format(lane),
                 context["shutdown_tx_power_threshold"], label,
             ))
@@ -102,7 +123,7 @@ def _validate_local(context, baseline_tables, phase_baseline_tables, current_tab
             "status",
             phase == "shutdown",
             "set" if phase == "shutdown" else "clear",
-            operation_time,
+            event_time,
             require_clear_time_unchanged=phase == "shutdown",
         ))
 
@@ -111,7 +132,7 @@ def _validate_local(context, baseline_tables, phase_baseline_tables, current_tab
         current_appl = current_tables["appl_port"]
         for port in context["toggle_ports"]:
             failures.extend(validate_appl_port_down_time(
-                port, baseline_appl.get(port), current_appl.get(port), operation_time
+                port, baseline_appl.get(port), current_appl.get(port), event_time
             ))
     else:
         deviation_failures, checked_count = validate_dom_deviation_checks(
@@ -128,7 +149,16 @@ def _validate_local(context, baseline_tables, phase_baseline_tables, current_tab
     return failures
 
 
-def _validate_remote(context, baseline_tables, phase_baseline_tables, current_tables, operation_time, phase):
+def _validate_remote(
+    context,
+    baseline_tables,
+    phase_baseline_tables,
+    current_tables,
+    event_time,
+    update_after_time,
+    now_time,
+    phase,
+):
     """Return remote DOM validation failures for one shutdown or startup phase."""
     remote_port = context["remote"].primary_port
     sensor_data = current_tables["sensor"].get(remote_port)
@@ -137,13 +167,18 @@ def _validate_remote(context, baseline_tables, phase_baseline_tables, current_ta
     label = "remote {}".format(phase)
 
     failures.extend(validate_sensor_freshness_after(
-        context["remote"].host, remote_port, sensor_data, plan.get("max_age_min"), operation_time, label
+        remote_port,
+        sensor_data,
+        plan.get("max_age_min"),
+        update_after_time,
+        now_time,
+        label,
     ))
     if phase == "shutdown":
         if not isinstance(sensor_data, dict) or not sensor_data:
             return failures
         for lane in plan["active_media_lanes"]:
-            failures.extend(validate_sensor_below_threshold(
+            failures.extend(validate_sensor_at_or_below_threshold(
                 remote_port, sensor_data, "rx{}power".format(lane),
                 context["shutdown_rx_power_threshold"], label,
             ))
@@ -166,7 +201,7 @@ def _validate_remote(context, baseline_tables, phase_baseline_tables, current_ta
                 "dom",
                 phase == "shutdown",
                 "set" if phase == "shutdown" else "clear",
-                operation_time,
+                event_time,
             ))
 
     if phase == "startup":
@@ -184,7 +219,7 @@ def _validate_remote(context, baseline_tables, phase_baseline_tables, current_ta
     return failures
 
 
-def _validate_baseline(context, local_tables, remote_tables):
+def _validate_baseline(context, local_tables, remote_tables, local_now, remote_now):
     """Return failures for pre-disruption local and remote baseline state."""
     local_port = context["local_port"]
     remote_port = context["remote"].primary_port
@@ -197,6 +232,7 @@ def _validate_baseline(context, local_tables, remote_tables):
         {local_port: context["local_plan"]},
         dom_field_available,
         include_freshness_only=True,
+        now_utc=local_now,
     )
     failures.extend(local_failures)
 
@@ -207,6 +243,7 @@ def _validate_baseline(context, local_tables, remote_tables):
         {remote_port: context["remote_plan"]},
         dom_field_available,
         include_freshness_only=True,
+        now_utc=remote_now,
     )
     failures.extend(remote_failures)
     local_flag_failures = validate_dom_baseline_flags(
@@ -253,13 +290,19 @@ def _operation_context(
     port_attributes_for_dut,
     local_port_mapping,
 ):
-    """Return ``(context, errors)`` for one local primary port under test."""
+    """Return ``(context, errors, skip_reason)`` for one local primary port."""
     errors = []
     local_port_attributes, local_attr_error = port_attributes_for_dut(duthost.hostname)
     if local_port_attributes is None or local_port_mapping is None:
         return None, ["{} has no transceiver attribute/mapping context: {}".format(
             duthost.hostname, local_attr_error or "mapping is unavailable"
-        )]
+        )], None
+
+    local_eeprom_attrs = local_port_attributes.get(local_port, {}).get(EEPROM_ATTRIBUTES_KEY, {})
+    if local_eeprom_attrs.get("cmis_revision") is None:
+        return None, [], "{} is not a CMIS module; Advanced DOM TC1 flag checks do not apply".format(
+            local_port
+        )
 
     remote, error = resolve_remote_peer(
         duthost,
@@ -268,23 +311,16 @@ def _operation_context(
         local_port,
     )
     if error:
-        return None, [error]
+        return None, [error], None
 
     remote_port_attributes, remote_attr_error = port_attributes_for_dut(remote.device)
-    try:
-        remote_port_mapping = _get_lport_to_first_subport_mapping(remote.host)
-    except Exception as error:
-        return None, ["{} peer DUT {} has no logical-port mapping: {}".format(
-            local_port,
-            remote.device,
-            error,
-        )]
+    remote_port_mapping = _get_lport_to_first_subport_mapping(remote.host)
     if remote_port_attributes is None or remote_port_mapping is None:
         return None, ["{} peer DUT {} has no transceiver attribute/mapping context: {}".format(
             local_port,
             remote.device,
             remote_attr_error or "mapping is unavailable",
-        )]
+        )], None
     if remote.primary_port not in remote_port_attributes:
         return None, [
             "{} peer port {}:{} is not present in that DUT's port_attributes_dict".format(
@@ -292,7 +328,17 @@ def _operation_context(
                 remote.device,
                 remote.primary_port,
             )
-        ]
+        ], None
+
+    remote_eeprom_attrs = remote_port_attributes[remote.primary_port].get(EEPROM_ATTRIBUTES_KEY, {})
+    if remote_eeprom_attrs.get("cmis_revision") is None:
+        return None, [], (
+            "{} peer {}:{} is not a CMIS module; Advanced DOM TC1 flag checks do not apply".format(
+                local_port,
+                remote.device,
+                remote.port,
+            )
+        )
 
     toggle_ports = ports_for_primary(local_port, local_port_attributes, local_port_mapping)
     if remote.device == duthost.hostname and remote.primary_port in toggle_ports:
@@ -302,7 +348,19 @@ def _operation_context(
                 remote.primary_port,
                 toggle_ports,
             )
-        ]
+        ], None
+
+    local_dom_attrs = local_port_attributes[local_port].get(DOM_ATTRIBUTES_KEY, {})
+    remote_dom_attrs = remote_port_attributes[remote.primary_port].get(DOM_ATTRIBUTES_KEY, {})
+    if REMOTE_RX_OPERATIONAL_ATTR not in remote_dom_attrs:
+        return None, [], (
+            "{} peer {}:{} does not configure optional {}; skipping before disruption".format(
+                local_port,
+                remote.device,
+                remote.port,
+                REMOTE_RX_OPERATIONAL_ATTR,
+            )
+        )
 
     local_plan = build_dom_sensor_plan(
         local_port_attributes,
@@ -314,6 +372,42 @@ def _operation_context(
         [remote.primary_port],
         remote_port_mapping,
     )[remote.primary_port]
+    remote_lane_selection = resolve_breakout_lanes(
+        remote.primary_port,
+        remote_port_attributes,
+        remote_port_mapping,
+        MEDIA_LANE_MASK_KEY,
+    )
+    remote_media_lanes = remote_lane_selection.lanes_by_port.get(remote.port, [])
+    if not remote_media_lanes:
+        errors.append(
+            "{} peer {}:{} has no media lanes resolved".format(
+                local_port,
+                remote.device,
+                remote.port,
+            )
+        )
+    expected_remote_rx_fields = {
+        "rx{}power".format(lane)
+        for lane in remote_media_lanes
+    }
+    remote_plan["active_media_lanes"] = remote_media_lanes
+    remote_plan["expected_fields"] = {
+        field: mapped_field
+        for field, mapped_field in remote_plan["expected_fields"].items()
+        if field in expected_remote_rx_fields
+    }
+    remote_plan["errors"] = []
+    missing_remote_rx_fields = expected_remote_rx_fields.difference(remote_plan["expected_fields"])
+    if missing_remote_rx_fields:
+        errors.append(
+            "{} peer {}:{} has no mapped operational range for {}".format(
+                local_port,
+                remote.device,
+                remote.port,
+                sorted(missing_remote_rx_fields),
+            )
+        )
     active_host_lanes, host_lane_errors = active_lanes_from_group_mask(
         local_port,
         local_port_attributes,
@@ -324,8 +418,6 @@ def _operation_context(
     if not active_host_lanes:
         errors.append("{} no active host lanes resolved".format(local_port))
 
-    local_dom_attrs = local_port_attributes[local_port].get(DOM_ATTRIBUTES_KEY, {})
-    remote_dom_attrs = remote_port_attributes[remote.primary_port].get(DOM_ATTRIBUTES_KEY, {})
     local_deviation_checks, deviation_errors = build_dom_deviation_checks(
         local_dom_attrs,
         local_plan["active_media_lanes"],
@@ -377,7 +469,7 @@ def _operation_context(
     errors.extend(wait_errors)
 
     if errors:
-        return None, errors
+        return None, errors, None
 
     dom_update_wait = max(local_update_time, remote_update_time) + DOM_UPDATE_MARGIN_SEC
 
@@ -397,7 +489,7 @@ def _operation_context(
         "shutdown_wait": shutdown_wait,
         "startup_wait": startup_wait,
         "dom_update_wait": dom_update_wait,
-    }, []
+    }, [], None
 
 
 def _contexts_conflict(left, right):
@@ -461,7 +553,21 @@ def _read_batch_tables(contexts, include_local_appl_port):
     return tables_by_host, failures
 
 
-def _wait_for_batch_sensor_updates(contexts, baseline_tables_by_host, operation_time, timeout_sec, label):
+def _read_batch_host_times(contexts):
+    """Read current UTC time once from each host participating in a batch."""
+    return {
+        hostname: entry["host"].get_now_time(utc_timezone=True)
+        for hostname, entry in _batch_ports_by_host(contexts, include_toggle_ports=False).items()
+    }
+
+
+def _wait_for_batch_sensor_updates(
+    contexts,
+    baseline_tables_by_host,
+    update_after_times_by_host,
+    timeout_sec,
+    label,
+):
     """Wait once per host for all local and remote primary-port DOM updates."""
     sensor_by_host = {}
     failures = []
@@ -475,7 +581,7 @@ def _wait_for_batch_sensor_updates(contexts, baseline_tables_by_host, operation_
             entry["host"],
             entry["ports"],
             baseline_update_times,
-            operation_time,
+            update_after_times_by_host[hostname],
             timeout_sec,
             "{} {}".format(hostname, label),
         )
@@ -520,15 +626,17 @@ def _exercise_batch(contexts, baseline_tables_by_host):
         dom_update_wait,
     )
 
+    startup_completed = False
     try:
-        shutdown_time = duthost.get_now_time(utc_timezone=True)
+        shutdown_event_times = _read_batch_host_times(contexts)
         batch_failures.extend(
             scenario_ops.perform_ports_shutdown(duthost, touched_ports, shutdown_wait)
         )
+        shutdown_update_after_times = _read_batch_host_times(contexts)
         shutdown_sensor_by_host, update_failures = _wait_for_batch_sensor_updates(
             contexts,
             baseline_tables_by_host,
-            shutdown_time,
+            shutdown_update_after_times,
             dom_update_wait,
             "shutdown",
         )
@@ -539,38 +647,46 @@ def _exercise_batch(contexts, baseline_tables_by_host):
         )
         batch_failures.extend(read_failures)
         _merge_batch_sensor_updates(shutdown_tables_by_host, shutdown_sensor_by_host)
+        shutdown_now_times = _read_batch_host_times(contexts)
 
         for context in contexts:
             local_port = context["local_port"]
+            local_hostname = context["duthost"].hostname
+            remote_hostname = context["remote"].device
             failures_by_port[local_port].extend(
                 _validate_local(
                     context,
-                    baseline_tables_by_host[duthost.hostname],
-                    baseline_tables_by_host[duthost.hostname],
-                    shutdown_tables_by_host[duthost.hostname],
-                    shutdown_time,
+                    baseline_tables_by_host[local_hostname],
+                    baseline_tables_by_host[local_hostname],
+                    shutdown_tables_by_host[local_hostname],
+                    shutdown_event_times[local_hostname],
+                    shutdown_update_after_times[local_hostname],
+                    shutdown_now_times[local_hostname],
                     "shutdown",
                 )
             )
             failures_by_port[local_port].extend(
                 _validate_remote(
                     context,
-                    baseline_tables_by_host[context["remote"].device],
-                    baseline_tables_by_host[context["remote"].device],
-                    shutdown_tables_by_host[context["remote"].device],
-                    shutdown_time,
+                    baseline_tables_by_host[remote_hostname],
+                    baseline_tables_by_host[remote_hostname],
+                    shutdown_tables_by_host[remote_hostname],
+                    shutdown_event_times[remote_hostname],
+                    shutdown_update_after_times[remote_hostname],
+                    shutdown_now_times[remote_hostname],
                     "shutdown",
                 )
             )
 
-        startup_time = duthost.get_now_time(utc_timezone=True)
-        batch_failures.extend(
-            scenario_ops.perform_ports_startup(duthost, touched_ports, startup_wait)
-        )
+        startup_event_times = _read_batch_host_times(contexts)
+        startup_failures = scenario_ops.perform_ports_startup(duthost, touched_ports, startup_wait)
+        batch_failures.extend(startup_failures)
+        startup_completed = not startup_failures
+        startup_update_after_times = _read_batch_host_times(contexts)
         startup_sensor_by_host, update_failures = _wait_for_batch_sensor_updates(
             contexts,
             shutdown_tables_by_host,
-            startup_time,
+            startup_update_after_times,
             dom_update_wait,
             "startup",
         )
@@ -581,32 +697,40 @@ def _exercise_batch(contexts, baseline_tables_by_host):
         )
         batch_failures.extend(read_failures)
         _merge_batch_sensor_updates(startup_tables_by_host, startup_sensor_by_host)
+        startup_now_times = _read_batch_host_times(contexts)
 
         for context in contexts:
             local_port = context["local_port"]
+            local_hostname = context["duthost"].hostname
+            remote_hostname = context["remote"].device
             failures_by_port[local_port].extend(
                 _validate_local(
                     context,
-                    baseline_tables_by_host[duthost.hostname],
-                    shutdown_tables_by_host[duthost.hostname],
-                    startup_tables_by_host[duthost.hostname],
-                    startup_time,
+                    baseline_tables_by_host[local_hostname],
+                    shutdown_tables_by_host[local_hostname],
+                    startup_tables_by_host[local_hostname],
+                    startup_event_times[local_hostname],
+                    startup_update_after_times[local_hostname],
+                    startup_now_times[local_hostname],
                     "startup",
                 )
             )
             failures_by_port[local_port].extend(
                 _validate_remote(
                     context,
-                    baseline_tables_by_host[context["remote"].device],
-                    shutdown_tables_by_host[context["remote"].device],
-                    startup_tables_by_host[context["remote"].device],
-                    startup_time,
+                    baseline_tables_by_host[remote_hostname],
+                    shutdown_tables_by_host[remote_hostname],
+                    startup_tables_by_host[remote_hostname],
+                    startup_event_times[remote_hostname],
+                    startup_update_after_times[remote_hostname],
+                    startup_now_times[remote_hostname],
                     "startup",
                 )
             )
     finally:
-        restore_failures = scenario_ops.perform_ports_startup(duthost, touched_ports, startup_wait)
-        batch_failures.extend("teardown: {}".format(failure) for failure in restore_failures)
+        if not startup_completed:
+            restore_failures = scenario_ops.perform_ports_startup(duthost, touched_ports, startup_wait)
+            batch_failures.extend("teardown: {}".format(failure) for failure in restore_failures)
 
     return failures_by_port, batch_failures
 
@@ -629,11 +753,12 @@ def test_dom_data_during_interface_state_changes(
 ):
     """Verify local and remote DOM state transitions across shut/no-shut."""
     all_failures = []
+    skip_reasons = []
     checked_port_count = 0
 
     contexts = []
     for local_port in dom_primary_ports:
-        context, config_errors = _operation_context(
+        context, config_errors, skip_reason = _operation_context(
             duthost,
             duthosts,
             conn_graph_facts,
@@ -653,6 +778,10 @@ def test_dom_data_during_interface_state_changes(
                 )
             )
             continue
+        if skip_reason:
+            logger.info("Skipping DOM Advanced TC1 context: %s", skip_reason)
+            skip_reasons.append(skip_reason)
+            continue
         contexts.append(context)
 
     for batch_index, batch in enumerate(_build_context_batches(contexts), start=1):
@@ -663,6 +792,7 @@ def test_dom_data_during_interface_state_changes(
         if read_failures:
             all_failures.append(_format_batch_failure(batch_index, batch, read_failures))
             continue
+        baseline_now_times = _read_batch_host_times(batch)
 
         ready_contexts = []
         for context in batch:
@@ -671,6 +801,8 @@ def test_dom_data_during_interface_state_changes(
                 context,
                 baseline_tables_by_host[duthost.hostname],
                 baseline_tables_by_host[context["remote"].device],
+                baseline_now_times[duthost.hostname],
+                baseline_now_times[context["remote"].device],
             )
             if baseline_failures:
                 all_failures.append(
@@ -716,6 +848,7 @@ def test_dom_data_during_interface_state_changes(
         pytest.fail("DOM interface-state validation failures:\n" + "\n".join(all_failures))
 
     if not checked_port_count:
-        pytest.skip("No DOM interface-state checks executed")
+        reason = "; ".join(skip_reasons) if skip_reasons else "no eligible context"
+        pytest.skip("No DOM interface-state checks executed: {}".format(reason))
 
     logger.info("DOM interface-state validation passed for %d primary port(s)", checked_port_count)
