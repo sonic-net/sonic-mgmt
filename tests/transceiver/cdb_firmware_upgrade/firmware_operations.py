@@ -264,7 +264,7 @@ def verify_dom_recovered_after_operation(duthost, port_attributes_dict, ports,
 
 def verify_standard_port_recovery(duthost, port_attributes_dict, ports, link_up_timeout_sec,
                                   health_baseline, lport_to_first_subport_mapping, *, port_peers,
-                                  pre_operation_sentinels=None):
+                                  pre_operation_sentinels=None, require_config_success=False):
     """Run the Standard Port Recovery and Verification Procedure over ``ports``."""
     result = standard_port_recovery_and_verification(
         duthost, ports, {port: port_attributes_dict[port] for port in ports},
@@ -273,6 +273,7 @@ def verify_standard_port_recovery(duthost, port_attributes_dict, ports, link_up_
         lport_to_first_subport_mapping=lport_to_first_subport_mapping,
         port_peers=port_peers,
         pre_operation_sentinels=pre_operation_sentinels,
+        require_config_success=require_config_success,
     )
     return [result["details"]] if not result["passed"] else []
 
@@ -972,5 +973,6 @@ def execute_on_ports(duthost, port_attributes_dict, qualifying_ports, lport_to_p
             health_baseline, lport_to_first_subport_mapping,
             port_peers=port_peers,
             pre_operation_sentinels=pre_operation_sentinels,
+            require_config_success=not expect_no_flap,
         )
     return all_failures, len(qualifying_ports)

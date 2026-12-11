@@ -9,6 +9,7 @@ dict: ``{port: {'passed': bool, 'details': str}}``
 """
 import logging
 import time
+import uuid
 
 from tests.transceiver.attribute_parser.attribute_keys import (
     BASE_ATTRIBUTES_KEY, DOM_ATTRIBUTES_KEY, EEPROM_ATTRIBUTES_KEY,
@@ -322,12 +323,26 @@ def _wait_for_fresh_cmis_status(duthost, requests_by_ns, deadline):
     return fresh_status, errors
 
 
+def _read_current_boot_id(duthost):
+    """Return the canonical DUT kernel boot UUID, or None if it cannot be verified."""
+    result = duthost.shell("cat /proc/sys/kernel/random/boot_id", module_ignore_errors=True)
+    if result.get("rc") != 0:
+        return None
+    if not isinstance(result.get("stdout"), str):
+        return None
+    text = result["stdout"].strip()
+    try:
+        boot = uuid.UUID(text)
+    except ValueError:
+        return None
+    return text if boot.int and str(boot) == text else None
+
+
 def check_cmis_state(
     duthost, ports, lport_to_first_subport_mapping, namespaces=None,
-    *, port_attributes_dict, timeout_sec, not_before_utc=None, link_up_times=None,
+    *, port_attributes_dict, timeout_sec, not_before_utc=None, link_up_times=None, require_config_success=False,
 ):
-    """Verify CMIS DataPathState=DataPathActivated and
-    ConfigState=ConfigSuccess, for every port in ``ports``.
+    """Verify active CMIS datapaths and their configuration on every selected lane.
 
     Why: ``TRANSCEIVER_STATUS`` is published once per physical module (under
     the first sub-port of a breakout group) and carries every host lane of
@@ -359,6 +374,9 @@ def check_cmis_state(
             data when the link stays up.
         link_up_times: optional ``{port: raw last_up_time}`` snapshot captured
             after link recovery. Read from APPL_DB when omitted.
+        require_config_success: require a successful host Apply on every selected
+            lane. Otherwise an all-Undefined startup default needs a READY
+            adoption record for this logical port in the current DUT boot.
 
     Returns:
         dict: ``{port: {'passed': bool, 'details': str}}``, one entry per
@@ -419,6 +437,7 @@ def check_cmis_state(
             )
 
     fresh_status, freshness_errors = _wait_for_fresh_cmis_status(duthost, requests_by_ns, deadline)
+    adoption_candidates = set()
     for port, active_lanes in active_lanes_by_port.items():
         parent = lport_to_first_subport_mapping[port]
         if port in freshness_errors:
@@ -433,16 +452,23 @@ def check_cmis_state(
             }
             continue
         status = fresh_status[port]
+        verified_config = "ConfigSuccess"
+        if not require_config_success and all(status.get(f"config_state_hostlane{lane}") == "ConfigUndefined"
+                                              for lane in active_lanes):
+            verified_config = "ConfigUndefined"
         problems = []
         for lane in active_lanes:
             for field, expected in (
                 (f"DP{lane}State", "DataPathActivated"),
-                (f"config_state_hostlane{lane}", "ConfigSuccess"),
+                (f"config_state_hostlane{lane}", verified_config),
             ):
                 if field not in status:
                     problems.append(f"{field} missing")
                 elif status[field] != expected:
                     problems.append(f"{field}={status[field]} (expected {expected})")
+        if not problems and verified_config == "ConfigUndefined":
+            adoption_candidates.add(port)
+            continue
         per_port[port] = {
             "passed": not problems,
             "details": (
@@ -450,6 +476,34 @@ def check_cmis_state(
                 if problems else f"{port} (parent {parent}) CMIS DataPathActivated + ConfigSuccess"
             ),
         }
+    if adoption_candidates:
+        boot_id = _read_current_boot_id(duthost)
+        for namespace, namespace_ports in ports_by_ns.items():
+            candidates = adoption_candidates.intersection(namespace_ports)
+            if not candidates:
+                continue
+            rows, reason = {}, None
+            if boot_id is None:
+                reason = "current DUT boot ID unavailable or invalid"
+            elif deadline is not None and time.monotonic() > deadline:
+                reason = "adoption proof read exceeded the freshness deadline"
+            else:
+                rows, reason = db_helpers.get_state_db_table(
+                    duthost, db_helpers.TRANSCEIVER_STATUS_SW_TABLE, namespace=namespace)
+                if not isinstance(rows, dict) and not reason:
+                    reason = "invalid software status table"
+                if deadline is not None and time.monotonic() > deadline:
+                    reason = "adoption proof read exceeded the freshness deadline"
+            for port in candidates:
+                row = {} if reason else rows.get(port, {})
+                adopted = (not reason and isinstance(row, dict) and row.get("cmis_state") == "READY" and
+                           row.get("cmis_default_adopted_boot_id") == boot_id)
+                per_port[port] = {
+                    "passed": adopted,
+                    "details": (f"{port}: CMIS DataPathActivated + verified startup default" if adopted else
+                                f"{port}: ConfigUndefined without current-boot READY adoption proof: "
+                                f"{reason or 'logical-port marker missing or stale'}"),
+                }
     return {port: per_port[port] for port in ports}
 
 
@@ -460,6 +514,7 @@ def standard_port_recovery_and_verification(
     stability_window_sec=DEFAULT_STABILITY_WINDOW_SEC,
     expected_pid_changes=None,
     pre_operation_sentinels=None,
+    require_config_success=False,
 ):
     """Run the Standard Port Recovery and Verification Procedure on a
     batch of ports (link status, flap/stability, LLDP, CMIS state,
@@ -495,6 +550,7 @@ def standard_port_recovery_and_verification(
             stay down; resolution errors or missing entries fail the affected
             ports only if LLDP verification is enabled (the default).
             LLDP-disabled ports do not require peer entries.
+        require_config_success: require a successful host Apply, not an adopted default.
     Returns:
         dict: ``{'passed': bool, 'per_port':
         {port: {'passed': bool, 'details': str}}, 'details': str,
@@ -633,6 +689,7 @@ def standard_port_recovery_and_verification(
             namespaces=namespaces, timeout_sec=cmis_timeout_sec,
             not_before_utc=recovery_started_at,
             link_up_times={port: post_recovery_sentinels[port][1] for port in cmis_port_timeouts},
+            require_config_success=require_config_success,
         )
         logger.debug(
             "Standard Port Recovery CMIS completed in %.2fs: %d failed",
