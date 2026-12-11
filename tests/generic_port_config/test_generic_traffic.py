@@ -71,15 +71,13 @@ def generic_routing_context(duthosts, rand_one_dut_hostname, ptfhost, ptfadapter
     router_mac = config["DEVICE_METADATA"]["localhost"]["mac"]
 
     vlan_name = next(iter(config["VLAN"]))
-    vlan_ports_by_speed = {}
     vlan_ports = []
+    mapped_dut_ports = []
     for key in sorted(config.get("VLAN_MEMBER", {}), key=_natural_key):
         vlan, sep, ifname = key.partition("|")
         if sep and vlan == vlan_name and ifname in port_to_ptf and port_to_ptf[ifname] in mapped_ptf:
-            ptf_idx = port_to_ptf[ifname]
-            vlan_ports.append(ptf_idx)
-            speed = int(ports[ifname]["speed"])
-            vlan_ports_by_speed.setdefault(speed, ptf_idx)
+            vlan_ports.append(port_to_ptf[ifname])
+            mapped_dut_ports.append(ifname)
     pytest_assert(vlan_ports, "No mapped downlink VLAN ports found in Generic CONFIG_DB")
 
     upstream_ports = []
@@ -95,6 +93,7 @@ def generic_routing_context(duthosts, rand_one_dut_hostname, ptfhost, ptfadapter
         ptf_idx = port_to_ptf[ifname]
         if ptf_idx not in upstream_ports:
             upstream_ports.append(ptf_idx)
+            mapped_dut_ports.append(ifname)
         dut_if = ipaddress.ip_interface(prefix_str)
         peer_ip = next(host for host in dut_if.network.hosts() if host != dut_if.ip)
         peer_cidr = "{}/{}".format(peer_ip, dut_if.network.prefixlen)
@@ -105,6 +104,10 @@ def generic_routing_context(duthosts, rand_one_dut_hostname, ptfhost, ptfadapter
             peer_v6.append(str(peer_ip))
 
     pytest_assert(upstream_ports and peer_v4 and peer_v6, "Missing upstream routed PTF interfaces")
+
+    int_status = duthost.show_interface(command="status")["ansible_facts"]["int_status"]
+    down_ports = [p for p in mapped_dut_ports if int_status.get(p, {}).get("oper_state") != "up"]
+    pytest_assert(not down_ports, "Mapped Generic ports are not oper-up: {}".format(down_ports))
 
     try:
         for ptf_idx, peer_cidr, version in configured_ptf_addrs:
@@ -134,7 +137,7 @@ def generic_routing_context(duthosts, rand_one_dut_hostname, ptfhost, ptfadapter
         ptfadapter.dataplane.flush()
         yield {
             "router_mac": router_mac,
-            "sample_vlan_ports": [vlan_ports_by_speed[spd] for spd in sorted(vlan_ports_by_speed)],
+            "vlan_ports": sorted(vlan_ports),
             "upstream_ports": sorted(upstream_ports),
             "upstream_macs": upstream_macs,
         }
@@ -148,15 +151,15 @@ def generic_routing_context(duthosts, rand_one_dut_hostname, ptfhost, ptfadapter
 
 
 def test_generic_vlan_to_upstream_ipv4_traffic(generic_routing_context, ptfadapter):
-    """Send IPv4 packets from downlink VLAN ports and capture routed packets on upstream ports."""
+    """Send IPv4 packets from all mapped downlink VLAN ports and capture routed packets on upstream ports."""
     router_mac = generic_routing_context["router_mac"]
     upstream_ports = generic_routing_context["upstream_ports"]
     upstream_macs = generic_routing_context["upstream_macs"]
 
-    for seq, vlan_port in enumerate(generic_routing_context["sample_vlan_ports"], 1):
+    for seq, vlan_port in enumerate(generic_routing_context["vlan_ports"], 1):
         src_mac = ptfadapter.dataplane.get_mac(0, vlan_port).decode()
-        src_ip = "192.168.0.{}".format(10 + seq)
-        dst_ip = "203.0.113.{}".format(seq)
+        src_ip = str(ipaddress.IPv4Address("192.168.0.10") + seq)
+        dst_ip = str(ipaddress.IPv4Address("203.0.113.1") + ((seq - 1) % 250))
 
         pkt = testutils.simple_udp_packet(
             eth_dst=router_mac,
@@ -193,12 +196,12 @@ def test_generic_vlan_to_upstream_ipv4_traffic(generic_routing_context, ptfadapt
 
 
 def test_generic_vlan_to_upstream_ipv6_traffic(generic_routing_context, ptfadapter):
-    """Send IPv6 packets from downlink VLAN ports and capture routed packets on upstream ports."""
+    """Send IPv6 packets from all mapped downlink VLAN ports and capture routed packets on upstream ports."""
     router_mac = generic_routing_context["router_mac"]
     upstream_ports = generic_routing_context["upstream_ports"]
     upstream_macs = generic_routing_context["upstream_macs"]
 
-    for seq, vlan_port in enumerate(generic_routing_context["sample_vlan_ports"], 1):
+    for seq, vlan_port in enumerate(generic_routing_context["vlan_ports"], 1):
         src_mac = ptfadapter.dataplane.get_mac(0, vlan_port).decode()
         src_ipv6 = "fc02:1000::{:x}".format(0x10 + seq)
         dst_ipv6 = "2001:db8:200::{:x}".format(seq)

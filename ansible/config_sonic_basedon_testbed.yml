@@ -345,7 +345,7 @@
           label: "{{ (item | default({})).get('key', '') }}"
         no_log: true
 
-      - name: Apply native fanout startup configuration for paired cages
+      - name: Synchronize native fanout CONFIG_DB for paired cages
         port_alias:
           hwsku: "{{ item.value.hwsku }}"
           hostname: "{{ item.key }}"
@@ -353,28 +353,13 @@
         delegate_to: "{{ (item | default({})).get('key', inventory_hostname) }}"
         become: true
         throttle: 1
+        async: "{{ 0 if ansible_check_mode else 900 }}"
+        poll: 10
         vars:
           ansible_python_interpreter: "{{ hostvars[item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
         loop: "{{ (fanout_targets | default({})) | dict2items }}"
         loop_control:
           label: "{{ (item | default({})).get('key', '') }}"
-        register: fanout_startup_updates
-
-      - name: Reload native fanout CONFIG_DB when running cages differ
-        command: config reload -y -f
-        delegate_to: "{{ ((item | default({})).get('item') or {}).get('key', inventory_hostname) }}"
-        become: true
-        throttle: 1
-        vars:
-          ansible_python_interpreter: "{{ hostvars[item.item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
-        async: 900
-        poll: 10
-        loop: "{{ (fanout_startup_updates | default({})).get('results', []) }}"
-        loop_control:
-          label: "{{ ((item | default({})).get('item') or {}).get('key', '') }}"
-        when:
-          - not ansible_check_mode
-          - item.reload_needed | default(false) | bool
     when:
       - deploy | default(false) | bool
       - init_cfg_profile is not defined

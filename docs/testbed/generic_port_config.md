@@ -114,9 +114,11 @@ requiring neighbor BGP VMs (`bgp_asn` is omitted):
 
 - During `deploy-mg` (`topo == 'generic'`), `port_alias` runs on each connected SONiC
   leaf fanout under an exclusive file lock (`/var/lock/generic_fanout_config.lock`,
-  `throttle: 1`). It merges only the DUT-owned cages, `VLAN_MEMBER`, `DEVICE_NEIGHBOR`,
-  `CABLE_LENGTH`, and lossy QoS/buffer bindings into `/etc/sonic/config_db.json`, adopting
-  the fanout image's canonical `alias`/`index`/`subport` labels.
+  `throttle: 1`) held across both the startup `CONFIG_DB` update and any required
+  `config reload -y -f`. It merges only the DUT-owned cages, `VLAN_MEMBER`,
+  `DEVICE_NEIGHBOR`, `CABLE_LENGTH`, and lossy QoS/buffer bindings into
+  `/etc/sonic/config_db.json`, adopting the fanout image's canonical
+  `alias`/`index`/`subport` labels.
 - `fanout_running_matches` compares the fanout's running `CONFIG_DB` against the desired
   owned cages, `BREAKOUT_CFG`, VLANs, neighbors, cable lengths, and QoS bindings,
   executing `config reload -y -f` **only when a mismatch exists** (skipping reloads on
@@ -215,19 +217,21 @@ dataplane smoke and reference test for vendors and CI:
 
 1. **Setup (`generic_routing_context`)**:
    - Verifies `STATIC_ROUTE|0.0.0.0/0` and `STATIC_ROUTE|::/0` exist in the DUT's
-     running `CONFIG_DB`.
+     running `CONFIG_DB` and asserts that every PTF-mapped downlink VLAN and routed
+     upstream port is operationally `up`.
    - Assigns the point-to-point peer IPv4 (`/31`) and IPv6 (`/126`) addresses onto the
      corresponding upstream PTF `eth<idx>` interfaces, resolves ARP/NDP from the DUT,
      and confirms both default routes report active FIB nexthops in FRR (`vtysh`).
    - Cleans up the temporary PTF IP addresses automatically during teardown.
 2. **Traffic Tests**:
    - `test_generic_vlan_to_upstream_ipv4_traffic`: Sends UDP/IPv4 packets (`TTL=64`)
-     destined to external addresses (`203.0.113.x`, matched via `0.0.0.0/0`) from one
-     downlink `Vlan1000` PTF port per active speed class and captures the routed packets
-     on the upstream PTF ports (`TTL=63`, `Ether.src == router_mac`, `Ether.dst` matching
-     the upstream PTF MAC).
+     destined to external addresses (`203.0.113.x`, matched via `0.0.0.0/0`) from every
+     mapped downlink `Vlan1000` PTF port and captures the routed packets on the upstream
+     PTF ports (`TTL=63`, `Ether.src == router_mac`, `Ether.dst` matching the receiving
+     upstream PTF port's MAC).
    - `test_generic_vlan_to_upstream_ipv6_traffic`: Performs the equivalent end-to-end
-     verification for UDP/IPv6 packets (`HopLimit 64 -> 63`) via `::/0`.
+     verification across all mapped downlink `Vlan1000` PTF ports for UDP/IPv6 packets
+     (`HopLimit 64 -> 63`) via `::/0`.
 
 ---
 

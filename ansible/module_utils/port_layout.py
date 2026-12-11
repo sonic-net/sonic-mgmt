@@ -407,6 +407,8 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
             ports[name] = copy.deepcopy(row)
             port_modes[name] = choice["mode"]
 
+    # Breakout subports inherit platform-default fec/autoneg from BreakoutCfg,
+    # overridden only by explicit CSV link attributes.
     port_vlans = {}
     by_mode_speed = defaultdict(list)
     port_names = sorted(ports, key=natural_key)
@@ -680,14 +682,14 @@ def generate_fanout_config(config, layout, cages):
                 if values:
                     target[key] = copy.deepcopy(next(value[key] for value in references if key in value))
             if not same_port and "fec" not in target and "fec" not in row:
+                lane_speed = int(row["speed"]) // len(_lanes(row))
                 speed_peers = [p.get("fec") for n, p in config["PORT"].items()
                                if n not in owned and str(p.get("speed")) == str(row["speed"])
+                               and p.get("lanes") and int(p["speed"]) // len(_lanes(p)) == lane_speed
                                and p.get("fec") != "none"]
-                if speed_peers and len(set(speed_peers)) == 1:
+                if lane_speed >= 50000 and speed_peers and len(set(speed_peers)) == 1:
                     if speed_peers[0] is not None:
                         target["fec"] = copy.deepcopy(speed_peers[0])
-                elif layout.get("restore") and str(row["speed"]) in ("100000", "400000"):
-                    target["fec"] = "rs"
             for field, value in row.items():
                 if field in ("alias", "index", "subport"):
                     continue

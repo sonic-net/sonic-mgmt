@@ -1,18 +1,13 @@
 #!/usr/bin/python
 
 from ansible.module_utils.basic import AnsibleModule
-from ansible.module_utils.generic_config_db import (
-    GENERIC_PORT_CONFIG_FILES, generic_port_config_path, generic_port_config_state,
-)
-from ansible.module_utils.port_layout import (
-    build_csv_fanout_layout, expand_modes, fanout_running_matches, generate_fanout_config,
-    generate_port_config,
-)
 import json
 import re
 import os
 import copy
 import tempfile
+
+GENERIC_PORT_CONFIG_FILES = ("/host/port_config_generic.json", "/etc/sonic/port_config_generic.json")
 
 try:
     import fcntl
@@ -119,6 +114,7 @@ class SonicPortAliasMap():
         return None
 
     def get_config_inputs(self, current_ports):
+        from ansible.module_utils.port_layout import expand_modes
         from portconfig import BreakoutCfg, get_port_config
 
         platform = self.get_platform_type()
@@ -136,6 +132,8 @@ class SonicPortAliasMap():
 
     def generate_config(self, connections, vlan_map, min_subports, current_ports=None, fanouts=None, dut_name=None,
                         vlan_config=None):
+        from ansible.module_utils.port_layout import generate_port_config
+
         inputs = self.get_config_inputs(current_ports)
         hwsku_dir = os.path.join(FILE_PATH, inputs["platform"], self.hwsku)
         with open(os.path.join(hwsku_dir, "pg_profile_lookup.ini")) as source:
@@ -448,6 +446,8 @@ def collect_local_fanouts(dut_name, device_conn, device_info, device_port_vlans,
 def expand_fanout_facts(fanout_facts):
     if fanout_facts is None:
         return None
+    from ansible.module_utils.port_layout import expand_modes
+
     expanded = {}
     for peer, spec in fanout_facts.items():
         if "cages" in spec and "base_ports" in spec:
@@ -510,6 +510,14 @@ def main():
             module.exit_json(ansible_facts={fact_key: targets})
             return
         if m_args.get('inspect_config'):
+            if (m_args.get('topo_name') != 'generic'
+                    and not any(os.path.isfile(p) for p in GENERIC_PORT_CONFIG_FILES)):
+                module.exit_json(ansible_facts={
+                    'generic_port_config_state': {'config': None, 'needs_restore': False}
+                })
+                return
+            from ansible.module_utils.generic_config_db import generic_port_config_state
+
             state = generic_port_config_state(m_args['hwsku'], m_args['dut_name'])
             facts = {'generic_port_config_state': state}
             if m_args.get('topo_name') == 'generic':
@@ -528,6 +536,10 @@ def main():
             module.exit_json(ansible_facts=facts)
             return
         if m_args.get('fanout_layout') is not None:
+            from ansible.module_utils.port_layout import (
+                build_csv_fanout_layout, fanout_running_matches, generate_fanout_config,
+            )
+
             path = "/etc/sonic/config_db.json"
             inputs = SonicPortAliasMap(m_args['hwsku']).get_config_inputs(None)
             layout = m_args['fanout_layout']
@@ -555,12 +567,18 @@ def main():
                         target.write("\n")
                     os.chmod(target.name, 0o600)
                     module.atomic_move(target.name, path)
+                if reload_needed and not module.check_mode:
+                    rc, _, err = module.run_command(["config", "reload", "-y", "-f"])
+                    if rc != 0:
+                        module.fail_json(msg="Failed to reload native fanout CONFIG_DB: " + err)
             finally:
                 if lock_file is not None:
                     lock_file.close()
             module.exit_json(changed=startup_changed or reload_needed, reload_needed=reload_needed)
             return
         if m_args['generate_config']:
+            from ansible.module_utils.generic_config_db import generic_port_config_path
+
             rc, out, err = module.run_command(["sonic-cfggen", "-d", "--print-data"])
             if rc != 0:
                 module.fail_json(msg="Failed to read native CONFIG_DB for Generic port configuration: " + err)

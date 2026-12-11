@@ -982,16 +982,16 @@ def main():
             None,
         )
         if namespace is None and m_args['filename'] is None and generic_file:
-            with open(generic_file) as source:
-                layout = json.load(source)
             rc, output, error = module.run_command(["sonic-cfggen", "-d", "--print-data"])
             if rc:
                 module.fail_json(msg="Failed to read Generic CONFIG_DB facts: " + error)
             loaded = json.loads(output)
             metadata = loaded.get("DEVICE_METADATA", {}).get("localhost", {})
-            if layout.get("profile") != "generic" or layout.get("hwsku") != metadata.get("hwsku"):
-                module.fail_json(msg="Generic layout does not match the running HWSKU")
             if not metadata.get("bgp_asn"):
+                with open(generic_file) as source:
+                    layout = json.load(source)
+                if layout.get("profile") != "generic" or layout.get("hwsku") != metadata.get("hwsku"):
+                    module.fail_json(msg="Generic layout does not match the running HWSKU")
                 config = loaded
         results = parse_xml(filename, m_args['host'], namespace, config)
         results_clean = json.loads(json.dumps(results, cls=minigraph_encoder))
