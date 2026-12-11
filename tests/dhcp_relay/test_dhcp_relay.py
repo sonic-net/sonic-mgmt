@@ -18,11 +18,9 @@ from tests.common.utilities import wait_until
 from tests.common.helpers.dut_utils import check_link_status
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import skip_release
-from tests.common import config_reload
-from tests.common.platform.processes_utils import wait_critical_processes
 from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer, LogAnalyzerError
 from tests.common.dhcp_relay_utils import check_routes_to_dhcp_server
-from tests.common.dhcp_relay_utils import restart_dhcp_service, wait_dhcp_relay_ready
+from tests.common.dhcp_relay_utils import configured_dhcpv4_relay_type, restart_dhcp_service, wait_dhcp_relay_ready
 from tests.common.dhcp_relay_utils import enable_sonic_dhcpv4_relay_agent  # noqa: F401
 
 pytestmark = [
@@ -81,10 +79,8 @@ def check_interface_status(duthost, relay_agent="isc-relay-agent"):
 
 def restart_standby_dhcp_service(duthost):
     """Restore dhcpmon without assuming the selected ToR's relay mode."""
-    sonic_relay_enabled = duthost.shell(
-        'sonic-db-cli CONFIG_DB hget "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay"'
-    )["stdout"].strip() == "True"
-    relay_type = "sonic" if sonic_relay_enabled else "isc"
+    relay_type = configured_dhcpv4_relay_type(duthost)
+    pytest_assert(relay_type, "No IPv4 relay configured on standby ToR {}".format(duthost.hostname))
     restart_dhcp_service(duthost, [relay_type])
     pytest_assert(
         wait_until(120, 5, 0, check_interface_status, duthost, "{}-relay-agent".format(relay_type)),
@@ -165,11 +161,8 @@ def test_interface_binding(duthosts, rand_one_dut_hostname, dut_dhcp_relay_data,
     if relay_agent == "isc-relay-agent":
         duthost = duthosts[rand_one_dut_hostname]
         skip_release(duthost, ["201811", "201911", "202106"])
-        if not check_interface_status(duthost):
-            config_reload(duthost)
-            wait_critical_processes(duthost)
-            pytest_assert(wait_until(120, 5, 0, check_interface_status, duthost))
-            wait_dhcp_relay_ready(duthost, ['isc'])
+        wait_dhcp_relay_ready(duthost, ['isc'])
+        pytest_assert(wait_until(120, 5, 0, check_interface_status, duthost))
         output = duthost.shell("docker exec -t dhcp_relay ss -nlp | grep dhcrelay", module_ignore_errors=True)["stdout"]
         logger.info(output)
         for dhcp_relay in dut_dhcp_relay_data:
