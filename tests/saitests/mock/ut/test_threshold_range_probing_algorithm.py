@@ -30,7 +30,6 @@ class TestThresholdRangeProbingAlgorithm:
         self.mock_observer = MagicMock(spec=ProbingObserver)
         self.mock_observer.on_iteration_complete.return_value = (0.1, 0.5)
 
-    @pytest.mark.order(8600)
     def test_initialization_default_parameters(self):
         """Test algorithm initialization with default parameters"""
         self.setUp()
@@ -43,7 +42,6 @@ class TestThresholdRangeProbingAlgorithm:
         assert algo.enable_precise_detection is False
         assert algo.precise_detection_range_limit == 100
 
-    @pytest.mark.order(8610)
     def test_initialization_custom_parameters(self):
         """Test algorithm initialization with custom parameters"""
         self.setUp()
@@ -60,7 +58,6 @@ class TestThresholdRangeProbingAlgorithm:
         assert algo.enable_precise_detection is True
         assert algo.precise_detection_range_limit == 50
 
-    @pytest.mark.order(8620)
     def test_run_immediate_precision_reached(self):
         """Test when precision already met on first iteration"""
         self.setUp()
@@ -82,7 +79,6 @@ class TestThresholdRangeProbingAlgorithm:
         self.mock_observer.on_iteration_complete.assert_called_once()
         assert self.mock_observer.on_iteration_complete.call_args[0][2].value == IterationOutcome.SKIPPED.value
 
-    @pytest.mark.order(8630)
     def test_run_binary_search_shrinks_left(self):
         """Test binary search shrinking left when threshold triggered"""
         self.setUp()
@@ -109,7 +105,6 @@ class TestThresholdRangeProbingAlgorithm:
         assert start_calls[0][0] == (1, 500, 100, 900, "init")
         assert start_calls[1][0] == (2, 300, 100, 500, "<-U")  # Upper bound shrinking
 
-    @pytest.mark.order(8640)
     def test_run_binary_search_shrinks_right(self):
         """Test binary search shrinking right when threshold dismissed"""
         self.setUp()
@@ -136,7 +131,6 @@ class TestThresholdRangeProbingAlgorithm:
         assert start_calls[0][0] == (1, 500, 100, 900, "init")
         assert start_calls[1][0] == (2, 700, 501, 900, "L->")  # Lower bound rising
 
-    @pytest.mark.order(8650)
     def test_run_verification_failure_triggers_backtrack(self):
         """Test stack-based backtracking when verification fails"""
         self.setUp()
@@ -158,7 +152,6 @@ class TestThresholdRangeProbingAlgorithm:
         # Verify error was logged
         self.mock_observer.on_error.assert_called_once()
 
-    @pytest.mark.order(8670)
     def test_run_precise_detection_mode(self):
         """Test precise detection mode with fixed range limit"""
         self.setUp()
@@ -179,7 +172,6 @@ class TestThresholdRangeProbingAlgorithm:
         # Verify no executor check was called
         self.mock_executor.check.assert_not_called()
 
-    @pytest.mark.order(8680)
     def test_run_with_traffic_keys(self):
         """Test that traffic keys are passed through correctly"""
         self.setUp()
@@ -196,7 +188,6 @@ class TestThresholdRangeProbingAlgorithm:
         assert lower == 490
         assert upper == 510
 
-    @pytest.mark.order(8690)
     def test_run_verification_attempts_passed_to_executor(self):
         """Test that verification_attempts is passed to executor"""
         self.setUp()
@@ -219,7 +210,6 @@ class TestThresholdRangeProbingAlgorithm:
         for call in self.mock_executor.check.call_args_list:
             assert call[1]['attempts'] == 7
 
-    @pytest.mark.order(8700)
     def test_run_observer_iteration_tracking(self):
         """Test that observer correctly tracks all iteration details"""
         self.setUp()
@@ -238,7 +228,6 @@ class TestThresholdRangeProbingAlgorithm:
         # Verify observer iteration complete calls
         assert self.mock_observer.on_iteration_complete.call_count == 2
 
-    @pytest.mark.order(8710)
     def test_run_exception_handling(self):
         """Test exception handling during algorithm execution"""
         self.setUp()
@@ -258,7 +247,6 @@ class TestThresholdRangeProbingAlgorithm:
         self.mock_observer.on_error.assert_called_once()
         assert "algorithm execution failed" in self.mock_observer.on_error.call_args[0][0].lower()
 
-    @pytest.mark.order(8730)
     def test_run_iteration_outcome_reporting(self):
         """Test that correct iteration outcomes are reported"""
         self.setUp()
@@ -274,7 +262,6 @@ class TestThresholdRangeProbingAlgorithm:
         complete_calls = self.mock_observer.on_iteration_complete.call_args_list
         assert complete_calls[0][0][2].value == IterationOutcome.SKIPPED.value
 
-    @pytest.mark.order(8740)
     def test_run_complex_binary_search_scenario(self):
         """Test complex binary search with multiple iterations"""
         self.setUp()
@@ -306,7 +293,6 @@ class TestThresholdRangeProbingAlgorithm:
         assert calls[1][0][2] == 300  # (100 + 500) / 2
         assert calls[2][0][2] == 400  # (301 + 500) / 2
 
-    @pytest.mark.order(8750)
     def test_run_stack_multiple_backtracks(self):
         """Test multiple backtrack operations"""
         self.setUp()
@@ -328,7 +314,6 @@ class TestThresholdRangeProbingAlgorithm:
         assert lower is None
         assert upper is None
 
-    @pytest.mark.order(8760)
     def test_run_backtrack_exhausts_all_ranges(self):
         """Test backtrack that exhausts all ranges in stack"""
         self.setUp()
@@ -356,7 +341,6 @@ class TestThresholdRangeProbingAlgorithm:
         error_msg = self.mock_observer.on_error.call_args[0][0]
         assert "backtrack" in error_msg.lower() or "exhausted all ranges" in error_msg.lower()
 
-    @pytest.mark.order(8770)
     def test_run_stack_exhausted_non_max_iterations(self):
         """Test scenario where stack exhausts before hitting max iterations"""
         self.setUp()
@@ -389,7 +373,6 @@ class TestThresholdRangeProbingAlgorithm:
         # Should be "exhausted" or "backtrack", not "maximum iterations"
         assert "backtrack" in error_msg.lower() or "exhausted" in error_msg.lower()
 
-    @pytest.mark.order(8780)
     def test_run_stack_exhausted_defensive_else_branch(self):
         """Test defensive else branch (162-165) via monkeypatch"""
         self.setUp()
@@ -427,7 +410,6 @@ class TestThresholdRangeProbingAlgorithm:
         # The else branch serves as defensive programming even if rarely hit
         assert lower is not None or upper is not None or (lower is None and upper is None)
 
-    @pytest.mark.order(8790)
     def test_run_max_iterations_exceeded_coverage(self):
         """Test that truly hits max iterations limit (covers line 160)"""
         self.setUp()
@@ -466,7 +448,6 @@ class TestThresholdRangeProbingAlgorithm:
         error_msg = self.mock_observer.on_error.call_args[0][0]
         assert "exceeded" in error_msg.lower() and "maximum iterations" in error_msg.lower()
 
-    @pytest.mark.order(8800)
     def test_run_oscillation_on_noisy_hardware(self):
         """Design issue: Range algorithm oscillates when a specific candidate
         value always fails verification.
@@ -525,7 +506,6 @@ class TestThresholdRangeProbingAlgorithm:
     # that the nudge produces a different midpoint on retry.
     # ========================================================================
 
-    @pytest.mark.order(8810)
     def test_backtrack_scenario1_parent_unreached_child_fail(self):
         """Scenario 1: Parent unreached → right child → child FAIL (single layer)
 
@@ -556,7 +536,6 @@ class TestThresholdRangeProbingAlgorithm:
         hits = tested_values.count(1365)
         assert hits <= 2, f"Bad value 1365 tested {hits} times"
 
-    @pytest.mark.order(8820)
     def test_backtrack_scenario2_parent_reached_child_fail(self):
         """Scenario 2: Parent reached → left child → child FAIL (single layer)
 
@@ -586,7 +565,6 @@ class TestThresholdRangeProbingAlgorithm:
         hits = tested_values.count(638)
         assert hits <= 2, f"Bad value 638 tested {hits} times"
 
-    @pytest.mark.order(8830)
     def test_backtrack_scenario3_multi_layer_gf_unreached(self):
         """Scenario 3: Multi-layer backtrack — grandparent unreached
 
@@ -619,7 +597,6 @@ class TestThresholdRangeProbingAlgorithm:
             hits = tested_values.count(v)
             assert hits <= 3, f"Bad value {v} tested {hits} times"
 
-    @pytest.mark.order(8840)
     def test_backtrack_scenario4_multi_layer_gf_reached(self):
         """Scenario 4: Multi-layer backtrack — grandparent reached"""
         self.setUp()
@@ -644,7 +621,6 @@ class TestThresholdRangeProbingAlgorithm:
             hits = tested_values.count(v)
             assert hits <= 3, f"Bad value {v} tested {hits} times"
 
-    @pytest.mark.order(8850)
     def test_backtrack_converges_despite_bad_region(self):
         """Verify algorithm converges to correct threshold even with a bad region.
 
@@ -677,7 +653,6 @@ class TestThresholdRangeProbingAlgorithm:
             assert lower <= actual_threshold <= upper, \
                 f"Range [{lower}, {upper}] should bracket threshold {actual_threshold}"
 
-    @pytest.mark.order(8860)
     def test_backtrack_nudge_size_proportional(self):
         """Verify _backtrack_nudge returns proportional values."""
         self.setUp()
@@ -691,7 +666,6 @@ class TestThresholdRangeProbingAlgorithm:
         assert algo._backtrack_nudge(500, 600) == 10      # range=100
         assert algo._backtrack_nudge(0, 5) == 1           # Very small → min 1
 
-    @pytest.mark.order(8870)
     def test_precision_check_at_small_threshold_with_bad_spot(self):
         """Precision check must use max(1, ...) guard for small thresholds.
 
@@ -728,7 +702,6 @@ class TestThresholdRangeProbingAlgorithm:
         assert self.mock_executor.check.call_count <= 50, \
             f"Took {self.mock_executor.check.call_count} iterations — should not exceed max_iterations"
 
-    @pytest.mark.order(8880)
     def test_precision_check_at_small_threshold(self):
         """Precision check should terminate for small threshold values.
 
@@ -758,7 +731,6 @@ class TestThresholdRangeProbingAlgorithm:
         assert call_count < 15, \
             f"Algorithm took {call_count} iterations for small range [0,20]"
 
-    @pytest.mark.order(8890)
     def test_backtrack_nudge_bounds_check(self):
         """Defensive: merged_start -= nudge must not go negative after fix.
 
@@ -774,7 +746,6 @@ class TestThresholdRangeProbingAlgorithm:
         assert merged_start_fixed == 0, \
             f"With fix, merged_start should be 0 (clamped), got {merged_start_fixed}"
 
-    @pytest.mark.order(8891)
     def test_precision_int_consistency(self):
         """Defensive: precision check uses int after fix.
 

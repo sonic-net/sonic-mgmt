@@ -30,7 +30,6 @@ class TestThresholdPointProbingAlgorithm:
         self.mock_observer = MagicMock(spec=ProbingObserver)
         self.mock_observer.on_iteration_complete.return_value = (0.1, 0.5)
 
-    @pytest.mark.order(8400)
     def test_initialization_default_parameters(self):
         """Test algorithm initialization with default parameters"""
         self.setUp()
@@ -41,7 +40,6 @@ class TestThresholdPointProbingAlgorithm:
         assert algo.verification_attempts == 1
         assert algo.step_size == 1
 
-    @pytest.mark.order(8410)
     def test_initialization_custom_parameters(self):
         """Test algorithm initialization with custom parameters"""
         self.setUp()
@@ -53,7 +51,6 @@ class TestThresholdPointProbingAlgorithm:
         assert algo.verification_attempts == 3
         assert algo.step_size == 2
 
-    @pytest.mark.order(8420)
     def test_run_immediate_threshold_trigger(self):
         """Test when threshold triggers on first iteration (lower_bound+1)"""
         self.setUp()
@@ -76,7 +73,6 @@ class TestThresholdPointProbingAlgorithm:
             24, 28, value=101, attempts=1, drain_buffer=True, iteration=1, pg=3
         )
 
-    @pytest.mark.order(8430)
     def test_run_step_by_step_until_trigger(self):
         """Test step-by-step increment until threshold triggers"""
         self.setUp()
@@ -113,7 +109,6 @@ class TestThresholdPointProbingAlgorithm:
             assert calls[i][1]['drain_buffer'] is False
             assert calls[i][1]['attempts'] == 1
 
-    @pytest.mark.order(8440)
     def test_run_with_custom_step_size(self):
         """Test using custom step_size for faster probing"""
         self.setUp()
@@ -146,7 +141,6 @@ class TestThresholdPointProbingAlgorithm:
         assert calls[2][1]['value'] == 2
         assert calls[2][1]['drain_buffer'] is False
 
-    @pytest.mark.order(8450)
     def test_run_no_threshold_found_in_range(self):
         """Test when no threshold found in entire range"""
         self.setUp()
@@ -166,7 +160,6 @@ class TestThresholdPointProbingAlgorithm:
         # Verify all values in range were checked (101-105)
         assert self.mock_executor.check.call_count == 5
 
-    @pytest.mark.order(8460)
     def test_run_verification_failure_continues(self):
         """Test that verification failures are handled gracefully"""
         self.setUp()
@@ -186,7 +179,6 @@ class TestThresholdPointProbingAlgorithm:
         assert lower == 103
         assert upper == 103
 
-    @pytest.mark.order(8470)
     def test_run_with_traffic_keys(self):
         """Test that traffic keys are passed through correctly"""
         self.setUp()
@@ -203,7 +195,6 @@ class TestThresholdPointProbingAlgorithm:
         assert self.mock_executor.check.call_args[1]['pg'] == 3
         assert self.mock_executor.check.call_args[1]['queue'] == 5
 
-    @pytest.mark.order(8480)
     def test_run_observer_iteration_tracking(self):
         """Test that observer correctly tracks iterations"""
         self.setUp()
@@ -227,7 +218,6 @@ class TestThresholdPointProbingAlgorithm:
         assert start_calls[1][0] == (2, 102, 102, 110, "+1")
         assert start_calls[2][0] == (3, 103, 103, 110, "+1")
 
-    @pytest.mark.order(8490)
     def test_run_exception_handling(self):
         """Test exception handling during algorithm execution"""
         self.setUp()
@@ -247,7 +237,6 @@ class TestThresholdPointProbingAlgorithm:
         self.mock_observer.on_error.assert_called_once()
         assert "threshold point detection error" in self.mock_observer.on_error.call_args[0][0].lower()
 
-    @pytest.mark.order(8500)
     def test_run_phase_time_accumulation(self):
         """Test that phase time accumulates correctly"""
         self.setUp()
@@ -270,7 +259,6 @@ class TestThresholdPointProbingAlgorithm:
         # Verify final phase time
         assert phase_time == 0.45
 
-    @pytest.mark.order(8510)
     def test_run_first_iteration_uses_verification_attempts(self):
         """Test that first iteration uses configured verification_attempts"""
         self.setUp()
@@ -287,7 +275,6 @@ class TestThresholdPointProbingAlgorithm:
         self.mock_executor.check.assert_called_once()
         assert self.mock_executor.check.call_args[1]['attempts'] == 5
 
-    @pytest.mark.order(8520)
     def test_run_iteration_outcome_reporting(self):
         """Test that correct iteration outcomes are reported"""
         self.setUp()
@@ -308,7 +295,6 @@ class TestThresholdPointProbingAlgorithm:
         assert complete_calls[0][0][2].value == IterationOutcome.UNREACHED.value
         assert complete_calls[1][0][2].value == IterationOutcome.REACHED.value
 
-    @pytest.mark.order(8530)
     def test_run_custom_step_size_in_observer_messages(self):
         """Test that custom step_size is reflected in observer messages"""
         self.setUp()
@@ -331,7 +317,6 @@ class TestThresholdPointProbingAlgorithm:
         assert start_calls[1][0][1] == 105  # 101 + 4
 
 
-@pytest.mark.order(8540)
 class TestThresholdPointProbingFixedRangeConvergence(unittest.TestCase):
     """
     Test Point Probing with fixed range convergence guarantee.
@@ -350,7 +335,6 @@ class TestThresholdPointProbingFixedRangeConvergence(unittest.TestCase):
         # Observer must return (iteration_time, cumulative_time) from on_iteration_complete
         self.mock_observer.on_iteration_complete.return_value = (0.1, 0.1)
 
-    @pytest.mark.order(8540)
     def test_point_probing_with_converged_range_100_cells(self):
         """Test Point Probing with 100-cell converged range (typical from Range Probing)."""
         # Simulate Range Probing output: converged to 100-cell range
@@ -377,7 +361,6 @@ class TestThresholdPointProbingFixedRangeConvergence(unittest.TestCase):
         # 3. Found exact point
         assert point == 20050
 
-    @pytest.mark.order(8550)
     def test_point_probing_with_converged_range_150_cells(self):
         """Test Point Probing with 150-cell converged range."""
         # Threshold at position 75 (middle of 150-cell range)
@@ -401,7 +384,6 @@ class TestThresholdPointProbingFixedRangeConvergence(unittest.TestCase):
         assert self.mock_executor.check.call_count <= 150, \
             "Point Probing bounded by 150-cell input range"
 
-    @pytest.mark.order(8560)
     def test_point_probing_performance_guarantee(self):
         """Test that Point Probing time is bounded by converged range size."""
         # Worst case: threshold at end of range
@@ -425,7 +407,6 @@ class TestThresholdPointProbingFixedRangeConvergence(unittest.TestCase):
             f"Worst case: {range_size} iterations for {range_size}-cell range"
         assert point == 5200  # 5000 + 200
 
-    @pytest.mark.order(8570)
     def test_run_failure_recovery_drains_buffer(self):
         """Bug #2: After verification failure, next iteration must drain buffer.
 
@@ -463,14 +444,12 @@ class TestThresholdPointProbingFixedRangeConvergence(unittest.TestCase):
 
     # ── always_full_cycle tests ────────────────────────────────────
 
-    @pytest.mark.order(8580)
     def test_always_full_cycle_default_false(self):
         """Verify always_full_cycle defaults to False (backward compat)."""
         self.setUp()
         algo = ThresholdPointProbingAlgorithm(self.mock_executor, self.mock_observer)
         assert algo.always_full_cycle is False
 
-    @pytest.mark.order(8590)
     def test_always_full_cycle_sends_absolute_value_every_iteration(self):
         """With always_full_cycle=True, every check receives absolute value and drain_buffer=True."""
         self.setUp()
@@ -501,7 +480,6 @@ class TestThresholdPointProbingFixedRangeConvergence(unittest.TestCase):
         assert calls[2][1]['value'] == 13
         assert calls[2][1]['drain_buffer'] is True
 
-    @pytest.mark.order(8600)
     def test_always_full_cycle_no_incremental_after_success(self):
         """Confirm always_full_cycle never switches to incremental mode after success."""
         self.setUp()
@@ -531,7 +509,6 @@ class TestThresholdPointProbingFixedRangeConvergence(unittest.TestCase):
             assert calls[i][1]['drain_buffer'] is True, \
                 f"Iteration {i+1}: drain_buffer must be True in full-cycle mode"
 
-    @pytest.mark.order(8610)
     def test_always_full_cycle_with_failure_recovery(self):
         """After check failure in full-cycle mode, next iteration still uses absolute value."""
         self.setUp()
@@ -559,7 +536,6 @@ class TestThresholdPointProbingFixedRangeConvergence(unittest.TestCase):
         for c in calls:
             assert c[1]['drain_buffer'] is True
 
-    @pytest.mark.order(8620)
     def test_incremental_mode_still_works_when_full_cycle_disabled(self):
         """Regression: default mode still uses incremental optimization."""
         self.setUp()

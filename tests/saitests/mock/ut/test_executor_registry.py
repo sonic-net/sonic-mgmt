@@ -25,7 +25,6 @@ probe_dir = os.path.join(os.path.dirname(__file__), '../../probe')
 sys.path.insert(0, probe_dir)
 
 
-@pytest.mark.order(900)
 def test_register_decorator_physical():
     """
     UT: Test @register decorator for physical environment.
@@ -60,7 +59,6 @@ def test_register_decorator_physical():
     print("[OK] Physical executor registered correctly")
 
 
-@pytest.mark.order(901)
 def test_register_decorator_mock_variants():
     """
     UT: Test @register decorator for mock with different targets.
@@ -106,7 +104,6 @@ def test_register_decorator_mock_variants():
     print("[OK] All mock variants registered correctly")
 
 
-@pytest.mark.order(902)
 def test_create_invalid_env():
     """
     UT: Test create() with invalid env parameter.
@@ -125,7 +122,6 @@ def test_create_invalid_env():
     print("[OK] Invalid env raises ValueError")
 
 
-@pytest.mark.order(903)
 def test_create_error_unregistered_executor():
     """
     UT: Test create() error handling for unregistered scenario.
@@ -153,7 +149,6 @@ def test_create_error_unregistered_executor():
     print("[OK] Unregistered scenario raises KeyError")
 
 
-@pytest.mark.order(904)
 def test_create_physical_env():
     """
     UT: Test create() with physical environment.
@@ -194,7 +189,6 @@ def test_create_physical_env():
     print("[OK] Line 214 covered: key = (executor_type, 'physical')")
 
 
-@pytest.mark.order(905)
 def test_create_import_error():
     """
     UT: Test create() with invalid module path (ImportError).
@@ -221,7 +215,6 @@ def test_create_import_error():
     print("[OK] ImportError raised with proper message")
 
 
-@pytest.mark.order(906)
 def test_create_with_real_mock_executor():
     """
     UT: Test create() with actual mock executor.
@@ -279,7 +272,6 @@ def test_create_with_real_mock_executor():
     print("[OK] create() works with real executors")
 
 
-@pytest.mark.order(907)
 def test_module_caching():
     """
     UT: Test module loading is cached (loaded only once).
@@ -338,7 +330,6 @@ def test_module_caching():
     print("[OK] Module caching works correctly")
 
 
-@pytest.mark.order(908)
 def test_lazy_import_execution_order():
     """
     UT: Verify lazy import execution order and decorator timing.

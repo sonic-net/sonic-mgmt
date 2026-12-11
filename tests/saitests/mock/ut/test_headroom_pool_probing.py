@@ -131,11 +131,9 @@ from headroom_pool_probing import HeadroomPoolProbing  # noqa: E402
 # Test Classes
 #
 
-@pytest.mark.order(4000)
 class TestHeadroomPoolProbingParameterParsing(unittest.TestCase):
     """Test parameter parsing and validation methods."""
 
-    @pytest.mark.order(4000)
     def test_parse_param_converts_single_values_to_lists(self):
         """Test parse_param converts single PG/DSCP values to lists."""
         instance = TestHeadroomPoolProbingInstance()
@@ -149,7 +147,6 @@ class TestHeadroomPoolProbingParameterParsing(unittest.TestCase):
         assert instance.pgs == [3]
         assert instance.dscps == [4]
 
-    @pytest.mark.order(4010)
     def test_parse_param_keeps_lists_unchanged(self):
         """Test parse_param keeps list values unchanged."""
         instance = TestHeadroomPoolProbingInstance()
@@ -161,7 +158,6 @@ class TestHeadroomPoolProbingParameterParsing(unittest.TestCase):
         assert instance.pgs == [3, 4, 5]
         assert instance.dscps == [3, 4, 5]
 
-    @pytest.mark.order(4020)
     def test_parse_param_validates_pg_count(self):
         """Test parse_param validates PG count vs src ports."""
         instance = TestHeadroomPoolProbingInstance()
@@ -177,11 +173,9 @@ class TestHeadroomPoolProbingParameterParsing(unittest.TestCase):
         assert isinstance(instance.pgs, list)
 
 
-@pytest.mark.order(4030)
 class TestHeadroomPoolProbingConfiguration(unittest.TestCase):
     """Test configuration and threshold methods."""
 
-    @pytest.mark.order(4030)
     def test_get_probe_config(self):
         """Test get_probe_config returns ProbeConfig with correct attributes."""
         instance = TestHeadroomPoolProbingInstance()
@@ -192,7 +186,6 @@ class TestHeadroomPoolProbingConfiguration(unittest.TestCase):
         assert config.thrift_client == instance.dst_client
         assert config.asic_type == instance.asic_type
 
-    @pytest.mark.order(4040)
     def test_get_expected_threshold_with_values(self):
         """Test get_expected_threshold calculates correctly when all values present."""
         instance = TestHeadroomPoolProbingInstance()
@@ -209,7 +202,6 @@ class TestHeadroomPoolProbingConfiguration(unittest.TestCase):
         assert value == expected
         assert "Headroom Pool Size" in description
 
-    @pytest.mark.order(4050)
     def test_get_expected_threshold_missing_values(self):
         """Test get_expected_threshold returns None when values missing."""
         instance = TestHeadroomPoolProbingInstance()
@@ -220,12 +212,10 @@ class TestHeadroomPoolProbingConfiguration(unittest.TestCase):
 
         assert result is None
 
-    @pytest.mark.order(4060)
     def test_probe_target(self):
         """Test PROBE_TARGET class attribute."""
         assert HeadroomPoolProbing.PROBE_TARGET == "headroom_pool"
 
-    @pytest.mark.order(4070)
     def test_precision_configuration(self):
         """Test precision-related class attributes."""
         assert HeadroomPoolProbing.PRECISION_TARGET_RATIO == 0.005
@@ -233,11 +223,9 @@ class TestHeadroomPoolProbingConfiguration(unittest.TestCase):
         assert HeadroomPoolProbing.POINT_PROBING_STEP_SIZE == 2
 
 
-@pytest.mark.order(4080)
 class TestHeadroomPoolProbingSetupTraffic(unittest.TestCase):
     """Test setup_traffic method for N src -> 1 dst pattern."""
 
-    @pytest.mark.order(4080)
     @patch('headroom_pool_probing.StreamManager')
     @patch('headroom_pool_probing.PortInfo')
     @patch('headroom_pool_probing.FlowConfig')
@@ -267,7 +255,6 @@ class TestHeadroomPoolProbingSetupTraffic(unittest.TestCase):
         # Verify generate_packets called
         mock_stream_instance.generate_packets.assert_called_once()
 
-    @pytest.mark.order(4090)
     @patch('headroom_pool_probing.StreamManager')
     @patch('headroom_pool_probing.PortInfo')
     @patch('headroom_pool_probing.FlowConfig')
@@ -302,7 +289,6 @@ class TestHeadroomPoolProbingSetupTraffic(unittest.TestCase):
         # Dst port (36) is created first, then src ports
         assert port_info_instances[0].port_id == 36  # dst
 
-    @pytest.mark.order(4100)
     def test_setup_traffic_no_probing_ports(self):
         """Test setup_traffic handles empty probing_port_ids gracefully."""
         instance = TestHeadroomPoolProbingInstance()
@@ -314,11 +300,9 @@ class TestHeadroomPoolProbingSetupTraffic(unittest.TestCase):
         assert instance.stream_mgr is None
 
 
-@pytest.mark.order(4110)
 class TestHeadroomPoolProbingObserverConfigs(unittest.TestCase):
     """Test _get_observer_configs method."""
 
-    @pytest.mark.order(4110)
     def test_get_observer_configs_pfc_xoff(self):
         """Test _get_observer_configs returns correct configs for pfc_xoff."""
         instance = TestHeadroomPoolProbingInstance()
@@ -338,7 +322,6 @@ class TestHeadroomPoolProbingObserverConfigs(unittest.TestCase):
         assert configs['upper'].strategy == "exponential growth"
         assert configs['upper'].check_column_title == "PfcXoff"
 
-    @pytest.mark.order(4120)
     def test_get_observer_configs_ingress_drop(self):
         """Test _get_observer_configs returns correct configs for ingress_drop."""
         instance = TestHeadroomPoolProbingInstance()
@@ -353,7 +336,6 @@ class TestHeadroomPoolProbingObserverConfigs(unittest.TestCase):
         assert configs['lower'].algorithm_name == "Lower Bound Probing"
         assert configs['lower'].check_column_title == "IngressDrop"
 
-    @pytest.mark.order(4130)
     def test_get_observer_configs_table_mappings(self):
         """Test _get_observer_configs uses correct table mappings."""
         instance = TestHeadroomPoolProbingInstance()
@@ -367,11 +349,9 @@ class TestHeadroomPoolProbingObserverConfigs(unittest.TestCase):
         assert configs['point'].table_column_mapping == instance._POINT_TABLE_MAPPING
 
 
-@pytest.mark.order(4140)
 class TestHeadroomPoolProbingResultBuilding(unittest.TestCase):
     """Test _build_result method."""
 
-    @pytest.mark.order(4140)
     def test_build_result_pool_exhausted(self):
         """Test _build_result when pool is exhausted (last PG headroom <= threshold)."""
         instance = TestHeadroomPoolProbingInstance()
@@ -397,7 +377,6 @@ class TestHeadroomPoolProbingResultBuilding(unittest.TestCase):
         assert result['total_headroom'] == 500
         assert result['pg_min'] == 1000
 
-    @pytest.mark.order(4150)
     def test_build_result_pool_not_exhausted(self):
         """Test _build_result when pool is not exhausted."""
         instance = TestHeadroomPoolProbingInstance()
@@ -421,7 +400,6 @@ class TestHeadroomPoolProbingResultBuilding(unittest.TestCase):
         assert result['total_headroom'] is None
         assert result['partial_headroom'] == 1100
 
-    @pytest.mark.order(4160)
     def test_build_result_empty_pg_results(self):
         """Test _build_result with empty pg_results."""
         instance = TestHeadroomPoolProbingInstance()
@@ -437,11 +415,9 @@ class TestHeadroomPoolProbingResultBuilding(unittest.TestCase):
         assert result['pgs_probed'] == 0
 
 
-@pytest.mark.order(4170)
 class TestHeadroomPoolProbingResultReporting(unittest.TestCase):
     """Test _report_results method."""
 
-    @pytest.mark.order(4170)
     @patch('headroom_pool_probing.ProbingObserver')
     @patch('headroom_pool_probing.ThresholdResult')
     def test_report_results_success(self, mock_result_class, mock_observer_class):
@@ -473,7 +449,6 @@ class TestHeadroomPoolProbingResultReporting(unittest.TestCase):
 
         assert threshold_result == mock_result
 
-    @pytest.mark.order(4180)
     @patch('headroom_pool_probing.ProbingObserver')
     @patch('headroom_pool_probing.ThresholdResult')
     def test_report_results_incomplete(self, mock_result_class, mock_observer_class):
@@ -503,11 +478,9 @@ class TestHeadroomPoolProbingResultReporting(unittest.TestCase):
         assert threshold_result == mock_result
 
 
-@pytest.mark.order(4190)
 class TestHeadroomPoolProbingProbeMethod(unittest.TestCase):
     """Test probe method integration (simplified version)."""
 
-    @pytest.mark.order(4190)
     @patch('headroom_pool_probing.ProbingObserver')
     def test_probe_early_termination_on_exhaustion(self, mock_observer_class):
         """Test probe stops when pool exhaustion detected."""
@@ -592,7 +565,6 @@ class TestHeadroomPoolProbingProbeMethod(unittest.TestCase):
         assert instance._build_result.called
         assert instance._report_results.called
 
-    @pytest.mark.order(4200)
     @patch('headroom_pool_probing.ProbingObserver')
     def test_probe_handles_pfc_failure(self, mock_observer_class):
         """Test probe handles PFC XOFF probing failure gracefully.
@@ -666,7 +638,6 @@ class TestHeadroomPoolProbingProbeMethod(unittest.TestCase):
         pg_results = call_args[0][0]
         assert len(pg_results) == 1  # Only first PG succeeded
 
-    @pytest.mark.order(4210)
     @patch.dict(os.environ, {"pgnumlmt": "1"}, clear=False)
     @patch('headroom_pool_probing.ProbingObserver')
     def test_probe_respects_pg_limit_env_var(self, mock_observer_class):
@@ -727,7 +698,6 @@ class TestHeadroomPoolProbingProbeMethod(unittest.TestCase):
         # Check that we have exactly 1 PG result
         assert len(pg_results) <= 1
 
-    @pytest.mark.order(4220)
     @patch('headroom_pool_probing.ProbingObserver')
     def test_probe_uses_pg_drop_counter_flag(self, mock_observer_class):
         """Test probe passes counter_mode to ingress drop executors."""
@@ -796,11 +766,9 @@ class TestHeadroomPoolProbingProbeMethod(unittest.TestCase):
             assert call_item['kwargs']['counter_mode'] == 'pg_drop'
 
 
-@pytest.mark.order(4230)
 class TestHeadroomPoolProbingPersistBuffer(unittest.TestCase):
     """Test buffer persistence logic in probe method."""
 
-    @pytest.mark.order(4230)
     @patch('headroom_pool_probing.ProbingObserver')
     def test_persist_buffer_with_port_counter_margin(self, mock_observer_class):
         """Test buffer persistence uses margin when using port counter."""
@@ -875,7 +843,6 @@ class TestHeadroomPoolProbingPersistBuffer(unittest.TestCase):
         call_args = instance.buffer_ctrl.persist_buffer_occupancy.call_args
         assert call_args[1]['count'] == 1100 - 2  # 1098 (margin = POINT_PROBING_STEP_SIZE)
 
-    @pytest.mark.order(4240)
     @patch('headroom_pool_probing.ProbingObserver')
     def test_persist_buffer_with_pg_counter_no_margin(self, mock_observer_class):
         """Test buffer persistence uses no margin when using PG drop counter."""
@@ -943,7 +910,6 @@ class TestHeadroomPoolProbingPersistBuffer(unittest.TestCase):
         call_args = instance.buffer_ctrl.persist_buffer_occupancy.call_args
         assert call_args[1]['count'] == 1100  # No margin
 
-    @pytest.mark.order(4241)
     @patch('headroom_pool_probing.ProbingObserver')
     def test_persist_buffer_with_port_buffer_drop_no_margin(self, mock_observer_class):
         """Test buffer persistence uses no margin when using port_buffer_drop counter mode."""
@@ -1008,7 +974,6 @@ class TestHeadroomPoolProbingPersistBuffer(unittest.TestCase):
         call_args = instance.buffer_ctrl.persist_buffer_occupancy.call_args
         assert call_args[1]['count'] == 1100  # No margin
 
-    @pytest.mark.order(4245)
     @patch('headroom_pool_probing.ProbingObserver')
     def test_probe_pool_size_conversion_multi_cell(self, mock_observer_class):
         """Test probe converts pool_size from cells to packets when cells_per_packet > 1."""
@@ -1057,7 +1022,6 @@ class TestHeadroomPoolProbingPersistBuffer(unittest.TestCase):
         init_value = pfc_upper_call[0][2]  # 3rd positional arg
         assert init_value == 2500, f"Expected pool_size=2500 (10000//4), got {init_value}"
 
-    @pytest.mark.order(4650)
     @patch('headroom_pool_probing.ProbingObserver')
     def test_probe_forwards_pool_size_kwarg_to_upper_bound(self, mock_observer_class):
         """Test probe passes pool_size as keyword arg to both PFC and IngressDrop upper bounds.
@@ -1135,7 +1099,6 @@ if __name__ == "__main__":
 # draining the buffer, leaving it in a held state.
 # =============================================================================
 
-@pytest.mark.order(4250)
 class TestBufferCleanupOnPgFailure:
     """Test buffer cleanup when PG probing fails at different phases."""
 
@@ -1221,7 +1184,6 @@ class TestBufferCleanupOnPgFailure:
 
             HeadroomPoolProbing.probe(instance)
 
-    @pytest.mark.order(4250)
     def test_buffer_drain_on_pfc_upper_bound_failure(self):
         """PG #1 PFC upper bound fails → drain_buffer should be called before continue."""
         instance = self._create_instance_with_2pgs()
@@ -1234,7 +1196,6 @@ class TestBufferCleanupOnPgFailure:
         assert len(drain_calls) > 0, \
             "drain_buffer([36]) should be called when PG fails to clean buffer state"
 
-    @pytest.mark.order(4251)
     def test_buffer_drain_on_pfc_lower_bound_failure(self):
         """PG #1 PFC lower bound fails → drain_buffer should be called before continue."""
         instance = self._create_instance_with_2pgs()
@@ -1247,7 +1208,6 @@ class TestBufferCleanupOnPgFailure:
         assert len(drain_calls) > 0, \
             "drain_buffer([36]) should be called when PFC lower bound fails"
 
-    @pytest.mark.order(4252)
     def test_buffer_drain_on_pfc_range_failure(self):
         """PG #1 PFC range fails → drain_buffer should be called before continue."""
         instance = self._create_instance_with_2pgs()
@@ -1260,7 +1220,6 @@ class TestBufferCleanupOnPgFailure:
         assert len(drain_calls) > 0, \
             "drain_buffer([36]) should be called when PFC range fails"
 
-    @pytest.mark.order(4253)
     def test_buffer_drain_on_drop_upper_bound_failure(self):
         """PG #1 Ingress Drop upper bound fails → drain_buffer should be called."""
         instance = self._create_instance_with_2pgs()
@@ -1273,7 +1232,6 @@ class TestBufferCleanupOnPgFailure:
         assert len(drain_calls) > 0, \
             "drain_buffer([36]) should be called when Drop upper bound fails"
 
-    @pytest.mark.order(4254)
     def test_buffer_drain_on_drop_lower_bound_failure(self):
         """PG #1 Ingress Drop lower bound fails → drain_buffer should be called."""
         instance = self._create_instance_with_2pgs()
@@ -1286,7 +1244,6 @@ class TestBufferCleanupOnPgFailure:
         assert len(drain_calls) > 0, \
             "drain_buffer([36]) should be called when Drop lower bound fails"
 
-    @pytest.mark.order(4255)
     def test_buffer_drain_on_drop_range_failure(self):
         """PG #1 Ingress Drop range fails → drain_buffer should be called."""
         instance = self._create_instance_with_2pgs()
@@ -1299,7 +1256,6 @@ class TestBufferCleanupOnPgFailure:
         assert len(drain_calls) > 0, \
             "drain_buffer([36]) should be called when Drop range fails"
 
-    @pytest.mark.order(4256)
     def test_buffer_drain_with_different_dst_ports(self):
         """Multi-PG with different dst_ports — each failure must drain its own port."""
         instance = self._create_instance_with_2pgs()
@@ -1317,11 +1273,9 @@ class TestBufferCleanupOnPgFailure:
             "drain_buffer([36]) should be called for Iter #1's dst_port on failure"
 
 
-@pytest.mark.order(4660)
 class TestHeadroomPoolProbingIterDisplay(unittest.TestCase):
     """Verify probe() console output uses 'Iter #' prefix (not 'PG #')."""
 
-    @pytest.mark.order(4660)
     @patch('headroom_pool_probing.ProbingObserver')
     def test_console_output_uses_iter_prefix(self, mock_observer_class):
         """Console messages must use 'Iter #N' instead of 'PG #N'."""

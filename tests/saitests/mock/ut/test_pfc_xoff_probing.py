@@ -5,7 +5,6 @@ Tests PfcXoffProbing by directly instantiating the class and setting attributes 
 Does NOT use patch.object(__init__, ...) which is forbidden by Python's unittest.mock.
 """
 
-import pytest
 import sys
 import os
 from unittest.mock import Mock, MagicMock, patch
@@ -81,7 +80,6 @@ class TestPfcXoffProbingInstance(PfcXoffProbing):
 class TestPfcXoffProbingParameterParsing:
     """Test parameter parsing functionality."""
 
-    @pytest.mark.order(1000)
     def test_parse_param_sets_cnt_pg_idx(self):
         """Test that parse_param() correctly sets cnt_pg_idx = pg + 2."""
         print("\n=== Test: parse_param sets cnt_pg_idx ===")
@@ -93,7 +91,6 @@ class TestPfcXoffProbingParameterParsing:
         assert pfc.cnt_pg_idx == 5, f"Expected cnt_pg_idx=5 (pg+2), got {pfc.cnt_pg_idx}"
         print(f"[OK] cnt_pg_idx correctly set to {pfc.cnt_pg_idx}")
 
-    @pytest.mark.order(1010)
     def test_parse_param_different_pg_values(self):
         """Test parse_param with different PG values."""
         print("\n=== Test: parse_param with different PG values ===")
@@ -118,7 +115,6 @@ class TestPfcXoffProbingParameterParsing:
 class TestPfcXoffProbingConfiguration:
     """Test configuration retrieval methods."""
 
-    @pytest.mark.order(1020)
     def test_get_probe_config(self):
         """Test that get_probe_config() returns a ProbeConfig object."""
         print("\n=== Test: get_probe_config returns ProbeConfig ===")
@@ -134,7 +130,6 @@ class TestPfcXoffProbingConfiguration:
         assert config.asic_type == 'broadcom'
         print("[OK] ProbeConfig correctly created")
 
-    @pytest.mark.order(1030)
     def test_get_expected_threshold_with_value(self):
         """Test get_expected_threshold() returns tuple when value exists."""
         print("\n=== Test: get_expected_threshold with value ===")
@@ -148,7 +143,6 @@ class TestPfcXoffProbingConfiguration:
             f"Expected (1500, 'PFC XOFF threshold'), got {result}"
         print(f"[OK] Threshold tuple correctly returned: {result}")
 
-    @pytest.mark.order(1035)
     def test_get_expected_threshold_with_egr_mem(self):
         """Test get_expected_threshold() includes configured egress memory."""
         pfc = TestPfcXoffProbingInstance()
@@ -160,7 +154,6 @@ class TestPfcXoffProbingConfiguration:
 
         assert result == (pfc.pkts_num_trig_pfc + pfc.pkts_num_egr_mem, "PFC XOFF threshold")
 
-    @pytest.mark.order(1040)
     def test_get_expected_threshold_without_value(self):
         """Test get_expected_threshold() returns None when no value is set."""
         print("\n=== Test: get_expected_threshold without value ===")
@@ -181,7 +174,6 @@ class TestPfcXoffProbingConfiguration:
 class TestPfcXoffProbingSetUp:
     """Test setUp() method."""
 
-    @pytest.mark.order(1050)
     def test_setUp_point_probing_limit_enabled(self):
         """Test setUp with POINT_PROBING_LIMIT=50 enables point probing."""
         print("\n=== Test: setUp enables point probing ===")
@@ -205,7 +197,6 @@ class TestPfcXoffProbingSetUp:
         finally:
             os.environ.pop('POINT_PROBING_LIMIT', None)
 
-    @pytest.mark.order(1060)
     def test_setUp_point_probing_limit_disabled(self):
         """Test setUp without environment variable keeps point probing disabled."""
         print("\n=== Test: setUp keeps point probing disabled ===")
@@ -230,7 +221,6 @@ class TestPfcXoffProbingSetUp:
 class TestPfcXoffProbingSetupTraffic:
     """Test traffic setup methods."""
 
-    @pytest.mark.order(1070)
     def test_setup_traffic_basic_flow(self):
         """Test that setup_traffic() creates basic traffic flow."""
         print("\n=== Test: setup_traffic creates basic flow ===")
@@ -249,7 +239,6 @@ class TestPfcXoffProbingSetupTraffic:
         assert pfc.stream_mgr is not None, "Stream manager should exist"
         print("[OK] Traffic setup completed")
 
-    @pytest.mark.order(1080)
     def test_setup_traffic_no_probing_ports(self):
         """Test setup_traffic error handling with empty probing_port_ids."""
         print("\n=== Test: setup_traffic handles empty probing ports ===")
@@ -272,7 +261,6 @@ class TestPfcXoffProbingSetupTraffic:
 class TestPfcXoffProbingAlgorithmCreation:
     """Test algorithm creation logic."""
 
-    @pytest.mark.order(9090)
     def test_create_algorithms_returns_dict(self):
         """Test that _create_algorithms() returns algorithm dictionary."""
         print("\n=== Test: _create_algorithms returns dict ===")
@@ -301,7 +289,6 @@ class TestPfcXoffProbingAlgorithmCreation:
             assert hasattr(pfc, '_create_algorithms'), "Method should exist"
             print("[OK] _create_algorithms method exists and is callable")
 
-    @pytest.mark.order(9100)
     def test_create_algorithms_with_point_probing(self):
         """Test algorithm creation with point probing enabled."""
         print("\n=== Test: _create_algorithms with point probing ===")
@@ -340,7 +327,6 @@ class TestPfcXoffProbingAlgorithmCreation:
 class TestPfcXoffProbingAlgorithmExecution:
     """Test algorithm execution flow."""
 
-    @pytest.mark.order(1110)
     def test_probe_method_exists(self):
         """Test that probe() method exists and is callable."""
         print("\n=== Test: probe method exists ===")
@@ -353,7 +339,6 @@ class TestPfcXoffProbingAlgorithmExecution:
             "probe should be callable"
         print("[OK] probe method exists")
 
-    @pytest.mark.order(1120)
     def test_get_pool_size(self):
         """Test get_pool_size() calculation."""
         print("\n=== Test: get_pool_size ===")
@@ -367,7 +352,6 @@ class TestPfcXoffProbingAlgorithmExecution:
         assert result == 50, f"Expected 50 (10000/200), got {result}"
         print(f"[OK] Pool size correctly calculated: {result}")
 
-    @pytest.mark.order(1130)
     def test_run_algorithms_successful_flow(self):
         """Test successful algorithm execution flow."""
         print("\n=== Test: _run_algorithms successful flow ===")
@@ -408,7 +392,6 @@ class TestPfcXoffProbingAlgorithmExecution:
         finally:
             probing_observer.ProbingObserver.console = original_console
 
-    @pytest.mark.order(1140)
     def test_run_algorithms_upper_bound_failure(self):
         """Test handling when upper bound detection fails."""
         print("\n=== Test: _run_algorithms upper bound failure ===")
@@ -439,7 +422,6 @@ class TestPfcXoffProbingAlgorithmExecution:
         finally:
             probing_observer.ProbingObserver.console = original_console
 
-    @pytest.mark.order(1150)
     def test_run_algorithms_with_point_probing(self):
         """Test point probing execution when enabled and range is small."""
         print("\n=== Test: _run_algorithms with point probing ===")
@@ -482,7 +464,6 @@ class TestPfcXoffProbingAlgorithmExecution:
         finally:
             probing_observer.ProbingObserver.console = original_console
 
-    @pytest.mark.order(1160)
     def test_run_algorithms_lower_bound_failure(self):
         """Test handling when lower bound detection fails."""
         print("\n=== Test: _run_algorithms lower bound failure ===")
@@ -516,7 +497,6 @@ class TestPfcXoffProbingAlgorithmExecution:
         finally:
             probing_observer.ProbingObserver.console = original_console
 
-    @pytest.mark.order(1170)
     def test_run_algorithms_range_failure_fallback(self):
         """Test fallback to bounds when range refinement fails."""
         print("\n=== Test: _run_algorithms range failure fallback ===")
@@ -553,7 +533,6 @@ class TestPfcXoffProbingAlgorithmExecution:
         finally:
             probing_observer.ProbingObserver.console = original_console
 
-    @pytest.mark.order(1180)
     def test_run_algorithms_point_probing_failure(self):
         """Test when point probing returns None."""
         print("\n=== Test: point probing failure ===")
@@ -596,7 +575,6 @@ class TestPfcXoffProbingAlgorithmExecution:
         finally:
             probing_observer.ProbingObserver.console = original_console
 
-    @pytest.mark.order(1190)
     def test_run_algorithms_point_probing_skipped_large_range(self):
         """Test point probing skipped when range exceeds limit."""
         print("\n=== Test: point probing skipped for large range ===")
@@ -638,7 +616,6 @@ class TestPfcXoffProbingAlgorithmExecution:
         finally:
             probing_observer.ProbingObserver.console = original_console
 
-    @pytest.mark.order(1195)
     def test_run_algorithms_forwards_pool_size_with_traffic_keys(self):
         """Test that _run_algorithms passes pool_size kwarg to upper bound along with traffic_keys."""
         print("\n=== Test: pool_size forwarded to upper bound ===")
@@ -693,7 +670,6 @@ class TestPfcXoffProbingAlgorithmExecution:
 class TestPfcXoffProbingProbeMethod:
     """Test the main probe() method."""
 
-    @pytest.mark.order(1200)
     def test_probe_config_attribute(self):
         """Test probe_config can be set."""
         print("\n=== Test: probe_config attribute ===")
@@ -705,7 +681,6 @@ class TestPfcXoffProbingProbeMethod:
         assert pfc.probe_config is config, "ProbeConfig should be settable"
         print("[OK] probe_config attribute works")
 
-    @pytest.mark.order(1210)
     def test_probe_complete_workflow(self):
         """Test complete probe() workflow with mocked algorithms."""
         print("\n=== Test: probe() complete workflow ===")
@@ -755,7 +730,6 @@ class TestPfcXoffProbingProbeMethod:
             probing_observer.ProbingObserver.report_probing_result = original_report
             pfc_xoff_probing.ThresholdResult.from_bounds = original_from_bounds
 
-    @pytest.mark.order(1220)
     def test_probe_with_algorithm_failure(self):
         """Test probe() handles algorithm failures gracefully."""
         print("\n=== Test: probe() with algorithm failure ===")
@@ -796,7 +770,6 @@ class TestPfcXoffProbingProbeMethod:
             probing_observer.ProbingObserver.report_probing_result = original_report
             probing_result.ThresholdResult.from_bounds = original_from_bounds
 
-    @pytest.mark.order(1230)
     def test_probe_logs_configuration(self):
         """Test that probe() logs configuration details."""
         print("\n=== Test: probe() logs configuration ===")
