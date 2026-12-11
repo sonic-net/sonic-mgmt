@@ -11,7 +11,14 @@ from tests.common.helpers.assertions import pytest_assert
 from tests.common.portstat_utilities import parse_portstat
 from tests.common.helpers.dut_utils import is_mellanox_fanout, get_dut_ports_with_checksum_modifying_fanouts
 from tests.common.utilities import parse_rif_counters, wait_until
-from tests.ip.ip_util import parse_interfaces, sum_ifaces_counts, random_mac
+from tests.ip.ip_util import (
+    are_counters_numeric,
+    parse_interfaces,
+    parse_optional_int_counter,
+    random_mac,
+    require_int_counter,
+    sum_ifaces_counts,
+)
 
 
 pytestmark = [
@@ -36,16 +43,20 @@ class TestIPPacket(object):
     VPP_KVM_CHUNK_SIZE = 200
     VPP_KVM_CHUNK_DELAY = 0.02   # seconds between chunks
 
+    # Bounded timeout for waiting until post-wait portstat/RIF counters are
+    # populated (non-'N/A') before evaluating assertions.
+    COUNTER_READY_TIMEOUT = 10
+
     @staticmethod
     def check_rx_ok(duthost, ingress_iface, pkt_num_min):
         """Check if the ingress port has received enough packets."""
         portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        rx_ok_raw = portstat_out[ingress_iface]["rx_ok"].replace(",", "")
         # Counters read as 'N/A' until the poller has populated COUNTERS_DB;
         # treat that as "not ready yet" so the wait_until caller keeps polling.
-        if rx_ok_raw == "N/A":
+        rx_ok = parse_optional_int_counter(
+            portstat_out[ingress_iface]["rx_ok"], iface=ingress_iface, column="rx_ok")
+        if rx_ok is None:
             return False
-        rx_ok = int(rx_ok_raw)
         return rx_ok >= pkt_num_min
 
     @staticmethod
@@ -54,13 +65,85 @@ class TestIPPacket(object):
         On some ASICs the drop counter updates a few seconds after rx_ok, so reading
         it immediately yields a flaky 0. Poll until it settles."""
         portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        rx_drp = int(portstat_out[ingress_iface]["rx_drp"].replace(",", ""))
+        rx_drp = parse_optional_int_counter(
+            portstat_out[ingress_iface]["rx_drp"], iface=ingress_iface, column="rx_drp")
+        if rx_drp is None:
+            return False
         rx_err = 0
         if rif_support:
             rif_counter_out = parse_rif_counters(
                 duthost.command("show interfaces counters rif")["stdout_lines"])
-            rx_err = int(rif_counter_out[rif_rx_ifaces]["rx_err"].replace(",", ""))
+            rx_err = parse_optional_int_counter(
+                rif_counter_out[rif_rx_ifaces]["rx_err"], iface=rif_rx_ifaces, column="rx_err")
+            if rx_err is None:
+                return False
         return max(rx_drp, rx_err) >= pkt_num_min
+
+    @staticmethod
+    def read_counters_when_ready(duthost, portstat_checks, rif_support=False, rif_checks=()):
+        """Read portstat (and optional RIF) counters, polling briefly if any
+        required cell is transiently 'N/A'.
+
+        Returns the latest (portstat_out, rif_counter_out) snapshot. If any
+        required counter stays 'N/A' past COUNTER_READY_TIMEOUT, the caller's
+        strict require_int_counter / sum_ifaces_counts read raises ValueError
+        naming the exact counter and interface.
+        """
+        snapshot = {"portstat": None, "rif": None}
+
+        def _poll():
+            portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
+            snapshot["portstat"] = portstat_out
+            rif_counter_out = None
+            if rif_support:
+                rif_counter_out = parse_rif_counters(
+                    duthost.command("show interfaces counters rif")["stdout_lines"])
+                snapshot["rif"] = rif_counter_out
+            if not are_counters_numeric(portstat_out, portstat_checks):
+                return False
+            if rif_support and rif_checks and not are_counters_numeric(rif_counter_out, rif_checks):
+                return False
+            return True
+
+        if not wait_until(TestIPPacket.COUNTER_READY_TIMEOUT, 1, 0, _poll):
+            logger.warning("Counters remained 'N/A' after %ss timeout", TestIPPacket.COUNTER_READY_TIMEOUT)
+        return snapshot["portstat"], snapshot["rif"]
+
+    @staticmethod
+    def _read_forwarding_counters(duthost, rx_iface, out_ifaces, rif_support, rif_rx_ifaces, out_rif_ifaces,
+                                  use_rif_tx_ok=False):
+        """Poll until required rx/tx portstat and RIF counters are numeric,
+        then parse them strictly."""
+        portstat_checks = [(rx_iface, "rx_ok"), (rx_iface, "rx_drp")]
+        for iface in out_ifaces:
+            if not (use_rif_tx_ok and rif_support):
+                portstat_checks.append((iface, "tx_ok"))
+            portstat_checks.append((iface, "tx_drp"))
+        rif_checks = []
+        if rif_support:
+            if rif_rx_ifaces is not None:
+                rif_checks.append((rif_rx_ifaces, "rx_err"))
+            for iface in out_rif_ifaces:
+                if use_rif_tx_ok:
+                    rif_checks.append((iface, "tx_ok"))
+                rif_checks.append((iface, "tx_err"))
+
+        portstat_out, rif_counter_out = TestIPPacket.read_counters_when_ready(
+            duthost, portstat_checks, rif_support=rif_support, rif_checks=rif_checks)
+
+        rx_ok = require_int_counter(portstat_out[rx_iface]["rx_ok"], iface=rx_iface, column="rx_ok")
+        rx_drp = require_int_counter(portstat_out[rx_iface]["rx_drp"], iface=rx_iface, column="rx_drp")
+        rx_err = (
+            require_int_counter(rif_counter_out[rif_rx_ifaces]["rx_err"], iface=rif_rx_ifaces, column="rx_err")
+            if rif_support and rif_rx_ifaces is not None else 0
+        )
+        tx_ok = (
+            sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_ok")
+            if (use_rif_tx_ok and rif_support) else sum_ifaces_counts(portstat_out, out_ifaces, "tx_ok")
+        )
+        tx_drp = sum_ifaces_counts(portstat_out, out_ifaces, "tx_drp")
+        tx_err = sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_err") if rif_support else 0
+        return rx_ok, rx_drp, rx_err, tx_ok, tx_drp, tx_err
 
     @staticmethod
     def send_packets(duthost, ptfadapter, ptf_port_idx, pkt, count):
@@ -264,19 +347,10 @@ class TestIPPacket(object):
             logger.warning("Port counter polling timed out for %s", peer_ip_ifaces_pair[0][1][0])
         match_cnt = testutils.count_matched_packets_all_ports(ptfadapter, exp_pkt, ports=list(out_ptf_indices))
 
-        portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        if rif_support:
-            rif_counter_out = parse_rif_counters(
-                duthost.command("show interfaces counters rif")["stdout_lines"])
-
         # In different platforms, IP packets with specific checksum will be dropped in different layer
         # We use both layer 2 counter and layer 3 counter to check where packet are dropped
-        rx_ok = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_ok"].replace(",", ""))
-        rx_drp = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_drp"].replace(",", ""))
-        rx_err = int(rif_counter_out[rif_rx_ifaces]["rx_err"].replace(",", "")) if rif_support else 0
-        tx_ok = sum_ifaces_counts(portstat_out, out_ifaces, "tx_ok")
-        tx_drp = sum_ifaces_counts(portstat_out, out_ifaces, "tx_drp")
-        tx_err = sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_err") if rif_support else 0
+        rx_ok, rx_drp, rx_err, tx_ok, tx_drp, tx_err = self._read_forwarding_counters(
+            duthost, peer_ip_ifaces_pair[0][1][0], out_ifaces, rif_support, rif_rx_ifaces, out_rif_ifaces)
 
         if asic_type == "vs":
             logger.info("Skipping packet count check on VS platform")
@@ -339,19 +413,10 @@ class TestIPPacket(object):
             logger.warning("Port counter polling timed out for %s", peer_ip_ifaces_pair[0][1][0])
         match_cnt = testutils.count_matched_packets_all_ports(ptfadapter, exp_pkt, ports=list(out_ptf_indices))
 
-        portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        if rif_support:
-            rif_counter_out = parse_rif_counters(
-                duthost.command("show interfaces counters rif")["stdout_lines"])
-
         # In different platforms, IP packets with specific checksum will be dropped in different layer
         # We use both layer 2 counter and layer 3 counter to check where packet are dropped
-        rx_ok = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_ok"].replace(",", ""))
-        rx_drp = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_drp"].replace(",", ""))
-        rx_err = int(rif_counter_out[rif_rx_ifaces]["rx_err"].replace(",", "")) if rif_support else 0
-        tx_ok = sum_ifaces_counts(portstat_out, out_ifaces, "tx_ok")
-        tx_drp = sum_ifaces_counts(portstat_out, out_ifaces, "tx_drp")
-        tx_err = sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_err") if rif_support else 0
+        rx_ok, rx_drp, rx_err, tx_ok, tx_drp, tx_err = self._read_forwarding_counters(
+            duthost, peer_ip_ifaces_pair[0][1][0], out_ifaces, rif_support, rif_rx_ifaces, out_rif_ifaces)
 
         if asic_type == "vs":
             logger.info("Skipping packet count check on VS platform")
@@ -435,19 +500,10 @@ class TestIPPacket(object):
         time.sleep(5)
         match_cnt = testutils.count_matched_packets_all_ports(ptfadapter, exp_pkt, ports=list(out_ptf_indices))
 
-        portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        if rif_support:
-            rif_counter_out = parse_rif_counters(
-                duthost.command("show interfaces counters rif")["stdout_lines"])
-
         # In different platforms, IP packets with specific checksum will be dropped in different layer
         # We use both layer 2 counter and layer 3 counter to check where packet are dropped
-        rx_ok = int(portstat_out[rx_port]["rx_ok"].replace(",", ""))
-        rx_drp = int(portstat_out[rx_port]["rx_drp"].replace(",", ""))
-        rx_err = int(rif_counter_out[rif_rx_ifaces]["rx_err"].replace(",", "")) if rif_support else 0
-        tx_ok = sum_ifaces_counts(portstat_out, out_ifaces, "tx_ok")
-        tx_drp = sum_ifaces_counts(portstat_out, out_ifaces, "tx_drp")
-        tx_err = sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_err") if rif_support else 0
+        rx_ok, rx_drp, rx_err, tx_ok, tx_drp, tx_err = self._read_forwarding_counters(
+            duthost, rx_port, out_ifaces, rif_support, rif_rx_ifaces, out_rif_ifaces)
 
         # For t2 max topology, increase the tolerance value from 0.1 to 0.4
         # Set the tolerance value to 0.4 if the topology is T2 max, PKT_NUM_ZERO would be set to 400
@@ -520,19 +576,10 @@ class TestIPPacket(object):
             logger.warning("Port counter polling timed out for %s", peer_ip_ifaces_pair[0][1][0])
         match_cnt = testutils.count_matched_packets_all_ports(ptfadapter, exp_pkt, ports=list(out_ptf_indices))
 
-        portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        if rif_support:
-            rif_counter_out = parse_rif_counters(
-                duthost.command("show interfaces counters rif")["stdout_lines"])
-
         # In different platforms, IP packets with specific checksum will be dropped in different layer
         # We use both layer 2 counter and layer 3 counter to check where packet are dropped
-        rx_ok = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_ok"].replace(",", ""))
-        rx_drp = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_drp"].replace(",", ""))
-        rx_err = int(rif_counter_out[rif_rx_ifaces]["rx_err"].replace(",", "")) if rif_support else 0
-        tx_ok = sum_ifaces_counts(portstat_out, out_ifaces, "tx_ok")
-        tx_drp = sum_ifaces_counts(portstat_out, out_ifaces, "tx_drp")
-        tx_err = sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_err") if rif_support else 0
+        rx_ok, rx_drp, rx_err, tx_ok, tx_drp, tx_err = self._read_forwarding_counters(
+            duthost, peer_ip_ifaces_pair[0][1][0], out_ifaces, rif_support, rif_rx_ifaces, out_rif_ifaces)
 
         if asic_type == "vs":
             logger.info("Skipping packet count check on VS platform")
@@ -595,19 +642,10 @@ class TestIPPacket(object):
             logger.warning("Port counter polling timed out for %s", peer_ip_ifaces_pair[0][1][0])
         match_cnt = testutils.count_matched_packets_all_ports(ptfadapter, exp_pkt, ports=list(out_ptf_indices))
 
-        portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        if rif_support:
-            rif_counter_out = parse_rif_counters(
-                duthost.command("show interfaces counters rif")["stdout_lines"])
-
         # In different platforms, IP packets with specific checksum will be dropped in different layer
         # We use both layer 2 counter and layer 3 counter to check where packet are dropped
-        rx_ok = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_ok"].replace(",", ""))
-        rx_drp = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_drp"].replace(",", ""))
-        rx_err = int(rif_counter_out[rif_rx_ifaces]["rx_err"].replace(",", "")) if rif_support else 0
-        tx_ok = sum_ifaces_counts(portstat_out, out_ifaces, "tx_ok")
-        tx_drp = sum_ifaces_counts(portstat_out, out_ifaces, "tx_drp")
-        tx_err = sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_err") if rif_support else 0
+        rx_ok, rx_drp, rx_err, tx_ok, tx_drp, tx_err = self._read_forwarding_counters(
+            duthost, peer_ip_ifaces_pair[0][1][0], out_ifaces, rif_support, rif_rx_ifaces, out_rif_ifaces)
 
         if asic_type == "vs":
             logger.info("Skipping packet count check on VS platform")
@@ -662,19 +700,10 @@ class TestIPPacket(object):
             logger.warning("Port counter polling timed out for %s", peer_ip_ifaces_pair[0][1][0])
         match_cnt = testutils.count_matched_packets_all_ports(ptfadapter, exp_pkt, ports=list(out_ptf_indices))
 
-        portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        if rif_support:
-            rif_counter_out = parse_rif_counters(
-                duthost.command("show interfaces counters rif")["stdout_lines"])
-
         # In different platforms, IP packets with specific checksum will be dropped in different layer
         # We use both layer 2 counter and layer 3 counter to check where packet are dropped
-        rx_ok = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_ok"].replace(",", ""))
-        rx_drp = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_drp"].replace(",", ""))
-        rx_err = int(rif_counter_out[rif_rx_ifaces]["rx_err"].replace(",", "")) if rif_support else 0
-        tx_ok = sum_ifaces_counts(portstat_out, out_ifaces, "tx_ok")
-        tx_drp = sum_ifaces_counts(portstat_out, out_ifaces, "tx_drp")
-        tx_err = sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_err") if rif_support else 0
+        rx_ok, rx_drp, rx_err, tx_ok, tx_drp, tx_err = self._read_forwarding_counters(
+            duthost, peer_ip_ifaces_pair[0][1][0], out_ifaces, rif_support, rif_rx_ifaces, out_rif_ifaces)
 
         if asic_type == "vs":
             logger.info("Skipping packet count check on VS platform")
@@ -730,21 +759,12 @@ class TestIPPacket(object):
                               rif_support, rif_rx_ifaces, self.PKT_NUM_MIN):
                 logger.warning("Drop counter polling timed out for %s", peer_ip_ifaces_pair[0][1][0])
 
-        portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        if rif_support:
-            rif_counter_out = parse_rif_counters(
-                duthost.command("show interfaces counters rif")["stdout_lines"])
-
         # In different platforms, IP packets with specific checksum will be dropped in different layer
         # We use both layer 2 counter and layer 3 counter to check where packet are dropped
-        rx_ok = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_ok"].replace(",", ""))
-        rx_drp = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_drp"].replace(",", ""))
-        rx_err = int(rif_counter_out[rif_rx_ifaces]["rx_err"].replace(",", "")) if rif_support else 0
         # RIF TX_OK reflects routed forwarding; member-port TX_OK can include background traffic.
-        tx_ok = sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_ok") if rif_support else \
-            sum_ifaces_counts(portstat_out, out_ifaces, "tx_ok")
-        tx_drp = sum_ifaces_counts(portstat_out, out_ifaces, "tx_drp")
-        tx_err = sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_err") if rif_support else 0
+        rx_ok, rx_drp, rx_err, tx_ok, tx_drp, tx_err = self._read_forwarding_counters(
+            duthost, peer_ip_ifaces_pair[0][1][0], out_ifaces, rif_support, rif_rx_ifaces,
+            out_rif_ifaces, use_rif_tx_ok=True)
 
         if asic_type in ["vs", "nokia-vs", "micas-vs"]:
             logger.info("Skipping packet count check on {} platform".format(asic_type))
@@ -793,18 +813,11 @@ class TestIPPacket(object):
         # Use a short fixed sleep instead of wait_until to avoid a 30s timeout regression.
         time.sleep(5)
 
-        portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        if rif_support:
-            rif_counter_out = parse_rif_counters(duthost.command("show interfaces counters rif")["stdout_lines"])
-
         # rx_ok counter to increase to show packets are being received correctly at layer 2
         # rx_drp counter to increase to show packets are being dropped
         # tx_ok, tx_drop, tx_err counter to zero to show no packets are being forwarded
-        rx_ok = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_ok"].replace(",", ""))
-        rx_drp = int(portstat_out[peer_ip_ifaces_pair[0][1][0]]["rx_drp"].replace(",", ""))
-        tx_ok = sum_ifaces_counts(portstat_out, out_ifaces, "tx_ok")
-        tx_drp = sum_ifaces_counts(portstat_out, out_ifaces, "tx_drp")
-        tx_rif_err = sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_err") if rif_support else 0
+        rx_ok, rx_drp, _, tx_ok, tx_drp, tx_rif_err = self._read_forwarding_counters(
+            duthost, peer_ip_ifaces_pair[0][1][0], out_ifaces, rif_support, None, out_rif_ifaces)
 
         if asic_type in ["vs", "nokia-vs", "micas-vs"]:
             logger.info("Skipping packet count check on {} platform".format(asic_type))
