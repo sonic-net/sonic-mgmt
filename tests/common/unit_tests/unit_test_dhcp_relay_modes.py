@@ -1,7 +1,7 @@
 """Exercise DHCP relay mode selection without a testbed."""
 
 import ast
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ipaddress
 from pathlib import Path
 import shlex
@@ -30,6 +30,7 @@ def check(condition, message="Relay check failed"):
 def relay_helpers():
     namespace = {
         "contextmanager": contextmanager,
+        "ExitStack": ExitStack,
         "ipaddress": ipaddress,
         "shlex": shlex,
         "pytest": pytest,
@@ -45,7 +46,7 @@ def relay_helpers():
         "_validate_relay_types", "_dhcp_server_feature_enabled", "_relay_types_after_sonic_disable",
         "wait_dhcp_relay_ready", "sonic_dhcpv4_flag_config_and_unconfig", "preserve_dhcpv4_relay_config",
         "configured_dhcpv4_relay_type", "dhcpv4_relay_agent_installed",
-        "configure_isc_dhcpv4_relay", "configure_sonic_dhcpv4_relay", "enable_sonic_dhcpv4_relay_agent",
+        "use_isc_dhcpv4_relay", "configure_sonic_dhcpv4_relay", "enable_sonic_dhcpv4_relay_agent",
         "sonic_dhcp_relay_config",
     }, namespace)
     return namespace
@@ -65,15 +66,12 @@ def test_uninstalled_isc_is_skipped_before_config_changes(relay_helpers):
     relay_helpers["restart_dhcp_service"].assert_not_called()
 
 
-def test_isc_case_recovers_migrated_helpers_and_restores_native_mode(relay_helpers):
+@pytest.mark.parametrize("selector", [None, "True", "False"])
+def test_isc_restores_temporary_fields_before_checkpoint_rollback(relay_helpers, selector):
     dut = Mock()
-    dut.shell.side_effect = [
-        {"rc": 0},
-        {"stdout_lines": ["dhcp-relay:dhcp4relay RUNNING"], "rc": 0},
-        {"rc": 0},
-        {"rc": 0},
-    ]
+    dut.shell.return_value = {"rc": 0, "stdout_lines": ["dhcp-relay:dhcp4relay RUNNING"]}
     dut.get_running_config_facts.return_value = {
+        "DEVICE_METADATA": {"localhost": {} if selector is None else {"has_sonic_dhcpv4_relay": selector}},
         "VLAN": {"Vlan1000": {"vlanid": "1000"}},
         "DHCPV4_RELAY": {"Vlan1000": {"dhcpv4_servers": ["192.0.2.10"]}},
     }
@@ -81,14 +79,22 @@ def test_isc_case_recovers_migrated_helpers_and_restores_native_mode(relay_helpe
     request = Mock(keywords={}, fixturenames=[])
     request.getfixturevalue.return_value = "isc-relay-agent"
 
+    field = '"DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay"'
+    restore_selector = f"hdel {field}" if selector is None else f"hset {field} {selector}"
+
+    def check_restored_fields(duthost, checkpoint):
+        dut.shell.assert_has_calls([
+            call("sonic-db-cli CONFIG_DB hset 'VLAN|Vlan1000' dhcp_servers@ 192.0.2.10"),
+            call(f'sonic-db-cli CONFIG_DB hset {field} "False"'),
+            call(f"sonic-db-cli CONFIG_DB {restore_selector}"),
+            call("sonic-db-cli CONFIG_DB hdel 'VLAN|Vlan1000' dhcp_servers@"),
+        ])
+
+    relay_helpers["rollback_or_reload"].side_effect = check_restored_fields
     fixture = relay_helpers["enable_sonic_dhcpv4_relay_agent"](dut, request)
     next(fixture)
     fixture.close()
 
-    dut.shell.assert_has_calls([
-        call("sonic-db-cli CONFIG_DB hset 'VLAN|Vlan1000' dhcp_servers@ 192.0.2.10"),
-        call('sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "False"'),
-    ])
     relay_helpers["restart_dhcp_service"].assert_has_calls([call(dut, ["isc"]), call(dut, ["sonic"])])
     relay_helpers["rollback_or_reload"].assert_called_once_with(dut, "dhcpv4_relay_before_test")
 
@@ -107,11 +113,15 @@ def test_isc_case_recovers_ipv4_helpers_with_an_existing_ipv6_helper(relay_helpe
     }
     dut.get_feature_status.return_value = ({"dhcp_server": "disabled"}, True)
 
-    relay_helpers["configure_isc_dhcpv4_relay"](dut)
+    with relay_helpers["use_isc_dhcpv4_relay"](dut):
+        assert dut.shell.call_args_list == [
+            call("sonic-db-cli CONFIG_DB hset 'VLAN|Vlan1000' dhcp_servers@ 2001:db8::1,192.0.2.10,192.0.2.11"),
+            call('sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "False"'),
+        ]
 
-    assert dut.shell.call_args_list == [
-        call("sonic-db-cli CONFIG_DB hset 'VLAN|Vlan1000' dhcp_servers@ 2001:db8::1,192.0.2.10,192.0.2.11"),
-        call('sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "False"'),
+    assert dut.shell.call_args_list[2:] == [
+        call('sonic-db-cli CONFIG_DB hdel "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay"'),
+        call("sonic-db-cli CONFIG_DB hset 'VLAN|Vlan1000' dhcp_servers@ 2001:db8::1"),
     ]
 
 

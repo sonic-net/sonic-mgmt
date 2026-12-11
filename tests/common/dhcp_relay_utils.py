@@ -4,7 +4,7 @@ import time
 import json
 import logging
 import shlex
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import pytest
 from tests.common.gcu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
 from tests.common.helpers.assertions import pytest_assert
@@ -664,18 +664,37 @@ def configure_sonic_dhcpv4_relay(duthost):
         sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
 
 
-def configure_isc_dhcpv4_relay(duthost):
-    """Select ISC with the saved IPv4 helpers, including helpers migrated to DHCPV4_RELAY."""
+@contextmanager
+def use_isc_dhcpv4_relay(duthost):
+    """Select ISC for the test and restore its temporary ConfigDB fields on exit."""
     config = duthost.get_running_config_facts()
     native = config.get("DHCPV4_RELAY", {})
-    for vlan, vlan_config in config.get("VLAN", {}).items():
-        helpers = native.get(vlan, {}).get("dhcpv4_servers")
-        legacy_helpers = vlan_config.get("dhcp_servers", [])
-        if helpers and not any(is_ipv4_address(address) for address in legacy_helpers):
+    selector = config.get("DEVICE_METADATA", {}).get("localhost", {}).get("has_sonic_dhcpv4_relay")
+
+    # Restore the fields written here before the outer checkpoint rollback. GCU
+    # otherwise removes each temporary helper separately and restarts the relay repeatedly.
+    with ExitStack() as restore:
+        for vlan, vlan_config in config.get("VLAN", {}).items():
+            helpers = native.get(vlan, {}).get("dhcpv4_servers")
+            legacy_helpers = vlan_config.get("dhcp_servers")
+            if not helpers or any(is_ipv4_address(address) for address in (legacy_helpers or [])):
+                continue
             key = shlex.quote("VLAN|" + vlan)
-            values = shlex.quote(",".join(legacy_helpers + helpers))
+            if legacy_helpers is None:
+                restore.callback(duthost.shell, f"sonic-db-cli CONFIG_DB hdel {key} dhcp_servers@")
+            else:
+                previous = shlex.quote(",".join(legacy_helpers))
+                restore.callback(duthost.shell, f"sonic-db-cli CONFIG_DB hset {key} dhcp_servers@ {previous}")
+            values = shlex.quote(",".join((legacy_helpers or []) + helpers))
             duthost.shell(f"sonic-db-cli CONFIG_DB hset {key} dhcp_servers@ {values}")
-    sonic_dhcpv4_flag_config_and_unconfig(duthost, False)
+
+        field = '"DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay"'
+        if selector is None:
+            restore.callback(duthost.shell, f"sonic-db-cli CONFIG_DB hdel {field}")
+        else:
+            restore.callback(duthost.shell, f"sonic-db-cli CONFIG_DB hset {field} {shlex.quote(str(selector))}")
+        sonic_dhcpv4_flag_config_and_unconfig(duthost, False)
+        yield
 
 
 @pytest.fixture()
@@ -700,9 +719,10 @@ def enable_sonic_dhcpv4_relay_agent(rand_selected_dut, request):
         if relay_type == "sonic":
             configure_sonic_dhcpv4_relay(duthost)
             sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data, True)
+            yield
         else:
-            configure_isc_dhcpv4_relay(duthost)
-        yield
+            with use_isc_dhcpv4_relay(duthost):
+                yield
 
 
 def check_dhcpv4_socket_status(duthost, dut_dhcp_relay_data=None, process_and_socket_check=None):

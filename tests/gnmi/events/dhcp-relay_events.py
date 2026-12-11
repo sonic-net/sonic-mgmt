@@ -13,10 +13,10 @@ from event_utils import (
 from run_events_test import run_test
 
 from tests.common.dhcp_relay_utils import (
-    configure_isc_dhcpv4_relay,
     dhcpv4_relay_agent_installed,
     preserve_dhcpv4_relay_config,
     restart_dhcp_service,
+    use_isc_dhcpv4_relay,
     wait_dhcp_relay_ready,
 )
 from tests.common.helpers.assertions import pytest_assert as py_assert
@@ -44,8 +44,7 @@ def test_event(duthost, tbinfo, gnxi_path, ptfhost, ptfadapter, data_dir, valida
     logger.info("Beginning to test dhcp-relay events")
     # These IPv4 event triggers depend on ISC's per-VLAN process and discard log.
     if dhcpv4_relay_agent_installed(duthost, "isc"):
-        with preserve_dhcpv4_relay_config(duthost):
-            configure_isc_dhcpv4_relay(duthost)
+        with preserve_dhcpv4_relay_config(duthost), use_isc_dhcpv4_relay(duthost):
             for trigger, event in (
                 (trigger_dhcp_relay_discard, "discard"),
                 (trigger_dhcp_relay_disparity, "disparity"),

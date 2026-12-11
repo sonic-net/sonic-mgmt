@@ -11,13 +11,14 @@ from tests.ptf_runner import ptf_runner
 from tests.common.utilities import wait_until
 from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzerError
 from tests.common.dhcp_relay_utils import (
-        configure_isc_dhcpv4_relay,
+        configured_dhcpv4_relay_type,
         dhcpv4_relay_agent_installed,
         preserve_dhcpv4_relay_config,
         restart_dhcp_service,
         sonic_dhcpv4_flag_config_and_unconfig,
         sonic_dhcp_relay_config,
-        sonic_dhcp_relay_unconfig
+        sonic_dhcp_relay_unconfig,
+        use_isc_dhcpv4_relay
 )
 from tests.common.dhcp_relay_utils import enable_sonic_dhcpv4_relay_agent  # noqa: F401
 import json
@@ -207,7 +208,10 @@ def test_dhcpv4_feature_flag_validation(duthosts, rand_one_dut_hostname, dut_dhc
     with preserve_dhcpv4_relay_config(duthost):
         sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
         sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data)
-        configure_isc_dhcpv4_relay(duthost)
+        with use_isc_dhcpv4_relay(duthost):
+            assert configured_dhcpv4_relay_type(duthost) != "sonic", (
+                "Native relay is still configured after switching to ISC"
+            )
 
 
 def test_dhcpv4_relay_without_helpers(
