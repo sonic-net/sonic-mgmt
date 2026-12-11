@@ -5,6 +5,7 @@ import ast
 import time
 import ptf.testutils as testutils
 
+from functools import lru_cache
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
 from tests.watermark.conftest import (WatermarkTestBase, WATERMARK_TYPES, WATERMARK_UPDATE_WAIT_TIME,
@@ -208,7 +209,8 @@ def get_queue_buffer_profile(duthost, ports, queue):
                                       f"Queue{queue}")
 
 
-def is_mellanox_dynamic_alpha(duthost):
+@lru_cache(maxsize=None)
+def _is_mellanox_dynamic_alpha(duthost, namespace):
     """
     The shared-buffer formula is SKU-dependent: Mellanox/Nvidia SKUs that keep the port-level alpha enabled
     clamp dynamic_th==7 to alpha=64, whereas other SKUs use alpha=2**dynamic_th directly. The headroom size
@@ -217,11 +219,14 @@ def is_mellanox_dynamic_alpha(duthost):
     if duthost.facts["asic_type"] != "mellanox":
         return False
     # On multi-ASIC the syncd container is per-ASIC (e.g. 'syncd0'), not 'syncd'.
-    ns = get_namespace()
-    syncd = f"syncd{ns.replace('asic', '')}" if ns else "syncd"
+    syncd = f"syncd{namespace.replace('asic', '')}" if namespace else "syncd"
     sai_profile = duthost.shell(f"docker exec {syncd} cat /usr/share/sonic/hwsku/sai.profile",
                                 module_ignore_errors=True)["stdout"]
     return "SAI_KEY_DISABLE_PORT_ALPHA=1" not in sai_profile
+
+
+def is_mellanox_dynamic_alpha(duthost):
+    return _is_mellanox_dynamic_alpha(duthost, get_namespace())
 
 
 def get_alpha(duthost, dynamic_th):
@@ -237,7 +242,7 @@ def get_itm_count(duthost):
 
 
 def get_pool_size(duthost, pool_name):
-    """Total size (bytes) of the given buffer pool, read from APPL_DB."""
+    """Reported pool size in bytes per ITM, read from APPL_DB."""
     if not pool_name:
         return 0
     size = _db_hget(duthost, "APPL_DB", f"BUFFER_POOL_TABLE:{pool_name}", "size")
@@ -252,14 +257,18 @@ def index_count_in_key(suffix):
     return 1
 
 
-def get_pool_reserved_bytes(duthost, pool_name):
+def get_pool_reservation_deduction(duthost, config_facts, pool_name):
     """
-    Sum of the reserved buffer ('size') of every (port, PG) and (port, queue) bound to 'pool_name', read from
-    APPL_DB (ingress pools are bound to PGs, egress pools are bound to queues). This is the non-shared portion
-    of the pool and must be deducted from the pool size before applying the dynamic (alpha) threshold. The
-    profile's 'size' already accounts for headroom (it is xon+xoff in the independent-headroom model; in the
-    shared-headroom-pool model the headroom lives in a separate pool), so headroom is not deducted again here.
+    Return the reserved bytes to deduct from the reported pool size. Mellanox's dynamic buffer manager
+    already excludes reservations when sizing pools without an explicit CONFIG_DB size. Otherwise, sum
+    the reserved profile sizes of the PGs and queues bound to the pool.
     """
+    if duthost.facts["asic_type"] == "mellanox":
+        metadata = config_facts.get("DEVICE_METADATA", {}).get("localhost", {})
+        pool = config_facts.get("BUFFER_POOL", {}).get(pool_name)
+        if metadata.get("buffer_model") == "dynamic" and pool is not None and "size" not in pool:
+            return 0
+
     profile_info = {}  # profile name -> (pool, reserved size per PG)
 
     def get_profile_pool_and_size(profile_name):
@@ -282,10 +291,10 @@ def get_pool_reserved_bytes(duthost, pool_name):
     return total
 
 
-def get_available_shared_pool(duthost, profile, pool_reserved):
-    """Shared pool available to a PG/queue = total pool size minus the pool's reserved (non-shared) space."""
+def get_available_shared_pool(duthost, profile, pool_deduction):
+    """Shared pool available to a PG/queue after any reservation deduction not already reflected in APPL_DB."""
     pool_size = get_pool_size(duthost, normalize(profile.get("pool", "")))
-    return max(pool_size - pool_reserved, 0)
+    return max(pool_size - pool_deduction, 0)
 
 
 def get_pg_headroom_bytes(profile):
@@ -300,14 +309,13 @@ def get_reserved_bytes(profile):
     return int(size) if size else 0
 
 
-def estimate_shared_bytes(duthost, profile, pool_reserved):
+def estimate_shared_bytes(duthost, profile, pool_deduction):
     """
-    Estimate the shared-buffer occupancy a single, uncontended PG/queue reaches on a pool whose reserved (non-
-    shared) space is 'pool_reserved' bytes.
+    Estimate the shared-buffer occupancy a single, uncontended PG/queue reaches.
 
     - Static-threshold profile: the cap is the absolute static_th.
     - Dynamic-threshold profile: the SAI dynamic threshold lets a PG/queue occupy alpha*free of the shared pool,
-      so a single congested PG/queue on an available pool A = pool_size - reserved settles at O = alpha*(A - O),
+      so a single congested PG/queue on an available pool A = pool_size - pool_deduction settles at O = alpha*(A - O),
       i.e. O = alpha/(alpha+1) * A = s*A. This estimation assumes that the rest of the pool is free.
     """
     static_th = profile.get("static_th")
@@ -316,31 +324,31 @@ def estimate_shared_bytes(duthost, profile, pool_reserved):
     dynamic_th = profile.get("dynamic_th")
     if dynamic_th is None:
         return 0
-    available = get_available_shared_pool(duthost, profile, pool_reserved)
+    available = get_available_shared_pool(duthost, profile, pool_deduction)
     alpha = get_alpha(duthost, dynamic_th)
     scale = alpha / (alpha + 1)
     return int(scale * available)
 
 
-def estimate_single_pg_capacity(duthost, profile, pool_reserved):
+def estimate_single_pg_capacity(duthost, profile, pool_deduction):
     """
     Estimated number of bytes a single, uncontended PG can hold in reserved, shared, and headroom buffers.
     These sizes help us fill a PG's buffers to trigger overflow (drops).
     """
     reserved = get_reserved_bytes(profile)
     headroom = get_pg_headroom_bytes(profile)
-    shared_max = estimate_shared_bytes(duthost, profile, pool_reserved)
+    shared_max = estimate_shared_bytes(duthost, profile, pool_deduction)
     return (reserved, shared_max, headroom)
 
 
-def estimate_single_queue_capacity(duthost, profile, pool_reserved):
+def estimate_single_queue_capacity(duthost, profile, pool_deduction):
     """
     Estimated bytes a single, uncontended egress queue can hold in its reserved and shared buffers (queues
     have no headroom). Mirrors the PG estimate and assumes the pool's other queues are idle, so the shared
     math (reserved deduction + dynamic-threshold alpha) is identical to the PG case.
     """
     reserved = get_reserved_bytes(profile)
-    shared_max = estimate_shared_bytes(duthost, profile, pool_reserved)
+    shared_max = estimate_shared_bytes(duthost, profile, pool_deduction)
     return (reserved, shared_max)
 
 
@@ -434,7 +442,7 @@ def unblock_queues(duthost, original_schedulers):
     """Restore the schedulers saved by block_queues, re-enabling egress so the buffers drain."""
     for (port, queue), scheduler in original_schedulers.items():
         if scheduler:
-            duthost.shell(f"{get_sonic_db_cli()} CONFIG_DB HSET 'QUEUE|{port}|{queue}' scheduler {scheduler}")
+            duthost.shell(f"{get_sonic_db_cli()} CONFIG_DB HSET 'QUEUE|{port}|{queue}' scheduler '{scheduler}'")
         else:
             duthost.shell(f"{get_sonic_db_cli()} CONFIG_DB HDEL 'QUEUE|{port}|{queue}' scheduler")
     logger.info(f"Unblocked queues; waiting {ASIC_DB_SYNC_TIME}s to take effect.")
@@ -468,7 +476,7 @@ def run_pg_watermark_and_drop_test(duthost, ptfadapter, config_facts, test_param
     ingress_port = ports[0]
     pg_to_dscp = test_params["container_to_dscp"]
     is_lossless = test_params["traffic_type"] == "lossless"
-    pool_reserved = {}  # pool name -> reserved bytes (cached across PGs and their egress queues)
+    pool_deductions = {}  # pool name -> reservation deduction (cached across PGs and their egress queues)
     tested_pgs = []  # List of PGs for which the test was run
 
     for pg, dscp in pg_to_dscp.items():
@@ -495,10 +503,10 @@ def run_pg_watermark_and_drop_test(duthost, ptfadapter, config_facts, test_param
 
             # Estimate the buffers and fill this PG past its capacity.
             pool_name = normalize(profile.get("pool", ""))
-            if pool_name not in pool_reserved:
-                pool_reserved[pool_name] = get_pool_reserved_bytes(duthost, pool_name)
-            reserved = pool_reserved[pool_name]
-            pg_reserved, shared_estimate, headroom = estimate_single_pg_capacity(duthost, profile, reserved)
+            if pool_name not in pool_deductions:
+                pool_deductions[pool_name] = get_pool_reservation_deduction(duthost, config_facts, pool_name)
+            pg_reserved, shared_estimate, headroom = estimate_single_pg_capacity(
+                duthost, profile, pool_deductions[pool_name])
             if not is_lossless:
                 headroom = 0
             fill_bytes = (pg_reserved + shared_estimate + headroom) * BUFFER_FILL_FACTOR
@@ -516,10 +524,10 @@ def run_pg_watermark_and_drop_test(duthost, ptfadapter, config_facts, test_param
             queue_reserved = queue_shared = None
             if queue_profile:
                 queue_pool = normalize(queue_profile.get("pool", ""))
-                if queue_pool not in pool_reserved:
-                    pool_reserved[queue_pool] = get_pool_reserved_bytes(duthost, queue_pool)
+                if queue_pool not in pool_deductions:
+                    pool_deductions[queue_pool] = get_pool_reservation_deduction(duthost, config_facts, queue_pool)
                 queue_reserved, queue_shared = estimate_single_queue_capacity(
-                    duthost, queue_profile, pool_reserved[queue_pool])
+                    duthost, queue_profile, pool_deductions[queue_pool])
                 logger.info(f"PG{pg}: egress queue {queue} estimated reserved={queue_reserved} "
                             f"shared={queue_shared} bytes.")
 
@@ -556,12 +564,12 @@ def run_pg_watermark_and_drop_test(duthost, ptfadapter, config_facts, test_param
                 if duthost.facts["asic_type"].lower() == "broadcom":
                     logger.warning("PG drop counters are currently not supported on Broadcom. Skipping the check.")
                 else:
-                    expected_drops = sent_bytes - (pg_reserved + shared_estimate + headroom)
+                    expected_drops = (sent_bytes - (pg_reserved + shared_estimate + headroom)) / PACKET_SIZE
                     min_drops = expected_drops * (1 - DROP_TOLERANCE / 100)
                     pytest_assert(wait_until(COUNTER_UPDATE_WAIT_TIME, 2, 0, check_pg_drop_counter,
                                              duthost, ports, pg, expected_value=min_drops),
                                   f"PG{pg} drop counter across {ports} did not reach the estimated value "
-                                  f"({min_drops} bytes) after congestion.")
+                                  f"({min_drops} packets) after congestion.")
         finally:
             # Unblock the queues and wait for this PG's buffers to drain before moving to the next PG.
             unblock_queues(duthost, original_schedulers)

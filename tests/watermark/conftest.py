@@ -78,7 +78,7 @@ def get_sonic_db_cli():
 
 
 @pytest.fixture(scope="module", autouse=True)
-def set_sonic_db_cli(set_namespace):
+def set_sonic_db_cli(set_namespace):  # noqa F811
     global sonic_db_cli
     sonic_db_cli = f"sonic-db-cli {get_namespace_option()}"
 
@@ -89,8 +89,9 @@ def minigraph_facts(duthost, tbinfo):
 
 
 @pytest.fixture(scope="module")
-def config_facts(duthost):
-    return duthost.get_running_config_facts()
+def config_facts(duthost, set_namespace):  # noqa F811
+    return duthost.config_facts(host=duthost.hostname, source="running", verbose=False,
+                                namespace=get_namespace() or None)["ansible_facts"]
 
 
 def count_keys(duthost, db, pattern):
