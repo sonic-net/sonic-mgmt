@@ -133,7 +133,7 @@ read from `testbed.yaml` and have no effect on vEOS or vSONiC peers.
 ./testbed-cli.sh redeploy-topo <testbed-name> password.txt -e max_fp_num=127
 ```
 
-Note: max_fp_num controls the maximum number of interfaces per neighbor container. 
+Note: max_fp_num controls the maximum number of interfaces per neighbor container.
 For Multi-VRF mode, set it to 127 (the maximum value) to ensure each container has enough interfaces for all VRFs.
 
 After redeployment, you can run tests directly with `pytest` or `run_tests.sh`. The topology will be automatically converged based on
