@@ -134,6 +134,13 @@ GOLDEN_CONFIG_DB_PATH = constants.GOLDEN_CONFIG_DB_PATH
 GOLDEN_CONFIG_DB_PATH_ORI = constants.GOLDEN_CONFIG_DB_PATH_ORI
 RUNTIME_MANAGED_CONFIG_RESTORE_TIMEOUT = 120
 RUNTIME_MANAGED_CONFIG_RESTORE_INTERVAL = 10
+ASIC_ENUM_FIXTURES = frozenset({
+    "enum_asic_index",
+    "enum_frontend_asic_index",
+    "enum_backend_asic_index",
+    "enum_rand_one_asic_index",
+    "enum_rand_one_frontend_asic_index",
+})
 
 pytest_plugins = ('tests.common.plugins.nasa_debug',
                   'tests.common.plugins.ptfadapter',
@@ -2550,9 +2557,7 @@ def pytest_generate_tests(metafunc):
     if duts_selected is None:
         duts_selected = [tbinfo["duts"][0]]
 
-    possible_asic_enums = ["enum_asic_index", "enum_frontend_asic_index", "enum_backend_asic_index",
-                           "enum_rand_one_asic_index", "enum_rand_one_frontend_asic_index"]
-    enums_asic_fixtures = set(metafunc.fixturenames).intersection(possible_asic_enums)
+    enums_asic_fixtures = set(metafunc.fixturenames).intersection(ASIC_ENUM_FIXTURES)
     assert len(enums_asic_fixtures) < 2, \
         "The number of asic_enum fixtures should be 1 or zero, " \
         "the following fixtures conflict one with each other: {}".format(str(enums_asic_fixtures))
@@ -4430,15 +4435,8 @@ def setup_dualtor_mux_ports(duthost, duthosts, tbinfo, request, mux_server_url, 
         return
 
     is_test_func_parametrized = hasattr(request.node, "callspec")
-    asic_enum_fixtures = {
-        "enum_asic_index",
-        "enum_frontend_asic_index",
-        "enum_backend_asic_index",
-        "enum_rand_one_asic_index",
-        "enum_rand_one_frontend_asic_index",
-    }
     is_enum = is_test_func_parametrized and any(
-        param.startswith("enum_") and param not in asic_enum_fixtures
+        param.startswith("enum_") and param not in ASIC_ENUM_FIXTURES
         for param in request.node.callspec.params.keys()
     )
     rand_one_unselected_dut_hostname = _get_peer_dut_hostname(rand_one_dut_hostname_var)

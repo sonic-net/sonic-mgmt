@@ -26,6 +26,8 @@ from tests.common.config_reload import (
 
 pytestmark = [
     pytest.mark.topology('t0', 'm0', 'mx', 'm1', 'uma', 'lma', 't1', 't2', 'lrh', 'urh', 'lt2', 'ft2', 'bmc'),
+    # disable_port_toggle sets mux mode to manual at module scope, so skip per-test mux setup toggles.
+    pytest.mark.dualtor_skip_setup_mux_ports,
 ]
 
 logger = logging.getLogger(__name__)
