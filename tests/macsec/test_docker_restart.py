@@ -29,7 +29,7 @@ def macsec_port_creates_since(duthost, start):
     # and select records by their leading timestamp (DUT local time).
     lines = duthost.shell(
         "find /var/log/swss -name 'sairedis.rec*' -newermt '{mt}' -exec zcat -f {{}} + "
-        "| grep 'c|SAI_OBJECT_TYPE_MACSEC_PORT' | awk -v s={start} 'substr($0, 1, 26) >= s'".format(
+        "| grep -F 'c|SAI_OBJECT_TYPE_MACSEC_PORT' | awk -v s={start} 'substr($0, 1, 26) >= s'".format(
             mt=start.replace(".", " ", 1), start=start),
         module_ignore_errors=True)["stdout_lines"]
     out = duthost.shell("sonic-db-cli COUNTERS_DB HGETALL COUNTERS_PORT_NAME_MAP")["stdout"]
