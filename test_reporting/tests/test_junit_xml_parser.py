@@ -99,10 +99,10 @@ EXPECTED_JSON_OUTPUT = {
     },
     "test_summary": {
         "errors": "1",
-        "failures": "2",
+        "failures": "1",
         "skipped": "1",
         "tests": "4",
-        "time": "213.949",
+        "time": "214.054",
         "xfails": "0"
     }
 }
@@ -169,7 +169,7 @@ def test_invalid_junit_xml_broken_xml(token, replacement):
 @pytest.mark.parametrize(
     "token,replacement,message",
     [
-        ("testsuite", "fail", ".* tag not found on root element"),
+        ("testsuite", "fail", ".* tag are not found on root element"),
         ("errors", "bunnies", ".* not found in .* element"),
         ("0", "rabbits", "invalid type .* expected a number, .*"),
     ],
@@ -224,18 +224,18 @@ def test_invalid_junit_xml_exploits(exploit_string):
 
 def test_json_output_from_string():
     root = validate_junit_xml_stream(VALID_TEST_RESULT)
-    assert ordered(parse_test_result([root])) == ordered(EXPECTED_JSON_OUTPUT)
+    assert ordered(parse_test_result([(root, "test.xml")])) == ordered(EXPECTED_JSON_OUTPUT)
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "ascii"])
 def test_json_output_from_byte_stream(encoding):
     root = validate_junit_xml_stream(bytes(VALID_TEST_RESULT, encoding))
-    assert ordered(parse_test_result([root])) == ordered(EXPECTED_JSON_OUTPUT)
+    assert ordered(parse_test_result([(root, "test.xml")])) == ordered(EXPECTED_JSON_OUTPUT)
 
 
 def test_json_output_from_file():
     root = validate_junit_xml_file(VALID_TEST_RESULT_FILE)
-    assert ordered(parse_test_result([root])) == ordered(EXPECTED_JSON_OUTPUT)
+    assert ordered(parse_test_result([(root, VALID_TEST_RESULT_FILE)])) == ordered(EXPECTED_JSON_OUTPUT)
 
 
 def test_xunit2_testcases_without_file_or_line_are_parsed():

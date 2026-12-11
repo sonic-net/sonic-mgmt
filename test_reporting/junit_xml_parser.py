@@ -164,7 +164,7 @@ def validate_junit_xml_archive(directory_name, strict=False):
         directory_name: The name of the directory containing XML documents.
 
     Returns:
-        A list of roots of validated XML documents.
+        A list of (root, document) pairs, one per validated XML document.
 
     Raises:
         JUnitXMLValidationError: if any of the following are true:
@@ -365,10 +365,11 @@ def _validate_test_cases(root):
 
 
 def parse_test_result(roots):
-    """Parse a given XML document into JSON.
+    """Parse the given XML documents into JSON.
 
     Args:
-        root: The root of the XML document to parse.
+        roots: A list of (root, document) pairs, one per XML document: the
+            root of the document and the path of the file it came from.
 
     Returns:
         A dict containing the parsed test result.
