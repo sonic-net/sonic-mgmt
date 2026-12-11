@@ -255,12 +255,16 @@ tests/transceiver/
 │   │                                        #   requests presence_verified, gold_fw_verified, links_verified
 │   │                                        #   from top-level conftest.py and checks DOM/VDM polling
 │   ├── vdm_helpers.py                       # VDM field plans, table-specific readers, availability/range checks,
-│   │                                        #   and four-table threshold hierarchy/value validation
+│   │                                        #   four-table threshold hierarchy/value validation, consistency
+│   │                                        #   sampling, and post-operation republish/recovery verification
 │   ├── test_vdm_availability.py             # Basic TC 1: VDM data availability and primary-only publication
 │   ├── test_vdm_operational_range.py        # Basic TC 2: Inclusive operational ranges and freshness
 │   ├── test_vdm_threshold.py                # Basic TC 3: Threshold hierarchy and optional exact values
-│   └── test_vdm_data_consistency.py         # Basic TC 4: Samples consistency_check_poll_count times; checks
-│                                            #   timestamp advance, freshness/range, and statistic coherence
+│   ├── test_vdm_data_consistency.py         # Basic TC 4: Samples consistency_check_poll_count times; checks
+│   │                                        #   timestamp advance, freshness/range, and statistic coherence
+│   ├── test_vdm_interface_state.py          # Advanced TC 1: VDM persistence across bulk shutdown/startup
+│   └── test_vdm_scenario.py                 # Scenario S1: VDM recovery after reboot, config reload, daemon
+│                                            #   restart, and sfputil reset (one case per operation)
 │
 └── pm/
     ├── __init__.py
