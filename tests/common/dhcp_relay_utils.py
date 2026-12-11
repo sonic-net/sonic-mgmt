@@ -3,6 +3,8 @@ import ipaddress
 import time
 import json
 import logging
+from contextlib import ExitStack
+
 import pytest
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
@@ -621,17 +623,16 @@ def sonic_dhcpv4_flag_config_and_unconfig(duthost, dhcpv4_config_flag=False):
     restart_dhcp_service(duthost, relay_types)
 
 
+def is_classic_dualtor(tbinfo):
+    topo_name = tbinfo["topo"]["name"]
+    return topo_name.startswith("dualtor") and not topo_name.startswith(("dualtor-aa", "dualtor-mixed"))
+
+
 @pytest.fixture()
 def enable_sonic_dhcpv4_relay_agent(rand_selected_dut, duthosts, tbinfo, request):
-    """
-    Enable SONiC DHCPv4 relay on every ToR that receives client traffic.
-
-    Classic dual-ToR tests must run dhcp4relay on both ToRs so their existing
-    standby counter assertions exercise dhcp4relay rather than ISC dhcrelay.
-    Active-active has no standby suppression requirement, so retain the
-    selected-DUT behavior there.
-    """
-    if "skip_config_dhcpv4_relay_agent" in request.keywords:
+    """Enable dhcp4relay on the selected DUT, or on both ToRs for an opted-in classic dual-ToR case."""
+    if ("skip_config_dhcpv4_relay_agent" in request.keywords
+            or request.getfixturevalue("relay_agent") != "sonic-relay-agent"):
         yield
         return
 
@@ -641,23 +642,18 @@ def enable_sonic_dhcpv4_relay_agent(rand_selected_dut, duthosts, tbinfo, request
         dut_dhcp_relay_data = None
 
     duthosts_to_configure = [rand_selected_dut]
-    topo_name = tbinfo["topo"]["name"]
-    if "dualtor" in topo_name and "dualtor-aa" not in topo_name:
+    if request.node.get_closest_marker("sonic_dhcpv4_relay_on_both_tors") and is_classic_dualtor(tbinfo):
         duthosts_to_configure = duthosts.frontend_nodes
 
-    configured_duthosts = []
-    try:
-        if request.getfixturevalue("relay_agent") == "sonic-relay-agent":
-            for duthost in duthosts_to_configure:
-                sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
-                configured_duthosts.append(duthost)
-                sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data, True)
+    # Each setup step can change the DUT before it raises. Register its undo
+    # first so cleanup still runs for both ToRs if setup or teardown fails.
+    with ExitStack() as cleanup:
+        for duthost in duthosts_to_configure:
+            cleanup.callback(sonic_dhcpv4_flag_config_and_unconfig, duthost, False)
+            sonic_dhcpv4_flag_config_and_unconfig(duthost, True)
+            cleanup.callback(sonic_dhcp_relay_unconfig, duthost, dut_dhcp_relay_data)
+            sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data, True)
         yield
-    finally:
-        # Cleanup: disable the feature flag
-        for duthost in configured_duthosts:
-            sonic_dhcpv4_flag_config_and_unconfig(duthost, False)
-            sonic_dhcp_relay_unconfig(duthost, dut_dhcp_relay_data)
 
 
 def check_dhcpv4_socket_status(duthost, dut_dhcp_relay_data=None, process_and_socket_check=None):

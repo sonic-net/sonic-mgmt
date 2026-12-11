@@ -22,7 +22,7 @@ from tests.common.utilities import skip_release
 from tests.common import config_reload
 from tests.common.platform.processes_utils import wait_critical_processes
 from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer, LogAnalyzerError
-from tests.common.dhcp_relay_utils import check_routes_to_dhcp_server
+from tests.common.dhcp_relay_utils import check_routes_to_dhcp_server, is_classic_dualtor
 from tests.common.dhcp_relay_utils import restart_dhcp_service, wait_dhcp_relay_ready
 from tests.common.dhcp_relay_utils import enable_sonic_dhcpv4_relay_agent  # noqa: F401
 
@@ -221,7 +221,8 @@ def verify_acl_drop_on_standby_tor(rand_unselected_dut, dut_dhcp_relay_data, tes
                           .format(client_interface_name, item["mark"], item["count"], after_count))
 
 
-def test_dhcp_relay_default(ptfhost, dut_dhcp_relay_data, validate_dut_routes_exist, testing_config,
+@pytest.mark.sonic_dhcpv4_relay_on_both_tors
+def test_dhcp_relay_default(ptfhost, dut_dhcp_relay_data, validate_dut_routes_exist, testing_config, tbinfo,
                             setup_standby_ports_on_rand_unselected_tor,    # noqa: F811
                             rand_unselected_dut,
                             toggle_all_simulator_ports_to_rand_selected_tor_m,    # noqa: F811
@@ -269,7 +270,7 @@ def test_dhcp_relay_default(ptfhost, dut_dhcp_relay_data, validate_dut_routes_ex
                 loganalyzer.expect_regex = [expected_agg_counter_message]
 
             standby_uplink_port_indices = []
-            if testing_mode == DUAL_TOR_MODE and relay_agent == "sonic-relay-agent":
+            if is_classic_dualtor(tbinfo) and relay_agent == "sonic-relay-agent":
                 standby_uplink_port_indices = dhcp_relay['standby_uplink_port_indices']
 
             # Run the DHCP relay test on the PTF host

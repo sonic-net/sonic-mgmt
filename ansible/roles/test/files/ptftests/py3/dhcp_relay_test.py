@@ -1210,6 +1210,17 @@ class DHCPTest(DataplaneBaseTest):
         # Count the number of these packets received on the ports connected to our leaves
         self.check_relayed_pkts_on_server_side(masked_request, dhcp_request_relayed, "Inform")
 
+    def is_relayed_client_request(self, packet, expected_bootp):
+        frame = scapy.Ether(packet)
+        if not frame.haslayer(scapy.BOOTP) or frame[scapy.UDP].dport != self.DHCP_SERVER_PORT:
+            return False
+
+        bootp = frame[scapy.BOOTP]
+        # Compare only the client address, without BOOTP field padding.
+        hlen = expected_bootp.hlen
+        return (bootp.op == expected_bootp.op and bootp.xid == expected_bootp.xid
+                and bootp.hlen == hlen and bootp.chaddr[:hlen] == expected_bootp.chaddr[:hlen])
+
     def check_relayed_pkts_on_server_side(self, mask, pkt, packet_type):
         logger.info("Expect receiving {} packets from port [{}]".format(packet_type, self.server_port_indices))
         log_dhcp_packet_info(pkt)
@@ -1217,17 +1228,6 @@ class DHCPTest(DataplaneBaseTest):
         if self.agent_relay_mode == "discard" or self.dhcpv4_disable_flag or self.max_hop_count == self.MAX_HOP_COUNT:
             # Expected result: No packet sent
             num_expected_packets = 0
-        standby_mask = None
-        if self.standby_server_port_indices:
-            standby_mask = Mask(pkt)
-            self.set_common_ignored_mask_fields(standby_mask)
-            standby_mask.set_do_not_care_scapy(scapy.Ether, "src")
-            standby_mask.set_do_not_care_scapy(scapy.Ether, "dst")
-            standby_mask.set_do_not_care_scapy(scapy.IP, "src")
-            standby_mask.set_do_not_care_scapy(scapy.BOOTP, "giaddr")
-            if pkt.haslayer(scapy.DHCP):
-                standby_mask.set_do_not_care_scapy(scapy.DHCP, "options")
-
         # Classify both port sets in a single drain: dp_poll consumes every packet it
         # returns, so counting the active ports first would discard the standby copies
         # this check exists to detect.
@@ -1244,9 +1244,8 @@ class DHCPTest(DataplaneBaseTest):
                     and ptf.dataplane.match_exp_pkt(mask, result.packet)):
                 captured_count += 1
                 last_matched_packet_time = time.time()
-            elif (standby_mask is not None
-                    and result.port in self.standby_server_port_indices
-                    and ptf.dataplane.match_exp_pkt(standby_mask, result.packet)):
+            elif (result.port in self.standby_server_port_indices
+                    and self.is_relayed_client_request(result.packet, pkt[scapy.BOOTP])):
                 standby_count += 1
                 last_matched_packet_time = time.time()
 
