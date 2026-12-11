@@ -1,3 +1,9 @@
+- name: Resolve and validate cEOS memory limits
+  set_fact:
+    ceos_size_limits: >-
+      {{ custom_vm_mem_size | default(none) |
+         resolve_ceos_sizes(custom_vm_mem_swap_size | default(none), use_converged_peers | default(false) | bool) }}
+
 - name: Get ceos container info
   docker_container_info:
     name: ceos_{{ vm_set_name }}_{{ inventory_hostname }}
@@ -93,10 +99,8 @@
     capabilities:
       - net_admin
     privileged: yes
-    memory: >-
-      {{ custom_vm_mem_size | default(none) | resolve_ceos_size('10G' if use_converged_peers | bool else '2G') }}
-    memory_swap: >-
-      {{ custom_vm_mem_swap_size | default(none) | resolve_ceos_size('20G' if use_converged_peers | bool else '4G') }}
+    memory: "{{ ceos_size_limits.memory }}"
+    memory_swap: "{{ ceos_size_limits.memory_swap }}"
     env:
       CEOS=1
       container=docker

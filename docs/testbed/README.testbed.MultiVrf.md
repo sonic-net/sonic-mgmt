@@ -105,6 +105,23 @@ Add `use_converged_peers: true` to the testbed entry in `sonic-mgmt/ansible/test
   use_converged_peers: true
 ```
 
+#### Optional: Set cEOS container memory limits
+
+For either standard or converged cEOS peers, add these optional fields to the same `testbed.yaml` entry:
+
+```yaml
+  custom_vm_mem_size: 40G
+  custom_vm_mem_swap_size: 80G
+```
+
+Use Docker size units such as `M` or `G`. `custom_vm_mem_swap_size` is the **combined memory and swap limit**,
+not the amount of swap alone; `80G` with `40G` of memory permits up to `40G` of swap. Use `"unlimited"` for
+an unlimited swap limit. If a field is omitted, it keeps its topology default: `10G` memory / `20G` combined
+for converged peers, or `2G` memory / `4G` combined for standard peers. A finite combined limit must be at
+least as large as the effective memory limit, so increasing memory above the default combined limit requires
+setting both fields. The same limits apply during initial deployment and recovery. These overrides are only
+read from `testbed.yaml` and have no effect on vEOS or vSONiC peers.
+
 ### Step 2: Redeploy topology
 ```bash
 # First-time setup:
