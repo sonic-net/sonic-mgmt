@@ -3870,8 +3870,9 @@ class QosSaiBase(QosBase):
                     logger.warning(
                         "permit_only_test_traffic_on_fanout: "
                         "docker start lldp on SONiC %s returned rc=%s, "
-                        "LLDP may not be running",
-                        fanout_name, result.get('rc', '?'))
+                        "stderr=%s, LLDP may not be running",
+                        fanout_name, result.get('rc', '?'),
+                        result.get('stderr', ''))
                 else:
                     logger.info(
                         "permit_only_test_traffic_on_fanout: restarted lldp "
