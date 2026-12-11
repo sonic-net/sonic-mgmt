@@ -15,10 +15,13 @@ container. They cover:
   * _bgp_neighbors_json     - neighbors parsing + malformed-output handling
   * get_route              - ``show bgp ipv4|ipv6 unicast <prefix> json``
                              (SonicHost-compatible shape, {} on error)
+  * facts, get_dut_iface_mac, iface_macsec_ok
+                           - the SonicHost accessors the macsec helpers use
 
 Follows the repo unit-test convention (unit_test_*.py, unittest.mock).
 """
 
+import json
 import os
 import shlex
 import sys
@@ -700,6 +703,118 @@ class TestGetRoute:
         host = make_host()
         with patch.object(host, "_docker_exec", return_value=docker_ok("[1,2,3]")):
             assert host.get_route("192.168.0.0/21") == {}
+
+
+# --- SonicHost accessors the macsec helpers use on neighbors ----------------
+
+DEVICE_METADATA = {"localhost": {
+    "hostname": "VM0100", "hwsku": "Force10-S6000", "type": "LeafRouter",
+    "platform": "x86_64-kvm_x86_64-r0", "mac": "52:54:00:AB:CD:EF",
+}}
+
+
+def facts_docker_exec(metadata=None, platform_asic=None, env_platform="x86_64-kvm_x86_64-r0",
+                      asic_type="vs"):
+    metadata = DEVICE_METADATA if metadata is None else metadata
+
+    def run(cmd, **kwargs):
+        if cmd == "sonic-cfggen -d --var-json DEVICE_METADATA":
+            return docker_ok(json.dumps(metadata))
+        if cmd == "printenv PLATFORM":
+            return docker_ok(env_platform)
+        if cmd.startswith("cat /usr/share/sonic/device/") and cmd.endswith("/platform_asic"):
+            if platform_asic is None:
+                return {"rc": 1, "stdout": "", "stderr": "No such file or directory"}
+            return docker_ok(platform_asic)
+        if cmd == "sonic-cfggen -y /etc/sonic/sonic_version.yml -v asic_type":
+            return docker_ok(asic_type)
+        raise AssertionError("unexpected command: " + cmd)
+    return run
+
+
+class TestMacsecHostApi:
+    def test_single_asic_without_any_command(self):
+        host = make_host()
+        with patch.object(host, "_docker_exec", side_effect=AssertionError("no I/O")):
+            assert host.is_multi_asic is False
+
+    def test_facts_from_device_metadata(self):
+        host = make_host()
+        with patch.object(host, "_docker_exec", side_effect=facts_docker_exec()) as ex:
+            facts = host.facts
+            assert host.facts is facts
+        assert facts["hostname"] == "VM0100"
+        assert facts["platform"] == "x86_64-kvm_x86_64-r0"
+        assert facts["router_type"] == "LeafRouter"
+        assert facts["router_mac"] == "52:54:00:ab:cd:ef"
+        assert facts["asic_type"] == "vs"
+        assert facts["num_asic"] == 1
+        # No platform_asic file: left unset, as sonic_basic_facts does.
+        assert "platform_asic" not in facts
+        # Gathered once, then cached.
+        assert ex.call_count == 3
+
+    def test_platform_asic_read_from_platform(self):
+        host = make_host()
+        with patch.object(host, "_docker_exec",
+                          side_effect=facts_docker_exec(platform_asic="broadcom-dnx")):
+            assert host.facts["platform_asic"] == "broadcom-dnx"
+
+    def test_platform_from_environment_when_metadata_has_none(self):
+        host = make_host()
+        with patch.object(host, "_docker_exec",
+                          side_effect=facts_docker_exec(metadata={"localhost": {"hostname": "c1"}})):
+            assert host.facts["platform"] == "x86_64-kvm_x86_64-r0"
+
+    @pytest.mark.parametrize("result", [
+        {"rc": 1, "stdout": "", "stderr": "redis down"},
+        {"rc": 0, "stdout": "not json", "stderr": ""},
+    ])
+    def test_unreadable_metadata_raises_and_is_not_cached(self, result):
+        host = make_host()
+        with patch.object(host, "_docker_exec", return_value=result):
+            with pytest.raises(RuntimeError, match="DEVICE_METADATA"):
+                host.facts
+        with patch.object(host, "_docker_exec", side_effect=facts_docker_exec()):
+            assert host.facts["asic_type"] == "vs"
+
+    def test_unreadable_asic_type_raises(self):
+        host = make_host()
+        with patch.object(host, "_docker_exec", side_effect=facts_docker_exec(asic_type="")):
+            with pytest.raises(RuntimeError, match="asic_type"):
+                host.facts
+
+    def test_iface_mac(self):
+        host = make_host()
+        with patch.object(host, "_docker_exec", return_value=docker_ok("52:54:00:aa:bb:cc")) as ex:
+            assert host.get_dut_iface_mac("Ethernet0") == "52:54:00:aa:bb:cc"
+        assert ex.call_args.args[0] == "cat /sys/class/net/Ethernet0/address"
+
+    def test_iface_mac_missing_interface_is_none(self):
+        host = make_host()
+        with patch.object(host, "_docker_exec",
+                          return_value={"rc": 1, "stdout": "", "stderr": "No such file"}):
+            assert host.get_dut_iface_mac("Ethernet99") is None
+
+    @pytest.mark.parametrize("state,expected", [("ok", True), ("", False), ("pending", False)])
+    def test_iface_macsec_ok(self, state, expected):
+        host = make_host()
+        with patch.object(host, "_docker_exec", return_value=docker_ok(state)) as ex:
+            assert host.iface_macsec_ok("Ethernet0") is expected
+        assert ex.call_args.args[0] == 'sonic-db-cli STATE_DB HGET "MACSEC_PORT_TABLE|Ethernet0" state'
+
+    def test_iface_macsec_ok_failed_read_is_false(self):
+        host = make_host()
+        with patch.object(host, "_docker_exec", return_value={"rc": 1, "stdout": "ok", "stderr": ""}):
+            assert host.iface_macsec_ok("Ethernet0") is False
+
+    def test_converged_peer_reads_its_own_interface(self):
+        host = make_converged_host()
+        with patch.object(host, "_docker_exec", return_value=docker_ok("ok")) as ex:
+            assert host.iface_macsec_ok("Ethernet1") is True
+            assert ex.call_args.args[0] == 'sonic-db-cli STATE_DB HGET "MACSEC_PORT_TABLE|Ethernet2" state'
+            host.get_dut_iface_mac("Ethernet1")
+            assert ex.call_args.args[0] == "cat /sys/class/net/Ethernet2/address"
 
 
 if __name__ == "__main__":
