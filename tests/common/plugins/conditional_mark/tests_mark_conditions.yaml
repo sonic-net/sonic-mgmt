@@ -5635,7 +5635,8 @@ span/test_erspan_sampling_truncation.py:
     conditions_logical_operator: or
     conditions:
       - "topo_type not in ['t0', 't1']"
-      - "asic_gen != 'spc5' and not (asic_type == 'vpp' and topo_name == 't1-lag-vpp')"
+      # The t1-lag-vpp testbed reports the normalized topology name t1-lag.
+      - "asic_gen != 'spc5' and not (asic_type == 'vpp' and topo_name == 't1-lag')"
 
 span/test_port_mirroring.py:
   xfail:

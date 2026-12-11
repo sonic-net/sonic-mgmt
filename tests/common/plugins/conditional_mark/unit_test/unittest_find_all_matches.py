@@ -77,9 +77,10 @@ class TestFindAllMatches(unittest.TestCase):
         conditions = load_conditions(session)
         nodeid = "span/test_erspan_sampling_truncation.py::test_switch_capability_reported_boolean"
         cases = [
-            ("vpp", "", "t1", "t1-lag-vpp", False),
-            ("vpp", "", "t0", "t0-vpp", True),
-            ("vpp", "", "t1", "t1-lag", True),
+            ("vpp", "td2", "t1", "t1-lag", False),
+            ("vpp", "td2", "t1", "t1-lag-vpp", True),
+            ("vpp", "td2", "t0", "t0", True),
+            ("vpp", "td2", "t1", "t1", True),
             ("vs", "", "t1", "t1-lag", True),
             ("mellanox", "spc5", "t0", "t0", False),
             ("mellanox", "spc5", "t1", "t1-lag", False),
