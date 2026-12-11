@@ -85,6 +85,8 @@ __all__ = [
     # DUT-side data
     "scheduler_weights", "disable_wred", "restore_wred", "pfc_counters",
     "ecn_queue_latency_caps", "dut_port_speed_gbps",
+    "enable_ecn_marked_counterpoll", "restore_ecn_marked_counterpoll",
+    "clear_ecn_marked_counters", "ecn_marked_counters",
     "queue_counters", "queue_stats",
     # analysis + checks
     "dwrr_expected_rates", "make_check", "assert_queries",
@@ -697,6 +699,110 @@ def restore_wred(saved):
             db_cli = duthost.get_port_asic_instance(intf).sonic_db_cli
             duthost.shell(f'{db_cli} CONFIG_DB hset "QUEUE|{intf}|{q}" wred_profile "{prof}"')
             logger.info(f"WRED restored on {duthost.hostname} QUEUE|{intf}|{q} -> {prof}")
+
+
+def enable_ecn_marked_counterpoll(snappi_dut_port_map):
+    """
+    Enable the WRED/ECN per-queue counter poll ('counterpoll wredqueue') on every DUT
+    in the port map so SAI_QUEUE_STAT_WRED_ECN_MARKED_PACKETS is populated in
+    COUNTERS_DB. That stat reads N/A while the poll is disabled (the default on many
+    SKUs), which is why TC3's ECN-CE check is otherwise tester-side only.
+
+    Only enabled where the DUT actually advertises the 'wredqueue' type. Returns a
+    restore token {duthost: prior_status_or_None} for restore_ecn_marked_counterpoll();
+    the value is None where the type is unsupported (nothing to restore).
+    """
+    from tests.common.helpers.counterpoll_helper import ConterpollHelper
+    from tests.common.constants import CounterpollConstants
+    saved = {}
+    for duthost in snappi_dut_port_map:
+        name = getattr(duthost, "hostname", str(duthost))
+        try:
+            available = ConterpollHelper.get_available_counterpoll_types(duthost)
+        except Exception as exc:                        # noqa: BLE001 - best-effort enable
+            logger.warning(f"{name}: cannot list counterpoll types ({exc}); "
+                           "DUT EcnMarked counter stays N/A")
+            saved[duthost] = None
+            continue
+        if CounterpollConstants.WRED_QUEUE not in available:
+            logger.info(f"{name}: counterpoll '{CounterpollConstants.WRED_QUEUE}' not supported; "
+                        "DUT EcnMarked counter stays N/A")
+            saved[duthost] = None
+            continue
+        parsed = ConterpollHelper.get_parsed_counterpoll_show(
+            ConterpollHelper.get_counterpoll_show_output(duthost))
+        prior = parsed.get(CounterpollConstants.WRED_ECN_QUEUE_STAT_TYPE, {}).get(
+            CounterpollConstants.STATUS)
+        saved[duthost] = prior
+        ConterpollHelper.enable_counterpoll(duthost, [CounterpollConstants.WRED_QUEUE])
+        logger.info(f"{name}: enabled counterpoll '{CounterpollConstants.WRED_QUEUE}' (was {prior})")
+    return saved
+
+
+def restore_ecn_marked_counterpoll(saved):
+    """
+    Undo enable_ecn_marked_counterpoll(): disable the poll again only on DUTs where it
+    was disabled before the test (leave it on where it was already enabled, and skip
+    DUTs where it is unsupported). Never fails the test on a restore error.
+    """
+    from tests.common.helpers.counterpoll_helper import ConterpollHelper
+    from tests.common.constants import CounterpollConstants
+    for duthost, prior in (saved or {}).items():
+        if prior is None or str(prior).lower().startswith("enable"):
+            continue                                    # unsupported, or already on before us
+        try:
+            ConterpollHelper.disable_counterpoll(duthost, [CounterpollConstants.WRED_QUEUE])
+            logger.info(f"{getattr(duthost, 'hostname', duthost)}: restored counterpoll "
+                        f"'{CounterpollConstants.WRED_QUEUE}' to disabled")
+        except Exception as exc:                         # noqa: BLE001 - best-effort restore
+            logger.warning(f"Could not restore wredqueue counterpoll: {exc}")
+
+
+def clear_ecn_marked_counters(snappi_dut_port_map):
+    """
+    Reset the WRED/ECN-marked queue counters (`sonic-clear queue wredcounters`) so a
+    subsequent ecn_marked_counters() read reflects only the next run. `sonic-clear
+    queuecounters` (what run_rocev2_step issues) does NOT clear these - they keep a
+    separate saved-counters snapshot - so a test that reads EcnMarked must clear here.
+    """
+    for duthost in snappi_dut_port_map:
+        duthost.command("sonic-clear queue wredcounters")
+
+
+def ecn_marked_counters(snappi_dut_port_map, queues):
+    """
+    Per (dut, interface, snappi_port) DUT-side ECN-marked packet count on the given
+    egress queue(s), parsed from `show queue wredcounters <ns> --json` (the
+    EcnMarked/pkts column == SAI_QUEUE_STAT_WRED_ECN_MARKED_PACKETS). This is the DUT's
+    OWN view of ECN-CE marking, for matching against the tester's ecn_ce_rx.
+
+    Requires enable_ecn_marked_counterpoll() first; clear_ecn_marked_counters() before
+    the run so the reading is per-run. A queue the SKU does not populate reads "N/A" ->
+    None (shown as <NA>), so the caller can fall back to the tester-side check.
+    Columns: "EcnMarked<q>" per queue.
+    """
+    qnums = _q_nums(queues)
+    rows = []
+    for duthost, ports in snappi_dut_port_map.items():
+        dut_name = getattr(duthost, "hostname", str(duthost))
+        # Interfaces on one DUT can span ASICs; query each namespace once and merge.
+        wred = {}
+        for ns_opt in {duthost.get_port_asic_instance(intf).cli_ns_option for intf in ports}:
+            wred.update(json.loads(duthost.shell(f"show queue wredcounters {ns_opt} --json")["stdout"]))
+        for intf, snappi_port in ports.items():
+            row = {"dut": dut_name, "dut_interface": intf, "snappi_port": snappi_port}
+            qcs = wred.get(intf, {})
+            for q in qnums:
+                raw = str(qcs.get(f"UC{q}", {}).get("ecnmarkedpacket", "N/A")).strip()
+                val = None
+                if raw and raw.upper() != "N/A":
+                    try:
+                        val = int(raw.replace(",", ""))
+                    except ValueError:
+                        val = None
+                row[f"EcnMarked{q}"] = val
+            rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def pfc_counters(snappi_dut_port_map, direction="Tx"):
