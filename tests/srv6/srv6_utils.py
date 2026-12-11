@@ -720,6 +720,125 @@ def verify_asic_db_sid_entry_exist(duthost, sonic_db_cli):
     return len(asic_db_my_sids.strip()) > 0
 
 
+L3_ADJ_PREFIX = "fd00:1"
+
+
+def _portchannel_members(mg_facts):
+    members = set()
+    for pc in mg_facts.get("minigraph_portchannels", {}).values():
+        members.update(pc.get("members", []))
+    return members
+
+
+def _vlan_id_by_member(mg_facts):
+    mapping = {}
+    for vlan_name, vlan_info in mg_facts.get("minigraph_vlans", {}).items():
+        vlanid = str(vlan_info.get("vlanid") or vlan_name.replace("Vlan", ""))
+        for member in vlan_info.get("members", []):
+            mapping[member] = vlanid
+    return mapping
+
+
+def get_regular_ethernet_ports(dut, tbinfo, count=2):
+    """Select regular Ethernet ports (never PortChannel or LAG members)."""
+    mg_facts = dut.get_extended_minigraph_facts(tbinfo)
+    ports_map = mg_facts["minigraph_ptf_indices"]
+    if len(ports_map) == 0:
+        pytest.skip("No PTF ports found for {}".format(dut))
+
+    pc_members = _portchannel_members(mg_facts)
+    vlan_of = _vlan_id_by_member(mg_facts)
+    candidates = []
+    for intf, ptf_id in ports_map.items():
+        if not intf.startswith("Ethernet"):
+            continue
+        if intf in pc_members:
+            logger.info("Skip PortChannel member {} as outgoing interface".format(intf))
+            continue
+        if intf not in vlan_of:
+            logger.info("Skip {} (not a VLAN member; unused or not a PTF downlink)".format(intf))
+            continue
+        candidates.append({"intf": intf, "ptf_ids": [ptf_id], "vlanid": vlan_of[intf]})
+
+    def _eth_num(name):
+        return int(''.join(ch for ch in name if ch.isdigit()) or 0)
+
+    candidates.sort(key=lambda item: _eth_num(item["intf"]))
+    pytest_assert(len(candidates) >= count,
+                  "Need {} regular Ethernet interfaces, found {}".format(count, len(candidates)))
+    selected = candidates[:count]
+    for item in selected:
+        logger.info("Selected regular outgoing interface {} ptf {} vlan {}".format(
+            item["intf"], item["ptf_ids"], item["vlanid"]))
+    return selected
+
+
+def _ipv6_neighbor_ready(duthost, neighbor_ip):
+    try:
+        return bool(get_neighbor_mac(duthost, neighbor_ip))
+    except Exception:
+        return False
+
+
+def prepare_l3_ethernet_ports(duthost, ptfhost, tbinfo, count=2):
+    """Convert regular VLAN Ethernets to routed ports with PTF IPv6 adj."""
+    from tests.common.utilities import wait_until
+    selected = get_regular_ethernet_ports(duthost, tbinfo, count)
+    prepared = []
+    try:
+        for idx, item in enumerate(selected, start=1):
+            intf = item["intf"]
+            dut_ip = "{}:{}::1".format(L3_ADJ_PREFIX, idx)
+            nhip = "{}:{}::2".format(L3_ADJ_PREFIX, idx)
+            ptf_id = item["ptf_ids"][0]
+            rec = {
+                "intf": intf,
+                "dut_ip": dut_ip,
+                "nhip": nhip,
+                "ptf_ids": item["ptf_ids"],
+                "vlanid": item["vlanid"],
+                "ptf_id": ptf_id,
+                "ptf_mac": ""
+            }
+            # Track the port before mutating so a later failure can roll it back
+            prepared.append(rec)
+            if item["vlanid"]:
+                duthost.command("config vlan member del {} {}".format(item["vlanid"], intf))
+            duthost.command("config interface ip add {} {}/64".format(intf, dut_ip))
+            ptfhost.shell("ip -6 addr add {}/64 dev eth{}".format(nhip, ptf_id), module_ignore_errors=True)
+            rec["ptf_mac"] = ptfhost.shell("cat /sys/class/net/eth{}/address".format(ptf_id))["stdout"].strip()
+
+            def _addr_ready(intf=rec["intf"], dut_ip=rec["dut_ip"]):
+                return dut_ip in duthost.command("ip -6 addr show {}".format(intf))["stdout"]
+
+            pytest_assert(wait_until(30, 2, 0, _addr_ready),
+                          "DUT IPv6 {} did not appear on {}".format(rec["dut_ip"], rec["intf"]))
+            duthost.shell("ip -6 neigh replace {} lladdr {} dev {}".format(
+                rec["nhip"], rec["ptf_mac"], rec["intf"]))
+
+            def _ready(neighbor_ip=rec["nhip"]):
+                duthost.shell("ping6 -c 1 -W 2 {}".format(neighbor_ip), module_ignore_errors=True)
+                return _ipv6_neighbor_ready(duthost, neighbor_ip)
+
+            pytest_assert(wait_until(60, 2, 1, _ready),
+                          "No IPv6 neighbor {} on {}".format(rec["nhip"], rec["intf"]))
+        return prepared
+    except Exception:
+        cleanup_l3_ethernet_ports(duthost, ptfhost, prepared)
+        raise
+
+
+def cleanup_l3_ethernet_ports(duthost, ptfhost, prepared):
+    for rec in prepared:
+        duthost.command("config interface ip remove {} {}/64".format(rec["intf"], rec["dut_ip"]),
+                        module_ignore_errors=True)
+        if rec.get("vlanid"):
+            duthost.command("config vlan member add -u {} {}".format(rec["vlanid"], rec["intf"]),
+                            module_ignore_errors=True)
+        ptfhost.shell("ip -6 addr del {}/64 dev eth{}".format(rec["nhip"], rec["ptf_id"]),
+                      module_ignore_errors=True)
+
+
 def get_ptf_src_port_and_dut_port_and_neighbor(dut, tbinfo):
     """Get the PTF port mapping for the duthost or an asic of the duthost"""
     dut_mg_facts = dut.get_extended_minigraph_facts(tbinfo)
@@ -756,6 +875,9 @@ def get_ptf_src_port_and_dut_port_and_neighbor(dut, tbinfo):
 
 
 def run_srv6_traffic_test(duthost, dut_mac, ptf_src_ports, neighbor_ip, ptfadapter, ptfhost, with_srh):
+    if with_srh and duthost.facts["asic_type"] == "cisco-8000":
+        pytest.skip("skip, cisco-8000 does not support srh")
+
     # Convert single port to list for uniform handling
     if isinstance(ptf_src_ports, int):
         ptf_src_ports_list = [ptf_src_ports]
@@ -793,6 +915,44 @@ def run_srv6_traffic_test(duthost, dut_mac, ptf_src_ports, neighbor_ip, ptfadapt
         expected_pkt['IPv6'].hlim -= 1
         logger.debug("Expected packet #{}: {}".format(i, expected_pkt.summary()))
         runSendReceive(injected_pkt, ptf_src_port, expected_pkt, ptf_src_ports_list, True, ptfadapter)
+
+
+def run_srv6_traffic_test_ua(duthost, dut_mac, ptf_tx_port, ptf_rx_ports, neighbor_ip,
+                             srv6_sid, ptfadapter, ptfhost, with_srh):
+    """Send uA traffic from one PTF port and expect it on the programmed egress ports."""
+    if with_srh and duthost.facts["asic_type"] == "cisco-8000":
+        pytest.skip("skip, cisco-8000 does not support srh")
+
+    device, port = ptfadapter.dataplane.port_to_tuple(ptf_tx_port)
+    ptfhost = ptfadapter.ptfhosts[device]
+    src_mac = ptfadapter.dataplane.get_mac(device, port).decode()
+
+    for i in range(0, 10):
+        # generate a random payload
+        payload = ''.join(random.choices(string.ascii_letters + string.digits, k=20))
+        dstip = "fcbb:bbbb:" + srv6_sid + ":2::"  # for example: 1:fe01
+        if with_srh:
+            injected_pkt = simple_ipv6_sr_packet(
+                eth_dst=dut_mac,
+                eth_src=src_mac,
+                ipv6_src=ptfhost.mgmt_ipv6 if ptfhost.mgmt_ipv6 else "1000::1",
+                ipv6_dst=dstip,
+                srh_seg_left=1,
+                srh_nh=41,
+                inner_frame=IPv6() / UDP(dport=4791) / Raw(load=payload)
+            )
+        else:
+            injected_pkt = Ether(dst=dut_mac, src=src_mac) \
+                           / IPv6(src=ptfhost.mgmt_ipv6 if ptfhost.mgmt_ipv6 else "1000::1", dst=dstip) \
+                           / IPv6() / UDP(dport=4791) / Raw(load=payload)
+
+        expected_pkt = injected_pkt.copy()
+        expected_pkt['Ether'].dst = get_neighbor_mac(duthost, neighbor_ip)
+        expected_pkt['Ether'].src = dut_mac
+        expected_pkt['IPv6'].dst = "fcbb:bbbb:2::"
+        expected_pkt['IPv6'].hlim -= 1
+        logger.debug("Expected packet #{}: {}".format(i, expected_pkt.summary()))
+        runSendReceive(injected_pkt, ptf_tx_port, expected_pkt, ptf_rx_ports, True, ptfadapter)
 
 
 def _normalize_asic_db_mysid_key(key):
@@ -963,6 +1123,9 @@ def run_srv6_no_sid_blackhole_test(setup_uN, ptfadapter, ptfhost, with_srh):
     covers the persistence of that route across a disruption.
     """
     duthost = setup_uN['duthost']
+    if with_srh and duthost.facts["asic_type"] == "cisco-8000":
+        pytest.skip("skip, cisco-8000 does not support srh")
+
     dut_mac = setup_uN['dut_mac']
     dut_port = setup_uN['dut_port']
     ptf_src_ports = setup_uN['ptf_src_ports']
@@ -990,7 +1153,7 @@ def run_srv6_no_sid_blackhole_test(setup_uN, ptfadapter, ptfhost, with_srh):
         before_count = int(portstat[dut_port]['rx_drp'])
     elif duthost.facts["asic_type"] == "mellanox":
         before_count = int(duthost.command(f"show interfaces counters rif {dut_port}")['stdout_lines'][6].split()[0])
-    else:
+    elif duthost.facts["asic_type"] != "cisco-8000":
         pytest.skip("Blackhole drop counter check is not supported for asic_type {}".format(
             duthost.facts["asic_type"]))
 
