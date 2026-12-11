@@ -17,7 +17,8 @@ from copy import copy
 from tests.common.utilities import wait_until
 from tests.common.errors import RunAnsibleModuleFail
 from ipaddress import ip_address, ip_network, IPv4Address, IPv6Address
-from tests.common.fixtures.conn_graph_facts import conn_graph_facts, fanout_graph_facts     # noqa: F401
+from tests.common.fixtures.conn_graph_facts import conn_graph_facts, fanout_graph_facts, \
+    fanout_graph_facts_multidut     # noqa: F401
 from tests.common.snappi_tests.common_helpers import get_addrs_in_subnet, get_peer_snappi_chassis, \
     get_ipv6_addrs_in_subnet, parse_override, pfc_queue_group_size
 from tests.common.snappi_tests.snappi_helpers import SnappiFanoutManager, get_snappi_port_location, \
@@ -597,8 +598,9 @@ def snappi_testbed_config(conn_graph_facts, fanout_graph_facts,     # noqa: F811
         if port_speed is None:
             port_speed = int(snappi_ports[i]['speed'])
 
-        pytest_require(port_speed == int(snappi_ports[i]['speed']),
-                       'Ports have different link speeds')
+        pytest_require(
+            port_speed == int(snappi_ports[i]['speed']),
+            f'Ports have different link speeds:{snappi_ports}')
 
     speed_gbps = int(port_speed/1000)
 
@@ -1233,7 +1235,9 @@ def snappi_dut_base_config(duthost_list,
 
     new_snappi_ports = [dict(list(sp.items()) + [('port_id', i)])
                         for i, sp in enumerate(snappi_ports) if sp['location'] in tgen_ports]
-    pytest_require(len(set([sp['speed'] for sp in new_snappi_ports])) == 1, 'Ports have different link speeds')
+    pytest_require(
+        len(set([sp['speed'] for sp in new_snappi_ports])) == 1,
+        f'Ports have different link speeds:{new_snappi_ports}')
     [config.ports.port(name='Port {}'.format(sp['port_id']), location=sp['location']) for sp in new_snappi_ports]
     speed_gbps = int(int(new_snappi_ports[0]['speed'])/1000)
 
@@ -2085,7 +2089,7 @@ def get_snappi_ports_single_dut(duthosts,  # noqa: F811
 def get_snappi_ports_multi_dut(duthosts,  # noqa: F811
                                tbinfo,  # noqa: F811
                                conn_graph_facts,  # noqa: F811
-                               fanout_graph_facts_multidut,
+                               fanout_graph_facts_multidut,  # noqa: F811
                                ):  # noqa: F811
     """
     Populate snappi ports and connected DUT ports info of T1 and T2 testbed and returns as a list
@@ -2678,12 +2682,16 @@ def tgen_port_info(request: pytest.FixtureRequest, snappi_port_selection, get_sn
         speed, category = flatten_skeleton_parameter.split("-")
 
         if float(speed) not in snappi_port_selection or category not in snappi_port_selection[float(speed)]:
-            pytest.skip(f"Unsupported combination for {flatten_skeleton_parameter}")
+            pytest.skip(
+                f"Unsupported combination for {speed} & {category}. "
+                f"Got:snappi_port_selection:{snappi_port_selection}")
 
         snappi_ports = snappi_port_selection[float(speed)][category]
 
         if not snappi_ports:
-            pytest.skip(f"Unsupported combination for {flatten_skeleton_parameter}")
+            pytest.skip(
+                f"Unsupported combination for {speed} & {category}. "
+                f"Got:snappi_port_selection:{snappi_port_selection}")
 
         testbed_config, port_config_list, snappi_ports = snappi_dut_base_config(
             duthosts, snappi_ports, snappi_api, setup=True)
