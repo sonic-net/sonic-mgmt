@@ -19,16 +19,25 @@ Phased run (mirrors plan steps 3/4/5):
     recovery  - admin-UP the uplink; traffic returns (resilient ECMP) or stays on
                 the alternate - both allowed by the plan (step 5).
 
-Checks:
-    * HARD: no frame drops across the whole event (frame_delta <= DROP_TOLERANCE_PCT
-      of tx) on the lossless fabric; and failover actually happened (the downed
-      uplink froze while others picked up the traffic).
-    * OBSERVATIONAL (log): per-phase uplink distribution and whether traffic
-      returned to the restored link (resilient-ECMP behavior is config-dependent).
+Checks (all HARD unless noted):
+    * no frame drops across the whole event (frame_delta <= DROP_TOLERANCE_PCT of tx)
+      on the lossless fabric;
+    * failover actually happened (the downed uplink froze while others picked up the traffic);
+    * every flow keeps receiving >= MIN_PHASE_RX_RATIO of its baseline through BOTH the
+      failover and recovery steady windows (no stalled flow);
+    * all messages complete (message_complete_rx == message_tx, message_fail == 0) and
+      sequence errors stay within SEQ_ERR_TOLERANCE_PCT (reorder on ECMP re-hash is expected);
+    * on restore the victim uplink comes operationally UP and, by default
+      (EXPECT_RESTORED_LINK_REUSE), carries traffic again;
+    * latency within the DUT-derived congestion caps on Q3.
+    * OBSERVATIONAL (log): per-phase uplink distribution and WHICH uplink flows re-hash to
+      on restore - back to the victim (standard ECMP) vs staying on the alternates
+      (resilient ECMP) - both allowed by the plan.
 
 """
 import pytest
 import logging
+import time
 
 from snappi_tests.rocev2.files.helper import *   # lib + re-exported fixtures
 
@@ -37,7 +46,11 @@ logger = logging.getLogger(__name__)
 pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
 
 BASELINE_SEC = 15          # step 3: traffic steady before failover
-SETTLE_SEC = 5             # let a link up/down propagate (SAI/port state) before measuring
+SETTLE_SEC = 5             # nominal settle shown in the timeline log only
+LINK_STATE_TIMEOUT_SEC = 30  # bounded wait for a fabric uplink oper state to change:
+LINK_STATE_POLL_SEC = 1      # wait on the real oper state, not a fixed sleep, so a slow
+#                              400G/FEC link can't start the measurement window before it carries
+#                              traffic (which made the recovery reuse assert flaky).
 FAILOVER_SEC = 15          # step 4: steady window with the uplink down
 RECOVERY_SEC = 15          # step 5: steady window after restoring the uplink
 DATA_QUEUE = 3             # lossless data queue; DSCP from the DUT map
@@ -100,6 +113,21 @@ def _phase_table(delta_df, victim, down_victim):
     return df[["dut", "uplink_port", "peer", "peer_port", "pkts_this_phase", "role"]]
 
 
+def _wait_oper(host, port, want, timeout=LINK_STATE_TIMEOUT_SEC, poll=LINK_STATE_POLL_SEC):
+    """Read + bounded-wait a DUT port's oper state to reach `want` ('up'/'down'), then
+    return the final oper state. Best-effort: logs a warning (never raises) on timeout, so a
+    slow 400G/FEC link neither hangs the run nor starts a measurement window before the link
+    actually carries traffic. Used for the shutdown, the restore, the recovery
+    acceptance read, and the finally cleanup - one place for the whole read+wait+warn pattern."""
+    def _is():
+        return host.get_interfaces_status().get(port, {}).get("oper", "unknown") == want
+    if not wait_until(timeout, poll, 0, _is):
+        logger.warning(f"[DUT] {port} still oper="
+                       f"{host.get_interfaces_status().get(port, {}).get('oper', 'unknown')} "
+                       f"{timeout}s after target '{want}'; proceeding")
+    return host.get_interfaces_status().get(port, {}).get("oper", "unknown")
+
+
 def _flow_tx_rx(api):
     """{flow_name: {port_tx, port_rx, tx, rx}} from LIVE per-QP tester stats (sending flows
     only). Safe mid-run: reads live counters, same path as is_traffic_stopped."""
@@ -137,8 +165,10 @@ def test_rocev2_failover(
                         prio_dscp_map,
                     ):
     """
-    Cross-leaf RoCEv2; drop + restore a sender-leaf uplink mid-traffic. HARD: no
-    drops across the event + failover observed. Recovery behavior observational.
+    Cross-leaf RoCEv2; drop + restore a sender-leaf uplink mid-traffic. HARD: no drops
+    across the event, failover observed, every flow keeps receiving through both steady
+    windows, all messages complete, and the restored uplink comes oper-up and (by default)
+    carries traffic again. WHICH uplink flows re-hash to on restore is observational.
     """
     snappi_port_list = get_snappi_ports
     pytest_require(len(snappi_port_list) >= 2, "Need minimum of 2 ports")
@@ -212,6 +242,7 @@ def test_rocev2_failover(
         start_stop(snappi_api, operation="start", op_type="protocols")
         clear_fabric_counters(fabric)   # leaves + spine, so egress reads per-run deltas
         start_stop(snappi_api, operation="start", op_type="traffic")
+        t_traffic_start = time.time()   # baseline counter is cumulative since here
 
         logger.info(
             "\n===== TC10 verification sources =====\n"
@@ -221,7 +252,8 @@ def test_rocev2_failover(
         # ---- baseline (step 3): which uplinks carry traffic, and pick the victim ----
         wait(BASELINE_SEC, "baseline traffic before failover")
         egress_before = leaf_egress_counters(sender_host, uplinks)
-        fx_base = _flow_tx_rx(snappi_api)          # per-flow baseline (cumulative over BASELINE_SEC)
+        fx_base = _flow_tx_rx(snappi_api)          # per-flow baseline (cumulative since traffic start)
+        t_base = time.time()
         base_active = egress_before[pd.to_numeric(egress_before["tx_pkts"], errors="coerce") > ACTIVE_UPLINK_THRESH]
         pytest_assert(not base_active.empty, "No uplink carried traffic at baseline - cannot test failover")
         victim = base_active.sort_values("tx_pkts", ascending=False).iloc[0]["uplink_port"]
@@ -236,12 +268,14 @@ def test_rocev2_failover(
         #      (snapshot AFTER the shutdown propagates, so the victim reads ~0 rather
         #      than the residual that flows before the port actually goes down). ----
         set_link_state(sender_host, victim, up=False)
-        wait(SETTLE_SEC, "for the uplink shutdown to propagate")
+        _wait_oper(sender_host, victim, "down")   # wait on real oper state, not a fixed sleep
         egress_down_start = leaf_egress_counters(sender_host, uplinks)
         fx_down_start = _flow_tx_rx(snappi_api)
+        t_down_start = time.time()
         wait(FAILOVER_SEC, "steady traffic with the uplink DOWN (failover)")
         egress_down = leaf_egress_counters(sender_host, uplinks)
         fx_down = _flow_tx_rx(snappi_api)
+        t_down = time.time()
         fail_delta = _egress_delta(egress_down, egress_down_start)
         fail_tbl = _phase_table(fail_delta, victim, down_victim=True)
         moved_to = fail_tbl[fail_tbl["role"] == "carrying"]["uplink_port"].tolist()
@@ -252,12 +286,14 @@ def test_rocev2_failover(
 
         # ---- recovery (step 5): restore the victim; measure the STEADY window ----
         set_link_state(sender_host, victim, up=True)
-        wait(SETTLE_SEC, "for the uplink startup to propagate")
+        _wait_oper(sender_host, victim, "up")   # wait for oper up before measuring recovery
         egress_up_start = leaf_egress_counters(sender_host, uplinks)
         fx_up_start = _flow_tx_rx(snappi_api)
+        t_up_start = time.time()
         wait(RECOVERY_SEC, "steady traffic after restoring the uplink (recovery)")
         egress_up = leaf_egress_counters(sender_host, uplinks)
         fx_up = _flow_tx_rx(snappi_api)
+        t_up = time.time()
         rec_delta = _egress_delta(egress_up, egress_up_start)
         rec_tbl = _phase_table(rec_delta, victim, down_victim=False)
         logger.info(f"[DUT] recovery: {victim} restored. Packets per uplink during the RECOVERY window:\n"
@@ -326,9 +362,12 @@ def test_rocev2_failover(
         # ===== per-phase, per-flow validation (findings #1/#2/#3) =====
         # Each steady window is measured in isolation so a concentrated failover outage cannot be
         # diluted by clean baseline/recovery traffic (the whole-run average could hide it).
-        base_rate = {fn: (v["rx"] / BASELINE_SEC) for fn, v in fx_base.items()}
-        fail_flow = _phase_flow_delta(fx_down, fx_down_start, FAILOVER_SEC)
-        rec_flow = _phase_flow_delta(fx_up, fx_up_start, RECOVERY_SEC)
+        # Divide by the REAL elapsed time of each window : the counters are cumulative and
+        # the snapshots carry portstat/get_stats latency, so the nominal *_SEC constants skew rates.
+        base_elapsed = max(t_base - t_traffic_start, 1e-9)
+        base_rate = {fn: (v["rx"] / base_elapsed) for fn, v in fx_base.items()}
+        fail_flow = _phase_flow_delta(fx_down, fx_down_start, t_down - t_down_start)
+        rec_flow = _phase_flow_delta(fx_up, fx_up_start, t_up - t_up_start)
         logger.info(f"[TESTER] failover: per-flow reception during the DOWN window:\n"
                     f"{tabulate(fail_flow, headers='keys', tablefmt='psql')}")
         logger.info(f"[TESTER] recovery: per-flow reception during the RECOVERY window:\n"
@@ -392,10 +431,11 @@ def test_rocev2_failover(
             pd.to_numeric(flow_df["frame_sequence_error"], errors="coerce")
             / pd.to_numeric(flow_df["data_frames_tx"], errors="coerce").replace(0, pd.NA) * 100)
         proto_checks = [
-            make_check("data_frames_tx > 0 and message_complete_rx < message_tx",
+            make_check("data_frames_tx > 0 and (message_complete_rx < message_tx or message_fail > 0)",
                        ["flow_name", "port_tx", "port_rx", "message_tx", "message_complete_rx", "message_fail"],
                        "All messages complete (RoCEv2 recovered any failover loss)",
-                       "message_complete_rx == message_tx required for every sending flow"),
+                       "message_complete_rx == message_tx and message_fail == 0 required for every "
+                       "sending flow (NAKs/retransmits during failover are expected and allowed)"),
             make_check(f"data_frames_tx > 0 and seq_err_pct > {SEQ_ERR_TOLERANCE_PCT}",
                        ["flow_name", "port_tx", "port_rx", "frame_sequence_error", "seq_err_pct"],
                        "Sequence errors within tolerance",
@@ -406,7 +446,7 @@ def test_rocev2_failover(
         # #2: recovery is an acceptance criterion, not just observed. Plan: "traffic shall resume
         # using the restored egress link." Assert the link is operationally up and (by default)
         # carrying traffic again; relax the reuse expectation for resilient-hashing testbeds.
-        oper = sender_host.get_interfaces_status().get(victim, {}).get("oper", "unknown")
+        oper = _wait_oper(sender_host, victim, "up")
         pytest_assert(oper == "up",
                       f"Restored uplink {victim} did not come back operationally up (oper={oper})")
         if EXPECT_RESTORED_LINK_REUSE:
@@ -424,7 +464,8 @@ def test_rocev2_failover(
                       f"Traffic did not move to other uplinks after shutdown (others delta {others_down:.0f}):\n"
                       f"{tabulate(fail_delta, headers='keys', tablefmt='psql')}")
 
-        # ===== plain-English timeline of the whole event =====
+        # ===== plain-English timeline of the whole event (t markers are nominal: the real
+        #       settle is a bounded wait on the port oper state, usually shorter) =====
         t1, t2 = BASELINE_SEC, BASELINE_SEC + SETTLE_SEC
         t3 = t2 + FAILOVER_SEC
         t4, t5 = t3 + SETTLE_SEC, t3 + SETTLE_SEC + RECOVERY_SEC
@@ -435,10 +476,10 @@ def test_rocev2_failover(
             f" t+{0:02d}s  baseline : {len(pairs)} flows up. carrying uplinks: "
             f"{base_active['uplink_port'].tolist()} (of {len(uplinks)}).\n"
             f" t+{t1:02d}s  ACTION   : shut {victim} (busiest uplink -> {peer_str}). "
-            f"wait {SETTLE_SEC}s for the port to go down.\n"
+            f"wait for the port to go oper-down.\n"
             f" t+{t2:02d}s  failover : {victim} now ~0 pkts; traffic re-hashed onto {moved_to}.\n"
             f"                 every flow still receiving (min {min_fail_pct:.1f}% of baseline) -> no stall.\n"
-            f" t+{t3:02d}s  ACTION   : restore {victim}. wait {SETTLE_SEC}s for the port to come up.\n"
+            f" t+{t3:02d}s  ACTION   : restore {victim}. wait for the port to come oper-up.\n"
             f" t+{t4:02d}s  recovery : {victim} oper=up and carrying traffic again ({behavior}).\n"
             f" t+{t5:02d}s  stop     : all flows messages tx==complete: {all_complete}; "
             f"seq_err < {SEQ_ERR_TOLERANCE_PCT}%; frame loss < {DROP_TOLERANCE_PCT}%.\n"
@@ -466,6 +507,9 @@ def test_rocev2_failover(
         if victim is not None:
             try:
                 set_link_state(sender_host, victim, up=True)
+                # wait for oper up so the next test doesn't start mid-reconvergence
+                # (_wait_oper logs a warning on timeout; it never raises).
+                _wait_oper(sender_host, victim, "up")
             except Exception as e:
                 logger.warning(f"Could not restore link {victim}: {e}")
         start_stop(snappi_api, operation="stop", op_type="traffic", wait_convergence=False)
