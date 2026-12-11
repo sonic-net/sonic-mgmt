@@ -81,11 +81,6 @@ acl/null_route/test_null_route_helper.py:
       - "'m1' in topo_type"
 
 acl/test_acl.py:
-  skip:
-    reason: "Skip acl for isolated-v6 topology"
-    conditions:
-      - "'isolated-v6' in topo_name and https://github.com/sonic-net/sonic-mgmt/issues/18077"
-      - "asic_type in ['broadcom']"
   xfail:
     reason: "Test case has issue on the t0-isolated-d256u256s2 topo."
     conditions:
@@ -186,13 +181,6 @@ arp/test_arp_dualtor.py::test_arp_update_for_failed_standby_neighbor[IPv6]:
              See https://github.com/sonic-net/sonic-mgmt/issues/29501"
     conditions:
       - "asic_type == 'vpp' and https://github.com/sonic-net/sonic-mgmt/issues/29501"
-
-arp/test_arp_dualtor.py::test_ipv6_na_after_failed_neighbor_moves_to_incomplete:
-  xfail:
-    reason: "Deleting a resolved IPv6 VLAN neighbor can leave a stale NEIGH_FAILED_TABLE entry, which fails the
-             failed-neighbor check in setup or teardown. See https://github.com/sonic-net/sonic-swss/issues/5074"
-    conditions:
-      - "https://github.com/sonic-net/sonic-swss/issues/5074"
 
 arp/test_arp_dualtor.py::test_standby_unsolicited_neigh_learning[IPv4-active-standby]:
   skip:
@@ -341,10 +329,8 @@ bfd/test_bfd.py::test_bfd_basic:
 
 bfd/test_bfd.py::test_bfd_echo_mode:
   skip:
-    reason: "https://github.com/sonic-net/sonic-mgmt/issues/14087 / KVM do not support bfd test"
-    conditions_logical_operator: or
+    reason: "KVM do not support bfd test"
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/14087"
       - "asic_type in ['vs']"
 
 bfd/test_bfd.py::test_bfd_scale:
@@ -442,7 +428,6 @@ bgp/test_bgp_bbr.py:
     conditions:
       - "'t1' not in topo_type"
       - "platform in ['x86_64-8111_32eh_o-r0', 'x86_64-8122_64eh_o-r0', 'x86_64-8122_64ehf_o-r0']"
-      - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-mgmt/issues/17598"
       - "'isolated' in topo_name"
   xfail:
     reason: "xfail for IPv6-only topologies, with issue it try to parse with IPv4 style"
@@ -475,11 +460,9 @@ bgp/test_bgp_dual_asn.py::test_bgp_dual_asn_v4:
 
 bgp/test_bgp_gr_helper.py:
   skip:
-    reason: 'bgp graceful restarted is not a supported feature for T2 and skip in KVM for failing with new cEOS image'
-    conditions_logical_operator: or
+    reason: 'bgp graceful restarted is not a supported feature for T2'
     conditions:
       - "'t2' in topo_name or topo_type in ['lrh', 'urh']"
-      - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-mgmt/issues/18788"
 
 bgp/test_bgp_gr_helper.py::test_bgp_gr_helper_routes_perserved:
   xfail:
@@ -567,12 +550,6 @@ bgp/test_bgp_sentinel.py::test_bgp_sentinel[IPv4:
     reason: "Skip for IPv6-only topologies"
     conditions:
       - "'-v6-' in topo_name"
-
-bgp/test_bgp_sentinel.py::test_bgp_sentinel[IPv6:
-  xfail:
-    reason: "xfail for GH issue 23938"
-    conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/23938"
 
 bgp/test_bgp_session.py::test_bgp_session_interface_down:
   xfail:
@@ -843,15 +820,6 @@ cacl/test_ebtables_application.py:
       - "asic_type in ['vs']"
 
 #######################################
-#####             clock           #####
-#######################################
-clock/test_clock.py::test_config_clock_timezone:
-  xfail:
-    reason: "xfail due to github issue https://github.com/sonic-net/sonic-buildimage/issues/24562"
-    conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/24562 and asic_type in ['mellanox', 'nvidia', 'vs']"
-
-#######################################
 #####           configlet         #####
 #######################################
 configlet:
@@ -1037,7 +1005,6 @@ dash/test_dash_smartswitch_vnet.py:
     conditions:
       - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-mgmt/issues/16407"
       - "hwsku not in ['Cisco-8102-28FH-DPU-O-T1', 'Mellanox-SN4280-O8C40', 'Mellanox-SN4280-O28', 'Cisco-8102-28FH-DPU-O']"
-      - "https://github.com/sonic-net/sonic-buildimage/issues/25147 and asic_type in ['mellanox', 'nvidia']"
 
 dash/test_dash_vnet.py:
   skip:
@@ -1073,14 +1040,6 @@ dash/test_relaxed_match_negative.py:
     conditions:
       - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-mgmt/issues/16407"
 
-#######################################
-#####       db_migrator           #####
-#######################################
-db_migrator/test_migrate_dns.py::test_migrate_dns_03:
-  xfail:
-    reason: "db_migrator does not support SonicQosProfile in minigraph"
-    conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/22120"
 
 #######################################
 #####            decap            #####
@@ -1403,12 +1362,6 @@ dns/static_dns/test_static_dns.py::TestStaticMgmtPortIP::test_dynamic_dns_not_wo
     conditions:
       - "'bmc' in topo_type and https://github.com/sonic-net/sonic-mgmt/issues/27308"
 
-dns/static_dns/test_static_dns.py::test_static_dns_basic:
-  skip:
-    reason: "Found regression issue on multi-asic platform, need to skip for multi-asic platform until the issue is fixed."
-    conditions:
-      - "(is_multi_asic==True) and (asic_type in ['vs']) and https://github.com/sonic-net/sonic-mgmt/issues/23880"
-
 #######################################
 #####         drop_packets        #####
 #######################################
@@ -1476,13 +1429,6 @@ dualtor/test_bgp_block_loopback1.py:
     reason: "KVM do not support dualtor tunnel functionality, lower tor bgp verify would fail."
     conditions:
       - "asic_type in ['vs']"
-
-dualtor/test_ipinip.py::test_encap_with_mirror_session:
-  xfail:
-     reason: "Testcase ignored on dualtor-aa topology and mellanox setups due to Github issue: https://github.com/sonic-net/sonic-mgmt/issues/8577"
-     conditions:
-       - https://github.com/sonic-net/sonic-mgmt/issues/8577
-       - "'dualtor-aa' in topo_name and asic_type in ['mellanox']"
 
 dualtor/test_mux_port_iptables_entries.py::test_multivlan_mux_port_iptables_entries:
   xfail:
@@ -1581,26 +1527,6 @@ dualtor/test_switchover_failure.py:
     conditions:
       - "asic_type in ['vs']"
       - https://github.com/sonic-net/sonic-mgmt/issues/14247
-
-dualtor/test_tor_ecn.py::test_dscp_to_queue_during_encap_on_standby:
-  xfail:
-     reason: "Testcase ignored on dualtor-aa topology and mellanox setups due to Github issue: https://github.com/sonic-net/sonic-mgmt/issues/8577"
-     conditions:
-       - https://github.com/sonic-net/sonic-mgmt/issues/8577
-       - "'dualtor-aa' in topo_name and asic_type in ['mellanox']"
-
-dualtor/test_tor_ecn.py::test_ecn_during_encap_on_standby:
-  xfail:
-     reason: "Testcase ignored on dualtor-aa topology and mellanox setups due to Github issue: https://github.com/sonic-net/sonic-mgmt/issues/8577"
-     conditions:
-       - https://github.com/sonic-net/sonic-mgmt/issues/8577
-       - "'dualtor-aa' in topo_name and asic_type in ['mellanox']"
-
-dualtor/test_tunnel_memory_leak.py::test_tunnel_memory_leak:
-  skip:
-    reason: "Testcase ignored on dualtor-64 topology due to Github issue: https://github.com/sonic-net/sonic-mgmt/issues/11403"
-    conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/11403 and 'dualtor-64' in topo_name"
 
 dualtor_io:
   skip:
@@ -1850,7 +1776,6 @@ ecmp/test_fgnhg.py:
       - "topo_type not in ['t0']"
       - "asic_type not in ['mellanox']"
       - "https://github.com/sonic-net/sonic-mgmt/issues/7755"
-      - "https://github.com/sonic-net/sonic-mgmt/issues/6558 and 'msn2' in platform"
 
 #######################################
 #####         everflow            #####
@@ -1947,7 +1872,7 @@ everflow/test_everflow_per_interface.py::test_everflow_packet_format\[(ipv6-ersp
     reason: "Skip everflow packet integrity IPv6 test on unsupported platforms"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco', 'cisco-8000', 'marvell', 'mellanox', 'marvell-prestera'] or (asic_subtype in ['broadcom-dnx'] and https://github.com/sonic-net/sonic-swss/issues/2204)"
+      - "asic_type in ['cisco', 'cisco-8000', 'marvell', 'mellanox', 'marvell-prestera']"
       - "'dualtor' in topo_name"
       - "platform in ['x86_64-8800_lc_48h_o-r0', 'x86_64-8800_lc_48h-r0']"
       - "(is_multi_asic==True) and https://github.com/sonic-net/sonic-buildimage/issues/11776"
@@ -1999,7 +1924,7 @@ everflow/test_everflow_per_interface.py::test_everflow_per_interface\[(ipv6-ersp
     reason: "Skip everflow per interface IPv6 test on unsupported platforms"
     conditions_logical_operator: or
     conditions:
-      - "asic_type in ['cisco', 'cisco-8000', 'marvell', 'mellanox', 'marvell-prestera'] or (asic_subtype in ['broadcom-dnx'] and https://github.com/sonic-net/sonic-swss/issues/2204)"
+      - "asic_type in ['cisco', 'cisco-8000', 'marvell', 'mellanox', 'marvell-prestera']"
       - "'dualtor' in topo_name"
       - "platform in ['x86_64-8800_lc_48h_o-r0', 'x86_64-8800_lc_48h-r0']"
       - "(is_multi_asic==True) and https://github.com/sonic-net/sonic-buildimage/issues/11776"
@@ -2402,12 +2327,6 @@ fdb/test_fdb_mac_expire.py:
     conditions:
       - "topo_type not in ['t0', 'm0', 'mx']"
 
-fdb/test_fdb_mac_learning.py::TestFdbMacLearning::testFdbMacLearning:
-  skip:
-    reason: "Skip at dualtor-aa topology due to github issue https://github.com/sonic-net/sonic-mgmt/issues/16110"
-    conditions:
-      - "'dualtor-aa' in topo_name and https://github.com/sonic-net/sonic-mgmt/issues/16110"
-
 fdb/test_fdb_mac_move.py:
   skip:
     reason: "FDB tests require switching ASIC, not available on BMC"
@@ -2680,18 +2599,6 @@ generic_config_updater/test_cacl:
       - "asic_type in ['cisco', 'cisco-8000']"
       - "https://github.com/sonic-net/sonic-buildimage/issues/20378"
 
-generic_config_updater/test_cacl.py::test_cacl_application_nondualtor:
-  xfail:
-    reason: "xfail due to GitHub issue: https://github.com/sonic-net/sonic-buildimage/issues/27584"
-    conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/27584"
-
-generic_config_updater/test_cacl.py::test_cacl_tc1_acl_table_suite:
-  xfail:
-    reason: "xfail due to GitHub issue: https://github.com/sonic-net/sonic-buildimage/issues/27584"
-    conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/27584"
-
 generic_config_updater/test_dhcp_relay.py:
   skip:
     reason: "Need to skip for Cisco backend platform/ generic_config_updater is not a supported feature for T2"
@@ -2774,12 +2681,6 @@ generic_config_updater/test_ecn_config_update.py::test_ecn_config_updates:
       - "release in ['202211']"
       - "https://github.com/sonic-net/sonic-buildimage/issues/22295 and platform in ['x86_64-nvidia_sn5600-r0', 'x86_64-nvidia_sn5640-r0']"
 
-generic_config_updater/test_ecn_config_update.py::test_ecn_config_updates[None-replace-green_max_threshold]:
-  xfail:
-    reason: "Xfail due to GH issue: https://github.com/sonic-net/sonic-mgmt/issues/23597"
-    conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/23597 and platform in ['x86_64-nvidia_sn5640-r0']"
-
 generic_config_updater/test_eth_interface.py:
   skip:
     reason: "Ethernet interface config update tests require the PORT table; BMC SONiC image has no PORT table (no front-panel data ports)"
@@ -2789,10 +2690,8 @@ generic_config_updater/test_eth_interface.py:
 generic_config_updater/test_eth_interface.py::test_port_speed_change_oper_status:
   skip:
     reason: 'Skip this test due to misleading StateDB output for valid speed, same known issue as test_update_speed'
-    conditions_logical_operator: "OR"
     conditions:
       - https://github.com/sonic-net/sonic-mgmt/issues/8143
-      - https://github.com/sonic-net/sonic-buildimage/issues/13267
 
 generic_config_updater/test_eth_interface.py::test_replace_fec:
   skip:
@@ -2822,10 +2721,8 @@ generic_config_updater/test_eth_interface.py::test_toggle_pfc_asym:
 generic_config_updater/test_eth_interface.py::test_update_speed:
   skip:
     reason: 'Skip this script due to this not being a production scenario and misleading StateDB output for valid speed'
-    conditions_logical_operator: "OR"
     conditions:
       - https://github.com/sonic-net/sonic-mgmt/issues/8143
-      - https://github.com/sonic-net/sonic-buildimage/issues/13267
 
 generic_config_updater/test_incremental_qos.py:
   skip:
@@ -3181,11 +3078,8 @@ ha/test_ha_split_brain.py:
 #######################################
 hash/test_generic_hash.py:
   skip:
-    reason: "Testcase ignored due to GitHub issue https://github.com/sonic-net/sonic-mgmt/issues/15340 on dualtor aa setup
-             Or Skip for IPv6-only topologies"
-    conditions_logical_operator: or
+    reason: "Skip for IPv6-only topologies"
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/15340 and 'dualtor-aa' in topo_name"
       - "'-v6-' in topo_name"
   xfail:
     reason: "This case is not supported on many platforms and often encounters issues. We can still run it, but we won’t rely on or validate the results. Or test case has issue on the t0-isolated-d256u256s2 topo."
@@ -3332,7 +3226,6 @@ hash/test_generic_hash.py::test_lag_member_flap:
     conditions:
       - "asic_gen == 'spc1'"
       - "asic_type in ['broadcom', 'marvell-teralynx']"
-      - https://github.com/sonic-net/sonic-mgmt/issues/13919
   xfail:
     reason: 'xfail for IPv6-only topologies, need to add support for IPv6-only - https://github.com/sonic-net/sonic-mgmt/issues/20733'
     conditions:
@@ -3382,7 +3275,6 @@ hash/test_generic_hash.py::test_lag_member_remove_add:
     conditions:
       - "asic_gen == 'spc1'"
       - "asic_type in ['broadcom', 'marvell-teralynx']"
-      - https://github.com/sonic-net/sonic-mgmt/issues/13919
   xfail:
     reason: 'xfail for IPv6-only topologies, need to add support for IPv6-only - https://github.com/sonic-net/sonic-mgmt/issues/20733'
     conditions:
@@ -3432,7 +3324,6 @@ hash/test_generic_hash.py::test_nexthop_flap:
     conditions:
       - "asic_gen == 'spc1'"
       - "asic_type in ['broadcom', 'marvell-teralynx']"
-      - https://github.com/sonic-net/sonic-mgmt/issues/13919
   xfail:
     reason: "Flaky hashing behavior using specific combination of hash field and algorithm."
     conditions:
@@ -3927,10 +3818,8 @@ mclag/test_mclag_l3.py:
 #######################################
 memory_checker/test_memory_checker.py:
   skip:
-    reason: "Testcase ignored due to GitHub issue: https://github.com/sonic-net/sonic-buildimage/issues/19295 / Skip this test as it won't impact gnmi show command"
-    conditions_logical_operator: or
+    reason: "Skip this test as it won't impact gnmi show command"
     conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/19295 and 'sn4280' in platform"
       - "release in ['202412']"
 
 #######################################
@@ -4045,12 +3934,6 @@ override_config_table/test_override_config_table.py:
     reason: "Skip on multi-asic platforms as test provided golden config format is not compatible with multi-asics."
     conditions:
       - "is_multi_asic==True"
-
-override_config_table/test_override_config_table.py::test_load_minigraph_with_golden_config:
-  skip:
-    reason: "Test performs multiple config reloads that cause pmon start-limit-hit due to missing sonic.target symlinks after systemd-sonic-generator rework. Fix PRs: sonic-net/sonic-buildimage#25932, sonic-net/sonic-utilities#4314"
-    conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/25931"
 
 #######################################
 ######       packet_trimming       #####
@@ -4199,8 +4082,6 @@ pc/test_lag_member_forwarding.py:
     reason: "Not supported on BRCM before SDK 13.x, found regression issues on multi-asic topology, temperarily skip this test case until the issues are addressed"
     conditions_logical_operator: or
     conditions:
-        - "asic_type in ['broadcom'] and https://github.com/sonic-net/sonic-buildimage/issues/21938"
-        - "asic_type in ['mellanox', 'nvidia'] and https://github.com/sonic-net/sonic-mgmt/issues/17095"
         - "asic_gen in ['q3d'] and https://github.com/sonic-net/sonic-mgmt/issues/22942"
         - "(is_multi_asic==True) and (asic_type in ['vs']) and https://github.com/sonic-net/sonic-buildimage/issues/26741"
 
@@ -4240,12 +4121,6 @@ pc/test_po_voq.py:
     reason: "Skip for non t2 or Skip since there is no portchannel configured or no portchannel member exists in current topology."
     conditions:
       - "('t2' not in topo_name and topo_type not in ['lrh', 'urh']) or num_asic == 0 or len(minigraph_portchannels) == 0 or len(minigraph_portchannels[list(minigraph_portchannels.keys())[0]]['members']) == 0 or asic_type in ['cisco-8000']"
-
-pc/test_retry_count.py:
-  skip:
-    reason: "Found regression issues on multi-asic topology, temperarily skip this test case until the issues are addressed."
-    conditions:
-        - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-buildimage/issues/26742"
 
 #######################################
 #####           pfc               #####
@@ -4314,9 +4189,8 @@ pfcwd/test_pfcwd_all_port_storm.py:
 
 pfcwd/test_pfcwd_all_port_storm.py::TestPfcwdAllPortStorm::test_all_port_storm_restore[IPv6.*:
    xfail:
-     reason: "Xfail due to https://github.com/sonic-net/sonic-mgmt/issues/21067 or https://github.com/sonic-net/sonic-mgmt/issues/21082"
+     reason: "Xfail due to https://github.com/sonic-net/sonic-mgmt/issues/21082"
      conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/21067 and 't0-56' in topo_type and asic_type in ['mellanox']"
       - "https://github.com/sonic-net/sonic-mgmt/issues/21082 and topo_name in ['t0-88-o8c80', 't1-48-lag', 't1-lag', 't1-32-lag', 't1-64-lag'] and asic_type in ['mellanox']"
 
 pfcwd/test_pfcwd_cli.py:
@@ -4418,23 +4292,11 @@ platform_tests/api/test_sfp.py::TestSfpApi::test_reset:
     conditions:
       - "platform in ['x86_64-micas_m2-w6940-128x1-fr4-r0']"
 
-platform_tests/counterpoll/test_counterpoll_watermark.py:
-  xfail:
-    reason: "Testcase fails sporadically due to github issue: https://github.com/sonic-net/sonic-mgmt/issues/24900"
-    conditions:
-    - "https://github.com/sonic-net/sonic-mgmt/issues/24900 and 'ptf' in topo_name and 'sn5640' in platform"
-
 platform_tests/test_intf_fec.py::test_verify_fec_stats_counters:
   skip:
     reason: "Broadcom TH does not support FEC_SYMBOL_ERR at 50G"
     conditions:
       - "'Arista-7060CX-32S-D48C8'in hwsku"
-
-platform_tests/test_reboot.py:
-  skip:
-    reason: "Found regression issues on multi-asic topology, temperarily skip this test case until the issues are addressed."
-    conditions:
-      - "(is_multi_asic==True) and (asic_type in ['vs']) and https://github.com/sonic-net/sonic-buildimage/issues/26743"
 
 platform_tests/test_reboot.py::test_fast_reboot:
   skip:
@@ -4462,19 +4324,15 @@ platform_tests/test_reboot.py::test_watchdog_reboot:
 
 platform_tests/test_reload_config.py::test_reload_configuration:
   xfail:
-    reason: "Test case has issue on the t0-isolated-d256u256s2 topo or smartswitch platform"
-    conditions_logical_operator: or
+    reason: "Test case has issue on the t0-isolated-d256u256s2 topo"
     conditions:
       - "'t0-isolated-d256u256s2' in topo_name and platform in ['x86_64-nvidia_sn5640-r0']"
-      - "https://github.com/sonic-net/sonic-buildimage/issues/24543 and asic_type in ['mellanox'] and 'sn4280' in platform"
 
 platform_tests/test_reload_config.py::test_reload_configuration_checks:
   xfail:
-    reason: "Test case has issue on the t0-isolated-d256u256s2 topo or smartswitch platform"
-    conditions_logical_operator: or
+    reason: "Test case has issue on the t0-isolated-d256u256s2 topo"
     conditions:
       - "'t0-isolated-d256u256s2' in topo_name and platform in ['x86_64-nvidia_sn5640-r0']"
-      - "https://github.com/sonic-net/sonic-buildimage/issues/24543 and asic_type in ['mellanox'] and 'sn4280' in platform"
 
 portstat/test_portstat.py:
   skip:
@@ -4640,24 +4498,6 @@ qos/test_qos_probe.py:
     reason: "Buffer threshold probing tests need platform-specific validation. Tracked by per-ASIC GitHub issues."
     conditions_logical_operator: or
     conditions:
-      # Virtual Switch support
-      - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-mgmt/issues/22599"
-      # Cisco-8000 GB series (8102/8101 GB SKUs)
-      - "hwsku in ['Cisco-8102-C64', 'Cisco-8101-O8C48', 'Cisco-8102-28FH-DPU-O'] and https://github.com/sonic-net/sonic-mgmt/issues/22601"
-      # Cisco-8000 GR/GR2 series (8101 GR/GR2 SKUs)
-      - "hwsku in ['Cisco-8101-O32', 'Cisco-8101-O8V48'] and https://github.com/sonic-net/sonic-mgmt/issues/22602"
-      # Broadcom TD3 (Trident 3)
-      - "hwsku in ['Arista-7050CX3-32C-C32', 'Arista-7050CX3-32S-C32'] and https://github.com/sonic-net/sonic-mgmt/issues/22603"
-      # Broadcom TH (Tomahawk)
-      - "hwsku in ['Arista-7060CX-32S-C32', 'Arista-7060CX-32S-Q32'] and https://github.com/sonic-net/sonic-mgmt/issues/22604"
-      # Broadcom TH2 (Tomahawk 2)
-      - "hwsku in ['Arista-7260CX3-C64', 'Arista-7260CX3-D108C8', 'Arista-7260CX3-D108C10'] and https://github.com/sonic-net/sonic-mgmt/issues/22605"
-      # Broadcom TH5 (Tomahawk 5)
-      - "hwsku in ['Arista-7060X6-16PE-384C-B-O128S2', 'Arista-7060X6-64PE-B-O128'] and https://github.com/sonic-net/sonic-mgmt/issues/22606"
-      # Mellanox SPC1 (Spectrum 1)
-      - "hwsku in ['Mellanox-SN2700'] and https://github.com/sonic-net/sonic-mgmt/issues/22607"
-      # Mellanox SPC3 (Spectrum 3)
-      - "hwsku in ['Mellanox-SN4600C-C64'] and https://github.com/sonic-net/sonic-mgmt/issues/22608"
       # Broadcom-DNX - Test provides duplicate coverage to test_qos_sai.py so disabling on DNX to avoid longer runtimes
       # If we do want to run this on DNX SKUs we'll need https://github.com/sonic-net/sonic-mgmt/issues/27076 fixed
       - "asic_subtype in ['broadcom-dnx']"
@@ -4801,7 +4641,6 @@ qos/test_qos_sai.py::TestQosSai::testQosSaiHeadroomPoolSize:
     reason: "Unsupported testbed type."
     conditions_logical_operator: or
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/12292 and hwsku in ['Force10-S6100'] and topo_type in ['t1-64-lag']"
       - "hwsku not in ['Arista-7060CX-32S-C32', 'Celestica-DX010-C32', 'Arista-7260CX3-D108C8', 'Arista-7260CX3-D108C10', 'Force10-S6100', 'Arista-7260CX3-Q64', 'Arista-7050CX3-32S-C32', 'Arista-7050CX3-32C-C32', 'Arista-7050CX3-32S-C28S4', 'Arista-7050CX3-32C-C28S4', 'Arista-7050CX3-32S-D48C8', 'Arista-7060CX-32S-D48C8'] and asic_type not in ['mellanox'] and asic_type in ['cisco', 'cisco-8000']"
       - "topo_type in ['m0', 'mx', 'm1']"
       - "topo_name not in constants['QOS_SAI_TOPO'] and asic_type not in ['mellanox','marvell-teralynx']"
@@ -4813,7 +4652,6 @@ qos/test_qos_sai.py::TestQosSai::testQosSaiHeadroomPoolWatermark:
     conditions_logical_operator: or
     conditions:
       - "platform in ['x86_64-nokia_ixr7250e_36x400g-r0', 'x86_64-arista_7800r3_48cq2_lc', 'x86_64-arista_7800r3_48cqm2_lc', 'x86_64-arista_7800r3a_36d2_lc', 'x86_64-arista_7800r3a_36dm2_lc', 'x86_64-arista_7800r3ak_36dm2_lc'] or asic_type in ['mellanox'] and asic_type in ['cisco', 'cisco-8000']"
-      - "https://github.com/sonic-net/sonic-mgmt/issues/12292 and hwsku in ['Force10-S6100'] and topo_type in ['t1-64-lag']"
       - "topo_type in ['m0', 'mx', 'm1']"
       - "topo_name not in constants['QOS_SAI_TOPO'] and asic_type not in ['mellanox']"
       - "asic_type in ['marvell-teralynx']"
@@ -5013,15 +4851,6 @@ read_mac/test_read_mac_metadata.py:
       - *lossyTopos
 
 #######################################
-#####           reboot            #####
-#######################################
-reboot/test_reboot_blocking_mode.py:
-  skip:
-    reason: "Found regression issues on multi-asic topology, temperarily skip this test case until the issues are addressed."
-    conditions:
-      - "(is_multi_asic==True) and (asic_type in ['vs']) and https://github.com/sonic-net/sonic-mgmt/issues/23879"
-
-#######################################
 #####      reset_factory          #####
 #######################################
 reset_factory:
@@ -5103,10 +4932,8 @@ route/test_default_route.py::test_default_route_set_src:
 
 route/test_default_route.py::test_default_route_with_bgp_flap:
   xfail:
-    reason: "xfail for IPv6-only topologies, need add support for IPv6-only. Or test case has issue on the t0-isolated-d256u256s2 topo."
-    conditions_logical_operator: or
+    reason: "Test case has issue on the t0-isolated-d256u256s2 topo."
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/19925 and '-v6-' in topo_name"
       - "'t0-isolated-d256u256s2' in topo_name and platform in ['x86_64-nvidia_sn5640-r0']"
 
 route/test_duplicate_route.py::test_duplicate_routes:
@@ -5352,7 +5179,7 @@ show_techsupport/test_auto_techsupport.py::TestAutoTechSupport::test_sanity:
 show_techsupport/test_techsupport.py::test_techsupport:
   xfail:
     reason: "Test failed on multi-asic PR tests"
-    conditions_logical_operator: and
+    conditions:
       - "is_multi_asic==True"
       - "asic_type in ['vs']"
       - "https://github.com/sonic-net/sonic-mgmt/issues/21690"
@@ -5602,12 +5429,6 @@ snmp/test_snmp_phy_entity.py:
     reason: "Only supports physical testbed."
     conditions:
       - "asic_type in ['vs']"
-
-snmp/test_snmp_phy_entity.py::test_transceiver_info:
-  xfail:
-    reason: "Testcase ignored due to github issue: https://github.com/sonic-net/sonic-buildimage/issues/22213"
-    conditions:
-    - "https://github.com/sonic-net/sonic-buildimage/issues/22213"
 
 snmp/test_snmp_queue.py:
   skip:
@@ -5887,13 +5708,6 @@ tacacs/test_accounting.py:
     conditions:
       - "https://github.com/sonic-net/sonic-mgmt/issues/20452 and asic_type in ['mellanox']"
 
-tacacs/test_authorization.py::test_authorization_tacacs_and_local:
-  skip:
-    reason: "Testcase ignored due to Github issue: https://github.com/sonic-net/sonic-mgmt/issues/11349"
-    conditions:
-      - https://github.com/sonic-net/sonic-mgmt/issues/11349
-
-
 tacacs/test_authorization.py::test_authorization_tacacs_only:
   xfail:
     reason: "xfail for scale topology, PTF is not stable at the scale testbed"
@@ -6170,10 +5984,8 @@ vxlan/test_vnet_bgp_route_precedence.py:
       - "asic_type not in ['cisco-8000', 'mellanox', 'vpp']"
       - "release in ['202411']"
   xfail:
-    reason: "Testcase ignored due to github issue: https://github.com/sonic-net/sonic-buildimage/issues/23824"
-    conditions_logical_operator: or
+    reason: "Testcase ignored due to github issue: https://github.com/sonic-net/sonic-mgmt/issues/21895"
     conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/23824"
       - "https://github.com/sonic-net/sonic-mgmt/issues/21895 and '-v6-' in topo_name and asic_type in ['mellanox']"
 
 vxlan/test_vnet_decap.py::test_vnet_decap:
@@ -6222,12 +6034,6 @@ vxlan/test_vxlan_bfd_tsa.py::Test_VxLAN_BFD_TSA::test_tsa_case4:
     conditions:
       - "(is_multi_asic == True) or (platform not in ['x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-mlnx_msn4600c-r0', 'x86_64-mlnx_msn2700-r0', 'x86_64-mlnx_msn2700a1-r0', 'x86_64-kvm_x86_64-r0', 'x86_64-mlnx_msn4700-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0'])"
       - "(asic_type in ['vs']) and https://github.com/sonic-net/sonic-buildimage/issues/19879"
-  xfail:
-    reason: "Skipped due to github issue https://github.com/sonic-net/sonic-buildimage/issues/22615"
-    conditions_logical_operator: OR
-    conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/22615 and 'sn2' in platform"
-      - "https://github.com/sonic-net/sonic-buildimage/issues/22615 and 'sn4280' in platform"
 
 vxlan/test_vxlan_bfd_tsa.py::Test_VxLAN_BFD_TSA::test_tsa_case5:
   skip:
@@ -6236,12 +6042,6 @@ vxlan/test_vxlan_bfd_tsa.py::Test_VxLAN_BFD_TSA::test_tsa_case5:
     conditions:
       - "(is_multi_asic == True) or (platform not in ['x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-mlnx_msn4600c-r0', 'x86_64-mlnx_msn2700-r0', 'x86_64-mlnx_msn2700a1-r0', 'x86_64-kvm_x86_64-r0', 'x86_64-mlnx_msn4700-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0'])"
       - "(asic_type in ['vs']) and https://github.com/sonic-net/sonic-buildimage/issues/19879"
-  xfail:
-    reason: "Skipped due to github issue https://github.com/sonic-net/sonic-buildimage/issues/22615"
-    conditions_logical_operator: OR
-    conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/22615 and 'sn2' in platform"
-      - "https://github.com/sonic-net/sonic-buildimage/issues/22615 and 'sn4280' in platform"
 
 vxlan/test_vxlan_bfd_tsa.py::Test_VxLAN_BFD_TSA::test_tsa_case6:
   skip:
@@ -6250,12 +6050,6 @@ vxlan/test_vxlan_bfd_tsa.py::Test_VxLAN_BFD_TSA::test_tsa_case6:
     conditions:
       - "(is_multi_asic == True) or (platform not in ['x86_64-8102_64h_o-r0', 'x86_64-8101_32fh_o-r0', 'x86_64-mlnx_msn4600c-r0', 'x86_64-mlnx_msn2700-r0', 'x86_64-mlnx_msn2700a1-r0', 'x86_64-kvm_x86_64-r0', 'x86_64-mlnx_msn4700-r0', 'x86_64-nvidia_sn4280-r0', 'x86_64-8102_28fh_dpu_o-r0'])"
       - "(asic_type in ['vs']) and https://github.com/sonic-net/sonic-buildimage/issues/19879"
-  xfail:
-    reason: "Skipped due to github issue https://github.com/sonic-net/sonic-buildimage/issues/22615"
-    conditions_logical_operator: OR
-    conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/22615 and 'sn2' in platform"
-      - "https://github.com/sonic-net/sonic-buildimage/issues/22615 and 'sn4280' in platform"
 
 vxlan/test_vxlan_crm.py:
   skip:
