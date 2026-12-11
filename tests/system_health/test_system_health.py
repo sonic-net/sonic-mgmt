@@ -16,6 +16,7 @@ from tests.common.helpers.thermal_control_test_helper import disable_thermal_pol
 from .device_mocker import device_mocker_factory        # noqa F401
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.fixtures.duthost_utils import check_pdb_support
+from tests.common.helpers.sonic_db import redis_cli_command
 
 pytestmark = [
     pytest.mark.topology('any'),
@@ -590,7 +591,7 @@ def get_system_health_config(duthost, key, default):
 
 
 def redis_table_exists(duthost, db_id, key):
-    cmd = 'redis-cli --raw -n {} EXISTS \"{}\"'.format(db_id, key)
+    cmd = redis_cli_command(duthost, db_id, use_tcp=False) + ' --raw EXISTS \"{}\"'.format(key)
     logger.info('Checking if table exists in redis with cmd: {}'.format(cmd))
     output = duthost.shell(cmd)
     content = output['stdout'].strip()
@@ -598,8 +599,8 @@ def redis_table_exists(duthost, db_id, key):
 
 
 def redis_get_field_value(duthost, db_id, key, field_name):
-    cmd = 'redis-cli --raw -n {} HGET \"{}\" \"{}\"'.format(
-        db_id, key, field_name)
+    cmd = redis_cli_command(duthost, db_id, use_tcp=False) + ' --raw HGET \"{}\" \"{}\"'.format(
+        key, field_name)
     logger.info('Getting field value from redis with cmd: {}'.format(cmd))
     output = duthost.shell(cmd)
     content = output['stdout'].strip()
@@ -607,7 +608,7 @@ def redis_get_field_value(duthost, db_id, key, field_name):
 
 
 def redis_get_system_health_info(duthost, db_id, key):
-    cmd = 'redis-cli --raw -n {} HGETALL \"{}\"'.format(db_id, key)
+    cmd = redis_cli_command(duthost, db_id, use_tcp=False) + ' --raw HGETALL \"{}\"'.format(key)
     output = duthost.shell(cmd)['stdout'].strip()
     return output
 

@@ -2,7 +2,7 @@
 
 from ansible.module_utils.basic import AnsibleModule
 from sonic_py_common import multi_asic
-from ansible.module_utils.multi_asic_utils import load_db_config
+from ansible.module_utils.multi_asic_utils import load_db_config, redis_uses_unix_socket
 DOCUMENTATION = '''
 module:         switch_capability_facts
 version_added:  "1.0"
@@ -39,9 +39,14 @@ class SwitchCapabilityModule(object):
             Main method of the class
         """
         self.facts['switch_capabilities'] = {}
-        namespace_list = multi_asic.get_namespace_list()
+        namespace = multi_asic.get_namespace_list()[0]
         load_db_config()
-        conn = SonicV2Connector(namespace=namespace_list[0])
+        if redis_uses_unix_socket('STATE_DB', namespace):
+            from swsscommon.swsscommon import SonicV2Connector as NativeSonicV2Connector
+
+            conn = NativeSonicV2Connector(use_unix_socket_path=True, namespace=namespace)
+        else:
+            conn = SonicV2Connector(namespace=namespace)
         conn.connect(conn.STATE_DB)
         keys = conn.keys(conn.STATE_DB, 'SWITCH_CAPABILITY|*')
 

@@ -41,6 +41,17 @@ resources:
       endpoint: sonic-net
 
 
+# Leave this empty until the refreshed integration build publishes its VS image.
+parameters:
+- name: INTEGRATION_IMAGE_BUILD_ID
+  type: string
+  default: ''
+
+# The image PR already runs the topology matrix. Enable this to repeat it here.
+- name: RUN_INTEGRATION_TOPOLOGY_MATRIX
+  type: boolean
+  default: false
+
 stages:
 - template: /.azure-pipelines/common2/stages/analyze-code.yml
 - template: /.azure-pipelines/probe-tests/stages/probe-tests.yml
@@ -245,7 +256,7 @@ stages:
 
 - stage: Test
   dependsOn: Pre_test
-  condition: and(succeeded(), not(canceled()), in(dependencies.Pre_test.result, 'Succeeded'), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
+  condition: and(${{ parameters.RUN_INTEGRATION_TOPOLOGY_MATRIX }}, ne('${{ parameters.INTEGRATION_IMAGE_BUILD_ID }}', ''), succeeded(), not(canceled()), in(dependencies.Pre_test.result, 'Succeeded'), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
   variables:
   - group: SONiC-Elastictest
   - name: BUILD_BRANCH
@@ -256,3 +267,30 @@ stages:
 
   jobs:
     - template: .azure-pipelines/pr_test_template.yml
+      parameters:
+        KVM_BUILD_ID: ${{ parameters.INTEGRATION_IMAGE_BUILD_ID }}
+        MGMT_COMMIT_HASH: $(Build.SourceVersion)
+
+
+# Run the same T0 suite twice against the pinned image. The second arm runs
+# even if the first fails, and starts only once the first plan has finished.
+- ${{ each redis_mode in split('legacy,enforce', ',') }}:
+  - stage: Test_Redis_${{ redis_mode }}
+    ${{ if eq(redis_mode, 'legacy') }}:
+      dependsOn: Pre_test
+    ${{ else }}:
+      dependsOn: Test_Redis_legacy
+    condition: and(ne('${{ parameters.INTEGRATION_IMAGE_BUILD_ID }}', ''), not(canceled()), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
+    variables:
+    - group: SONiC-Elastictest
+    - name: BUILD_BRANCH
+      value: master
+    jobs:
+    - template: .azure-pipelines/pr_test_template.yml
+      parameters:
+        IMPACT_AREA_INFO:
+          t0_checker: []
+        INCLUDE_JOBS: t0_job
+        KVM_BUILD_ID: ${{ parameters.INTEGRATION_IMAGE_BUILD_ID }}
+        MGMT_COMMIT_HASH: $(Build.SourceVersion)
+        EXTRA_COMMON_PARAMS: "--redis-protection-mode=${{ redis_mode }}"

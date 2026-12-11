@@ -15,6 +15,7 @@ import yaml
 
 from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils._text import to_text
+from ansible.module_utils.multi_asic_utils import redis_uses_unix_socket
 from sonic_py_common import device_info
 from swsscommon.swsscommon import ConfigDBConnector
 
@@ -351,7 +352,7 @@ def read_text_file(file_path):
         return None
 
 
-def get_basic_facts():
+def get_basic_facts(use_unix_socket=False):
     """
     Get basic platform facts from device_info.
 
@@ -360,7 +361,8 @@ def get_basic_facts():
               Example: {'platform': 'x86_64-kvm_x86_64-r0', 'hwsku': 'Force10-S6000',
                        'asic_type': 'vs', 'asic_count': 1}
     """
-    basic_facts = device_info.get_platform_info()
+    basic_facts = (device_info.get_platform_info(use_tcp=False) if use_unix_socket
+                   else device_info.get_platform_info())
 
     # Augment with platform.json if available
     platform = basic_facts.get('platform', '')
@@ -458,10 +460,11 @@ def main():
 
     try:
         # Gather basic platform facts
-        basic_facts = get_basic_facts()
+        use_unix_socket = redis_uses_unix_socket('CONFIG_DB')
+        basic_facts = get_basic_facts(use_unix_socket)
 
         # Connect to ConfigDB and gather additional facts
-        config_db = ConfigDBConnector()
+        config_db = ConfigDBConnector(use_unix_socket_path=True) if use_unix_socket else ConfigDBConnector()
         config_db.connect()
         gather_config_db_facts(config_db, basic_facts)
 
