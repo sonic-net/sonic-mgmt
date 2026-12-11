@@ -86,7 +86,7 @@
 # Bump this version string whenever host_setup.yml tasks change materially.
 - name: Define host setup version
   set_fact:
-    host_setup_version: "1"
+    host_setup_version: "2"
 
 - name: Check if host setup flag file exists
   stat:

@@ -56,10 +56,10 @@ class QosBase:
         "t0-120", "t0-80", "t0-backend", "t0-56-o8v48", "t0-8-lag", "t0-standalone-32", "t0-standalone-64",
         "t0-standalone-128", "t0-standalone-256", "t0-28", "t0-isolated-d16u16s1", "t0-isolated-d16u16s2",
         "t0-isolated-d96u32s2",  "t0-isolated-d32u32s2", "t0-isolated-d32u32s2-mix",
-        "t0-88-o8c80", "t0-f2-d40u8", "t0-f2-d40u8-po2vlan"
+        "t0-88-o8c80", "t0-f2-d40u8", "t0-f2-d40u8-32", "t0-f2-d40u8-po2vlan"
     ]
     SUPPORTED_T1_TOPOS = ["t1", "t1-lag", "t1-64-lag", "t1-56-lag", "t1-backend", "t1-28-lag", "t1-32-lag", "t1-48-lag",
-                          "t1-f2-d10u8", "t1-isolated-d32u1s2",
+                          "t1-f2-d10u8", "t1-f2-d10u8-32", "t1-isolated-d32u1s2",
                           "t1-isolated-d28u1", "t1-isolated-v6-d28u1", "t1-isolated-d56u2", "t1-isolated-v6-d56u2",
                           "t1-isolated-d56u1-lag", "t1-isolated-v6-d56u1-lag", "t1-isolated-d128", "t1-isolated-d32",
                           "t1-isolated-d448u15-lag", "t1-isolated-v6-d448u15-lag", 't1-d96u4']
@@ -1768,11 +1768,11 @@ class QosSaiBase(QosBase):
             for a_asic in all_asics:
                 a_asic.bgp_drop_rule(state="absent", **ipVersion)
 
-    @pytest.fixture(scope='class')
+    @pytest.fixture(scope='module')
     def freeze_mux_for_qos(
         self, duthosts, get_mux_status, tbinfo, upper_tor_host, lower_tor_host,  # noqa: F811
-        toggle_all_simulator_ports, active_active_ports, active_standby_ports,  # noqa: F811
-        mux_status_from_nic_simulator, nic_simulator_info  # noqa: F811
+        swapSyncd_on_selected_duts, toggle_all_simulator_ports, active_active_ports,  # noqa: F811
+        active_standby_ports, mux_status_from_nic_simulator, nic_simulator_info  # noqa: F811
     ):
         """Keep dual-ToR mux ports stable during QoS tests.
 
@@ -1930,9 +1930,14 @@ class QosSaiBase(QosBase):
             for tor_host in tor_hosts:
                 try:
                     tor_host.shell('sudo config muxcable mode auto all')
+                    # stopServices calls enable/disable_container_autorestart which runs
+                    # "config save -y" while mux ports are in manual mode; re-save auto mode
+                    # so subsequent config_reload (e.g. restore_default_syncd) does not revert
+                    # MUX_CABLE back to manual.
+                    tor_host.shell('sudo config save -y')
                 except Exception as e:
                     cleanup_errors.append(
-                        "failed to restore mux ports to auto mode on {}: {}".format(
+                        "failed to restore and save mux auto mode on {}: {}".format(
                             tor_host.hostname, e))
             for tor_host in tor_hosts:
                 try:
@@ -2583,7 +2588,10 @@ class QosSaiBase(QosBase):
         return
 
     @pytest.fixture(scope='module', autouse=True)
-    def dut_disable_ipv6(self, duthosts, tbinfo, lower_tor_host, swapSyncd_on_selected_duts, ip_type):  # noqa: F811
+    def dut_disable_ipv6(
+        self, duthosts, tbinfo, lower_tor_host, swapSyncd_on_selected_duts,  # noqa: F811
+        freeze_mux_for_qos, ip_type
+    ):
 
         if ip_type == "ipv6":
             logger.info("skip dut_disable_ipv6 fixture for ipv6")
@@ -3458,7 +3466,7 @@ class QosSaiBase(QosBase):
     @pytest.fixture(scope="function", autouse=False)
     def permit_only_test_traffic_on_fanout(
             self, get_src_dst_asic_and_duts, tbinfo,
-            nbrhosts, dutConfig, dutQosConfig, fanouthosts,
+            nbrhosts, dutConfig, dutQosConfig,
             conn_graph_facts, request):
         """
         Block non-test L2 traffic from reaching DUT ingress ports during QoS
@@ -3522,6 +3530,7 @@ class QosSaiBase(QosBase):
             yield
             return
 
+        fanouthosts = request.getfixturevalue("fanouthosts")
         src_interfaces = [dutConfig['dutInterfaces'][idx]
                           for idx in sorted(protected_port_ids)
                           if idx in dutConfig.get('dutInterfaces', {})]
@@ -4211,19 +4220,34 @@ def clear_pg_watermark(interface):
         if get_src_dst_asic_and_duts['all_duts'][0].facts["asic_type"] == 'cisco-8000':
             yield
             return
+        counterpoll_configs = []
         for duthost in get_src_dst_asic_and_duts['all_duts']:
             for dut_asic in duthost.asics:
-                try:
-                    ConterpollHelper.enable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
-                except Exception as e:  # VS/KVM counterpoll may not support -n namespace
-                    logging.error(f"Failed to enable counterpoll for {dut_asic.hostname} with error: {e}")
-            duthost.command("sudo config save -y")
+                for group in ('WRED_ECN_QUEUE', 'WRED_ECN_PORT'):
+                    key = 'FLEX_COUNTER_TABLE|{}'.format(group)
+                    fields = dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'hgetall', key])
+                    counterpoll_configs.append((dut_asic, key, fields))
 
-        yield
-        for duthost in get_src_dst_asic_and_duts['all_duts']:
-            for dut_asic in duthost.asics:
-                try:
-                    ConterpollHelper.disable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
-                except Exception as e:  # VS/KVM counterpoll may not support -n namespace
-                    logging.error(f"Failed to disable counterpoll for {dut_asic.hostname} with error: {e}")
-            duthost.command("sudo config save -y")
+        try:
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                for dut_asic in duthost.asics:
+                    try:
+                        ConterpollHelper.enable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
+                    except Exception as e:  # VS/KVM counterpoll may not support -n namespace
+                        logging.error(f"Failed to enable counterpoll for {dut_asic.hostname} with error: {e}")
+                duthost.command("sudo config save -y")
+
+            yield
+        finally:
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                for dut_asic in duthost.asics:
+                    try:
+                        ConterpollHelper.disable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
+                    except Exception as e:  # VS/KVM counterpoll may not support -n namespace
+                        logging.error(f"Failed to disable counterpoll for {dut_asic.hostname} with error: {e}")
+            for dut_asic, key, fields in counterpoll_configs:
+                dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'del', key])
+                if fields:
+                    dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'hset', key] + fields)
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                duthost.command("sudo config save -y")
