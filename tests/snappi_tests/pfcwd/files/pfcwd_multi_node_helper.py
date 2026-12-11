@@ -1,8 +1,11 @@
 import time
+import sys
+import random
 from math import ceil
 import logging
 
 from tests.common.helpers.assertions import pytest_assert, pytest_require
+from tests.common.utilities import wait                                                           # noqa: F401
 from tests.common.fixtures.conn_graph_facts import conn_graph_facts, fanout_graph_facts     # noqa: F401
 from tests.common.snappi_tests.snappi_helpers import get_dut_port_id                              # noqa: F401
 from tests.common.snappi_tests.common_helpers import pfc_class_enable_vector, \
@@ -15,6 +18,12 @@ from tests.common.snappi_tests.variables import pfcQueueValueDict
 from tests.common.snappi_tests.common_helpers import pfc_queue_group_size
 from tests.common.snappi_tests.snappi_fixtures import gen_data_flow_dest_ip
 
+from tests.common.snappi_tests.snappi_helpers import fetch_flow_metrics_for_macsec
+from tests.common.snappi_tests.traffic_generation import _configure_macsec_dut_sci_macs
+
+# Imported to support rest_py in ixnetwork
+from ixnetwork_restpy.assistants.statistics.statviewassistant import StatViewAssistant
+
 logger = logging.getLogger(__name__)
 
 PAUSE_FLOW_NAME = 'Pause Storm'
@@ -26,6 +35,31 @@ DATA_PKT_SIZE = 1024
 SNAPPI_POLL_DELAY_SEC = 2
 TOLERANCE_THRESHOLD = 0.05
 UDP_SRC_START = 5000
+MACSEC_PRIO_COUNT = 7
+
+
+def _to_number(value):
+    """int value of a statistics cell, or None when the cell is blank."""
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _fetch_macsec_flow_rows(api):
+    """IxNetwork 'Flow Statistics' rows (MACsec mode). Rows are keyed by column name,
+    e.g. 'Tx Port', 'Rx Port', 'PGID', 'Tx Frames', 'Rx Frames', 'Tx Frame Rate'."""
+    flow_stat_view = api._ixnetwork.Statistics.View.find(Caption='Flow Statistics')
+    if flow_stat_view:
+        flow_stat_view.Page.PageSize = 1000
+    return list(fetch_flow_metrics_for_macsec(api).Rows)
+
+
+def _macsec_flows_stopped(rows):
+    """True once every flow row that has a transmit side reports a zero Tx Frame Rate."""
+    rates = [_to_number(r['Tx Frame Rate']) for r in rows]
+    rates = [r for r in rates if r is not None]
+    return len(rates) > 0 and all(r == 0 for r in rates)
 
 
 def run_pfcwd_multi_node_test(api,
@@ -158,12 +192,22 @@ def run_pfcwd_multi_node_test(api,
     flow_stats = __run_traffic(api=api,
                                config=testbed_config,
                                all_flow_names=all_flow_names,
-                               exp_dur_sec=exp_dur_sec)
+                               exp_dur_sec=exp_dur_sec,
+                               duthost=egress_duthost,
+                               snappi_extra_params=snappi_extra_params)
 
     """ Retrieve ASIC information for DUT """
     asic_type = egress_duthost.facts['asic_type']
 
     rx_tx_tol_thrhlds = [0.0001, 0.0002]  # Maintain a 0.01% and 0.02% deviation between tx and rx frames
+
+    if "--snappi_macsec" in sys.argv:
+        __verify_macsec_results(rows=flow_stats,
+                                pause_port_name=testbed_config.ports[rx_port_id_list[0]].name,
+                                bg_prio_list=bg_prio_list,
+                                test_prio_list=test_prio_list,
+                                trigger_pfcwd=trigger_pfcwd)
+        return
 
     __verify_results(rows=flow_stats,
                      speed_gbps=speed_gbps,
@@ -426,30 +470,52 @@ def __gen_data_flow(testbed_config,
 
     flow = testbed_config.flows.flow(flow_name)[-1]
 
-    flow.tx_rx.port.tx_name = testbed_config.ports[src_port_id].name
-    flow.tx_rx.port.rx_name = testbed_config.ports[dst_port_id].name
-
-    eth, ipv4, udp = flow.packet.ethernet().ipv4().udp()
-    global UDP_SRC_START
-    src_port = UDP_SRC_START
-    UDP_SRC_START += 1
-    udp.src_port.increment.start = src_port
-    udp.src_port.increment.step = 1
-    udp.src_port.increment.count = 1
-
-    eth.src.value = tx_mac
-    eth.dst.value = rx_mac
-    if pfc_queue_group_size() == 8:
-        eth.pfc_queue.value = flow_prio
+    ptype = "--snappi_macsec" in sys.argv
+    if ptype:
+        # MACsec: flows are device (IPv4 endpoint) based rather than port based
+        flow.tx_rx.device.tx_names = [
+            testbed_config.devices[len(testbed_config.devices) - 1].ethernets[0].ipv4_addresses[0].name
+        ]
+        flow.tx_rx.device.rx_names = [
+            testbed_config.devices[flow_prio].ethernets[0].ipv4_addresses[0].name
+        ]
+        flow.tx_rx.device.mode = flow.tx_rx.device.ONE_TO_ONE
+        flow.packet.ethernet().ipv4()
+        ipv4 = flow.packet[-1]
+        eth = flow.packet[-2]
+        if pfc_queue_group_size() == 8:
+            eth.pfc_queue.value = flow_prio
+        else:
+            eth.pfc_queue.value = pfcQueueValueDict[flow_prio]
+        ipv4.priority.choice = ipv4.priority.DSCP
+        ipv4.priority.dscp.phb.values = [random.choice(prio_dscp_map[flow_prio])]
+        ipv4.priority.dscp.ecn.value = (
+            ipv4.priority.dscp.ecn.CAPABLE_TRANSPORT_1)
     else:
-        eth.pfc_queue.value = pfcQueueValueDict[flow_prio]
+        flow.tx_rx.port.tx_name = testbed_config.ports[src_port_id].name
+        flow.tx_rx.port.rx_name = testbed_config.ports[dst_port_id].name
 
-    ipv4.src.value = tx_port_config.ip
-    ipv4.dst.value = gen_data_flow_dest_ip(rx_port_config.ip)
-    ipv4.priority.choice = ipv4.priority.DSCP
-    ipv4.priority.dscp.phb.values = prio_dscp_map[flow_prio]
-    ipv4.priority.dscp.ecn.value = (
-        ipv4.priority.dscp.ecn.CAPABLE_TRANSPORT_1)
+        eth, ipv4, udp = flow.packet.ethernet().ipv4().udp()
+        global UDP_SRC_START
+        src_port = UDP_SRC_START
+        UDP_SRC_START += 1
+        udp.src_port.increment.start = src_port
+        udp.src_port.increment.step = 1
+        udp.src_port.increment.count = 1
+
+        eth.src.value = tx_mac
+        eth.dst.value = rx_mac
+        if pfc_queue_group_size() == 8:
+            eth.pfc_queue.value = flow_prio
+        else:
+            eth.pfc_queue.value = pfcQueueValueDict[flow_prio]
+
+        ipv4.src.value = tx_port_config.ip
+        ipv4.dst.value = gen_data_flow_dest_ip(rx_port_config.ip)
+        ipv4.priority.choice = ipv4.priority.DSCP
+        ipv4.priority.dscp.phb.values = prio_dscp_map[flow_prio]
+        ipv4.priority.dscp.ecn.value = (
+            ipv4.priority.dscp.ecn.CAPABLE_TRANSPORT_1)
 
     flow.size.fixed = data_pkt_size
     flow.rate.percentage = flow_rate_percent
@@ -485,6 +551,8 @@ def __gen_pause_flow(testbed_config,
     """
 
     pause_flow = testbed_config.flows.flow(name=flow_name)[-1]
+    # PFC pause frames are link-local (01:80:C2:00:00:01) and are never MACsec-protected,
+    # so the pause flow stays port based for both MACsec and non-MACsec runs.
     pause_flow.tx_rx.port.tx_name = testbed_config.ports[src_port_id].name
     pause_flow.tx_rx.port.rx_name = testbed_config.ports[src_port_id].name
 
@@ -532,7 +600,7 @@ def __gen_pause_flow(testbed_config,
     pause_flow.metrics.loss = True
 
 
-def __run_traffic(api, config, all_flow_names, exp_dur_sec):
+def __run_traffic(api, config, all_flow_names, exp_dur_sec, duthost, snappi_extra_params):
     """
     Run traffic and dump per-flow statistics
 
@@ -541,19 +609,90 @@ def __run_traffic(api, config, all_flow_names, exp_dur_sec):
         config (obj): experiment config (testbed config + flow config)
         all_flow_names (list): list of names of all the flows
         exp_dur_sec (int): experiment duration in second
+        duthost (obj): DUT host (egress) used to program static ARP in MACsec mode
+        snappi_extra_params (SnappiTestParams obj): additional parameters for Snappi traffic
 
     Returns:
         per-flow statistics (list)
     """
     api.set_config(config)
+    ptype = "--snappi_macsec" in sys.argv
+    ixnet = None
+    if ptype:
+        ixnet = api._ixnetwork
+        for topology in ixnet.Topology.find():
+            for device_group in topology.DeviceGroup.find():
+                for ethernet in device_group.Ethernet.find():
+                    for mka in ethernet.Mka.find():
+                        mka.DelayProtect.Single(False)
+                    for static_macsec in ethernet.StaticMacsec.find():
+                        static_macsec.SendGratArp = False
+        _configure_macsec_dut_sci_macs(ixnet, snappi_extra_params.multi_dut_params.multi_dut_ports)
+        for ti in ixnet.Traffic.TrafficItem.find():
+            ti.EnableMacsecEgressOnlyAutoConfig = False
+            ti.Tracking.find()[0].TrackBy = []
+        ixnet.Traffic.EgressOnlyTracking.find().SignatureLengthType = 'twelveByte'
+        mac_str = config.devices[0].ethernets[0].mac
+        mac_bytes = mac_str.split(':')[-3:]
+        final_bytes = ['00'] + mac_bytes + ['00'] * 6 + ['08', '00']
+        for index, et in enumerate(ixnet.Traffic.EgressOnlyTracking.find()):
+            et.SignatureValue = ' '.join(final_bytes)
+            et.SignatureOffset = 2
+            et.SignatureMask = 'FF 00 00 00 FF FF FF FF FF FF 00 00'
+            if index == 0:
+                et.Egress = [
+                    {'arg1': 0, 'arg2': 'FF 00 FF FF'},
+                    {'arg1': 52, 'arg2': 'FF FF FF FF'},
+                    {'arg1': 52, 'arg2': 'FF FF FF FF'}
+                ]
+            else:
+                et.Egress = [
+                    {'arg1': 0, 'arg2': 'FF 03 FF FF'},
+                    {'arg1': 52, 'arg2': 'FF FF FF FF'},
+                    {'arg1': 52, 'arg2': 'FF FF FF FF'}
+                ]
 
-    logger.info('Wait for Arp to Resolve ...')
-    wait_for_arp(api, max_attempts=30, poll_interval_sec=2)
+        logger.info("Starting all protocols ...")
+        cs = api.control_state()
+        cs.protocol.all.state = cs.protocol.all.START
+        api.set_control_state(cs)
+        wait(30, "For Protocols To start")
 
+        protocolsSummary = StatViewAssistant(ixnet, 'Protocols Summary')
+        for row in protocolsSummary.Rows:
+            if row['Sessions Not Started'] != '0' or row['Sessions Down'] != '0':
+                pytest_assert(False, "Not all protocol sessions are up")
+        # base_flow_config is not populated in the multi-node test; the egress (rx) port
+        # is multi_dut_ports[0], the same one run_pfcwd_multi_node_test uses.
+        rx_dut_port = snappi_extra_params.multi_dut_params.multi_dut_ports[0]['peer_port']
+        # The last device is the TX endpoint (see __gen_data_flow); the rest are the RX
+        # devices that need static ARP entries. Derive the count from the config instead
+        # of assuming 7 devices per port.
+        for device in config.devices[:-1]:
+            eth_stack = device.ethernets[0]
+            mac_address = eth_stack.mac
+            ip_address = eth_stack.ipv4_addresses[0].address
+            if duthost.facts["num_asic"] > 1:
+                asic_value = duthost.get_port_asic_instance(rx_dut_port).namespace
+                cmd = ("sudo ip netns exec {} arp -i {} -s {} {}".
+                       format(asic_value, rx_dut_port, ip_address, mac_address))
+            else:
+                cmd = "sudo arp -i {} -s {} {}".format(rx_dut_port, ip_address, mac_address)
+            logger.info(cmd)
+            duthost.command(cmd)
+    else:
+        logger.info("Wait for Arp to Resolve ...")
+        wait_for_arp(api, max_attempts=30, poll_interval_sec=2)
     logger.info('Starting transmit on all flows ...')
-    cs = api.control_state()
-    cs.traffic.flow_transmit.state = cs.traffic.flow_transmit.START
-    api.set_control_state(cs)
+    if ptype:
+        for trafficItem in ixnet.Traffic.TrafficItem.find():
+            trafficItem.Generate()
+        ixnet.Traffic.Apply()
+        ixnet.Traffic.StartStatelessTrafficBlocking()
+    else:
+        cs = api.control_state()
+        cs.traffic.flow_transmit.state = cs.traffic.flow_transmit.START
+        api.set_control_state(cs)
 
     time.sleep(exp_dur_sec)
 
@@ -561,14 +700,19 @@ def __run_traffic(api, config, all_flow_names, exp_dur_sec):
     max_attempts = 20
 
     while attempts < max_attempts:
-        request = api.metrics_request()
-        request.flow.flow_names = all_flow_names
-        rows = api.get_metrics(request).flow_metrics
+        if ptype:
+            """ MACsec: flows are tracked through IxNetwork Flow Statistics """
+            flows_stopped = _macsec_flows_stopped(_fetch_macsec_flow_rows(api))
+        else:
+            request = api.metrics_request()
+            request.flow.flow_names = all_flow_names
+            rows = api.get_metrics(request).flow_metrics
 
-        """ If all the data flows have stopped """
-        transmit_states = [row.transmit for row in rows]
-        if len(rows) == len(all_flow_names) and\
-           list(set(transmit_states)) == ['stopped']:
+            """ If all the data flows have stopped """
+            transmit_states = [row.transmit for row in rows]
+            flows_stopped = len(rows) == len(all_flow_names) and\
+                list(set(transmit_states)) == ['stopped']
+        if flows_stopped:
             time.sleep(SNAPPI_POLL_DELAY_SEC)
             break
         else:
@@ -579,9 +723,12 @@ def __run_traffic(api, config, all_flow_names, exp_dur_sec):
                   "Flows do not stop in {} seconds".format(max_attempts))
 
     """ Dump per-flow statistics """
-    request = api.metrics_request()
-    request.flow.flow_names = all_flow_names
-    rows = api.get_metrics(request).flow_metrics
+    if ptype:
+        rows = _fetch_macsec_flow_rows(api)
+    else:
+        request = api.metrics_request()
+        request.flow.flow_names = all_flow_names
+        rows = api.get_metrics(request).flow_metrics
 
     logger.info('Stop transmit on all flows ...')
     cs = api.control_state()
@@ -695,3 +842,42 @@ def __verify_results(rows,
                 pytest_assert(abs(deviation) < rx_deviation,
                               '{} should receive {} packets (actual {})'.
                               format(flow_name, exp_test_flow_rx_pkts, rx_frames))
+
+
+def __verify_macsec_results(rows, pause_port_name, bg_prio_list, test_prio_list, trigger_pfcwd):
+    """
+    Verify results using IxNetwork Flow Statistics rows (MACsec mode).
+
+    These rows carry no flow name: the pause storm is identified by Tx Port == Rx Port == the pause port, and a data
+    flow's priority is PGID % MACSEC_PRIO_COUNT (same convention as traffic_generation.py).
+    Per-flow rate checks are not done here since rows cannot be tied to a specific
+    src/dst pair.
+
+    Args:
+        rows (list): IxNetwork Flow Statistics rows (keyed by column name)
+        pause_port_name (str): Tx port name of the pause storm
+        bg_prio_list (list): priorities of background flows
+        test_prio_list (list): priorities of test flows
+        trigger_pfcwd (bool): if PFC watchdog is expected to be triggered
+
+    Returns:
+        N/A
+    """
+    checked_bg = 0
+    for row in rows:
+        tx_frames = _to_number(row['Tx Frames'])
+        rx_frames = _to_number(row['Rx Frames']) or 0
+        if not tx_frames:
+            continue
+        flow_id = '{} -> {} PGID {}'.format(row['Tx Port'], row['Rx Port'], row['PGID'])
+        logger.info('Flow : {} , Tx Frames : {}, Rx Frames : {}'.format(flow_id, tx_frames, rx_frames))
+
+        prio = int(row['PGID']) % MACSEC_PRIO_COUNT
+        if row['Tx Port'] == pause_port_name and row['Rx Port'] == pause_port_name:
+            logger.info('PFC pause storm expected to be dropped')
+            pytest_assert(rx_frames == 0, "All the PFC packets should be dropped")
+        elif prio in bg_prio_list and prio not in test_prio_list:
+            logger.info('Background flows expected not to have any dropped packets')
+            pytest_assert(tx_frames == rx_frames, '{} should not have any dropped packet'.format(flow_id))
+            checked_bg += 1
+    pytest_assert(checked_bg > 0, "No background flow statistics found")
