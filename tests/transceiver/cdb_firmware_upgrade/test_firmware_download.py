@@ -157,3 +157,24 @@ def test_firmware_download_interruption_and_recovery(
     logger.info("Firmware interruption and recovery exercised %d port(s)", num_ports)
     if all_failures:
         pytest.fail("Firmware interruption/recovery failures:\n" + "\n".join(all_failures))
+
+
+def test_firmware_download_stress(
+    duthost, port_attributes_dict, cdb_firmware_qualifying_ports, get_lport_to_pport_mapping,
+    required_firmware_metadata_for_all_transceivers, lport_to_first_subport_mapping,
+    port_peers,
+):
+    """Repeat firmware download, then verify all TC3 expectations after the last iteration."""
+    all_failures, num_ports = firmware_operations.execute_on_ports(
+        duthost, port_attributes_dict, cdb_firmware_qualifying_ports,
+        get_lport_to_pport_mapping,
+        required_firmware_metadata_for_all_transceivers,
+        firmware_operations.download_stress_op,
+        lport_to_first_subport_mapping,
+        verify_post_operation=True,
+        port_peers=port_peers,
+        expect_no_flap=True,
+    )
+    logger.info("Firmware download stress exercised %d port(s)", num_ports)
+    if all_failures:
+        pytest.fail("Firmware download stress failures:\n" + "\n".join(all_failures))
