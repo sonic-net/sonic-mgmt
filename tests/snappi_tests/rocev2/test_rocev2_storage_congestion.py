@@ -17,18 +17,25 @@ Parametrized:
     mode     - "pfc"   : DCQCN off -> sender ignores CNP, congestion handled by PFC.
                "dcqcn" : DCQCN on  -> sender rate-reacts to CNP, PFC minimal.
     scenario - "q3_single" (both lossless ranks on Q3) / "q3q4_dual" (Q3 + Q4).
+    endpoints- "ep1"  : 1 QP per lossless sender  - the functional matrix, run by default.
+               "ep4k" : 4096 QPs per sender (T2 4K scale) - marked stress_test, runs only
+                        under --run-stress-tests.
+
+Case matrix: 2 modes x 2 scenarios = 4 functional cases at ep1 (default), plus the same
+4 at ep4k scale = 8 total.
 
 Expected results (per the test plan) -> encoded as checks:
     Both modes: all messages complete, no loss (message_fail==0 & frame_delta==0),
                 no NAK/sequence errors; ACK present + matching DUT Q6; ECN-CE
-                present; CNP present + matching DUT Q5; latency logged (not asserted).
+                present; CNP present + matching DUT Q5; latency asserted vs the DUT
+                congestion spec (strict in dcqcn; informational in pfc / at scale).
     pfc mode  : PFC observed on the lossless queue(s) (DUT Tx PFC > 0).
     dcqcn mode: few/no PFC on the lossless queue(s) (DUT Tx PFC <= tolerance).
 
 Traffic is duration-based (sustained 100% incast) rather than the plan's fixed 4 GB
 per rank pair - 4 GB is a small fraction of the run window at line rate.
 
-NOTE: ECN-CE is asserted as present only; many ASICs (e.g. Broadcom s6100/Tomahawk)
+NOTE: ECN-CE is asserted as present only; many ASICs (e.g. Arista-7060X6-64PE)
 don't expose a per-queue ECN-marked SAI stat, so there is no DUT counter to match.
 """
 import pytest
@@ -42,7 +49,7 @@ logger = logging.getLogger(__name__)
 pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
 
 TRAFFIC_DURATION = 30      # seconds (duration-based; see module docstring)
-LOSSY_QUEUES = [0, 1]
+LOSSY_QUEUES = [0, 1, 2]
 ACK_QUEUE = 6              # ACK/NAK control queue (per plan)
 CNP_QUEUE = 5              # CNP control queue; its DSCP comes from the DUT DSCP->TC map
 LINE_RATE_PCT = 100        # % - each Tx sends at full rate to create the incast
@@ -147,6 +154,7 @@ def test_rocev2_storage_congestion(
         logger.info(f"Capping endpoints per lossless pair {n_qp} -> {qp_cap} to stay within the "
                     f"IxNetwork {MAX_QP_PER_PORT} QP/port limit")
         n_qp = qp_cap
+    orig_recursion_limit = sys.getrecursionlimit()
     if n_qp > 100:
         # snappi_ixnetwork validates the config graph recursively; a large QP count exceeds
         # Python's default recursion limit (1000). Raise it for the scale scenario.
@@ -269,14 +277,21 @@ def test_rocev2_storage_congestion(
         lat_df = merged_df[merged_df["ip_dscp"].isin(lossless_dscps)][
             ["flow_name", "port_tx", "port_rx", "ip_dscp", "avg_latency", "max_latency"]]
         logger.info(f"Lossless latency:\n{tabulate(lat_df, headers='keys', tablefmt='psql')}")
-        lat_caps = ecn_queue_latency_caps(snappi_dut_port_map, used_lossless)
-        avg_cap = lat_caps["avg_latency_max"]
-        max_cap = lat_caps["max_latency_max"]
-        latency_check = make_check(
-            f"ip_dscp in {lossless_dscps} and (avg_latency > {avg_cap} or max_latency > {max_cap})",
-            ["flow_name", "port_tx", "port_rx", "ip_dscp", "avg_latency", "max_latency"],
-            f"Lossless: latency within DUT congestion spec {lossless_dscps}",
-            f"avg_latency <= {avg_cap}ns and max_latency <= {max_cap}ns required")
+        # The ECN latency caps are consumed only in dcqcn mode (pfc mode uses the PFC-depth caps
+        # below). Deriving them needs the DUT's per-queue WRED profile; on a modular/VOQ chassis
+        # the queue key (<lc>|<asic>|EthernetX|3, sometimes |3-4) may carry no resolvable profile,
+        # so ecn_queue_latency_caps would assert. Derive only when dcqcn mode will actually assert
+        # on the result, so a pfc-mode run on such a chassis doesn't abort on a cap it never uses.
+        latency_check = None
+        if dcqcn_on:
+            lat_caps = ecn_queue_latency_caps(snappi_dut_port_map, used_lossless)
+            avg_cap = lat_caps["avg_latency_max"]
+            max_cap = lat_caps["max_latency_max"]
+            latency_check = make_check(
+                f"ip_dscp in {lossless_dscps} and (avg_latency > {avg_cap} or max_latency > {max_cap})",
+                ["flow_name", "port_tx", "port_rx", "ip_dscp", "avg_latency", "max_latency"],
+                f"Lossless: latency within DUT congestion spec {lossless_dscps}",
+                f"avg_latency <= {avg_cap}ns and max_latency <= {max_cap}ns required")
 
         # Bandwidth: under a saturating incast the rx egress should run near line rate (no
         # congestion collapse). Aggregate the steady-state rx of all flows landing on the
@@ -284,10 +299,14 @@ def test_rocev2_storage_congestion(
         rx_port = merged_df["port_rx"].mode().iloc[0]
         port_speeds = dut_port_speed_gbps(snappi_dut_port_map)
         line_gbps = port_speeds.get(rx_port, 0.0)
+        pytest_assert(line_gbps > 0,
+                      f"Could not resolve rx port {rx_port} line speed from DUT config "
+                      f"(got {line_gbps} Gbps). Bandwidth and PFC latency caps cannot be "
+                      f"validated without it; check the port->speed mapping for this platform.")
 
         # PFC latency cap in ns = depth / rx speed (auto-scales with port speed). The log line
         # prints the live caps + the recalibration formula (see the PFC_*_DEPTH_BYTES comment).
-        _rx_gbps = line_gbps if line_gbps > 0 else 400.0
+        _rx_gbps = line_gbps
         pfc_avg_cap = int(PFC_AVG_DEPTH_BYTES * 8 / _rx_gbps)
         pfc_max_cap = int(PFC_MAX_DEPTH_BYTES * 8 / _rx_gbps)
         logger.info(
@@ -308,11 +327,8 @@ def test_rocev2_storage_congestion(
             "util_pct": round(agg_rx_gbps / line_gbps * 100, 1) if line_gbps else float("nan"),
             "min_rx_gbps": round(BANDWIDTH_MIN_FRAC * line_gbps, 3)}])
         logger.info(f"Bandwidth (aggregate rx vs line rate):\n{tabulate(bw_df, headers='keys', tablefmt='psql')}")
-        if line_gbps <= 0:
-            logger.warning(f"Could not resolve rx port {rx_port} line speed from DUT config; "
-                           f"bandwidth check will be skipped (line_rate_gbps=0).")
         bandwidth_check = make_check(
-            "line_rate_gbps > 0 and agg_rx_gbps < min_rx_gbps",
+            "agg_rx_gbps < min_rx_gbps",
             ["port_rx", "line_rate_gbps", "agg_rx_gbps", "util_pct", "min_rx_gbps"],
             f"Aggregate rx bandwidth within DUT spec (>= {int(BANDWIDTH_MIN_FRAC * 100)}% line rate)",
             f"aggregate rx at {rx_port} must be >= {BANDWIDTH_MIN_FRAC} x line rate ({line_gbps} Gbps)",
@@ -402,5 +418,6 @@ def test_rocev2_storage_congestion(
                 logger.warning(f"[{tag}] INFORMATIONAL ({label}): {chk['desc']}{hint}\n{exc}")
         logger.info(f"*** TC4 storage congestion [{mode}/{scenario}/{endpoints}] PASSED ***")
     finally:
+        sys.setrecursionlimit(orig_recursion_limit)
         start_stop(snappi_api, operation="stop", op_type="traffic")
         start_stop(snappi_api, operation="stop", op_type="protocols")
