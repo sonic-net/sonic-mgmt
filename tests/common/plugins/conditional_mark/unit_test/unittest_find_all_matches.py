@@ -69,6 +69,35 @@ class TestLoadConditions(unittest.TestCase):
 class TestFindAllMatches(unittest.TestCase):
     """Test cases for find_all_matches function."""
 
+    def test_erspan_qualified_vpp_topology_preserves_other_platform_guards(self):
+        session = MagicMock()
+        session.config.option.mark_conditions_files = [
+            "tests/common/plugins/conditional_mark/tests_mark_conditions.yaml"
+        ]
+        conditions = load_conditions(session)
+        nodeid = "span/test_erspan_sampling_truncation.py::test_switch_capability_reported_boolean"
+        cases = [
+            ("vpp", "", "t1", "t1-lag-vpp", False),
+            ("vpp", "", "t0", "t0-vpp", True),
+            ("vpp", "", "t1", "t1-lag", True),
+            ("vs", "", "t1", "t1-lag", True),
+            ("mellanox", "spc5", "t0", "t0", False),
+            ("mellanox", "spc5", "t1", "t1-lag", False),
+            ("mellanox", "spc4", "t1", "t1-lag", True),
+            ("mellanox", "spc5", "t2", "t2", True),
+        ]
+        for asic_type, asic_gen, topo_type, topo_name, expected_skip in cases:
+            facts = {
+                "asic_type": asic_type,
+                "asic_gen": asic_gen,
+                "topo_type": topo_type,
+                "topo_name": topo_name,
+            }
+            with self.subTest(facts=facts):
+                matches = find_all_matches(nodeid, conditions, session, False, facts)
+                skipped = any("skip" in marks for match in matches for marks in match.values())
+                self.assertEqual(skipped, expected_skip)
+
     # Test case 1: The condition in the longest matching entry is True
     # Use the conditions in the longest matching entry.
     def test_true_conditions_in_longest_entry(self):

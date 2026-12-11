@@ -746,6 +746,7 @@ t1-lag-vpp:
   - route/test_route_perf.py
   - route/test_route_bgp_ecmp.py
   - route/test_route_map_check.py
+  - span/test_erspan_sampling_truncation.py
   - ssh/test_ssh_ciphers.py
   - ssh/test_ssh_default_password.py
   - ssh/test_ssh_limit.py

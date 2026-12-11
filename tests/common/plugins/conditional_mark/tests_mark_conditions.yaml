@@ -5632,8 +5632,10 @@ span:
 span/test_erspan_sampling_truncation.py:
   skip:
     reason: "ERSPAN sampling/truncation tests are not supported on the current platform/topology."
+    conditions_logical_operator: or
     conditions:
-      - "asic_gen != 'spc5' or topo_type not in ['t0', 't1']"
+      - "topo_type not in ['t0', 't1']"
+      - "asic_gen != 'spc5' and not (asic_type == 'vpp' and topo_name == 't1-lag-vpp')"
 
 span/test_port_mirroring.py:
   xfail:
