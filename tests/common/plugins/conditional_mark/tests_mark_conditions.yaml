@@ -5460,6 +5460,13 @@ snappi_tests/ecn/test_ecn_marking_with_snappi.py:
     conditions:
       - "asic_type not in ['cisco-8000']"
 
+snappi_tests/ecn/test_multidut_dequeue_ecn_brcm_dnx.py:
+  skip:
+    reason: "This test is written only for Broadcom platforms."
+    conditions_logical_operator: or
+    conditions:
+      - "asic_type not in ['broadcom']"
+
 snappi_tests/ecn/test_red_accuracy_with_snappi:
   skip:
     reason: "Test should not be run as part of nightly. / Snappi test only support on physical tgen testbed"
