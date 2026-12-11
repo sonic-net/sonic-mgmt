@@ -11,6 +11,7 @@ import pytest
 
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.sonic_db import CONFIG_DB, STATE_DB, redis_hget, redis_hgetall, redis_hset
+from tests.common.reboot import wait_for_startup
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,79 @@ def pause_pmon_daemon(duthost, daemon_name):
     finally:
         logger.info("Restarting pmon daemon '%s'", daemon_name)
         duthost.start_pmon_daemon(daemon_name)
+
+
+# Handlers preflight without cycling and return the full-system cycle command.
+PSU_POWER_CYCLE_HANDLERS = {}
+
+
+def register_psu_power_cycle(hwsku):
+    """Register one approved full-system cycle handler for an exact HwSKU."""
+    def register(handler):
+        if hwsku in PSU_POWER_CYCLE_HANDLERS:
+            raise ValueError(f"Duplicate PSU power-cycle handler for {hwsku}")
+        PSU_POWER_CYCLE_HANDLERS[hwsku] = handler
+        return handler
+    return register
+
+
+@register_psu_power_cycle('Arista-7060XE7-64PRS')
+def prepare_psu_power_cycle(bmc):
+    """Preflight the approved full-system API and return its command without cycling."""
+    probe = (
+        'from sonic_platform.chassis import Chassis; '
+        'host = next(module for module in Chassis().get_all_modules() '
+        'if module.get_name() == "SWITCH-HOST"); '
+        'assert callable(getattr(host, "do_system_power_cycle", None)), '
+        '"Platform does not support system power cycle; configure a PDU"; '
+    )
+    bmc.shell("sudo -n python3 -c {}".format(shlex.quote(probe)))
+    return "sudo -n python3 -u -c {}".format(
+        shlex.quote(probe + 'assert host.do_system_power_cycle() is True'))
+
+
+def power_cycle_via_psu(bmc, localhost, startup_timeout, *, bmc_ssh_port, switch_host_ssh_port):
+    """Cycle and verify both devices, or log and return when no approved handler exists."""
+    hwsku = bmc.facts.get('hwsku')
+    handler = PSU_POWER_CYCLE_HANDLERS.get(hwsku)
+    if handler is None:
+        logger.warning("No approved PSU power-cycle handler for %s; no power cycle requested", hwsku)
+        return
+    switch_host = bmc.get_bmc_host()
+    command = handler(bmc)
+    boot_id = get_host_boot_id(bmc)
+    pytest_assert(boot_id, "Could not read boot ID from {}".format(bmc.hostname))
+    switch_boot_id = get_host_boot_id(switch_host)
+    pytest_assert(switch_boot_id, "Could not read boot ID from {}".format(switch_host.hostname))
+    logger.warning("System power cycling %s via BMC API; both BMC and switch host will restart",
+                   bmc.hostname)
+
+    def restarted(device, original_boot_id):
+        try:
+            current = get_host_boot_id(device)
+            return bool(current) and current != original_boot_id
+        except Exception as error:
+            logger.info("Waiting for boot ID from %s: %s", device.hostname, error)
+            return False
+
+    try:
+        result = bmc.shell(command)
+    except Exception as error:
+        logger.info("BMC power-cycle command interrupted; restart verification is authoritative: %s", error)
+    else:
+        if result.get('failed', False) or result.get('rc', 0) != 0:
+            logger.error("BMC power-cycle command failed: %s", result)
+    stopped = localhost.wait_for(
+        host=bmc.mgmt_ip, port=bmc_ssh_port, state='stopped',
+        delay=0, timeout=180, module_ignore_errors=True)
+    pytest_assert(not stopped.get('failed', False) and 'Timeout' not in stopped.get('msg', ''),
+                  f"BMC did not shut down after PSU system cycle: {stopped}")
+    wait_for_startup(bmc, localhost, delay=10, timeout=startup_timeout, port=bmc_ssh_port)
+    pytest_assert(wait_until(120, 5, 0, lambda: restarted(bmc, boot_id)),
+                  "BMC {} boot ID did not change after system power cycle".format(bmc.hostname))
+    wait_for_startup(switch_host, localhost, delay=10, timeout=startup_timeout, port=switch_host_ssh_port)
+    pytest_assert(wait_until(120, 5, 0, lambda: restarted(switch_host, switch_boot_id)),
+                  "Switch host {} boot ID did not change after system power cycle".format(switch_host.hostname))
 
 
 def get_switch_host_or_skip_test(duthost):
@@ -278,6 +352,17 @@ def inject_leak_sensor(duthost, sensor_name, leak_severity, leaking='Yes', leak_
 def get_system_leak_status(duthost):
     """Return SYSTEM_LEAK_STATUS|system device_leak_status (stripped, '' if absent)."""
     return redis_hget(duthost, STATE_DB, 'SYSTEM_LEAK_STATUS|system', 'device_leak_status')
+
+
+def is_real_leak_present(duthost):
+    """True if SYSTEM_LEAK_STATUS|system reports an active leak that is not a test leak.
+
+    A leak left by an earlier injection (test_leak=Enabled) does not count. When the
+    test_leak field is absent, an active status is treated as a real leak."""
+    status = get_system_leak_status(duthost)
+    if status not in ('MINOR', 'MAJOR', 'CRITICAL'):
+        return False
+    return redis_hget(duthost, STATE_DB, 'SYSTEM_LEAK_STATUS|system', 'test_leak') != 'Enabled'
 
 
 def set_system_leak_status(duthost, status):
