@@ -936,11 +936,15 @@ copp/test_copp.py::TestCOPP::test_trap_config_save_after_reboot:
 
 copp/test_copp.py::TestCOPP::test_trap_neighbor_miss:
   skip:
-    reason: "Copp test_trap_neighbor_miss is not supported on broadcom platforms in 202411 and non-TOR topologies"
+    reason: >-
+      The sustained neighbor-miss rate check is not supported on non-T0
+      topologies, Broadcom 202411, or DualToR-AA, where unresolved traffic
+      can switch to the peer tunnel after the initial miss.
     conditions_logical_operator: or
     conditions:
       - "(asic_type in ['broadcom'] and release in ['202411'])"
       - "topo_type not in ['t0']"
+      - "'dualtor-aa' in topo_name"
 
 #######################################
 #####            crm              #####
