@@ -15,7 +15,12 @@ from tests.common.helpers.assertions import pytest_assert
 from tests.common.portstat_utilities import parse_portstat
 from tests.common.utilities import parse_rif_counters, wait_until
 from tests.common.vpp_data import set_vpp_link_local_drop
-from tests.ip.ip_util import sum_ifaces_counts, safe_int_counter
+from tests.ip.ip_util import (
+    are_counters_numeric,
+    parse_optional_int_counter,
+    require_int_counter,
+    sum_ifaces_counts,
+)
 
 pytestmark = [
     pytest.mark.topology('any'),
@@ -480,13 +485,43 @@ class TestLinkLocalIPacket:
             exp_pkt.set_do_not_care_scapy(scapy.IP, "ttl")
         return exp_pkt
 
+    COUNTER_READY_TIMEOUT = 10
+
     @staticmethod
     def check_portstat_rx_ok(duthost, dut_rx_iface):
         """Check if portstat rx_ok counter has converged to expected packet count."""
         portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        rx_ok = safe_int_counter(portstat_out[dut_rx_iface]["rx_ok"])
+        rx_ok = parse_optional_int_counter(
+            portstat_out[dut_rx_iface]["rx_ok"], iface=dut_rx_iface, column="rx_ok")
+        if rx_ok is None:
+            logger.debug(f"portstat rx_ok=N/A on {dut_rx_iface}, expected >= {PKT_NUM}")
+            return False
         logger.debug(f"portstat rx_ok={rx_ok} on {dut_rx_iface}, expected >= {PKT_NUM}")
         return rx_ok >= PKT_NUM
+
+    @staticmethod
+    def read_counters_when_ready(duthost, portstat_checks, rif_support=False, rif_checks=()):
+        """Read portstat (and optional RIF) counters, polling briefly if any
+        required cell is transiently 'N/A'."""
+        snapshot = {"portstat": None, "rif": None}
+
+        def _poll():
+            portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
+            snapshot["portstat"] = portstat_out
+            rif_counter_out = None
+            if rif_support:
+                rif_counter_out = parse_rif_counters(
+                    duthost.command("show interfaces counters rif")["stdout_lines"])
+                snapshot["rif"] = rif_counter_out
+            if not are_counters_numeric(portstat_out, portstat_checks):
+                return False
+            if rif_support and rif_checks and not are_counters_numeric(rif_counter_out, rif_checks):
+                return False
+            return True
+
+        if not wait_until(TestLinkLocalIPacket.COUNTER_READY_TIMEOUT, 1, 0, _poll):
+            logger.warning("Counters remained 'N/A' after %ss timeout", TestLinkLocalIPacket.COUNTER_READY_TIMEOUT)
+        return snapshot["portstat"], snapshot["rif"]
 
     @staticmethod
     def send_packets(duthost, ptfadapter, ptf_idx, pkt):
@@ -507,10 +542,25 @@ class TestLinkLocalIPacket:
         pytest_assert(wait_until(5, 1, 1, TestLinkLocalIPacket.check_portstat_rx_ok, duthost, dut_rx_iface),
                       f"portstat rx_ok on {dut_rx_iface} did not converge to >= {PKT_NUM} within 5s timeout")
 
-        portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
+        portstat_checks = [(dut_rx_iface, "rx_drp")]
+        for iface in out_ifaces:
+            portstat_checks.append((iface, "tx_ok"))
+            portstat_checks.append((iface, "tx_drp"))
+        rif_checks = []
         if rif_support:
-            rif_counter_out = parse_rif_counters(duthost.command("show interfaces counters rif")["stdout_lines"])
-            rx_err = safe_int_counter(rif_counter_out[rif_rx_ifaces]["rx_err"]) if rif_rx_ifaces else 0
+            if rif_rx_ifaces:
+                rif_checks.append((rif_rx_ifaces, "rx_err"))
+            if out_rif_ifaces:
+                for iface in out_rif_ifaces:
+                    rif_checks.append((iface, "tx_err"))
+
+        portstat_out, rif_counter_out = TestLinkLocalIPacket.read_counters_when_ready(
+            duthost, portstat_checks, rif_support=rif_support, rif_checks=rif_checks)
+        if rif_support:
+            rx_err = (
+                require_int_counter(rif_counter_out[rif_rx_ifaces]["rx_err"], iface=rif_rx_ifaces, column="rx_err")
+                if rif_rx_ifaces else 0
+            )
             tx_err = sum_ifaces_counts(rif_counter_out, out_rif_ifaces, "tx_err") if out_rif_ifaces else 0
         else:
             # No RIF counters exist on unsupported platforms; port counters still apply.
@@ -518,7 +568,7 @@ class TestLinkLocalIPacket:
             tx_err = 0
 
         # Rx counters Validations
-        rx_drp = safe_int_counter(portstat_out[dut_rx_iface]["rx_drp"])
+        rx_drp = require_int_counter(portstat_out[dut_rx_iface]["rx_drp"], iface=dut_rx_iface, column="rx_drp")
         pytest_assert(max(rx_drp, rx_err) <= PKT_NUM_ZERO,
                       f"Dropped packets in rx: rx_drp={rx_drp}, rx_err={rx_err}, expected both <= {PKT_NUM_ZERO}")
 
