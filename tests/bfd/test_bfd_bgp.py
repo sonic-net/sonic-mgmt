@@ -106,7 +106,7 @@ def config_db_command(duthost, action, key, *fields, **values):
                 if isinstance(parsed, dict):
                     return {str(name): str(value) for name, value in parsed.items()}
             except (ValueError, SyntaxError):
-                pass
+                pass  # hgetall output is not a dict literal; parse it as alternating lines below
         lines = out.split("\n")
         return {lines[index]: lines[index + 1] for index in range(0, len(lines), 2) if index + 1 < len(lines)}
     if action == "keys":
@@ -118,7 +118,7 @@ def config_db_command(duthost, action, key, *fields, **values):
                 if isinstance(parsed, list):
                     return [str(item) for item in parsed]
             except (ValueError, SyntaxError):
-                pass
+                pass  # keys output is not a list literal; split it into lines below
         return out.split("\n")
     return out
 
