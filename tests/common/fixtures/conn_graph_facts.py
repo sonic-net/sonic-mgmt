@@ -70,10 +70,11 @@ def enum_fanout_graph_facts(localhost, duthosts, enum_rand_one_per_hwsku_fronten
     return facts
 
 
-def get_graph_facts(duthost, localhost, hostnames):
+def get_graph_facts(duthost, localhost, hostnames, skip_vlan_mapping=False):
     """
     duthost - pytest fixture
     hostnames - can be either a single DUT or a list of multiple DUTs
+    skip_vlan_mapping - omit SONiC VLAN-to-port-index maps for management-only lookups
     """
     ansible_config_path = pathlib.Path(os.getenv("ANSIBLE_CONFIG",
                                                  pathlib.Path(__file__).resolve().parent.joinpath("../../ansible")))
@@ -95,6 +96,8 @@ def get_graph_facts(duthost, localhost, hostnames):
                     break
 
     kargs = {"filepath": lab_conn_graph_path}
+    if skip_vlan_mapping:
+        kargs["skip_vlan_mapping"] = True
     if group:
         kargs["group"] = group
     if isinstance(hostnames, six.string_types):
