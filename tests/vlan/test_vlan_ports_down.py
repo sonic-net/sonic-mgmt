@@ -21,23 +21,41 @@ def vlan_ports_setup(duthosts, rand_one_dut_hostname, request):
     """
     Setup:      Brings down all member ports of a VLAN.
     Teardown:   Restores the admin state of all member ports of the VLAN selected in the Setup phase.
+    Returns:    The VLAN name and the ASIC of the VLAN on multi-ASIC DUTs (None on single-ASIC DUTs).
     """
     duthost = duthosts[rand_one_dut_hostname]
-    vlan_brief = duthost.get_vlan_brief()
+    asic = None
+    vlan_brief = {}
+    if duthost.is_multi_asic:
+        # The VLANs are configured in the ASIC namespaces and the ASICs may not be connected to each other,
+        # so use a VLAN of a single ASIC: the first front-end ASIC that has one.
+        for asic in duthost.frontend_asics:
+            vlan_members_facts = asic.config_facts(source='running', verbose=False)['ansible_facts'].get('VLAN_MEMBER')
+            vlan_brief = {vlan: {"members": list(members)} for vlan, members in (vlan_members_facts or {}).items()}
+            if vlan_brief:
+                break
+    else:
+        vlan_brief = duthost.get_vlan_brief()
     if not vlan_brief:
         pytest.skip("The testbed does not have any VLANs.")
     # Selecting the first VLAN in 'vlan_brief'
     vlan_name = next(iter(vlan_brief))
     vlan_members = vlan_brief[vlan_name]["members"]
-    ifs_status = duthost.get_interfaces_status()
+    ifs_status = duthost.get_interfaces_status(asic.namespace if asic else None)
     vlan_up_members = [port for port in vlan_members if ifs_status[port]["admin"] == "up"]
     logger.info(f"Bringing down all member ports of {vlan_name}...")
-    for vlan_up_port in vlan_up_members:
-        # A shutdown command may change state before reporting a failure.
-        request.addfinalizer(partial(duthost.shell, f"sudo config interface startup {vlan_up_port}"))
-        duthost.shell(f"sudo config interface shutdown {vlan_up_port}")
+    if asic is None:
+        for vlan_up_port in vlan_up_members:
+            # A shutdown command may change state before reporting a failure.
+            request.addfinalizer(partial(duthost.shell, f"sudo config interface startup {vlan_up_port}"))
+            duthost.shell(f"sudo config interface shutdown {vlan_up_port}")
+    elif vlan_up_members:
+        # Use one command per action, a VLAN may have hundreds of members.
+        ports = ",".join(vlan_up_members)
+        request.addfinalizer(partial(duthost.shell, f"sudo config interface {asic.cli_ns_option} startup {ports}"))
+        duthost.shell(f"sudo config interface {asic.cli_ns_option} shutdown {ports}")
     time.sleep(5)  # Sleep for 5 seconds to ensure T1 switches update their routing table
-    return vlan_name
+    return vlan_name, asic
 
 
 def is_route_advertised(route_info):
@@ -61,14 +79,20 @@ def test_vlan_ports_down(vlan_ports_setup, duthosts, rand_one_dut_hostname, nbrh
     Supports dual-stack, IPv4-only, and IPv6-only topologies.
     """
     duthost = duthosts[rand_one_dut_hostname]
-    vlan_name = vlan_ports_setup
+    vlan_name, asic = vlan_ports_setup
 
     # Gather IPv4 and IPv6 interface info; either may be absent depending on topology
-    ip_interfaces = duthost.show_ip_interface()["ansible_facts"]["ip_interfaces"]
+    ip_interfaces = (asic or duthost).show_ip_interface()["ansible_facts"]["ip_interfaces"]
     vlan_has_ipv4 = vlan_name in ip_interfaces
     vlan_info = ip_interfaces.get(vlan_name)
 
-    ipv6_interfaces = duthost.show_ipv6_interfaces()
+    if asic is None:
+        ipv6_interfaces = duthost.show_ipv6_interfaces()
+    else:
+        ipv6_interfaces = {
+            intf: {"oper": info["oper_state"], "ipv6 address/mask": f"{info['ipv6']}/{info['prefix_len']}"}
+            for intf, info in asic.show_ipv6_interface()["ansible_facts"]["ipv6_interfaces"].items()
+        }
     vlan_has_ipv6 = vlan_name in ipv6_interfaces
     vlan_info_ipv6 = ipv6_interfaces.get(vlan_name)
 
@@ -91,10 +115,19 @@ def test_vlan_ports_down(vlan_ports_setup, duthosts, rand_one_dut_hostname, nbrh
     if vlan_has_ipv6:
         vlan_subnet_ipv6 = str(IPNetwork(vlan_info_ipv6["ipv6 address/mask"], flags=NOHOST))
 
+    # On multi-ASIC DUTs only the neighbors of the VLAN's ASIC are expected to learn the VLAN subnet.
+    asic_mg_facts = None
+    asic_nbr_names = None
+    if asic is not None:
+        asic_mg_facts = asic.get_extended_minigraph_facts(tbinfo)
+        asic_nbr_names = {nbr["name"] for nbr in asic_mg_facts["minigraph_neighbors"].values()}
+
     nbrcount = 0
     for nbrname, nbrhost in nbrhosts.items():
         if 'PT0' in nbrname:
             # Skip PT0 neighbors as only specific routes are being advertised to them.
+            continue
+        if asic_nbr_names is not None and nbrname not in asic_nbr_names:
             continue
         nbrhost = nbrhost["host"]
         route_info = None
@@ -130,8 +163,9 @@ def test_vlan_ports_down(vlan_ports_setup, duthosts, rand_one_dut_hostname, nbrh
         logger.info("Skipping IP-in-IP decapsulation test: VLAN has no IPv4 address (IPv6-only topology).")
         return
 
+    cfggen_ns = f" {asic.cli_ns_option}" if asic else ""
     ip_decap_result = duthost.shell(
-        "sonic-cfggen -d -v 'SYSTEM_DEFAULTS.ip_decap.status'",
+        f"sonic-cfggen -d{cfggen_ns} -v 'SYSTEM_DEFAULTS.ip_decap.status'",
         module_ignore_errors=True
     )
     ip_decap_status = ip_decap_result.get("stdout", "").strip().lower()
@@ -139,7 +173,8 @@ def test_vlan_ports_down(vlan_ports_setup, duthosts, rand_one_dut_hostname, nbrh
         pytest.skip("IP-in-IP decapsulation is disabled on this DUT")
 
     logger.info("Starting the IP-in-IP decapsulation test...")
-    mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
+    # On multi-ASIC DUTs send from and expect on the ports of the VLAN's ASIC only.
+    mg_facts = asic_mg_facts if asic is not None else duthost.get_extended_minigraph_facts(tbinfo)
     if mg_facts["minigraph_portchannels"]:
         # Use the first Ethernet port associated with the first portchannel to send test packets to the DUT
         portchannel_info = next(iter(mg_facts["minigraph_portchannels"].values()))
@@ -162,10 +197,11 @@ def test_vlan_ports_down(vlan_ports_setup, duthosts, rand_one_dut_hostname, nbrh
     #   dst: 3.3.3.3
     # Expectation: The T0 switch (DUT) decapsulates the outer IP packet and sends
     # the inner IP packet to the default gateway (one of the connected T1 switches).
+    router_mac = asic.get_router_mac() if asic else duthost.facts["router_mac"]
     inner_pkt = testutils.simple_udp_packet(ip_src="2.2.2.2",
                                             ip_dst="3.3.3.3")
     outer_pkt = testutils.simple_ipv4ip_packet(eth_src=ptfadapter.dataplane.get_mac(0, ptf_src_port_index),
-                                               eth_dst=duthost.facts["router_mac"],
+                                               eth_dst=router_mac,
                                                ip_src="1.1.1.1",
                                                ip_dst=vlan_info["ipv4"],
                                                inner_frame=inner_pkt["IP"])
