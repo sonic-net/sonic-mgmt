@@ -598,14 +598,15 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
         )
 
 
-def get_reboot_cause(dut):
+def get_reboot_cause(dut, cause=None):
     """
     @summary: get the reboot cause on DUT.
     @param dut: The AnsibleHost object of DUT.
+    @param cause: 'show reboot-cause' output to classify; read from the DUT when None.
     """
-    logger.info('Getting reboot cause from dut {}'.format(dut.hostname))
-    output = dut.shell('show reboot-cause')
-    cause = output['stdout']
+    if cause is None:
+        logger.info('Getting reboot cause from dut {}'.format(dut.hostname))
+        cause = dut.shell('show reboot-cause')['stdout']
 
     # For kvm testbed, the expected output of command `show reboot-cause`
     # is such like "User issued 'xxx' command [User: admin, Time: Sun Aug  4 06:43:19 PM UTC 2024]"
