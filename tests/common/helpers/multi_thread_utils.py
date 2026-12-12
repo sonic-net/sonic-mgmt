@@ -70,11 +70,11 @@ class SafeThreadPoolExecutor:
         """
         Wait for each submitted task to complete and surface exceptions.
         """
-        for async_res in self._results:
-            # .get() will block until the task finishes, and re-raise any exception to the main thread.
-            async_res.get()
-
-        # Shut down the pool by close + join.
-        self.shutdown(wait=True)
+        try:
+            for async_res in self._results:
+                # .get() will block until the task finishes, and re-raise any exception to the main thread.
+                async_res.get()
+        finally:
+            self.shutdown(wait=True)
         # Returning False to ensure that any exception in the "with" statement is not suppressed.
         return False
