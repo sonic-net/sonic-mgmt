@@ -58,6 +58,20 @@ def get_default_route_ports(host, tbinfo, default_addr=ZERO_ADDR, is_ipv6=False)
     return port_indices, dut_ports
 
 
+def filter_ports_on_asic(duthost, asic_index, port_indices, dut_ports):
+    """
+    Keep only the ports of the given ASIC, if it has any.
+    The ASICs of a multi-ASIC DUT may not be connected to each other, so the BGP monitor
+    session of an ASIC can only use the uplinks of that ASIC. If the ASIC has none of the
+    ports (it reaches the uplinks through other ASICs), all ports are kept.
+    """
+    asic_ports = [(idx, port) for idx, port in zip(port_indices, dut_ports)
+                  if duthost.get_port_asic_instance(port).asic_index == asic_index]
+    if not asic_ports:
+        return port_indices, dut_ports
+    return [idx for idx, _ in asic_ports], [port for _, port in asic_ports]
+
+
 def build_syn_pkt(local_addr, peer_addr, is_ipv6=False):
     if is_ipv6:
         pkt = testutils.simple_tcpv6_packet(
@@ -139,7 +153,7 @@ def common_setup_teardown(dut_with_default_route, tbinfo, enum_rand_one_frontend
     Provides v4 and v6 peer/local addresses and peer-ports for bgpmon tests.
     Yields a dict with keys 'v4', 'v6', 'asn', 'router_id'.
     - 'v4'/'v6' each contain {'local_addr', 'peer_addr', 'peer_ports'}.
-    - local_addr is taken from Loopback4096 (multi-ASIC) or Loopback0 (single-ASIC).
+    - local_addr is taken from Loopback4096 (multi-ASIC chassis) or Loopback0, the BGPMON update-source.
     - Cleanup removes BGP_MONITORS entries for both address families.
     """
     duthost = dut_with_default_route
@@ -158,7 +172,7 @@ def common_setup_teardown(dut_with_default_route, tbinfo, enum_rand_one_frontend
     peer_ports_v4, peer_dut_ports_v4 = get_default_route_ports(duthost, tbinfo, ZERO_ADDR, is_ipv6=False)
     peer_ports_v6, peer_dut_ports_v6 = get_default_route_ports(duthost, tbinfo, ZERO_ADDR_V6, is_ipv6=True)
 
-    # local_addr: Loopback4096 (multi-ASIC) or Loopback0 (single-ASIC) for each AF
+    # local_addr: BGPMON update-source of the selected ASIC (multi-ASIC) or Loopback0 (single-ASIC) for each AF
     local_addr_v4 = None
     local_addr_v6 = None
     if duthost.is_multi_asic:
@@ -166,17 +180,23 @@ def common_setup_teardown(dut_with_default_route, tbinfo, enum_rand_one_frontend
         cfg_facts = duthost.config_facts(
             source='persistent', asic_index='all'
         )[asic_idx]['ansible_facts']
-        lb4096_intfs = cfg_facts.get('LOOPBACK_INTERFACE', {}).get('Loopback4096', {})
-        for lb_key in lb4096_intfs:
+        # FRR uses Loopback4096 as BGPMON update-source only on chassis (voq/chassis-packet),
+        # other multi-ASIC DUTs use Loopback0 of the ASIC
+        switch_type = cfg_facts.get('DEVICE_METADATA', {}).get('localhost', {}).get('switch_type', '')
+        lo_name = 'Loopback4096' if switch_type in ['voq', 'chassis-packet'] else 'Loopback0'
+        lo_intfs = cfg_facts.get('LOOPBACK_INTERFACE', {}).get(lo_name, {})
+        for lb_key in lo_intfs:
             intf = ipaddress.ip_interface(lb_key)
             if intf.ip.version == 4 and local_addr_v4 is None:
                 local_addr_v4 = str(intf.ip)
             elif intf.ip.version == 6 and local_addr_v6 is None:
                 local_addr_v6 = str(intf.ip)
         pytest_assert(local_addr_v4 is not None,
-                      "Multi-ASIC device must have an IPv4 address on Loopback4096 (asic {})".format(asic_idx))
+                      "Multi-ASIC device must have an IPv4 address on {} (asic {})".format(lo_name, asic_idx))
         pytest_assert(local_addr_v6 is not None,
-                      "Multi-ASIC device must have an IPv6 address on Loopback4096 (asic {})".format(asic_idx))
+                      "Multi-ASIC device must have an IPv6 address on {} (asic {})".format(lo_name, asic_idx))
+        peer_ports_v4, peer_dut_ports_v4 = filter_ports_on_asic(duthost, asic_idx, peer_ports_v4, peer_dut_ports_v4)
+        peer_ports_v6, peer_dut_ports_v6 = filter_ports_on_asic(duthost, asic_idx, peer_ports_v6, peer_dut_ports_v6)
     else:
         # Single-ASIC: use Loopback0 from minigraph
         mg_facts = duthost.minigraph_facts(host=duthost.hostname)['ansible_facts']
@@ -325,7 +345,7 @@ def test_bgpmon_v6(dut_with_default_route, localhost, enum_rand_one_frontend_asi
                    common_setup_teardown, set_timeout_for_bgpmon, ptfadapter, ptfhost):
     """
     Add an IPv6 bgp monitor and verify ExaBGP can actively establish a session.
-    Uses 'v6' data from common_setup_teardown (Loopback4096 on multi-ASIC, Loopback0 on single-ASIC).
+    Uses 'v6' data from common_setup_teardown (Loopback4096 on multi-ASIC chassis, Loopback0 otherwise).
     For non-internal images explicitly configures 'neighbor <peer> passive' on the DUT so ExaBGP
     can initiate the connection; internal images already have passive configured via the image build.
     """
@@ -363,9 +383,9 @@ def test_bgpmon_v6(dut_with_default_route, localhost, enum_rand_one_frontend_asi
     logger.info("Configured bgpmon v6 and verifying active ExaBGP peering")
     asichost.write_to_config_db(BGPMON_CONFIG_FILE)
     if configure_passive:
-        duthost.run_vtysh(
-            "-c 'configure terminal' -c 'router bgp {}' -c 'neighbor {} passive'".format(asn, peer_addr),
-            asic_index='all'
+        # The BGP monitor neighbor only exists on the selected ASIC
+        asichost.run_vtysh(
+            "-c 'configure terminal' -c 'router bgp {}' -c 'neighbor {} passive'".format(asn, peer_addr)
         )
 
     selected_ptf_interface = None
@@ -408,9 +428,8 @@ def test_bgpmon_v6(dut_with_default_route, localhost, enum_rand_one_frontend_asi
         pytest_assert(bgpmon_established, "BGPMon v6 Peer connection not established")
     finally:
         if configure_passive:
-            duthost.run_vtysh(
-                "-c 'configure terminal' -c 'router bgp {}' -c 'no neighbor {} passive'".format(asn, peer_addr),
-                asic_index='all'
+            asichost.run_vtysh(
+                "-c 'configure terminal' -c 'router bgp {}' -c 'no neighbor {} passive'".format(asn, peer_addr)
             )
         ptfhost.exabgp(name=BGP_MONITOR_NAME, state="absent")
         if selected_ptf_interface:

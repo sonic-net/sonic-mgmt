@@ -115,7 +115,11 @@ def get_neighbor_info(duthost, dev_port, tbinfo):
         tbinfo: A fixture to gather information about the testbed.
     """
     neighbor_type = ''
-    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+    if duthost.is_multi_asic:
+        # BGP neighbors and their interfaces are configured in the namespace of the ASIC of dev_port
+        config_facts = duthost.get_port_asic_instance(dev_port).config_facts(source="running")['ansible_facts']
+    else:
+        config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
     neighs = config_facts['BGP_NEIGHBOR']
     dev_neigh_mdata = config_facts['DEVICE_NEIGHBOR_METADATA'] if 'DEVICE_NEIGHBOR_METADATA' in config_facts else {}
     mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
@@ -181,8 +185,15 @@ def get_all_recv_neigh(duthosts, neigh_type):
     for duthost in duthosts:
         if duthost.is_supervisor_node():
             continue
-        config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
-        device_neighbor_metadata = config_facts['DEVICE_NEIGHBOR_METADATA']
+        if duthost.is_multi_asic:
+            # Neighbors are configured in the front-end ASIC namespaces
+            device_neighbor_metadata = {}
+            for asic in duthost.frontend_asics:
+                asic_config_facts = asic.config_facts(source="running")['ansible_facts']
+                device_neighbor_metadata.update(asic_config_facts.get('DEVICE_NEIGHBOR_METADATA', {}))
+        else:
+            config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+            device_neighbor_metadata = config_facts['DEVICE_NEIGHBOR_METADATA']
         for k, v in device_neighbor_metadata.items():
             if v['type'] == neigh_type:
                 recv_neigh_list.append(k)
@@ -313,7 +324,12 @@ def get_exabgp_endpoint(duthost, tbinfo, dev_port, default_nexthop):
         tor1_offset = data['vm_offset_mapping'][tor1]
         nexthop = data['ptf_backplane_addrs'][tor1]['ipv4'].split('/')[0]
     else:
-        tor1_offset = props['topology']['VMs'][tor1]['vm_offset']
+        # On converged (multi-VRF) topologies VMs only lists the prime VMs, the exabgp
+        # instance of each logical peer keeps its original offset in vm_offset_mapping
+        if tor1 in data.get('vm_offset_mapping', {}):
+            tor1_offset = data['vm_offset_mapping'][tor1]
+        else:
+            tor1_offset = props['topology']['VMs'][tor1]['vm_offset']
         nexthop = default_nexthop
     return EXABGP_BASE_PORT + tor1_offset, nexthop
 
@@ -358,7 +374,10 @@ def get_dev_port_and_route(duthost, asichost, dst_prefix_set):
         route_to_ping = dst_prefix.route
         cmd = ' -c "show ip route {} json"'.format(route_to_ping)
         if duthost.is_multi_asic:
-            for asic in duthost.frontend_asics:
+            # Check the selected ASIC first, so that the flapped route and the test traffic
+            # use the same ASIC on topologies where the ASICs are not connected to each other
+            asics = [asichost] + [asic for asic in duthost.frontend_asics if asic.asic_index != asichost.asic_index]
+            for asic in asics:
                 if dev_port:
                     break
                 dev = json.loads(asic.run_vtysh(cmd)['stdout'])
