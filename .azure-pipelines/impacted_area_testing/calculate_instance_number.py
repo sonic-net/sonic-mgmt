@@ -64,6 +64,47 @@ def get_access_token():
         raise Exception(f"Failed to get token after {MAX_GET_TOKEN_RETRY_TIMES} attempts")
 
 
+def execute_query(client, query):
+    try:
+        return client.execute("SonicTestData", query)
+    except Exception as e:
+        raise Exception("Query results from Kusto fails, error {}".format(e))
+
+
+def get_running_time_on_other_topologies(client, scripts, topology, branch):
+    """
+    Estimate the running time of scripts that have no history on the topology.
+
+    A script newly added to a checker has no history on its topology until the baseline test runs it.
+    Most scripts also run on other topologies, so we take the longest of the script's average running
+    times in the recent 5 baseline test plans of each other checker. A script without any history
+    gets the default 1800s.
+    """
+    checkers = ", ".join(f"'{kusto_topology}', '{test_plan_name}'"
+                         for name, (kusto_topology, test_plan_name) in PR_CHECKER_TOPOLOGY_NAME.items()
+                         if name != topology)
+    script_list = ", ".join(f"'{script}'" for script in scripts)
+    query = f"let Checkers = datatable(Topology: string, Checker: string) [{checkers}];" \
+            "let FilteredTestPlans = TestPlans " \
+            "| where TestPlanType == 'PR' and Result == 'FINISHED' " \
+            f"and TestBranch == '{branch}' and TestPlanName contains '_BaselineTest_' " \
+            "| join kind=inner (Checkers) on Topology | where TestPlanName contains Checker " \
+            "| order by Checker asc, UploadTime desc | extend Rank = row_number(1, prev(Checker) != Checker) " \
+            "| where Rank <= 5 | project TestPlanId, Checker;" \
+            "V2TestCases | where TestPlanId in ((FilteredTestPlans | project TestPlanId)) " \
+            f"| where FilePath in ({script_list}) | where Result !in ('failure', 'error') " \
+            "| lookup kind=inner (FilteredTestPlans) on TestPlanId " \
+            "| summarize TotalRuntime = sum(Runtime), ActualCount = count_distinct(TestPlanId) by FilePath, Checker " \
+            "| summarize RunningTime = max(TotalRuntime / ActualCount) by FilePath"
+    response = execute_query(client, query)
+
+    running_time = {row["FilePath"]: row["RunningTime"] for row in response.primary_results[0]}
+    scripts_running_time = {script: running_time.get(script) or 1800 for script in scripts}
+    logging.info(f"Time for each test script without history on {topology}, "
+                 f"from the other topologies: {scripts_running_time}")
+    return scripts_running_time
+
+
 def main(scripts, topology, branch, prepare_time, target_pr_test_time):
     ingest_cluster = os.getenv("TEST_REPORT_QUERY_KUSTO_CLUSTER_BACKUP")
     access_token = get_access_token()
@@ -82,7 +123,7 @@ def main(scripts, topology, branch, prepare_time, target_pr_test_time):
     scripts = parse_list_from_str(scripts)
 
     scripts_running_time = {}
-    total_running_time = 0
+    scripts_without_history = []
 
     for script in scripts:
         # As baseline test is the universal set of PR test
@@ -93,31 +134,28 @@ def main(scripts, topology, branch, prepare_time, target_pr_test_time):
                 f"and Topology == '{PR_CHECKER_TOPOLOGY_NAME[topology][0]}'" \
                 f"and TestBranch == '{branch}' and TestPlanName contains '{PR_CHECKER_TOPOLOGY_NAME[topology][1]}'" \
                 "and TestPlanName contains '_BaselineTest_' | order by UploadTime desc | take 5;" \
-                "let FilteredCount = toscalar(FilteredTestPlans | summarize ActualCount = count());" \
                 "V2TestCases | join kind=inner( FilteredTestPlans ) on TestPlanId" \
                 f"| where FilePath == '{script}' | where Result !in ('failure', 'error')" \
-                "| summarize TotalRuntime = sum(Runtime), ActualCount=FilteredCount"
-        try:
-            response = client.execute("SonicTestData", query)
-        except Exception as e:
-            raise Exception("Query results from Kusto fails, error {}".format(e))
+                "| summarize TotalRuntime = sum(Runtime), ActualCount = count_distinct(TestPlanId)"
+        response = execute_query(client, query)
 
         for row in response.primary_results[0]:
             # We have obtained the results of the most recent five times.
-            # To get the result for a single time, we need to divide by five
-            # If response.primary_results is None, which means where is no historical data in Kusto,
-            # we will use the default 1800s for a script.
+            # To get the result for a single time, we divide by the number of test plans that ran the script,
+            # as a newly added script has not run in all of them yet.
             running_time = row["TotalRuntime"]
             actual_count = row["ActualCount"]
+            if running_time > 0:
+                scripts_running_time[script] = running_time / actual_count
 
-            # There is no relevant records in Kusto
-            if running_time == 0:
-                average_running_time = 1800
-            else:
-                average_running_time = running_time / actual_count
+        # There is no relevant records in Kusto
+        if script not in scripts_running_time:
+            scripts_without_history.append(script)
 
-        total_running_time += average_running_time
-        scripts_running_time[script] = average_running_time
+    if scripts_without_history:
+        scripts_running_time.update(get_running_time_on_other_topologies(client, scripts_without_history,
+                                                                         topology, branch))
+    total_running_time = sum(scripts_running_time.values())
     logging.info(f"Time for each test script: {scripts_running_time}")
     logging.info(f"Total running time: {total_running_time}")
     # Total running time is calculated by seconds, divide by 60 to get minutes
