@@ -47,6 +47,14 @@ BOOTLOADER_BANNER_RE = re.compile(
     flags=re.I | re.M,
 )
 
+# SSH version of Cisco IOS console servers, e.g. "SSH-2.0-Cisco-1.25". They refuse a busy line at
+# the SSH login (see base_console_conn._parse_disconnect), so an open session means the line is ours.
+CISCO_SSH_VERSION_PATTERN = r"^SSH-[\d.]+-Cisco-"
+# attach_only: how often and how long an attach reads the line before it counts as attached. Some
+# console servers send their banner first and refuse a busy line a second or two later.
+ATTACH_READ_INTERVAL_S = 0.1
+ATTACH_WAIT_S = 3
+
 
 class ConsoleRebootStartedError(Exception):
     """Raised to abort console I/O once the DUT reboot has started.
@@ -69,6 +77,8 @@ class SSHConsoleConn(BaseConsoleConn):
         # every write to the DUT serial line is refused (see write_channel) so a
         # late login/wake-up CR cannot abort bootloader autoboot.
         self._cancel_event = kwargs.pop("cancel_event", None)
+        # Attach to the console line only: no DUT login and no write to the line.
+        self.attach_only = kwargs.pop("attach_only", False)
 
         if "console_username" not in kwargs \
                 or "console_password" not in kwargs:
@@ -127,6 +137,20 @@ class SSHConsoleConn(BaseConsoleConn):
                 "Reboot started; aborting console write to keep bootloader autoboot intact")
         return super(SSHConsoleConn, self).write_channel(out)
 
+    def read_channel(self):
+        """
+        Read as BaseConsoleConn does. Different: once the console server has closed the session
+        and everything it sent before closing has been read, raise ReadException, as netmiko's
+        own read means to. paramiko hands out "" for a closed channel instead, so a reader would
+        never know the session is gone.
+        """
+        # Checked before reading, so this read holds everything the server sent before closing.
+        closed = self.remote_conn is not None and self.remote_conn.closed
+        output = super(SSHConsoleConn, self).read_channel()
+        if closed and not output:
+            raise ReadException("Channel stream closed by remote device.")
+        return output
+
     def _try_session_preparation(self, force_data=False):
         """Suppress netmiko's pre-session priming CR (bootloader-safe).
 
@@ -168,8 +192,9 @@ class SSHConsoleConn(BaseConsoleConn):
         netmiko's priming CR (see _try_session_preparation), a genuinely SILENT
         console now returns nothing here; stopping early is safe because a silent
         console is by definition NOT in an active autoboot window (autoboot prints
-        a continuous countdown that arrives within the first read or two) and the
-        console-server "port is in use" notice is sent immediately on connect.
+        a continuous countdown that arrives within the first read or two), and a
+        console server's busy notice, which may come a second or two after its banner,
+        is caught by the line watch in whichever later read sees it.
         Bounding the wait keeps session_preparation() well inside the reboot
         console-log collector's ~10s budget (reboot.py collect_console_log); the
         later guarded steps elicit the login prompt when needed.
@@ -182,6 +207,26 @@ class SSHConsoleConn(BaseConsoleConn):
                 break
             time.sleep(0.5 * delay_factor)
         return output
+
+    def _wait_for_line(self, first_read, delay_factor=1):
+        """
+        attach_only: wait, writing nothing, until it is known that the console server gave us
+        the line. Some console servers send their banner first and refuse a busy line a second
+        or two later, so an attach that returned after the first read would hold a session about
+        to close. Reads every ATTACH_READ_INTERVAL_S: the line watch raises PortInUseException on
+        a busy notice, and read_channel() raises ReadException once the server has closed the
+        session. The line is ours once the console server says so (the line watch's
+        line_connected), at once on a Cisco console server, which refuses a busy line at the SSH
+        login instead, and otherwise after ATTACH_WAIT_S. Everything read, first_read (what
+        session_preparation() read first) included, is put back for the caller's first read.
+        """
+        output = first_read
+        if not re.search(CISCO_SSH_VERSION_PATTERN, self.remote_conn_pre.get_transport().remote_version):
+            deadline = time.time() + ATTACH_WAIT_S * max(self.select_delay_factor(delay_factor), 1)
+            while not self.line_watch.line_connected and time.time() < deadline:
+                time.sleep(ATTACH_READ_INTERVAL_S)
+                output += self.read_channel()
+        self._read_buffer = output + self._read_buffer
 
     def session_preparation(self):
         # Read the initial banner PASSIVELY -- never write to the channel before
@@ -201,6 +246,15 @@ class SSHConsoleConn(BaseConsoleConn):
         # 'hit any key to stop autoboot' window. Kept as an instance flag so a future caller
         # (e.g. the reboot collector) could detect a deferred boot-stage login if needed.
         self._bootloader_deferred = False
+
+        if self.attach_only:
+            # Attached to the DUT console line; do not log in or write anything to it.
+            if self.menu_port:
+                # Selecting the port on the console server menu attaches to the DUT console line.
+                self.write_and_poll("menu ports", "Selection:")
+                self.write_channel(str(self.menu_port) + self.RETURN)
+            self._wait_for_line(session_init_msg)
+            return
 
         if self.console_type.endswith("config"):
             # We can skip stage 2 login for config menu connections
@@ -657,13 +711,16 @@ class SSHConsoleConn(BaseConsoleConn):
         Only send 'exit' if we're certain the DUT is at a SONiC prompt.
         This prevents issues during reboot when DUT might be in GRUB or other boot stages.
         """
+        if self.attach_only:
+            # An attached console only closes: probing for a prompt writes to the line.
+            pass
         # A console whose session preparation was deferred (DUT still in the
         # bootloader/boot stage) has no SONiC prompt to probe. Probing would call
         # _is_at_sonic_prompt(), which sends up to four RETURNs when the one-shot
         # bootloader banner is no longer buffered -- those CRs would land in an
         # autoboot "hit any key" window and trap the DUT. Skip all interactive
         # probing and just close the transport below.
-        if getattr(self, "_bootloader_deferred", False):
+        elif getattr(self, "_bootloader_deferred", False):
             self.logger.warning(
                 "Session preparation was deferred (bootloader/boot stage); "
                 "closing console transport without prompt probing")
