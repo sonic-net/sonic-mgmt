@@ -357,7 +357,7 @@ def configure_bfd_on_bgp_sessions(duthost, sessions, vms, timers=DEFAULT_TIMERS)
                             break
                 if current and any(part.split("/")[0].lower() == want for part in line.replace(",", " ").split()):
                     return require_interface_name(current)
-        pytest.fail("VM has no interface for {}".format(peer))
+        return pytest.fail("VM has no interface for {}".format(peer))
 
     def bfd_peer_rows():
         rows = {}
