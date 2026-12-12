@@ -32,6 +32,14 @@ from probing_executor_protocol import ProbingExecutorProtocol
 from probing_observer import ProbingObserver
 from iteration_outcome import IterationOutcome
 
+try:
+    from ptf.ptfutils import Timeout
+except ImportError:
+    # Mock for testing environments
+    class Timeout:
+        class TimeoutError(Exception):
+            pass
+
 
 class ThresholdPointProbingAlgorithm:
     """
@@ -161,6 +169,8 @@ class ThresholdPointProbingAlgorithm:
             # Step 3: No threshold found in range - algorithm failure
             return (None, None, phase_time)
 
+        except Timeout.TimeoutError:
+            raise
         except Exception as e:
             self.observer.on_error(f"Threshold point detection error: {e}")
             return (None, None, 0.0)
