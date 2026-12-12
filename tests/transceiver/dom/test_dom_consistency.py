@@ -21,6 +21,7 @@ from tests.transceiver.dom.dom_helpers import (
     field_template_is_lane_expanded,
     format_dom_port_failure,
     format_optional_float,
+    parse_required_positive_int,
     read_dom_sensor_data,
     spec_for_attr,
 )
@@ -42,19 +43,6 @@ def _consistency_check_definitions():
         )
         for attr_name in dom_consistency_attributes()
     )
-
-
-def _parse_positive_int(attr_name, raw_value, minimum):
-    """Return ``(value, error)`` for configured positive integer DOM attributes."""
-    if raw_value is None:
-        return None, "{} missing in DOM_ATTRIBUTES".format(attr_name)
-
-    value = parse_numeric(raw_value)
-    if value is None or not math.isfinite(value) or int(value) != value or value < minimum:
-        return None, "{} must be an integer >= {} in DOM_ATTRIBUTES (got {!r})".format(
-            attr_name, minimum, raw_value
-        )
-    return int(value), None
 
 
 def _parse_non_negative_threshold(attr_name, raw_value):
@@ -101,7 +89,7 @@ def _build_dom_consistency_plan(port_attributes_dict, dom_primary_ports, sensor_
         errors = []
         field_checks = {}
 
-        poll_count, poll_error = _parse_positive_int(
+        poll_count, poll_error = parse_required_positive_int(
             "consistency_check_poll_count",
             dom_attrs.get("consistency_check_poll_count"),
             minimum=2,
@@ -392,7 +380,7 @@ def test_dom_data_consistency_verification(
         ),
         None,
     )
-    update_interval_sec, update_interval_error = _parse_positive_int(
+    update_interval_sec, update_interval_error = parse_required_positive_int(
         "max_update_time_sec", raw_update_interval, minimum=1
     )
 

@@ -24,7 +24,6 @@ from tests.transceiver.dom.advanced.helpers import (
     dom_tx_los_hostlane_candidates,
     max_system_wait,
     parse_required_number,
-    parse_required_positive_int,
     ports_for_primary,
     read_dom_interface_state_tables,
     validate_appl_port_down_time,
@@ -41,6 +40,7 @@ from tests.transceiver.dom.dom_helpers import (
     dom_field_available,
     dom_field_in_operational_range,
     format_dom_port_failure,
+    parse_required_positive_int,
     validate_dom_plan_fields,
 )
 
@@ -441,15 +441,15 @@ def _operation_context(
         errors.append("{} {}".format(remote.primary_port, error))
 
     local_update_time, error = parse_required_positive_int(
-        local_dom_attrs,
         MAX_UPDATE_TIME_ATTR,
+        local_dom_attrs.get(MAX_UPDATE_TIME_ATTR),
         minimum=1,
     )
     if error:
         errors.append("{} {}".format(local_port, error))
     remote_update_time, error = parse_required_positive_int(
-        remote_dom_attrs,
         MAX_UPDATE_TIME_ATTR,
+        remote_dom_attrs.get(MAX_UPDATE_TIME_ATTR),
         minimum=1,
     )
     if error:

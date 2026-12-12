@@ -20,8 +20,8 @@ from tests.transceiver.common.attribute_helpers import (
 from tests.transceiver.common.db_helpers import (
     check_entry_freshness,
     get_state_db_table,
+    group_ports_by_namespace,
     parse_numeric,
-    resolve_port_namespace,
 )
 
 logger = logging.getLogger(__name__)
@@ -98,6 +98,19 @@ THRESHOLD_TO_OPERATIONAL_ATTR = {
 THRESHOLD_VALUE_TOLERANCE = 0.01
 
 DOM_RECOVERY_POLL_INTERVAL_SEC = 20
+
+
+def parse_required_positive_int(attr_name, raw_value, minimum, category_name=DOM_ATTRIBUTES_KEY):
+    """Return ``(value, error)`` for a required integer DOM attribute."""
+    if raw_value is None:
+        return None, "{} missing in {}".format(attr_name, category_name)
+
+    value = parse_numeric(raw_value)
+    if value is None or not math.isfinite(value) or int(value) != value or value < minimum:
+        return None, "{} must be an integer >= {} in {} (got {!r})".format(
+            attr_name, minimum, category_name, raw_value
+        )
+    return int(value), None
 
 
 def _map_operational_attribute_to_fields(attr_name, attr_value, active_media_lanes):
@@ -754,7 +767,7 @@ def validate_dom_plan_fields(
     return failures, checked_field_count, checked_port_count
 
 
-def _read_dom_table_data(duthost, ports, table_name):
+def read_dom_table_data(duthost, ports, table_name):
     """Return ``({port: data_or_None}, errors)`` for a current DOM STATE_DB table.
 
     A value of ``None`` means the namespace-level table read failed, while an
@@ -763,11 +776,7 @@ def _read_dom_table_data(duthost, ports, table_name):
     ports = list(ports)
     table_data_by_port = {port: {} for port in ports}
     errors = []
-    ports_by_namespace = defaultdict(list)
-
-    for port in ports:
-        namespace = resolve_port_namespace(duthost, port)
-        ports_by_namespace[namespace].append(port)
+    ports_by_namespace = group_ports_by_namespace(duthost, ports)
 
     for namespace, namespace_ports in ports_by_namespace.items():
         dom_table, err = get_state_db_table(
@@ -812,12 +821,12 @@ def _read_dom_table_data(duthost, ports, table_name):
 
 def read_dom_sensor_data(duthost, ports):
     """Return ``({port: data_or_None}, errors)`` for current DOM sensor data."""
-    return _read_dom_table_data(duthost, ports, STATE_DB_SENSOR_TABLE)
+    return read_dom_table_data(duthost, ports, STATE_DB_SENSOR_TABLE)
 
 
 def read_dom_threshold_data(duthost, ports):
     """Return ``({port: data_or_None}, errors)`` for current DOM threshold data."""
-    return _read_dom_table_data(duthost, ports, STATE_DB_THRESHOLD_TABLE)
+    return read_dom_table_data(duthost, ports, STATE_DB_THRESHOLD_TABLE)
 
 
 def verify_dom_thresholds_after_operation(duthost, port_attributes_dict, ports):

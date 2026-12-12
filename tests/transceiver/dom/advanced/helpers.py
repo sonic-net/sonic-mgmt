@@ -1,19 +1,16 @@
 """Advanced DOM TC1-specific STATE_DB and APPL_DB helpers."""
 import logging
 import math
-from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 from tests.common.utilities import wait_until
 from tests.transceiver.common.db_helpers import (
     STATE_DB_UPDATE_TIME_FIELD,
     check_entry_freshness,
-    get_db_table,
-    get_state_db_table,
+    get_appl_db_port_table_entries,
     parse_numeric,
     parse_state_db_bool,
     parse_update_time,
-    resolve_port_namespace,
 )
 from tests.transceiver.common.attribute_helpers import resolve_breakout_lanes
 from tests.transceiver.attribute_parser.attribute_keys import (
@@ -22,18 +19,21 @@ from tests.transceiver.attribute_parser.attribute_keys import (
 )
 from tests.transceiver.dom.dom_helpers import (
     DEVIATION_SUFFIX,
+    DOM_RECOVERY_POLL_INTERVAL_SEC,
     DomMappedField,
+    STATE_DB_SENSOR_TABLE,
     field_template_is_lane_expanded,
     dom_field_in_operational_range,
     format_optional_float,
     parse_min_max_range,
+    parse_required_positive_int,
+    read_dom_table_data,
     read_dom_sensor_data,
     spec_for_attr,
 )
 
 logger = logging.getLogger(__name__)
 
-STATE_DB_SENSOR_TABLE = "TRANSCEIVER_DOM_SENSOR"
 STATE_DB_STATUS_TABLE = "TRANSCEIVER_STATUS"
 STATE_DB_DOM_FLAG_TABLE = "TRANSCEIVER_DOM_FLAG"
 STATE_DB_DOM_FLAG_CHANGE_COUNT_TABLE = "TRANSCEIVER_DOM_FLAG_CHANGE_COUNT"
@@ -43,10 +43,7 @@ STATE_DB_STATUS_FLAG_TABLE = "TRANSCEIVER_STATUS_FLAG"
 STATE_DB_STATUS_FLAG_CHANGE_COUNT_TABLE = "TRANSCEIVER_STATUS_FLAG_CHANGE_COUNT"
 STATE_DB_STATUS_FLAG_SET_TIME_TABLE = "TRANSCEIVER_STATUS_FLAG_SET_TIME"
 STATE_DB_STATUS_FLAG_CLEAR_TIME_TABLE = "TRANSCEIVER_STATUS_FLAG_CLEAR_TIME"
-APPL_DB_PORT_TABLE = "PORT_TABLE"
-
 DOM_EVENT_TIME_TOLERANCE_SEC = 5
-DOM_RECOVERY_POLL_INTERVAL_SEC = 20
 
 
 def ports_for_primary(primary_port, port_attributes_dict, lport_to_first_subport_mapping):
@@ -79,22 +76,18 @@ def parse_required_number(attrs, attr_name, category_name=DOM_ATTRIBUTES_KEY):
     return value, None
 
 
-def parse_required_positive_int(attrs, attr_name, minimum=1):
-    """Return ``(value, error)`` for a required integer attribute."""
-    raw_value = attrs.get(attr_name)
-    value = parse_numeric(raw_value)
-    if value is None or not math.isfinite(value) or int(value) != value or value < minimum:
-        return None, "{} must be an integer >= {} (got {!r})".format(attr_name, minimum, raw_value)
-    return int(value), None
-
-
 def max_system_wait(port_attributes_dict, ports, attr_name):
     """Return ``(wait_sec, errors)`` for a system timing attribute across ports."""
     values = []
     errors = []
     for port in ports:
         system_attrs = port_attributes_dict.get(port, {}).get(SYSTEM_ATTRIBUTES_KEY, {})
-        value, error = parse_required_positive_int(system_attrs, attr_name, minimum=0)
+        value, error = parse_required_positive_int(
+            attr_name,
+            system_attrs.get(attr_name),
+            minimum=0,
+            category_name=SYSTEM_ATTRIBUTES_KEY,
+        )
         if error:
             errors.append("{} {}".format(port, error))
         else:
@@ -116,100 +109,19 @@ INTERFACE_STATE_TABLES = (
 )
 
 
-def normalize_datetime(value):
-    """Normalize an aware datetime to naive UTC for SONiC timestamp comparisons."""
-    if value is None:
-        return None
-    if value.tzinfo is not None:
-        return value.astimezone(timezone.utc).replace(tzinfo=None)
-    return value
-
-
-def parse_sonic_timestamp(value):
-    """Return a parsed SONiC timestamp, or ``None`` when it is absent/unparseable."""
-    parsed = parse_update_time(value)
-    if parsed is not None:
-        return parsed
-    if value is None:
-        return None
-
-    raw = str(value).strip()
-    if not raw or raw.lower() == "never":
-        return None
-    for time_format in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
-        try:
-            return datetime.strptime(raw, time_format)
-        except ValueError:
-            continue
-    try:
-        return datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-
-
-def _read_dom_table_data(duthost, ports, table_name):
-    """Read one STATE_DB table for ports, preserving namespace read failures."""
-    ports = list(ports)
-    table_data_by_port = {port: {} for port in ports}
-    errors = []
-    ports_by_namespace = defaultdict(list)
-    for port in ports:
-        ports_by_namespace[resolve_port_namespace(duthost, port)].append(port)
-
-    for namespace, namespace_ports in ports_by_namespace.items():
-        table_data, error = get_state_db_table(duthost, table_name, namespace=namespace)
-        if error:
-            errors.append(
-                "{} namespace {} ({} port(s) under test): {}".format(
-                    table_name, namespace or "default", len(namespace_ports), error
-                )
-            )
-            for port in namespace_ports:
-                table_data_by_port[port] = None
-            continue
-        for port in namespace_ports:
-            table_data_by_port[port] = table_data.get(port, {}) or {}
-    return table_data_by_port, errors
-
-
-def _read_appl_port_table_data(duthost, ports):
-    """Read APPL_DB PORT_TABLE rows for ports, preserving namespace read failures."""
-    ports = list(ports)
-    table_by_port = {port: {} for port in ports}
-    errors = []
-    ports_by_namespace = defaultdict(list)
-    for port in ports:
-        ports_by_namespace[resolve_port_namespace(duthost, port)].append(port)
-
-    for namespace, namespace_ports in ports_by_namespace.items():
-        port_table, error = get_db_table(
-            duthost, "APPL_DB", APPL_DB_PORT_TABLE, namespace=namespace, sep=":"
-        )
-        if error:
-            errors.append(
-                "{} namespace {} ({} port(s) under test): {}".format(
-                    APPL_DB_PORT_TABLE, namespace or "default", len(namespace_ports), error
-                )
-            )
-            for port in namespace_ports:
-                table_by_port[port] = None
-            continue
-        for port in namespace_ports:
-            table_by_port[port] = port_table.get(port, {}) or {}
-    return table_by_port, errors
-
-
 def read_dom_interface_state_tables(duthost, ports, include_appl_port=False):
     """Return the Advanced TC1 STATE_DB and optional APPL_DB table snapshots."""
     tables = {}
     errors = []
     for table_key, table_name in INTERFACE_STATE_TABLES:
-        data_by_port, read_errors = _read_dom_table_data(duthost, ports, table_name)
+        data_by_port, read_errors = read_dom_table_data(duthost, ports, table_name)
         tables[table_key] = data_by_port
         errors.extend("STATE_DB read:\n  {}".format(error) for error in read_errors)
 
     if include_appl_port:
-        appl_port_by_port, read_errors = _read_appl_port_table_data(duthost, ports)
+        appl_port_by_port, read_errors = get_appl_db_port_table_entries(
+            duthost, ports, return_errors=True
+        )
         tables["appl_port"] = appl_port_by_port
         errors.extend("APPL_DB read:\n  {}".format(error) for error in read_errors)
     return tables, errors
@@ -317,10 +229,10 @@ def _validate_event_timestamp(port, candidate_fields, baseline_entry, current_en
     if current_raw == baseline_raw:
         return ["{} {} did not update from baseline {!r}".format(table_name, field, baseline_raw)]
 
-    parsed_time = normalize_datetime(parse_sonic_timestamp(current_raw))
+    parsed_time = parse_update_time(current_raw)
     if parsed_time is None:
         return ["{} {} timestamp is unparsable: {!r}".format(table_name, field, current_raw)]
-    earliest = normalize_datetime(event_time) - timedelta(seconds=DOM_EVENT_TIME_TOLERANCE_SEC)
+    earliest = event_time - timedelta(seconds=DOM_EVENT_TIME_TOLERANCE_SEC)
     if parsed_time < earliest:
         return ["{} {} timestamp {} is before operation window {}".format(
             table_name, field, current_raw, event_time
@@ -430,7 +342,7 @@ def validate_sensor_freshness_after(
     freshness = check_entry_freshness(
         sensor_data,
         max_age_min,
-        normalize_datetime(now_time),
+        now_time,
         table_name=STATE_DB_SENSOR_TABLE,
     )
     failures = ["{}: {}".format(label, failure) for failure in freshness["failures"]]
@@ -439,7 +351,7 @@ def validate_sensor_freshness_after(
         return failures + ["{}: {} missing or unparsable (raw={!r})".format(
             label, STATE_DB_UPDATE_TIME_FIELD, sensor_data.get(STATE_DB_UPDATE_TIME_FIELD)
         )]
-    if update_time <= normalize_datetime(update_after_time):
+    if update_time <= update_after_time:
         failures.append("{}: {}={!r} did not advance past post-operation time {}".format(
             label,
             STATE_DB_UPDATE_TIME_FIELD,
@@ -456,7 +368,7 @@ def wait_for_dom_sensor_update(duthost, ports, baseline_update_times, update_aft
     def _all_ports_updated():
         sensor_by_port, read_errors = read_dom_sensor_data(duthost, ports)
         failures = ["{} STATE_DB read:\n  {}".format(label, error) for error in read_errors]
-        required_after = normalize_datetime(update_after_time)
+        required_after = update_after_time
         for port in ports:
             sensor_data = sensor_by_port.get(port)
             if sensor_data is None:
@@ -618,12 +530,12 @@ def validate_appl_port_down_time(port, baseline_entry, shutdown_entry, shutdown_
     baseline_down_time = (baseline_entry or {}).get("last_down_time")
     if last_down_time == baseline_down_time:
         failures.append("{} APPL_DB PORT_TABLE last_down_time did not change after shutdown".format(port))
-    parsed_down = normalize_datetime(parse_sonic_timestamp(last_down_time))
+    parsed_down = parse_update_time(last_down_time)
     if parsed_down is None:
         return failures + ["{} APPL_DB PORT_TABLE last_down_time {!r} is unparsable".format(
             port, last_down_time
         )]
-    earliest = normalize_datetime(shutdown_time) - timedelta(seconds=DOM_EVENT_TIME_TOLERANCE_SEC)
+    earliest = shutdown_time - timedelta(seconds=DOM_EVENT_TIME_TOLERANCE_SEC)
     if parsed_down < earliest:
         failures.append(
             "{} APPL_DB PORT_TABLE last_down_time {} did not advance into shutdown window starting {}".format(

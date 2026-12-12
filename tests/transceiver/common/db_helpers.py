@@ -400,13 +400,17 @@ def get_db_table(duthost, db, table, namespace=None, sep="|"):
     }, None
 
 
-def get_appl_db_port_table_entries(duthost, ports, namespaces=None):
+def get_appl_db_port_table_entries(duthost, ports, namespaces=None, return_errors=False):
     """Read APPL_DB PORT_TABLE entries once per ASIC namespace.
 
     Reuse the optional ``{port: namespace}`` map when already resolved.
     Read failures are logged and returned as empty entries for affected ports.
+    When ``return_errors`` is true, return ``(entries, errors)`` and preserve
+    failed namespace reads as ``None`` entries so callers can distinguish a
+    read failure from an absent port entry.
     """
     entries = {}
+    errors = []
     for namespace, namespace_ports in group_ports_by_namespace(
         duthost, ports, namespaces
     ).items():
@@ -415,9 +419,16 @@ def get_appl_db_port_table_entries(duthost, ports, namespaces=None):
         )
         if err:
             logger.warning("Failed to read APPL_DB PORT_TABLE: %s", err)
+            errors.append(
+                "PORT_TABLE namespace {} ({} port(s) under test): {}".format(
+                    namespace or "default", len(namespace_ports), err
+                )
+            )
             port_table = {}
         for port in namespace_ports:
-            entries[port] = port_table.get(port, {})
+            entries[port] = None if err and return_errors else port_table.get(port, {})
+    if return_errors:
+        return entries, errors
     return entries
 
 
