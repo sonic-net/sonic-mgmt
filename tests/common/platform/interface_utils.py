@@ -266,7 +266,7 @@ def get_physical_port_indices(duthost, logical_intfs=None):
         interface_list = get_port_map(duthost, asic_index)
         interfaces_per_asic = {k: v for k, v in list(interface_list.items()) if k in logical_intfs}
         logging.debug("ASIC index={} interfaces = {}".format(asic_index, interfaces_per_asic))
-        asic_subcommand = f'-n asic{asic_index}' if asic_index is not None else ''
+        asic_subcommand = f'-n asic{asic_index}' if asic_index is not None else '-s'
         cmd_keys = f'sonic-db-cli {asic_subcommand} CONFIG_DB KEYS "PORT|Ethernet*"'
         cmd_hget = f'sonic-db-cli {asic_subcommand} CONFIG_DB HGET $key index'
         cmd = f'for key in $({cmd_keys}); do echo "$key : $({cmd_hget})" ; done'  # noqa: E702,E203
