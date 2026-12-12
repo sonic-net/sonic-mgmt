@@ -14,7 +14,7 @@ Validates the full TPM 2.0 trust lifecycle against a SONiC DUT equipped with
      rejected (fail-closed).
 
 Usage:
-  pytest platform_tests/test_attestz.py <regular sonic-mgmt args> \
+  pytest attestz/test_attestz.py <regular sonic-mgmt args> \
       --attestz_image sonic-attestz:latest
 """
 
@@ -185,7 +185,7 @@ def attestz_env(duthosts, rand_one_dut_hostname):
         if has_eventlog:
             agent_cmd.append(f"--eventlog_path={EVENTLOG_PATH}")
 
-        duthost.shell("sudo pkill -x sonic-attestz-agent || true", module_ignore_errors=True)
+        duthost.shell("sudo pkill -f '[s]onic-attestz-agent' || true", module_ignore_errors=True)
         duthost.shell(
             f"{' '.join(shlex.quote(c) for c in agent_cmd)} >{REMOTE_AGENT_DIR}/agent.log 2>&1 < /dev/null &"
         )
@@ -216,7 +216,7 @@ def attestz_env(duthosts, rand_one_dut_hostname):
             "pcrs_sha256": pcrs,
         }
     finally:
-        duthost.shell("sudo pkill -x sonic-attestz-agent || true", module_ignore_errors=True)
+        duthost.shell("sudo pkill -f '[s]onic-attestz-agent' || true", module_ignore_errors=True)
         duthost.shell(f"sudo rm -rf {shlex.quote(REMOTE_AGENT_DIR)}", module_ignore_errors=True)
         shutil.rmtree(workdir, ignore_errors=True)
 
