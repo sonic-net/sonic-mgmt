@@ -37,6 +37,7 @@ STAGING_SCRIPT_SHA256S = (
 class LocalCleanupError(ValueError):
     """Fixed-string local cleanup error safe to report directly."""
 
+
 # Run inside the container (host-mounted delivery/marker paths). Capture all
 # subprocess output privately. Failure output contains only a fixed check code.
 INSPECT = r'''
