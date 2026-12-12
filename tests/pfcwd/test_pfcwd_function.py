@@ -543,6 +543,9 @@ class SetupPfcwdFunc(object):
 
             self.storm_hndle.update_queue_index(self.pfc_wd['queue_index'])
             self.storm_hndle.update_peer_info(peer_info)
+            # On a revisit the handle may still hold the previous fanout's generator, and
+            # storm_detect_path() reads it before start_storm() would redeploy.
+            self.storm_hndle.ensure_pfc_gen_deployed()
 
 
 class SendVerifyTraffic():
