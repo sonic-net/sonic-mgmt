@@ -220,6 +220,7 @@ class TestCOPP(object):
                        ip_version=ip_versions),
             "Traffic check for {} packets failed".format(packet_type))
 
+    @pytest.mark.enable_monit_refresh
     @pytest.mark.disable_loganalyzer
     def test_add_new_trap(self, duthosts, enum_rand_one_per_hwsku_frontend_hostname,
                           ptfhost, check_image_version, copp_testbed, dut_type, backup_restore_config_db):
@@ -265,6 +266,7 @@ class TestCOPP(object):
     @pytest.mark.disable_loganalyzer
     @pytest.mark.parametrize("remove_trap_type", ["delete_feature_entry",
                                                   "disable_feature_status"])
+    @pytest.mark.enable_monit_refresh
     def test_remove_trap(self, duthosts, enum_rand_one_per_hwsku_frontend_hostname,
                          ptfhost, check_image_version, copp_testbed, dut_type,
                          backup_restore_config_db, remove_trap_type):
@@ -303,6 +305,7 @@ class TestCOPP(object):
                        copp_testbed, dut_type, has_trap=False),
             "uninstalling {} trap fail".format(self.trap_id))
 
+    @pytest.mark.enable_monit_refresh
     @pytest.mark.disable_loganalyzer
     def test_trap_config_save_after_reboot(self, duthosts, localhost, enum_rand_one_per_hwsku_frontend_hostname, creds,
                                            ptfhost, check_image_version, copp_testbed, dut_type,
@@ -356,6 +359,7 @@ class TestCOPP(object):
             "Installing {} trap fail".format(self.trap_id))
 
 
+@pytest.mark.enable_monit_refresh
 @pytest.mark.disable_loganalyzer
 def test_verify_copp_configuration_cli(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """

@@ -314,8 +314,7 @@ class TestSSIP:
                 del_syslog_server(self.duthost, syslog_server_ip=syslog_config["server ip"])
 
         memory_monitor = MemoryMonitor(ansible_host=self.duthost)
-        validate_output = memory_monitor.execute_command("sudo monit validate")
-        memory_monitor.record_monit_baseline_from_validate_output(validate_output)
+        memory_monitor.request_monit_refresh()
         memory_monitor.read_monit_status_with_freshness_retry("sudo monit status", enable_retry=True)
 
     def configure_data_vrf_test_data(self, routed_interfaces):
