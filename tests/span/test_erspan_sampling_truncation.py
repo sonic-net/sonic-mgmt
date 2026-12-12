@@ -321,6 +321,7 @@ def test_erspan_sampling_config_high_rate(
     ],
     indirect=['erspan_session'],
 )
+@pytest.mark.asic("mellanox")
 def test_erspan_truncation_packet_size(
         skip_if_vs_platform,
         skip_if_ingress_sampling_unsupported,
@@ -349,6 +350,7 @@ def test_erspan_truncation_packet_size(
                           {'sample_rate': 256}],
                          ids=['rate100', 'rate256'],
                          indirect=True)
+@pytest.mark.asic("mellanox")
 def test_erspan_sampling_rx_direction(
         skip_if_vs_platform,
         skip_if_ingress_sampling_unsupported,
@@ -374,6 +376,7 @@ def test_erspan_sampling_rx_direction(
                          [{'sample_rate': 256, 'truncate_size': 128}],
                          ids=['rate256-truncate128'],
                          indirect=True)
+@pytest.mark.asic("mellanox")
 def test_erspan_sampling_rx_with_truncation(
         skip_if_vs_platform,
         skip_if_ingress_sampling_unsupported,
@@ -407,6 +410,7 @@ def test_erspan_sampling_rx_with_truncation(
                           {'sample_rate': 256, 'direction': 'tx'}],
                          ids=['rate100', 'rate256'],
                          indirect=True)
+@pytest.mark.asic("mellanox")
 def test_erspan_sampling_tx_direction(
         skip_if_vs_platform,
         skip_if_egress_sampling_unsupported,
@@ -434,6 +438,7 @@ def test_erspan_sampling_tx_direction(
                          [{'sample_rate': 256, 'truncate_size': 128, 'direction': 'tx'}],
                          ids=['rate256-truncate128'],
                          indirect=True)
+@pytest.mark.asic("mellanox")
 def test_erspan_sampling_tx_with_truncation(
         skip_if_vs_platform,
         skip_if_egress_sampling_unsupported,
@@ -468,6 +473,7 @@ def test_erspan_sampling_tx_with_truncation(
                           {'sample_rate': 256, 'direction': 'both'}],
                          ids=['rate100', 'rate256'],
                          indirect=True)
+@pytest.mark.asic("mellanox")
 def test_erspan_sampling_both_direction(
         skip_if_vs_platform,
         skip_if_ingress_sampling_unsupported,
@@ -503,6 +509,7 @@ def test_erspan_sampling_both_direction(
                          [{'sample_rate': 256, 'truncate_size': 128, 'direction': 'both'}],
                          ids=['rate256-truncate128'],
                          indirect=True)
+@pytest.mark.asic("mellanox")
 def test_erspan_sampling_both_with_truncation(
         skip_if_vs_platform,
         skip_if_ingress_sampling_unsupported,
@@ -543,6 +550,7 @@ def test_erspan_sampling_both_with_truncation(
                          [{'sample_rate': 256}],
                          ids=['rate256'],
                          indirect=True)
+@pytest.mark.asic("mellanox")
 def test_erspan_session_remove_stops_mirroring(
         skip_if_vs_platform,
         duthosts,

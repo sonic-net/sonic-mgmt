@@ -26,6 +26,7 @@ DESTINATION_PREFIX = 150
 NEXTHOP_PREFIX = 100
 pytestmark = [
     pytest.mark.acl,
+    pytest.mark.asic("cisco-8000"),
     pytest.mark.disable_loganalyzer,  # Disable automatic loganalyzer, since we use it for the test
     # This script supports any T1 topology: t1, t1-64-lag, t1-56-lag, t1-lag.
     pytest.mark.topology("t1"),

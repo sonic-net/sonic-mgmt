@@ -25,7 +25,8 @@ from tests.common.utilities import get_dscp_to_queue_value, wait_until
 logger = logging.getLogger(__name__)
 
 pytestmark = [
-    pytest.mark.asic("mellanox", "broadcom", "vpp"),
+    # VPP QoS is unsupported; see sonic-net/sonic-mgmt#29066.
+    pytest.mark.asic("mellanox", "broadcom"),
     pytest.mark.topology("t0", "t1"),
 ]
 
