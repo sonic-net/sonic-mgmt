@@ -11,6 +11,7 @@
       -sha256 \
       -days {{ cert_validity_days | default(365) | int }} \
       -nodes \
+      -days 365 \
       -newkey rsa:2048 \
       -keyout "{{ server_key }}"
       -subj "/CN={{ cert_subject }}"
@@ -23,6 +24,7 @@
       -sha256 \
       -days {{ cert_validity_days | default(365) | int }} \
       -nodes \
+      -days 365 \
       -newkey rsa:2048 \
       -keyout "{{ dsmsroot_key }}"
       -subj "/CN={{ root_subject }}"
