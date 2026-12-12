@@ -168,7 +168,7 @@
 {% endif %}
 {% set dhcp_servers_str=';'.join(dhcp_servers) %}
           <DhcpRelays>{{ dhcp_servers_str }}</DhcpRelays>
-{% if dhcpv6_servers is defined %}
+{% if 'prefix_v6' in vlan_param and dhcpv6_servers is defined %}
 {% set dhcpv6_servers_str=';'.join(dhcpv6_servers) %}
           <Dhcpv6Relays>{{ dhcpv6_servers_str }}</Dhcpv6Relays>
 {% endif %}
