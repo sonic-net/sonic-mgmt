@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from jinja2 import Template
 from tests.common.cisco_data import is_cisco_device
 from tests.common.plugins.loganalyzer.loganalyzer import DisableLogrotateCronContext, LogAnalyzer
-from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.helpers.crm import get_used_percent, CRM_UPDATE_TIME, CRM_POLLING_INTERVAL, EXPECT_EXCEEDED, \
      EXPECT_CLEAR, THR_VERIFY_CMDS
 from tests.common.fixtures.duthost_utils import disable_route_checker   # noqa: F401
@@ -223,12 +223,12 @@ def generate_fdb_config(duthost, entry_num, vlan_id, iface, op, dest):
         duthost.template(src=fp.name, dest=dest, force=True)
 
 
-def apply_fdb_config(duthost, test_name, vlan_id, iface, entry_num):
+def apply_fdb_config(duthost, test_name, vlan_id, iface, entry_num, swss_docker="swss"):
     """ Creates FDB config and applies it on DUT """
     dut_tmp_dir = "/tmp"
     fdb_json = "fdb.json"
     dut_fdb_config = os.path.join(dut_tmp_dir, fdb_json)
-    rm_fdb_swss = "docker exec -i swss rm /fdb.json"
+    rm_fdb_swss = "docker exec -i {} rm /fdb.json".format(swss_docker)
 
     # Remove FDB JSON config from switch.
     if "rm {}".format(dut_fdb_config) not in RESTORE_CMDS[test_name]:
@@ -246,11 +246,11 @@ def apply_fdb_config(duthost, test_name, vlan_id, iface, entry_num):
     generate_fdb_config(duthost, entry_num, vlan_id, iface, "SET", dut_fdb_config)
 
     # Copy FDB JSON config to SWSS container
-    cmd = "docker cp {} swss:/".format(dut_fdb_config)
+    cmd = "docker cp {} {}:/".format(dut_fdb_config, swss_docker)
     duthost.command(cmd)
 
     # Add FDB entry
-    cmd = "docker exec -i swss swssconfig /fdb.json"
+    cmd = "docker exec -i {} swssconfig /fdb.json".format(swss_docker)
     duthost.command(cmd)
 
     # FDB entries are applied synchronously via swssconfig.
@@ -1615,27 +1615,42 @@ def test_crm_fdb_entry(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum
     asic_type = duthost.facts['asic_type']
     skip_stats_check = True if asic_type == "vs" else False
 
-    get_fdb_stats = "redis-cli --raw -n 2 HMGET CRM:STATS crm_stats_fdb_entry_used crm_stats_fdb_entry_available"
+    swss_docker = asichost.get_docker_name("swss")
     topology = tbinfo["topo"]["properties"]["topology"]
-    cfg_facts = duthost.config_facts(host=duthost.hostname, source="persistent")['ansible_facts']
+    host_port_ids = [id for id in topology["host_interfaces"]]
+    if duthost.is_multi_asic:
+        # FDB, VLAN and CRM state are per ASIC namespace on multi-ASIC DUTs
+        get_fdb_stats = "{} COUNTERS_DB HMGET CRM:STATS crm_stats_fdb_entry_used " \
+                        "crm_stats_fdb_entry_available".format(asichost.sonic_db_cli)
+        vlan_cmd = "config vlan {} ".format(asichost.cli_ns_option)
+        fdbclear_cmd = "fdbclear {}".format(asichost.cli_ns_option)
+    else:
+        get_fdb_stats = "redis-cli --raw -n 2 HMGET CRM:STATS crm_stats_fdb_entry_used crm_stats_fdb_entry_available"
+        vlan_cmd = "config vlan "
+        fdbclear_cmd = "fdbclear"
+    cfg_facts = asichost.config_facts(host=duthost.hostname, source="persistent")['ansible_facts']
     port_dict = dict(list(zip(list(cfg_facts['port_index_map'].values()), list(cfg_facts['port_index_map'].keys()))))
+    if duthost.is_multi_asic:
+        # Only the host interfaces of the tested ASIC can be used
+        host_port_ids = [id for id in host_port_ids if id in port_dict]
+        pytest_require(host_port_ids, "No host interface on ASIC {}".format(asichost.asic_index))
     # Use for test 1st in list hosts interface port to add into dummy VLAN
-    host_port_id = [id for id in topology["host_interfaces"]][0]
+    host_port_id = host_port_ids[0]
     iface = port_dict[host_port_id]
     vlan_id = 2
-    cmd_add_vlan_member = "config vlan member add {vid} {iface}"
-    cmd_add_vlan = "config vlan add {}".format(vlan_id)
+    cmd_add_vlan_member = vlan_cmd + "member add {vid} {iface}"
+    cmd_add_vlan = vlan_cmd + "add {}".format(vlan_id)
 
     # Configure test restore commands
     RESTORE_CMDS["crm_threshold_name"] = "fdb_entry"
     # Remove FDB entry
-    RESTORE_CMDS["test_crm_fdb_entry"].append("fdbclear")
+    RESTORE_CMDS["test_crm_fdb_entry"].append(fdbclear_cmd)
     # Restart arp_update
     # RESTORE_CMDS["test_crm_fdb_entry"].append("docker exec -i swss supervisorctl start arp_update")
     # Remove VLAN member required for FDB entry
-    RESTORE_CMDS["test_crm_fdb_entry"].append("config vlan member del {} {}".format(vlan_id, iface))
+    RESTORE_CMDS["test_crm_fdb_entry"].append(vlan_cmd + "member del {} {}".format(vlan_id, iface))
     # Remove VLAN required for FDB entry
-    RESTORE_CMDS["test_crm_fdb_entry"].append("config vlan del {}".format(vlan_id))
+    RESTORE_CMDS["test_crm_fdb_entry"].append(vlan_cmd + "del {}".format(vlan_id))
 
     # Add VLAN required for FDB entry
     duthost.command(cmd_add_vlan)
@@ -1643,12 +1658,11 @@ def test_crm_fdb_entry(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum
     duthost.command(cmd_add_vlan_member.format(vid=vlan_id, iface=iface))
 
     # Stop arp_update
-    cmd = "docker exec -i swss supervisorctl stop arp_update"
+    cmd = "docker exec -i {} supervisorctl stop arp_update".format(swss_docker)
     duthost.command(cmd)
 
     # Remove FDB entry and wait for clear to complete
-    cmd = "fdbclear"
-    duthost.command(cmd)
+    duthost.command(fdbclear_cmd)
     fdb_clear_wait = 15 if is_cel_e1031_device(duthost) else 5
 
     def _fdb_cleared_initial():
@@ -1663,7 +1677,7 @@ def test_crm_fdb_entry(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum
     # Get "crm_stats_fdb_entry" used and available counter value
     crm_stats_fdb_entry_used, crm_stats_fdb_entry_available = get_crm_stats(get_fdb_stats, duthost)
     # Generate FDB json file with one entry and apply it on DUT
-    apply_fdb_config(duthost, "test_crm_fdb_entry", vlan_id, iface, 1)
+    apply_fdb_config(duthost, "test_crm_fdb_entry", vlan_id, iface, 1, swss_docker)
 
     # Wait for FDB entry CRM counter to update after adding entry
     def _fdb_entry_added():
@@ -1704,7 +1718,7 @@ def test_crm_fdb_entry(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum
     used_percent = get_used_percent(new_crm_stats_fdb_entry_used, new_crm_stats_fdb_entry_available)
     if used_percent < 1:
         # Clear pre-set fdb entry
-        duthost.command("fdbclear")
+        duthost.command(fdbclear_cmd)
 
         def _fdb_cleared_for_precfg():
             used, _ = get_crm_stats(get_fdb_stats, duthost)
@@ -1714,7 +1728,7 @@ def test_crm_fdb_entry(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum
         # Preconfiguration needed for used percentage verification
         fdb_entries_num = get_entries_num(new_crm_stats_fdb_entry_used, new_crm_stats_fdb_entry_available)
         # Generate FDB json file with 'fdb_entries_num' entries and apply it on DUT
-        apply_fdb_config(duthost, "test_crm_fdb_entry", vlan_id, iface, fdb_entries_num)
+        apply_fdb_config(duthost, "test_crm_fdb_entry", vlan_id, iface, fdb_entries_num, swss_docker)
 
         # Wait for FDB entry resources to stabilize using polling
         expected_fdb_used = new_crm_stats_fdb_entry_used + fdb_entries_num - CRM_COUNTER_TOLERANCE
@@ -1728,8 +1742,7 @@ def test_crm_fdb_entry(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum
     verify_thresholds(duthost, asichost, crm_cli_res="fdb", crm_cmd=get_fdb_stats)
 
     # Remove FDB entry
-    cmd = "fdbclear"
-    duthost.command(cmd)
+    duthost.command(fdbclear_cmd)
 
     # Wait for FDB clear to complete using wait_until polling
     logger.info("Waiting for FDB clear to complete...")
