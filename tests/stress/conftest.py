@@ -56,10 +56,29 @@ def withdraw_and_announce_existing_routes(duthosts, localhost, tbinfo, enum_rand
     ptf_ip = tbinfo["ptf_ip"]
     topo_name = tbinfo["topo"]["name"]
 
-    announced_route_counts = (
-        get_crm_resource_status(duthost, "ipv4_route", "used", namespace),
-        get_crm_resource_status(duthost, "ipv6_route", "used", namespace),
-    )
+    stable_samples = 0
+    ipv4_route_used_before = get_crm_resource_status(duthost, "ipv4_route", "used", namespace)
+    ipv6_route_used_before = get_crm_resource_status(duthost, "ipv6_route", "used", namespace)
+
+    def routes_stable():
+        nonlocal ipv4_route_used_before, ipv6_route_used_before, stable_samples
+        prior_stable_samples = stable_samples
+        stable_samples = 0
+        ipv4_route_used_now = get_crm_resource_status(duthost, "ipv4_route", "used", namespace)
+        ipv6_route_used_now = get_crm_resource_status(duthost, "ipv6_route", "used", namespace)
+        ipv4_stable = ipv4_route_used_now == ipv4_route_used_before
+        ipv6_stable = ipv6_route_used_now == ipv6_route_used_before
+        stable_samples = prior_stable_samples + 1 if ipv4_stable and ipv6_stable else 0
+        ipv4_route_used_before = ipv4_route_used_now
+        ipv6_route_used_before = ipv6_route_used_now
+        return stable_samples >= ROUTE_STABLE_SAMPLES
+
+    result = wait_until(MAX_WAIT_TIME, CRM_POLLING_INTERVAL, CRM_POLLING_INTERVAL, routes_stable)
+    if not result:
+        pytest.fail("Routes failed to stabilize before withdrawal in {} seconds".format(MAX_WAIT_TIME))
+    announced_route_counts = (ipv4_route_used_before, ipv6_route_used_before)
+    logger.info("announced ipv4 route used {}".format(announced_route_counts[0]))
+    logger.info("announced ipv6 route used {}".format(announced_route_counts[1]))
 
     def restore_routes():
         logger.info("announce existing ipv4 and ipv6 routes")
@@ -90,19 +109,6 @@ def withdraw_and_announce_existing_routes(duthosts, localhost, tbinfo, enum_rand
     stable_samples = 0
     ipv4_route_used_before = get_crm_resource_status(duthost, "ipv4_route", "used", namespace)
     ipv6_route_used_before = get_crm_resource_status(duthost, "ipv6_route", "used", namespace)
-
-    def routes_stable():
-        nonlocal ipv4_route_used_before, ipv6_route_used_before, stable_samples
-        prior_stable_samples = stable_samples
-        stable_samples = 0
-        ipv4_route_used_now = get_crm_resource_status(duthost, "ipv4_route", "used", namespace)
-        ipv6_route_used_now = get_crm_resource_status(duthost, "ipv6_route", "used", namespace)
-        ipv4_stable = ipv4_route_used_now == ipv4_route_used_before
-        ipv6_stable = ipv6_route_used_now == ipv6_route_used_before
-        stable_samples = prior_stable_samples + 1 if ipv4_stable and ipv6_stable else 0
-        ipv4_route_used_before = ipv4_route_used_now
-        ipv6_route_used_before = ipv6_route_used_now
-        return stable_samples >= ROUTE_STABLE_SAMPLES
 
     full_wait_time = MAX_WAIT_TIME + CRM_POLLING_INTERVAL * 100
     result = wait_until(full_wait_time, CRM_POLLING_INTERVAL, CRM_POLLING_INTERVAL, routes_stable)
