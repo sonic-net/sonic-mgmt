@@ -431,8 +431,43 @@ _CDB_FW_ABORT_PYCODE = (
     "cdb = getattr(api, 'cdb', None)\n"
     "if cdb is None:\n"
     "    cdb = getattr(api, 'cdb_fw_hdlr', None)\n"
-    "print(cdb.abort_fw_download() if cdb is not None else 'NO_CDB')\n"
+    "if cdb is None:\n"
+    "    print('NO_CDB')\n"
+    "else:\n"
+    "    reply = cdb.abort_fw_download()\n"
+    "    code = reply if type(reply) is int else None\n"
+    "    if code is None:\n"
+    "        try:\n"
+    "            code = api.get_status_code()\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "    print('RESULT %d %s %s' % (reply == 1, code, reply))\n"
 )
+
+_CDB_FAILED_RESULTS = {
+    0x01: "CMDID unknown",
+    0x02: "Parameter range error or parameter not supported",
+    0x03: "Previous CMD was not properly ABORTED",
+    0x04: "Command checking time out",
+    0x05: "CdbChkCode error",
+    0x06: "Password related error",
+    0x07: "Command not compatible with operating status",
+}
+
+
+def describe_cdb_status(code):
+    """Return ``0x<code> (<meaning>)`` for a raw CdbStatus byte (CMIS 5.3 Table 8-14)."""
+    if code & 0x80:
+        meaning = "busy"
+    elif code & 0x40:
+        meaning = "failed: " + _CDB_FAILED_RESULTS.get(code & 0x3F, "reserved or custom code")
+    elif code == 0x01:
+        meaning = "success"
+    elif code == 0x03:
+        meaning = "success: previous CMD was aborted"
+    else:
+        meaning = "no command result"
+    return f"0x{code:02x} ({meaning})"
 
 
 def _run_firmware_cmd(duthost, cmd, timeout_sec, success_marker):
@@ -612,12 +647,25 @@ def sfputil_set_lpmode(duthost, port, low_power, timeout_sec=60):
 
 
 def issue_cdb_fw_abort(duthost, physical_index):
-    """``status`` is the raw ``abort_fw_download()`` reply."""
+    """Issue CDB Abort Firmware Download (CMD 0102h).
+
+    Returns ``(succeeded, detail, err)``. ``err`` is set only when the abort
+    could not be issued. ``detail`` holds the module's CDB status code and its
+    meaning, or the raw reply when no status code is available.
+    """
     pycode = _CDB_FW_ABORT_PYCODE.format(idx=int(physical_index))
     result = duthost.shell('python3 -c "{}"'.format(pycode), module_ignore_errors=True)
     if result.get("rc", RC_FAILURE) != 0:
-        return None, f"CDB abort failed with rc={result.get('rc')} ({_error_detail(result)})"
-    status = " ".join(result.get("stdout_lines") or []).strip()
-    if status == "NO_CDB":
-        return None, "CDB not supported on module"
-    return status, None
+        return None, None, f"CDB abort failed with rc={result.get('rc')} ({_error_detail(result)})"
+    lines = [line.strip() for line in result.get("stdout_lines") or []]
+    if "NO_CDB" in lines:
+        return None, None, "CDB not supported on module"
+    fields = next((line.split(None, 3) for line in reversed(lines) if line.startswith("RESULT ")), None)
+    if fields is None or len(fields) != 4:
+        return None, None, f"CDB abort printed no result ({_error_detail(result)})"
+    _, succeeded, code, reply = fields
+    if code.isdigit():
+        detail = describe_cdb_status(int(code))
+    else:
+        detail = f"{reply} (CDB status code unavailable)"
+    return succeeded == "1", detail, None
