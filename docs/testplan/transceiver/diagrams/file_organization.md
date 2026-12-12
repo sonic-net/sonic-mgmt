@@ -170,6 +170,7 @@ tests/transceiver/
 │   ├── test_dom_consistency.py              # Basic TC 4: DOM data consistency
 │   └── advanced/
 │       ├── __init__.py
+│       ├── helpers.py                       # Advanced DOM TC-specific STATE_DB/APPL_DB helpers
 │       ├── test_dom_interface_state.py      # Advanced TC 1: DOM during interface state changes
 │       ├── test_dom_polling.py              # Advanced TC 2: DOM polling and data freshness
 │       └── test_dom_telemetry_profile.py    # Advanced TC 3: Telemetry update interval profiling
