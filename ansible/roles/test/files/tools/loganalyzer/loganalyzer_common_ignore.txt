@@ -68,6 +68,7 @@ r, ".* ERR macsec\d*#wpa_supplicant.*KaY: Life time has not elapsed since prior 
 r, ".* ERR systemd.*Failed to start dhcp_relay container.*"
 r, ".* ERR monit.* 'rsyslog' failed to get service data.*"
 r, ".* ERR monit.* 'rsyslog' process is not running.*"
+r, ".* ERR monit\[\d+\]: 'rsyslog' process with pid \d+ is a zombie.*"
 r, ".* ERR ntpd.*syntax error.*"
 r, ".* ERR teamd\d*#tlm_teamd.*Can't get dump for LAG.*"
 r, ".* ERR bgp\d*#root: Error: zebra is not ready to accept connections.*"
