@@ -15,7 +15,7 @@ from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_port
 from tests.common.fixtures.ptfhost_utils import setup_vlan_arp_responder, run_icmp_responder  # noqa: F401
 from tests.common.helpers.assertions import pytest_assert as pt_assert
 from tests.common.helpers.constants import PTF_TIMEOUT
-from tests.common.utilities import wait_until
+from tests.common.utilities import wait_until, is_ptf_emulated_lacp_hosts_topology
 from tests.common.dualtor.dual_tor_utils import mux_cable_server_ip
 
 logger = logging.getLogger(__name__)
@@ -150,6 +150,9 @@ def test_kernel_asic_mac_mismatch(
     rand_selected_dut, ip_version, setup_vlan_arp_responder,  # noqa: F811
     tbinfo
 ):
+    if is_ptf_emulated_lacp_hosts_topology(tbinfo):
+        pytest.skip("No ARP responder on topologies with PTF-emulated LACP hosts")
+
     # This test just needs a valid responder IP to ping; use the last configured
     # member and pick v4/v6 by ip_version.
     arp = setup_vlan_arp_responder
@@ -296,7 +299,8 @@ def test_dut_arping_learns_mac(
     ptf_interface_info,
     dut_interface_info,
     clean_environment,
-    setup_vlan_arp_responder  # noqa: F811
+    setup_vlan_arp_responder,  # noqa: F811
+    tbinfo
 ):
     """
     After fdb_cleanup and clearing DUT ARP cache,
@@ -304,6 +308,9 @@ def test_dut_arping_learns_mac(
     simulate arping from DUT to PTF,
     verify DUT learns PTF MAC in FDB
     """
+    if is_ptf_emulated_lacp_hosts_topology(tbinfo):
+        pytest.skip("No ARP responder on topologies with PTF-emulated LACP hosts")
+
     # Setup PTF and DUT info
     ptf_info = ptf_interface_info
     dut_info = dut_interface_info
