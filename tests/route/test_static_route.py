@@ -29,7 +29,7 @@ import ptf.testutils as testutils
 import ptf.mask as mask
 import ptf.packet as packet
 from tests.common import constants
-from tests.common.flow_counter.flow_counter_utils import RouteFlowCounterTestContext, is_route_flow_counter_supported # noqa F811
+from tests.common.flow_counter.flow_counter_utils import RouteFlowCounterTestContext, check_route_flow_counter_supported
 from tests.common.helpers.dut_ports import get_vlan_interface_list, get_vlan_interface_info
 
 
@@ -47,6 +47,60 @@ allure.logger = logger
 added_routes = set()
 
 
+def is_isolated_multi_asic(duthost):
+    """Check if the DUT is multi-ASIC with no backend ASICs and no internal ports (ASICs not connected)."""
+    if not duthost.is_multi_asic or duthost.backend_asics:
+        return False
+    for asic in duthost.frontend_asics:
+        ports = asic.config_facts(source="running")['ansible_facts'].get('PORT', {})
+        if any(port.get('role') == 'Int' for port in ports.values()):
+            return False
+    return True
+
+
+@pytest.fixture(scope="module")
+def is_route_flow_counter_supported(duthosts, tbinfo, enum_rand_one_per_hwsku_hostname):
+    """Same as the common fixture, but also runs on isolated multi-ASIC t0 DUTs.
+
+    Route flow counter helpers are not namespace aware, so the flow counter check is
+    disabled on multi-ASIC DUTs. Other multi-ASIC and T2 DUTs are still skipped.
+    """
+    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    if tbinfo["topo"]["type"] == "t0" and is_isolated_multi_asic(duthost):
+        return False
+    if "t2" in tbinfo["topo"]["type"] or duthost.is_multi_asic:
+        pytest.skip("Skip test for T2 and multi-asic")
+    return check_route_flow_counter_supported(duthost)
+
+
+def get_test_asic(duthost):
+    """Pick the ASIC that holds the static route, its nexthops and the test traffic.
+
+    Returns None on single-ASIC DUTs. On multi-ASIC DUTs the ASICs may not be connected to
+    each other, so one front-end ASIC with a VLAN is picked and all checks are kept on it.
+    """
+    if not duthost.is_multi_asic:
+        return None
+    vlan_asics = [asic for asic in duthost.frontend_asics
+                  if asic.config_facts(source="running")['ansible_facts'].get('VLAN_INTERFACE')]
+    pytest_require(vlan_asics, "No front-end ASIC with a VLAN interface")
+    asic = random.choice(vlan_asics)
+    logger.info("Run static route test on {}".format(asic.namespace))
+    return asic
+
+
+def get_ns_option(asic):
+    """Return the ' -n <namespace>' CLI option for a multi-ASIC ASIC, '' otherwise."""
+    if asic is not None and asic.cli_ns_option:
+        return " {}".format(asic.cli_ns_option)
+    return ""
+
+
+def get_ns_prefix(asic):
+    """Return the 'ip netns exec' prefix to run a command in the ASIC namespace, '' otherwise."""
+    return asic.ns_arg if asic is not None else ""
+
+
 @pytest.fixture(scope='function', autouse=False)
 def clear_static_route(rand_selected_dut):
     """Clear route configuration
@@ -58,8 +112,8 @@ def clear_static_route(rand_selected_dut):
         yield
     finally:
         for route in added_routes:
-            rand_selected_dut.shell('config route del prefix {} nexthop {}'.format(
-                route[0], route[1]), module_ignore_errors=True)
+            rand_selected_dut.shell('config route{} del prefix {} nexthop {}'.format(
+                route[2], route[0], route[1]), module_ignore_errors=True)
         added_routes.clear()
 
 
@@ -113,17 +167,18 @@ def del_ipaddr(ptfhost, nexthop_addrs, prefix_len, nexthop_devs, ipv6=False):
         ptfhost.file(path=ARP_RESPONDER_DEFAULT_CONFIG, state="absent")
 
 
-def clear_arp_ndp(duthost, ipv6=False):
+def clear_arp_ndp(duthost, ipv6=False, asic=None):
     if ipv6:
-        duthost.shell("sonic-clear ndp")
+        duthost.shell("sonic-clear ndp" + get_ns_option(asic))
     else:
-        duthost.shell("sonic-clear arp")
+        duthost.shell("sonic-clear arp" + get_ns_option(asic))
 
 
-def generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, expected_ports, ipv6=False):
+def generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, expected_ports, ipv6=False, asic=None):
+    router_mac = asic.get_router_mac() if asic is not None else duthost.facts["router_mac"]
     if ipv6:
         pkt = testutils.simple_tcpv6_packet(
-            eth_dst=duthost.facts["router_mac"],
+            eth_dst=router_mac,
             eth_src=ptfadapter.dataplane.get_mac(*list(ptfadapter.dataplane.ports.keys())[0]),
             ipv6_src='2001:db8:85a3::8a2e:370:7334',
             ipv6_dst=ip_dst,
@@ -132,7 +187,7 @@ def generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, expected_po
             tcp_dport=4321)
     else:
         pkt = testutils.simple_tcp_packet(
-            eth_dst=duthost.facts["router_mac"],
+            eth_dst=router_mac,
             eth_src=ptfadapter.dataplane.get_mac(*list(ptfadapter.dataplane.ports.keys())[0]),
             ip_src='1.1.1.1',
             ip_dst=ip_dst,
@@ -153,26 +208,40 @@ def generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, expected_po
     topo_type = tbinfo["topo"]["type"]
     pytest_require(topo_type in UPSTREAM_NEIGHBOR_MAP, "Unsupported topo: {}".format(topo_type))
     upstream_name = UPSTREAM_NEIGHBOR_MAP[topo_type]
-    ptf_upstream_intf = random.choice(get_neighbor_ptf_port_list(duthost, upstream_name, tbinfo))
+    if asic is not None:
+        # Send from an upstream port of the same ASIC as the nexthops
+        mg_facts = asic.get_extended_minigraph_facts(tbinfo)
+        upstream_ports = [mg_facts["minigraph_ptf_indices"][port]
+                          for port, neighbor in mg_facts["minigraph_neighbors"].items()
+                          if upstream_name.upper() in neighbor["name"].upper()
+                          and port in mg_facts["minigraph_ptf_indices"]]
+        pytest_assert(upstream_ports, "No upstream port on {}".format(asic.namespace))
+        ptf_upstream_intf = random.choice(upstream_ports)
+    else:
+        ptf_upstream_intf = random.choice(get_neighbor_ptf_port_list(duthost, upstream_name, tbinfo))
     ptfadapter.dataplane.flush()
     testutils.send(ptfadapter, ptf_upstream_intf, pkt, count=COUNT)
     testutils.verify_packet_any_port(ptfadapter, exp_pkt, ports=expected_ports)
 
 
-def wait_all_bgp_up(duthost):
-    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+def wait_all_bgp_up(duthost, asic=None):
+    if asic is not None:
+        config_facts = asic.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+    else:
+        config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
     bgp_neighbors = config_facts.get('BGP_NEIGHBOR', {})
     if not wait_until(300, 10, 0, duthost.check_bgp_session_state, list(bgp_neighbors.keys())):
         pytest.fail("not all bgp sessions are up after config reload")
 
 
-def check_route_redistribution(duthost, prefix, ipv6, removed=False):
+def check_route_redistribution(duthost, prefix, ipv6, removed=False, asic=None):
+    ns_option = get_ns_option(asic)
     if ipv6:
-        SHOW_BGP_SUMMARY_CMD = "show ipv6 bgp summary"
-        SHOW_BGP_ADV_ROUTES_CMD_TEMPLATE = "show ipv6 bgp neighbor {} advertised-routes"
+        SHOW_BGP_SUMMARY_CMD = "show ipv6 bgp summary" + ns_option
+        SHOW_BGP_ADV_ROUTES_CMD_TEMPLATE = "show ipv6 bgp neighbor {} advertised-routes" + ns_option
     else:
-        SHOW_BGP_SUMMARY_CMD = "show ip bgp summary"
-        SHOW_BGP_ADV_ROUTES_CMD_TEMPLATE = "show ip bgp neighbor {} advertised-routes"
+        SHOW_BGP_SUMMARY_CMD = "show ip bgp summary" + ns_option
+        SHOW_BGP_ADV_ROUTES_CMD_TEMPLATE = "show ip bgp neighbor {} advertised-routes" + ns_option
 
     bgp_summary = duthost.show_and_parse(SHOW_BGP_SUMMARY_CMD)
 
@@ -215,11 +284,11 @@ def check_route_redistribution(duthost, prefix, ipv6, removed=False):
 #        nexthop via fc00::26 dev PortChannel102 weight 1
 #        nexthop via fc00::2a dev PortChannel103 weight 1
 #        nexthop via fc00::2e dev PortChannel104 weight 1 pref medium
-def check_static_route(duthost, prefix, nexthop_addrs, ipv6):
+def check_static_route(duthost, prefix, nexthop_addrs, ipv6, asic=None):
     if ipv6:
-        SHOW_STATIC_ROUTE_CMD = "show ipv6 route {}".format(prefix)
+        SHOW_STATIC_ROUTE_CMD = "show ipv6 route{} {}".format(get_ns_option(asic), prefix)
     else:
-        SHOW_STATIC_ROUTE_CMD = "show ip route {}".format(prefix)
+        SHOW_STATIC_ROUTE_CMD = "show ip route{} {}".format(get_ns_option(asic), prefix)
     output = duthost.shell(SHOW_STATIC_ROUTE_CMD, module_ignore_errors=True)["stdout"].split("\n")
 
     def _check_nh_in_output(nexthop):
@@ -244,7 +313,7 @@ def check_mux_status(duthost, expected_status):
     return status_values == {expected_status}
 
 
-def apply_static_route_config(duthost, unselected_duthost, prefix, nexthop_addrs=None, op="add"):
+def apply_static_route_config(duthost, unselected_duthost, prefix, nexthop_addrs=None, op="add", asic=None):
     """Apply static route configuration (add/delete) to CONFIG_DB on one or both ToRs.
 
     Args:
@@ -253,11 +322,12 @@ def apply_static_route_config(duthost, unselected_duthost, prefix, nexthop_addrs
         prefix: Static route prefix
         nexthop_addrs: List of nexthop addresses (required for op="add")
         op: Operation type - "add" or "del"
+        asic: ASIC whose CONFIG_DB is updated on multi-ASIC DUTs, None on single-ASIC DUTs
     """
     cmd_op = "hmset" if op == "add" else "del"
     cmd_suffix = " nexthop {}".format(",".join(nexthop_addrs)) if op == "add" else ""
 
-    cmd = "sonic-db-cli CONFIG_DB {} 'STATIC_ROUTE|{}'{}".format(cmd_op, prefix, cmd_suffix)
+    cmd = "sonic-db-cli{} CONFIG_DB {} 'STATIC_ROUTE|{}'{}".format(get_ns_option(asic), cmd_op, prefix, cmd_suffix)
 
     duthost.shell(cmd, module_ignore_errors=True)
 
@@ -286,12 +356,13 @@ def static_route_context(duthost, unselected_duthost, ptfadapter, ptfhost, tbinf
         dict: Context with nexthop_addrs, nexthop_devs, and ip_dst for traffic testing
     """
     is_dual_tor = 'dualtor' in tbinfo['topo']['name'] and unselected_duthost is not None
+    asic = get_test_asic(duthost)
     prefix_len, nexthop_addrs, nexthop_devs, nexthop_interfaces = get_nexthops(
-        duthost, tbinfo, ipv6=ipv6, count=nexthop_count
+        duthost, tbinfo, ipv6=ipv6, count=nexthop_count, asic=asic
     )
 
     # Setup: Clean up ARP/NDP
-    clear_arp_ndp(duthost, ipv6=ipv6)
+    clear_arp_ndp(duthost, ipv6=ipv6, asic=asic)
     if is_dual_tor:
         clear_arp_ndp(unselected_duthost, ipv6=ipv6)
 
@@ -301,17 +372,17 @@ def static_route_context(duthost, unselected_duthost, ptfadapter, ptfhost, tbinf
     try:
         # Configure static route
         apply_static_route_config(duthost, unselected_duthost if is_dual_tor else None,
-                                  prefix, nexthop_addrs, op="add")
+                                  prefix, nexthop_addrs, op="add", asic=asic)
 
         time.sleep(5)
 
         # Verify static route in kernel
-        check_static_route(duthost, prefix, nexthop_addrs, ipv6=ipv6)
+        check_static_route(duthost, prefix, nexthop_addrs, ipv6=ipv6, asic=asic)
 
         # Verify traffic forwarding
         ip_dst = str(ipaddress.ip_network(six.text_type(prefix))[1])
-        ping_cmd = "timeout 1 ping{} -c 1 -w 1 {}".format(
-            " -6" if ipv6 else "", "{}"
+        ping_cmd = "{}timeout 1 ping{} -c 1 -w 1 {}".format(
+            get_ns_prefix(asic), " -6" if ipv6 else "", "{}"
         )
         for nexthop_addr in nexthop_addrs:
             duthost.shell(ping_cmd.format(nexthop_addr), module_ignore_errors=True)
@@ -322,10 +393,10 @@ def static_route_context(duthost, unselected_duthost, ptfadapter, ptfhost, tbinf
             [prefix],
             {prefix: {'packets': COUNT}}
         ):
-            generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, nexthop_devs, ipv6=ipv6)
+            generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, nexthop_devs, ipv6=ipv6, asic=asic)
 
         # Check route is advertised
-        check_route_redistribution(duthost, prefix, ipv6=ipv6)
+        check_route_redistribution(duthost, prefix, ipv6=ipv6, asic=asic)
 
         # Yield context for test-specific operations (warmboot, config reload, etc.)
         yield {
@@ -336,10 +407,10 @@ def static_route_context(duthost, unselected_duthost, ptfadapter, ptfhost, tbinf
         }
 
         # Post-operation verification: Check route persistence
-        check_static_route(duthost, prefix, nexthop_addrs, ipv6=ipv6)
+        check_static_route(duthost, prefix, nexthop_addrs, ipv6=ipv6, asic=asic)
 
         # Wait for BGP convergence
-        wait_all_bgp_up(duthost)
+        wait_all_bgp_up(duthost, asic=asic)
 
         # Refresh ARP/NDP entries
         for nexthop_addr in nexthop_addrs:
@@ -352,41 +423,41 @@ def static_route_context(duthost, unselected_duthost, ptfadapter, ptfhost, tbinf
             [prefix],
             {prefix: {'packets': COUNT}}
         ):
-            generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, nexthop_devs, ipv6=ipv6)
+            generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, nexthop_devs, ipv6=ipv6, asic=asic)
 
         # Verify route is still advertised
-        check_route_redistribution(duthost, prefix, ipv6=ipv6)
+        check_route_redistribution(duthost, prefix, ipv6=ipv6, asic=asic)
 
     finally:
         # Cleanup: Remove static route
         apply_static_route_config(duthost, unselected_duthost if is_dual_tor else None,
-                                  prefix, op="del")
+                                  prefix, op="del", asic=asic)
 
         # Cleanup: Delete IP addresses in PTF
         del_ipaddr(ptfhost, nexthop_addrs, prefix_len, nexthop_devs, ipv6=ipv6)
 
         # Verify route is removed from BGP advertisements
         time.sleep(5)
-        check_route_redistribution(duthost, prefix, ipv6=ipv6, removed=True)
+        check_route_redistribution(duthost, prefix, ipv6=ipv6, removed=True, asic=asic)
 
         # Save config to persist cleanup
         duthost.shell('config save -y')
 
         # Cleanup: Clear ARP/NDP
-        clear_arp_ndp(duthost, ipv6=ipv6)
+        clear_arp_ndp(duthost, ipv6=ipv6, asic=asic)
         if is_dual_tor:
             clear_arp_ndp(unselected_duthost, ipv6=ipv6)
 
 
 def run_static_route_test(duthost, unselected_duthost, ptfadapter, ptfhost, tbinfo,
                           prefix, nexthop_addrs, prefix_len, nexthop_devs, nexthop_interfaces,
-                          is_route_flow_counter_supported, ipv6=False, config_reload_test=False): # noqa F811
+                          is_route_flow_counter_supported, ipv6=False, config_reload_test=False, asic=None): # noqa F811
     is_dual_tor = False
     if 'dualtor' in tbinfo['topo']['name'] and unselected_duthost is not None:
         is_dual_tor = True
 
     # Clean up arp or ndp
-    clear_arp_ndp(duthost, ipv6=ipv6)
+    clear_arp_ndp(duthost, ipv6=ipv6, asic=asic)
     if is_dual_tor:
         clear_arp_ndp(unselected_duthost, ipv6=ipv6)
 
@@ -396,30 +467,31 @@ def run_static_route_test(duthost, unselected_duthost, ptfadapter, ptfhost, tbin
     try:
         # Add static route
         apply_static_route_config(duthost, unselected_duthost if is_dual_tor else None,
-                                  prefix, nexthop_addrs, op="add")
+                                  prefix, nexthop_addrs, op="add", asic=asic)
 
         time.sleep(5)
 
         # check if the static route in kernel is what we expect
-        check_static_route(duthost, prefix, nexthop_addrs, ipv6=ipv6)
+        check_static_route(duthost, prefix, nexthop_addrs, ipv6=ipv6, asic=asic)
 
         # Check traffic get forwarded to the nexthop
         ip_dst = str(ipaddress.ip_network(six.text_type(prefix))[1])
         # try to refresh arp entry before traffic testing to improve stability
         for nexthop_addr in nexthop_addrs:
-            duthost.shell("timeout 1 ping -c 1 -w 1 {}".format(nexthop_addr), module_ignore_errors=True)
+            duthost.shell("{}timeout 1 ping -c 1 -w 1 {}".format(get_ns_prefix(asic), nexthop_addr),
+                          module_ignore_errors=True)
 
         # show neighbor and check neighbor consistency on dualtor
-        duthost.shell("show arp" if not ipv6 else "show ndp")
+        duthost.shell(("show arp" if not ipv6 else "show ndp") + get_ns_option(asic))
         if is_dual_tor:
             duthost.shell("dualtor_neighbor_check.py")
 
         with RouteFlowCounterTestContext(is_route_flow_counter_supported,
                                          duthost, [prefix], {prefix: {'packets': COUNT}}):
-            generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, nexthop_devs, ipv6=ipv6)
+            generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, nexthop_devs, ipv6=ipv6, asic=asic)
 
         # Check the route is advertised to the neighbors
-        check_route_redistribution(duthost, prefix, ipv6)
+        check_route_redistribution(duthost, prefix, ipv6, asic=asic)
 
         # Config save and reload if specified
         if config_reload_test:
@@ -440,25 +512,27 @@ def run_static_route_test(duthost, unselected_duthost, ptfadapter, ptfhost, tbin
                               "Could not config ports to standby ")
             # FIXME: We saw re-establishing BGP sessions can takes around 7 minutes
             # on some devices (like 4600) after config reload, so we need below patch
-            wait_all_bgp_up(duthost)
+            wait_all_bgp_up(duthost, asic=asic)
             for nexthop_addr in nexthop_addrs:
-                duthost.shell("timeout 1 ping -c 1 -w 1 {}".format(nexthop_addr), module_ignore_errors=True)
+                duthost.shell("{}timeout 1 ping -c 1 -w 1 {}".format(get_ns_prefix(asic), nexthop_addr),
+                              module_ignore_errors=True)
             with RouteFlowCounterTestContext(is_route_flow_counter_supported, duthost,
                                              [prefix], {prefix: {'packets': COUNT}}):
-                generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, nexthop_devs, ipv6=ipv6)
-            check_route_redistribution(duthost, prefix, ipv6)
+                generate_and_verify_traffic(duthost, ptfadapter, tbinfo, ip_dst, nexthop_devs, ipv6=ipv6,
+                                            asic=asic)
+            check_route_redistribution(duthost, prefix, ipv6, asic=asic)
 
     finally:
         # Remove static route
         apply_static_route_config(duthost, unselected_duthost if is_dual_tor else None,
-                                  prefix, op="del")
+                                  prefix, op="del", asic=asic)
 
         # Delete ipaddresses in ptf
         del_ipaddr(ptfhost, nexthop_addrs, prefix_len, nexthop_devs, ipv6=ipv6)
 
         # Check the advertised route get removed
         time.sleep(5)
-        check_route_redistribution(duthost, prefix, ipv6, removed=True)
+        check_route_redistribution(duthost, prefix, ipv6, removed=True, asic=asic)
 
         # Config save if the saved config_db was updated
         if config_reload_test:
@@ -469,13 +543,15 @@ def run_static_route_test(duthost, unselected_duthost, ptfadapter, ptfhost, tbin
                 unselected_duthost.shell('config save -y')
 
         # Clean up arp or ndp
-        clear_arp_ndp(duthost, ipv6=ipv6)
+        clear_arp_ndp(duthost, ipv6=ipv6, asic=asic)
         if is_dual_tor:
             clear_arp_ndp(unselected_duthost, ipv6=ipv6)
 
 
-def get_nexthops(duthost, tbinfo, ipv6=False, count=1):
-    mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
+def get_nexthops(duthost, tbinfo, ipv6=False, count=1, asic=None):
+    # On multi-ASIC DUTs, take VLAN, ports and PTF indices from the selected ASIC only
+    facts_host = asic if asic is not None else duthost
+    mg_facts = facts_host.get_extended_minigraph_facts(tbinfo)
 
     # Filter VLANs with one interface inside only(PortChannel interface in case of t0-56-po2vlan topo)
     unexpected_vlans = []
@@ -492,13 +568,13 @@ def get_nexthops(duthost, tbinfo, ipv6=False, count=1):
     if expected_vlan_ifaces:
         mg_facts['minigraph_vlan_interfaces'] = expected_vlan_ifaces
 
-    vlan_interfaces = get_vlan_interface_list(duthost)
+    vlan_interfaces = get_vlan_interface_list(facts_host)
     # pick up the first vlan to test
     vlan_if_name = vlan_interfaces[0]
     if ipv6:
-        vlan_intf = get_vlan_interface_info(duthost, tbinfo, vlan_if_name, "ipv6")
+        vlan_intf = get_vlan_interface_info(facts_host, tbinfo, vlan_if_name, "ipv6")
     else:
-        vlan_intf = get_vlan_interface_info(duthost, tbinfo, vlan_if_name, "ipv4")
+        vlan_intf = get_vlan_interface_info(facts_host, tbinfo, vlan_if_name, "ipv4")
 
     # Check if the requested IP version is available (e.g., IPv6-only topology has no IPv4)
     if not vlan_intf or 'prefixlen' not in vlan_intf:
@@ -544,12 +620,13 @@ def test_static_route(rand_selected_dut, rand_unselected_dut, ptfadapter, ptfhos
                       toggle_all_simulator_ports_to_rand_selected_tor_m, is_route_flow_counter_supported): # noqa F811
     duthost = rand_selected_dut
     unselected_duthost = rand_unselected_dut
+    asic = get_test_asic(duthost)
     ipv6 = is_ipv6_only_topology(tbinfo)
     prefix = "2000:1::/64" if ipv6 else "1.1.1.0/24"
-    prefix_len, nexthop_addrs, nexthop_devs, nexthop_interfaces = get_nexthops(duthost, tbinfo, ipv6=ipv6)
+    prefix_len, nexthop_addrs, nexthop_devs, nexthop_interfaces = get_nexthops(duthost, tbinfo, ipv6=ipv6, asic=asic)
     run_static_route_test(duthost, unselected_duthost, ptfadapter, ptfhost, tbinfo, prefix,
                           nexthop_addrs, prefix_len, nexthop_devs, nexthop_interfaces,
-                          is_route_flow_counter_supported, ipv6=ipv6)
+                          is_route_flow_counter_supported, ipv6=ipv6, asic=asic)
 
 
 @pytest.mark.disable_loganalyzer
@@ -558,12 +635,14 @@ def test_static_route_ecmp(rand_selected_dut, rand_unselected_dut, ptfadapter, p
                            toggle_all_simulator_ports_to_rand_selected_tor_m, is_route_flow_counter_supported): # noqa F811
     duthost = rand_selected_dut
     unselected_duthost = rand_unselected_dut
+    asic = get_test_asic(duthost)
     ipv6 = is_ipv6_only_topology(tbinfo)
     prefix = "2000:2::/64" if ipv6 else "2.2.2.0/24"
-    prefix_len, nexthop_addrs, nexthop_devs, nexthop_interfaces = get_nexthops(duthost, tbinfo, ipv6=ipv6, count=3)
+    prefix_len, nexthop_addrs, nexthop_devs, nexthop_interfaces = get_nexthops(duthost, tbinfo, ipv6=ipv6, count=3,
+                                                                               asic=asic)
     run_static_route_test(duthost, unselected_duthost, ptfadapter, ptfhost, tbinfo, prefix,
                           nexthop_addrs, prefix_len, nexthop_devs, nexthop_interfaces,
-                          is_route_flow_counter_supported, ipv6=ipv6, config_reload_test=True)
+                          is_route_flow_counter_supported, ipv6=ipv6, config_reload_test=True, asic=asic)
 
 
 def test_static_route_ipv6(rand_selected_dut, rand_unselected_dut, ptfadapter, ptfhost, tbinfo,
@@ -571,10 +650,11 @@ def test_static_route_ipv6(rand_selected_dut, rand_unselected_dut, ptfadapter, p
                            toggle_all_simulator_ports_to_rand_selected_tor_m, is_route_flow_counter_supported): # noqa F811
     duthost = rand_selected_dut
     unselected_duthost = rand_unselected_dut
-    prefix_len, nexthop_addrs, nexthop_devs, nexthop_interfaces = get_nexthops(duthost, tbinfo, ipv6=True)
+    asic = get_test_asic(duthost)
+    prefix_len, nexthop_addrs, nexthop_devs, nexthop_interfaces = get_nexthops(duthost, tbinfo, ipv6=True, asic=asic)
     run_static_route_test(duthost, unselected_duthost, ptfadapter, ptfhost, tbinfo, "2000:1::/64",
                           nexthop_addrs, prefix_len, nexthop_devs, nexthop_interfaces,
-                          is_route_flow_counter_supported, ipv6=True)
+                          is_route_flow_counter_supported, ipv6=True, asic=asic)
 
 
 @pytest.mark.disable_loganalyzer
@@ -583,10 +663,12 @@ def test_static_route_ecmp_ipv6(rand_selected_dut, rand_unselected_dut, ptfadapt
                                 toggle_all_simulator_ports_to_rand_selected_tor_m, is_route_flow_counter_supported): # noqa F811
     duthost = rand_selected_dut
     unselected_duthost = rand_unselected_dut
-    prefix_len, nexthop_addrs, nexthop_devs, nexthop_interfaces = get_nexthops(duthost, tbinfo, ipv6=True, count=3)
+    asic = get_test_asic(duthost)
+    prefix_len, nexthop_addrs, nexthop_devs, nexthop_interfaces = get_nexthops(duthost, tbinfo, ipv6=True, count=3,
+                                                                               asic=asic)
     run_static_route_test(duthost, unselected_duthost, ptfadapter, ptfhost, tbinfo, "2000:2::/64",
                           nexthop_addrs, prefix_len, nexthop_devs, nexthop_interfaces,
-                          is_route_flow_counter_supported, ipv6=True, config_reload_test=True)
+                          is_route_flow_counter_supported, ipv6=True, config_reload_test=True, asic=asic)
 
 
 @pytest.mark.disable_loganalyzer
@@ -718,21 +800,22 @@ def test_static_route_config_reload_with_traffic(rand_selected_dut, rand_unselec
             unselected_duthost.shell('config save -y')
 
 
-def check_static_route_removed(duthost, prefix, ipv6):
+def check_static_route_removed(duthost, prefix, ipv6, asic=None):
     """Verify that a static route is no longer present in the routing table.
 
     Args:
         duthost: DUT host object
         prefix: Route prefix to check
         ipv6: Whether this is an IPv6 route
+        asic: ASIC to check on multi-ASIC DUTs, None on single-ASIC DUTs
 
     Returns:
         bool: True if route is removed (not found), False if still present
     """
     if ipv6:
-        cmd = "show ipv6 route {}".format(prefix)
+        cmd = "show ipv6 route{} {}".format(get_ns_option(asic), prefix)
     else:
-        cmd = "show ip route {}".format(prefix)
+        cmd = "show ip route{} {}".format(get_ns_option(asic), prefix)
     output = duthost.shell(cmd, module_ignore_errors=True)["stdout"]
     # Route should not appear with "S" (static) protocol marker
     return prefix not in output or "Network not in table" in output
@@ -761,8 +844,9 @@ def test_static_route_removal_after_config_reload(rand_selected_dut, rand_unsele
     is_dual_tor = 'dualtor' in tbinfo['topo']['name'] and unselected_duthost is not None
     prefix = "6.6.6.0/24"
 
+    asic = get_test_asic(duthost)
     prefix_len, nexthop_addrs, nexthop_devs, nexthop_interfaces = get_nexthops(
-        duthost, tbinfo, ipv6=False, count=1
+        duthost, tbinfo, ipv6=False, count=1, asic=asic
     )
 
     # Setup: Add IP addresses on PTF
@@ -771,14 +855,14 @@ def test_static_route_removal_after_config_reload(rand_selected_dut, rand_unsele
     try:
         # Step 1: Add static route and save config
         apply_static_route_config(duthost, unselected_duthost if is_dual_tor else None,
-                                  prefix, nexthop_addrs, op="add")
+                                  prefix, nexthop_addrs, op="add", asic=asic)
         time.sleep(5)
-        check_static_route(duthost, prefix, nexthop_addrs, ipv6=False)
+        check_static_route(duthost, prefix, nexthop_addrs, ipv6=False, asic=asic)
         duthost.shell('config save -y')
 
         # Step 2: Remove static route from CONFIG_DB (without saving yet)
         apply_static_route_config(duthost, unselected_duthost if is_dual_tor else None,
-                                  prefix, op="del")
+                                  prefix, op="del", asic=asic)
         # Save config so the removal is persisted
         duthost.shell('config save -y')
 
@@ -786,24 +870,24 @@ def test_static_route_removal_after_config_reload(rand_selected_dut, rand_unsele
         config_reload(duthost, wait=450)
 
         # Wait for system to stabilize
-        wait_all_bgp_up(duthost)
+        wait_all_bgp_up(duthost, asic=asic)
 
         # Step 4: Verify route is removed from kernel
         pytest_assert(
-            wait_until(60, 10, 0, check_static_route_removed, duthost, prefix, False),
+            wait_until(60, 10, 0, check_static_route_removed, duthost, prefix, False, asic),
             "Static route {} still present in kernel after removal and config reload".format(prefix)
         )
 
         # Step 5: Verify route is no longer advertised via BGP
-        check_route_redistribution(duthost, prefix, ipv6=False, removed=True)
+        check_route_redistribution(duthost, prefix, ipv6=False, removed=True, asic=asic)
 
     finally:
         # Cleanup: Ensure route is removed
         apply_static_route_config(duthost, unselected_duthost if is_dual_tor else None,
-                                  prefix, op="del")
+                                  prefix, op="del", asic=asic)
         del_ipaddr(ptfhost, nexthop_addrs, prefix_len, nexthop_devs, ipv6=False)
         duthost.shell('config save -y')
-        clear_arp_ndp(duthost, ipv6=False)
+        clear_arp_ndp(duthost, ipv6=False, asic=asic)
         if is_dual_tor:
             clear_arp_ndp(unselected_duthost, ipv6=False)
 
@@ -828,8 +912,9 @@ def test_static_route_removal_after_config_reload_ipv6(rand_selected_dut, rand_u
     is_dual_tor = 'dualtor' in tbinfo['topo']['name'] and unselected_duthost is not None
     prefix = "2000:6::/64"
 
+    asic = get_test_asic(duthost)
     prefix_len, nexthop_addrs, nexthop_devs, nexthop_interfaces = get_nexthops(
-        duthost, tbinfo, ipv6=True, count=1
+        duthost, tbinfo, ipv6=True, count=1, asic=asic
     )
 
     # Setup: Add IP addresses on PTF
@@ -838,38 +923,38 @@ def test_static_route_removal_after_config_reload_ipv6(rand_selected_dut, rand_u
     try:
         # Step 1: Add static route and save config
         apply_static_route_config(duthost, unselected_duthost if is_dual_tor else None,
-                                  prefix, nexthop_addrs, op="add")
+                                  prefix, nexthop_addrs, op="add", asic=asic)
         time.sleep(5)
-        check_static_route(duthost, prefix, nexthop_addrs, ipv6=True)
+        check_static_route(duthost, prefix, nexthop_addrs, ipv6=True, asic=asic)
         duthost.shell('config save -y')
 
         # Step 2: Remove static route and save
         apply_static_route_config(duthost, unselected_duthost if is_dual_tor else None,
-                                  prefix, op="del")
+                                  prefix, op="del", asic=asic)
         duthost.shell('config save -y')
 
         # Step 3: Config reload
         config_reload(duthost, wait=450)
 
         # Wait for system to stabilize
-        wait_all_bgp_up(duthost)
+        wait_all_bgp_up(duthost, asic=asic)
 
         # Step 4: Verify route is removed from kernel
         pytest_assert(
-            wait_until(60, 10, 0, check_static_route_removed, duthost, prefix, True),
+            wait_until(60, 10, 0, check_static_route_removed, duthost, prefix, True, asic),
             "IPv6 static route {} still present in kernel after removal and config reload".format(prefix)
         )
 
         # Step 5: Verify route is no longer advertised via BGP
-        check_route_redistribution(duthost, prefix, ipv6=True, removed=True)
+        check_route_redistribution(duthost, prefix, ipv6=True, removed=True, asic=asic)
 
     finally:
         # Cleanup
         apply_static_route_config(duthost, unselected_duthost if is_dual_tor else None,
-                                  prefix, op="del")
+                                  prefix, op="del", asic=asic)
         del_ipaddr(ptfhost, nexthop_addrs, prefix_len, nexthop_devs, ipv6=True)
         duthost.shell('config save -y')
-        clear_arp_ndp(duthost, ipv6=True)
+        clear_arp_ndp(duthost, ipv6=True, asic=asic)
         if is_dual_tor:
             clear_arp_ndp(unselected_duthost, ipv6=True)
 
@@ -892,6 +977,8 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
     duthost = rand_selected_dut
     unselected_duthost = rand_unselected_dut
     is_dual_tor = 'dualtor' in tbinfo['topo']['name'] and unselected_duthost is not None
+    asic = get_test_asic(duthost)
+    ns_option = get_ns_option(asic)
 
     ipv4_prefix = "7.7.7.0/24"
     ipv6_prefix = "1000::/120"
@@ -899,8 +986,8 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
     def add_blackhole_route(prefix, ipv6=False):
         """Add a blackhole static route via CONFIG_DB."""
         duthost.shell(
-            'sonic-db-cli CONFIG_DB hmset "STATIC_ROUTE|{}" '
-            'blackhole true distance 0 ifname "" nexthop blackhole nexthop-vrf ""'.format(prefix)
+            'sonic-db-cli{} CONFIG_DB hmset "STATIC_ROUTE|{}" '
+            'blackhole true distance 0 ifname "" nexthop blackhole nexthop-vrf ""'.format(ns_option, prefix)
         )
         if is_dual_tor and unselected_duthost:
             unselected_duthost.shell(
@@ -911,7 +998,7 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
     def remove_blackhole_route(prefix):
         """Remove a blackhole static route from CONFIG_DB."""
         duthost.shell(
-            'sonic-db-cli CONFIG_DB del "STATIC_ROUTE|{}"'.format(prefix)
+            'sonic-db-cli{} CONFIG_DB del "STATIC_ROUTE|{}"'.format(ns_option, prefix)
         )
         if is_dual_tor and unselected_duthost:
             unselected_duthost.shell(
@@ -921,9 +1008,9 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
     def check_blackhole_route_present(prefix, ipv6=False):
         """Verify blackhole route is present in the routing table."""
         if ipv6:
-            cmd = "show ipv6 route {}".format(prefix)
+            cmd = "show ipv6 route{} {}".format(ns_option, prefix)
         else:
-            cmd = "show ip route {}".format(prefix)
+            cmd = "show ip route{} {}".format(ns_option, prefix)
         output = duthost.shell(cmd, module_ignore_errors=True)["stdout"]
         return prefix in output
 
@@ -954,23 +1041,23 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
         config_reload(duthost, wait=450)
 
         # Wait for system to stabilize
-        wait_all_bgp_up(duthost)
+        wait_all_bgp_up(duthost, asic=asic)
 
         # Step 4: Verify routes are removed from kernel
         pytest_assert(
-            wait_until(60, 10, 0, check_static_route_removed, duthost, ipv4_prefix, False),
+            wait_until(60, 10, 0, check_static_route_removed, duthost, ipv4_prefix, False, asic),
             "IPv4 blackhole route {} still present in kernel after removal and config reload "
             "(see sonic-buildimage#21423)".format(ipv4_prefix)
         )
         pytest_assert(
-            wait_until(60, 10, 0, check_static_route_removed, duthost, ipv6_prefix, True),
+            wait_until(60, 10, 0, check_static_route_removed, duthost, ipv6_prefix, True, asic),
             "IPv6 blackhole route {} still present in kernel after removal and config reload "
             "(see sonic-buildimage#21423)".format(ipv6_prefix)
         )
 
         # Step 5: Verify routes are not advertised
-        check_route_redistribution(duthost, ipv4_prefix, ipv6=False, removed=True)
-        check_route_redistribution(duthost, ipv6_prefix, ipv6=True, removed=True)
+        check_route_redistribution(duthost, ipv4_prefix, ipv6=False, removed=True, asic=asic)
+        check_route_redistribution(duthost, ipv6_prefix, ipv6=True, removed=True, asic=asic)
 
     finally:
         # Cleanup: Ensure routes are removed
@@ -982,20 +1069,21 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
 @pytest.mark.parametrize("ipv6", [False, True], ids=["ipv4", "ipv6"])
 def test_static_route_no_bgp_churn(rand_selected_dut, clear_static_route, tbinfo, ipv6):
 
-    def _get_bgp_neighbor_ip(duthost, ipv6):
+    def _get_bgp_neighbor_ip(duthost, ipv6, asic=None):
         """Get next hop from BGP neighbors
 
         Args:
             duthost (object): DUT object
             ipv6 (bool): True if getting IPv6 nexthop
+            asic (object): ASIC to get the neighbor from on multi-ASIC DUTs
 
         Returns:
             str: Nexthop IP
         """
         if ipv6:
-            cmd = 'show ipv6 bgp summary'
+            cmd = 'show ipv6 bgp summary' + get_ns_option(asic)
         else:
-            cmd = 'show ip bgp summary'
+            cmd = 'show ip bgp summary' + get_ns_option(asic)
         parse_result = duthost.show_and_parse(cmd)
         if not parse_result:
             return None
@@ -1004,17 +1092,19 @@ def test_static_route_no_bgp_churn(rand_selected_dut, clear_static_route, tbinfo
         else:
             return parse_result[0]['neighbhor']
 
-    def _add_route(duthost, prefix, nexthop):
+    def _add_route(duthost, prefix, nexthop, asic=None):
         """Add static route
 
         Args:
             duthost (object): DUT object
             prefix (str): Route prefix
             nexthop (str): Route nexthop
+            asic (object): ASIC to add the route on for multi-ASIC DUTs
         """
+        ns_option = get_ns_option(asic)
         duthost.shell(
-            'config route add prefix {} nexthop {}'.format(prefix, nexthop))
-        added_routes.add((prefix, nexthop))
+            'config route{} add prefix {} nexthop {}'.format(ns_option, prefix, nexthop))
+        added_routes.add((prefix, nexthop, ns_option))
 
     def _routes_from_swss_delta(delta):
         """ROUTE_TABLE:<prefix> segments in delta order."""
@@ -1026,25 +1116,28 @@ def test_static_route_no_bgp_churn(rand_selected_dut, clear_static_route, tbinfo
         pytest.skip("Will not program IPv4 static route on IPv6-only topology")
 
     duthost = rand_selected_dut
+    asic = get_test_asic(duthost)
+    # On multi-ASIC, orchagent of each ASIC records to its own swss.asic<N>.rec
+    swss_rec = "/var/log/swss/swss.asic{}.rec".format(asic.asic_index) if asic is not None else "/var/log/swss/swss.rec"
     if ipv6:
         prefixes = [f"2000:1:{i}::/64" for i in range(1, 3)]  # noqa: E231
     else:
         prefixes = [f"1.1.{i}.0/24" for i in range(1, 3)]
-    nexthop = _get_bgp_neighbor_ip(duthost, ipv6)
+    nexthop = _get_bgp_neighbor_ip(duthost, ipv6, asic)
     if not nexthop:
         pytest.fail("No valid BGP neighbors found")
     wait_time = 3
 
     with allure.step("Record swss.rec baseline then add static routes {}".format(prefixes)):
-        mark = int(duthost.shell("sudo stat -c %s /var/log/swss/swss.rec")["stdout"].strip())
+        mark = int(duthost.shell("sudo stat -c %s {}".format(swss_rec))["stdout"].strip())
         for p in prefixes:
-            _add_route(duthost, p, nexthop)
+            _add_route(duthost, p, nexthop, asic)
 
     tail_offset = mark + 1
     with allure.step("Wait then dump swss.rec incremental content"):
         time.sleep(wait_time)
         delta = duthost.shell(
-            f"sudo tail -c +{tail_offset} /var/log/swss/swss.rec")["stdout"]
+            f"sudo tail -c +{tail_offset} {swss_rec}")["stdout"]
 
         non_empty_lines = [ln for ln in delta.splitlines() if ln.strip() and 'eth0' not in ln]
         logger.info(

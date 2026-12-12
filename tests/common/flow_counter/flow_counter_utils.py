@@ -122,6 +122,18 @@ def is_route_flow_counter_supported(duthosts, tbinfo, enum_rand_one_per_hwsku_ho
     rand_selected_dut = duthosts[enum_rand_one_per_hwsku_hostname]
     if "t2" in tbinfo["topo"]["type"] or rand_selected_dut.is_multi_asic:
         pytest.skip("Skip test for T2 and multi-asic")
+    return check_route_flow_counter_supported(rand_selected_dut)
+
+
+def check_route_flow_counter_supported(rand_selected_dut):
+    """Check if route flow counter is supported on a DUT, without any topology based skip
+
+    Args:
+        rand_selected_dut (object): DUT object
+
+    Returns:
+        bool: True if supported
+    """
     if rand_selected_dut.facts['asic_type'] in ['vs', 'nokia-vs']:
         # vs platform always set SAI capability to enabled, however, it does not really support all SAI atrributes.
         # Currently, vs platform does not support route flow counter.
