@@ -47,10 +47,12 @@ from netmiko.cisco_base_connection import CiscoBaseConnection  # noqa: E402
 from netmiko.exceptions import NetMikoAuthenticationException, ReadException  # noqa: E402
 
 from tests.common.connections.ssh_console_conn import (  # noqa: E402
+    ATTACH_READ_INTERVAL_S,
+    ATTACH_WAIT_S,
     BOOTLOADER_BANNER_RE,
     SSHConsoleConn,
-    ConsoleRebootStartedError,
 )
+from tests.common.connections.base_console_conn import DutLoginFailed  # noqa: E402
 from tests.common.connections.line_watch import LineWatch, PortInUseException  # noqa: E402
 
 
@@ -142,10 +144,12 @@ def _make_console(read_chunks):
     """Build an SSHConsoleConn with a mocked serial channel.
 
     ``__new__`` bypasses the network-connecting __init__; we attach just the
-    attributes/methods ``_recover_to_login_prompt`` / ``session_preparation``
-    touch. ``read_channel`` yields ``read_chunks`` in order, then "" forever.
+    attributes/methods ``_check_boot_stage`` / ``_recover_to_login_prompt`` /
+    ``session_preparation`` touch. ``read_channel`` yields ``read_chunks`` in order, then "" forever.
     """
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.attach_only = False
+    conn.wait_for_boot = False
     conn.RETURN = RETURN
     conn.logger = mock.MagicMock()
     conn.select_delay_factor = mock.MagicMock(return_value=1)
@@ -167,12 +171,14 @@ def _written(conn):
     "GNU GRUB  version 2.06\n",
     "ONIE: Starting ONIE Service Discovery\n",
 ])
-def test_recover_writes_no_key_when_bootloader_detected(banner):
+def test_check_boot_stage_writes_no_key_when_bootloader_detected(banner):
     """No byte (CR or Ctrl-C) may be written once a bootloader banner is seen."""
     conn = _make_console([banner])
+    conn._fail_at_boot = mock.MagicMock(side_effect=DutLoginFailed("dut"))
     with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
-        result = SSHConsoleConn._recover_to_login_prompt(conn, max_attempts=4, delay_factor=1)
-    assert result is True, "bootloader/boot stage must be reported to the caller"
+        with pytest.raises(DutLoginFailed):
+            SSHConsoleConn._check_boot_stage(conn, "")
+    conn._fail_at_boot.assert_called_once_with()
     assert _written(conn) == [], (
         f"no key must be written after a bootloader banner, but got {_written(conn)!r} "
         f"-- any keypress (including CR) can abort a 'hit any key' autoboot window"
@@ -183,9 +189,8 @@ def test_recover_silent_console_nudges_with_cr_only():
     """A silent console is nudged with a bare CR, never Ctrl-C."""
     conn = _make_console([])  # channel stays silent forever
     with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
-        result = SSHConsoleConn._recover_to_login_prompt(conn, max_attempts=2, delay_factor=1)
+        SSHConsoleConn._recover_to_login_prompt(conn, "", max_attempts=2, delay_factor=1)
     written = _written(conn)
-    assert result is False
     assert CTRL_C not in written, "Ctrl-C must never be sent to a silent/booting console"
     assert written and all(k == RETURN for k in written), (
         f"silent console must only be nudged with a bare CR, got {written!r}"
@@ -194,42 +199,48 @@ def test_recover_silent_console_nudges_with_cr_only():
 
 def test_recover_sends_ctrl_c_only_on_leftover_shell():
     """A positively identified leftover shell still gets Ctrl-C + exit recovery."""
-    conn = _make_console(["admin@sonic-dut:~$ \n", "", "", "", "sonic login: \n"])
+    conn = _make_console(["sonic login: \n"])
     with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
-        SSHConsoleConn._recover_to_login_prompt(conn, max_attempts=2, delay_factor=1)
+        SSHConsoleConn._recover_to_login_prompt(conn, "admin@sonic-dut:~$ \n", max_attempts=2, delay_factor=1)
     written = _written(conn)
     assert CTRL_C in written, "leftover shell recovery must still send Ctrl-C"
     assert any(w.startswith("exit") for w in written), "recovery must send 'exit'"
 
 
-def test_session_preparation_defers_login_in_bootloader():
-    """session_preparation must skip login_stage_2 AND avoid any console write when a
-    bootloader is detected.
+def test_session_preparation_fails_login_in_bootloader():
+    """session_preparation must fail the login without calling login_stage_2 AND avoid
+    any console write when a bootloader is detected.
 
     session_preparation_finalise() -> set_base_prompt() -> find_prompt() writes RETURN(s)
     to the console, which would abort a "hit any key to stop autoboot" window, so the
     bootloader path must not call it.
     """
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.attach_only = False
+    conn.host = "dut"
+    conn.wait_for_boot = False
+    conn.disconnect = mock.MagicMock()
     conn.logger = mock.MagicMock()
     conn.console_type = "ssh"  # not a "*config" menu type
     conn.menu_port = None
     conn._read_initial_console = mock.MagicMock(return_value="")
-    conn._recover_to_login_prompt = mock.MagicMock(return_value=True)
+    # The boot check sees the boot stage and fails the login.
+    conn._check_boot_stage = mock.MagicMock(side_effect=lambda first_read: SSHConsoleConn._fail_at_boot(conn))
+    conn._recover_to_login_prompt = mock.MagicMock()
     conn.login_stage_2 = mock.MagicMock()
     conn.session_preparation_finalise = mock.MagicMock()
     conn.set_base_prompt = mock.MagicMock()
     conn.find_prompt = mock.MagicMock()
     conn.write_channel = mock.MagicMock()
 
-    SSHConsoleConn.session_preparation(conn)
+    with pytest.raises(DutLoginFailed):
+        SSHConsoleConn.session_preparation(conn)
 
     conn.login_stage_2.assert_not_called()
     conn.session_preparation_finalise.assert_not_called()
     conn.set_base_prompt.assert_not_called()
     conn.find_prompt.assert_not_called()
     conn.write_channel.assert_not_called()
-    assert conn._bootloader_deferred is True
 
 
 # ---------------------------------------------------------------------------
@@ -240,45 +251,6 @@ def test_session_preparation_defers_login_in_bootloader():
 # reboot teardown. Each must observe the console passively and send NO DUT-side
 # key once a bootloader banner is seen.
 # ---------------------------------------------------------------------------
-
-
-def test_session_preparation_menu_port_defers_login_in_bootloader():
-    """A menu_port console must select the console-server port but then send NO
-    DUT-side key (no CR / username / login / finalise) once a bootloader banner
-    is observed on the DUT serial line."""
-    conn = SSHConsoleConn.__new__(SSHConsoleConn)
-    conn.RETURN = RETURN
-    conn.host = "dut"
-    conn.logger = mock.MagicMock()
-    conn.console_type = "ssh"            # not a "*config" menu type
-    conn.menu_port = 7
-    conn.username = "console_user"
-    conn.password = "console_pw"
-    conn.sonic_username = "admin"
-    conn.sonic_password = ["pw"]
-    conn._read_initial_console = mock.MagicMock(return_value="")
-    conn.select_delay_factor = mock.MagicMock(return_value=1)
-    # write_and_poll() (real, inherited) selects the console-server port; its
-    # read_until_pattern() is stubbed. After port selection the DUT serial shows
-    # an autoboot banner, then stays silent.
-    conn.read_until_pattern = mock.MagicMock(return_value="Selection:")
-    conn.read_channel = mock.MagicMock(side_effect=(
-        ["Press Control-C now to enter Aboot shell\n"] + [""] * 40))
-    conn.write_channel = mock.MagicMock()
-    conn._recover_to_login_prompt = mock.MagicMock()
-    conn.session_preparation_finalise = mock.MagicMock()
-
-    with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
-        SSHConsoleConn.session_preparation(conn)
-
-    # Only the console-server menu selection may be written -- never a DUT-side CR.
-    assert _written(conn) == ["menu ports" + RETURN, "7" + RETURN], (
-        f"only the console-server port selection may be written, got {_written(conn)!r}")
-    assert RETURN not in _written(conn), "no bare DUT-side wake-up CR may be sent"
-    assert CTRL_C not in _written(conn), "no Ctrl-C may be sent"
-    # The bootloader-safe recovery and the CR-writing finalise must be skipped.
-    conn._recover_to_login_prompt.assert_not_called()
-    conn.session_preparation_finalise.assert_not_called()
 
 
 @pytest.mark.parametrize("banner", [
@@ -311,32 +283,9 @@ def test_is_at_sonic_prompt_detects_shell_when_not_bootloader():
         f"non-bootloader probe must only nudge with a bare CR, got {written!r}")
 
 
-def test_cleanup_deferred_session_makes_no_writes():
-    """Deferred-session teardown (reboot.py collect_mgmt_config_by_console ->
-    disconnect() -> cleanup()) must NOT probe the prompt: _is_at_sonic_prompt()
-    would send RETURNs into a one-shot bootloader autoboot window (the banner has
-    already been consumed, so it no longer matches). cleanup() must close the
-    transport without any write_channel()/send_command() call."""
-    conn = _make_console([])
-    conn._bootloader_deferred = True
-    conn.send_command = mock.MagicMock()
-    conn._is_at_sonic_prompt = mock.MagicMock()
-    rc = conn.remote_conn = mock.MagicMock()
-
-    SSHConsoleConn.cleanup(conn)
-
-    conn._is_at_sonic_prompt.assert_not_called()
-    conn.send_command.assert_not_called()
-    assert _written(conn) == [], (
-        f"a deferred-session cleanup must write nothing, got {_written(conn)!r}")
-    rc.close.assert_called_once()
-
-
 def test_cleanup_at_sonic_prompt_still_sends_exit():
-    """Sanity: a non-deferred session still probes and logs out at a SONiC prompt,
-    so the deferred short-circuit does not disable normal cleanup."""
+    """cleanup() probes the prompt and logs out at a SONiC prompt."""
     conn = _make_console([])
-    conn._bootloader_deferred = False
     conn.send_command = mock.MagicMock()
     conn._is_at_sonic_prompt = mock.MagicMock(return_value=True)
     rc = conn.remote_conn = mock.MagicMock()
@@ -359,12 +308,14 @@ def test_session_preparation_initial_probe_writes_no_key_in_bootloader(banner):
     Netmiko's inherited _test_channel_read() writes RETURN on an empty read; on a
     quiet bootloader "hit any key to stop autoboot" window that CR aborts autoboot
     and traps the DUT. This exercises the REAL initial probe (_read_initial_console)
-    AND the real _recover_to_login_prompt classification -- nothing that writes is
+    AND the real _check_boot_stage classification -- nothing that writes is
     stubbed away -- and asserts session_preparation sends NO DUT-side key while a
-    bootloader banner is present, and defers login.
+    bootloader banner is present, and fails the login.
     """
     # The autoboot window prints its banner continuously, so every read returns it.
     conn = _make_console([banner] * 60)
+    conn.host = "dut"
+    conn.disconnect = mock.MagicMock()
     conn.console_type = "ssh"            # not a "*config" menu type
     conn.menu_port = None
     conn.username = "console_user:7001"
@@ -376,9 +327,9 @@ def test_session_preparation_initial_probe_writes_no_key_in_bootloader(banner):
     conn.find_prompt = mock.MagicMock()
 
     with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
-        SSHConsoleConn.session_preparation(conn)
+        with pytest.raises(DutLoginFailed):
+            SSHConsoleConn.session_preparation(conn)
 
-    assert conn._bootloader_deferred is True, "must defer login in a bootloader state"
     assert _written(conn) == [], (
         f"session_preparation's initial probe must write nothing while a bootloader "
         f"banner is present, but wrote {_written(conn)!r} -- any keypress (including "
@@ -387,47 +338,6 @@ def test_session_preparation_initial_probe_writes_no_key_in_bootloader(banner):
     conn.session_preparation_finalise.assert_not_called()
     conn.set_base_prompt.assert_not_called()
     conn.find_prompt.assert_not_called()
-
-
-def test_session_preparation_menu_port_defers_when_banner_lags_first_read():
-    """Regression guard for residual A: on a menu_port console the autoboot
-    banner may not be in the buffer on the FIRST read after port selection (a
-    single read can land in a countdown gap). login_stage_2 must observe the DUT
-    serial passively over a few reads before risking a wake-up CR, so a lagging
-    bootloader banner still defers login and NO DUT-side key is sent. With the
-    old single-read code the first empty read would have triggered a CR."""
-    conn = SSHConsoleConn.__new__(SSHConsoleConn)
-    conn.RETURN = RETURN
-    conn.host = "dut"
-    conn.logger = mock.MagicMock()
-    conn.console_type = "ssh"            # not a "*config" menu type
-    conn.menu_port = 7
-    conn.username = "console_user"
-    conn.password = "console_pw"
-    conn.sonic_username = "admin"
-    conn.sonic_password = ["pw"]
-    conn._read_initial_console = mock.MagicMock(return_value="")
-    conn.select_delay_factor = mock.MagicMock(return_value=1)
-    conn.read_until_pattern = mock.MagicMock(return_value="Selection:")
-    # First two reads after port selection are empty (countdown gap); the banner
-    # only appears on the third read -- the single-read path would CR before it.
-    conn.read_channel = mock.MagicMock(side_effect=(
-        ["", "", "Hit any key to stop autoboot:  3\n"] + [""] * 40))
-    conn.write_channel = mock.MagicMock()
-    conn._recover_to_login_prompt = mock.MagicMock()
-    conn.session_preparation_finalise = mock.MagicMock()
-
-    with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
-        SSHConsoleConn.session_preparation(conn)
-
-    # Only the console-server menu selection may be written -- never a DUT-side CR.
-    assert _written(conn) == ["menu ports" + RETURN, "7" + RETURN], (
-        f"only the console-server port selection may be written, got {_written(conn)!r}")
-    assert RETURN not in _written(conn), "no bare DUT-side wake-up CR may be sent"
-    assert CTRL_C not in _written(conn), "no Ctrl-C may be sent"
-    assert getattr(conn, "_bootloader_deferred", False) is True, "must defer login"
-    conn._recover_to_login_prompt.assert_not_called()
-    conn.session_preparation_finalise.assert_not_called()
 
 
 def test_try_session_preparation_writes_no_priming_cr():
@@ -448,42 +358,6 @@ def test_try_session_preparation_writes_no_priming_cr():
 
     conn.write_channel.assert_not_called()
     conn.session_preparation.assert_called_once()
-
-
-def test_session_preparation_direct_path_defers_on_bootloader():
-    """Fix B: on a direct (non-menu) console the sonic-password login loop now
-    calls login_stage_2(defer_on_bootloader=True). If login_stage_2 detects a
-    bootloader banner mid-wait (a live autoboot that the earlier
-    _recover_to_login_prompt classification missed) it sets _bootloader_deferred;
-    session_preparation must then return WITHOUT calling
-    session_preparation_finalise() (whose set_base_prompt writes CRs that would
-    abort autoboot)."""
-    conn = SSHConsoleConn.__new__(SSHConsoleConn)
-    conn.RETURN = RETURN
-    conn.logger = mock.MagicMock()
-    conn.console_type = "ssh"          # not a "*config" menu type
-    conn.menu_port = None              # direct path, no menu port
-    conn.username = "console_user:2001"
-    conn.sonic_username = "admin"
-    conn.sonic_password = ["pw1"]
-    conn._read_initial_console = mock.MagicMock(return_value="")
-    conn._recover_to_login_prompt = mock.MagicMock(return_value=False)
-    conn.session_preparation_finalise = mock.MagicMock()
-    conn.write_channel = mock.MagicMock()
-
-    def _defer(**kwargs):
-        assert kwargs.get("defer_on_bootloader") is True, \
-            "direct-path login must pass defer_on_bootloader=True"
-        conn._bootloader_deferred = True
-        return ""
-    conn.login_stage_2 = mock.MagicMock(side_effect=_defer)
-
-    with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
-        SSHConsoleConn.session_preparation(conn)
-
-    conn.login_stage_2.assert_called_once()
-    conn.session_preparation_finalise.assert_not_called()
-    assert getattr(conn, "_bootloader_deferred", False) is True
 
 
 def test_read_initial_console_bounded_on_silent_console():
@@ -510,18 +384,20 @@ def test_read_initial_console_bounded_on_silent_console():
     assert slept.call_count <= 6
 
 
-def test_session_preparation_defers_when_bootloader_only_in_initial_read():
+def test_session_preparation_fails_when_bootloader_only_in_initial_read():
     """Regression guard for the initial-read classification gap (external review
     Finding 1). A one-shot bootloader banner can appear ONLY in the first console
     read (session_init_msg) and then the line goes silent. Without classifying that
-    first read, _recover_to_login_prompt() re-reads a now-silent line, takes its
+    first read, _check_boot_stage() watches a now-silent line and recovery takes its
     ``not output.strip()`` branch and nudges with a bare CR -- which aborts autoboot
-    on U-Boot/ONIE. session_preparation() must classify the initial read and defer
+    on U-Boot/ONIE. session_preparation() must classify the initial read and fail
     with ZERO writes. Distinct from
     test_session_preparation_initial_probe_writes_no_key_in_bootloader, which feeds
-    the banner on EVERY read (so _recover_to_login_prompt still sees it)."""
+    the banner on EVERY read (so the watch still sees it)."""
     # Banner is returned exactly once (the first read), then read_channel() -> "" forever.
     conn = _make_console(["Hit any key to stop autoboot:  3\n"])
+    conn.host = "dut"
+    conn.disconnect = mock.MagicMock()
     conn.console_type = "ssh"
     conn.menu_port = None
     conn.username = "console_user:7001"
@@ -533,89 +409,14 @@ def test_session_preparation_defers_when_bootloader_only_in_initial_read():
     conn.find_prompt = mock.MagicMock()
 
     with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
-        SSHConsoleConn.session_preparation(conn)
+        with pytest.raises(DutLoginFailed):
+            SSHConsoleConn.session_preparation(conn)
 
-    assert conn._bootloader_deferred is True, \
-        "must defer login when the bootloader banner is only in the first read"
     assert _written(conn) == [], (
         f"must write nothing when the initial read shows a bootloader banner, but "
         f"wrote {_written(conn)!r} -- even a bare CR can abort a 'hit any key' window")
     conn.login_stage_2.assert_not_called()
     conn.session_preparation_finalise.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# Cancel-event tests: once the reboot has started, the console worker must stop
-# writing to the DUT serial line. reboot.py runs collect_console_log() via
-# pool.apply_async().get(timeout=10); that timeout does NOT cancel the underlying
-# ThreadPool task, so a worker still preparing its session could send a late CR
-# into the bootloader autoboot window and trap the DUT -- the exact race this
-# guards. reboot.py sets a threading.Event right before rebooting; SSHConsoleConn
-# refuses every write_channel() once it is set.
-# ---------------------------------------------------------------------------
-
-
-def _make_gate_console(cancel_event):
-    """A bare SSHConsoleConn wired only for write_channel() gate testing."""
-    conn = SSHConsoleConn.__new__(SSHConsoleConn)
-    conn.RETURN = RETURN
-    conn.logger = mock.MagicMock()
-    conn.select_delay_factor = mock.MagicMock(return_value=1)
-    conn.clear_buffer = mock.MagicMock()
-    conn._cancel_event = cancel_event
-    return conn
-
-
-def test_write_channel_delegates_when_not_cancelled():
-    """With no cancel event / an unset one, write_channel() passes bytes through."""
-    for cancel_event in (None, threading.Event()):
-        conn = _make_gate_console(cancel_event)
-        with mock.patch("netmiko.base_connection.BaseConnection.write_channel") as sup:
-            SSHConsoleConn.write_channel(conn, conn.RETURN)
-        sup.assert_called_once_with(conn.RETURN)
-
-
-def test_write_channel_aborts_once_reboot_started():
-    """Once the cancel event is set, write_channel() raises and sends NO byte."""
-    cancel_event = threading.Event()
-    cancel_event.set()
-    conn = _make_gate_console(cancel_event)
-    with mock.patch("netmiko.base_connection.BaseConnection.write_channel") as sup:
-        with pytest.raises(ConsoleRebootStartedError):
-            SSHConsoleConn.write_channel(conn, conn.RETURN)
-        sup.assert_not_called()
-
-
-def test_worker_stops_nudging_silent_console_when_reboot_starts():
-    """End-to-end: a silent-console recovery begins BEFORE the reboot sends its first
-    bare-CR nudge, but the reboot then starts -- the worker must not send any further
-    CR. Simulates reboot.py setting the event immediately after the first CR reaches
-    the DUT serial line; a second nudge would risk aborting a 'hit any key' autoboot
-    window on U-Boot/ONIE."""
-    cancel_event = threading.Event()
-    conn = _make_gate_console(cancel_event)
-    conn.read_channel = mock.MagicMock(return_value="")  # fully silent console
-
-    writes = []
-
-    def record_and_start_reboot(out):
-        # The real bytes that reach the DUT serial line. The reboot begins right
-        # after the first CR lands, so subsequent write_channel() calls must abort.
-        writes.append(out)
-        cancel_event.set()
-
-    with mock.patch("netmiko.base_connection.BaseConnection.write_channel",
-                    side_effect=record_and_start_reboot):
-        with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
-            with pytest.raises(ConsoleRebootStartedError):
-                SSHConsoleConn._recover_to_login_prompt(conn, max_attempts=4, delay_factor=1)
-
-    # The abort reaches the caller; exactly ONE CR ever reached the DUT and it was
-    # a bare RETURN (never Ctrl-C).
-    assert writes == [RETURN], (
-        f"exactly one bare-CR nudge may reach the DUT before the reboot starts, "
-        f"got {writes!r} -- a second write would risk aborting bootloader autoboot")
-    assert CTRL_C not in writes
 
 
 # ---------------------------------------------------------------------------
@@ -633,6 +434,7 @@ def _connect_with_reads(chunks, fail=True):
 
     def fake_connect(self, **kwargs):
         self._read_buffer = ""    # as netmiko's constructor does, before any read
+        self.remote_conn = None
         while reads:
             self.read_channel()
         if fail:
@@ -658,7 +460,15 @@ def test_connect_reports_busy_notice_after_banner(line):
 
 def _recovering_console(reads):
     """A bare SSHConsoleConn, still connecting, whose transport returns ``reads`` in turn."""
-    conn = _make_gate_console(None)
+    conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.RETURN = RETURN
+    conn.logger = mock.MagicMock()
+    conn.select_delay_factor = mock.MagicMock(return_value=1)
+    conn.clear_buffer = mock.MagicMock()
+    conn.write_channel = mock.MagicMock()
+    conn.wait_for_boot = False
+    conn._connected = True
+    conn.remote_conn = None
     conn._read_buffer = ""
     conn.line_watch = LineWatch()
     chunks = collections.deque(reads)
@@ -676,7 +486,7 @@ def test_recovery_reports_busy_notice():
     with mock.patch.object(BaseConnection, "read_channel", side_effect=read), \
             mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
         with pytest.raises(PortInUseException, match=r"line \[5\] is busy"):
-            SSHConsoleConn._recover_to_login_prompt(conn)
+            SSHConsoleConn._recover_to_login_prompt(conn, "")
 
 
 @pytest.mark.parametrize("error", [OSError("Socket is closed"), EOFError(), ReadException("no channel")])
@@ -684,7 +494,7 @@ def test_recovery_tolerates_a_dropped_channel(error):
     conn, read = _recovering_console(["", error])
     with mock.patch.object(BaseConnection, "read_channel", side_effect=read), \
             mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
-        assert SSHConsoleConn._recover_to_login_prompt(conn) is False
+        assert SSHConsoleConn._recover_to_login_prompt(conn, "") is None
 
 
 def test_connect_failure_without_busy_notice_is_not_busy():
@@ -701,6 +511,8 @@ def test_line_watch_is_disarmed_once_connected():
 
 def test_line_watch_is_fed_only_new_text():
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn._connected = True
+    conn.remote_conn = None
     conn.line_watch = mock.MagicMock()
     conn._read_buffer = "kept by read_until_pattern "
     with mock.patch.object(BaseConnection, "read_channel", return_value="kept by read_until_pattern and new"):
@@ -831,3 +643,122 @@ def test_disconnect_before_login_keeps_paramikos_error():
         transport.close()
         listener.close()
         thread.join(5)
+
+
+# ---------------------------------------------------------------------------
+# A session the console server closed: once everything it sent has been read,
+# a read raises instead of handing out "" for ever.
+# ---------------------------------------------------------------------------
+
+class _Channel(object):
+    """paramiko's channel, as SSHConsoleConn.read_channel() sees it."""
+
+    def __init__(self, closed):
+        self.closed = closed
+
+
+def test_read_raises_once_a_closed_session_is_read_out():
+    conn, read = _recovering_console(["bye\r\n"])
+    conn.line_watch = None
+    conn.remote_conn = _Channel(closed=True)
+    with mock.patch.object(BaseConnection, "read_channel", side_effect=read):
+        assert conn.read_channel() == "bye\r\n"      # what the server sent before closing comes first
+        with pytest.raises(ReadException, match="Channel stream closed by remote device"):
+            conn.read_channel()
+
+
+def test_read_of_an_open_session_returns_nothing_without_raising():
+    conn, read = _recovering_console([])
+    conn.remote_conn = _Channel(closed=False)
+    with mock.patch.object(BaseConnection, "read_channel", side_effect=read):
+        assert conn.read_channel() == ""
+
+
+# ---------------------------------------------------------------------------
+# attach_only: the attach waits, writing nothing, until it is known that the
+# console server gave us the line.
+# ---------------------------------------------------------------------------
+
+LINE_CONNECTED = "Successful connection to line [14]\r\nPress ^A ^X to disconnect\r\n"
+
+
+def _attaching_console(reads, ssh_version="SSH-2.0-OpenSSH_8.4p1 Debian-5", closed=False):
+    """A bare SSHConsoleConn attaching through a console server with SSH version ssh_version,
+    whose transport returns ``reads`` in turn."""
+    conn, read = _recovering_console(reads)
+    conn.remote_conn = _Channel(closed)
+    conn.remote_conn_pre = mock.MagicMock()
+    conn.remote_conn_pre.get_transport.return_value.remote_version = ssh_version
+    return conn, read
+
+
+@contextlib.contextmanager
+def _clock(read):
+    """read_channel() patched with ``read``, and a clock that only moves when the code sleeps."""
+    now = [0.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+    with mock.patch.object(BaseConnection, "read_channel", side_effect=read), \
+            mock.patch("tests.common.connections.ssh_console_conn.time.sleep", side_effect=sleep), \
+            mock.patch("tests.common.connections.ssh_console_conn.time.time", side_effect=lambda: now[0]):
+        yield now
+
+
+def test_attach_returns_once_the_console_server_gives_the_line():
+    conn, read = _attaching_console(["", LINE_CONNECTED, "sonic login: "])
+    with _clock(read) as now:
+        SSHConsoleConn._wait_for_line(conn, BANNER)
+    assert now[0] == pytest.approx(2 * ATTACH_READ_INTERVAL_S)
+    # Everything read is there for the caller's first read; nothing after the line was given is read.
+    assert conn._read_buffer == BANNER + LINE_CONNECTED
+
+
+def test_attach_raises_on_a_busy_notice_after_the_banner():
+    conn, read = _attaching_console(["", "", "Cannot connect: line [14] is busy\r\n"])
+    with _clock(read):
+        with pytest.raises(PortInUseException, match=r"line \[14\] is busy"):
+            SSHConsoleConn._wait_for_line(conn, BANNER)
+
+
+def test_attach_reads_the_busy_notice_of_a_session_already_closed():
+    # The notice and the close arrived before the read: the watch still sees the notice first.
+    conn, read = _attaching_console(["Cannot connect: line [14] is busy\r\n"], closed=True)
+    with _clock(read):
+        with pytest.raises(PortInUseException):
+            SSHConsoleConn._wait_for_line(conn, BANNER)
+
+
+def test_attach_raises_when_the_session_closes_without_a_known_notice():
+    conn, read = _attaching_console(["Goodbye\r\n"], closed=True)
+    with _clock(read) as now:
+        with pytest.raises(ReadException):
+            SSHConsoleConn._wait_for_line(conn, BANNER)
+    assert now[0] < ATTACH_WAIT_S
+
+
+def test_attach_to_a_cisco_console_server_returns_at_once():
+    conn, read = _attaching_console([LINE_CONNECTED], ssh_version="SSH-2.0-Cisco-1.25")
+    with _clock(read) as now:
+        SSHConsoleConn._wait_for_line(conn, "")
+    assert now[0] == 0
+    assert conn._read_buffer == ""
+
+
+def test_attach_without_a_line_notice_returns_after_the_wait():
+    conn, read = _attaching_console([])
+    with _clock(read) as now:
+        SSHConsoleConn._wait_for_line(conn, BANNER)
+    assert now[0] == pytest.approx(ATTACH_WAIT_S, abs=ATTACH_READ_INTERVAL_S)
+    assert conn._read_buffer == BANNER
+
+
+def test_attach_session_preparation_waits_for_the_line_and_writes_nothing():
+    conn = _make_console([BANNER])
+    conn.attach_only = True
+    conn.menu_port = None
+    conn._wait_for_line = mock.MagicMock()
+    with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
+        SSHConsoleConn.session_preparation(conn)
+    conn._wait_for_line.assert_called_once_with(BANNER)
+    assert _written(conn) == []

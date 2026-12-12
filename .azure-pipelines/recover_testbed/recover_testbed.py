@@ -34,7 +34,9 @@ If console fails, do power cycle
 
 def recover_via_console(sonichost, conn_graph_facts, localhost, mgmt_ip, image_url, hwsku):
     try:
-        dut_console = duthost_console(sonichost, conn_graph_facts)
+        # Attach only: the power cycle below restarts the DUT, and the code after it drives the
+        # bootloader and installer itself, so a login here would be lost anyway.
+        dut_console = duthost_console(sonichost, conn_graph_facts, attach_only=True)
 
         do_power_cycle(sonichost, conn_graph_facts, localhost)
 
