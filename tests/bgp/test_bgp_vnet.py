@@ -577,6 +577,14 @@ def test_dynamic_peer_vnet(duthosts, rand_one_dut_hostname, cfg_facts):
         bgp_summary = json.loads(bgp_summary_string)
         validate_dynamic_peer_established(bgp_summary, 'vnet_dynamic_peer_add')
         modify_dynamic_peer_cfg(duthost, 'vnet_dynamic_peer_del')
+        assert wait_until(
+            BGP_VNET_PEER_WAIT_TIMEOUT,
+            BGP_VNET_PEER_WAIT_INTERVAL,
+            0,
+            _check_vnet2_dynamic_peer_established,
+            duthost,
+            g_vars["vnet2"]["dynamic"]["ARISTA03T1"],
+        ), "Timed out waiting for the retained Vnet2 dynamic peer to reach Established"
         bgp_summary_string = duthost.shell("vtysh -c 'show bgp vrf Vnet2 summary json'")['stdout']
         bgp_summary = json.loads(bgp_summary_string)
         validate_dynamic_peer_established(bgp_summary, 'vnet_dynamic_peer_del')
