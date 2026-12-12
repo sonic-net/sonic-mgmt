@@ -25,6 +25,18 @@ def _sonic_intf_name(name):
     return name.replace('Port-Channel', 'PortChannel')
 
 
+def _ospf_vtysh_failed(result):
+    """Recognize command failure without rejecting benign prose in FRR output."""
+    if result.get('rc', 0) != 0:
+        return True
+    output = '{}\n{}'.format(result.get('stdout', ''), result.get('stderr', ''))
+    return bool(re.search(
+        r'^\s*%\s+(?:Unknown command|Invalid input|Command incomplete|Ambiguous command)\b',
+        output,
+        flags=re.IGNORECASE | re.MULTILINE,
+    ))
+
+
 def _apply_intf_map(value, intf_map):
     """Translate logical interface tokens to this converged prime's names."""
     if not intf_map or value is None:
@@ -523,6 +535,112 @@ class CsonicHost(NeighborDevice):
             raise Exception("Unable to set interface [{}] lacp rate to [{}]: {}".format(
                 interface_name, mode, result['stderr']))
         return result
+
+    def _ospf_process(self):
+        if not self.bgp_vrf:
+            return 'router ospf'
+        return 'router ospf vrf {}'.format(self.bgp_vrf)
+
+    def _ospf_interface_options(self, interface):
+        if isinstance(interface, dict):
+            name = self._interface_name(_sonic_intf_name(interface['name']))
+            return name, interface.get('network', name), bool(interface.get('mtu_ignore'))
+        name = self._interface_name(_sonic_intf_name(interface))
+        return name, name, False
+
+    def _run_ospf_vtysh(self, commands):
+        command = 'vtysh {}'.format(
+            ' '.join('-c {}'.format(shlex.quote(item)) for item in commands)
+        )
+        result = self._docker_exec(command, module_ignore_errors=True)
+        if _ospf_vtysh_failed(result):
+            result = dict(result)
+            result['failed'] = True
+        return result
+
+    def add_static_route(self, prefix, nexthop, vrf=None):
+        """Add an FRR static route used by routing protocol tests."""
+        effective_vrf = vrf or self.bgp_vrf
+        route = 'ip route {} {}'.format(prefix, nexthop)
+        if effective_vrf:
+            route = '{} vrf {}'.format(route, effective_vrf)
+        return self._run_ospf_vtysh([
+            'configure terminal',
+            route,
+            'do write',
+            'end',
+        ])
+
+    def remove_static_route(self, prefix, nexthop, vrf=None):
+        """Remove the static route added by :meth:`add_static_route`."""
+        effective_vrf = vrf or self.bgp_vrf
+        route = 'no ip route {} {}'.format(prefix, nexthop)
+        if effective_vrf:
+            route = '{} vrf {}'.format(route, effective_vrf)
+        return self._run_ospf_vtysh([
+            'configure terminal',
+            route,
+            'do write',
+            'end',
+        ])
+
+    def configure_ospf(self, interfaces, router_id, area='0.0.0.0', bfd=False):
+        """Configure FRR OSPF using the same intent accepted by EosHost.
+
+        All supported neighbor backends redistribute their preexisting BGP
+        RIB, originate its default route, and redistribute fixture-owned
+        static routes.
+        """
+        daemons = ['ospfd']
+        if bfd:
+            daemons.append('bfdd')
+        starts = '; '.join(
+            'pgrep -x {0} >/dev/null || /usr/lib/frr/{0} -d'.format(daemon)
+            for daemon in daemons
+        )
+        result = self._docker_exec(starts, module_ignore_errors=True)
+        if result.get('rc', 0) != 0:
+            return result
+
+        interface_options = [self._ospf_interface_options(interface) for interface in interfaces]
+        commands = [
+            'configure terminal',
+            self._ospf_process(),
+            'ospf router-id {}'.format(router_id),
+        ]
+        commands.extend(
+            'network {} area {}'.format(network, area)
+            for _, network, _ in interface_options
+        )
+        commands.extend([
+            'redistribute bgp',
+            'default-information originate',
+            'redistribute static',
+            'exit',
+        ])
+        for name, _, mtu_ignore in interface_options:
+            commands.append('interface {}'.format(name))
+            if mtu_ignore:
+                commands.append('ip ospf mtu-ignore')
+            if bfd and not name.startswith('Loopback'):
+                commands.append('ip ospf bfd')
+            commands.append('exit')
+        commands.extend(['do write', 'end'])
+        return self._run_ospf_vtysh(commands)
+
+    def remove_ospf(self, interfaces=None, area='0.0.0.0', bfd=False):
+        """Remove fixture-owned OSPF state without explicit BFD peers."""
+        commands = ['configure terminal']
+        for interface in reversed(interfaces or []):
+            name, _, mtu_ignore = self._ospf_interface_options(interface)
+            commands.append('interface {}'.format(name))
+            if bfd and not name.startswith('Loopback'):
+                commands.append('no ip ospf bfd')
+            if mtu_ignore:
+                commands.append('no ip ospf mtu-ignore')
+            commands.append('exit')
+        commands.extend(['no {}'.format(self._ospf_process()), 'do write', 'end'])
+        return self._run_ospf_vtysh(commands)
 
     def config(self, lines=None, parents=None, **kwargs):
         """
