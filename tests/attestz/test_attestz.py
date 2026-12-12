@@ -3,19 +3,19 @@ OpenConfig EnrollZ + AttestZ remote attestation test for SONiC switches.
 
 Validates the full TPM 2.0 trust lifecycle against a SONiC DUT equipped with
 /dev/tpmrm0 (hardware TPM 2.0 or KVM swtpm tpm-crb):
-  1. Deploys (or verifies) sonic-attestz-agent on the DUT bound to /dev/tpmrm0
-     and /sys/kernel/security/tpm0/binary_bios_measurements (when present).
+  1. Deploys sonic-attestz-agent on the DUT bound to /dev/tpmrm0 and
+     /sys/kernel/security/tpm0/binary_bios_measurements (when present).
   2. Runs OpenConfig EnrollZ (enrollz-cli) to verify Vendor IAK/IDevID and
      rotate the switch TLS identity from Vendor CA to Switch Owner CA (oIDevID).
   3. Runs OpenConfig AttestZ (attest-cli) over Owner-only mTLS to verify a
      freshly signed TPM 2.0 TPMS_ATTEST quote against expected PCR values
      (and replays the TCG Crypto Agile event log when available).
   4. Negative check: verifies that a tampered expected PCR digest is strictly
-     rejected (fail-closed).
+     rejected with a PCR policy mismatch error (fail-closed).
 
 Usage:
-  pytest attestz/test_attestz.py <regular sonic-mgmt args> \
-      --attestz_image sonic-attestz:latest
+  ./run_tests.sh -n <testbed> -d <dut> -c attestz/test_attestz.py -t any \
+      -e "--disable_loganalyzer"
 """
 
 import json
@@ -41,9 +41,14 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ATTESTZ_IMAGE = os.environ.get("SONIC_ATTESTZ_IMAGE", "sonic-attestz:latest")
 DEFAULT_ATTESTZ_PORT = int(os.environ.get("SONIC_ATTESTZ_PORT", "4321"))
-DEFAULT_ATTESTZ_HASH_ALGO = os.environ.get("SONIC_ATTESTZ_HASH_ALGO", "SHA256")
+DEFAULT_ATTESTZ_HASH_ALGO = os.environ.get("SONIC_ATTESTZ_HASH_ALGO", "SHA256").upper()
+SUPPORTED_HASH_ALGOS = {
+    "SHA256": ("sha256", 64),
+    "SHA384": ("sha384", 96),
+}
 REMOTE_AGENT_DIR = "/tmp/sonic-attestz-test"
 REMOTE_AGENT_BIN = f"{REMOTE_AGENT_DIR}/sonic-attestz-agent"
+REMOTE_AGENT_PID = f"{REMOTE_AGENT_DIR}/agent.pid"
 EVENTLOG_PATH = "/sys/kernel/security/tpm0/binary_bios_measurements"
 AGENT_START_TIMEOUT = 15
 AGENT_POLL_INTERVAL = 1
@@ -99,10 +104,11 @@ def _is_agent_listening(host, port):
         return False
 
 
-def _read_dut_pcrs_sha256(duthost, indices=(0, 1, 2, 3, 4, 5, 6, 7)):
-    """Read live SHA-256 PCRs from the DUT using tpm2_pcrread when installed."""
+def _read_dut_pcrs(duthost, hash_algo, indices=(0, 1, 2, 3, 4, 5, 6, 7)):
+    """Read live PCRs for the selected hash bank from the DUT using tpm2_pcrread."""
+    tpm_bank, digest_hex_len = SUPPORTED_HASH_ALGOS[hash_algo]
     idx_list = ",".join(str(i) for i in indices)
-    res = duthost.shell(f"sudo tpm2_pcrread sha256:{idx_list}", module_ignore_errors=True)
+    res = duthost.shell(f"sudo tpm2_pcrread {shlex.quote(tpm_bank)}:{idx_list}", module_ignore_errors=True)
     if res["rc"] != 0:
         return None
     pcrs = {}
@@ -117,7 +123,7 @@ def _read_dut_pcrs_sha256(duthost, indices=(0, 1, 2, 3, 4, 5, 6, 7)):
         v = v.strip().lower()
         if v.startswith("0x"):
             v = v[2:]
-        if len(v) == 64:
+        if len(v) == digest_hex_len:
             pcrs[k] = v
     return pcrs if pcrs else None
 
@@ -126,6 +132,13 @@ def _read_dut_pcrs_sha256(duthost, indices=(0, 1, 2, 3, 4, 5, 6, 7)):
 def attestz_env(duthosts, rand_one_dut_hostname):
     duthost = duthosts[rand_one_dut_hostname]
     image = DEFAULT_ATTESTZ_IMAGE
+    hash_algo = DEFAULT_ATTESTZ_HASH_ALGO
+
+    if hash_algo not in SUPPORTED_HASH_ALGOS:
+        pytest.skip(
+            f"Unsupported SONIC_ATTESTZ_HASH_ALGO={hash_algo!r}; "
+            f"supported values: {', '.join(sorted(SUPPORTED_HASH_ALGOS))}"
+        )
 
     if not _docker_available(image):
         pytest.skip(f"Docker image {image!r} not available on test runner host")
@@ -134,6 +147,13 @@ def attestz_env(duthosts, rand_one_dut_hostname):
     if tpm_check["rc"] != 0 or "ok" not in tpm_check["stdout"]:
         pytest.skip("DUT does not expose /dev/tpmrm0 (enable UEFI + swtpm tpm-crb or hardware TPM 2.0)")
 
+    mgmt_ip = duthost.mgmt_ip
+    if _is_agent_listening(mgmt_ip, DEFAULT_ATTESTZ_PORT):
+        pytest.skip(
+            f"Port {DEFAULT_ATTESTZ_PORT} is already in use on {mgmt_ip}; "
+            "preserving existing listener (set SONIC_ATTESTZ_PORT to an unused port)"
+        )
+
     eventlog_check = duthost.shell(f"sudo test -r {EVENTLOG_PATH} && echo ok", module_ignore_errors=True)
     has_eventlog = eventlog_check["rc"] == 0 and "ok" in eventlog_check["stdout"]
 
@@ -141,6 +161,7 @@ def attestz_env(duthosts, rand_one_dut_hostname):
     agent_bin_local = os.path.join(workdir, "sonic-attestz-agent")
     enrollz_bin_local = os.path.join(workdir, "enrollz-cli")
     attest_bin_local = os.path.join(workdir, "attest-cli")
+    agent_pid = None
 
     try:
         pki = _generate_pki(workdir)
@@ -156,21 +177,20 @@ def attestz_env(duthosts, rand_one_dut_hostname):
         finally:
             _run_local(["docker", "rm", "-f", cid], check=False)
 
-        os.chmod(enrollz_bin_local, 0o755)
-        os.chmod(attest_bin_local, 0o755)
+        os.chmod(enrollz_bin_local, 0o700)
+        os.chmod(attest_bin_local, 0o700)
 
         # Stage binary and test PKI onto the DUT.
-        duthost.shell(f"mkdir -p {REMOTE_AGENT_DIR}")
-        duthost.copy(src=agent_bin_local, dest=REMOTE_AGENT_BIN, mode="0755")
+        duthost.shell(f"mkdir -p {shlex.quote(REMOTE_AGENT_DIR)}")
+        duthost.copy(src=agent_bin_local, dest=REMOTE_AGENT_BIN, mode="0700")
         duthost.copy(src=pki["owner_crt"], dest=f"{REMOTE_AGENT_DIR}/owner_ca.crt", mode="0644")
         duthost.copy(src=pki["vendor_crt"], dest=f"{REMOTE_AGENT_DIR}/vendor_ca.crt", mode="0644")
         duthost.copy(src=pki["vendor_key"], dest=f"{REMOTE_AGENT_DIR}/vendor_ca.key", mode="0600")
 
-        mgmt_ip = duthost.mgmt_ip
         card_serial = duthost.hostname
 
         agent_cmd = [
-            "sudo", "nohup", REMOTE_AGENT_BIN,
+            REMOTE_AGENT_BIN,
             f"--listen=0.0.0.0:{DEFAULT_ATTESTZ_PORT}",
             "--tpm_path=/dev/tpmrm0",
             f"--owner_ca_cert={REMOTE_AGENT_DIR}/owner_ca.crt",
@@ -179,16 +199,21 @@ def attestz_env(duthosts, rand_one_dut_hostname):
             f"--card_serial={card_serial}",
             f"--san_ips=127.0.0.1,{mgmt_ip}",
             f"--san_dns=localhost,{card_serial}",
-            f"--iak_hash_algo={DEFAULT_ATTESTZ_HASH_ALGO}",
+            f"--iak_hash_algo={hash_algo}",
             "--alsologtostderr",
         ]
         if has_eventlog:
             agent_cmd.append(f"--eventlog_path={EVENTLOG_PATH}")
 
-        duthost.shell("sudo pkill -f '[s]onic-attestz-agent' || true", module_ignore_errors=True)
-        duthost.shell(
-            f"{' '.join(shlex.quote(c) for c in agent_cmd)} >{REMOTE_AGENT_DIR}/agent.log 2>&1 < /dev/null &"
+        quoted_cmd = " ".join(shlex.quote(c) for c in agent_cmd)
+        launch_script = (
+            f"nohup {quoted_cmd} >{shlex.quote(REMOTE_AGENT_DIR)}/agent.log 2>&1 < /dev/null & "
+            f"echo $! > {shlex.quote(REMOTE_AGENT_PID)} && cat {shlex.quote(REMOTE_AGENT_PID)}"
         )
+        launch_res = duthost.shell(f"sudo sh -c {shlex.quote(launch_script)}")
+        pid_text = launch_res["stdout"].strip()
+        pytest_assert(pid_text.isdigit(), f"Failed to capture sonic-attestz-agent PID: {pid_text!r}")
+        agent_pid = pid_text
 
         pytest_assert(
             wait_until(
@@ -199,11 +224,22 @@ def attestz_env(duthosts, rand_one_dut_hostname):
                 mgmt_ip,
                 DEFAULT_ATTESTZ_PORT,
             ),
-            f"sonic-attestz-agent did not start listening on {mgmt_ip}:{DEFAULT_ATTESTZ_PORT} "
-            f"within {AGENT_START_TIMEOUT}s",
+            f"sonic-attestz-agent (PID {agent_pid}) did not start listening on "
+            f"{mgmt_ip}:{DEFAULT_ATTESTZ_PORT} within {AGENT_START_TIMEOUT}s",
         )
 
-        pcrs = _read_dut_pcrs_sha256(duthost)
+        # Enroll once at module setup so both positive and negative tests can run independently.
+        _run_local([
+            enrollz_bin_local,
+            f"--client_ip={mgmt_ip}",
+            f"--port={DEFAULT_ATTESTZ_PORT}",
+            f"--owner_ca_cert={workdir}/owner_ca.crt",
+            f"--owner_ca_key={workdir}/owner_ca.key",
+            f"--vendor_ca_trust_bundle={workdir}/vendor_ca.crt",
+            "--alsologtostderr",
+        ])
+
+        pcrs = _read_dut_pcrs(duthost, hash_algo)
         yield {
             "duthost": duthost,
             "workdir": workdir,
@@ -212,36 +248,35 @@ def attestz_env(duthosts, rand_one_dut_hostname):
             "pki": pki,
             "mgmt_ip": mgmt_ip,
             "port": DEFAULT_ATTESTZ_PORT,
+            "hash_algo": hash_algo,
             "has_eventlog": has_eventlog,
-            "pcrs_sha256": pcrs,
+            "pcrs": pcrs,
         }
     finally:
-        duthost.shell("sudo pkill -f '[s]onic-attestz-agent' || true", module_ignore_errors=True)
+        if agent_pid is not None:
+            duthost.shell(
+                f"sudo kill {shlex.quote(agent_pid)} 2>/dev/null || true",
+                module_ignore_errors=True,
+            )
+            duthost.shell(
+                f"if sudo kill -0 {shlex.quote(agent_pid)} 2>/dev/null; then "
+                f"sudo kill -9 {shlex.quote(agent_pid)} 2>/dev/null || true; fi",
+                module_ignore_errors=True,
+            )
         duthost.shell(f"sudo rm -rf {shlex.quote(REMOTE_AGENT_DIR)}", module_ignore_errors=True)
         shutil.rmtree(workdir, ignore_errors=True)
 
 
 def test_sonic_enrollz_and_attestz_positive(attestz_env):
-    """Verify EnrollZ TLS rotation and AttestZ TPM 2.0 quote (+ eventlog replay if present)."""
+    """Verify AttestZ TPM 2.0 quote (+ eventlog replay if present) after EnrollZ rotation."""
     workdir = attestz_env["workdir"]
     mgmt_ip = attestz_env["mgmt_ip"]
     port = attestz_env["port"]
-    pcrs = attestz_env["pcrs_sha256"]
+    hash_algo = attestz_env["hash_algo"]
+    pcrs = attestz_env["pcrs"]
 
-    # Step 1: EnrollZ — verify Vendor IAK/IDevID and rotate to Switch Owner oIAK/oIDevID.
-    _run_local([
-        attestz_env["enrollz_bin"],
-        f"--client_ip={mgmt_ip}",
-        f"--port={port}",
-        f"--owner_ca_cert={workdir}/owner_ca.crt",
-        f"--owner_ca_key={workdir}/owner_ca.key",
-        f"--vendor_ca_trust_bundle={workdir}/vendor_ca.crt",
-        "--alsologtostderr",
-    ])
-
-    # Step 2: AttestZ — verify TPM 2.0 quote over Owner-only mTLS.
     if not pcrs:
-        pytest.skip("tpm2_pcrread not available on DUT to seed golden PCR digests")
+        pytest.skip(f"tpm2_pcrread not available on DUT to seed golden {hash_algo} PCR digests")
 
     expected_pcrs = json.dumps(pcrs)
     attest_cmd = [
@@ -249,7 +284,7 @@ def test_sonic_enrollz_and_attestz_positive(attestz_env):
         f"--addr={mgmt_ip}:{port}",
         f"--owner_ca_cert={workdir}/owner_ca.crt",
         f"--owner_ca_key={workdir}/owner_ca.key",
-        f"--hash_algo={DEFAULT_ATTESTZ_HASH_ALGO}",
+        f"--hash_algo={hash_algo}",
         "--control_card_role=CONTROL_CARD_ROLE_ACTIVE",
         f"--expected_pcrs={expected_pcrs}",
         "--alsologtostderr",
@@ -265,23 +300,30 @@ def test_sonic_enrollz_and_attestz_positive(attestz_env):
 
 
 def test_sonic_attestz_tampered_pcr_rejected(attestz_env):
-    """Verify AttestZ fails closed when expected PCR[0] does not match TPM quote."""
+    """Verify AttestZ fails closed with a PCR policy mismatch when expected PCR[0] is tampered."""
     workdir = attestz_env["workdir"]
     mgmt_ip = attestz_env["mgmt_ip"]
     port = attestz_env["port"]
+    hash_algo = attestz_env["hash_algo"]
+    _, digest_hex_len = SUPPORTED_HASH_ALGOS[hash_algo]
 
-    bogus_pcrs = json.dumps({"0": "deadbeef" * 8})
+    bogus_pcrs = json.dumps({"0": "deadbeef" * (digest_hex_len // 8)})
     res = _run_local(
         [
             attestz_env["attest_bin"],
             f"--addr={mgmt_ip}:{port}",
             f"--owner_ca_cert={workdir}/owner_ca.crt",
             f"--owner_ca_key={workdir}/owner_ca.key",
-            f"--hash_algo={DEFAULT_ATTESTZ_HASH_ALGO}",
+            f"--hash_algo={hash_algo}",
             "--control_card_role=CONTROL_CARD_ROLE_ACTIVE",
             f"--expected_pcrs={bogus_pcrs}",
             "--alsologtostderr",
         ],
         check=False,
     )
+    output = res.stdout + res.stderr
     pytest_assert(res.returncode != 0, "AttestZ must reject mismatched PCR[0] digest")
+    pytest_assert(
+        "policy failure: PCR 0 expected" in output,
+        f"Expected PCR[0] policy mismatch error, got:\n{output}",
+    )
