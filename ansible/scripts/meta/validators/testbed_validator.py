@@ -119,9 +119,9 @@ class TestbedValidator(GlobalValidator):
             if not isinstance(testbed, dict):
                 continue
 
-            # Get topology name from testbed configuration
+            # Generic builds its layout during deployment instead of loading a topology file.
             topo = testbed.get('topo')
-            if not topo:
+            if not topo or topo == "generic":
                 continue
 
             checked += 1
