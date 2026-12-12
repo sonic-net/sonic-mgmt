@@ -11,7 +11,9 @@ def bmc_pmon_api(conn, name, args=None):
         args = []
     conn.request('POST', '/platform/chassis/bmc/{}'.format(name), json.dumps({'args': args}))
     resp = conn.getresponse()
-    res = json.loads(resp.read())['res']
+    body = json.loads(resp.read())
+    res = body['res']
+    conn.platform_api_last_error = body.get('err')
     logger.info('Executing chassis API: "{}", arguments: "{}", result: "{}"'.format(name, args, res))
     return res
 

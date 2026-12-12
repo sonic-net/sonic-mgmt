@@ -41,13 +41,9 @@ class TestFanDrawerApi(PlatformApiTestBase):
     @pytest.fixture(scope="function", autouse=True)
     def setup(self, duthost, platform_api_conn):  # noqa: F811
         if self.num_fan_drawers is None:
-            try:
-                self.num_fan_drawers = int(chassis.get_num_fan_drawers(platform_api_conn))
-            except Exception:
-                pytest.fail("num_fan_drawers is not an integer")
-            else:
-                if self.num_fan_drawers == 0:
-                    pytest.skip("No fan drawers found on device")
+            self.num_fan_drawers = self.get_api_int(chassis.get_num_fan_drawers, platform_api_conn)
+            if self.num_fan_drawers == 0:
+                pytest.skip("No fan drawers found on device")
 
     #
     # Helper functions

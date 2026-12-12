@@ -12,7 +12,9 @@ def fan_api(conn, index, name, args=None):
         args = []
     conn.request('POST', '/platform/chassis/fan/{}/{}'.format(index, name), json.dumps({'args': args}))
     resp = conn.getresponse()
-    res = json.loads(resp.read())['res']
+    body = json.loads(resp.read())
+    res = body['res']
+    conn.platform_api_last_error = body.get('err')
     logger.info('Executing fan API: "{}", index: {}, arguments: "{}", result: "{}"'.format(name, index, args, res))
     return res
 

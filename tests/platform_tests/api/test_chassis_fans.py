@@ -55,13 +55,9 @@ class TestChassisFans(PlatformApiTestBase):
     def setup(self, platform_api_conn, enum_rand_one_per_hwsku_hostname, duthosts):  # noqa: F811
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
         if self.num_fans is None:
-            try:
-                self.num_fans = int(chassis.get_num_fans(platform_api_conn))
-            except Exception:
-                pytest.fail("num_fans is not an integer")
-            else:
-                if self.num_fans == 0:
-                    pytest.skip("No fans found on device")
+            self.num_fans = self.get_api_int(chassis.get_num_fans, platform_api_conn)
+            if self.num_fans == 0:
+                pytest.skip("No fans found on device")
         stop_thermal_control_daemon(duthost)
         yield
         start_thermal_control_daemon(duthost)

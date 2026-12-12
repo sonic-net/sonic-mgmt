@@ -14,7 +14,9 @@ def psu_api(conn, psu_id, name, args=None):
         args = []
     conn.request('POST', '/platform/chassis/psu/{}/{}'.format(psu_id, name), json.dumps({'args': args}))
     resp = conn.getresponse()
-    res = json.loads(resp.read())['res']
+    body = json.loads(resp.read())
+    res = body['res']
+    conn.platform_api_last_error = body.get('err')
     logger.info('Executing PSU API: "{}", arguments: "{}", result: "{}"'.format(name, args, res))
     return res
 

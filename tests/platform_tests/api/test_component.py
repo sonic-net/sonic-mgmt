@@ -43,13 +43,9 @@ class TestComponentApi(PlatformApiTestBase):
     @pytest.fixture(scope="function", autouse=True)
     def setup(self, platform_api_conn):   # noqa: F811
         if self.num_components is None:
-            try:
-                self.num_components = int(chassis.get_num_components(platform_api_conn))
-            except Exception:
-                pytest.fail("num_components is not an integer")
-            else:
-                if self.num_components == 0:
-                    pytest.skip("No components found on device")
+            self.num_components = self.get_api_int(chassis.get_num_components, platform_api_conn)
+            if self.num_components == 0:
+                pytest.skip("No components found on device")
 
     #
     # Helper functions

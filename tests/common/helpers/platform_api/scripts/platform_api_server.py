@@ -18,6 +18,8 @@ SYSLOG_IDENTIFIER = os.path.basename(__file__)
 
 platform = sonic_platform.platform.Platform()
 
+MAX_ERROR_MSG_LEN = 512
+
 
 class HTTPServerV6(HTTPServer):
     address_family = socket.AF_INET6
@@ -38,6 +40,17 @@ def obj_serialize(obj):
     return data
 
 
+def exception_message(e):
+    ''' Message of an exception for the "err" reply, cut to MAX_ERROR_MSG_LEN characters.
+        Falls back to repr(e) when str(e) itself raises, e.g. for a non-ASCII message on Python 2.
+    '''
+    try:
+        msg = str(e)
+    except Exception:
+        msg = repr(e)
+    return msg[:MAX_ERROR_MSG_LEN]
+
+
 class PlatformAPITestService(BaseHTTPRequestHandler):
     ''' Handles HTTP POST requests and translated them into platform API call.
     The expected URL path format is the following:
@@ -50,6 +63,8 @@ class PlatformAPITestService(BaseHTTPRequestHandler):
        e.g. to arm watchdog: {"args": [30]}, where 30 is a timeout passed to arm() API
     The response is a JSON object with "res" key that holds the result object returned by
     the API, e.g. arm() API of the watchdog may return a JSON {"res": 32} as response.
+    If resolving the path or the API raises, "res" is null and the "err" key holds
+    {"type": <exception class>, "msg": <message>}; otherwise "err" is null.
     This class makes several assumptions to make this as generic as possible.
     First, arguments to API and result are JSON serializable/deserializable.
     Second, to access the object by the path like in 1st example, it is assumed that
@@ -74,21 +89,7 @@ class PlatformAPITestService(BaseHTTPRequestHandler):
         if path.pop() != 'platform':
             raise Exception("invalid path " + self.path)
 
-        obj = platform
-        while len(path) != 1:
-            _dir = path.pop()
-
-            signature = inspect.signature(getattr(obj, 'get_' + _dir))
-            args = list(signature.parameters.keys())
-
-            if 'index' in args:
-                _idx = int(path.pop())
-                obj = getattr(obj, 'get_' + _dir)(_idx)
-            else:
-                obj = getattr(obj, 'get_' + _dir)()
-
-        api = path.pop()
-        args = request['args']
+        api = path[0]
         kwargs = request.get('kwargs', {})
 
         # Enum arguments cannot travel as JSON, so they are sent by name
@@ -97,18 +98,34 @@ class PlatformAPITestService(BaseHTTPRequestHandler):
             kwargs['severity'] = LeakSeverity(kwargs['severity'])
 
         res = None
+        err = None
 
         try:
-            res = getattr(obj, api)(*args, **kwargs)
-        except NotImplementedError:
+            obj = platform
+            while len(path) != 1:
+                _dir = path.pop()
+
+                signature = inspect.signature(getattr(obj, 'get_' + _dir))
+                args = list(signature.parameters.keys())
+
+                if 'index' in args:
+                    _idx = int(path.pop())
+                    obj = getattr(obj, 'get_' + _dir)(_idx)
+                else:
+                    obj = getattr(obj, 'get_' + _dir)()
+
+            res = getattr(obj, api)(*request['args'], **kwargs)
+        except NotImplementedError as e:
             syslog.syslog(syslog.LOG_WARNING, "API '{}' not implemented".format(api))
+            err = {'type': 'NotImplementedError', 'msg': exception_message(e)}
         except Exception as e:
             syslog.syslog(syslog.LOG_ERR, "Error executing API '{}': {}".format(api, repr(e)))
+            err = {'type': type(e).__name__, 'msg': exception_message(e)}
 
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.end_headers()
-        self.wfile.write(json.dumps({'res': res}, default=obj_serialize).encode('utf-8'))
+        self.wfile.write(json.dumps({'res': res, 'err': err}, default=obj_serialize).encode('utf-8'))
 
 
 if __name__ == '__main__':

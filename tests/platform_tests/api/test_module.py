@@ -100,13 +100,9 @@ class TestModuleApi(PlatformApiTestBase):
     @pytest.fixture(scope="function", autouse=True)
     def setup(self, platform_api_conn):  # noqa: F811
         if self.num_modules is None:
-            try:
-                self.num_modules = int(chassis.get_num_modules(platform_api_conn))
-            except Exception:
-                pytest.fail("num_modules is not an integer")
-            else:
-                if self.num_modules == 0:
-                    pytest.skip("No modules found on device")
+            self.num_modules = self.get_api_int(chassis.get_num_modules, platform_api_conn)
+            if self.num_modules == 0:
+                pytest.skip("No modules found on device")
 
     #
     # Functions to test methods inherited from DeviceBase class
@@ -322,10 +318,7 @@ class TestModuleApi(PlatformApiTestBase):
 
         # TODO: Ensure the number of components and that the returned list is correct for this platform
         for mod_idx in range(self.num_modules):
-            try:
-                num_components = int(module.get_num_components(platform_api_conn, mod_idx))
-            except Exception:
-                pytest.fail("Module {}: num_components is not an integer".format(mod_idx))
+            num_components = self.get_api_int(module.get_num_components, platform_api_conn, mod_idx)
 
             component_list = module.get_all_components(platform_api_conn, mod_idx)
             if not self.expect(component_list is not None, "Module {}: Failed to retrieve components".format(mod_idx)):
@@ -344,10 +337,7 @@ class TestModuleApi(PlatformApiTestBase):
 
         # TODO: Ensure the number of fans and that the returned list is correct for this platform
         for mod_idx in range(self.num_modules):
-            try:
-                num_fans = int(module.get_num_fans(platform_api_conn, mod_idx))
-            except Exception:
-                pytest.fail("Module {}: num_fans is not an integer".format(mod_idx))
+            num_fans = self.get_api_int(module.get_num_fans, platform_api_conn, mod_idx)
 
             fan_list = module.get_all_fans(platform_api_conn, mod_idx)
             if not self.expect(fan_list is not None, "Module {}: Failed to retrieve fans".format(mod_idx)):
@@ -366,10 +356,7 @@ class TestModuleApi(PlatformApiTestBase):
 
         # TODO: Ensure the number of PSUs and that the returned list is correct for this platform
         for mod_idx in range(self.num_modules):
-            try:
-                num_psus = int(module.get_num_psus(platform_api_conn, mod_idx))
-            except Exception:
-                pytest.fail("Module {}: num_psus is not an integer".format(mod_idx))
+            num_psus = self.get_api_int(module.get_num_psus, platform_api_conn, mod_idx)
 
             psu_list = module.get_all_psus(platform_api_conn, mod_idx)
             if not self.expect(psu_list is not None, "Module {}: Failed to retrieve PSUs".format(mod_idx)):
@@ -388,10 +375,7 @@ class TestModuleApi(PlatformApiTestBase):
 
         # TODO: Ensure the number of thermals and that the returned list is correct for this platform
         for mod_idx in range(self.num_modules):
-            try:
-                num_thermals = int(module.get_num_thermals(platform_api_conn, mod_idx))
-            except Exception:
-                pytest.fail("Module {}: num_thermals is not an integer".format(mod_idx))
+            num_thermals = self.get_api_int(module.get_num_thermals, platform_api_conn, mod_idx)
 
             thermal_list = module.get_all_thermals(platform_api_conn, mod_idx)
             if not self.expect(thermal_list is not None, "Module {}: Failed to retrieve thermals".format(mod_idx)):
@@ -410,10 +394,7 @@ class TestModuleApi(PlatformApiTestBase):
 
         # TODO: Ensure the number of SFPs and that the returned list is correct for this platform
         for mod_idx in range(self.num_modules):
-            try:
-                num_sfps = int(module.get_num_sfps(platform_api_conn, mod_idx))
-            except Exception:
-                pytest.fail("Module {}: num_sfps is not an integer".format(mod_idx))
+            num_sfps = self.get_api_int(module.get_num_sfps, platform_api_conn, mod_idx)
 
             sfp_list = module.get_all_sfps(platform_api_conn, mod_idx)
             if not self.expect(sfp_list is not None, "Module {}: Failed to retrieve SFPs".format(mod_idx)):
