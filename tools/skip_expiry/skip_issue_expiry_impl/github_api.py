@@ -176,6 +176,13 @@ class GitHubApiClient:
     def get_issue(self, issue: IssueRef) -> Dict[str, object]:
         return self._request("GET", issue.api_path).json()
 
+    def create_installation_token(self, installation_id: int, repository: str) -> Dict[str, object]:
+        return self._request(
+            "POST",
+            f"/app/installations/{installation_id}/access_tokens",
+            json_body={"repositories": [repository]},
+        ).json()
+
     def get_issue_timeline(self, issue: IssueRef) -> List[Dict[str, object]]:
         timeline_path = f"{issue.api_path}/timeline"
         return self._paginate(

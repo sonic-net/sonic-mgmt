@@ -240,6 +240,7 @@ class VMTopology(object):
         self.fp_mtu = fp_mtu
         self.max_fp_num = max_fp_num
         self.topo = topo
+        self.pid = None
         self.dut_interfaces = dut_interfaces
         self._host_interfaces = None
         self._disabled_host_interfaces = None
@@ -595,8 +596,10 @@ class VMTopology(object):
     def add_mgmt_port_to_docker(self, mgmt_bridge, mgmt_ip, mgmt_gw,
                                 mgmt_ipv6_addr=None, mgmt_gw_v6=None, extra_mgmt_ip_addr=None,
                                 api_server_pid=None):
-        if api_server_pid:
+        if api_server_pid is not None:
             self.pid = api_server_pid
+        if not self.pid:
+            raise RuntimeError("Cannot configure Docker management interface without a container PID")
         if VMTopology.intf_not_exists(MGMT_PORT_NAME, pid=self.pid):
             if api_server_pid is None:
                 self.add_br_if_to_docker(
@@ -716,8 +719,12 @@ class VMTopology(object):
             self.pid = api_server_pid
 
         if VMTopology.intf_exists(int_if, pid=self.pid):
-            VMTopology.cmd("nsenter -t %s -n ip addr flush dev %s" %
-                           (self.pid, int_if))
+            if mgmt_ipv6_addr:
+                # An interface that is given an IPv6 address has to keep its link-local address
+                VMTopology.flush_intf_addrs(int_if, pid=self.pid)
+            else:
+                VMTopology.cmd("nsenter -t %s -n ip addr flush dev %s" %
+                               (self.pid, int_if))
             VMTopology.cmd("nsenter -t %s -n ip addr replace %s dev %s" %
                            (self.pid, mgmt_ip_addr, int_if))
             if extra_mgmt_ip_addr is not None:
@@ -732,8 +739,7 @@ class VMTopology(object):
                 VMTopology.cmd(
                     "nsenter -t %s -n ip route add default via %s dev %s" % (self.pid, mgmt_gw, int_if))
             if mgmt_ipv6_addr:
-                VMTopology.cmd(
-                    "nsenter -t %s -n ip -6 addr flush dev %s" % (self.pid, int_if))
+                VMTopology.flush_intf_addrs(int_if, pid=self.pid, ipv6_only=True)
                 VMTopology.cmd("nsenter -t %s -n ip -6 addr replace %s dev %s" %
                                (self.pid, mgmt_ipv6_addr, int_if))
             if mgmt_ipv6_addr and mgmt_gw_v6:
@@ -745,8 +751,12 @@ class VMTopology(object):
     def add_ip_to_netns_if(self, int_if, ip_addr, ipv6_addr=None, default_gw=None, default_gw_v6=None):
         """Add ip address to netns interface."""
         if VMTopology.intf_exists(int_if, netns=self.netns):
-            VMTopology.cmd("ip netns exec %s ip addr flush dev %s" %
-                           (self.netns, int_if))
+            if ipv6_addr:
+                # An interface that is given an IPv6 address has to keep its link-local address
+                VMTopology.flush_intf_addrs(int_if, netns=self.netns)
+            else:
+                VMTopology.cmd("ip netns exec %s ip addr flush dev %s" %
+                               (self.netns, int_if))
             VMTopology.cmd("ip netns exec %s ip addr add %s dev %s" %
                            (self.netns, ip_addr, int_if))
             if default_gw:
@@ -755,8 +765,7 @@ class VMTopology(object):
                 VMTopology.cmd("ip netns exec %s ip route add default via %s dev %s" % (
                     self.netns, default_gw, int_if))
             if ipv6_addr:
-                VMTopology.cmd(
-                    "ip netns exec %s ip -6 addr flush dev %s" % (self.netns, int_if))
+                VMTopology.flush_intf_addrs(int_if, netns=self.netns, ipv6_only=True)
                 VMTopology.cmd("ip netns exec %s ip -6 addr replace %s dev %s" %
                                (self.netns, ipv6_addr, int_if))
                 if default_gw_v6:
@@ -838,6 +847,13 @@ class VMTopology(object):
         if VMTopology.intf_exists(t_int_if):
             VMTopology.cmd("ip link del dev %s" % t_int_if)
 
+        if VMTopology.intf_exists(ext_if) \
+                and VMTopology.intf_not_exists(t_int_if, pid=self.pid) \
+                and VMTopology.intf_not_exists(int_if, pid=self.pid):
+            # ext_if is peered into a stale/previous namespace rather than the
+            # target container; remove it so a fresh veth pair is created.
+            VMTopology.cmd("ip link del dev %s" % ext_if, ignore_errors=True)
+
         if VMTopology.intf_not_exists(ext_if):
             VMTopology.cmd("ip link add %s type veth peer name %s" %
                            (ext_if, t_int_if))
@@ -903,6 +919,12 @@ class VMTopology(object):
 
         if VMTopology.intf_exists(t_int_if):
             VMTopology.cmd("ip link del dev %s" % t_int_if)
+
+        if VMTopology.intf_exists(ext_if) \
+                and VMTopology.intf_not_exists(t_int_if, netns=self.netns) \
+                and VMTopology.intf_not_exists(int_if, netns=self.netns):
+            # ext_if is peered into a stale/previous namespace rather than self.netns.
+            VMTopology.cmd("ip link del dev %s" % ext_if, ignore_errors=True)
 
         if VMTopology.intf_not_exists(ext_if):
             VMTopology.cmd("ip link add %s type veth peer name %s" %
@@ -1678,6 +1700,15 @@ class VMTopology(object):
                     is_active_active = intf in self.host_interfaces_active_active
                     self.remove_dualtor_cable(
                         host_ifindex, is_active_active=is_active_active)
+                    if not self._is_cable:
+                        dual_if_template = ACTIVE_ACTIVE_INTERFACES_TEMPLATE \
+                            if is_active_active else MUXY_INTERFACES_TEMPLATE
+                        dual_if = adaptive_name(
+                            dual_if_template, self.vm_set_name, host_ifindex)
+                        ptf_if = PTF_FP_IFACE_TEMPLATE % host_ifindex
+                        tmp_name = ptf_if + VMTopology._generate_fingerprint(
+                            dual_if, MAX_INTF_LEN - len(ptf_if))
+                        self.remove_veth_if_from_docker(dual_if, ptf_if, tmp_name)
                 else:
                     host_ifindex = intf[2] if len(intf) == 3 else i
                     fp_port = self.duts_fp_ports[self.duts_name[intf[0]]][str(
@@ -1854,6 +1885,36 @@ class VMTopology(object):
             return VMTopology.cmd('ip netns exec %s ip link set %s %s' % (netns, iface_name, state))
         else:
             return VMTopology.cmd('ip link set %s %s' % (iface_name, state))
+
+    @staticmethod
+    def flush_intf_addrs(intf, pid=None, netns=None, ipv6_only=False):
+        """Flush the configured IP addresses of an interface and keep its IPv6 link-local address.
+
+        "ip addr flush dev <intf>" also removes the IPv6 link-local address, and the kernel does not generate it again
+        while the interface stays up. Without a link-local address the kernel can not send the neighbor solicitations
+        of its reachability probes on this interface, so IPv6 connections through a gateway fail from time to time
+        with "No route to host". The IPv6 addresses are flushed by scope to leave the link-local address in place.
+
+        Only used for interfaces that are given an IPv6 address. An interface without an IPv6 address is still flushed
+        completely by its caller, so it does not start to send router solicitations.
+
+        Args:
+            intf (str): Name of the interface.
+            pid (str, optional): Pid of docker. Defaults to None.
+            netns (str, optional): netns name. Defaults to None.
+            ipv6_only (bool, optional): Flush only the IPv6 addresses. Defaults to False.
+        """
+        if pid:
+            ip_cmd = 'nsenter -t %s -n ip' % pid
+        elif netns:
+            ip_cmd = 'ip netns exec %s ip' % netns
+        else:
+            raise ValueError("A Docker PID or network namespace is required to flush interface addresses")
+
+        if not ipv6_only:
+            VMTopology.cmd('%s -4 addr flush dev %s' % (ip_cmd, intf))
+        for scope in ('global', 'site'):
+            VMTopology.cmd('%s -6 addr flush dev %s scope %s' % (ip_cmd, intf, scope))
 
     @staticmethod
     def iface_disable_txoff(iface_name, pid=None):

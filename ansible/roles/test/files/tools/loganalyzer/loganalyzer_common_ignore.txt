@@ -207,7 +207,7 @@ r, ".* ERR CCmisApi:.*system_service.*Broken pipe.*"
 
 r, ".* ERR CCmisApi:.*system_service_Map_base::at.*"
 
-r, ".*ERR kernel: \[.*\] AMD-Vi: Event logged \[IO_PAGE_FAULT device=00:13.1 domain=0x0009 address=0x0 flags=0x0000\].*"
+r, ".*ERR kernel: \[.*\] AMD-Vi: Event logged \[IO_PAGE_FAULT device=(0000:)?00:13\.1 domain=0x[0-9a-fA-F]+ address=0x0 flags=0x0000\].*"
 
 r, ".*WARNING kernel: .*linux_knet_cb.*linux_bcm_knet.*linux_user_bde.*linux_kernel_bde.*xt_TCPMSS.*8021q.*garp.*mrp.*dummy.*"
 r, ".* ERR .*CounterCheck: Invalid port oid.*"
@@ -463,13 +463,6 @@ r, ".* ERR dhcp_relay\#supervisor-proc-exit-listener: Exception:.*len.*trace: Tr
 
 # https://github.com/sonic-net/sonic-buildimage/issues/22855
 r, ".* ERR chronyd\[\d+\]: Could not add source.*"
-
-# https://github.com/sonic-net/sonic-buildimage/issues/23426
-r, ".*ERR pmon.*Failed to confirm VDM freeze status for port.*"
-r, ".*ERR pmon.*Failed to freeze VDM stats in contextmanager for port.*"
-r, ".*ERR pmon.*Failed to freeze VDM stats for port.*"
-r, ".*ERR pmon.*Failed to confirm VDM unfreeze status for port.*"
-r, ".*ERR pmon.*Failed to unfreeze VDM stats in contextmanager for port.*"
 
 # Ignore PIE port error log on set pfc mode
 r, ".* ERR syncd#syncd: :- sendApiResponse: api SAI_COMMON_API_SET failed in syncd mode: SAI_STATUS_NOT_SUPPORTED.*"

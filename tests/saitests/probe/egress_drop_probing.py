@@ -102,8 +102,9 @@ class EgressDropProbing(ProbingBase):
     def get_expected_threshold(self):
         """Get expected Egress Drop threshold from test parameters."""
         value = getattr(self, 'pkts_num_trig_egr_drp', None)
+        hwsku = str(getattr(self, 'hwsku', ''))
         if value is not None:
-            if 'Arista-7060X6' in str(getattr(self, 'hwsku', '')):
+            if 'Arista-7060X6' in hwsku or 'M2-W6940' in hwsku:
                 pkts_num_egr_mem = getattr(self, 'pkts_num_egr_mem', None)
                 if pkts_num_egr_mem is not None:
                     value += pkts_num_egr_mem

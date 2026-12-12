@@ -15,6 +15,7 @@ Note: Uses mocking to avoid PTF dependencies during import.
 """
 
 import pytest
+import importlib.util
 import sys
 import os
 from unittest.mock import Mock, patch, MagicMock
@@ -703,6 +704,7 @@ class TestProbingBaseRunTest:
 
         # Verify BufferOccupancyController was created
         assert mock_boc.called, "BufferOccupancyController should be initialized"
+        mock_boc.return_value.drain_all_buffers.assert_called_once_with()
         assert pb.stream_mgr is not None, "stream_mgr should be set"
 
         print("[OK] runTest() workflow executed successfully")
@@ -733,7 +735,9 @@ class TestProbingBaseRunTest:
 
         def tracked_buffer_ctrl_init(*args, **kwargs):
             call_order.append('BufferOccupancyController')
-            return Mock()
+            controller = Mock()
+            controller.drain_all_buffers.side_effect = lambda: call_order.append('drain_all_buffers')
+            return controller
 
         def tracked_probe():
             call_order.append('probe')
@@ -761,7 +765,8 @@ class TestProbingBaseRunTest:
             'setup_traffic',                 # Line 30
             'BufferOccupancyController',     # Line 31
             'probe',                         # Line 33
-            'assert_probing_result'          # Line 33 (implied)
+            'assert_probing_result',         # Line 33 (implied)
+            'drain_all_buffers'
         ]
 
         print(f"  Expected sequence: {expected_sequence}")
@@ -771,6 +776,90 @@ class TestProbingBaseRunTest:
             f"Call sequence mismatch!\nExpected: {expected_sequence}\nActual: {call_order}"
 
         print("[OK] runTest() call sequence verified (matches lines 28-33)")
+
+    @pytest.mark.parametrize("stage,error_type", [
+        ("probe", RuntimeError),
+        ("assert_probing_result", AssertionError)
+    ])
+    def test_runTest_restores_buffers_on_failure(self, stage, error_type):
+        pb = ConcreteProbingBase()
+        setattr(pb, stage, Mock(side_effect=error_type("probe failed")))
+
+        with patch('probing_base.BufferOccupancyController') as mock_boc:
+            with pytest.raises(error_type, match="probe failed"):
+                pb.runTest()
+
+        mock_boc.return_value.drain_all_buffers.assert_called_once_with()
+
+    def test_runTest_propagates_cleanup_failure(self):
+        pb = ConcreteProbingBase()
+
+        with patch('probing_base.BufferOccupancyController') as mock_boc:
+            mock_boc.return_value.drain_all_buffers.side_effect = RuntimeError("TX restore failed")
+            with pytest.raises(RuntimeError, match="TX restore failed"):
+                pb.runTest()
+
+    @pytest.mark.parametrize("first_probe_fails", [False, True])
+    def test_mellanox_consecutive_probes_restore_held_port(self, first_probe_fails, monkeypatch):
+        # Exercise actual hold tracking and cleanup; only the hardware callbacks are simulated.
+        spec = importlib.util.spec_from_file_location(
+            'probe_buffer_controller', os.path.join(probe_dir, 'buffer_occupancy_controller.py')
+        )
+        controller = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(controller)
+        monkeypatch.setattr('probing_base.BufferOccupancyController', controller.BufferOccupancyController)
+
+        thrift_client = Mock()
+        port = 5  # Actual egress member, distinct from the configured port.
+        scheduler = 'custom'
+
+        def setup_traffic():
+            assert scheduler == 'custom'
+
+        def hold(_client, _asic_type, ports):
+            nonlocal scheduler
+            assert ports == [port]
+            assert scheduler == 'custom'
+            scheduler = 'blocked'
+
+        def enable(_client, _asic_type, ports, last_port=False):
+            nonlocal scheduler
+            assert last_port and ports == [port]
+            assert scheduler == 'blocked'
+            scheduler = 'custom'
+
+        def new_probe(fails):
+            pb = ConcreteProbingBase()
+            pb.get_probe_config = lambda: ProbeConfig([4], thrift_client, 'mellanox')
+            pb.setup_traffic = Mock(wraps=setup_traffic)
+            pb.stream_mgr = Mock()
+            pb.sai_thrift_port_tx_disable = hold
+            pb.sai_thrift_port_tx_enable = Mock(side_effect=enable)
+            original_probe = pb.probe
+
+            def probe():
+                pb.buffer_ctrl.hold_buffer([port])
+                if fails:
+                    raise RuntimeError('probe failed')
+                return original_probe()
+
+            pb.probe = probe
+            return pb
+
+        first = new_probe(first_probe_fails)
+        if first_probe_fails:
+            with pytest.raises(RuntimeError, match='probe failed'):
+                first.runTest()
+        else:
+            first.runTest()
+
+        second = new_probe(False)
+        second.runTest()
+
+        for pb in (first, second):
+            pb.setup_traffic.assert_called_once_with()
+            pb.sai_thrift_port_tx_enable.assert_called_once_with(thrift_client, 'mellanox', [port], last_port=True)
+        assert scheduler == 'custom'
 
 
 class TestProbingBaseGetRxPort:

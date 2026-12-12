@@ -76,7 +76,7 @@ def _repo_relative_dir(repo_root: Path, conditional_mark_dir: str) -> str:
 
 
 @contextmanager
-def _export_branch_mark_dir(repo_root: Path, branch: str, conditional_mark_dir: str) -> Iterator[Path]:
+def export_branch_mark_dir(repo_root: Path, branch: str, conditional_mark_dir: str) -> Iterator[Path]:
     """Yield a temporary copy of `conditional_mark_dir` as it is on origin/<branch>.
 
     The files are read from git objects, so the caller's working tree and HEAD are never touched.
@@ -115,7 +115,7 @@ def collect_issues_from_branches(
     repo_root: Path,
     conditional_mark_dir: str,
     branches: Iterable[str],
-    export_branch: Callable[[Path, str, str], ContextManager[Path]] = _export_branch_mark_dir,
+    export_branch: Callable[[Path, str, str], ContextManager[Path]] = export_branch_mark_dir,
 ) -> Set[IssueRef]:
     """Issues referenced by the conditional marks on each of `branches`, read without checking anything out.
 

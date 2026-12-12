@@ -118,6 +118,24 @@ stages:
       name: DetectChanges
       displayName: "Check changed files under the GoBGP shim and speaker manager"
 
+  # The PR test jobs run the scripts that impact_rules.py selects. The unit tests also check that the rules
+  # match pr_test_template.yml, so they run on every PR.
+  - job: impacted_area_unit_tests
+    displayName: "Impacted area unit tests"
+    timeoutInMinutes: 10
+    continueOnError: false
+    pool: sonic-ubuntu-1c
+    steps:
+    - checkout: self
+      clean: true
+
+    - script: |
+        set -euo pipefail
+        sudo apt-get -o DPkg::Lock::Timeout=600 -y install jq
+        sudo uv pip install --system pytest PyYAML natsort
+        python3 -m pytest -q -p no:cacheprovider .azure-pipelines/impacted_area_testing
+      displayName: "Run impacted area unit tests"
+
   - job: static_analysis
     displayName: "Static Analysis"
     timeoutInMinutes: 10

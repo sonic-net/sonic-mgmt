@@ -56,11 +56,11 @@ def test_fips(duthosts, enum_rand_one_per_hwsku_hostname):
     pytest_assert(re.search("symcrypt-openssl.*", symcrypt_packages),
                   "symcrypt-openssl missing: {}".format(symcrypt_packages))
 
-    # check symcrypt engine loaded
-    openssl_engines = duthost.shell("openssl engine -vv | grep -i symcrypt")["stdout"]
-    logger.warning("openssl engines: {}".format(openssl_engines))
-    pytest_assert("(symcrypt) SCOSSL (SymCrypt engine for OpenSSL)" in openssl_engines,
-                  "Symcrypt engine missing: {}".format(openssl_engines))
+    # check symcrypt provider loaded
+    openssl_providers = duthost.shell("openssl list -providers | grep -i -A3 symcryptprovider")["stdout"]
+    logger.warning("openssl providers: {}".format(openssl_providers))
+    pytest_assert("symcryptprovider" in openssl_providers and "status: active" in openssl_providers,
+                  "Symcrypt provider missing: {}".format(openssl_providers))
 
     # check ssh loaded symcrypt
     sshd_pid = duthost.shell("pidof -s /usr/sbin/sshd")["stdout"]

@@ -41,45 +41,44 @@ steps:
       exit 0
     fi
 
-    # A PR build checks out the merge commit created for the PR. Its first parent is the
-    # target branch tip, so diffing against it needs neither a fetch nor a merge-base,
-    # which can fail to resolve in the shallow checkout.
     DIFF_BASE=""
-    if [[ "$(Build.SourceBranch)" =~ ^refs/pull/[0-9]+/merge$ ]] \
-        && [[ "$(git rev-parse HEAD)" == "$(Build.SourceVersion)" ]] \
-        && git rev-parse -q --verify 'HEAD^2' > /dev/null; then
-      DIFF_BASE=$(git rev-parse 'HEAD^1')
-      echo "Diff base: first parent of the PR merge commit, ${DIFF_BASE}"
+    if [[ "$(git rev-parse HEAD)" != "$(Build.SourceVersion)" ]]; then
+      # Another repository, such as sonic-buildimage, runs these tests on a checkout of
+      # sonic-mgmt. Its changes may impact any test, whatever the sonic-mgmt diff is.
+      echo "Build of $(Build.Repository.Name) at $(Build.SourceVersion), not of sonic-mgmt at $(git rev-parse HEAD), running all test scripts."
     else
-      git fetch --all || echo "##vso[task.logissue type=warning]git fetch --all failed."
-      if DIFF_BASE=$(git merge-base "origin/${{ parameters.BUILD_BRANCH }}" HEAD); then
-        echo "Diff base: merge-base with origin/${{ parameters.BUILD_BRANCH }}, ${DIFF_BASE}"
+      # A PR build checks out the merge commit created for the PR. Its first parent is the
+      # target branch tip, so diffing against it needs neither a fetch nor a merge-base,
+      # which can fail to resolve in the shallow checkout.
+      if [[ "$(Build.SourceBranch)" =~ ^refs/pull/[0-9]+/merge$ ]] \
+          && git rev-parse -q --verify 'HEAD^2' > /dev/null; then
+        DIFF_BASE=$(git rev-parse 'HEAD^1')
+        echo "Diff base: first parent of the PR merge commit, ${DIFF_BASE}"
       else
-        DIFF_BASE=""
+        git fetch --all || echo "##vso[task.logissue type=warning]git fetch --all failed."
+        if DIFF_BASE=$(git merge-base "origin/${{ parameters.BUILD_BRANCH }}" HEAD); then
+          echo "Diff base: merge-base with origin/${{ parameters.BUILD_BRANCH }}, ${DIFF_BASE}"
+        else
+          DIFF_BASE=""
+        fi
+      fi
+
+      if [[ -n "$DIFF_BASE" ]]; then
+        echo "Changed files:"
+        if ! git diff --name-status --no-renames "$DIFF_BASE" HEAD; then
+          echo "##vso[task.logissue type=warning]git diff against ${DIFF_BASE} failed."
+          DIFF_BASE=""
+        fi
+      fi
+      if [[ -z "$DIFF_BASE" ]]; then
+        echo "##vso[task.logissue type=warning]Cannot determine the diff base, running all test scripts."
       fi
     fi
 
-    DIFF_FOLDERS=""
-    if [[ -z "$DIFF_BASE" ]]; then
-      echo "##vso[task.logissue type=warning]Cannot determine the diff base, running all test scripts."
-    else
-      # --no-renames also lists the old path of a moved file. So a file moved from tests/
-      # to an excluded path, such as docs/, still adds its old folder to the impacted area.
-      CHANGED_FILES=$(git diff --name-only --no-renames "$DIFF_BASE" HEAD)
-      echo "Changed files:"
-      echo "$CHANGED_FILES"
-
-      # Paths excluded from the PR trigger in azure-pipelines.yml cannot affect test
-      # results, so they must not widen the impacted area. Keep the two lists in sync.
-      EXCLUDED_PATHS='^(\.github|docs|sdn_tests)/|^LICENSE$|\.md$'
-      IMPACT_FILES=$(grep -Ev "$EXCLUDED_PATHS" <<< "$CHANGED_FILES" || true)
-      DIFF_FOLDERS=$(printf '%s' "$IMPACT_FILES" | xargs -r -d '\n' -n1 dirname | sort -u | tr '\n' ' ')
-    fi
-
-    echo "Diff folders: ${DIFF_FOLDERS}"
-    echo -n "##vso[task.setvariable variable=DIFF_FOLDERS]$DIFF_FOLDERS"
+    # get_test_scripts.py selects the scripts impacted by the changes, see impact_rules.py.
+    echo "##vso[task.setvariable variable=DIFF_BASE]$DIFF_BASE"
   continueOnError: false
-  displayName: "Get diff folders"
+  displayName: "Get diff base"
 
 - script: |
     set -x
@@ -96,43 +95,13 @@ steps:
     fi
     sudo uv pip install --system PyYAML natsort
 
-    FINAL_FEATURES=""
-    IFS=' ' read -ra FEATURES_LIST <<< "$(DIFF_FOLDERS)"
-
-    # Define the list of folders include common features
-    COMMON_DIRS=("tests/common" "tests/scripts")
-
-    for FEATURE in "${FEATURES_LIST[@]}"
-    do
-      for COMMON_DIR in "${COMMON_DIRS[@]}"; do
-        if [[ "$FEATURE" == *$COMMON_DIR* ]]; then
-          FINAL_FEATURES=""
-          break 2
-        fi
-      done
-
-      # If changes only limited to specific feature, the scope of PR testing is impacted area.
-      if [[ "$FEATURE" =~ ^tests\/.* ]]; then
-        # Cut the feature path
-        if [[ $FEATURE == */*/* ]]; then
-            FEATURE=$(echo "$FEATURE" | cut -d'/' -f1-2)
-        fi
-
-        FEATURE=${FEATURE#tests/}
-
-        if [[ -z "$FINAL_FEATURES" ]]; then
-          FINAL_FEATURES="$FEATURE"
-        elif [[ ! "$FINAL_FEATURES" == *$FEATURE* ]]; then
-          FINAL_FEATURES="$FINAL_FEATURES,$FEATURE"
-        fi
-
-      # If changes related to other folders excpet tests, we also consider them as common part.
-      # The scope of PR testing is all test scripts.
-      else
-        FINAL_FEATURES=""
-        break
-      fi
-    done
+    # INCLUDE_JOBS tells which jobs will run, so a changed topology that no enabled required job deploys
+    # is checked against the testbed file, and the dedup only drops a script when a required job that
+    # keeps it is enabled. Without a diff base, every script is selected.
+    SELECT_ARGS=(--include-jobs '${{ parameters.INCLUDE_JOBS }}')
+    if [[ -n "${DIFF_BASE:-}" ]]; then
+      SELECT_ARGS+=(--diff-base "$DIFF_BASE")
+    fi
 
     # Generate TEST_SCRIPTS with retry logic for JSON validation
     MAX_RETRIES=3
@@ -140,17 +109,15 @@ steps:
 
     # Drop control-plane tests duplicated between checkers only in PR builds,
     # so the scheduled baseline keeps running every script on every topology.
-    # INCLUDE_JOBS tells the dedup which jobs will run, so a script is only
-    # dropped when the job that keeps it is enabled.
     DEDUP_ARGS=()
     if [[ "$(Build.Reason)" == "PullRequest" ]]; then
-      DEDUP_ARGS=(--dedup-control-plane --include-jobs '${{ parameters.INCLUDE_JOBS }}')
+      DEDUP_ARGS=(--dedup-control-plane)
     fi
 
     while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
       echo "Attempt $((RETRY_COUNT + 1)): Generating test scripts..."
 
-      TEST_SCRIPTS=$(python3 ./.azure-pipelines/impacted_area_testing/get_test_scripts.py --features ${FINAL_FEATURES} --location tests "${DEDUP_ARGS[@]}")
+      TEST_SCRIPTS=$(python3 ./.azure-pipelines/impacted_area_testing/get_test_scripts.py --location tests "${SELECT_ARGS[@]}" "${DEDUP_ARGS[@]}")
 
       if [[ $? -ne 0 ]]; then
         echo "Get test scripts command failed on attempt $((RETRY_COUNT + 1))"
