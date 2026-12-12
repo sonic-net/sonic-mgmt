@@ -95,6 +95,13 @@ class DBType(Enum):
 # the full top-level key (e.g. `FOO|*` drops every `FOO|<suffix>` entry,
 # `FOO|bar` matches only that exact row).
 VOLATILE_TOP_LEVEL_KEYS = {
+    DBType.APPL: {
+        # The selected link-local interface varies across boots; fpmsyncd
+        # filters management interfaces, so the row can also be absent.
+        # Orchagent skips this directly connected prefix, so its presence or
+        # selected interface in APPL_DB does not affect ASIC forwarding.
+        "ROUTE_TABLE:fe80::/64",
+    },
     DBType.STATE: {
         # Summary row with only 'lastupdate'; no per-container content.
         "DOCKER_STATS|LastUpdateTime",
@@ -206,6 +213,15 @@ VOLATILE_VALUES = {
         "rx2power",
         "rx3power",
         "rx4power",
+        # These are below the 'CREDENTIALS|CERT|*' top-level keys. Wall-clock
+        # stamps restamped each time the gnmi container bootstraps its profile.
+        # That happens on gnmi start whenever its metadata file
+        # (/keys/grpc-version.json) is missing; the file is container-local, so
+        # it is lost on container recreation e.g. image upgrade, load_minigraph.
+        "certificate_created_on",
+        "ca_trust_bundle_created_on",
+        "certificate_revocation_list_bundle_created_on",
+        "authentication_policy_created_on",
     }
 }
 
