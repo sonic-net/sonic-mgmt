@@ -114,6 +114,7 @@ class BgpDualAsn:
         self.peer_addrs = []
         self.peer_addrs_v6 = []
         self.ptf_ports = []
+        self.namespace = None
 
     def __gen_vlan_subnets(self, vlan_ipv4_entry, vlan_ipv6_entry):
         # Generate peer ipv4 addresses
@@ -163,11 +164,23 @@ class BgpDualAsn:
 
         self.local_asn = mg_facts["minigraph_bgp_asn"]
 
-        vlan_interfaces = get_vlan_interface_list(duthost)
+        vlan_asic = None
+        if duthost.is_multi_asic:
+            # On multi-ASIC, VLAN and BGP live in the ASIC namespaces and the ASICs may
+            # not be connected to each other, so keep the whole test on one ASIC with a VLAN.
+            for asic in duthost.frontend_asics:
+                if asic.config_facts(source="running")["ansible_facts"].get("VLAN_INTERFACE"):
+                    vlan_asic = asic
+                    self.namespace = asic.namespace
+                    mg_facts = asic.get_extended_minigraph_facts(tbinfo)
+                    break
+            pytest_assert(self.namespace, "No front-end ASIC with a VLAN interface found")
+
+        vlan_interfaces = get_vlan_interface_list(duthost, asic=vlan_asic)
         # pick up the first vlan to test
         vlan_if_name = vlan_interfaces[0]
-        vlan_ipv4_entry = get_vlan_interface_info(duthost, tbinfo, vlan_if_name, "ipv4")
-        vlan_ipv6_entry = get_vlan_interface_info(duthost, tbinfo, vlan_if_name, "ipv6")
+        vlan_ipv4_entry = get_vlan_interface_info(duthost, tbinfo, vlan_if_name, "ipv4", asic=vlan_asic)
+        vlan_ipv6_entry = get_vlan_interface_info(duthost, tbinfo, vlan_if_name, "ipv6", asic=vlan_asic)
 
         self.peer_subnets, self.peer_subnets_v6 = self.__gen_vlan_subnets(vlan_ipv4_entry, vlan_ipv6_entry)
         self.peer_addrs = [
@@ -310,16 +323,26 @@ class BgpDualAsn:
         duthost.command("sonic-clear ndp")
         duthost.command("sonic-clear fdb all")
         duthost.command("ip -6 neigh flush all")
+        if self.namespace:
+            for cmd in ["ip -4 neigh flush all", "ip -6 neigh flush all"]:
+                duthost.command(duthost.get_linux_ip_cmd_for_namespace(cmd, self.namespace))
         # config_reload(duthost, wait=60)
         logger.info(
             "########### teardown finished for bgp dual-asn testing ###########"
         )
 
 
-def bgp_peer_range_config_cleanup(duthost):
+def get_bgp_runningconfig_cmd(namespace=None):
+    cmd = "show runningconfiguration bgp"
+    if namespace:
+        cmd += " -n {}".format(namespace)
+    return cmd
+
+
+def bgp_peer_range_config_cleanup(duthost, namespace=None):
     """Clean up bgp speaker config to avoid ip range conflict"""
     cmds = 'sonic-db-cli CONFIG_DB keys "BGP_PEER_RANGE|*" | xargs -r sonic-db-cli CONFIG_DB del'
-    output = duthost.shell(cmds)
+    output = duthost.shell(duthost.get_cli_cmd_for_namespace(cmds, namespace))
     pytest_assert(not output["rc"], "bgp speaker config cleanup failed.")
 
 
@@ -337,6 +360,7 @@ def bgp_peer_range_add_config(
     ipv6_range_name_2=None,
     ipv6_range_2=None,
     peer_asn_2=None,
+    namespace=None,
 ):
     """Test to add desired v4&v6 bgp peer config"""
     json_patch = []
@@ -390,7 +414,8 @@ def bgp_peer_range_add_config(
                 }
             ]
 
-    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True)
+    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True,
+                                                 asic_namespaces=[namespace] if namespace else None)
     tmpfile = generate_tmpfile(duthost)
     logger.info("tmpfile {}".format(tmpfile))
 
@@ -398,7 +423,7 @@ def bgp_peer_range_add_config(
         output = apply_patch(duthost, json_data=json_patch, dest_file=tmpfile)
         expect_op_success(duthost, output)
 
-        bgp_config = duthost.shell("show runningconfiguration bgp")["stdout"]
+        bgp_config = duthost.shell(get_bgp_runningconfig_cmd(namespace))["stdout"]
         pytest_assert(
             re.search(BGP_SRC_ADDR_RE.format(ip_range_name, lo["addr"]), bgp_config)
             and re.search(
@@ -419,14 +444,15 @@ def bgp_peer_range_add_config(
 
 
 def bgp_peer_range_delete_config(
-    duthost, ip_range_name, ip_range, ipv6_range_name, ipv6_range
+    duthost, ip_range_name, ip_range, ipv6_range_name, ipv6_range, namespace=None
 ):
 
     json_patch = [
         {"op": "remove", "path": "/BGP_PEER_RANGE/{}".format(ip_range_name)},
         {"op": "remove", "path": "/BGP_PEER_RANGE/{}".format(ipv6_range_name)},
     ]
-    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True)
+    json_patch = format_json_patch_for_multiasic(duthost=duthost, json_data=json_patch, is_asic_specific=True,
+                                                 asic_namespaces=[namespace] if namespace else None)
 
     tmpfile = generate_tmpfile(duthost)
     logger.info("tmpfile {}".format(tmpfile))
@@ -435,7 +461,7 @@ def bgp_peer_range_delete_config(
         output = apply_patch(duthost, json_data=json_patch, dest_file=tmpfile)
         expect_op_success(duthost, output)
 
-        bgp_config = duthost.shell("show runningconfiguration bgp")["stdout"]
+        bgp_config = duthost.shell(get_bgp_runningconfig_cmd(namespace))["stdout"]
         pytest_assert(
             not re.search(BGP_IP_RANGE_RE.format(ip_range_name, ip_range), bgp_config)
             and not re.search(
@@ -468,19 +494,24 @@ def start_peer_ipv4_bgp_session(
         pytest.fail(f"exabgp http_api {ptfhost.mgmt_ip} port {port} is not ready")
 
 
-def verify_bgp_session(duthost, bgp_neighbor):
+def verify_bgp_session(duthost, bgp_neighbor, namespace=None):
     """Verify the bgp session to the DUT is established."""
-    bgp_facts = duthost.bgp_facts()["ansible_facts"]
+    if namespace:
+        bgp_facts = duthost.asic_instance_from_namespace(namespace).bgp_facts()["ansible_facts"]
+    else:
+        bgp_facts = duthost.bgp_facts()["ansible_facts"]
     return (
         bgp_neighbor in bgp_facts["bgp_neighbors"]
         and bgp_facts["bgp_neighbors"][bgp_neighbor]["state"] == "established"
     )
 
 
-def get_bgp_connection_count(duthost, bgp_neighbor):
+def get_bgp_connection_count(duthost, bgp_neighbor, namespace=None):
     """Get the established/dropped connection counts for a dynamic BGP neighbor."""
     output = duthost.shell(
-        'vtysh -c "show bgp neighbors {} json"'.format(bgp_neighbor),
+        duthost.get_vtysh_cmd_for_namespace(
+            'vtysh -c "show bgp neighbors {} json"'.format(bgp_neighbor), namespace
+        ),
         module_ignore_errors=True,
     )
     pytest_assert(
@@ -504,8 +535,8 @@ def get_bgp_connection_count(duthost, bgp_neighbor):
     return established, dropped
 
 
-def check_bgp_routes_exist(duthost, prefix):
-    result = duthost.get_route(prefix)
+def check_bgp_routes_exist(duthost, prefix, namespace=None):
+    result = duthost.get_route(prefix, namespace=namespace)
     pytest_assert(result, "Route {} is not found on DUT".format(prefix))
 
 
@@ -527,7 +558,7 @@ def test_bgp_dual_asn_v4(
         dualAsn.dual_asn_setup(duthosts, rand_one_dut_hostname, ptfhost, localhost, tbinfo)
 
         # peer range group cleanup
-        bgp_peer_range_config_cleanup(duthost)
+        bgp_peer_range_config_cleanup(duthost, dualAsn.namespace)
 
         # add first peer range group, note peer range group cleanup must be called
         # before this function
@@ -540,6 +571,7 @@ def test_bgp_dual_asn_v4(
             BGPSLB_V6,
             dualAsn.peer_subnets_v6[0],
             NEIGHBOR_ASN_LIST[0],
+            namespace=dualAsn.namespace,
         )
         # start valid bgp peer
         start_peer_ipv4_bgp_session(
@@ -553,10 +585,11 @@ def test_bgp_dual_asn_v4(
             NEIGHBOR_PORT_LIST[0],
         )
         if not wait_until(
-            30, 5, 10, verify_bgp_session, duthost, dualAsn.peer_addrs[0]
+            30, 5, 10, verify_bgp_session, duthost, dualAsn.peer_addrs[0], dualAsn.namespace
         ):
             pytest.fail("bgp peer %s should up" % dualAsn.peer_addrs[0])
-        initial_established, initial_dropped = get_bgp_connection_count(duthost, dualAsn.peer_addrs[0])
+        initial_established, initial_dropped = get_bgp_connection_count(
+            duthost, dualAsn.peer_addrs[0], dualAsn.namespace)
         # announce route from valid bgp peer
         announce_route(ptfhost, NEIGHBOR_PORT_LIST[0], PREFIX, dualAsn.peer_addrs[0])
         # bgp peer which is not in peer range group should not up
@@ -570,10 +603,10 @@ def test_bgp_dual_asn_v4(
             1,
             NEIGHBOR_PORT_LIST[1],
         )
-        if wait_until(30, 5, 10, verify_bgp_session, duthost, dualAsn.peer_addrs[1]):
+        if wait_until(30, 5, 10, verify_bgp_session, duthost, dualAsn.peer_addrs[1], dualAsn.namespace):
             pytest.fail("bgp peer %s should not up" % dualAsn.peer_addrs[0])
         # double confirm valid peer announced route exists
-        check_bgp_routes_exist(duthost, PREFIX)
+        check_bgp_routes_exist(duthost, PREFIX, dualAsn.namespace)
 
         # add another peer range group with different ASN
         bgp_peer_range_add_config(
@@ -590,9 +623,10 @@ def test_bgp_dual_asn_v4(
             None,  # ipv4 only
             None,  # ipv4 only
             NEIGHBOR_ASN_LIST[1],
+            namespace=dualAsn.namespace,
         )
         # double check original valid peer announced route exists
-        check_bgp_routes_exist(duthost, PREFIX)
+        check_bgp_routes_exist(duthost, PREFIX, dualAsn.namespace)
         # bring up second valid peer
         start_peer_ipv4_bgp_session(
             ptfhost,
@@ -604,10 +638,10 @@ def test_bgp_dual_asn_v4(
             1,
             NEIGHBOR_PORT_LIST[1],
         )
-        if not wait_until(1, 5, 10, verify_bgp_session, duthost, dualAsn.peer_addrs[0]):
+        if not wait_until(1, 5, 10, verify_bgp_session, duthost, dualAsn.peer_addrs[0], dualAsn.namespace):
             pytest.fail("bgp peer %s should up" % dualAsn.peer_addrs[0])
         if not wait_until(
-            30, 5, 10, verify_bgp_session, duthost, dualAsn.peer_addrs[1]
+            30, 5, 10, verify_bgp_session, duthost, dualAsn.peer_addrs[1], dualAsn.namespace
         ):
             pytest.fail("bgp peer %s should up" % dualAsn.peer_addrs[1])
 
@@ -615,8 +649,8 @@ def test_bgp_dual_asn_v4(
         announce_route(ptfhost, NEIGHBOR_PORT_LIST[1], PREFIX_2, dualAsn.peer_addrs[1])
         time.sleep(5)
         # check both bgp neighbors announced routes are right there
-        check_bgp_routes_exist(duthost, PREFIX)
-        check_bgp_routes_exist(duthost, PREFIX_2)
+        check_bgp_routes_exist(duthost, PREFIX, dualAsn.namespace)
+        check_bgp_routes_exist(duthost, PREFIX_2, dualAsn.namespace)
 
         # check original bgp neighbor no flapping
         # Verify the original BGP peer did not flap by comparing FRR connection counters.
@@ -625,7 +659,8 @@ def test_bgp_dual_asn_v4(
         # Note: Any change in either counter (established or dropped) is treated as unexpected,
         # including reconnections (e.g. graceful restart). This is intentional, during
         # this test window, the original peer should maintain a single stable session without any flap.
-        final_established, final_dropped = get_bgp_connection_count(duthost, dualAsn.peer_addrs[0])
+        final_established, final_dropped = get_bgp_connection_count(
+            duthost, dualAsn.peer_addrs[0], dualAsn.namespace)
         if final_established != initial_established or final_dropped != initial_dropped:
             pytest.fail(
                 "bgp %s flapped during testing (established: %d->%d, dropped: %d->%d)"
@@ -640,8 +675,9 @@ def test_bgp_dual_asn_v4(
             dualAsn.peer_subnets[0],
             BGPSLB_V6,
             dualAsn.peer_subnets_v6[0],
+            namespace=dualAsn.namespace,
         )
-        if wait_until(5, 5, 10, verify_bgp_session, duthost, dualAsn.peer_addrs[0]):
+        if wait_until(5, 5, 10, verify_bgp_session, duthost, dualAsn.peer_addrs[0], dualAsn.namespace):
             pytest.fail("bgp peer %s should not up" % dualAsn.peer_addrs[0])
 
     finally:

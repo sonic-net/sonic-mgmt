@@ -87,28 +87,26 @@ def fixture_setUp(nbrhosts, duthosts, enum_frontend_dut_hostname, ip_version):
     duthost = duthosts[enum_frontend_dut_hostname]
     afi_cfg = AFI_CONFIG[ip_version]
 
-    cmd = "vtysh -c 'show bgp summary json'"
-    bgp_summary_json = json.loads(duthost.shell(cmd)['stdout'])
-    bgp_info = {}
-    py_assert(afi_cfg["afi"] in bgp_summary_json)
-    py_assert("peers" in bgp_summary_json[afi_cfg["afi"]])
-    for neighbor in bgp_summary_json[afi_cfg["afi"]]['peers']:
-        neighbor_info = bgp_summary_json[afi_cfg["afi"]]['peers'][neighbor]
-        bgp_info[neighbor_info['desc']] = neighbor_info['remoteAs']
-
     data = {}
-    data['nbr'] = nbrhosts
-    data['bgp'] = bgp_info
-    data['T1'] = []
-    data['afi_cfg'] = afi_cfg
-    nbrnames = list(nbrhosts.keys())
-    count = 2
-    for name in nbrnames:
-        if 'T1' in name:
-            data['T1'].append(name)
-            count -= 1
-        if count == 0:
+    # On multi-ASIC, BGP runs per ASIC namespace and the ASICs may not be connected to
+    # each other, so use T1 neighbors of a single front-end ASIC and check routes there.
+    for namespace in duthost.get_frontend_asic_namespace_list():
+        bgp_info = _get_bgp_peer_asns(duthost, afi_cfg, namespace)
+        t1_names = []
+        for name in nbrhosts:
+            if 'T1' in name and (not namespace or name in bgp_info):
+                t1_names.append(name)
+            if len(t1_names) == 2:
+                break
+        if not data or len(t1_names) > len(data['T1']):
+            data['namespace'] = namespace
+            data['bgp'] = bgp_info
+            data['T1'] = t1_names
+        if len(t1_names) == 2:
             break
+
+    data['nbr'] = nbrhosts
+    data['afi_cfg'] = afi_cfg
     yield data
 
     Logger.info("Performing cleanup")
@@ -144,8 +142,24 @@ def fixture_setUp(nbrhosts, duthosts, enum_frontend_dut_hostname, ip_version):
             raise ValueError("Unsupported neighbor type")
 
 
+def _get_bgp_peer_asns(duthost, afi_cfg, namespace):
+    cmd = duthost.get_vtysh_cmd_for_namespace("vtysh -c 'show bgp summary json'", namespace)
+    bgp_summary_json = json.loads(duthost.shell(cmd)['stdout'])
+    bgp_info = {}
+    py_assert(afi_cfg["afi"] in bgp_summary_json)
+    py_assert("peers" in bgp_summary_json[afi_cfg["afi"]])
+    for neighbor in bgp_summary_json[afi_cfg["afi"]]['peers']:
+        neighbor_info = bgp_summary_json[afi_cfg["afi"]]['peers'][neighbor]
+        bgp_info[neighbor_info['desc']] = neighbor_info['remoteAs']
+    return bgp_info
+
+
 def _check_route_propagation(duthost, data):
-    cmd = "redis-cli -n 0 hget \"ROUTE_TABLE:{}\" 'nexthop'".format(data["afi_cfg"]["prefix"])
+    if data['namespace']:
+        cmd = "sonic-db-cli -n {} APPL_DB hget \"ROUTE_TABLE:{}\" 'nexthop'".format(
+            data['namespace'], data["afi_cfg"]["prefix"])
+    else:
+        cmd = "redis-cli -n 0 hget \"ROUTE_TABLE:{}\" 'nexthop'".format(data["afi_cfg"]["prefix"])
     result = duthost.shell(cmd)
     if result['stdout'] == "":
         return None

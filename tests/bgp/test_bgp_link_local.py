@@ -80,6 +80,11 @@ def setup_info(request, duthosts, rand_one_dut_hostname, nbrhosts, tbinfo):
                     "current neighbor_type is '{}'".format(neighbor_type))
 
     duthost = duthosts[rand_one_dut_hostname]
+    # All DUT config, vtysh, bgp_facts and docker commands below target the host
+    # namespace, which has no front-panel ports or BGP on multi-ASIC DUTs.
+    if duthost.is_multi_asic:
+        pytest.skip("BGP link-local test is not supported on multi-ASIC DUTs")
+
     dut_asn = common_props.get('dut_asn')
     if not dut_asn:
         # Fallback: get ASN from running config
