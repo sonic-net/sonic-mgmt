@@ -255,8 +255,8 @@ def bgp_unnumbered_established(duthost, portchannel):
 
 def save_eos_running_config(neigh_host, filename="pre-test-config"):
     """Save EOS running-config to flash for later restore via configure replace."""
-    neigh_host.eos_config(
-        lines=["copy running-config flash:{}".format(filename)])
+    neigh_host.eos_command(
+        commands=["copy running-config flash:{}".format(filename)])
     logger.info("Saved EOS running-config to flash:%s", filename)
     return "flash:{}".format(filename)
 
@@ -264,8 +264,8 @@ def save_eos_running_config(neigh_host, filename="pre-test-config"):
 def restore_eos_full_config(neigh_host, saved_config_path):
     """Restore EOS config from saved file via configure replace."""
     try:
-        neigh_host.eos_config(
-            lines=["configure replace {}".format(saved_config_path)])
+        neigh_host.eos_command(
+            commands=["configure replace {}".format(saved_config_path)])
         logger.info("Restored EOS config from %s", saved_config_path)
     except Exception as e:
         logger.error("EOS configure replace failed: %s", e)
