@@ -480,6 +480,8 @@ def parse_dpg(dpg, hname):
                     acl_intfs.append(port_alias_to_name_map[member])
                 elif member in port_name_to_alias_map:
                     acl_intfs.append(member)
+                elif member in ports:
+                    acl_intfs.append(member)
             if acl_intfs:
                 acls[aclname] = acl_intfs
 
