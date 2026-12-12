@@ -24,6 +24,9 @@ import os
 
 # Import the class under test
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../probe"))
+# Other test files leave a MagicMock under this name in sys.modules. Drop it, so that
+# the import below loads the real module whatever the order of the test files.
+sys.modules.pop('buffer_occupancy_controller', None)
 from buffer_occupancy_controller import BufferOccupancyController, log_message  # noqa: E402
 
 
