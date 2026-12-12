@@ -1,0 +1,60 @@
+---
+- name: Set default attestz service container variables
+  set_fact:
+    attestz_container_name: "attestz_{{ vm_set_name }}"
+    attestz_imagename: "{{ attestz_imagename | default('ghcr.io/yxieca/sonic-attestz') }}"
+    attestz_imagetag: "{{ attestz_imagetag | default('latest') }}"
+    attestz_enrollz_port: "{{ attestz_enrollz_port | default(9998) }}"
+    attestz_attestz_port: "{{ attestz_attestz_port | default(9999) }}"
+    attestz_data_dir: "{{ attestz_data_dir | default('/tmp/sonic-attestz-' ~ vm_set_name) }}"
+
+- name: Start docker-sonic-attestz test-infra service container
+  block:
+    - name: Ensure attestz service data directory exists
+      file:
+        path: "{{ attestz_data_dir }}"
+        state: directory
+        mode: '0777'
+      become: yes
+
+    - name: Launch attestz service container {{ attestz_container_name }}
+      docker_container:
+        name: "{{ attestz_container_name }}"
+        image: "{{ attestz_imagename }}:{{ attestz_imagetag }}"
+        pull: "{{ 'missing' if (attestz_modified | default(false) | bool) else 'always' }}"
+        command:
+          - service
+        state: started
+        restart_policy: unless-stopped
+        network_mode: host
+        detach: yes
+        volumes:
+          - "{{ attestz_data_dir }}:/var/lib/sonic-attestz"
+        env:
+          ENROLLZ_PORT: "{{ attestz_enrollz_port | string }}"
+          ATTESTZ_PORT: "{{ attestz_attestz_port | string }}"
+      become: yes
+
+    - name: Wait for enrollz-sut port {{ attestz_enrollz_port }} to listen
+      wait_for:
+        host: 127.0.0.1
+        port: "{{ attestz_enrollz_port | int }}"
+        timeout: 30
+
+    - name: Wait for attestz-sut port {{ attestz_attestz_port }} to listen
+      wait_for:
+        host: 127.0.0.1
+        port: "{{ attestz_attestz_port | int }}"
+        timeout: 30
+  when: attestz_service_action == "start"
+
+- name: Stop docker-sonic-attestz test-infra service container
+  block:
+    - name: Remove attestz service container {{ attestz_container_name }}
+      docker_container:
+        name: "{{ attestz_container_name }}"
+        state: absent
+        force_kill: yes
+      become: yes
+      ignore_errors: yes
+  when: attestz_service_action == "stop"

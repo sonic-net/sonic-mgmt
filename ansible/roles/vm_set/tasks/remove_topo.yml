@@ -26,6 +26,12 @@
       nic_simulator_action: stop
     when: topology.host_interfaces_active_active is defined and topology.host_interfaces_active_active|length > 0
 
+  - name: Stop docker-sonic-attestz service container
+    include_tasks: control_attestz_service.yml
+    vars:
+      attestz_service_action: stop
+    when: enable_attestz_service | default(false) | bool
+
   - name: Detect Python version of the PTF container being removed
     command:
       argv:
