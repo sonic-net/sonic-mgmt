@@ -1049,27 +1049,43 @@ class TestShowQueue():
 @pytest.mark.topology('t0', 'm0')
 class TestShowVlan():
     @pytest.fixture()
-    def setup_vlan(self, setup_config_mode):
+    def vlan_test_intf(self, setup, duthosts, enum_rand_one_per_hwsku_frontend_hostname):
+        """
+        Returns the VLAN member used by test_show_vlan_config and the 'config vlan' command prefix.
+        On multi-ASIC DUTs 'config vlan' requires the namespace of the ASIC that owns the member.
+        """
+        duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+        minigraph_vlans = setup['minigraph_facts']['minigraph_vlans']
+        vlan_interface = minigraph_vlans[list(minigraph_vlans.keys())[0]]['members'][0]
+        config_vlan_cmd = 'config vlan'
+        if duthost.is_multi_asic:
+            config_vlan_cmd += ' ' + duthost.get_port_asic_instance(vlan_interface).cli_ns_option
+        return vlan_interface, config_vlan_cmd
+
+    @pytest.fixture()
+    def setup_vlan(self, setup_config_mode, vlan_test_intf):
         """
         Creates VLAN 100 for testing and cleans it up on completion
 
         Args:
             setup_config_mode: Fixture defined in this module
+            vlan_test_intf: Fixture defined in this class
         Yields:
             None
         """
         dutHostGuest, mode, ifmode = setup_config_mode
+        _, config_vlan_cmd = vlan_test_intf
         logger.info('Creating a test vlan 100')
-        res = dutHostGuest.shell('SONIC_CLI_IFACE_MODE={} sudo config vlan add 100'
-                                 .format(ifmode), module_ignore_errors=True)
+        res = dutHostGuest.shell('SONIC_CLI_IFACE_MODE={} sudo {} add 100'
+                                 .format(ifmode, config_vlan_cmd), module_ignore_errors=True)
         if res["rc"] != 0 and "Restart service dhcp_relay failed with error" not in res["stderr"]:
             pytest.fail("Add vlan failed in setup")
 
         yield
 
         logger.info('Cleaning up the test vlan 100')
-        res = dutHostGuest.shell('SONIC_CLI_IFACE_MODE={} sudo config vlan del 100'
-                                 .format(ifmode), module_ignore_errors=True)
+        res = dutHostGuest.shell('SONIC_CLI_IFACE_MODE={} sudo {} del 100'
+                                 .format(ifmode, config_vlan_cmd), module_ignore_errors=True)
         if res["rc"] != 0 and "Restart service dhcp_relay failed with error" not in res["stderr"]:
             pytest.fail("Del vlan failed in teardown")
 
@@ -1106,25 +1122,24 @@ class TestShowVlan():
                 ).format(item, vlan_type, show_vlan_brief)
 
     @pytest.mark.usefixtures('setup_vlan')
-    def test_show_vlan_config(self, setup, setup_config_mode):
+    def test_show_vlan_config(self, setup, setup_config_mode, vlan_test_intf):
         """
         Checks whether 'config vlan member add <vlan> <intf>' adds
         the test interface when its interface alias/name is provided
         as per the configured naming mode
         """
         dutHostGuest, mode, ifmode = setup_config_mode
-        minigraph_vlans = setup['minigraph_facts']['minigraph_vlans']
-        vlan_interface = minigraph_vlans[list(minigraph_vlans.keys())[0]]['members'][0]
+        vlan_interface, config_vlan_cmd = vlan_test_intf
         vlan_interface_alias = setup['port_name_map'][vlan_interface]
         v_intf = vlan_interface_alias if (mode == 'alias') else vlan_interface
 
         dutHostGuest.shell(
-            'SONIC_CLI_IFACE_MODE={} sudo config vlan member add 100 {}'.format(ifmode, v_intf))
+            'SONIC_CLI_IFACE_MODE={} sudo {} member add 100 {}'.format(ifmode, config_vlan_cmd, v_intf))
         show_vlan = dutHostGuest.shell(
             'SONIC_CLI_IFACE_MODE={} sudo show vlan config | grep -w "Vlan100"'.format(ifmode))['stdout']
         logger.info('show_vlan:\n{}'.format(show_vlan))
         dutHostGuest.shell(
-            'SONIC_CLI_IFACE_MODE={} sudo config vlan member del 100 {}'.format(ifmode, v_intf))
+            'SONIC_CLI_IFACE_MODE={} sudo {} member del 100 {}'.format(ifmode, config_vlan_cmd, v_intf))
 
         assert v_intf in show_vlan, (
             "Expected to find VLAN member interface '{}' in the output of 'show vlan config', but it was not found.\n"
