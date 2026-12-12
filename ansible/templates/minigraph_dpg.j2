@@ -122,6 +122,9 @@
       <MplsTeInterfaces/>
       <RsvpInterfaces/>
       <Hostname>{{ inventory_hostname }}</Hostname>
+{% if vm_topo_config['DUT']['vni'] is defined %}
+      <VNI>{{ vm_topo_config['DUT']['vni'] }}</VNI>
+{% endif %}
       <PortChannelInterfaces>
 {% if vm_topo_config['topo_type'] != 'wan' %}
 {% for index in range(vms_number) %}

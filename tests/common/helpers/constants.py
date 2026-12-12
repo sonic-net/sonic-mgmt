@@ -39,6 +39,7 @@ UPSTREAM_NEIGHBOR_MAP = {
     "m0": "m1",
     "mx": "m0",
     "t2": "t3",
+    "bgp-evpn-mh-lacp-dtor": "t2",
     ISOLATED_T2_TOPO_PREFIX: "pt1",
     "m0_vlan": "m1",
     "m0_l3": "m1",
@@ -59,6 +60,7 @@ UPSTREAM_NEIGHBOR_MAP = {
 UPSTREAM_ALL_NEIGHBOR_MAP = {
     "t0": ["t1", "pt0"],
     "t1": ["t2"],
+    "bgp-evpn-mh-lacp-dtor": ["t2"],
     "m1": ["ma", "mb"],
     "m0": ["m1"],
     "mx": ["m0"],
