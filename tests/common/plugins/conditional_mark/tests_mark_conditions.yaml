@@ -2410,9 +2410,12 @@ fdb/test_fdb_mac_learning.py::TestFdbMacLearning::testFdbMacLearning:
 
 fdb/test_fdb_mac_move.py:
   skip:
-    reason: "FDB tests require switching ASIC, not available on BMC"
+    reason: "FDB tests require switching ASIC, not available on BMC. The storm VLAN setup is not
+             multi-asic aware."
+    conditions_logical_operator: or
     conditions:
       - "'bmc' in topo_type"
+      - "is_multi_asic==True"
 
 fdb/test_fdb_mac_move.py::test_fdb_mac_move_guard_disable_mac_learning:
   skip:
@@ -2424,6 +2427,14 @@ fdb/test_fdb_mac_move.py::test_fdb_mac_move_guard_disable_port:
   skip:
     reason: "Currently not supported on virtual switch."
     conditions:
+      - "asic_type in ['vs']"
+
+fdb/test_fdb_mac_move_route_churn.py:
+  skip:
+    reason: "Guards against a platform-specific defect found on the Q3D/Q4D ASIC generation; not run elsewhere."
+    conditions_logical_operator: or
+    conditions:
+      - "asic_gen not in ['q3d', 'q4d']"
       - "asic_type in ['vs']"
 
 #######################################

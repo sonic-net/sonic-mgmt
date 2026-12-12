@@ -1,4 +1,5 @@
 import ast
+import contextlib
 import json
 import logging
 import os
@@ -7,9 +8,14 @@ import time
 import math
 import pytest
 
-from collections import defaultdict
+from tests.common.broadcom_data import is_broadcom_dnx_device
 from tests.common.utilities import wait_until
+from tests.common.gu_utils import apply_patch, expect_op_success, generate_tmpfile, delete_tmpfile
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.syslog_helpers import (
+    disable_swss_rsyslog_rate_limit,
+    restore_swss_rsyslog_rate_limit,
+)
 from .utils import MacToInt, IntToMac, fdb_cleanup, get_crm_resources, send_arp_request, get_fdb_dynamic_mac_count
 
 TOTAL_FDB_ENTRIES = 12000
@@ -35,12 +41,28 @@ STORM_SENDER_LOG = "/tmp/fdb_mac_move_storm.log"
 STORM_NUM_MACS = 4
 STORM_MAC_BASE = "02:11:22:33:00:00"
 STORM_REPORT_INTERVAL = 10
-# Dedicated VLAN used by the DISABLE_LEARN_ON_MAC_WITH_ACL test. Storm frames
-# are 802.1Q-tagged with this VID so the OUTER_VLAN_ID qualifier at the
-# PRE_INGRESS / VFP stage sees the VID directly, instead of relying on the
-# DUT's port-PVID classification (which is keyed on incoming VID = 0 for
-# untagged frames in some Broadcom VFP key configurations).
+# Dedicated VLAN the MAC_MOVE_GUARD tests configure for the storm. The selected
+# ports are made tagged members of it and storm frames are 802.1Q-tagged with
+# this VID, so the OUTER_VLAN_ID qualifier at the ACL stage (PRE_INGRESS/VFP or
+# INGRESS/iPMF) sees the VID directly, instead of relying on the DUT's port-PVID
+# classification (which is keyed on incoming VID = 0 for untagged frames in some
+# Broadcom VFP key configurations).
 STORM_VLAN_TAG = 100
+# The storm needs at least two ports for a MAC to move between; the tests
+# provision up to STORM_L2_PORT_COUNT of them into STORM_VLAN_TAG and fail if
+# fewer than STORM_MIN_L2_PORTS usable ports exist. Do not rely on the DUT
+# already having L2 ports: on L3-only topologies (and on broadcom-dnx testbeds
+# in general) there may be no VLAN configured at all.
+STORM_MIN_L2_PORTS = 2
+STORM_L2_PORT_COUNT = 4
+# A VLAN's mtu when its VLAN row sets none; members may not go below it.
+DEFAULT_VLAN_MTU = 9100
+# Seconds to let the VLAN / L2 port reconfiguration settle before storming.
+STORM_L2_CONFIG_SETTLE_SECONDS = 10
+# Seconds to let an FDB flush drain before tearing the VLAN membership down.
+STORM_FDB_FLUSH_SETTLE_SECONDS = 5
+# Upper bound on waiting for the dynamic FDB to reach zero after a flush.
+STORM_FDB_FLUSH_TIMEOUT = 60
 
 # MAC_MOVE_GUARD configuration applied during the tests
 MAC_MOVE_GUARD_THRESHOLD = 100
@@ -55,7 +77,8 @@ MAC_MOVE_GUARD_DETECT_INTERVAL = 20
 # test_fdb_mac_move_guard_disable_port trips it at one move every 3 seconds.
 VPP_MAC_MOVE_GUARD_THRESHOLD = 20
 VPP_MAC_MOVE_GUARD_DETECT_INTERVAL = 60
-MAC_MOVE_GUARD_ACTION_INTERVAL = 60
+# Some sonic-mac-move-guard.yang versions require action_interval >= 120.
+MAC_MOVE_GUARD_ACTION_INTERVAL = 120
 # Rate limit applied to the storm sender. The guard trips when a single MAC
 # moves MAC_MOVE_GUARD_THRESHOLD times inside MAC_MOVE_GUARD_DETECT_INTERVAL,
 # i.e. THRESHOLD / DETECT_INTERVAL moves per second per MAC. Sending faster
@@ -68,26 +91,37 @@ MAC_MOVE_GUARD_ACTION_INTERVAL = 60
 STORM_MOVE_RATE_MARGIN = 5
 
 
-def _storm_pps(threshold, detect_interval):
+def _storm_pps(num_ifaces, threshold=MAC_MOVE_GUARD_THRESHOLD,
+               detect_interval=MAC_MOVE_GUARD_DETECT_INTERVAL):
+    """Aggregate send rate (frames/s) that moves each MAC STORM_MOVE_RATE_MARGIN
+    times faster than the guard needs to trip.
+
+    One round sends every MAC once on each of ``num_ifaces`` storm interfaces.
+    Counting the wrap from the last interface back to the first, that is
+    ``num_ifaces`` moves per MAC per round, one per frame, with or without
+    side dwell. The rate below budgets ``num_ifaces / (num_ifaces - 1)`` frames
+    per move, so it over-delivers by that factor (2x with two interfaces).
+    """
     moves_per_sec_per_mac = STORM_MOVE_RATE_MARGIN * int(math.ceil(
         float(threshold) / detect_interval))
-    # Each move costs two frames: one on each of the two storm interfaces.
-    return moves_per_sec_per_mac * STORM_NUM_MACS * 2
+    return int(math.ceil(
+        moves_per_sec_per_mac * STORM_NUM_MACS * num_ifaces / float(num_ifaces - 1)))
 
 
-STORM_PPS = _storm_pps(MAC_MOVE_GUARD_THRESHOLD, MAC_MOVE_GUARD_DETECT_INTERVAL)
-VPP_STORM_PPS = _storm_pps(VPP_MAC_MOVE_GUARD_THRESHOLD, VPP_MAC_MOVE_GUARD_DETECT_INTERVAL)
 # VPP reports L2 MAC moves from a periodic FDB scan. Keep each side visible
 # across multiple scan intervals instead of sending both sides back-to-back.
 VPP_STORM_SIDE_DWELL_SECONDS = 0.02
+
 # Action interval used by the DISABLE_LEARN_ON_MAC_WITH_ACL test. Kept high so
 # the bad MAC is not auto-released while we drive the storm and observe
 # orchagent quiescence. The test reconfigures this to a small value after the
 # storm is stopped to drive the cleanup phase.
 DISABLE_LEARN_ON_MAC_ACTION_INTERVAL = 600
 # Short action_interval reapplied after the storm is stopped to force the
-# bad-MAC tracking entry / ACL entry to age out promptly.
-DISABLE_LEARN_ON_MAC_CLEANUP_ACTION_INTERVAL = 30
+# bad-MAC tracking entry / ACL entry to age out promptly. 120 is the lowest
+# value every sonic-mac-move-guard.yang version accepts; the orchagent
+# recovery timer ticks every 30 s, so release lands in [120, 150] s.
+DISABLE_LEARN_ON_MAC_CLEANUP_ACTION_INTERVAL = 120
 
 
 def _build_mmg_config(action, action_interval,
@@ -122,8 +156,132 @@ MMG_TIMEOUT = 300
 logger = logging.getLogger(__name__)
 
 pytestmark = [
-    pytest.mark.topology('t0')
+    pytest.mark.topology('any')
 ]
+
+
+@pytest.fixture(autouse=True)
+def ignore_vlan_member_teardown_errors(duthosts, loganalyzer):
+    """Ignore the benign orchagent ERR emitted while the storm VLAN is removed.
+
+    When the VLAN membership created by :func:`_provision_l2_storm_ports` is
+    torn down, the vlan-member object is sometimes already gone by the time
+    orchagent gets to it, and SAI answers ITEM_NOT_FOUND. swss explicitly
+    treats that as success, but it logs the failure at ERR level first, and
+    loganalyzer fails the test on it. From /var/log/syslog on a DNX DUT:
+
+        ERR    orchagent: :- remove: remove status: SAI_STATUS_ITEM_NOT_FOUND
+        NOTICE orchagent: :- meta_remove_should_release: ... object already gone
+        ERR    orchagent: :- removeVlanMember: Failed to remove member
+                             Ethernet36 from VLAN Vlan100 vid:64 vmid:...
+        NOTICE orchagent: :- handleSaiRemoveStatus: Returning success for
+                             remove operation, SAI API: SAI_API_VLAN,
+                             status: SAI_STATUS_ITEM_NOT_FOUND
+        NOTICE orchagent: :- removeVlanMember: Remove member Ethernet36 from
+                             VLAN Vlan100 lid:64 vmid:...
+
+    i.e. the member does end up removed. Scoped to the storm VLAN so a genuine
+    vlan-member failure on any other VLAN still fails the test.
+
+    Moving the routed ports into the storm VLAN can leave no BGP nexthop
+    resolvable (on VS t1/t2 they are every peer link). zebra then holds the BGP
+    groups as kernel blackholes until bgpd withdraws, and rsyslog forwarding
+    over the default route gets EINVAL from sendto() in that window.
+    """
+    if loganalyzer:
+        ignore_errors = [
+            r".*ERR swss#orchagent.*removeVlanMember: Failed to remove member "
+            r"\S+ from VLAN Vlan{}\b.*".format(STORM_VLAN_TAG),
+            r".*ERR swss#orchagent.*remove: remove status: SAI_STATUS_ITEM_NOT_FOUND.*",
+            r".*ERR rsyslogd: omfwd: socket \d+: error 22 sending via udp: Invalid argument.*",
+            r".*ERR rsyslogd: omfwd/udp: socket \d+: sendto\(\) error: Invalid argument.*",
+        ]
+        for duthost in duthosts:
+            loganalyzer[duthost.hostname].ignore_regex.extend(ignore_errors)
+            if is_broadcom_dnx_device(duthost):
+                loganalyzer[duthost.hostname].ignore_regex.extend(DNX_VLAN_MEMBER_TEARDOWN_REGEXES)
+    yield
+
+
+# syncd's side of the same ITEM_NOT_FOUND vlan-member remove on DNX. These
+# lines carry no VLAN, so unlike the orchagent pattern they cannot be scoped
+# to the storm VLAN.
+DNX_VLAN_MEMBER_TEARDOWN_REGEXES = [
+    (r".*ERR syncd#syncd:.*SAI_API_VLAN:_brcm_sai_dnx_remove_from_vlan_flood_group:\d+ "
+     r"remove port from flood group failed with error Entry not found.*"),
+    (r".*ERR syncd#syncd:.*SAI_API_VLAN:brcm_sai_dnx_remove_vlan_member:\d+ "
+     r"remove port from vlan flood group failed with error -7.*"),
+    (r".*ERR syncd#syncd:.*sendApiResponse: api SAI_COMMON_API_REMOVE failed in syncd mode: "
+     r"SAI_STATUS_ITEM_NOT_FOUND.*"),
+]
+
+
+# Multi-die DNX SAI re-adds each learned or moved MAC on every core.
+# An add that lands during an FDB flush is rejected by HW (MACT FLUSH_DROP) and
+# logged at ERR, and SAI drops it without notifying NOS, so the DBs stay
+# consistent. The first line is not specific to multi-die; the repo has no
+# die-count check, so it is gated on DNX and, in test_fdb_mac_move, on the
+# flush windows.
+DNX_FDB_FLUSH_RACE_REGEXES = [
+    (r".*ERR syncd#syncd:.*SAI_API_FDB:brcm_sai_bcm_l2_addr_add:\d+ Create FDB failed "
+     r"with error Internal error.*"),
+    (r".*ERR syncd#syncd:.*SAI_API_FDB:brcm_sai_fdb_event_handler_for_multi_die_system:\d+ "
+     r"Error\(-1\) (Moving|Learning) FDB.*"),
+]
+FLUSH_MARKER_TAG = "fdb_mac_move"
+FLUSH_RACE_EXTRACT_PATH = "/tmp/fdb_mac_move_flush_race.log"
+
+
+def _ignore_dnx_fdb_flush_race(duthost, loganalyzer):
+    """Add DNX_FDB_FLUSH_RACE_REGEXES to the test's loganalyzer on DNX. Returns
+    True when it did, i.e. when the race lines can occur and are not checked."""
+    if not (loganalyzer and is_broadcom_dnx_device(duthost)):
+        return False
+    loganalyzer[duthost.hostname].ignore_regex.extend(DNX_FDB_FLUSH_RACE_REGEXES)
+    return True
+
+
+def _log_marker(duthost, run_id, marker):
+    duthost.shell("logger -t {} '{} {}'".format(FLUSH_MARKER_TAG, run_id, marker))
+
+
+@contextlib.contextmanager
+def _flush_window(duthost, run_id):
+    """Bracket an FDB flush with syslog markers. No-op when ``run_id`` is None."""
+    if run_id:
+        _log_marker(duthost, run_id, "flush-start")
+    try:
+        yield
+    finally:
+        if run_id:
+            _log_marker(duthost, run_id, "flush-end")
+
+
+def _flush_race_lines_outside_windows(duthost, run_id):
+    """Return the DNX flush-race lines logged after ``run_id``'s begin marker
+    but outside its flush windows.
+
+    extract_log stitches the rotated syslog files (.gz included) back together;
+    syslog line numbers cannot be used here because rotate_syslog runs
+    logrotate -f every 60 s.
+    """
+    duthost.extract_log(directory='/var/log', file_prefix='syslog',
+                        start_string="{} begin".format(run_id),
+                        target_filename=FLUSH_RACE_EXTRACT_PATH)
+    res = duthost.shell("grep -F -e '{}' -e 'Create FDB failed' -e 'multi_die_system' {}".format(
+        run_id, FLUSH_RACE_EXTRACT_PATH), module_ignore_errors=True)
+    duthost.file(path=FLUSH_RACE_EXTRACT_PATH, state="absent")
+    race = re.compile("|".join(DNX_FDB_FLUSH_RACE_REGEXES))
+    outside = []
+    in_window = False
+    for line in (res.get('stdout') or '').splitlines():
+        if "{} flush-start".format(run_id) in line:
+            in_window = True
+        elif "{} flush-end".format(run_id) in line:
+            in_window = False
+        elif not in_window and race.match(line):
+            outside.append(line)
+    return outside
 
 
 def get_fdb_dict(ptfadapter, vlan_table, dummay_mac_count):
@@ -156,107 +314,119 @@ def get_fdb_dict(ptfadapter, vlan_table, dummay_mac_count):
 
 
 def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, rand_one_dut_hostname, ptfhost,
-                      get_function_completeness_level, rotate_syslog):
+                      tbinfo, get_function_completeness_level, rotate_syslog, loganalyzer):
+    """Learn TOTAL_FDB_ENTRIES MACs on the storm ports, flush, and repeat with
+    the MACs moved to the next port.
+
+    On DNX the DNX_FDB_FLUSH_RACE_REGEXES lines are tolerated only between the
+    flush-start/flush-end syslog markers and fail the test anywhere else. When
+    a flush runs, the test's own MACs were all learned seconds before it; the
+    adds that race the flush are for background MACs outside the test VLAN,
+    relearned as soon as the flush removes them.
+    """
+    duthost = duthosts[rand_one_dut_hostname]
+    run_id = None
+    if _ignore_dnx_fdb_flush_race(duthost, loganalyzer):
+        run_id = "fdb-mac-move-{}".format(int(time.time()))
+        _log_marker(duthost, run_id, "begin")
 
     # Perform FDB clean up before each test
-    fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
+    with _flush_window(duthost, run_id):
+        fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
 
     normalized_level = get_function_completeness_level
     if normalized_level is None:
         normalized_level = "debug"
     loop_times = LOOP_TIMES_LEVEL_MAP[normalized_level]
 
-    duthost = duthosts[rand_one_dut_hostname]
     conf_facts = duthost.config_facts(host=duthost.hostname, source="persistent")['ansible_facts']
-
-    # reinitialize data plane due to above changes on PTF interfaces
-    ptfadapter.reinit()
-
+    mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
     router_mac = duthost.facts['router_mac']
 
-    port_index_to_name = {v: k for k, v in list(conf_facts['port_index_map'].items())}
+    # Provision our own L2 ports rather than depending on the DUT already having
+    # a VLAN with members - on an L3-only topology conf_facts has no 'VLAN' key
+    # at all. Frames are 802.1Q-tagged with STORM_VLAN_TAG to match.
+    vlan_id = STORM_VLAN_TAG
+    storm_ports = _select_storm_ports(conf_facts, ptfhost, mg_facts)
+    dut_ports = [p[0] for p in storm_ports]
+    vlan_table = {vlan_id: [{'port_index': [p[1]], 'tagging_mode': 'tagged'}
+                            for p in storm_ports]}
+    logger.info("MAC-move test on vlan %d (tagged) with ports %s", vlan_id, storm_ports)
 
-    # Only take interfaces that are in ptf topology
-    ptf_ports_available_in_topo = ptfhost.host.options['variable_manager'].extra_vars.get("ifaces_map")
-    available_ports_idx = []
-    for idx, name in list(ptf_ports_available_in_topo.items()):
-        if idx in port_index_to_name and conf_facts['PORT'][port_index_to_name[idx]].get('admin_status',
-                                                                                         'down') == 'up':
-            available_ports_idx.append(idx)
+    removed_ips, removed_lags = _provision_l2_storm_ports(
+        duthost, conf_facts, vlan_id, dut_ports)
+    logger.info("Created VLAN %d with tagged members %s (removed L3 addresses: %s)",
+                vlan_id, dut_ports, removed_ips)
 
-    vlan_table = {}
-    interface_table = defaultdict(set)
-    config_portchannels = conf_facts.get('PORTCHANNEL', {})
+    try:
+        # reinitialize data plane due to above changes on PTF interfaces
+        ptfadapter.reinit()
 
-    # if DUT has more than one VLANs, use the first vlan
-    name = list(conf_facts['VLAN'].keys())[0]
-    vlan = conf_facts['VLAN'][name]
-    vlan_id = int(vlan['vlanid'])
-    vlan_table[vlan_id] = []
+        vlan_member_count = len(vlan_table[vlan_id])
+        total_fdb_entries = min(TOTAL_FDB_ENTRIES, (
+                get_crm_resources(duthost, "fdb_entry", "available") - get_crm_resources(duthost, "fdb_entry", "used")))
+        dummay_mac_count = int(math.floor(total_fdb_entries / vlan_member_count))
 
-    for ifname in list(conf_facts['VLAN_MEMBER'][name].keys()):
-        if 'tagging_mode' not in conf_facts['VLAN_MEMBER'][name][ifname]:
-            continue
-        tagging_mode = conf_facts['VLAN_MEMBER'][name][ifname]['tagging_mode']
-        port_index = []
-        if ifname in config_portchannels:
-            for member in config_portchannels[ifname]['members']:
-                if conf_facts['port_index_map'][member] in available_ports_idx:
-                    port_index.append(conf_facts['port_index_map'][member])
-            if port_index:
-                interface_table[ifname].add(vlan_id)
-        elif conf_facts['port_index_map'][ifname] in available_ports_idx:
-            port_index.append(conf_facts['port_index_map'][ifname])
-            interface_table[ifname].add(vlan_id)
-        if port_index:
-            vlan_table[vlan_id].append({'port_index': port_index, 'tagging_mode': tagging_mode})
+        fdb = get_fdb_dict(ptfadapter, vlan_table, dummay_mac_count)
+        port_list = list(fdb.keys())
+        dummy_mac_list = list(fdb.values())
 
-    vlan = list(vlan_table.keys())[0]
-    vlan_member_count = len(vlan_table[vlan])
-    total_fdb_entries = min(TOTAL_FDB_ENTRIES, (
-            get_crm_resources(duthost, "fdb_entry", "available") - get_crm_resources(duthost, "fdb_entry", "used")))
-    dummay_mac_count = int(math.floor(total_fdb_entries / vlan_member_count))
+        for loop_time in range(0, loop_times):
+            port_index_start = (0 + loop_time) % len(port_list)
 
-    fdb = get_fdb_dict(ptfadapter, vlan_table, dummay_mac_count)
-    port_list = list(fdb.keys())
-    dummy_mac_list = list(fdb.values())
+            # Use actual port numbers from port_list instead of calculating indices
+            for i in range(len(port_list)):
+                port_index = port_list[(port_index_start + i) % len(port_list)]
+                dummy_mac_set = dummy_mac_list[(port_index_start + i) % len(port_list)]
+                for dummy_mac in dummy_mac_set:
+                    send_arp_request(ptfadapter, port_index, dummy_mac, router_mac, vlan_id)
 
-    for loop_time in range(0, loop_times):
-        port_index_start = (0 + loop_time) % len(port_list)
+            time.sleep(FDB_POPULATE_SLEEP_TIMEOUT)
+            pytest_assert(
+                wait_until(20, 1, 0, lambda: get_fdb_dynamic_mac_count(duthost) > vlan_member_count),
+                (
+                    "FDB Table Add failed. Expected FDB dynamic MAC count to be greater than {}."
+                ).format(vlan_member_count)
+            )
+            # Flush dataplane
+            ptfadapter.dataplane.flush()
+            time.sleep(10)
+            with _flush_window(duthost, run_id):
+                fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
+            # Wait for 10 seconds before starting next loop
+            time.sleep(10)
+    finally:
+        with _flush_window(duthost, run_id):
+            fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
+            _restore_storm_ports(duthost, vlan_id, dut_ports, removed_ips, removed_lags)
 
-        # Use actual port numbers from port_list instead of calculating indices
-        for i in range(len(port_list)):
-            port_index = port_list[(port_index_start + i) % len(port_list)]
-            dummy_mac_set = dummy_mac_list[(port_index_start + i) % len(port_list)]
-            for dummy_mac in dummy_mac_set:
-                send_arp_request(ptfadapter, port_index, dummy_mac, router_mac, vlan_id)
-
-        time.sleep(FDB_POPULATE_SLEEP_TIMEOUT)
-        pytest_assert(
-            wait_until(20, 1, 0, lambda: get_fdb_dynamic_mac_count(duthost) > vlan_member_count),
-            (
-                "FDB Table Add failed. Expected FDB dynamic MAC count to be greater than {}."
-            ).format(vlan_member_count)
-        )
-        # Flush dataplane
-        ptfadapter.dataplane.flush()
-        time.sleep(10)
-        fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
-        # Wait for 10 seconds before starting next loop
-        time.sleep(10)
+    if run_id:
+        stray = _flush_race_lines_outside_windows(duthost, run_id)
+        pytest_assert(not stray, "DNX FDB flush-race errors outside an FDB flush:\n{}".format(
+            "\n".join(stray)))
 
 
-def _select_two_vlan_member_ptf_ports(conf_facts, ptfhost, mg_facts):
-    """Pick two PTF port indices that are members of the first VLAN, admin-up
-    on the DUT, and reachable from the PTF host.
+def _select_storm_ports(conf_facts, ptfhost, mg_facts, count=STORM_L2_PORT_COUNT):
+    """Pick up to ``count`` DUT ports to put into L2 for the MAC-move storm.
 
-    Returns (ptf_idx_a, ptf_idx_b, vlan_id, ptf_iface_a, ptf_iface_b,
-             dut_port_a, dut_port_b).
+    Returns a list of ``(dut_port, ptf_idx, ptf_iface)`` tuples, at least
+    ``STORM_MIN_L2_PORTS`` long. Selection does not require the DUT to have any
+    VLAN configured - :func:`_provision_l2_storm_ports` converts whatever is
+    picked. Requirements per port:
 
-    Source of truth for DUT-port -> PTF-port-index is
-    ``mg_facts['minigraph_ptf_indices']``. PTF interface names are conventionally
-    ``eth<idx>``; ``ifaces_map`` (when present in extra_vars) is used as an
-    override.
+      * mapped to a PTF port (``mg_facts['minigraph_ptf_indices']``),
+      * admin-up in CONFIG_DB,
+      * not a sub-interface parent and not VRF-bound - neither can become a
+        VLAN member without extra teardown.
+
+    Ports that are already VLAN members are preferred, since those need no L3
+    teardown at all. PortChannel members come last: they are usable, but
+    :func:`_provision_l2_storm_ports` has to pull them out of their LAG first.
+    All-LAG topologies (t2-single-node-min and friends) map every PTF port to a
+    LAG member, so excluding them outright leaves nothing to storm.
+
+    PTF interface names are conventionally ``eth<idx>``; ``ifaces_map`` (when
+    present in extra_vars) is used as an override.
     """
     dut_to_ptf = mg_facts.get('minigraph_ptf_indices', {}) or {}
     pytest_assert(dut_to_ptf,
@@ -265,68 +435,169 @@ def _select_two_vlan_member_ptf_ports(conf_facts, ptfhost, mg_facts):
     extra_vars = ptfhost.host.options['variable_manager'].extra_vars or {}
     ifaces_map = extra_vars.get("ifaces_map") or {}
 
-    config_portchannels = conf_facts.get('PORTCHANNEL', {})
-    vlans = conf_facts.get('VLAN', {})
-    vlan_members = conf_facts.get('VLAN_MEMBER', {})
-    pytest_assert(vlans and vlan_members,
-                  "DUT has no VLAN/VLAN_MEMBER configuration; cannot run MAC-move storm")
+    lag_members = set()
+    for pc in conf_facts.get('PORTCHANNEL', {}).values():
+        lag_members.update(pc.get('members', []))
+    vlan_member_ports = set()
+    for members in conf_facts.get('VLAN_MEMBER', {}).values():
+        vlan_member_ports.update(members.keys())
+    subintf_parents = set(
+        k.split('.', 1)[0] for k in conf_facts.get('VLAN_SUB_INTERFACE', {}) if '.' in k)
+    interfaces = conf_facts.get('INTERFACE', {})
+    ports = conf_facts.get('PORT', {})
 
-    vlan_name = list(vlans.keys())[0]
-    vlan_id = int(vlans[vlan_name]['vlanid'])
-
-    def _is_up(port_name):
-        return conf_facts.get('PORT', {}).get(port_name, {}).get('admin_status', 'down') == 'up'
-
-    members = []  # list of (ptf_idx, dut_port_name)
-    for ifname in list(vlan_members.get(vlan_name, {}).keys()):
-        if 'tagging_mode' not in vlan_members[vlan_name][ifname]:
+    preferred, fallback, lag_fallback = [], [], []
+    for name in sorted(dut_to_ptf, key=lambda p: dut_to_ptf[p]):
+        if name in subintf_parents:
             continue
-        if ifname in config_portchannels:
-            for member in config_portchannels[ifname].get('members', []):
-                if not _is_up(member):
-                    continue
-                pi = dut_to_ptf.get(member)
-                if pi is not None:
-                    members.append((pi, member))
+        # Recycle/inband ports (role Rec/Inb) can be PTF-indexed but cannot join a VLAN.
+        if ports.get(name, {}).get('role', 'Ext') != 'Ext':
+            continue
+        if ports.get(name, {}).get('admin_status', 'down') != 'up':
+            continue
+        if (interfaces.get(name) or {}).get('vrf_name'):
+            continue
+        if name in lag_members:
+            lag_fallback.append(name)
         else:
-            if not _is_up(ifname):
-                continue
-            pi = dut_to_ptf.get(ifname)
-            if pi is not None:
-                members.append((pi, ifname))
+            (preferred if name in vlan_member_ports else fallback).append(name)
 
-    pytest_assert(len(members) >= 2,
-                  "Need at least 2 active VLAN member ports for MAC-move storm; "
-                  "vlan={} got={}".format(vlan_name, members))
-
-    (ptf_a, dut_a), (ptf_b, dut_b) = members[0], members[1]
-    iface_a = ifaces_map.get(ptf_a) or "eth{}".format(ptf_a)
-    iface_b = ifaces_map.get(ptf_b) or "eth{}".format(ptf_b)
-    return ptf_a, ptf_b, vlan_id, iface_a, iface_b, dut_a, dut_b
+    selected = (preferred + fallback + lag_fallback)[:count]
+    pytest_assert(
+        len(selected) >= STORM_MIN_L2_PORTS,
+        "Need at least {} admin-up PTF-mapped ports for the MAC-move storm; "
+        "got {}".format(STORM_MIN_L2_PORTS, selected)
+    )
+    return [(name, dut_to_ptf[name],
+             ifaces_map.get(dut_to_ptf[name]) or "eth{}".format(dut_to_ptf[name]))
+            for name in selected]
 
 
-def _start_storm_sender(ptfhost, iface_a, iface_b, router_mac, vlan_tag=None,
-                        pps=STORM_PPS, side_dwell=0.0):
+def _port_l3_addresses(conf_facts, port):
+    """Configured IP prefixes on ``port`` per the INTERFACE table; ``[]`` for a
+    port that carries no L3 address."""
+    return [k for k in (conf_facts.get('INTERFACE', {}).get(port) or {}) if '/' in k]
+
+
+def _running_port_mtu(duthost, port):
+    # Running CONFIG_DB, not persistent: `config vlan member add` checks the former.
+    out = duthost.shell("sonic-db-cli CONFIG_DB HGET 'PORT|{}' mtu".format(port))['stdout'].strip()
+    return int(out) if out else DEFAULT_VLAN_MTU
+
+
+def _match_vlan_mtu_to_ports(duthost, vlan_id, dut_ports):
+    """Lower ``vlan_id``'s mtu to its smallest member's, since a member's mtu may
+    not be below its VLAN's (9100 when unset). MACsec beds run ports at 9068."""
+    mtu = min(_running_port_mtu(duthost, port) for port in dut_ports)
+    if mtu >= DEFAULT_VLAN_MTU:
+        return
+    tmpfile = generate_tmpfile(duthost)
+    try:
+        output = apply_patch(duthost, json_data=[{
+            "op": "add",
+            "path": "/VLAN/Vlan{}/mtu".format(vlan_id),
+            "value": str(mtu),
+        }], dest_file=tmpfile)
+        expect_op_success(duthost, output)
+    finally:
+        delete_tmpfile(duthost, tmpfile)
+
+
+def _provision_l2_storm_ports(duthost, conf_facts, vlan_id, dut_ports):
+    """Create ``vlan_id`` and make every port in ``dut_ports`` a tagged member.
+
+    A port is pulled out of its PortChannel and stripped of its L3 addresses
+    first - it cannot be a LAG member or routed and a VLAN member at the same
+    time. Returns ``(removed_ips, removed_lag_members)``: the ``(port, prefix)``
+    and ``(portchannel, port)`` pairs that were undone, to be handed back to
+    :func:`_restore_storm_ports`.
+    """
+    lag_of_port = {}
+    for pc, pc_cfg in (conf_facts.get('PORTCHANNEL') or {}).items():
+        for member in pc_cfg.get('members', []):
+            lag_of_port[member] = pc
+    removed_lag_members = []
+    removed_ips = []
+    try:
+        for port in dut_ports:
+            pc = lag_of_port.get(port)
+            if pc:
+                duthost.shell("config portchannel member del {} {}".format(pc, port))
+                removed_lag_members.append((pc, port))
+        for port in dut_ports:
+            for prefix in _port_l3_addresses(conf_facts, port):
+                duthost.shell("config interface ip remove {} {}".format(port, prefix))
+                removed_ips.append((port, prefix))
+        duthost.shell("config vlan add {}".format(vlan_id))
+        _match_vlan_mtu_to_ports(duthost, vlan_id, dut_ports)
+        for port in dut_ports:
+            # `config vlan member add` adds as tagged by default (omit -u).
+            duthost.shell("config vlan member add {} {}".format(vlan_id, port))
+        time.sleep(STORM_L2_CONFIG_SETTLE_SECONDS)
+        return removed_ips, removed_lag_members
+    except Exception:
+        # A later step failed after some members/IPs were already removed.
+        # Unwind with whatever we recorded so the DUT is not left with a
+        # half-empty PortChannel; then re-raise so the test still fails.
+        _restore_storm_ports(duthost, vlan_id, dut_ports, removed_ips,
+                             removed_lag_members)
+        raise
+
+
+def _restore_storm_ports(duthost, vlan_id, dut_ports, removed_ips, removed_lag_members=()):
+    """Undo :func:`_provision_l2_storm_ports`: drop the VLAN, then put back any
+    L3 addresses and LAG memberships that were removed."""
+    # Flush the FDB and let it drain before dropping the membership, so the
+    # teardown is not competing with a 12k-entry FDB still being aged out.
+    duthost.shell("sonic-clear fdb all", module_ignore_errors=True)
+    if not wait_until(STORM_FDB_FLUSH_TIMEOUT, 2, 0,
+                      lambda: get_fdb_dynamic_mac_count(duthost) == 0):
+        logger.warning("Dynamic FDB entries still present %ds after flush",
+                       STORM_FDB_FLUSH_TIMEOUT)
+    time.sleep(STORM_FDB_FLUSH_SETTLE_SECONDS)
+    for port in dut_ports:
+        duthost.shell("config vlan member del {} {}".format(vlan_id, port),
+                      module_ignore_errors=True)
+    duthost.shell("config vlan del {}".format(vlan_id),
+                  module_ignore_errors=True)
+    for port, prefix in removed_ips:
+        duthost.shell("config interface ip add {} {}".format(port, prefix),
+                      module_ignore_errors=True)
+    # LAG membership last: the member must be back in the PortChannel before
+    # the PortChannel's own L3 address means anything.
+    for pc, port in removed_lag_members:
+        duthost.shell("config portchannel member add {} {}".format(pc, port),
+                      module_ignore_errors=True)
+
+
+def _start_storm_sender(ptfhost, ifaces, router_mac, vlan_tag=None, pps=None,
+                        num_macs=STORM_NUM_MACS, mac_base=STORM_MAC_BASE,
+                        side_dwell=0.0):
     """Copy the storm script to ptfhost and launch it in background. Returns the pid.
 
-    If ``vlan_tag`` is provided, frames are 802.1Q-tagged with that VID.
+    ``ifaces`` is the list of PTF interfaces (two or more) the storm rotates
+    each source MAC across. If ``vlan_tag`` is provided, frames are 802.1Q-tagged
+    with that VID.
 
-    ``pps`` caps the aggregate send rate across both interfaces so the storm
-    stays just above the rate MAC_MOVE_GUARD needs in order to trip.
+    ``pps`` caps the aggregate send rate across all storm interfaces so the storm
+    stays just above the rate MAC_MOVE_GUARD needs in order to trip. ``None``
+    derives it from the guard config and ``len(ifaces)`` via :func:`_storm_pps`.
 
     ``side_dwell`` keeps each interface's FDB state visible before moving the
-    MACs to the other interface.
+    MACs to the next interface.
     """
+    if pps is None:
+        pps = _storm_pps(len(ifaces))
     ptfhost.copy(src=STORM_SENDER_LOCAL_PATH, dest=STORM_SENDER_REMOTE_PATH, mode="0755")
     ptfhost.shell("rm -f {}".format(STORM_SENDER_LOG), module_ignore_errors=True)
     vlan_arg = "--vlan-tag {} ".format(vlan_tag) if vlan_tag is not None else ""
     cmd = (
-        "nohup python3 {script} --iface-a {ia} --iface-b {ib} --router-mac {rmac} "
+        "nohup python3 {script} --ifaces {ifaces} --router-mac {rmac} "
         "--num-macs {n} --mac-base {base} --report-interval {ri} --pps {pps} "
         "--side-dwell {side_dwell} {vlan}> {log} 2>&1 & echo $!"
     ).format(
-        script=STORM_SENDER_REMOTE_PATH, ia=iface_a, ib=iface_b, rmac=router_mac,
-        n=STORM_NUM_MACS, base=STORM_MAC_BASE, ri=STORM_REPORT_INTERVAL,
+        script=STORM_SENDER_REMOTE_PATH, ifaces=",".join(ifaces), rmac=router_mac,
+        n=num_macs, base=mac_base, ri=STORM_REPORT_INTERVAL,
         vlan=vlan_arg, pps=pps, side_dwell=side_dwell,
         log=STORM_SENDER_LOG,
     )
@@ -364,27 +635,6 @@ def _remove_mac_move_guard_config(duthost):
     duthost.shell("rm -f {}".format(MMG_CONFIG_REMOTE_PATH), module_ignore_errors=True)
 
 
-def _add_vlan_with_tagged_members(duthost, vlan_id, members):
-    """Create ``vlan_id`` and add each entry in ``members`` as a tagged member.
-
-    ``members`` are the names returned by :func:`_vlan_member_parent` - either
-    a physical port or a PortChannel - i.e. the entities that appear in
-    VLAN_MEMBER rows.
-    """
-    duthost.shell("config vlan add {}".format(vlan_id))
-    for m in members:
-        # `config vlan member add` adds as tagged by default (omit -u).
-        duthost.shell("config vlan member add {} {}".format(vlan_id, m))
-
-
-def _remove_vlan_with_tagged_members(duthost, vlan_id, members):
-    for m in members:
-        duthost.shell("config vlan member del {} {}".format(vlan_id, m),
-                      module_ignore_errors=True)
-    duthost.shell("config vlan del {}".format(vlan_id),
-                  module_ignore_errors=True)
-
-
 def _get_port_oper_status(duthost, port_name):
     """Return APPL_DB PORT_TABLE oper_status for the given DUT port (or '' if unset)."""
     res = duthost.shell(
@@ -398,64 +648,60 @@ def _disabled_ports(duthost, port_names):
     return [p for p in port_names if _get_port_oper_status(duthost, p) == 'down']
 
 
-def _vlan_member_parent(conf_facts, physical_port):
-    """Return the VLAN_MEMBER name covering ``physical_port`` (the port itself
-    or the PortChannel that contains it). FDB entries reference this name."""
-    portchannels = conf_facts.get('PORTCHANNEL', {})
-    for vlan_members in conf_facts.get('VLAN_MEMBER', {}).values():
-        for ifname in vlan_members:
-            if ifname == physical_port:
-                return ifname
-            if ifname in portchannels and physical_port in \
-                    portchannels[ifname].get('members', []):
-                return ifname
-    return physical_port
-
-
 def test_fdb_mac_move_guard_disable_port(duthosts, fanouthosts, rand_one_dut_hostname,
-                                         ptfhost, tbinfo):
+                                         ptfhost, tbinfo, loganalyzer):
     """
     Validate the MAC_MOVE_GUARD feature end-to-end:
 
-      1. Configure MAC_MOVE_GUARD (GLOBAL) with action=DISABLE_PORT,
+      1. Configure a dedicated VLAN with a minimum number of tagged L2 member
+         ports (see :func:`_provision_l2_storm_ports`).
+      2. Configure MAC_MOVE_GUARD (GLOBAL) with action=DISABLE_PORT,
          threshold=100, detect_interval=20s (20 and 60s on VPP),
-         action_interval=60s.
-      2. Drive a MAC-move storm from PTF on two VLAN-member ports so the
-         per-MAC move count crosses the configured threshold.
-      3. Verify that one of the two DUT ports is disabled by the guard.
-      4. Stop the storm and verify the disabled port auto-recovers after
-         action_interval (60s).
+         action_interval=120s.
+      3. Drive a MAC-move storm from PTF across those ports so the per-MAC move
+         count crosses the configured threshold.
+      4. Verify that one of the storm ports is disabled by the guard.
+      5. Stop the storm and verify the disabled port auto-recovers after
+         action_interval (120s).
     """
 
     fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
 
     duthost = duthosts[rand_one_dut_hostname]
     _skip_if_mmg_action_unsupported(duthost, "DISABLE_PORT")
+    # The guard's port-down flush races the storm's MOVE and LEARN adds.
+    _ignore_dnx_fdb_flush_race(duthost, loganalyzer)
     conf_facts = duthost.config_facts(host=duthost.hostname, source="persistent")['ansible_facts']
     mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
     router_mac = duthost.facts['router_mac']
 
-    ptf_a, ptf_b, vlan_id, iface_a, iface_b, dut_a, dut_b = \
-        _select_two_vlan_member_ptf_ports(conf_facts, ptfhost, mg_facts)
-    candidate_ports = [dut_a, dut_b]
-    logger.info("MAC_MOVE_GUARD test on vlan {}: PTF {} ({}) <-> DUT {}, "
-                "PTF {} ({}) <-> DUT {}"
-                .format(vlan_id, ptf_a, iface_a, dut_a, ptf_b, iface_b, dut_b))
+    vlan_id = STORM_VLAN_TAG
+    storm_ports = _select_storm_ports(conf_facts, ptfhost, mg_facts)
+    candidate_ports = [p[0] for p in storm_ports]
+    ptf_ifaces = [p[2] for p in storm_ports]
+    logger.info("MAC_MOVE_GUARD test on vlan %d (tagged) with storm ports %s",
+                vlan_id, storm_ports)
 
+    removed_ips, removed_lags = _provision_l2_storm_ports(duthost, conf_facts, vlan_id,
+                                                          candidate_ports)
+    logger.info("Created VLAN %d with tagged members %s (removed L3 addresses: %s)",
+                vlan_id, candidate_ports, removed_ips)
     is_vpp = duthost.facts.get("asic_type") == "vpp"
     mmg_config = VPP_MAC_MOVE_GUARD_CONFIG if is_vpp else MAC_MOVE_GUARD_CONFIG
-    _apply_mac_move_guard_config(duthost, mmg_config)
-    logger.info("Applied MAC_MOVE_GUARD config: {}".format(mmg_config))
 
     pid = None
     try:
+        _apply_mac_move_guard_config(duthost, mmg_config)
+        logger.info("Applied MAC_MOVE_GUARD config: {}".format(mmg_config))
+
+        pps = _storm_pps(len(ptf_ifaces), VPP_MAC_MOVE_GUARD_THRESHOLD,
+                         VPP_MAC_MOVE_GUARD_DETECT_INTERVAL) if is_vpp else None
         pid = _start_storm_sender(
-            ptfhost, iface_a, iface_b, router_mac,
-            pps=VPP_STORM_PPS if is_vpp else STORM_PPS,
+            ptfhost, ptf_ifaces, router_mac, vlan_tag=STORM_VLAN_TAG, pps=pps,
             side_dwell=VPP_STORM_SIDE_DWELL_SECONDS if is_vpp else 0.0)
         logger.info("MAC-move storm sender started on ptfhost (pid={})".format(pid))
 
-        # Phase 1: wait for the guard to disable one of the two ports.
+        # Phase 1: wait for the guard to disable one of the storm ports.
         pytest_assert(
             wait_until(MMG_TIMEOUT, 1, 0,
                        lambda: bool(_disabled_ports(duthost, candidate_ports))),
@@ -463,7 +709,7 @@ def test_fdb_mac_move_guard_disable_port(duthosts, fanouthosts, rand_one_dut_hos
             .format(candidate_ports, MMG_TIMEOUT)
         )
         first_disabled = _disabled_ports(duthost, candidate_ports)
-        # The guard disables exactly one of the two ports on which the moves are seen.
+        # The guard disables one of the ports on which the moves are seen.
         disabled_port = first_disabled[0]
         disable_time = time.time()
         logger.info("MAC_MOVE_GUARD disabled port: {}".format(disabled_port))
@@ -495,6 +741,7 @@ def test_fdb_mac_move_guard_disable_port(duthosts, fanouthosts, rand_one_dut_hos
         for p in candidate_ports:
             duthost.shell("config interface startup {}".format(p),
                           module_ignore_errors=True)
+        _restore_storm_ports(duthost, vlan_id, candidate_ports, removed_ips, removed_lags)
         fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
 
 
@@ -544,10 +791,15 @@ def _asic_db_keys(duthost, pattern):
     return [k.strip() for k in out.splitlines() if k.strip()] if out else []
 
 
-def _find_pre_ingress_acl_table(duthost):
-    """Return the bare-hex OID of the ACL table currently bound to
-    ``SAI_SWITCH_ATTR_PRE_INGRESS_ACL`` on the switch object, or ``None`` if
-    the attribute is unset / oid:0x0.
+def _find_learn_disable_acl_table(duthost):
+    """Return ``(bare_hex_oid, expected_stage)`` for the ACL table macmoveguard
+    bound to a switch ACL slot, or ``(None, None)`` if neither slot is bound.
+
+    The stage is platform-dependent: macmoveguard probes
+    ``SAI_ACL_ACTION_TYPE_SET_DO_NOT_LEARN`` at PRE_INGRESS first (XGS/VFP) and
+    falls back to INGRESS on platforms with no PRE_INGRESS ACL stage
+    (broadcom-dnx / iPMF), binding the table to the matching switch slot. So we
+    check both slots rather than assuming PRE_INGRESS.
 
     Used by the DLOMWA test to discover the table OID without consulting
     STATE_DB. The orch creates the table and writes the bind at config-apply
@@ -556,13 +808,32 @@ def _find_pre_ingress_acl_table(duthost):
     """
     for sw_key in _asic_db_keys(duthost, "ASIC_STATE:SAI_OBJECT_TYPE_SWITCH:*"):
         attrs = _asic_db_hgetall(duthost, sw_key)
-        raw = attrs.get('SAI_SWITCH_ATTR_PRE_INGRESS_ACL')
-        if not raw or not raw.startswith('oid:'):
-            continue
-        oid = raw[len('oid:'):]
-        if oid and oid != '0x0':
-            return oid
-    return None
+        for slot, stage in (('SAI_SWITCH_ATTR_PRE_INGRESS_ACL',
+                             'SAI_ACL_STAGE_PRE_INGRESS'),
+                            ('SAI_SWITCH_ATTR_INGRESS_ACL',
+                             'SAI_ACL_STAGE_INGRESS')):
+            raw = attrs.get(slot)
+            if not raw or not raw.startswith('oid:'):
+                continue
+            oid = raw[len('oid:'):]
+            if not oid or oid == '0x0':
+                continue
+            # Nothing else binds the PRE_INGRESS slot, but the INGRESS slot is
+            # shared with regular switch-bound ACLs, so match our table's
+            # action-type signature before claiming it as ours.
+            if stage == 'SAI_ACL_STAGE_INGRESS' and not _acl_table_sets_do_not_learn(duthost, oid):
+                continue
+            return oid, stage
+    return None, None
+
+
+def _acl_table_sets_do_not_learn(duthost, table_oid):
+    """True if the ASIC_DB ACL table ``table_oid`` (bare hex) advertises
+    ``SAI_ACL_ACTION_TYPE_SET_DO_NOT_LEARN`` in its action-type list."""
+    attrs = _asic_db_hgetall(
+        duthost, "ASIC_STATE:SAI_OBJECT_TYPE_ACL_TABLE:oid:" + table_oid)
+    return 'SAI_ACL_ACTION_TYPE_SET_DO_NOT_LEARN' in attrs.get(
+        'SAI_ACL_TABLE_ATTR_ACL_ACTION_TYPE_LIST', '')
 
 
 def _find_dlomwa_acl_entry(duthost, table_oid):
@@ -710,12 +981,16 @@ def test_fdb_mac_move_guard_disable_mac_learning(duthosts, fanouthosts,
     All assertions are made against ASIC_DB; DLOMWA writes nothing to
     STATE_DB.
 
+      0. Configure a dedicated VLAN with a minimum number of tagged L2 member
+         ports (see :func:`_provision_l2_storm_ports`) and use those to cause
+         the MAC moves.
       1. Configure MAC_MOVE_GUARD with action=DISABLE_LEARN_ON_MAC_WITH_ACL
          and a long action_interval so the bad MAC cannot age out while we
          observe orchagent behaviour.
-      2. Wait for the orch to create the pre-ingress ACL table and bind it
-         via SAI_SWITCH_ATTR_PRE_INGRESS_ACL; capture its OID. Verify the
-         table's stage / match fields / action_list in ASIC_DB.
+      2. Wait for the orch to create the learn-disable ACL table and bind it
+         to its stage's switch ACL slot (PRE_INGRESS on XGS, INGRESS on
+         broadcom-dnx); capture its OID. Verify the table's stage / match
+         fields / action_list in ASIC_DB.
       3. Drive a MAC-move storm so a per-MAC threshold is crossed; wait
          for an ACL entry to appear in ASIC_DB whose TABLE_ID points at
          our table. Extract its SRC_MAC as the tracked MAC and verify the
@@ -741,93 +1016,96 @@ def test_fdb_mac_move_guard_disable_mac_learning(duthosts, fanouthosts,
 
     _skip_if_mmg_action_unsupported(duthost, "DISABLE_LEARN_ON_MAC_WITH_ACL")
 
-    ptf_a, ptf_b, _selected_vlan_id, iface_a, iface_b, dut_a, dut_b = \
-        _select_two_vlan_member_ptf_ports(conf_facts, ptfhost, mg_facts)
     # The storm tags frames with STORM_VLAN_TAG; the DUT classifies them into
-    # that VLAN at ingress (provided the ports are tagged members), so all FDB
-    # moves and the ACL entry are scoped to STORM_VLAN_TAG - not whatever VLAN
-    # port-selection happened to pick.
+    # that VLAN at ingress (the storm ports are made tagged members of it), so
+    # all FDB moves and the ACL entry are scoped to STORM_VLAN_TAG.
     vlan_id = STORM_VLAN_TAG
-    vlan100_members = sorted(set([
-        _vlan_member_parent(conf_facts, dut_a),
-        _vlan_member_parent(conf_facts, dut_b),
-    ]))
-    logger.info("DISABLE_LEARN_ON_MAC test on vlan %d (tagged), PTF %d (%s) <-> DUT %s, "
-                "PTF %d (%s) <-> DUT %s; tagged members: %s",
-                vlan_id, ptf_a, iface_a, dut_a, ptf_b, iface_b, dut_b,
-                vlan100_members)
+    storm_ports = _select_storm_ports(conf_facts, ptfhost, mg_facts)
+    vlan_members = [p[0] for p in storm_ports]
+    ptf_ifaces = [p[2] for p in storm_ports]
+    logger.info("DISABLE_LEARN_ON_MAC test on vlan %d (tagged) with storm ports %s",
+                vlan_id, storm_ports)
 
-    _add_vlan_with_tagged_members(duthost, vlan_id, vlan100_members)
-    logger.info("Created VLAN %d with tagged members %s", vlan_id, vlan100_members)
+    removed_ips, removed_lags = _provision_l2_storm_ports(duthost, conf_facts, vlan_id,
+                                                          vlan_members)
+    logger.info("Created VLAN %d with tagged members %s (removed L3 addresses: %s)",
+                vlan_id, vlan_members, removed_ips)
 
-    _apply_mac_move_guard_config(duthost, DISABLE_LEARN_ON_MAC_GUARD_CONFIG)
-    logger.info("Applied MAC_MOVE_GUARD config: %s",
-                DISABLE_LEARN_ON_MAC_GUARD_CONFIG)
-
-    # The "BAD MAC ... continues to move" log used by the PHASE 4 quiescence
-    # check is emitted at INFO level by macmoveguardorch (NOTICE would flood
-    # the log under a real storm). Bump orchagent's log level to INFO so
-    # those lines reach syslog while the test is running.
     original_loglevel = _get_orchagent_loglevel(duthost)
-    _set_orchagent_loglevel(duthost, "INFO")
-    logger.info("Bumped orchagent log level to INFO (was %r)",
-                original_loglevel or "default")
-
     pid = None
+    rate_limit_edited = []
     try:
-        side_dwell = (VPP_STORM_SIDE_DWELL_SECONDS
-                      if duthost.facts.get("asic_type") == "vpp" else 0.0)
-        pid = _start_storm_sender(
-            ptfhost, iface_a, iface_b, router_mac, vlan_tag=STORM_VLAN_TAG,
-            side_dwell=side_dwell)
+        _apply_mac_move_guard_config(duthost, DISABLE_LEARN_ON_MAC_GUARD_CONFIG)
+        logger.info("Applied MAC_MOVE_GUARD config: %s",
+                    DISABLE_LEARN_ON_MAC_GUARD_CONFIG)
+
+        # Disable rsyslog rate-limiting in swss container(s) so the quiet-tail
+        # assertion in PHASE 4 is not skewed by dropped "continues to move" lines.
+        rate_limit_edited = disable_swss_rsyslog_rate_limit(duthost)
+        logger.info("Disabled swss rsyslog rate-limiting on containers: %s",
+                    rate_limit_edited)
+
+        # The "BAD MAC ... continues to move" log used by the PHASE 4 quiescence
+        # check is emitted at INFO level by macmoveguardorch (NOTICE would flood
+        # the log under a real storm). Bump orchagent's log level to INFO so
+        # those lines reach syslog while the test is running.
+        _set_orchagent_loglevel(duthost, "INFO")
+        logger.info("Bumped orchagent log level to INFO (was %r)",
+                    original_loglevel or "default")
+
+        is_vpp = duthost.facts.get("asic_type") == "vpp"
+        side_dwell = VPP_STORM_SIDE_DWELL_SECONDS if is_vpp else 0.0
+        pid = _start_storm_sender(ptfhost, ptf_ifaces, router_mac,
+                                  vlan_tag=STORM_VLAN_TAG, side_dwell=side_dwell)
         logger.info("MAC-move storm sender started on ptfhost (pid=%s, vlan_tag=%d)",
                     pid, STORM_VLAN_TAG)
 
-        # Phase 1: wait for the orch to create the pre-ingress ACL table and
-        # bind it via SAI_SWITCH_ATTR_PRE_INGRESS_ACL. This happens at
+        # Phase 1: wait for the orch to create the learn-disable ACL table and
+        # bind it to the switch ACL slot for its stage. This happens at
         # config-apply time (independently of any storm-induced detection),
         # so it's the earliest observable proof that the DLOMWA action is
-        # active. Captures the table OID we'll need for Phases 2 and 3.
-        logger.info("===== PHASE 1: waiting (up to %ds) for pre-ingress ACL "
+        # active. Captures the table OID we'll need for Phases 2 and 3, plus
+        # the stage the platform resolved to.
+        logger.info("===== PHASE 1: waiting (up to %ds) for learn-disable ACL "
                     "table to be created and bound in ASIC_DB =====",
                     MMG_TIMEOUT)
         acl_table_oid_holder = {}
 
         def _table_bound():
-            oid = _find_pre_ingress_acl_table(duthost)
+            oid, stage = _find_learn_disable_acl_table(duthost)
             if oid:
                 acl_table_oid_holder['oid'] = oid
+                acl_table_oid_holder['stage'] = stage
                 return True
             return False
 
         pytest_assert(
             wait_until(MMG_TIMEOUT, 2, 0, _table_bound),
-            "MAC_MOVE_GUARD did not bind a pre-ingress ACL table within {}s"
+            "MAC_MOVE_GUARD did not bind a learn-disable ACL table within {}s"
             .format(MMG_TIMEOUT)
         )
         acl_table_oid = acl_table_oid_holder['oid']
-        logger.info("===== PHASE 1: DONE (pre-ingress ACL table OID: %s) =====",
-                    acl_table_oid)
+        expected_acl_stage = acl_table_oid_holder['stage']
+        logger.info("===== PHASE 1: DONE (learn-disable ACL table OID: %s, "
+                    "stage: %s) =====", acl_table_oid, expected_acl_stage)
 
         # Phase 2: verify the shared ACL table exists in ASIC_DB with the
         # expected stage, match fields, and action_list.
         logger.info("===== PHASE 2: verifying ACL table %s in ASIC_DB =====",
                     acl_table_oid)
-        # _find_pre_ingress_acl_table returns the OID as bare hex; ASIC_DB
+        # _find_learn_disable_acl_table returns the OID as bare hex; ASIC_DB
         # keys it with the "oid:" prefix.
         table_key = ("ASIC_STATE:SAI_OBJECT_TYPE_ACL_TABLE:oid:" +
                      acl_table_oid)
         pytest_assert(_asic_db_key_exists(duthost, table_key),
                       "ACL table {} not present in ASIC_DB".format(table_key))
         table_attrs = _asic_db_hgetall(duthost, table_key)
-        # SET_DO_NOT_LEARN is only supported at PRE_INGRESS; macmoveguardorch
-        # programs the table with SAI_ACL_STAGE_PRE_INGRESS and binds it to
-        # SAI_SWITCH_ATTR_PRE_INGRESS_ACL.
+        # The table's stage must agree with the switch ACL slot it was bound to
+        # (PRE_INGRESS/VFP on XGS, INGRESS/iPMF on broadcom-dnx).
         pytest_assert(
-            table_attrs.get('SAI_ACL_TABLE_ATTR_ACL_STAGE')
-            == 'SAI_ACL_STAGE_PRE_INGRESS',
-            "ACL table {} stage is not PRE_INGRESS: {}"
-            .format(table_key, table_attrs)
+            table_attrs.get('SAI_ACL_TABLE_ATTR_ACL_STAGE') == expected_acl_stage,
+            "ACL table {} stage is not {}: {}"
+            .format(table_key, expected_acl_stage, table_attrs)
         )
         for fld in ('SAI_ACL_TABLE_ATTR_FIELD_SRC_MAC',
                     'SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID'):
@@ -1003,5 +1281,6 @@ def test_fdb_mac_move_guard_disable_mac_learning(duthosts, fanouthosts,
         logger.info("storm sender log tail:\n%s", tail.get('stdout', ''))
         _remove_mac_move_guard_config(duthost)
         _set_orchagent_loglevel(duthost, original_loglevel)
-        _remove_vlan_with_tagged_members(duthost, vlan_id, vlan100_members)
+        restore_swss_rsyslog_rate_limit(duthost, rate_limit_edited)
+        _restore_storm_ports(duthost, vlan_id, vlan_members, removed_ips, removed_lags)
         fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
