@@ -1341,6 +1341,15 @@ platform_tests/mgmt/test_mgmt_flap.py::test_mgmt_interface_stress_flap_console:
       - "eth_mgmt_ctrl_available==False"
 
 #######################################
+#####           nexthop           #####
+#######################################
+platform_tests/nexthopai:
+  skip:
+    reason: "Nexthop hardware-specific tests only supported on Nexthop platforms"
+    conditions:
+      - "'x86_64-nexthop_' not in platform"
+
+#######################################
 #####            sfp              #####
 #######################################
 
