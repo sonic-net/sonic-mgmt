@@ -22,19 +22,24 @@ logger = logging.getLogger(__name__)
 # constants based on existing PFCWD storm tests
 PFC_QUEUE = 4
 # pfc_gen_brcm_xgs.py waits up to 30 s for the fanout to enable PFC transmit before it
-# sends anything, so history gets that long plus time to record the pause
+# sends anything (sonic-net/sonic-mgmt#29179), so history gets that long plus time to
+# record the pause
 HISTORY_UPDATE_TIMEOUT = 45
 HISTORY_UPDATE_INTERVAL = 2
-# a storm must outlast the history wait, the accuracy sample and the CLI reads, about 55 s;
-# 1,000,000 frames from a CPU sender at ~145k fps lasted 7 s. Every test and fixture stops
-# its storm, so the count only bounds a storm that nothing stops
+# a storm must outlast the history wait, the detection wait, the accuracy sample and the
+# CLI reads, about 65 s; 1,000,000 frames from a CPU sender at ~145k fps lasted 7 s. Every
+# test and fixture stops its storm, so the count and the T2 send period only bound a storm
+# that nothing stops
 PFC_FRAMES_COUNT = 100000000
-T2_PFC_SEND_PERIOD = 60
+T2_PFC_SEND_PERIOD = 90
 
 # history must keep its rate after drop or forward mitigates the queue, not only under alert
 PFCWD_ACTIONS = ["alert", "drop", "forward"]
 
 ACCURACY_SAMPLE_SECONDS = 5
+# detection takes the watchdog's detect time plus a poll; 10 s leaves room on large switches
+DETECT_TIMEOUT_SECONDS = 10
+DETECT_POLL_SECONDS = 1
 CUMULATIVE_STORM_COUNT = 3
 # recent rx pause timestamp has resolution of 1 second, so we need to wait > 1 second
 TIMESTAMP_SETTLE_SECONDS = 1.1
@@ -280,11 +285,13 @@ def stat_history_test_setup(request, stat_history_setup):
         action=getattr(request, "param", "alert"),
     )
 
-    # Wait for two at least PFCWD polls before taking a new test baseline.
+    # Wait for at least two PFCWD polls, and for the port counter's next poll, before taking a
+    # new test baseline, so the baseline total includes the previous test's storm.
     time.sleep(
         max(
             TIMESTAMP_SETTLE_SECONDS,
             UNPAUSED_POLL_COUNT * poll_interval_ms / 1000.0,
+            _port_counter_poll_seconds(duthost, port) + PORT_COUNTER_SETTLE_MARGIN_SECONDS,
         )
     )
     # Enable collection once the queue unpaused
@@ -373,6 +380,18 @@ def test_pfcwd_stat_history_accuracy(stat_history_test_setup):
             ),
         )
 
+        # Sample only once PFCWD has detected the storm and applied its action: a sample from
+        # before detection could pass even if history stopped under drop or forward.
+        pytest_assert(
+            wait_until(
+                DETECT_TIMEOUT_SECONDS,
+                DETECT_POLL_SECONDS,
+                0,
+                lambda: _storm_detect_count(duthost, port, PFC_QUEUE) > detected_before,
+            ),
+            "PFCWD did not detect the storm on {} PFC{}".format(port, PFC_QUEUE),
+        )
+
         # sample history before and after the wait period
         history_start, sample_start = _sample_history(
             duthost, port, PFC_QUEUE
@@ -380,19 +399,12 @@ def test_pfcwd_stat_history_accuracy(stat_history_test_setup):
         pytest_assert(history_start is not None, "Failed to read initial history")
         time.sleep(ACCURACY_SAMPLE_SECONDS)
 
-        # Take the ending counter sample while the queue is still paused.
+        # Take the ending counter sample while the storm is still running.
         history_end, sample_end = _sample_history(duthost, port, PFC_QUEUE)
         pytest_assert(history_end is not None, "Failed to read final history")
-        detected_during = _storm_detect_count(duthost, port, PFC_QUEUE)
     finally:
         storm.stop_storm()
         storm_stop = time.monotonic()
-
-    # without a detection the queue was never mitigated, so the action went untested
-    pytest_assert(
-        detected_during > detected_before,
-        "PFCWD did not detect the storm on {} PFC{}".format(port, PFC_QUEUE),
-    )
 
     # time delta between reported recent pause time
     estimated_elapsed_us = (
