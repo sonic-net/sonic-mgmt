@@ -37,6 +37,9 @@ all:
           - t0-118
           - t0-backend
           - t0-88-o8c80
+          - t0-isolated-d24u4s4-asic0
+          - t0-isolated-d24u4s4-asic1
+          - t0-isolated-d48u8s8-2asic
           - dualtor
           - dualtor-vpp
           - dualtor-56
@@ -88,6 +91,7 @@ all:
         vlab-10:
         vlab-11:
         vlab-12:
+        vlab-13:
         vlab-8k-01:
         vlab-c-01:
         vlab-t2-1-1:
@@ -134,6 +138,9 @@ all:
         ptf-10:
           ansible_host: 10.250.0.121
           ansible_hostv6: fec0::ffff:afb:10
+        ptf-11:
+          ansible_host: 10.250.0.138
+          ansible_hostv6: fec0::ffff:afa:8a
     sonic:
       vars:
         mgmt_subnet_mask_length: 24
@@ -347,6 +354,20 @@ all:
           serial_port: 9024
           ansible_password: password
           ansible_user: admin
+        vlab-13:
+          ansible_host: 10.250.0.137
+          ansible_hostv6: fec0::ffff:afa:89
+          type: kvm
+          hwsku: msft_two_asic_isolated_vs
+          serial_port: 9030
+          num_asics: 2
+          ansible_password: password
+          ansible_user: admin
+          iface_speed: 40000
+          start_topo_service: True
+          frontend_asics: [0,1]
+          loopback4096_ip: [8.0.0.0/32, 8.0.0.1/32]
+          loopback4096_ipv6: [2603:10e2:400::/128, 2603:10e2:400::1/128]
         vlab-8k-01:
           ansible_host: 10.250.0.201
           ansible_hostv6: fec0::ffff:afa:1

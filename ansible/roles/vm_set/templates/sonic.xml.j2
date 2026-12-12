@@ -14,6 +14,13 @@
     <model fallback='forbid'/>
     <topology sockets='1' dies='1' cores='8' threads='2'/>
   </cpu>
+{% elif hwsku == 'msft_two_asic_isolated_vs' %}
+  <memory unit='GB'>8</memory>
+  <vcpu placement='static'>8</vcpu>
+  <cpu mode='host-model'>
+    <model fallback='forbid'/>
+    <topology sockets='1' dies='1' cores='4' threads='2'/>
+  </cpu>
 {% elif hwsku == 'cisco-8101-p4-32x100-vs' %}
   <memory unit='GB'>8</memory>
   <currentMemory unit='GiB'>8</currentMemory>
