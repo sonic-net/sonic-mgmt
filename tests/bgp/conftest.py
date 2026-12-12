@@ -13,6 +13,7 @@ import tempfile
 
 from jinja2 import Template
 from tests.bgp.constants import SHOW_IP_INTERFACE_CMD
+from tests.bgp.bgp_unnumbered_helpers import unnumbered_neighbors  # noqa: F401
 from tests.common.helpers.assertions import pytest_assert as pt_assert
 from tests.common.helpers.generators import generate_ips
 from tests.common.helpers.parallel import parallel_run
@@ -32,6 +33,55 @@ from tests.common.devices.sonic import SonicHost
 from tests.common.devices.csonic import CsonicHost
 
 logger = logging.getLogger(__name__)
+
+
+def pytest_collection_modifyitems(config, items):
+    if not config.getoption("--bgp-unnumbered-by-role", default=False):
+        return
+    if len(items) != 1 or items[0].name != "test_bgp_unnumbered_by_role":
+        raise pytest.UsageError("Run test_bgp_unnumbered_roles.py alone with --bgp-unnumbered-by-role")
+    marker = items[0].get_closest_marker("sanity_check")
+    if (not config.getoption("--bgp-unnumbered-no-rollback")
+            or config.getoption("--bgp-unnumbered-keep-config")
+            or config.getoption("allow_recover", default=False)
+            or (marker and marker.kwargs.get("allow_recover"))):
+        raise pytest.UsageError("Role workflow requires --bgp-unnumbered-no-rollback without keep-config or recovery")
+    configure = config.getoption("--bgp-unnumbered-configure")
+    if configure != config.getoption("--bgp-unnumbered-rollback-on-success"):
+        raise pytest.UsageError(
+            "For role conversion, pass --bgp-unnumbered-configure and --bgp-unnumbered-rollback-on-success together"
+        )
+    if config.getoption("numprocesses", default=0) not in (None, 0):
+        raise pytest.UsageError("Role workflow must run serially (-n 0)")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if report.when == "call" and report.passed and not hasattr(report, "wasxfail"):
+        passed = getattr(item.session, "_bgp_unnumbered_passed", None)
+        if passed is not None:
+            passed.add(item.nodeid)
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_sessionfinish(session, exitstatus):
+    yield
+    rollback = getattr(session, "_bgp_unnumbered_rollback", None)
+    if rollback is None:
+        return
+    if exitstatus != pytest.ExitCode.OK or session.exitstatus != pytest.ExitCode.OK:
+        return
+    if session._bgp_unnumbered_passed != {item.nodeid for item in session.items}:
+        logger.error("Not all selected cases passed; retaining configuration, lock and backups")
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        return
+    try:
+        rollback()
+    except (Exception, pytest.fail.Exception) as exc:
+        logger.error("Numbered rollback failed; retain the lock and backups: %s", exc)
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def check_results(results):
@@ -849,6 +899,74 @@ def pytest_addoption(parser):
     Adds options to pytest that are used by bgp suppress fib pending test
     """
 
+    parser.addoption(
+        "--bgp-unnumbered-neighbor",
+        default=None,
+        help="Inventory peer on link A: preconfigured unnumbered or explicitly opted-in numbered conversion",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-transit-neighbor",
+        default=None,
+        help="Second inventory neighbor; numbered or unnumbered according to the selected test scenario",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-ceos-docker",
+        action="store_true",
+        help="Run preconfigured cEOS verification through docker exec on the inventory VM host",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-configure",
+        action="store_true",
+        default=False,
+        help="Convert the ordinary scenario's peer A link; restore by default unless keep-config is selected",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-flap-after-conversion",
+        action="store_true",
+        dest="bgp_unnumbered_flap_after_conversion",
+        default=True,
+        help="Bounce only the converted SONiC ports before verification (default)",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-no-flap-after-conversion",
+        action="store_false",
+        dest="bgp_unnumbered_flap_after_conversion",
+        default=True,
+        help="Verify a conversion without the SONiC port flap workaround",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-allow-disruptive-restore",
+        action="store_true",
+        default=False,
+        help="Acknowledge exclusive lab use and full EOS/SONiC configuration restoration with config reload",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-no-rollback",
+        action="store_true",
+        help="Preserve the DUT state during verification or conversion; do not automatically roll back",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-by-role",
+        action="store_true",
+        help="Select links by DUT role and their running BGP mode in test_bgp_unnumbered_roles.py",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-seed",
+        type=int,
+        default=None,
+        help="Reproduce role-based selection among eligible peers",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-rollback-on-success",
+        action="store_true",
+        help="Restore converted links only after validation and teardown pass",
+    )
+    parser.addoption(
+        "--bgp-unnumbered-keep-config",
+        action="store_true",
+        default=False,
+        help="Retain a successfully converted running configuration and backups for inspection, even if tests fail",
+    )
     parser.addoption(
         "--bgp_suppress_fib_pending",
         action="store_true",
