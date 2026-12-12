@@ -559,7 +559,7 @@ def is_virtual_platform(duthost):
     return duthost.facts.get("platform") == "x86_64-kvm_x86_64-r0"
 
 
-def is_mellanox_fanout(duthost, localhost):
+def is_mellanox_fanout(duthost, localhost, port=None):
     # Ansible localhost fixture which calls ansible playbook on the local host
 
     if is_virtual_platform(duthost):
@@ -572,8 +572,17 @@ def is_mellanox_fanout(duthost, localhost):
         logger.info("Get dut_facts failed, reason:{}".format(e.results['msg']))
         return False
 
-    intf = list(dut_facts["device_conn"][duthost.hostname].keys())[0]
-    fanout_host = dut_facts["device_conn"][duthost.hostname][intf]["peerdevice"]
+    dev_conn = dut_facts["device_conn"].get(duthost.hostname, {})
+    if not dev_conn:
+        return False
+    if port is not None:
+        if port not in dev_conn:
+            logger.info("Port {} not found in device_conn for {}".format(port, duthost.hostname))
+            return False
+        intf = port
+    else:
+        intf = list(dev_conn.keys())[0]
+    fanout_host = dev_conn[intf]["peerdevice"]
 
     try:
         fanout_facts = \
