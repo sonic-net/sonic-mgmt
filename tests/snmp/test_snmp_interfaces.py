@@ -27,18 +27,21 @@ COUNTER_VALUE = 5000
 
 
 @pytest.fixture()
-def disable_conterpoll(duthosts, enum_rand_one_per_hwsku_hostname):
+def disable_conterpoll(duthosts, enum_rand_one_per_hwsku_hostname, enum_frontend_asic_index):
     """
     Disable conterpoll for RIF and PORT and re-enable it when TC finished
     :param duthosts: DUT hosts object
     :param enum_rand_one_per_hwsku_hostname: hostname of the DUT to run the test on
+    :param enum_frontend_asic_index: ASIC under test on multi-ASIC DUTs
     """
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-    ConterpollHelper.disable_counterpoll(duthost, counter_type_list=[CounterpollConstants.PORT,
-                                                                     CounterpollConstants.RIF])
-    yield
-    ConterpollHelper.enable_counterpoll(duthost, counter_type_list=[CounterpollConstants.PORT,
+    # counterpoll only updates the namespace it runs in, so target the ASIC under test on multi-ASIC DUTs
+    target = duthost.asic_instance(enum_frontend_asic_index) if duthost.is_multi_asic else duthost
+    ConterpollHelper.disable_counterpoll(target, counter_type_list=[CounterpollConstants.PORT,
                                                                     CounterpollConstants.RIF])
+    yield
+    ConterpollHelper.enable_counterpoll(target, counter_type_list=[CounterpollConstants.PORT,
+                                                                   CounterpollConstants.RIF])
 
 
 @pytest.fixture(scope="module")
@@ -55,14 +58,15 @@ def snmp_interfaces_module_facts(duthosts, enum_rand_one_per_hwsku_hostname, loc
         community=creds_all_duts[duthost.hostname]["snmp_rocommunity"], wait=True)['ansible_facts']
 
 
-def get_interfaces(duthost, tbinfo):
+def get_interfaces(duthost, tbinfo, ns_arg=""):
     """
     Method to get interfaces for testing
     :param duthost: DUT host object
+    :param ns_arg: netns command prefix of the ASIC to pick interfaces from (multi-ASIC only)
     :return: RIF interface name in case available in topo. If not - return Port Channel name and interface in Port
      Channel
     """
-    rif_counters = parse_rif_counters(duthost.command("show interfaces counters rif")["stdout_lines"])
+    rif_counters = parse_rif_counters(duthost.command(f"{ns_arg}show interfaces counters rif")["stdout_lines"])
     for interface in rif_counters:
         if 'Eth' in interface:
             return [interface], interface
@@ -73,29 +77,33 @@ def get_interfaces(duthost, tbinfo):
                 continue
             return mg_facts["minigraph_portchannels"][interface]['members'], interface
     pytest.skip("No RIF interfaces nor PortChannels, skipping the test")
+    return None, None  # not reached: pytest.skip raises
 
 
-def get_oid_for_interface(duthost, table_name, interface_name):
+def get_oid_for_interface(duthost, table_name, interface_name, database="database"):
     """
     Method to get interface oid from Counters DB
     :param duthost: DUT host object
     :param table_name: table name
     :param interface_name: interface name
+    :param database: database container of the ASIC owning the interface
     :return: oid for specific interface
     """
-    return duthost.command(f"docker exec -i database redis-cli --raw -n 2 HMGET "
+    return duthost.command(f"docker exec -i {database} redis-cli --raw -n 2 HMGET "
                            f"{table_name} {interface_name}")["stdout"]
 
 
-def set_counters_value(duthost, interface_oid, counter_name, counter_value):
+def set_counters_value(duthost, interface_oid, counter_name, counter_value, database=None):
     """
     Method to set interface counter value in Counters DB
     :param duthost: DUT host object
     :param interface_oid: oid value
     :param counter_name: counter name
     :param counter_value: counter value
+    :param database: database container of the ASIC owning the interface (multi-ASIC only)
     """
-    duthost.command(f"sudo redis-cli -n 2 hset COUNTERS:{interface_oid} {counter_name} {counter_value}")
+    redis_cli = f"docker exec {database} redis-cli" if database else "sudo redis-cli"
+    duthost.command(f"{redis_cli} -n 2 hset COUNTERS:{interface_oid} {counter_name} {counter_value}")
 
 
 def get_port_interface_counter(duthost, interface_name):
@@ -431,32 +439,40 @@ def test_snmp_interfaces_mibs(duthosts, enum_rand_one_per_hwsku_hostname, snmp_i
 
 
 @pytest.fixture()
-def injected_snmp_rif_counter_fields(duthosts, enum_rand_one_per_hwsku_hostname, disable_conterpoll):
+def injected_snmp_rif_counter_fields(duthosts, enum_rand_one_per_hwsku_hostname, enum_frontend_asic_index,
+                                     disable_conterpoll):
     """Restore the two injected RIF fields, then reset the CLI counter baselines."""
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    asic = duthost.asic_instance(enum_frontend_asic_index)
+    database = asic.get_docker_name("database") if duthost.is_multi_asic else None
     try:
-        with preserve_injected_snmp_rif_counter_fields(duthost) as counter_field_restorer:
+        with preserve_injected_snmp_rif_counter_fields(duthost, database) as counter_field_restorer:
             yield counter_field_restorer
     finally:
         duthost.shell('sonic-clear counters')
-        duthost.shell('sonic-clear rifcounters')
+        # intfstat only reads the DB of the namespace it runs in
+        duthost.shell(f'{asic.ns_arg}sonic-clear rifcounters')
 
 
 def test_snmp_interfaces_error_discard(duthosts, enum_rand_one_per_hwsku_hostname, localhost, creds_all_duts,
-                                       enum_asic_index, disable_conterpoll, injected_snmp_rif_counter_fields, tbinfo,
-                                       mg_facts):
+                                       enum_frontend_asic_index, disable_conterpoll, injected_snmp_rif_counter_fields,
+                                       tbinfo, mg_facts):
     """Inject deterministic DUT counters and verify their real CLI and SNMP exposure."""
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    # On multi-ASIC DUTs the interfaces and their COUNTERS_DB entries belong to the ASIC under test
+    asic = duthost.asic_instance(enum_frontend_asic_index)
+    database = asic.get_docker_name("database")
+    multi_asic_db = database if duthost.is_multi_asic else None
     hostip = duthost.host.options['inventory_manager'].get_host(
         duthost.hostname).vars['ansible_host']
-    port_interfaces, rif_interface = get_interfaces(duthost, tbinfo)
+    port_interfaces, rif_interface = get_interfaces(duthost, tbinfo, asic.ns_arg)
     num_port_intfs = len(port_interfaces)
     logger.info(f'Selected interfaces: port(s) {port_interfaces}, rif {rif_interface}')
     # Get interfaces oid
     port_oids = []
     for port_interface in port_interfaces:
-        port_oids.append(get_oid_for_interface(duthost, COUNTERS_PORT_NAME_MAP, port_interface))
-    rif_oid = get_oid_for_interface(duthost, COUNTERS_RIF_NAME_MAP, rif_interface)
+        port_oids.append(get_oid_for_interface(duthost, COUNTERS_PORT_NAME_MAP, port_interface, database))
+    rif_oid = get_oid_for_interface(duthost, COUNTERS_RIF_NAME_MAP, rif_interface, database)
     # Clear the counters from the cache to make test stable
     # if "sonic-clear counters" was done before the test, /tmp/cache/intfstat and /tmp/cache/portstat will be created.
     # if /tmp/cache/portstat exist, show interfaces counters will calculate the counters that get from redis-db and the
@@ -471,13 +487,13 @@ def test_snmp_interfaces_error_discard(duthosts, enum_rand_one_per_hwsku_hostnam
     logger.info('Set port and rif counters in COUNTERS DB')
     for i, port_oid in enumerate(port_oids):
         logger.info(f'Set port {port_interfaces[i]} {SAI_PORT_STAT_IF_IN_ERRORS} counter to {COUNTER_VALUE}')
-        set_counters_value(duthost, port_oid, SAI_PORT_STAT_IF_IN_ERRORS, COUNTER_VALUE)
+        set_counters_value(duthost, port_oid, SAI_PORT_STAT_IF_IN_ERRORS, COUNTER_VALUE, multi_asic_db)
         logger.info(f'Set port {port_interfaces[i]} {SAI_PORT_STAT_IF_IN_DISCARDS} counter to {COUNTER_VALUE}')
-        set_counters_value(duthost, port_oid, SAI_PORT_STAT_IF_IN_DISCARDS, COUNTER_VALUE)
+        set_counters_value(duthost, port_oid, SAI_PORT_STAT_IF_IN_DISCARDS, COUNTER_VALUE, multi_asic_db)
         logger.info(f'Set port {port_interfaces[i]} {SAI_PORT_STAT_IF_OUT_DISCARDS} counter to {COUNTER_VALUE}')
-        set_counters_value(duthost, port_oid, SAI_PORT_STAT_IF_OUT_DISCARDS, COUNTER_VALUE)
+        set_counters_value(duthost, port_oid, SAI_PORT_STAT_IF_OUT_DISCARDS, COUNTER_VALUE, multi_asic_db)
         logger.info(f'Set port {port_interfaces[i]} {SAI_PORT_STAT_IF_OUT_ERRORS} counter to {COUNTER_VALUE}')
-        set_counters_value(duthost, port_oid, SAI_PORT_STAT_IF_OUT_ERRORS, COUNTER_VALUE)
+        set_counters_value(duthost, port_oid, SAI_PORT_STAT_IF_OUT_ERRORS, COUNTER_VALUE, multi_asic_db)
     logger.info(f'Set port {rif_interface} {SAI_ROUTER_INTERFACE_STAT_IN_ERROR_PACKETS} counter to {COUNTER_VALUE}')
     injected_snmp_rif_counter_fields.set_counter_value(
         rif_oid, SAI_ROUTER_INTERFACE_STAT_IN_ERROR_PACKETS, COUNTER_VALUE)
@@ -485,7 +501,8 @@ def test_snmp_interfaces_error_discard(duthosts, enum_rand_one_per_hwsku_hostnam
     injected_snmp_rif_counter_fields.set_counter_value(
         rif_oid, SAI_ROUTER_INTERFACE_STAT_OUT_ERROR_PACKETS, COUNTER_VALUE)
 
-    rif_counters = parse_rif_counters(duthost.command("show interfaces counters rif")["stdout_lines"])
+    rif_counters = parse_rif_counters(
+        duthost.command(f"{asic.ns_arg}show interfaces counters rif")["stdout_lines"])
 
     port_counters = {
         'tx_err': 0,
