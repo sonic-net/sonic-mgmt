@@ -2194,8 +2194,30 @@ def get_snappi_ports_for_rdma(snappi_port_list, rdma_ports, tx_port_count, rx_po
     """
     tx_snappi_ports = []
     rx_snappi_ports = []
-    var_tx_ports = random.sample(rdma_ports['tx_ports'], tx_port_count)
-    var_rx_ports = random.sample(rdma_ports['rx_ports'], rx_port_count)
+    rx_port_keys = {(p['hostname'], p['port_name']) for p in rdma_ports['rx_ports']}
+    tx_only_ports = [
+        p for p in rdma_ports['tx_ports']
+        if (p['hostname'], p['port_name']) not in rx_port_keys
+    ]
+    tx_shared_ports = [
+        p for p in rdma_ports['tx_ports']
+        if (p['hostname'], p['port_name']) in rx_port_keys
+    ]
+    if len(tx_only_ports) >= tx_port_count:
+        var_tx_ports = random.sample(tx_only_ports, tx_port_count)
+    else:
+        var_tx_ports = tx_only_ports + random.sample(
+            tx_shared_ports, tx_port_count - len(tx_only_ports))
+    selected_tx_keys = {(p['hostname'], p['port_name']) for p in var_tx_ports}
+    available_rx_ports = [
+        p for p in rdma_ports['rx_ports']
+        if (p['hostname'], p['port_name']) not in selected_tx_keys
+    ]
+    pytest_require(
+        len(available_rx_ports) >= rx_port_count,
+        f"Insufficient distinct Tx/Rx ports for {testbed} in MULTIDUT_PORT_INFO: "
+        f"wanted {tx_port_count} Tx and {rx_port_count} Rx ports")
+    var_rx_ports = random.sample(available_rx_ports, rx_port_count)
     for port in snappi_port_list:
         for var_rx_port in var_rx_ports:
             if port['peer_port'] == var_rx_port['port_name'] and port['peer_device'] == var_rx_port['hostname']:
