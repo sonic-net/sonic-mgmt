@@ -982,17 +982,21 @@ def main():
             None,
         )
         if namespace is None and m_args['filename'] is None and generic_file:
-            rc, output, error = module.run_command(["sonic-cfggen", "-d", "--print-data"])
-            if rc:
-                module.fail_json(msg="Failed to read Generic CONFIG_DB facts: " + error)
-            loaded = json.loads(output)
-            metadata = loaded.get("DEVICE_METADATA", {}).get("localhost", {})
-            if not metadata.get("bgp_asn"):
-                with open(generic_file) as source:
-                    layout = json.load(source)
-                if layout.get("profile") != "generic" or layout.get("hwsku") != metadata.get("hwsku"):
-                    module.fail_json(msg="Generic layout does not match the running HWSKU")
-                config = loaded
+            with open(generic_file) as source:
+                layout = json.load(source)
+            saved_cfg = layout.get("config") if isinstance(layout, dict) else None
+            if isinstance(saved_cfg, dict) and layout.get("profile") == "generic" and layout.get("active"):
+                rc, output, error = module.run_command(["sonic-cfggen", "-d", "--print-data"])
+                if rc:
+                    module.fail_json(msg="Failed to read Generic CONFIG_DB facts: " + error)
+                loaded = json.loads(output)
+                metadata = loaded.get("DEVICE_METADATA", {}).get("localhost", {})
+                if (not metadata.get("bgp_asn")
+                        and metadata.get("hwsku") == layout.get("hwsku")
+                        and set(loaded.get("PORT", {})) == set(saved_cfg.get("PORT", {}))
+                        and loaded.get("INTERFACE", {}) == saved_cfg.get("INTERFACE", {})
+                        and loaded.get("VLAN_INTERFACE", {}) == saved_cfg.get("VLAN_INTERFACE", {})):
+                    config = loaded
         results = parse_xml(filename, m_args['host'], namespace, config)
         results_clean = json.loads(json.dumps(results, cls=minigraph_encoder))
         module.exit_json(ansible_facts=results_clean)

@@ -331,13 +331,19 @@
       - name: Select existing native SONiC fanout credentials
         vars:
           login: "{{ hostvars[item.key] }}"
+          use_tacacs: >-
+            {{ (login.get('fanout_tacacs_user') or '') | length > 0 and
+               (login.get('fanout_tacacs_password') or '') | length > 0 }}
+          use_tacacs_sonic: >-
+            {{ (login.get('fanout_tacacs_sonic_user') or '') | length > 0 and
+               (login.get('fanout_tacacs_sonic_password') or '') | length > 0 }}
         set_fact:
           ansible_ssh_user: >-
-            {{ login.fanout_tacacs_user | default(login.fanout_tacacs_sonic_user | default(login.fanout_sonic_user)) }}
+            {{ login.fanout_tacacs_user if (use_tacacs | bool) else
+               (login.fanout_tacacs_sonic_user if (use_tacacs_sonic | bool) else login.fanout_sonic_user) }}
           ansible_ssh_pass: >-
-            {{ login.fanout_tacacs_password if login.fanout_tacacs_user is defined else
-               (login.fanout_tacacs_sonic_password if login.fanout_tacacs_sonic_user is defined
-                else login.fanout_sonic_password) }}
+            {{ login.fanout_tacacs_password if (use_tacacs | bool) else
+               (login.fanout_tacacs_sonic_password if (use_tacacs_sonic | bool) else login.fanout_sonic_password) }}
         delegate_to: "{{ (item | default({})).get('key', inventory_hostname) }}"
         delegate_facts: true
         loop: "{{ (fanout_targets | default({})) | dict2items }}"
@@ -1188,7 +1194,9 @@
         retries: 30
         delay: 10
         become: true
-        when: topo == 'generic' and init_cfg_profile is not defined and use_ipv6_mgmt | default(false) | bool
+        when:
+          - topo == 'generic' and init_cfg_profile is not defined and use_ipv6_mgmt | default(false) | bool
+          - (load_minigraph_result_ipv6 | default({})).get('ansible_job_id') is not none
 
       - name: Finalize Generic PG allocation and default PFC watchdog
         generate_golden_config_db:
@@ -1199,8 +1207,8 @@
         become: true
         register: generic_lossless_finalization
         until: generic_lossless_finalization is succeeded
-        retries: 20
-        delay: 3
+        retries: 30
+        delay: 5
         when: topo == 'generic' and init_cfg_profile is not defined
 
       - name: Validate breakout config params

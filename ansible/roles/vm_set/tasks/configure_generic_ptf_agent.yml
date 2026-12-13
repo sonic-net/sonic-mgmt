@@ -11,6 +11,15 @@
     groups:
       - ptf
 
+- name: Wait for the Generic PTF SSH service to become reachable
+  wait_for:
+    host: "{{ ptf_ip.split('/')[0] }}"
+    port: 22
+    state: started
+    timeout: 300
+  delegate_to: localhost
+  become: false
+
 - name: Configure the Generic PTF packet agent using the native pytest template
   template:
     src: "{{ playbook_dir }}/../tests/common/plugins/ptfadapter/templates/ptf_nn_agent.conf.ptf.j2"

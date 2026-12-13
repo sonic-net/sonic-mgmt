@@ -141,7 +141,7 @@ class SonicPortAliasMap():
         result = generate_port_config(
             inputs["cages"], lookup, inputs["base_ports"], connections, vlan_map, min_subports,
             current_ports=current_ports, fanouts=fanouts, dut_name=dut_name, vlan_config=vlan_config)
-        result.update(platform=inputs["platform"], hwsku=self.hwsku, profile="generic")
+        result.update(platform=inputs["platform"], hwsku=self.hwsku, profile="generic", active=False)
         return result
 
     def get_portconfig_path(self, slotid=None, asic_id=None):
@@ -516,9 +516,13 @@ def main():
                     'generic_port_config_state': {'config': None, 'needs_restore': False}
                 })
                 return
-            from ansible.module_utils.generic_config_db import generic_port_config_state
+            from ansible.module_utils.generic_config_db import (
+                generic_port_config_state, set_generic_layout_active,
+            )
 
             state = generic_port_config_state(m_args['hwsku'], m_args['dut_name'])
+            if m_args.get('topo_name') != 'generic' and not module.check_mode:
+                set_generic_layout_active(module, False)
             facts = {'generic_port_config_state': state}
             if m_args.get('topo_name') == 'generic':
                 saved = state['config'] or {}

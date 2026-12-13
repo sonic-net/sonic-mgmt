@@ -37,6 +37,23 @@ def generic_port_config_state(hwsku, dut_name=None):
     return {"config": layout, "needs_restore": True}
 
 
+def set_generic_layout_active(module, active):
+    """Update the active flag on an existing Generic layout marker atomically."""
+    for path in GENERIC_PORT_CONFIG_FILES:
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as source:
+            layout = json.load(source)
+        if not isinstance(layout, dict) or bool(layout.get("active")) == bool(active):
+            continue
+        layout["active"] = bool(active)
+        with tempfile.NamedTemporaryFile(mode="w", dir=module.tmpdir, delete=False) as target:
+            json.dump(layout, target, indent=4)
+            target.write("\n")
+        os.chmod(target.name, 0o600)
+        module.atomic_move(target.name, path)
+
+
 class GenericConfigDB:
     def __init__(self, module, layout, hwsku):
         self.module = module
@@ -58,11 +75,9 @@ class GenericConfigDB:
     def build(self, full_lossy):
         config = self._get_minigraph_config()
         metadata = config["DEVICE_METADATA"]["localhost"]
-        if not full_lossy:
-            metadata["buffer_model"] = "traditional"
-        elif "default_pfcwd_status" in metadata:
+        metadata["buffer_model"] = "traditional"
+        if full_lossy:
             metadata["default_pfcwd_status"] = "disable"
-            metadata["buffer_model"] = "traditional"
 
         overrides = copy.deepcopy(self.port_config)
         static_routes = overrides.pop("STATIC_ROUTE", {})
@@ -466,6 +481,7 @@ class GenericConfigDB:
                     json.dump(configured, config_file, indent=4)
         pfcwd_started = False
         if not self.module.check_mode:
+            set_generic_layout_active(self.module, True)
             rc, out, err = self.module.run_command(
                 ["sonic-cfggen", "-d", "-v", "DEVICE_METADATA.localhost.get('default_pfcwd_status', 'enable')"])
             if rc != 0:

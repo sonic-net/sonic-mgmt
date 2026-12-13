@@ -427,7 +427,7 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
                 row["fec"] = "none"
             if row.get("autoneg") == "on":
                 row["adv_speeds"] = str(row["speed"])
-        if connected:
+        if connected and name not in service_ports:
             port_vlans[index] = vlans[base_indices[name]]
         by_mode_speed[(port_modes[name], int(row["speed"]))].append((not connected, name))
     lengths = {}
@@ -486,7 +486,7 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
                 result["config"]["VLAN_INTERFACE"][vlan + "|" + properties[field]] = {}
         result["config"]["VLAN_MEMBER"] = {
             vlan + "|" + port_names[index]: {"tagging_mode": "untagged"}
-            for index in port_vlans if index not in routed_indices
+            for index in mapped_data if index not in routed_indices
         }
     if fanouts is not None:
         peers = {}
@@ -507,6 +507,10 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
             peer["ports"].update(pair["ports"])
             for name, link in pair["device_conn"].items():
                 peer["port_peers"][link["peerport"]] = name
+                if name in service_ports:
+                    if link["peerport"] in fanout.get("port_vlans", {}):
+                        peer["port_vlans"][link["peerport"]] = copy.deepcopy(fanout["port_vlans"][link["peerport"]])
+                    continue
                 index = port_names.index(name)
                 peer["port_vlans"][link["peerport"]] = {
                     "mode": "Access", "vlanids": str(port_vlans[index]) if index in port_vlans else "",

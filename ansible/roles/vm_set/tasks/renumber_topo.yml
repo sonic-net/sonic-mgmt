@@ -277,13 +277,13 @@
     include_tasks: ptf_change_mac.yml
     when: topo != 'fullmesh' and not (ptf_use_docker_network | default(false))
 
-  - name: Initialize Generic PTF packet agent for mapped interfaces
-    include_tasks: configure_generic_ptf_agent.yml
-    when: topo == 'generic'
-
   - name: Send arp ping packet to gw for flusing the ARP table
     command: docker exec -i ptf_{{ vm_set_name }} python -c "from scapy.all import *; arping('{{ mgmt_gw }}')"
     become: yes
+
+  - name: Initialize Generic PTF packet agent for mapped interfaces
+    include_tasks: configure_generic_ptf_agent.yml
+    when: topo == 'generic'
 
   - name: Start ptf_tgen service
     include_tasks: start_ptf_tgen.yml

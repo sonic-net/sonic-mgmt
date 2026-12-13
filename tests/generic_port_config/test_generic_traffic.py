@@ -28,7 +28,12 @@ def _default_route_ready(duthost, cmd):
     result = duthost.shell(cmd, module_ignore_errors=True, verbose=False)
     if result["rc"] != 0 or not result["stdout"].strip():
         return False
-    routes = json.loads(result["stdout"])
+    try:
+        routes = json.loads(result["stdout"])
+    except ValueError:
+        return False
+    if not isinstance(routes, dict):
+        return False
     for entries in routes.values():
         for entry in entries:
             if any(nh.get("active") for nh in entry.get("nexthops", [])):
