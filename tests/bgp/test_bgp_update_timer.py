@@ -61,6 +61,9 @@ NEIGHBOR_ASN1 = 61001
 NEIGHBOR_PORT0 = 11000
 NEIGHBOR_PORT1 = 11001
 WAIT_TIMEOUT = 120
+# Community matched by FROM_AH_V4 / FROM_AH_V6 on confederation-based
+# UpperSpineRouter topologies so test prefixes are not tagged no-export.
+FABRIC_INFRA_COMMUNITY = "8075:316"
 
 
 def _apply_outbound_route_filter(duthost, dut_asn, neighbor_ips, is_v6, namespace=DEFAULT_NAMESPACE):
@@ -311,18 +314,25 @@ def constants(is_quagga, setup_interfaces, has_suppress_feature, pytestconfig, t
         else:
             _constants.update_interval_threshold = 2.5
 
+    mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
+    confed_asn = duthost.get_bgp_confed_asn()
+    dut_type = mg_facts.get("minigraph_devices", {}).get(duthost.hostname, {}).get("type", "")
+    route_community = (
+        FABRIC_INFRA_COMMUNITY
+        if dut_type == "UpperSpineRouter" and confed_asn is not None
+        else None
+    )
+    _constants.bgp_asn = mg_facts["minigraph_bgp_asn"]
+
     conn0 = setup_interfaces[0]
+    nexthop = conn0["neighbor_addr"].split("/")[0]
     _constants.routes = []
-    if is_ipv6_only_topology(tbinfo):
-        for subnet in ANNOUNCED_SUBNETS_V6:
-            _constants.routes.append(
-                {"prefix": subnet, "nexthop": conn0["neighbor_addr"].split("/")[0]}
-            )
-    else:
-        for subnet in ANNOUNCED_SUBNETS:
-            _constants.routes.append(
-                {"prefix": subnet, "nexthop": conn0["neighbor_addr"].split("/")[0]}
-            )
+    subnets = ANNOUNCED_SUBNETS_V6 if is_ipv6_only_topology(tbinfo) else ANNOUNCED_SUBNETS
+    for subnet in subnets:
+        route = {"prefix": subnet, "nexthop": nexthop}
+        if route_community:
+            route["community"] = route_community
+        _constants.routes.append(route)
 
     log_file = pytestconfig.getoption("log_file", None)
     if log_file:
@@ -447,7 +457,7 @@ def test_bgp_update_timer_single_route(
         # prefixes, preventing the DUT from flooding them with the full
         # routing table which causes session flapping (issue #22391)
         _apply_outbound_route_filter(
-            duthost, n0.peer_asn, [n0.ip, n1.ip], is_v6_topo, n0.namespace
+            duthost, constants.bgp_asn, [n0.ip, n1.ip], is_v6_topo, n0.namespace
         )
 
         announce_intervals = []
@@ -535,7 +545,7 @@ def test_bgp_update_timer_single_route(
         n0.stop_session()
         n1.stop_session()
         _remove_outbound_route_filter(
-            duthost, n0.peer_asn, [n0.ip, n1.ip], is_v6_topo, n0.namespace
+            duthost, constants.bgp_asn, [n0.ip, n1.ip], is_v6_topo, n0.namespace
         )
         for route in constants.routes:
             duthost.shell("ip route flush %s" % route["prefix"])
@@ -572,7 +582,7 @@ def test_bgp_update_timer_session_down(
         # prefixes, preventing the DUT from flooding them with the full
         # routing table which causes session flapping (issue #22391)
         _apply_outbound_route_filter(
-            duthost, n0.peer_asn, [n0.ip, n1.ip], is_v6_topo, n0.namespace
+            duthost, constants.bgp_asn, [n0.ip, n1.ip], is_v6_topo, n0.namespace
         )
 
         withdraw_intervals = []
@@ -646,7 +656,7 @@ def test_bgp_update_timer_session_down(
         n0.stop_session()
         n1.stop_session()
         _remove_outbound_route_filter(
-            duthost, n0.peer_asn, [n0.ip, n1.ip], is_v6_topo, n0.namespace
+            duthost, constants.bgp_asn, [n0.ip, n1.ip], is_v6_topo, n0.namespace
         )
         for route in constants.routes:
             duthost.shell("ip route flush %s" % route["prefix"])

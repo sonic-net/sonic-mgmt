@@ -352,12 +352,17 @@ class BGPNeighbor(object):
                     logging.debug("update CONFIG_DB admin_status to down on {}".format(asichost.namespace))
                     asichost.run_sonic_db_cli_cmd("CONFIG_DB hset 'BGP_NEIGHBOR|{}' admin_status down".format(self.ip))
 
-    def announce_route(self, route):
+    @staticmethod
+    def _format_route_cmd(action, route):
+        msg = "{action} route {prefix} next-hop {nexthop}".format(action=action, **route)
         if "aspath" in route:
-            msg = "announce route {prefix} next-hop {nexthop} as-path [ {aspath} ]"
-        else:
-            msg = "announce route {prefix} next-hop {nexthop}"
-        msg = msg.format(**route)
+            msg += " as-path [ {aspath} ]".format(**route)
+        if "community" in route:
+            msg += " community [ {community} ]".format(**route)
+        return msg
+
+    def announce_route(self, route):
+        msg = self._format_route_cmd("announce", route)
         logging.debug("announce route: %s", msg)
         url = "http://%s:%d" % (self.ptfip, self.port)
         resp = requests.post(url, data={"commands": msg}, proxies={"http": None, "https": None})
@@ -369,11 +374,7 @@ class BGPNeighbor(object):
         )
 
     def withdraw_route(self, route):
-        if "aspath" in route:
-            msg = "withdraw route {prefix} next-hop {nexthop} as-path [ {aspath} ]"
-        else:
-            msg = "withdraw route {prefix} next-hop {nexthop}"
-        msg = msg.format(**route)
+        msg = self._format_route_cmd("withdraw", route)
         logging.debug("withdraw route: %s", msg)
         url = "http://%s:%d" % (self.ptfip, self.port)
         resp = requests.post(url, data={"commands": msg}, proxies={"http": None, "https": None})
@@ -387,15 +388,7 @@ class BGPNeighbor(object):
     def announce_routes_batch(self, routes):
         commands = []
         for route in routes:
-            cmd = "announce route {prefix} next-hop {nexthop}".format(
-                prefix=route["prefix"],
-                nexthop=route["nexthop"]
-            )
-            if "aspath" in route:
-                cmd += " as-path [ {aspath} ]".format(
-                    aspath=route["aspath"]
-                )
-
+            cmd = self._format_route_cmd("announce", route)
             logging.debug(f"Queueing cmd '{cmd}' for batch announcement")
             commands.append(cmd)
 
@@ -413,15 +406,7 @@ class BGPNeighbor(object):
     def withdraw_routes_batch(self, routes):
         commands = []
         for route in routes:
-            cmd = "withdraw route {prefix} next-hop {nexthop}".format(
-                prefix=route["prefix"],
-                nexthop=route["nexthop"]
-            )
-            if "aspath" in route:
-                cmd += " as-path [ {aspath} ]".format(
-                    aspath=route["aspath"]
-                )
-
+            cmd = self._format_route_cmd("withdraw", route)
             logging.debug(f"Queueing cmd '{cmd}' for batch withdraw")
             commands.append(cmd)
 
