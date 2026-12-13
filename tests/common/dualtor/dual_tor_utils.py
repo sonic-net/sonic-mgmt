@@ -1562,8 +1562,8 @@ def recover_linkmgrd_probe_interval(duthosts, tbinfo, ipv6=False):
     default_probe_interval_ms = 100
     update_linkmgrd_probe_interval(duthosts, tbinfo, default_probe_interval_ms)
     if ipv6 and 'dualtor' in tbinfo['topo']['name']:
-        duthosts.shell('sonic-db-cli -s CONFIG_DB HSET "MUX_LINKMGR|LINK_PROBER" "interval_v6" "1000"')
-    duthosts.shell('sonic-db-cli -s CONFIG_DB DEL "MUX_LINKMGR|LINK_PROBER"')
+        duthosts.shell('sonic-db-cli -s --authenticate CONFIG_DB HSET "MUX_LINKMGR|LINK_PROBER" "interval_v6" "1000"')
+    duthosts.shell('sonic-db-cli -s --authenticate CONFIG_DB DEL "MUX_LINKMGR|LINK_PROBER"')
 
 
 def update_linkmgrd_probe_interval(duthosts, tbinfo, probe_interval_ms, ipv6=False):
@@ -1574,7 +1574,9 @@ def update_linkmgrd_probe_interval(duthosts, tbinfo, probe_interval_ms, ipv6=Fal
         return
 
     logger.info("Update linkmgrd probe interval on {} to {}ms".format(duthosts, probe_interval_ms))
-    command = 'sonic-db-cli -s CONFIG_DB HSET "MUX_LINKMGR|LINK_PROBER" "interval_v4" "{}"'.format(probe_interval_ms)
+    command = (
+        'sonic-db-cli -s --authenticate CONFIG_DB HSET "MUX_LINKMGR|LINK_PROBER" "interval_v4" "{}"'
+    ).format(probe_interval_ms)
     if ipv6:
         command += ' "interval_v6" "{}"'.format(probe_interval_ms)
     duthosts.shell(command)
