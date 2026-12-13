@@ -118,12 +118,12 @@ class TestCOPP(object):
             for fanouthost in list(fanouthosts.values()):
                 fanout_platform = fanouthost.facts["platform"]
                 if fanouthost.get_fanout_os() == 'sonic' and (
-                    fanout_platform == 'arista_7060x6_64pe'
+                    'arista_7060x6_64pe' in fanout_platform
                     or re.match(r'x86_64-nokia_ixr7220_h[56]_', fanout_platform)
                     or re.match(r'x86_64-nexthop_4210-', fanout_platform)
                 ):
-                    pytest.skip("Skip UDLD test for Arista-7060x6, Nokia-H5/H6 and Nexthop-4210 "
-                                "fanout without UDLD forward support")
+                    pytest.xfail("UDLD is not forwarded by Arista-7060x6, Nokia-H5/H6 and Nexthop-4210 "
+                                 "SONiC fanouts (sonic-net/sonic-buildimage#31541)")
 
         duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
         namespace = DEFAULT_NAMESPACE
