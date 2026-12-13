@@ -305,10 +305,7 @@ class ReloadTest(BaseTest):
         self.sender_thr = threading.Thread(target=self.send_in_background)
         self.sniff_thr = threading.Thread(target=self.sniff_in_background)
         self.start_sender_delay = 60
-        # Events signalling that the IO threads have begun executing. Created
-        # here (not in reboot_dut, which runs in a background thread) so they
-        # always exist when handle_advanced_reboot_health_check, running in the
-        # main thread, waits on them.
+        self.io_thread_start_timeout = 120
         self.sender_started = threading.Event()
         self.sniffer_thread_started = threading.Event()
 
@@ -1188,6 +1185,22 @@ class ReloadTest(BaseTest):
         # TODO: add timestamp
         self.log("Service has restarted")
 
+    def is_io_capture_enabled(self):
+        if self.kvm_test:
+            return False
+        if self.reboot_type == 'service-warm-restart':
+            return self.test_params['other_vendor_flag'] is True
+        return self.reboot_type == 'fast-reboot' or 'warm-reboot' in self.reboot_type
+
+    def wait_for_io_threads_to_start(self):
+        for name, started in (('sniffer', self.sniffer_thread_started),
+                              ('sender', self.sender_started)):
+            if not started.wait(timeout=self.io_thread_start_timeout):
+                msg = "IO {} thread did not start within {}s".format(name, self.io_thread_start_timeout)
+                self.log(msg)
+                self.fails['dut'].add(msg)
+                raise Exception(msg)
+
     def handle_advanced_reboot_health_check(self):
         self.log("Check that device is still forwarding data plane traffic")
         self.fails['dut'].add(
@@ -1195,36 +1208,16 @@ class ReloadTest(BaseTest):
         self.check_alive()
         self.fails['dut'].clear()
 
-        # The IO sender/sniffer threads are only started by reboot_dut for reboot
-        # types that exercise the data plane (fast-reboot/warm-reboot). For other
-        # types such as service-warm-restart, reboot_dut restarts the service and
-        # returns without starting them, so there is no IO capture to wait for,
-        # join, or examine. Thread.ident is set only once a thread has been
-        # started, so use it to detect that case: joining an unstarted thread
-        # raises RuntimeError, and the previous is_alive() loop spun forever
-        # until the ptf test-case-timeout fired. Require both idents so a partial
-        # start (only one thread up) does not lead to join() on an unstarted one.
-        io_threads_started = (self.sniff_thr.ident is not None and
-                              self.sender_thr.ident is not None)
+        io_capture_enabled = self.is_io_capture_enabled()
 
-        if io_threads_started:
-            # Wait until both IO threads have actually begun executing, using the
-            # explicit started-events with a bounded timeout. is_alive() returns
-            # False both before start and after finish, so it cannot be used here.
-            thread_start_timeout = 60
-            if not self.sniffer_thread_started.wait(timeout=thread_start_timeout):
-                self.log("WARNING: sniffer thread did not report start within %ds"
-                         % thread_start_timeout)
-            if not self.sender_started.wait(timeout=thread_start_timeout):
-                self.log("WARNING: sender thread did not report start within %ds"
-                         % thread_start_timeout)
-
+        if io_capture_enabled:
+            self.wait_for_io_threads_to_start()
             self.log("IO sender and sniffer threads have started, wait until completion")
             self.sniff_thr.join()
             self.sender_thr.join()
         else:
-            self.log("IO sender/sniffer threads were not started for reboot type "
-                     "'%s'; skipping data-plane flow examination." % self.reboot_type)
+            self.log("Reboot type '%s' validates control plane and LAG flaps only; "
+                     "skipping data-plane flow examination" % self.reboot_type)
 
         # Stop watching DUT
         self.watching = False
@@ -1232,7 +1225,7 @@ class ReloadTest(BaseTest):
         # Wait for the Watcher stopped.
         self.watcher_is_stopped.wait(timeout=10)
 
-        if io_threads_started:
+        if io_capture_enabled:
             examine_start = datetime.datetime.now()
             self.log("Packet flow examine started %s after the reboot" %
                      str(examine_start - self.reboot_start))
@@ -1240,7 +1233,7 @@ class ReloadTest(BaseTest):
             self.log("Packet flow examine finished after %s" %
                      str(datetime.datetime.now() - examine_start))
 
-        if io_threads_started and self.lost_packets:
+        if io_capture_enabled and self.lost_packets:
             self.no_routing_stop, self.no_routing_start = datetime.datetime.fromtimestamp(
                 self.no_routing_stop), datetime.datetime.fromtimestamp(self.no_routing_start)
             self.log("The longest disruption lasted %.3f seconds. %d packet(s) lost." % (
@@ -1730,9 +1723,7 @@ class ReloadTest(BaseTest):
             self.restart_service()
             return
 
-        if not self.kvm_test and\
-                (self.reboot_type == 'fast-reboot' or 'warm-reboot' in
-                 self.reboot_type or 'service-warm-restart' in self.reboot_type):
+        if self.is_io_capture_enabled():
             # Event for the sniff_in_background status.
             self.sniffer_started = threading.Event()
 
