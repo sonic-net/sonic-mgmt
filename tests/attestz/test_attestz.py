@@ -2,7 +2,8 @@
 OpenConfig EnrollZ + AttestZ remote attestation test for SONiC switches.
 
 Validates the full TPM 2.0 trust lifecycle against a SONiC DUT equipped with
-/dev/tpmrm0 (hardware TPM 2.0 or KVM swtpm tpm-crb):
+/dev/tpmrm0 (currently verified on KVM swtpm tpm-crb with SHA256; hardware
+TPM 2.0 and SHA384 are untested):
   1. Deploys sonic-attestz-agent on the DUT bound to /dev/tpmrm0 and
      /sys/kernel/security/tpm0/binary_bios_measurements (when present).
   2. Runs OpenConfig EnrollZ (enrollz-cli) to verify Vendor IAK/IDevID and
@@ -18,6 +19,7 @@ Usage:
       -e "--disable_loganalyzer"
 """
 
+import ipaddress
 import json
 import logging
 import os
@@ -53,11 +55,28 @@ EVENTLOG_PATH = "/sys/kernel/security/tpm0/binary_bios_measurements"
 AGENT_START_TIMEOUT = 15
 AGENT_POLL_INTERVAL = 1
 TCP_PROBE_TIMEOUT = 2
+LOCAL_CMD_TIMEOUT = 60
 
 
-def _run_local(cmd, check=True):
+def _format_host_port(host, port):
+    """Format host:port, bracketing IPv6 addresses."""
+    try:
+        if ipaddress.ip_address(host).version == 6:
+            return f"[{host}]:{port}"
+    except ValueError:
+        pass
+    return f"{host}:{port}"
+
+
+def _run_local(cmd, check=True, timeout=LOCAL_CMD_TIMEOUT):
     logger.info("Running local command: %s", " ".join(cmd))
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
     if check and res.returncode != 0:
         raise RuntimeError(
             f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n"
@@ -69,11 +88,15 @@ def _run_local(cmd, check=True):
 def _docker_available(image):
     if shutil.which("docker") is None:
         return False
-    res = subprocess.run(
-        ["docker", "image", "inspect", image],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    try:
+        res = subprocess.run(
+            ["docker", "image", "inspect", image],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=LOCAL_CMD_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return False
     return res.returncode == 0
 
 
@@ -110,7 +133,7 @@ def _read_dut_pcrs(duthost, hash_algo, indices=(0, 1, 2, 3, 4, 5, 6, 7)):
     idx_list = ",".join(str(i) for i in indices)
     res = duthost.shell(f"sudo tpm2_pcrread {shlex.quote(tpm_bank)}:{idx_list}", module_ignore_errors=True)
     if res["rc"] != 0:
-        return None
+        return None, res
     pcrs = {}
     for line in res["stdout"].splitlines():
         line = line.strip()
@@ -125,7 +148,7 @@ def _read_dut_pcrs(duthost, hash_algo, indices=(0, 1, 2, 3, 4, 5, 6, 7)):
             v = v[2:]
         if len(v) == digest_hex_len:
             pcrs[k] = v
-    return pcrs if pcrs else None
+    return (pcrs if pcrs else None), res
 
 
 @pytest.fixture(scope="module")
@@ -145,7 +168,7 @@ def attestz_env(duthosts, rand_one_dut_hostname):
 
     tpm_check = duthost.shell("test -c /dev/tpmrm0 && echo ok", module_ignore_errors=True)
     if tpm_check["rc"] != 0 or "ok" not in tpm_check["stdout"]:
-        pytest.skip("DUT does not expose /dev/tpmrm0 (enable UEFI + swtpm tpm-crb or hardware TPM 2.0)")
+        pytest.skip("DUT does not expose /dev/tpmrm0 (enable KVM UEFI + swtpm tpm-crb)")
 
     mgmt_ip = duthost.mgmt_ip
     if _is_agent_listening(mgmt_ip, DEFAULT_ATTESTZ_PORT):
@@ -225,7 +248,7 @@ def attestz_env(duthosts, rand_one_dut_hostname):
                 DEFAULT_ATTESTZ_PORT,
             ),
             f"sonic-attestz-agent (PID {agent_pid}) did not start listening on "
-            f"{mgmt_ip}:{DEFAULT_ATTESTZ_PORT} within {AGENT_START_TIMEOUT}s",
+            f"{_format_host_port(mgmt_ip, DEFAULT_ATTESTZ_PORT)} within {AGENT_START_TIMEOUT}s",
         )
 
         # Enroll once at module setup so both positive and negative tests can run independently.
@@ -239,7 +262,7 @@ def attestz_env(duthosts, rand_one_dut_hostname):
             "--alsologtostderr",
         ])
 
-        pcrs = _read_dut_pcrs(duthost, hash_algo)
+        pcrs, pcr_res = _read_dut_pcrs(duthost, hash_algo)
         yield {
             "duthost": duthost,
             "workdir": workdir,
@@ -251,6 +274,7 @@ def attestz_env(duthosts, rand_one_dut_hostname):
             "hash_algo": hash_algo,
             "has_eventlog": has_eventlog,
             "pcrs": pcrs,
+            "pcr_res": pcr_res,
         }
     finally:
         if agent_pid is not None:
@@ -274,14 +298,20 @@ def test_sonic_enrollz_and_attestz_positive(attestz_env):
     port = attestz_env["port"]
     hash_algo = attestz_env["hash_algo"]
     pcrs = attestz_env["pcrs"]
+    pcr_res = attestz_env["pcr_res"]
 
-    if not pcrs:
-        pytest.skip(f"tpm2_pcrread not available on DUT to seed golden {hash_algo} PCR digests")
+    pytest_assert(
+        pcrs,
+        f"Failed to read {hash_algo} PCR digests via tpm2_pcrread "
+        f"(rc={pcr_res.get('rc')}):\n"
+        f"STDOUT:\n{pcr_res.get('stdout', '')}\n"
+        f"STDERR:\n{pcr_res.get('stderr', '')}",
+    )
 
     expected_pcrs = json.dumps(pcrs)
     attest_cmd = [
         attestz_env["attest_bin"],
-        f"--addr={mgmt_ip}:{port}",
+        f"--addr={_format_host_port(mgmt_ip, port)}",
         f"--owner_ca_cert={workdir}/owner_ca.crt",
         f"--owner_ca_key={workdir}/owner_ca.key",
         f"--hash_algo={hash_algo}",
@@ -311,7 +341,7 @@ def test_sonic_attestz_tampered_pcr_rejected(attestz_env):
     res = _run_local(
         [
             attestz_env["attest_bin"],
-            f"--addr={mgmt_ip}:{port}",
+            f"--addr={_format_host_port(mgmt_ip, port)}",
             f"--owner_ca_cert={workdir}/owner_ca.crt",
             f"--owner_ca_key={workdir}/owner_ca.key",
             f"--hash_algo={hash_algo}",
