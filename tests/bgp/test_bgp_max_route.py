@@ -266,14 +266,19 @@ def test_bgp_max_prefix_behavior(duthosts, rand_one_dut_hostname, af):
             f"Failed to configure max-prefix limit for {target_neighbor}"
         )
 
+        restart_bgp_session(duthost, neighbor=target_neighbor)
+
         # Wait for session to go down
         pytest_assert(
             wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor, "idle"),
             f"BGP session for {target_neighbor} should be down due to max-prefix violation"
         )
 
-        # Remove max-prefix config and restart BGP session
-        remove_max_prefix_config(duthost, target_neighbor, use_frr=use_frr)
+        # Remove max-prefix config
+        pytest_assert(
+            remove_max_prefix_config(duthost, target_neighbor, use_frr=use_frr),
+            f"Failed to remove max-prefix limit for {target_neighbor}"
+        )
 
         # Test 2: Warning-only behavior
         max_prefix_limit = max(1, route_count - 1)
