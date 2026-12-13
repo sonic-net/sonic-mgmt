@@ -107,7 +107,6 @@ def ssh_run_command(ssh_client, command, expect_exit_code=0, verify=False, timeo
     out_chunks = []
     err_chunks = []
     deadline = time.monotonic() + timeout
-    exit_code = None
 
     def drain_streams():
         while channel.recv_ready():
@@ -115,20 +114,19 @@ def ssh_run_command(ssh_client, command, expect_exit_code=0, verify=False, timeo
         while channel.recv_stderr_ready():
             err_chunks.append(channel.recv_stderr(65535))
 
-    def time_left():
-        return max(0.0, deadline - time.monotonic())
-
-    def command_complete():
-        nonlocal exit_code
+    # sshd may send the exit status before the trailing output, so the command
+    # is complete only after receive-side EOF and with both buffers drained.
+    while True:
         drain_streams()
-        if exit_code is None and channel.exit_status_ready():
-            exit_code = channel.recv_exit_status()
-        return exit_code is not None and not channel.recv_ready() and not channel.recv_stderr_ready()
+        if (channel.exit_status_ready() and (channel.eof_received or channel.closed)
+                and not channel.recv_ready() and not channel.recv_stderr_ready()):
+            break
+        if time.monotonic() >= deadline:
+            channel.close()
+            pytest.fail("Command timed out after {}s: {}".format(timeout, command))
+        time.sleep(0.1)
 
-    if not wait_until(time_left(), 0.1, 0, command_complete):
-        channel.close()
-        pytest.fail("Command timed out after {}s: {}".format(timeout, command))
-
+    exit_code = channel.recv_exit_status()
     channel.close()
 
     out_data = b"".join(out_chunks)
