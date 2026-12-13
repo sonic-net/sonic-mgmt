@@ -92,8 +92,10 @@ def db_uses_unix_socket():
     return transport == "unix"
 
 
-def _prefix(dut, db, suffix="cli", force_raw=False):
-    db_cli = "1" if force_raw else st.get_dut_var(dut, "redis_db_cli")
+def _prefix(dut, db, suffix="cli", raw_scan=False):
+    db_cli = st.get_dut_var(dut, "redis_db_cli")
+    if raw_scan and db_cli == "2":
+        db_cli = "1"
     use_unix = db_uses_unix_socket()
 
     if db and db not in db_id_map:
@@ -121,7 +123,7 @@ def _prefix(dut, db, suffix="cli", force_raw=False):
 
 
 def scan(dut, db, pattern, skip_error_check=False):
-    cmd = "{} --scan --pattern '{}'".format(_prefix(dut, db, force_raw=True), pattern)
+    cmd = "{} --scan --pattern '{}'".format(_prefix(dut, db, raw_scan=True), pattern)
     return st.config(dut, cmd, skip_error_check=skip_error_check)
 
 
@@ -186,9 +188,7 @@ def keys(dut, db, search):
 
 
 def multi(dut, db, cmd_list, skip_error_check=False):
-    """multi executes a list of redis commands within MULTI/EXEC
-    transaction. Either all of the commands or none are processed.
-    """
+    """Execute a list of Redis commands in one MULTI/EXEC transaction."""
     tmp_file = tempfile.NamedTemporaryFile(mode='w+t', prefix='multi_')
     tmp_file.write("multi\n" + "\n".join(cmd_list) + "\nexec")
     tmp_file.flush()
@@ -200,7 +200,7 @@ def multi(dut, db, cmd_list, skip_error_check=False):
 from swsscommon.redis import UnixConnection
 socket_path, database, commands = sys.argv[1:]
 payload = pathlib.Path(commands).read_bytes()
-connection = UnixConnection(path=socket_path, db=int(database), authenticate=True)
+connection = UnixConnection(path=socket_path, db=int(database))
 def emit(reply):
     if isinstance(reply, list) and reply:
         for item in reply:
@@ -223,7 +223,7 @@ finally:
         cmd = "sudo python3 - {} <<'SPYTEST_REDIS_TRANSACTION'\n{}SPYTEST_REDIS_TRANSACTION".format(
             ' '.join(shlex.quote(argument) for argument in arguments), program)
         return st.config(dut, cmd, skip_error_check=skip_error_check, sudo=False, split_cmds=False)
-    cmd = '{} -x < {} | tee'.format(_prefix(dut, db, force_raw=True), tmp_file.name)
+    cmd = 'redis-cli -p {} -n {} -x < {} | tee'.format(port(db), id(db), tmp_file.name)
     return st.config(dut, cmd, skip_error_check=skip_error_check)
 
 
@@ -246,9 +246,6 @@ def build_std_redis_cli(dut, skip_error_check=False):
     :param skip_error_check:
     :return:
     """
-    if st.getenv("SPYTEST_REDIS_PROTECTION_MODE", "legacy") == "enforce":
-        st.error("The copied redis-cli writer supports legacy Redis only; use config() or multi()", dut=dut)
-        return 1
     command = "sudo bash -c ' mkdir -p /tmp/std_redisclient; cd /tmp/std_redisclient/; " \
               "docker cp database:/usr/bin/redis-cli .; " \
               "docker cp database:/usr/lib/x86_64-linux-gnu/liblua5.1-cjson.so.0.0.0 .; " \
