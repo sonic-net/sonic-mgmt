@@ -38,17 +38,11 @@ def _read_pfcwd_config(duthost):
     return config
 
 
-def _is_pfcwd_hw_mode(asic):
-    """Return whether the ASIC uses the hardware PFC watchdog."""
-    output = asic.run_sonic_db_cli_cmd('STATE_DB HGET "PFC_WD_STATE_TABLE|PFC_WD" RECOVERY_MECHANISM')
-    return output['stdout'].strip().lower() == "hardware"
-
-
 @pytest.fixture
 def restore_pfcwd_poll_interval(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """Restore the polling interval before stop_pfcwd restarts defaults."""
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-    if any(_is_pfcwd_hw_mode(asic) for asic in duthost.asics):
+    if any(is_pfcwd_hw_recovery_enabled(asic) for asic in duthost.asics):
         pytest.skip("Polling interval does not apply to hardware PFC watchdog")
     original_config = _read_pfcwd_config(duthost)
     yield duthost
@@ -617,7 +611,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
     ],
 )
 def test_pfcwd_start_timer_validation(restore_pfcwd_poll_interval, detection_time, restoration_time, error_field):
-    """Verify pfcwd start enforces the configured polling interval."""
+    """Verify pfcwd start enforces the configured polling interval (sonic-net/sonic-utilities#4898)."""
     duthost = restore_pfcwd_poll_interval
     duthost.command("pfcwd interval {}".format(PFCWD_POLL_INTERVAL))
     original_config = _read_pfcwd_config(duthost)
@@ -638,3 +632,7 @@ def test_pfcwd_start_timer_validation(restore_pfcwd_poll_interval, detection_tim
         return
 
     pytest_assert(not result['rc'], "PFCWD rejected timers equal to polling interval")
+    timers = {(entry.get("detection_time"), entry.get("restoration_time"))
+              for table in _read_pfcwd_config(duthost).values()
+              for key, entry in table.items() if key.startswith("PFC_WD|Ethernet")}
+    pytest_assert(timers == {(str(detection_time), str(restoration_time))}, "PFCWD start did not update CONFIG_DB")
