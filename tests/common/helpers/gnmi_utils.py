@@ -7,7 +7,18 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.x509.oid import NameOID
 
+from tests.common.utilities import wait_until
+
 logger = logging.getLogger(__name__)
+
+# gnmi_cli's own client-side dial timeout (seen verbatim in its error message, e.g.
+# "Dialer(127.0.0.1:8080, 30s): context deadline exceeded" in sonic-mgmt#26737). A single failed
+# gnmi_capabilities() probe can therefore block for this entire duration.
+GNMI_DIAL_TIMEOUT_SECONDS = 30
+GNMI_READINESS_POLL_INTERVAL = 5
+# Must exceed one full failed probe plus the poll interval, otherwise a single dial-timeout
+# failure consumes the whole budget and wait_until() never attempts a second probe.
+GNMI_READINESS_POLL_TIMEOUT = 2 * GNMI_DIAL_TIMEOUT_SECONDS + GNMI_READINESS_POLL_INTERVAL
 
 
 GNMI_CERT_NAME = "test.client.gnmi.sonic"
@@ -479,7 +490,7 @@ def verify_tcp_port(localhost, ip, port):
     logger.info("TCP: " + res['stdout'] + res['stderr'])
 
 
-def gnmi_capabilities(duthost, localhost, vrf_name=None):
+def gnmi_capabilities(duthost, localhost, vrf_name=None, dump_on_failure=True):
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
     duthost_mgmt_info = duthost.get_mgmt_ip()
     ip = duthost_mgmt_info['mgmt_ip']
@@ -506,12 +517,38 @@ def gnmi_capabilities(duthost, localhost, vrf_name=None):
     cmd += "-logtostderr -capabilities"
     output = duthost.shell(cmd, module_ignore_errors=True)
     if output['stderr']:
-        dump_gnmi_log(duthost)
-        dump_system_status(duthost)
-        verify_tcp_port(localhost, ip, port)
+        if dump_on_failure:
+            dump_gnmi_log(duthost)
+            dump_system_status(duthost)
+            verify_tcp_port(localhost, ip, port)
         return -1, output['stderr']
     else:
         return 0, output['stdout']
+
+
+def wait_for_gnmi_ready(duthost, vrf_name=None, timeout=GNMI_READINESS_POLL_TIMEOUT,
+                        interval=GNMI_READINESS_POLL_INTERVAL):
+    """
+    Poll until the gNMI server completes a real Capabilities RPC, not just a TCP bind.
+
+    Probes run without per-attempt log dumps; the gNMI log and process status are dumped once
+    if the server never becomes responsive. Returns True when ready, False on timeout.
+    """
+    last_error = []
+
+    def _gnmi_server_responsive():
+        ret, output = gnmi_capabilities(duthost, None, vrf_name, dump_on_failure=False)
+        if ret != 0:
+            last_error[:] = [output]
+        return ret == 0
+
+    if wait_until(timeout, interval, 0, _gnmi_server_responsive):
+        return True
+    logger.warning("gNMI server not responsive after %ss; last error: %s",
+                   timeout, last_error[0] if last_error else "none")
+    dump_gnmi_log(duthost)
+    dump_system_status(duthost)
+    return False
 
 
 def ensure_gnmi_insecure_mode(duthost):
