@@ -11,6 +11,7 @@ from tests.common.helpers.assertions import pytest_assert as py_assert
 from tests.common.helpers.assertions import pytest_require as pyrequire
 from tests.common.helpers.dut_utils import check_container_state
 from tests.common.helpers.gnmi_utils import (
+    GNMI_CLI_HOST_PATH,
     copy_certificate_to_dut,
     copy_certificate_to_ptf,
     create_gnmi_certs,
@@ -107,6 +108,9 @@ def setup_gnmi_server(duthosts, rand_one_dut_hostname, localhost, ptfhost, vrf_c
     cmd = "config save -y"
     duthost.shell(cmd, module_ignore_errors=True)
     recover_cert_config(duthost, stopped_programs)
+    if vrf_config.get("vrf") and vrf_config.get("vrf") != "default":
+        # Staged by the readiness probe for a non-default VRF
+        duthost.shell("sudo rm -f %s" % GNMI_CLI_HOST_PATH, module_ignore_errors=True)
 
 
 def rotate_gnmi_certs(duthost, localhost, ptfhost):
