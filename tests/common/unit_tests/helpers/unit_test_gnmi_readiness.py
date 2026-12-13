@@ -36,7 +36,7 @@ def gnmi():
     def advance(seconds):
         clock.now += seconds
 
-    state = SimpleNamespace(clock=clock, ready_at=None, commands=[], probe_times=[])
+    state = SimpleNamespace(clock=clock, ready_at=None, stage_rc=0, commands=[], probe_times=[])
     env = SimpleNamespace(gnmi_container="gnmi", gnmi_port=50052)
     namespace = {
         "logger": Mock(), "pytest": pytest, "sys": sys, "traceback": traceback,
@@ -45,13 +45,15 @@ def gnmi():
         "dump_gnmi_log": Mock(), "dump_system_status": Mock(), "verify_tcp_port": Mock(),
     }
     _load(COMMON_DIR / "utilities.py", ["wait_until"], namespace)
-    _load(GNMI_UTILS, ["GNMI_DIAL_TIMEOUT_SECONDS", "GNMI_READINESS_POLL_INTERVAL",
-                       "GNMI_READINESS_POLL_TIMEOUT", "gnmi_capabilities", "wait_for_gnmi_ready"], namespace)
+    _load(GNMI_UTILS, ["GNMI_DIAL_TIMEOUT_SECONDS", "GNMI_READINESS_POLL_INTERVAL", "GNMI_READINESS_POLL_TIMEOUT",
+                       "GNMI_CLI_HOST_PATH", "gnmi_capabilities", "wait_for_gnmi_ready"], namespace)
 
     def shell(command, **kwargs):
         state.commands.append(command)
+        if "docker cp" in command:
+            return {"rc": state.stage_rc, "stdout": "", "stderr": "no such container" if state.stage_rc else ""}
         if "-capabilities" not in command:
-            return {"stdout": "", "stderr": ""}
+            return {"rc": 0, "stdout": "", "stderr": ""}
         state.probe_times.append(clock.now)
         if state.ready_at is not None and clock.now >= state.ready_at:
             advance(1)
@@ -92,13 +94,24 @@ def test_never_ready_dumps_logs_once_and_reports_last_error(gnmi):
     assert DIAL_ERROR in gnmi.ns["logger"].warning.call_args.args
 
 
-def test_non_default_vrf_probes_from_host_in_vrf(gnmi):
+def test_non_default_vrf_stages_fresh_binary_and_probes_from_host_in_vrf(gnmi):
     gnmi.ready_at = 0
 
     assert gnmi.ns["wait_for_gnmi_ready"](gnmi.dut, vrf_name="mgmt")
-    probe = [cmd for cmd in gnmi.commands if "-capabilities" in cmd][0]
-    assert probe.startswith("sudo ip vrf exec mgmt /tmp/gnmi_cli ")
+    stage, probe = gnmi.commands
+    assert stage == ("sudo docker cp gnmi:/usr/sbin/gnmi_cli /usr/local/bin/gnmi_cli"
+                     " && sudo chmod 755 /usr/local/bin/gnmi_cli")
+    assert probe.startswith("sudo ip vrf exec mgmt /usr/local/bin/gnmi_cli ")
     assert "-a 10.0.0.1:50052 " in probe
+
+
+def test_non_default_vrf_staging_failure_is_reported_without_probing(gnmi):
+    gnmi.stage_rc = 1
+
+    ret, error = gnmi.ns["gnmi_capabilities"](gnmi.dut, None, "mgmt", dump_on_failure=False)
+    assert ret == -1
+    assert error == "failed to stage gnmi_cli on the DUT host: no such container"
+    assert gnmi.probe_times == []
 
 
 def test_default_vrf_probes_from_gnmi_container(gnmi):

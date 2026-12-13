@@ -19,6 +19,7 @@ GNMI_READINESS_POLL_INTERVAL = 5
 # Must exceed one full failed probe plus the poll interval, otherwise a single dial-timeout
 # failure consumes the whole budget and wait_until() never attempts a second probe.
 GNMI_READINESS_POLL_TIMEOUT = 2 * GNMI_DIAL_TIMEOUT_SECONDS + GNMI_READINESS_POLL_INTERVAL
+GNMI_CLI_HOST_PATH = "/usr/local/bin/gnmi_cli"
 
 
 GNMI_CERT_NAME = "test.client.gnmi.sonic"
@@ -500,14 +501,16 @@ def gnmi_capabilities(duthost, localhost, vrf_name=None, dump_on_failure=True):
     if vrf_name and vrf_name != "default":
         # For a non-default VRF the gnmi container does not have `ip vrf exec` privileges, so run
         # gnmi_cli on the DUT host in the target VRF instead (same approach as
-        # gnmi_subscribe_polling()). Stage the binary on the DUT host filesystem if needed, so this
-        # check is self-contained regardless of what other fixtures the caller relies on.
-        duthost.shell(
-            "test -x /tmp/gnmi_cli || (docker cp %s:/usr/sbin/gnmi_cli /tmp/gnmi_cli && chmod +x /tmp/gnmi_cli)"
-            % env.gnmi_container,
+        # gnmi_subscribe_polling()). The binary runs as root, so always stage a fresh copy in a
+        # root-owned directory rather than reusing whatever is in world-writable /tmp.
+        staged = duthost.shell(
+            "sudo docker cp %s:/usr/sbin/gnmi_cli %s && sudo chmod 755 %s"
+            % (env.gnmi_container, GNMI_CLI_HOST_PATH, GNMI_CLI_HOST_PATH),
             module_ignore_errors=True,
         )
-        cmd = "sudo ip vrf exec %s /tmp/gnmi_cli -client_types=gnmi -a %s:%s " % (vrf_name, addr, port)
+        if staged['rc'] != 0:
+            return -1, "failed to stage gnmi_cli on the DUT host: %s" % staged['stderr']
+        cmd = "sudo ip vrf exec %s %s -client_types=gnmi -a %s:%s " % (vrf_name, GNMI_CLI_HOST_PATH, addr, port)
     else:
         # Run gnmi_cli in gnmi container as workaround
         cmd = "docker exec %s gnmi_cli -client_types=gnmi -a %s:%s " % (env.gnmi_container, addr, port)

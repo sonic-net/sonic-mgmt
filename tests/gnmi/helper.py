@@ -42,7 +42,7 @@ def is_mgmt_vrf_enabled(duthost):
     return res == "true"
 
 
-def apply_cert_config(duthost, vrf_name=None, localhost=None):
+def apply_cert_config(duthost, vrf_name=None, wait_ready=False):
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
     # Get subtype
     cfg_facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
@@ -94,15 +94,8 @@ def apply_cert_config(duthost, vrf_name=None, localhost=None):
         dump_system_status(duthost)
         pytest.fail("Failed to start gnmi server")
 
-    # The listening-port check above only proves the process has bound the socket; the gRPC
-    # service can still reject/hang new connections for a short window afterwards (e.g. while
-    # finishing cert/key hot-reload), which surfaced as intermittent "context deadline exceeded"
-    # dial errors from gnmi_cli immediately after apply_cert_config(). Confirm the server is
-    # actually able to complete a real gNMI RPC before handing control back to the caller,
-    # mirroring the post-rotation readiness pattern in
-    # tests/telemetry/test_telemetry_cert_rotation.py (wait_until(...) around a live gnmi request
-    # rather than just the TCP handshake).
-    if localhost is not None and not wait_for_gnmi_ready(duthost, vrf_name):
+    # Listening on the port does not mean the gRPC service accepts RPCs yet (sonic-mgmt#26737)
+    if wait_ready and not wait_for_gnmi_ready(duthost, vrf_name):
         pytest.fail("gnmi server is listening but not yet responsive to gNMI requests")
 
     if duthost.facts["platform"] != "x86_64-kvm_x86_64-r0":
