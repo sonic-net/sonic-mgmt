@@ -3393,136 +3393,6 @@ sensors_checks:
     psu_skips: {}
     sensor_skip_per_version: {}
 
-  x86_64-accton_wedge100bf_65x-r0:
-    alarms:
-      fan: []
-      power: []
-      temp: []
-
-    compares:
-      fan: []
-      power: []
-      temp:
-      - - tmp75-i2c-3-48/Chip Temp/temp1_input
-        - tmp75-i2c-3-48/Chip Temp/temp1_max
-      - - tmp75-i2c-3-49/Exhaust2 Temp/temp1_input
-        - tmp75-i2c-3-49/Exhaust2 Temp/temp1_max
-      - - tmp75-i2c-3-4a/Exhaust Temp/temp1_input
-        - tmp75-i2c-3-4a/Exhaust Temp/temp1_max
-      - - tmp75-i2c-3-4b/Intake Temp/temp1_input
-        - tmp75-i2c-3-4b/Intake Temp/temp1_max
-      - - tmp75-i2c-3-4c/Intake2 Temp/temp1_input
-        - tmp75-i2c-3-4c/Intake2 Temp/temp1_max
-      - - tmp75-i2c-8-48/Fan Board Outlet Right Temp/temp1_input
-        - tmp75-i2c-8-48/Fan Board Outlet Right Temp/temp1_max
-      - - tmp75-i2c-8-49/Fan Board Outlet Left Temp/temp1_input
-        - tmp75-i2c-8-49/Fan Board Outlet Left Temp/temp1_max
-
-    non_zero:
-      fan:
-      - fancpld-i2c-8-33/Fan 1 front/fan1_input
-      - fancpld-i2c-8-33/Fan 1 rear/fan2_input
-      - fancpld-i2c-8-33/Fan 2 front/fan3_input
-      - fancpld-i2c-8-33/Fan 2 rear/fan4_input
-      - fancpld-i2c-8-33/Fan 3 front/fan5_input
-      - fancpld-i2c-8-33/Fan 3 rear/fan6_input
-      - fancpld-i2c-8-33/Fan 4 front/fan7_input
-      - fancpld-i2c-8-33/Fan 4 rear/fan8_input
-      - fancpld-i2c-8-33/Fan 5 front/fan9_input
-      - fancpld-i2c-8-33/Fan 5 rear/fan10_input
-
-      power: []
-      temp: []
-
-    psu_skips: {}
-    sensor_skip_per_version: {}
-
-  x86_64-accton_wedge100bf_32x-r0:
-    alarms:
-      fan: []
-      power: []
-      temp: []
-
-    compares:
-      fan: []
-      power: []
-      temp:
-      - - tmp75-i2c-3-48/Chip Temp/temp1_input
-        - tmp75-i2c-3-48/Chip Temp/temp1_max
-      - - tmp75-i2c-3-49/Exhaust2 Temp/temp1_input
-        - tmp75-i2c-3-49/Exhaust2 Temp/temp1_max
-      - - tmp75-i2c-3-4a/Exhaust Temp/temp1_input
-        - tmp75-i2c-3-4a/Exhaust Temp/temp1_max
-      - - tmp75-i2c-3-4b/Intake Temp/temp1_input
-        - tmp75-i2c-3-4b/Intake Temp/temp1_max
-      - - tmp75-i2c-3-4c/Tofino Temp/temp1_input
-        - tmp75-i2c-3-4c/Tofino Temp/temp1_max
-      - - tmp75-i2c-8-48/Outlet Right Temp/temp1_input
-        - tmp75-i2c-8-48/Outlet Right Temp/temp1_max
-      - - tmp75-i2c-8-49/Outlet Left Temp/temp1_input
-        - tmp75-i2c-8-49/Outlet Left Temp/temp1_max
-
-    non_zero:
-      fan:
-      - fancpld-i2c-8-33/Fan 1 front/fan1_input
-      - fancpld-i2c-8-33/Fan 1 rear/fan2_input
-      - fancpld-i2c-8-33/Fan 2 front/fan3_input
-      - fancpld-i2c-8-33/Fan 2 rear/fan4_input
-      - fancpld-i2c-8-33/Fan 3 front/fan5_input
-      - fancpld-i2c-8-33/Fan 3 rear/fan6_input
-      - fancpld-i2c-8-33/Fan 4 front/fan7_input
-      - fancpld-i2c-8-33/Fan 4 rear/fan8_input
-      - fancpld-i2c-8-33/Fan 5 front/fan9_input
-      - fancpld-i2c-8-33/Fan 5 rear/fan10_input
-
-      power: []
-      temp: []
-
-    psu_skips: {}
-    sensor_skip_per_version: {}
-
-  x86_64-accton_as9516_32d-r0:
-    alarms:
-      fan: []
-      power: []
-      temp: []
-
-    compares:
-      fan: []
-      power: []
-      temp:
-      - - tmp75-i2c-3-48/Chip Temp/temp1_input
-        - tmp75-i2c-3-48/Chip Temp/temp1_max
-      - - tmp75-i2c-3-49/Exhaust2 Temp/temp1_input
-        - tmp75-i2c-3-49/Exhaust2 Temp/temp1_max
-      - - tmp75-i2c-3-4a/Exhaust Temp/temp1_input
-        - tmp75-i2c-3-4a/Exhaust Temp/temp1_max
-      - - tmp75-i2c-3-4b/Intake Temp/temp1_input
-        - tmp75-i2c-3-4b/Intake Temp/temp1_max
-      - - tmp75-i2c-3-4c/Tofino Temp/temp1_input
-        - tmp75-i2c-3-4c/Tofino Temp/temp1_max
-      - - tmp75-i2c-3-4d/Intake2 Temp/temp1_input
-        - tmp75-i2c-3-4d/Intake2 Temp/temp1_max
-
-    non_zero:
-      fan:
-      - fancpld-i2c-8-66/Fan 1 front/fan1_input
-      - fancpld-i2c-8-66/Fan 1 rear/fan2_input
-      - fancpld-i2c-8-66/Fan 2 front/fan3_input
-      - fancpld-i2c-8-66/Fan 2 rear/fan4_input
-      - fancpld-i2c-8-66/Fan 3 front/fan5_input
-      - fancpld-i2c-8-66/Fan 3 rear/fan6_input
-      - fancpld-i2c-8-66/Fan 4 front/fan7_input
-      - fancpld-i2c-8-66/Fan 4 rear/fan8_input
-      - fancpld-i2c-8-66/Fan 5 front/fan9_input
-      - fancpld-i2c-8-66/Fan 5 rear/fan10_input
-
-      power: []
-      temp: []
-
-    psu_skips: {}
-    sensor_skip_per_version: {}
-
   x86_64-accton_as7712_32x-r0:
     alarms:
       fan:
@@ -3834,6 +3704,76 @@ sensors_checks:
       - adt7473-i2c-0-2e/rear fan 2/fan2_input
       power:
       - adt7473-i2c-0-2e/+3.3V/in2_input
+      temp: []
+    psu_skips: {}
+    sensor_skip_per_version: {}
+
+  x86_64-nokia_ixr7220_h6_128-r0:
+    alarms:
+      fan: []
+      power: []
+      temp:
+      - nvme-pci-0400/Composite/temp1_alarm
+      - bnxt_en-pci-0300/temp1/temp1_max_alarm
+      - bnxt_en-pci-0300/temp1/temp1_crit_alarm
+      - bnxt_en-pci-0300/temp1/temp1_emergency_alarm
+    compares:
+      fan: []
+      power: []
+      temp:
+      - - tmp75-i2c-169-4e/temp1/temp1_input
+        - tmp75-i2c-169-4e/temp1/temp1_max
+      - - tmp75-i2c-163-4e/temp1/temp1_input
+        - tmp75-i2c-163-4e/temp1/temp1_max
+      - - lm75-i2c-155-49/temp1/temp1_input
+        - lm75-i2c-155-49/temp1/temp1_max
+      - - lm75-i2c-155-4d/temp1/temp1_input
+        - lm75-i2c-155-4d/temp1/temp1_max
+      - - lm75-i2c-144-48/temp1/temp1_input
+        - lm75-i2c-144-48/temp1/temp1_max
+      - - lm75-i2c-184-48/temp1/temp1_input
+        - lm75-i2c-184-48/temp1/temp1_max
+      - - lm75-i2c-155-4b/temp1/temp1_input
+        - lm75-i2c-155-4b/temp1/temp1_max
+      - - lm75-i2c-181-48/temp1/temp1_input
+        - lm75-i2c-181-48/temp1/temp1_max
+      - - lm75-i2c-175-48/temp1/temp1_input
+        - lm75-i2c-175-48/temp1/temp1_max
+      - - tmp75-i2c-168-4d/temp1/temp1_input
+        - tmp75-i2c-168-4d/temp1/temp1_max
+      - - lm75-i2c-155-4a/temp1/temp1_input
+        - lm75-i2c-155-4a/temp1/temp1_max
+      - - tmp75-i2c-162-4d/temp1/temp1_input
+        - tmp75-i2c-162-4d/temp1/temp1_max
+      - - lm75-i2c-155-48/temp1/temp1_input
+        - lm75-i2c-155-48/temp1/temp1_max
+      - - lm75-i2c-155-4c/temp1/temp1_input
+        - lm75-i2c-155-4c/temp1/temp1_max
+      - - lm75-i2c-178-48/temp1/temp1_input
+        - lm75-i2c-178-48/temp1/temp1_max
+      - - nvme-pci-0400/Composite/temp1_input
+        - nvme-pci-0400/Composite/temp1_max
+      - - bnxt_en-pci-0300/temp1/temp1_input
+        - bnxt_en-pci-0300/temp1/temp1_max
+    non_zero:
+      fan:
+      - h6_fan-i2c-145-32/fan1/fan1_input
+      - h6_fan-i2c-145-32/fan2/fan2_input
+      - h6_fan-i2c-145-32/fan3/fan3_input
+      - h6_fan-i2c-145-32/fan4/fan4_input
+      - h6_fan-i2c-145-32/fan5/fan5_input
+      - h6_fan-i2c-145-32/fan6/fan6_input
+      - h6_fan-i2c-145-32/fan7/fan7_input
+      - h6_fan-i2c-145-32/fan8/fan8_input
+      - h6_fan-i2c-146-33/fan1/fan1_input
+      - h6_fan-i2c-146-33/fan2/fan2_input
+      - h6_fan-i2c-146-33/fan3/fan3_input
+      - h6_fan-i2c-146-33/fan4/fan4_input
+      - h6_fan-i2c-146-33/fan5/fan5_input
+      - h6_fan-i2c-146-33/fan6/fan6_input
+      - h6_fan-i2c-146-33/fan7/fan7_input
+      - h6_fan-i2c-146-33/fan8/fan8_input
+      power: []
       temp: []
     psu_skips: {}
     sensor_skip_per_version: {}
