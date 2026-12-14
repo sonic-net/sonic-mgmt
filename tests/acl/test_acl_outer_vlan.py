@@ -317,7 +317,10 @@ def get_acl_counter(duthost, table_name, rule_name, timeout=ACL_COUNTERS_UPDATE_
     def _check_acl_counter():
         for rule in duthost.show_and_parse('aclshow -a'):
             if table_name == rule['table name'] and rule_name == rule['rule name']:
-                count = int(rule['packets count'])
+                try:
+                    count = int(rule['packets count'])
+                except (ValueError, TypeError):
+                    return False
                 if count >= min_count:
                     counter['value'] = count
                     return True
