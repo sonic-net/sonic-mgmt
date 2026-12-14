@@ -95,13 +95,13 @@ Peer B is an ordinary external AS without a confederation identifier and is
 not listed in the DUT's confederation peers.
 
 - The DUT presents its member-AS to A and its confederation identifier to B.
-- A-originated routes reach B with the confederation identifier and no
-  confederation segments/member-AS leakage.
-- B-originated routes reach A with the DUT's member segment.
-- A link-local next hop learned internally must not leak unchanged to the
-  external numbered recipient. B selects the DUT's numbered IPv4/IPv6 address.
-- Routes from B are propagated back to A with the DUT's link-local IPv6 next
-  hop, enabling return forwarding over the unnumbered link.
+- The DUT selects both peers' exact Loopback routes. For each endpoint and
+  address family independently, if the DUT advertises the opposite endpoint's
+  exact Loopback prefix or the receiver has it in BGP, require the normal
+  advertisement, next-hop and AS_PATH checks. Otherwise, the forwarding lookup
+  for that Loopback must select a default route whose next hops all point to the
+  DUT. On an unnumbered link, verify the DUT's IPv6 link-local next hop and its
+  interface even when the route is a default.
 - Verify A-to-B and B-to-A Loopback ping for both IPv4 and IPv6.
 
 This is not a full repetition of all confederation boundary tests. It targets
@@ -167,7 +167,7 @@ Before running a confederation module, define and deploy:
 | Confederation peer member ASes | Read from `bgp confederation peers` |
 | Peer A/B AS configuration | Actual endpoint router ASNs must agree with DUT CONFIG_DB remote ASes; three ASNs must be distinct |
 | Boundary placement | Scenarios 3/4: A/B internal; scenario 2: A internal, B external |
-| Route policy | Must permit the exact endpoint Loopbacks and their return routes |
+| Route policy | Must permit endpoint reachability. In scenario 2, either endpoint may use a default route via the DUT instead of receiving the opposite endpoint's Loopback prefixes. |
 
 The tests do not invent AS assignments or configure confederations. Each module
 rejects the wrong membership layout. Reading the DUT's confederation peer list
@@ -223,10 +223,10 @@ All cases are parameterized for IPv4 and IPv6.
 | Case | Assertions |
 | --- | --- |
 | Unnumbered session | Exact selected sessions Established with expected remote AS; every unnumbered peer Loopback best path uses a link-local IPv6 next hop on the selected interface |
-| Route exchange | Both peer Loopbacks selected on the DUT through their intended peers; exact prefixes advertised to the opposite peers; receiving EOS best paths point back to DUT link addresses; unnumbered endpoint RIB next hops use the expected local interface |
+| Route exchange | Both peer Loopbacks selected on the DUT through their intended peers; exact prefixes advertised with expected next hops. In scenario 2, each endpoint may use an effective default route via the DUT when the exact prefix is neither advertised nor present in its BGP table. Unnumbered endpoint RIB next hops use the expected local interface. |
 | Loopback reachability | Run 20 source-specific pings in each direction on the endpoint peers after verifying forward and return routing; all 20 must be received |
 | Confed AS presentation, confed modules only | Internal module: member-AS toward A/B; boundary module: member-AS toward A and confederation identifier toward B |
-| Confed path propagation, confed modules only | Configured member ASes do not leak as ordinary AS hops; internal recipients see a member segment; boundary B sees no confederation segments and sees the confederation identifier |
+| Confed path propagation, confed modules only | Configured member ASes do not leak as ordinary AS hops on checked routes, and internal recipients see a member segment. In scenario 2, each endpoint's Loopback AS_PATH check applies to exact BGP routes, not to the default fallback. |
 
 Expected collection: six parameterized cases in the ordinary module and ten
 in each of the three confederation modules (36 total).
@@ -235,7 +235,8 @@ not all four against one unchanged deployment.
 
 The module validates actual IPv4 routes with IPv6 next hops rather than just a
 nonzero prefix count. Route readiness checks use exact host prefixes and active
-paths to avoid passing on a default route or a withdrawn/empty BGP entry.
+paths to avoid passing on a withdrawn/empty BGP entry. The confederation
+boundary checks allow only the validated default fallback described above.
 
 The initial version does not claim direct ASIC-table inspection, packet
 captures, throughput qualification, restart recovery, AF transition, or

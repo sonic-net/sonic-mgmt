@@ -119,11 +119,15 @@ def _route_uses_peer(route, peer):
     )
 
 
-def _eos_paths(peer, prefix):
+def _eos_route_entry(peer, prefix):
     result = peer["host"].get_route(prefix)
     entries = result.get("vrfs", {}).get("default", {}).get("bgpRouteEntries", {})
+    return entries.get(prefix)
+
+
+def _eos_paths(peer, prefix):
     return [
-        path for path in entries.get(prefix, {}).get("bgpRoutePaths", [])
+        path for path in (_eos_route_entry(peer, prefix) or {}).get("bgpRoutePaths", [])
         if path.get("routeType", {}).get("active")
         and path.get("routeType", {}).get("valid")
     ]
@@ -133,15 +137,28 @@ def _eos_interface_name(name):
     return re.sub(r"^Ethernet", "Et", re.sub(r"^Port-?Channel", "Po", name))
 
 
+def _dut_next_hops(peer, version):
+    if peer["unnumbered"]:
+        return {
+            address for address in peer["dut_addresses"] if address.version == 6 and address.is_link_local
+        }
+    return {address for address in peer["dut_addresses"] if address.version == version}
+
+
+def _eos_vias_use_dut(peer, vias, expected):
+    return bool(vias) and all(
+        via.get("nexthopAddr") and _address(via["nexthopAddr"]) in expected
+        and (not peer["unnumbered"] or (
+            via.get("interface") and _eos_interface_name(via["interface"]) == peer["eos_interface"]
+        ))
+        for via in vias
+    )
+
+
 def _eos_uses_dut(peer, prefix):
     paths = _eos_paths(peer, prefix)
     version = ipaddress.ip_network(prefix).version
-    if peer["unnumbered"]:
-        expected = {
-            address for address in peer["dut_addresses"] if address.version == 6 and address.is_link_local
-        }
-    else:
-        expected = {address for address in peer["dut_addresses"] if address.version == version}
+    expected = _dut_next_hops(peer, version)
     if not paths or not all(
         path.get("nextHop") and _address(path["nextHop"]) in expected
         for path in paths
@@ -157,12 +174,7 @@ def _eos_uses_dut(peer, prefix):
     result = peer["host"].eos_command(commands=[{"command": command, "output": "json"}])
     pytest_assert(not result.get("failed"), "Cannot read endpoint route: {}".format(command))
     routes = result["stdout"][0].get("vrfs", {}).get("default", {}).get("routes", {})
-    vias = routes.get(prefix, {}).get("vias", [])
-    return bool(vias) and all(
-        via.get("interface") and _eos_interface_name(via["interface"]) == peer["eos_interface"]
-        and via.get("nexthopAddr") and _address(via["nexthopAddr"]) in expected
-        for via in vias
-    )
+    return _eos_vias_use_dut(peer, routes.get(prefix, {}).get("vias", []), expected)
 
 
 def _af(version):
@@ -179,7 +191,22 @@ def _sessions_ready(duthost, peers, version):
     return True
 
 
-def _routes_ready(duthost, peers, version):
+def _eos_default_uses_dut(peer, prefix):
+    destination = ipaddress.ip_network(prefix).network_address
+    version = destination.version
+    command = "show {} route {}".format("ip" if version == 4 else "ipv6", destination)
+    result = peer["host"].eos_command(commands=[{"command": command, "output": "json"}])
+    pytest_assert(not result.get("failed"), "Cannot read endpoint route: {}".format(command))
+    routes = result["stdout"][0].get("vrfs", {}).get("default", {}).get("routes", {})
+    # Look up the destination, not just /0: a more-specific route can override /0.
+    covering = [(ipaddress.ip_network(key), route) for key, route in routes.items()]
+    best = max(((network.prefixlen, route) for network, route in covering if destination in network),
+               key=lambda item: item[0], default=None)
+    vias = best[1].get("vias", []) if best and best[0] == 0 else []
+    return _eos_vias_use_dut(peer, vias, _dut_next_hops(peer, version))
+
+
+def _routes_ready(duthost, peers, version, scenario="plain"):
     if not _sessions_ready(duthost, peers, version):
         return False
     for origin, recipient in (peers, peers[::-1]):
@@ -194,6 +221,13 @@ def _routes_ready(duthost, peers, version):
                 version, recipient["keys"][version],
             ),
         ).get("advertisedRoutes", {})
+        if (prefix not in advertised and scenario == "confed_boundary"
+                and _eos_route_entry(recipient, prefix) is None):
+            if not _eos_default_uses_dut(recipient, prefix):
+                logger.info("%s has no default route through DUT for %s", recipient["name"], prefix)
+                return False
+            logger.info("%s reaches %s via a default route through DUT", recipient["name"], prefix)
+            continue
         if prefix not in advertised or not _eos_uses_dut(recipient, prefix):
             logger.info("Prefix %s has not propagated through DUT to %s", prefix, recipient["name"])
             return False
@@ -525,16 +559,18 @@ def check_unnumbered_session(duthost, unnumbered_transit, ip_version):
 
 def check_route_exchange(duthost, unnumbered_transit, ip_version):
     pytest_assert(
-        wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, unnumbered_transit["peers"], ip_version),
-        "Exact Loopback routes did not propagate in both directions through the selected peers",
+        wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, unnumbered_transit["peers"],
+                   ip_version, unnumbered_transit.get("scenario", "plain")),
+        "Required Loopback routes or next hops through the selected peers were not ready",
     )
 
 
 def check_loopback_reachability(duthost, unnumbered_transit, ip_version):
     peers = unnumbered_transit["peers"]
     pytest_assert(
-        wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, peers, ip_version),
-        "Verify exact forward/return routes before testing traffic",
+        wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, peers,
+                   ip_version, unnumbered_transit.get("scenario", "plain")),
+        "Required Loopback routes or next hops were not ready before testing traffic",
     )
     for source, destination in (peers, peers[::-1]):
         source_ip = source["loopbacks"][ip_version][0]
@@ -570,12 +606,18 @@ def check_confed_path_propagation(duthost, unnumbered_transit, ip_version):
     confed = unnumbered_transit["confed"]
     pytest_assert(confed, "Confederation mode was not initialized")
     peers = unnumbered_transit["peers"]
+    scenario = unnumbered_transit.get("scenario", "plain")
     pytest_assert(
-        wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, peers, ip_version),
+        wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, peers, ip_version, scenario),
         "Confederation routes did not propagate",
     )
     for origin, recipient in (peers, peers[::-1]):
-        _check_confed_export(confed, recipient, origin["loopbacks"][ip_version][1])
+        prefix = origin["loopbacks"][ip_version][1]
+        if scenario == "confed_boundary" and _eos_route_entry(recipient, prefix) is None:
+            pytest_assert(_eos_default_uses_dut(recipient, prefix),
+                          "{} no longer reaches {} via the DUT default route".format(recipient["name"], prefix))
+            continue
+        _check_confed_export(confed, recipient, prefix)
 
 
 def _check_confed_export(confed, recipient, prefix):

@@ -256,10 +256,10 @@ def _conversion_plan(duthost, nbrhosts, names, scenario="plain", role_run=None):
     else:
         for version in (4, 6):
             pytest_assert(
-                wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, peers, version),
+                wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, peers, version, scenario),
                 "Healthy numbered forward/return routes are required before conversion",
             )
-            check_loopback_reachability(duthost, {"peers": peers}, version)
+            check_loopback_reachability(duthost, {"peers": peers, "scenario": scenario}, version)
     summary = _vtysh_json(duthost, "show bgp summary json")
     if confed:
         for version in (4, 6):
@@ -276,6 +276,7 @@ def _conversion_plan(duthost, nbrhosts, names, scenario="plain", role_run=None):
     }
     return {
         "facts": facts, "peers": peers, "links": links, "dut_asn": dut_bgp["member"], "established": established,
+        "scenario": scenario,
     }
 
 
@@ -300,7 +301,7 @@ def _baseline_restored(duthost, plan):
             logger.info("Waiting for original established %s peers after restoration", af)
             return False
     return plan.get("role_run") is not None or all(
-        _routes_ready(duthost, plan["peers"], version) for version in (4, 6)
+        _routes_ready(duthost, plan["peers"], version, plan.get("scenario", "plain")) for version in (4, 6)
     )
 
 
@@ -383,7 +384,7 @@ def configure_numbered_link(request, duthost, nbrhosts, names, scenario="plain",
             role_run["verify_restored"]()
         else:
             for version in (4, 6):
-                check_loopback_reachability(duthost, {"peers": plan["peers"]}, version)
+                check_loopback_reachability(duthost, {"peers": plan["peers"], "scenario": scenario}, version)
 
     def restore():
         complete = False
