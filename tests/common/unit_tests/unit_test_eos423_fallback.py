@@ -1,5 +1,6 @@
 """Unit tests for EOS hosts with pre-Ansible-3.8 Python."""
 
+import importlib.util
 import os
 import sys
 import types
@@ -14,9 +15,7 @@ _REPO_ROOT = os.path.dirname(
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-try:
-    import retry  # noqa: F401
-except ImportError:
+if "retry" not in sys.modules and importlib.util.find_spec("retry") is None:
     _retry_stub = types.ModuleType("retry")
     _retry_stub.retry = lambda *args, **kwargs: (lambda func: func)
     sys.modules["retry"] = _retry_stub
