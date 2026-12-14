@@ -201,7 +201,7 @@ def bmc_tls_certs(request, bmc_duthost, bmc_ip, bmc_clock_in_sync, redfish_featu
         # future cleanup restarts on the selected test endpoint; the untouched
         # snapshot above remains the module-original restoration target.
         cleanup_port = snapshot[REDFISH_CONFIG_TABLE, "port"]
-        # bmcweb-start.sh (buildimage ff1d809c) uses command substitution:
+        # bmcweb-start.sh (sonic-buildimage#29747) uses command substitution:
         # only trailing LF disappears; spaces/tabs/non-ASCII digits are invalid.
         value = (cleanup_port or "").rstrip("\n")
         effective_port = DEFAULT_PORT
