@@ -450,19 +450,26 @@ def config_interface_transceiver_tx_power(duthost, port, tx_power, namespace=Non
 
 
 # Timed on the DUT so host round trips don't count. No sleep between polls:
-# each EEPROM read paces the loop, and a sleep would inflate the measurement.
+# each EEPROM read paces the loop, and a sleep would widen the bounds.
 # No double quotes: the code is wrapped in python3 -c "...".
+# A read that is empty or lacks a checked lane (get_datapath_state() returns None
+# when the EEPROM read fails) is "no data": it is counted and polling continues.
+# The transition is only seen once every checked lane has left DataPathActivated.
 _TX_DISABLE_TIMED_PYCODE = (
     "import json, time\n"
     "import sonic_platform.platform as P\n"
     "api = P.Platform().get_chassis().get_sfp({idx}).get_xcvr_api()\n"
-    "keys = ['DP%dState' % lane for lane in range(1, {num_lanes} + 1)]\n"
-    "def read_states():\n"
-    "    states = api.get_datapath_state() or {{}}\n"
-    "    return any(states.get(k) != 'DataPathActivated' for k in keys), states\n"
-    "out = {{'elapsed_ms': None}}\n"
-    "left, states = read_states()\n"
-    "if left:\n"
+    "keys = ['DP%dState' % lane for lane in {lanes}]\n"
+    "def read_activated():\n"
+    "    states = api.get_datapath_state()\n"
+    "    if not states or any(k not in states for k in keys):\n"
+    "        return None, states\n"
+    "    return [k for k in keys if states[k] == 'DataPathActivated'], states\n"
+    "out = {{'min_ms': None, 'max_ms': None, 'reads': 0, 'failed_reads': 0}}\n"
+    "activated, states = read_activated()\n"
+    "if activated is None:\n"
+    "    out['error'] = 'DataPath state unreadable before Tx disable: %r' % (states,)\n"
+    "elif len(activated) != len(keys):\n"
     "    out['error'] = 'DataPath not activated before Tx disable: %s' % states\n"
     "else:\n"
     "    t_start = time.monotonic()\n"
@@ -472,47 +479,72 @@ _TX_DISABLE_TIMED_PYCODE = (
     "    if not ok:\n"
     "        out['error'] = 'tx_disable(True) returned %r' % (ok,)\n"
     "    else:\n"
+    "        last_activated_start = None\n"
     "        while True:\n"
     "            t_read = time.monotonic()\n"
-    "            left, states = read_states()\n"
-    "            if left:\n"
-    "                out['elapsed_ms'] = (t_read - t_done) * 1000\n"
-    "                out['read_ms'] = (time.monotonic() - t_read) * 1000\n"
+    "            activated, states = read_activated()\n"
+    "            t_read_end = time.monotonic()\n"
+    "            out['reads'] += 1\n"
+    "            out['read_ms'] = (t_read_end - t_read) * 1000\n"
+    "            if activated is None:\n"
+    "                out['failed_reads'] += 1\n"
+    "            elif not activated:\n"
+    "                if last_activated_start is not None:\n"
+    "                    out['min_ms'] = (last_activated_start - t_done) * 1000\n"
+    "                else:\n"
+    "                    out['min_ms'] = 0.0\n"
+    "                out['max_ms'] = (t_read_end - t_start) * 1000\n"
     "                break\n"
-    "            if time.monotonic() - t_done >= {poll_limit_sec}:\n"
+    "            else:\n"
+    "                last_activated_start = t_read\n"
+    "            if t_read_end - t_done >= {poll_limit_sec}:\n"
+    "                if last_activated_start is not None:\n"
+    "                    out['min_ms'] = (last_activated_start - t_done) * 1000\n"
     "                break\n"
     "out['states'] = states\n"
     "print(json.dumps(out))\n"
 )
 
 
-def time_tx_disable_dp_transition(duthost, physical_index, num_lanes, poll_limit_sec):
-    """Disable Tx on one module and time, on the DUT, how long its DataPath takes to
+def time_tx_disable_dp_transition(duthost, physical_index, lanes, poll_limit_sec):
+    """Disable Tx on one module and bound, on the DUT, how long its DataPath takes to
     leave DataPathActivated.
 
-    Checks lanes ``1..num_lanes`` are activated, calls ``api.tx_disable(True)``, then
-    polls ``api.get_datapath_state()`` until any of those lanes leaves
+    Checks every lane in ``lanes`` is activated, calls ``api.tx_disable(True)``, then
+    polls ``api.get_datapath_state()`` until every one of those lanes has left
     DataPathActivated or ``poll_limit_sec`` passes. Tx is left disabled.
+
+    A poll only shows the state at some instant during its read, so the transition
+    time is reported as bounds, not a single value. ``min_ms`` runs from the end of
+    the ``tx_disable`` call to the start of the last read that still saw an
+    activated lane. ``max_ms`` runs from the start of the ``tx_disable`` call to the
+    end of the read that saw none.
 
     Args:
         duthost: DUT host object.
         physical_index: 1-based physical SFP index.
-        num_lanes: host lanes to check, from lane 1.
+        lanes: 1-based host lane numbers to check (the module's OR-ed host lane mask).
         poll_limit_sec: how long to poll after ``tx_disable`` returns.
 
     Returns:
         tuple: ``(timing, err)``.
             timing: dict, or ``None`` on error:
-                elapsed_ms: from ``tx_disable`` returning to the start of the first
-                    poll that saw a lane leave DataPathActivated (``None`` if none
-                    did); may be low by up to ``read_ms``.
-                read_ms: duration of that poll's read.
+                min_ms: earliest the transition can have taken; when no transition
+                    was seen, the time polled with lanes still activated, or
+                    ``None`` if no read after ``tx_disable`` succeeded.
+                max_ms: latest it can have taken; ``None`` if no transition was seen.
+                read_ms: duration of the last poll's read (the measurement resolution).
+                reads: number of polls after ``tx_disable``.
+                failed_reads: polls whose read was empty or lacked a checked lane;
+                    they are ignored and polling continues.
                 disable_call_ms: duration of the ``tx_disable`` call.
                 states: last ``{DP<n>State: state}`` read.
-            err: error string, or ``None`` on success.
+            err: error string, or ``None`` on success. An unreadable DataPath state
+                before ``tx_disable`` is an error.
     """
     pycode = _TX_DISABLE_TIMED_PYCODE.format(
-        idx=int(physical_index), num_lanes=int(num_lanes), poll_limit_sec=float(poll_limit_sec),
+        idx=int(physical_index), lanes=sorted(int(lane) for lane in lanes),
+        poll_limit_sec=float(poll_limit_sec),
     )
     result = duthost.shell('python3 -c "{}"'.format(pycode), module_ignore_errors=True)
     if result.get("rc", RC_FAILURE) != 0:

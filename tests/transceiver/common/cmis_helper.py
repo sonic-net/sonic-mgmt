@@ -34,7 +34,7 @@ __all__ = [
     "check_dp_state_activated",
     "read_dp_state_bytes",
     "group_ports_by_module",
-    "module_host_lane_count",
+    "module_host_lanes",
     "check_modules_dp_state",
     "check_bit_set",
     "read_nibble",
@@ -184,39 +184,69 @@ def group_ports_by_module(ports, lport_to_first_subport_mapping):
     return modules
 
 
-def module_host_lane_count(first_subport, port_attributes_dict, lport_to_first_subport_mapping):
-    """Sum ``host_lane_count`` over every sub-port of a module.
+def module_host_lanes(first_subport, port_attributes_dict, lport_to_first_subport_mapping):
+    """Resolve a module's host lanes by OR-ing every sub-port's ``host_lane_mask``.
+
+    Matches the lane-aware check in
+    :func:`tests.transceiver.common.verification.check_cmis_state`, so a module whose
+    lanes do not start at lane 1 is covered.
 
     Args:
         first_subport: the module's first sub-port.
-        port_attributes_dict: per-port attributes; every sub-port needs a positive
-            ``BASE_ATTRIBUTES.host_lane_count``.
+        port_attributes_dict: per-port attributes; every sub-port needs a hex
+            ``BASE_ATTRIBUTES.host_lane_mask`` selecting lanes within 1-8.
         lport_to_first_subport_mapping: ``{port: first_subport}``.
 
     Returns:
-        tuple: ``(num_lanes, err)``; ``err`` is set if a sub-port has no lane count
-        or the total exceeds :data:`CMIS_DP_STATE_MAX_LANES`.
+        tuple: ``(lanes, err)``.
+            lanes: sorted 1-based host lane numbers, or ``None`` on error.
+            err: error string if a sub-port's mask is missing or invalid, else ``None``.
     """
     siblings = sorted(
         port for port, first in lport_to_first_subport_mapping.items() if first == first_subport
     ) or [first_subport]
-    total = 0
+    mask = 0
     for port in siblings:
-        count = int(
-            (port_attributes_dict.get(port) or {}).get(BASE_ATTRIBUTES_KEY, {}).get("host_lane_count", 0)
-        )
-        if count <= 0:
+        raw_mask = (port_attributes_dict.get(port) or {}).get(BASE_ATTRIBUTES_KEY, {}).get("host_lane_mask")
+        try:
+            port_mask = int(str(raw_mask), 16)
+        except ValueError:
+            port_mask = 0
+        if not 0 < port_mask < (1 << CMIS_DP_STATE_MAX_LANES):
             return None, (
-                f"{port}: BASE_ATTRIBUTES.host_lane_count missing or non-positive - cannot "
+                f"{port}: missing or invalid BASE_ATTRIBUTES.host_lane_mask={raw_mask!r} - cannot "
                 f"determine the host lanes of module {first_subport}"
             )
-        total += count
-    if total > CMIS_DP_STATE_MAX_LANES:
-        return None, (
-            f"module {first_subport}: sub-ports {'/'.join(siblings)} sum to {total} host "
-            f"lanes, more than the {CMIS_DP_STATE_MAX_LANES} page 11h covers"
-        )
-    return total, None
+        mask |= port_mask
+    return [lane for lane in range(1, CMIS_DP_STATE_MAX_LANES + 1) if mask & (1 << (lane - 1))], None
+
+
+def _check_dp_lanes(page_11_data, lanes, expected_state, state_label):
+    """Check only ``lanes`` of a page 11h read against ``expected_state``.
+
+    Args:
+        page_11_data: ``{address: byte}`` map covering every lane in ``lanes``.
+        lanes: 1-based host lane numbers to check.
+        expected_state: DataPath-state nibble every lane must report.
+        state_label: name of ``expected_state`` in failure messages.
+
+    Returns:
+        list[str]: one failure per mismatched or missing lane; empty if all match.
+    """
+    failures = []
+    for lane in lanes:
+        addr = CMIS_DP_STATE_START + (lane - 1) // CMIS_DP_STATE_LANES_PER_BYTE
+        byte_val = page_11_data.get(addr)
+        if byte_val is None:
+            failures.append(f"Lane {lane}: DataPath state byte missing at page 11h offset 0x{addr:02X}")
+            continue
+        state = (byte_val >> (((lane - 1) % CMIS_DP_STATE_LANES_PER_BYTE) * 4)) & CMIS_DP_STATE_NIBBLE_MASK
+        if state != expected_state:
+            failures.append(
+                f"Lane {lane}: expected {state_label} (0x{expected_state:X}), "
+                f"got 0x{state:X} at page 11h offset 0x{addr:02X}"
+            )
+    return failures
 
 
 def check_bit_set(byte_val, bit_index, expected, field_label):
@@ -309,7 +339,7 @@ def check_modules_dp_state(
     Args:
         duthost: DUT host object.
         ports: logical ports whose modules to check (CMIS active optical only).
-        port_attributes_dict: per-port attributes, for host lane counts.
+        port_attributes_dict: per-port attributes, for host lane masks.
         lport_to_first_subport_mapping: ``{port: first_subport}``.
         expected_state: DataPath-state nibble every lane must report.
         state_label: name of ``expected_state`` in failure messages.
@@ -320,18 +350,19 @@ def check_modules_dp_state(
     failures = []
     for first_subport, module_ports in group_ports_by_module(ports, lport_to_first_subport_mapping).items():
         label = "{} (module {})".format("/".join(module_ports), first_subport)
-        num_lanes, lane_err = module_host_lane_count(
+        lanes, lane_err = module_host_lanes(
             first_subport, port_attributes_dict, lport_to_first_subport_mapping,
         )
         if lane_err:
             failures.append(f"{label}: {lane_err}")
             continue
-        page_11_data, dp_err = read_dp_state_bytes(duthost, first_subport, num_lanes)
+        # One read from lane 1 through the highest masked lane; only masked lanes are checked.
+        page_11_data, dp_err = read_dp_state_bytes(duthost, first_subport, lanes[-1])
         if dp_err:
             failures.append(f"{label}: {dp_err}")
             continue
         failures.extend(
             f"{label}: {failure}"
-            for failure in check_dp_state(page_11_data, num_lanes, expected_state, state_label=state_label)
+            for failure in _check_dp_lanes(page_11_data, lanes, expected_state, state_label)
         )
     return failures

@@ -138,16 +138,13 @@ def _pmon_daemon_control_path(duthost):
         duthost: DUT host object.
 
     Returns:
-        tuple: ``(dut_path, pmon_path)``: the file's path on the DUT and inside pmon.
+        str: the file's path on the DUT.
     """
     platform_dir = "/usr/share/sonic/device/{}".format(duthost.facts["platform"])
     hwsku_path = "{}/{}/pmon_daemon_control.json".format(platform_dir, duthost.facts["hwsku"])
     if duthost.stat(path=hwsku_path)["stat"]["exists"]:
-        return hwsku_path, "/usr/share/sonic/hwsku/pmon_daemon_control.json"
-    return (
-        "{}/pmon_daemon_control.json".format(platform_dir),
-        "/usr/share/sonic/platform/pmon_daemon_control.json",
-    )
+        return hwsku_path
+    return "{}/pmon_daemon_control.json".format(platform_dir)
 
 
 def enable_pmon_skip_xcvrd(duthost):
@@ -161,14 +158,21 @@ def enable_pmon_skip_xcvrd(duthost):
         duthost: DUT host object.
 
     Returns:
-        tuple: ``(original_text, error)``; ``original_text`` is ``None`` if the file
-        did not exist.
+        tuple: ``(original_text, written, error)``.
+            original_text: the file's contents before the write, or ``None`` if the
+                file did not exist (or could not be read).
+            written: ``True`` once a write was attempted, so the file may differ from
+                ``original_text`` and must be reverted with
+                :func:`restore_pmon_daemon_control`. ``False`` means the file was not
+                touched; do not call restore then, because ``original_text=None``
+                would delete it.
+            error: error string, or ``None`` on success.
     """
-    config_path, _ = _pmon_daemon_control_path(duthost)
+    config_path = _pmon_daemon_control_path(duthost)
     if duthost.stat(path=config_path)["stat"]["exists"]:
         read_result = duthost.shell(f"cat {config_path}", module_ignore_errors=True)
         if read_result.get("rc", 1) != 0:
-            return None, "failed to read {}: {}".format(
+            return None, False, "failed to read {}: {}".format(
                 config_path, (read_result.get("stderr") or "").strip()
             )
         original_text = read_result["stdout"]
@@ -185,57 +189,10 @@ def enable_pmon_skip_xcvrd(duthost):
         content=json.dumps(daemon_dict, indent=4) + "\n", dest=config_path, module_ignore_errors=True,
     )
     if write_result.get("failed"):
-        return original_text, "failed to write {} with skip_xcvrd=true: {}".format(
+        return original_text, True, "failed to write {} with skip_xcvrd=true: {}".format(
             config_path, write_result.get("msg", "")
         )
-    return original_text, None
-
-
-_PMON_SUPERVISOR_TEMPLATE = "/usr/share/sonic/templates/docker-pmon.supervisord.conf.j2"
-_PMON_CRITICAL_PROCESSES_FILE = "/etc/supervisor/critical_processes"
-
-
-def check_skip_xcvrd_critical_mismatch(duthost):
-    """Detect, before rebooting, a ``skip_xcvrd`` boot that can't come up healthy.
-
-    pmon's ``critical_processes`` is static, but its ``supervisord.conf`` is
-    rendered from ``pmon_daemon_control.json``. If xcvrd is critical and the
-    rendered config still defines ``[program:xcvrd]``, the boot-up checks can't
-    pass. Call after :func:`enable_pmon_skip_xcvrd` while pmon is running. Nothing
-    is reported if either file can't be read or rendered.
-
-    Args:
-        duthost: DUT host object.
-
-    Returns:
-        str or None: the mismatch, or ``None``.
-    """
-    critical = duthost.shell(
-        f"docker exec pmon cat {_PMON_CRITICAL_PROCESSES_FILE}", module_ignore_errors=True,
-    )
-    if critical.get("rc", 1) != 0:
-        logger.info("Could not read pmon %s; skipping skip_xcvrd consistency check",
-                    _PMON_CRITICAL_PROCESSES_FILE)
-        return None
-    if "program:xcvrd" not in (line.strip() for line in critical["stdout_lines"]):
-        return None
-
-    config_path, pmon_config_path = _pmon_daemon_control_path(duthost)
-    rendered = duthost.shell(
-        f"docker exec pmon sonic-cfggen -d -j {pmon_config_path} -t {_PMON_SUPERVISOR_TEMPLATE}",
-        module_ignore_errors=True,
-    )
-    if rendered.get("rc", 1) != 0:
-        logger.info("Could not render pmon supervisord.conf; skipping skip_xcvrd consistency check: %s",
-                    (rendered.get("stderr") or "").strip())
-        return None
-    if "[program:xcvrd]" not in (line.strip() for line in rendered["stdout_lines"]):
-        return None
-    return (
-        f"xcvrd is a pmon critical process ({_PMON_CRITICAL_PROCESSES_FILE}) but pmon's "
-        f"supervisord.conf rendered from {config_path} still defines [program:xcvrd] with "
-        "skip_xcvrd set, so a boot with xcvrd disabled cannot come up healthy"
-    )
+    return original_text, True, None
 
 
 def restore_pmon_daemon_control(duthost, original_text):
@@ -248,7 +205,7 @@ def restore_pmon_daemon_control(duthost, original_text):
     Returns:
         str or None: error string, or ``None`` on success.
     """
-    config_path, _ = _pmon_daemon_control_path(duthost)
+    config_path = _pmon_daemon_control_path(duthost)
     if original_text is None:
         result = duthost.file(path=config_path, state="absent", module_ignore_errors=True)
     else:
@@ -273,7 +230,7 @@ def verify_pmon_daemon_control_restored(duthost, original_text):
     Returns:
         str or None: what differs, or ``None`` if restored.
     """
-    config_path, _ = _pmon_daemon_control_path(duthost)
+    config_path = _pmon_daemon_control_path(duthost)
     read_result = duthost.shell(f"cat {config_path}", module_ignore_errors=True)
     current_text = read_result["stdout"] if read_result.get("rc", 1) == 0 else None
     if original_text is None:

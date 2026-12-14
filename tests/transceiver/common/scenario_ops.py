@@ -32,6 +32,7 @@ from tests.common.helpers.dut_utils import get_program_info
 from tests.common.platform.interface_utils import wait_ports_oper_status
 from tests.common.platform.processes_utils import get_docker_started_at
 from tests.common.reboot import reboot
+from tests.transceiver.attribute_parser.attribute_keys import SYSTEM_ATTRIBUTES_KEY
 from tests.transceiver.common import cli_helpers, db_helpers
 from tests.transceiver.common.health_checks import DEFAULT_MONITORED_PROCESSES
 
@@ -121,6 +122,25 @@ def scale_bulk_wait(per_port_wait_sec, num_ports):
     """
     factor = max(1.0, num_ports / BASE_PORT_COUNT)
     return int(per_port_wait_sec * factor)
+
+
+def max_system_attr(port_attributes_dict, ports, key, default):
+    """Largest SYSTEM_ATTRIBUTES ``key`` across ``ports``: the one shared wait that
+    covers every port in a batched step.
+
+    Args:
+        port_attributes_dict: ``{port: port_attrs}`` from the ``port_attributes_dict`` fixture.
+        ports: non-empty list of logical ports to consider.
+        key: SYSTEM_ATTRIBUTES field name, e.g. ``port_startup_wait_sec``.
+        default: value used for a port that does not set ``key``.
+
+    Returns:
+        The largest value of ``key`` (or ``default``) over ``ports``.
+    """
+    return max(
+        port_attributes_dict[port].get(SYSTEM_ATTRIBUTES_KEY, {}).get(key, default)
+        for port in ports
+    )
 
 
 def poll_ports_recovered(check_fn, wait_sec, interval_sec, label):
@@ -499,25 +519,41 @@ def perform_lpmode_set(duthost, port, low_power=True):
     return verify_lpmode(duthost, port, low_power)
 
 
-def verify_ports_lpmode(duthost, ports, low_power):
-    """Batched :func:`verify_lpmode`: one ``sfputil show lpmode`` dump checked
-    against every port in ``ports``, rather than one CLI call per port.
+def _read_and_verify_ports_lpmode(duthost, ports, low_power):
+    """One ``sfputil show lpmode`` dump checked against every port in ``ports``.
 
-    Returns a list of per-port failure strings.
+    Args:
+        duthost: DUT host object.
+        ports: logical ports to check.
+        low_power: ``True`` expects LPMode On, ``False`` expects Off.
+
+    Returns:
+        tuple: ``(failures, lpmode_by_port)``.
+            failures: per-port failure strings.
+            lpmode_by_port: ``{port: lpmode}`` from the read, or ``None`` if it failed.
     """
     if not ports:
-        return []
+        return [], {}
     expected = "On" if low_power else "Off"
     lpmode, err = cli_helpers.sfputil_show_lpmode(duthost)
     if err:
-        return [err]
+        return [err], None
     failures = [
         f"port {port} low-power mode is {lpmode.get(port) or 'unknown'}, expected {expected}"
         for port in ports if lpmode.get(port) != expected
     ]
     logger.info("Low-power mode %s on %d/%d port(s)",
                 expected, len(ports) - len(failures), len(ports))
-    return failures
+    return failures, lpmode
+
+
+def verify_ports_lpmode(duthost, ports, low_power):
+    """Batched :func:`verify_lpmode`: one ``sfputil show lpmode`` dump checked
+    against every port in ``ports``, rather than one CLI call per port.
+
+    Returns a list of per-port failure strings.
+    """
+    return _read_and_verify_ports_lpmode(duthost, ports, low_power)[0]
 
 
 def perform_ports_lpmode_set(duthost, ports, low_power=True):
@@ -525,8 +561,16 @@ def perform_ports_lpmode_set(duthost, ports, low_power=True):
 
     Writes are back-to-back with no settle, so the caller applies one shared wait.
 
+    Args:
+        duthost: DUT host object.
+        ports: logical ports to set.
+        low_power: ``True`` enters low-power mode, ``False`` leaves it.
+
     Returns:
-        list[str]: per-port failures.
+        tuple: ``(failures, lpmode_by_port)``.
+            failures: per-port failure strings.
+            lpmode_by_port: ``{port: lpmode}`` from the verify read, or ``None`` if
+                that read failed, so the caller can tell which ports' state is known.
     """
     failures = []
     for port in ports:
@@ -534,4 +578,5 @@ def perform_ports_lpmode_set(duthost, ports, low_power=True):
         logger.info("Port %s: lpmode %s took %ss", port, "on" if low_power else "off", elapsed)
         if err:
             failures.append(err)
-    return failures + verify_ports_lpmode(duthost, ports, low_power)
+    verify_failures, lpmode_by_port = _read_and_verify_ports_lpmode(duthost, ports, low_power)
+    return failures + verify_failures, lpmode_by_port
