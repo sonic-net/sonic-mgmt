@@ -12,6 +12,7 @@ from tests.common.helpers.parallel_utils import ParallelCoordinator, ParallelSta
 from tests.common.plugins.sanity_check import constants
 from tests.common.plugins.sanity_check import checks
 from tests.common.plugins.sanity_check.checks import *      # noqa: F401, F403
+from tests.common.plugins.sanity_check.lacp_diagnostics import start_vs_lacp_diagnostics
 from tests.common.plugins.sanity_check.recover import recover, recover_chassis
 from tests.common.plugins.sanity_check.constants import STAGE_PRE_TEST, STAGE_POST_TEST
 from tests.common.helpers.assertions import pytest_assert as pt_assert
@@ -333,6 +334,10 @@ def sanity_check_full(ptfhost, prepare_parallel_run, localhost, duthosts, reques
         # Each possibly used check fixture must be executed in setup phase. Otherwise there could be teardown error.
         request.getfixturevalue(item)
 
+    lacp_diagnostics = None
+    if (not skip_pre_sanity and "check_bgp" in pre_check_items) or "check_bgp" in post_check_items:
+        lacp_diagnostics = start_vs_lacp_diagnostics(request, duthosts, tbinfo)
+
     if not skip_pre_sanity and pre_check_items:
         logger.info("Start pre-test sanity checks")
 
@@ -348,6 +353,8 @@ def sanity_check_full(ptfhost, prepare_parallel_run, localhost, duthosts, reques
 
         failed_results = [result for result in check_results if result['failed']]
         if failed_results:
+            if lacp_diagnostics is not None:
+                lacp_diagnostics.capture_failed_bgp(STAGE_PRE_TEST, failed_results)
             add_custom_msg(request, f"{DUT_CHECK_NAMESPACE}.pre_sanity_check_failed", True)
             if not allow_recover:
                 request.config.cache.set("pre_sanity_check_failed", True)
@@ -387,6 +394,8 @@ def sanity_check_full(ptfhost, prepare_parallel_run, localhost, duthosts, reques
 
         post_failed_results = [result for result in post_check_results if result['failed']]
         if post_failed_results:
+            if lacp_diagnostics is not None:
+                lacp_diagnostics.capture_failed_bgp(STAGE_POST_TEST, post_failed_results)
             add_custom_msg(request, f"{DUT_CHECK_NAMESPACE}.post_sanity_check_failed", True)
             if not allow_recover:
                 request.config.cache.set("post_sanity_check_failed", True)

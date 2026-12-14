@@ -272,6 +272,8 @@ def pytest_addoption(parser):
                      help="Skip pre-test sanity check")
     parser.addoption("--enable_pre_sanity", action="store_true", default=False,
                      help="Enable pre-test sanity check (override default skip)")
+    parser.addoption("--vs_lacp_diagnostics", action="store_true", default=False,
+                     help="Log DUT and EOS LACP state before tests and the first BGP sanity recovery on four-ASIC VS")
     parser.addoption("--allow_recover", action="store_true", default=False,
                      help="Allow recovery attempt in sanity check in case of failure")
     parser.addoption("--check_items", action="store", default=False,
