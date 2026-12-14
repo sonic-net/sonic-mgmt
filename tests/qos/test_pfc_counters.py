@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 PFC_GEN_FILE_RELATIVE_PATH = r'../../ansible/roles/test/files/helpers/pfc_gen.py'
 """ Expected PFC generator path at the leaf fanout switch """
 PFC_GEN_FILE_DEST = r'~/pfc_gen.py'
+EOS_PFC_GEN_FILE_DEST = r'/mnt/flash/pfc_gen.py'
 PFC_GEN_FILE_ABSOLUTE_PATH = r'/root/pfc_gen_cpu.py'
 
 """ Number of generated packets for each test case """
@@ -65,7 +66,36 @@ def setup_testbed(fanouthosts, duthost, leaf_fanouts):           # noqa: F811
         peerdev_ans = fanouthosts[peer_device]
         file_src = os.path.join(os.path.dirname(
             __file__), PFC_GEN_FILE_RELATIVE_PATH)
-        peerdev_ans.host.copy(src=file_src, dest=PFC_GEN_FILE_DEST, force=True)
+        if _use_eos_cli(peerdev_ans):
+            peerdev_ans.copy_file(file_src, EOS_PFC_GEN_FILE_DEST)
+        else:
+            peerdev_ans.host.copy(
+                src=file_src, dest=PFC_GEN_FILE_DEST, force=True)
+
+
+def _use_eos_cli(peerdev_ans):
+    return (
+        peerdev_ans.get_fanout_os() == "eos"
+        and not peerdev_ans.has_compatible_ansible_python()
+    )
+
+
+def _run_fanout_command(peerdev_ans, cmd):
+    if not _use_eos_cli(peerdev_ans):
+        peerdev_ans.host.command(cmd)
+        return
+
+    rc, output = peerdev_ans.run_bash_command(cmd)
+    if rc != 0:
+        pytest.fail(
+            "Failed to run command on {}: {}".format(
+                peerdev_ans.hostname, output))
+
+
+def _pfc_gen_path(peerdev_ans):
+    if _use_eos_cli(peerdev_ans):
+        return EOS_PFC_GEN_FILE_DEST
+    return PFC_GEN_FILE_DEST
 
 
 def run_test(fanouthosts, duthost, conn_graph_facts, enum_fanout_graph_facts, leaf_fanouts,       # noqa: F811
@@ -125,8 +155,9 @@ def run_test(fanouthosts, duthost, conn_graph_facts, enum_fanout_graph_facts, le
                             peerdev_ans.host.config(cmd)
                         else:
                             cmd = "sudo python %s -i %s -p %d -t %d -n %d" % (
-                                PFC_GEN_FILE_DEST, peer_port_name, 2 ** priority, pause_time, PKT_COUNT)
-                            peerdev_ans.host.command(cmd)
+                                _pfc_gen_path(peerdev_ans), peer_port_name,
+                                2 ** priority, pause_time, PKT_COUNT)
+                            _run_fanout_command(peerdev_ans, cmd)
                 else:
                     if fanout_hwsku == "MLNX-OS":
                         cmd = 'docker exec %s "python %s -i %s -g -t %d -n %d"' % (
@@ -134,8 +165,9 @@ def run_test(fanouthosts, duthost, conn_graph_facts, enum_fanout_graph_facts, le
                         peerdev_ans.host.config(cmd)
                     else:
                         cmd = "sudo python %s -i %s -g -t %d -n %d" % (
-                            PFC_GEN_FILE_DEST, peer_port_name, pause_time, PKT_COUNT)
-                        peerdev_ans.host.command(cmd)
+                            _pfc_gen_path(peerdev_ans), peer_port_name,
+                            pause_time, PKT_COUNT)
+                        _run_fanout_command(peerdev_ans, cmd)
 
         """ SONiC takes some time to update counters in database """
         time.sleep(5)
@@ -199,8 +231,9 @@ def run_test(fanouthosts, duthost, conn_graph_facts, enum_fanout_graph_facts, le
                         peerdev_ans.host.config(cmd)
                     else:
                         cmd = "sudo python %s -i %s -p %d -t %d -n %d" % (
-                            PFC_GEN_FILE_DEST, peer_port_name, 2 ** priority, pause_time, PKT_COUNT)
-                        peerdev_ans.host.command(cmd)
+                            _pfc_gen_path(peerdev_ans), peer_port_name,
+                            2 ** priority, pause_time, PKT_COUNT)
+                        _run_fanout_command(peerdev_ans, cmd)
 
                 time.sleep(5)
 
