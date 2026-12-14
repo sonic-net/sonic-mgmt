@@ -1218,33 +1218,45 @@ def get_data_acl(duthost):
 
 
 def recover_acl_rule(duthost, data_acl):
-    base_dir = os.path.dirname(os.path.realpath(__file__))
-    template_dir = os.path.join(base_dir, "templates")
-    acl_rules_template = "default_acl_rules.json"
-    dut_tmp_dir = "/tmp"
-    dut_conf_file_path = os.path.join(dut_tmp_dir, acl_rules_template)
+    dut_conf_file_path = "/tmp/recover_dataacl_rules.json"
+    runtime_fields = ("packets_count", "bytes_count")
+    acl_rules = {}
 
-    for key, value in data_acl.items():
-        if key != "DEFAULT_RULE":
-            seq_id = key.split('_')[1]
-            acl_config = json.loads(open(os.path.join(template_dir, acl_rules_template)).read())
-            acl_entry_template = \
-                acl_config["acl"]["acl-sets"]["acl-set"]["dataacl"]["acl-entries"]["acl-entry"]["1"]
-            acl_entry_config = acl_config["acl"]["acl-sets"]["acl-set"]["dataacl"]["acl-entries"]["acl-entry"]
+    if data_acl:
+        for rule_name, rule_props in data_acl.items():
+            if not isinstance(rule_props, dict):
+                continue
+            rule_cfg = {
+                field: copy.deepcopy(val)
+                for field, val in rule_props.items()
+                if field not in runtime_fields
+            }
+            if rule_cfg:
+                acl_rules["DATAACL|{}".format(rule_name)] = rule_cfg
 
-            acl_entry_config[seq_id] = copy.deepcopy(acl_entry_template)
-            acl_entry_config[seq_id]["config"]["sequence-id"] = seq_id
-            acl_entry_config[seq_id]["l2"]["config"]["ethertype"] = value["ETHER_TYPE"]
-            acl_entry_config[seq_id]["l2"]["config"]["vlan_id"] = value["VLAN_ID"]
+    duthost.command("acl-loader delete DATAACL")
+    if not acl_rules:
+        return
 
-    with tempfile.NamedTemporaryFile(suffix=".json", prefix="acl_config", mode="w") as fp:
-        json.dump(acl_config, fp)
-        fp.flush()
+    acl_config = {"ACL_RULE": acl_rules}
+    try:
         logger.info("Generating config for ACL rule, ACL table - DATAACL")
-        duthost.template(src=fp.name, dest=dut_conf_file_path, force=True)
-
-    logger.info("Applying {}".format(dut_conf_file_path))
-    duthost.command("acl-loader update full {}".format(dut_conf_file_path))
+        duthost.copy(
+            content=json.dumps(acl_config, indent=4),
+            dest=dut_conf_file_path
+        )
+        logger.info("Applying {}".format(dut_conf_file_path))
+        duthost.command("sonic-cfggen -j {} -w".format(dut_conf_file_path))
+        if getattr(duthost, "is_multi_asic", False) is True:
+            for ns in duthost.get_frontend_asic_namespace_list():
+                if ns:
+                    duthost.command(
+                        "sonic-cfggen -n {} -j {} -w".format(
+                            ns, dut_conf_file_path
+                        )
+                    )
+    finally:
+        duthost.file(path=dut_conf_file_path, state="absent")
 
 
 def get_ipv4_loopback_ip(duthost):
