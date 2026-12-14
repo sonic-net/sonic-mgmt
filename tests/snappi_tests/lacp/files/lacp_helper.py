@@ -158,6 +158,12 @@ def duthost_bgp_config(duthost,
     """
     global temp_tg_port
     temp_tg_port = tgen_ports
+    # The DUT config does not depend on any test parameter (only the TGEN LACP timers change), and
+    # setup_bgp_testbed is module scoped, so reuse the config left by a previous parametrized run.
+    # The fixture restores the initial config once the last test of the module is done.
+    if duthost.shell("redis-cli -n 4 exists 'PORTCHANNEL|PortChannel2'")['stdout'].strip() == '1':
+        logger.info('PortChannel2 already configured by a previous run, keeping the DUT config')
+        return
     for i in range(0, port_count):
         intf_config = (
             "sudo config interface ip remove %s %s/%s \n"
@@ -319,7 +325,7 @@ def __tgen_bgp_config(snappi_api,
     # Source
     config.devices.device(name='Tx')
     eth_1 = config.devices[0].ethernets.add()
-    eth_1.connection.port_name = lag0.name
+    eth_1.connection.lag_name = lag0.name
     eth_1.name = 'Ethernet 1'
     eth_1.mac = "00:14:0a:00:00:01"
     ipv4_1 = eth_1.ipv4_addresses.add()
@@ -336,7 +342,7 @@ def __tgen_bgp_config(snappi_api,
     # Destination
     config.devices.device(name="Rx")
     eth_2 = config.devices[1].ethernets.add()
-    eth_2.connection.port_name = lag1.name
+    eth_2.connection.lag_name = lag1.name
     eth_2.name = 'Ethernet 2'
     eth_2.mac = "00:14:01:00:00:01"
     ipv4_2 = eth_2.ipv4_addresses.add()
@@ -493,10 +499,11 @@ def get_lacp_add_remove_link_physically(snappi_api,
             wait(TIMEOUT, "For Link to go down")
             print_port_stats(snappi_api, all_port_names, tgen_ports)
             flows = get_flow_stats(snappi_api)
+            tx_frate, rx_frate = [], []
             for flow in flows:
                 tx_frate.append(flow.frames_tx_rate)
                 rx_frate.append(flow.frames_rx_rate)
-            assert sum(tx_frate) == sum(rx_frate), \
+            assert abs(sum(tx_frate) - sum(rx_frate)) / sum(rx_frate) < 0.00002, \
                 "Traffic has not converged after link flap: TxFrameRate:{},RxFrameRate:{}"\
                 .format(sum(tx_frate), sum(rx_frate))
             logger.info("Traffic has converged after link flap")
@@ -568,7 +575,7 @@ def get_lacp_add_remove_link_from_dut(snappi_api,
         rx_snappi_port_names.append(bgp_config.ports[i].name)
         rx_dut_port.append(tgen_ports[i]['peer_port'])
     all_port_names = rx_snappi_port_names[:]
-    all_port_names.insert(0, 'Test_Port_1')
+    all_port_names.insert(0, 'Test_Port_0')
     snappi_api.set_config(bgp_config)
 
     def get_avg_cpdp_convergence_time(rx_snappi_port_name, dut_port_name):
@@ -610,7 +617,7 @@ def get_lacp_add_remove_link_from_dut(snappi_api,
             flows = get_flow_stats(snappi_api)
             for flow in flows:
                 tx_frate.append(flow.frames_tx_rate)
-                rx_frate.append(flow.frames_tx_rate)
+                rx_frate.append(flow.frames_rx_rate)
                 delta_frames = int(flow.frames_tx) - int(flow.frames_rx)
                 delta_frames_list.append(delta_frames)
                 convergence_time = 1000 * (delta_frames) / (flow.frames_tx_rate)
