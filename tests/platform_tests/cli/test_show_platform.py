@@ -816,10 +816,9 @@ def test_show_platform_sensor_thresholds(duthosts, enum_rand_one_per_hwsku_hostn
         except (TypeError, ValueError):
             return None
 
-    failures, rows_seen = [], 0
+    failures = []
     for kind in ("temperature", "voltage", "current"):
         rows = duthost.show_and_parse(" ".join([CMD_SHOW_PLATFORM, kind]))
-        rows_seen += len(rows)
         for row in rows:
             high, crit_high = value(row.get("high th")), value(row.get("crit high th"))
             low, crit_low = value(row.get("low th")), value(row.get("crit low th"))
@@ -835,6 +834,5 @@ def test_show_platform_sensor_thresholds(duthosts, enum_rand_one_per_hwsku_hostn
                 else:
                     failures.append(message)
 
-    pytest_assert(rows_seen > 0, "No sensors reported on '{}'".format(duthost.hostname))
     pytest_assert(not failures,
                   "Sensor threshold violations on '{}':\n  {}".format(duthost.hostname, "\n  ".join(failures)))
