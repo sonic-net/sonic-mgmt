@@ -58,6 +58,23 @@ output_table = []
 packet_egressed_success = []
 
 
+def check_tunnel_dscp_mode(duthost, dscp_mode):
+    real_dscp_mode = duthost.shell('redis-cli hget "TUNNEL_DECAP_TABLE:IPINIP_TUNNEL" "dscp_mode"')["stdout"]
+    pytest_assert(dscp_mode == real_dscp_mode, "Wrong DSCP mode configured")
+
+
+def check_ip_route(duthost, dst_ip_list, is_ipv6_only):
+    prefix_len = 128 if is_ipv6_only else 32
+    show_cmd_tmpl = f"show ip{'v6' if is_ipv6_only else ''} route {{}}"
+
+    for dst_ip in dst_ip_list:
+        prefix = f"{dst_ip}/{prefix_len}"
+        route = duthost.shell(show_cmd_tmpl.format(prefix))["stdout"]
+        if prefix not in route:
+            return False
+    return True
+
+
 def pytest_generate_tests(metafunc):
     if "dscp_mode" in metafunc.fixturenames:
         metafunc.parametrize("dscp_mode", ["uniform", "pipe"])
@@ -588,21 +605,6 @@ class TestQoSSaiDSCPQueueMapping_IPIP_Base():
                 dut_test_ports.append(dut_port)
             pytest_assert(wait_until(30, 10, 0, duthost.links_status_up, dut_test_ports), "Test ports are not up")
 
-        def check_tunnel_dscp_mode(duthost, dscp_mode):
-            real_dscp_mode = duthost.shell('redis-cli hget "TUNNEL_DECAP_TABLE:IPINIP_TUNNEL" "dscp_mode"')["stdout"]
-            pytest_assert(dscp_mode == real_dscp_mode, "Wrong DSCP mode configured")
-
-        def check_ip_route(duthost, dst_ip_list, is_ipv6_only):
-            prefix_len = 128 if is_ipv6_only else 32
-            show_cmd_tmpl = f"show ip{'v6' if is_ipv6_only else ''} route {{}}"
-
-            for dst_ip in dst_ip_list:
-                prefix = f"{dst_ip}/{prefix_len}"
-                route = duthost.shell(show_cmd_tmpl.format(prefix))["stdout"]
-                if prefix not in route:
-                    return False
-            return True
-
         logger.info("Checking dscp mode")
         check_tunnel_dscp_mode(duthost, decap_mode)
         logger.info("Checking test ports status")
@@ -828,21 +830,6 @@ class TestQoSSaiDSCPQueueMapping_IPIP_Base():
         packet_egressed_success = []
         # Fresh on-failure-diagnostics budget per test run (module-global counter).
         reset_qos_drop_diag_budget()
-
-        def check_tunnel_dscp_mode(duthost, dscp_mode):
-            real_dscp_mode = duthost.shell('redis-cli hget "TUNNEL_DECAP_TABLE:IPINIP_TUNNEL" "dscp_mode"')["stdout"]
-            pytest_assert(dscp_mode == real_dscp_mode, "Wrong DSCP mode configured")
-
-        def check_ip_route(duthost, dst_ip_list, is_ipv6_only):
-            prefix_len = 128 if is_ipv6_only else 32
-            show_cmd_tmpl = f"show ip{'v6' if is_ipv6_only else ''} route {{}}"
-
-            for dst_ip in dst_ip_list:
-                prefix = f"{dst_ip}/{prefix_len}"
-                route = duthost.shell(show_cmd_tmpl.format(prefix))["stdout"]
-                if prefix not in route:
-                    return False
-            return True
 
         logger.info("Checking pipe mode is active on tunnel")
         check_tunnel_dscp_mode(duthost, "pipe")
