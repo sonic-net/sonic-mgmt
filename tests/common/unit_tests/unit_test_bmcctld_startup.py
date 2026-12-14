@@ -895,6 +895,7 @@ def _event_context(namespace, present, major_supported=False):
 def _power_action_context(namespace, scenario, cause,
                           post_boot="22222222-2222-4222-8222-222222222222"):
     from collections import namedtuple
+    from collections.abc import Mapping
     instance, host, _ = _event_context(namespace, present=True)
     helper_path = MODULE_PATH.parents[2] / "common" / "platform" / "bmc_utils.py"
     tree = ast.parse(helper_path.read_text(encoding="utf-8"))
@@ -911,6 +912,7 @@ def _power_action_context(namespace, scenario, cause,
     helper_namespace = dict(
         pytest_assert=_assert,
         re=re,
+        Mapping=Mapping,
         namedtuple=namedtuple,
         logger=Mock(),
         get_host_boot_id=Mock(return_value=post_boot),

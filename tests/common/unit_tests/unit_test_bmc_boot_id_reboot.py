@@ -1,7 +1,8 @@
 """Offline unit tests for unified boot-ID reboot verification (#29902)."""
 
 import ast
-from collections import namedtuple
+from collections import UserDict, namedtuple
+from collections.abc import Mapping
 from pathlib import Path
 import re
 from unittest.mock import Mock, call
@@ -54,6 +55,7 @@ def _load_bmc_utils_reboot_helpers():
         or (isinstance(node, ast.FunctionDef) and node.name in func_names)
     ]
     ns = {
+        "Mapping": Mapping,
         "namedtuple": namedtuple,
         "re": re,
         "logger": Mock(),
@@ -74,7 +76,7 @@ def _make_host(boot_ids, uptimes=None, reboot_cause="Power down request from BMC
     def shell(cmd, **kwargs):
         if cmd == "cat /proc/sys/kernel/random/boot_id":
             val = next(boot_iter)
-            if isinstance(val, dict):
+            if isinstance(val, Mapping):
                 return val
             return {"rc": boot_id_rc, "stdout": val}
         if cmd == "uptime -s":
@@ -504,3 +506,38 @@ def test_cli_shutdown_startup_uses_boot_id_and_preserves_transitions_and_cleanup
     assert duthost2.shell.call_args_list[-1] == call(
         "config chassis modules startup SWITCH-HOST", module_ignore_errors=True
     )
+
+
+def test_userdict_module_result_accepted_for_boot_id_and_reboot_cause():
+    """pytest-ansible ModuleResult inherits UserDict (Mapping, not dict)."""
+    ns = _load_bmc_utils_reboot_helpers()
+    host = Mock()
+
+    def _shell(cmd, **kwargs):
+        if cmd == "cat /proc/sys/kernel/random/boot_id":
+            return UserDict({"rc": 0, "stdout": BOOT_ID_B + "\n"})
+        if cmd == "show reboot-cause":
+            return UserDict({"rc": 0, "stdout": "Power down request from BMC\n"})
+        if cmd == "uptime -s":
+            return UserDict({"rc": 0, "stdout": REPEATED_UPTIME + "\n"})
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    host.shell.side_effect = _shell
+
+    assert ns["get_host_boot_id"](host) == BOOT_ID_B
+
+    res = ns["check_host_reboot"](
+        host,
+        BOOT_ID_A,
+        expected_causes=ns["BMC_INITIATED_REBOOT_CAUSES"],
+        pre_uptime=REPEATED_UPTIME,
+    )
+    assert res.rebooted is True
+    assert res.boot_id_after == BOOT_ID_B
+    assert res.reboot_error is None
+    assert res.cause_checked is True
+    assert res.cause_matched is True
+    assert res.cause == "power down request from bmc"
+    assert res.cause_error is None
+
+    assert ns["verify_host_no_reboot"](host, BOOT_ID_B, context="UserDict no-reboot") == BOOT_ID_B

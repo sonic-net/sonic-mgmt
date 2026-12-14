@@ -1,6 +1,7 @@
 """Shared helpers for BMC platform tests (syslog, event.log, Switch-Host)."""
 
 from collections import namedtuple
+from collections.abc import Mapping
 from contextlib import contextmanager
 import logging
 import re
@@ -474,7 +475,7 @@ def get_host_boot_id(host):
         "cat /proc/sys/kernel/random/boot_id",
         module_ignore_errors=True
     )
-    if not isinstance(result, dict) or result.get('rc') not in (None, 0):
+    if not isinstance(result, Mapping) or result.get('rc') not in (None, 0):
         return ''
     boot_id = (result.get('stdout') or '').strip()
     if not is_valid_boot_id(boot_id):
@@ -625,8 +626,8 @@ def check_host_reboot(host, pre_boot_id, expected_causes=None, pre_uptime=None):
         )
 
     cause_res = host.shell('show reboot-cause', module_ignore_errors=True)
-    cause_rc = cause_res.get('rc') if isinstance(cause_res, dict) else 1
-    cause = ((cause_res.get('stdout') or '') if isinstance(cause_res, dict) else '').strip().lower()
+    cause_rc = cause_res.get('rc') if isinstance(cause_res, Mapping) else 1
+    cause = ((cause_res.get('stdout') or '') if isinstance(cause_res, Mapping) else '').strip().lower()
     if cause_rc not in (None, 0):
         cause_matched = False
         cause_error = (
