@@ -387,8 +387,11 @@ def teardown(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     yield
+    if not CFG_DB_BACKUPS:
+        # No test reached the config backup, nothing to restore
+        return
     # Cleanup: restore every per-ASIC config_db file touched by the test, not only the last one
-    for cfg_db_path, orig_cfg_db in (CFG_DB_BACKUPS or {CFG_DB_PATH: ORIG_CFG_DB}).items():
+    for cfg_db_path, orig_cfg_db in CFG_DB_BACKUPS.items():
         duthost.copy(src=orig_cfg_db, dest=cfg_db_path, remote_src=True)
     CFG_DB_BACKUPS.clear()
     config_reload(duthost, config_source='config_db', safe_reload=True)

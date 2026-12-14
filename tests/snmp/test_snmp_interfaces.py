@@ -24,6 +24,7 @@ SAI_ROUTER_INTERFACE_STAT_OUT_ERROR_PACKETS = 'SAI_ROUTER_INTERFACE_STAT_OUT_ERR
 COUNTERS_PORT_NAME_MAP = 'COUNTERS_PORT_NAME_MAP'
 COUNTERS_RIF_NAME_MAP = 'COUNTERS_RIF_NAME_MAP'
 COUNTER_VALUE = 5000
+INTERNAL_PORT_PREFIXES = ('Ethernet-IB', 'Ethernet-Rec', 'Ethernet-BP')
 
 
 @pytest.fixture()
@@ -68,6 +69,9 @@ def get_interfaces(duthost, tbinfo, ns_arg=""):
     """
     rif_counters = parse_rif_counters(duthost.command(f"{ns_arg}show interfaces counters rif")["stdout_lines"])
     for interface in rif_counters:
+        if interface.startswith(INTERNAL_PORT_PREFIXES):
+            # Skip internal ports of an ASIC namespace (inband, recirculation, backplane)
+            continue
         if 'Eth' in interface:
             return [interface], interface
         else:
