@@ -228,7 +228,7 @@ def _wait_state_db_applied(
 def _apply_and_verify_round(
     duthost, port_values, apply_fn, config_field, state_fields,
     port_attributes_dict, health_baseline, lport_to_first_subport_mapping,
-    expected_pid_changes, label,
+    expected_pid_changes, label, *, port_peers,
 ):
     """Apply ``{port: value}``, wait once, then verify CONFIG_DB, STATE_DB and
     Standard Port Recovery.
@@ -249,11 +249,8 @@ def _apply_and_verify_round(
     if not applied:
         return failures, []
 
-    startup_wait = max(
-        port_attributes_dict[port].get(SYSTEM_ATTRIBUTES_KEY, {}).get(
-            "port_startup_wait_sec", _DEFAULT_PORT_STARTUP_WAIT_SEC
-        )
-        for port in applied
+    startup_wait = scenario_ops.max_system_attr(
+        port_attributes_dict, list(applied), "port_startup_wait_sec", _DEFAULT_PORT_STARTUP_WAIT_SEC,
     )
     time.sleep(startup_wait)
 
@@ -273,6 +270,7 @@ def _apply_and_verify_round(
         link_up_timeout_sec=scenario_ops.scale_bulk_wait(startup_wait, len(applied)),
         health_baseline=health_baseline,
         lport_to_first_subport_mapping=lport_to_first_subport_mapping,
+        port_peers=port_peers,
         expected_pid_changes=expected_pid_changes,
     )
     recovery_failures = [
@@ -286,6 +284,7 @@ def _apply_and_verify_round(
 def _run_ccmis_tuning_test(
     duthost, port_attributes_dict, expected_pid_changes,
     lport_to_first_subport_mapping, attribute_key, config_field, state_fields, apply_fn, label,
+    *, port_peers,
 ):
     ports = sorted(
         port for port, attrs in port_attributes_dict.items()
@@ -322,7 +321,7 @@ def _run_ccmis_tuning_test(
         apply_fn=apply_fn, config_field=config_field, state_fields=state_fields,
         port_attributes_dict=port_attributes_dict, health_baseline=health_baseline,
         lport_to_first_subport_mapping=lport_to_first_subport_mapping,
-        expected_pid_changes=expected_pid_changes, label=label,
+        expected_pid_changes=expected_pid_changes, label=label, port_peers=port_peers,
     )
 
     max_len = max(len(values) for values in values_by_port.values())
@@ -360,14 +359,14 @@ def _run_ccmis_tuning_test(
 
 def test_system_ccmis_frequency_adjustment(
     duthost, port_attributes_dict, expected_pid_changes,
-    lport_to_first_subport_mapping,
+    lport_to_first_subport_mapping, port_peers,
 ):
     """Each non-default frequency is applied and reported back in CONFIG_DB and as the
     configured and current laser frequency in STATE_DB; the default is then restored.
     """
     _run_ccmis_tuning_test(
         duthost, port_attributes_dict, expected_pid_changes,
-        lport_to_first_subport_mapping,
+        lport_to_first_subport_mapping, port_peers=port_peers,
         attribute_key="frequency_values", config_field="laser_freq",
         state_fields=_FREQUENCY_STATE_FIELDS,
         apply_fn=_apply_frequency, label="frequency",
@@ -376,14 +375,14 @@ def test_system_ccmis_frequency_adjustment(
 
 def test_system_ccmis_tx_power_adjustment(
     duthost, port_attributes_dict, expected_pid_changes,
-    lport_to_first_subport_mapping,
+    lport_to_first_subport_mapping, port_peers,
 ):
     """Each non-default tx power is applied and reported back in CONFIG_DB and as the
     configured tx power in STATE_DB; the default is then restored.
     """
     _run_ccmis_tuning_test(
         duthost, port_attributes_dict, expected_pid_changes,
-        lport_to_first_subport_mapping,
+        lport_to_first_subport_mapping, port_peers=port_peers,
         attribute_key="tx_power_values", config_field="tx_power",
         state_fields=_TX_POWER_STATE_FIELDS,
         apply_fn=_apply_tx_power, label="tx power",
