@@ -125,7 +125,7 @@ def test_reboot_recovery_password(duthosts, enum_rand_one_per_hwsku_hostname, lo
         2. Change primary TPM bank to new negative password.
         3. Reboot the system.
         4. Check that the recovery service repaired the primary TPM bank.
-        5. Check that tpm primary and secondary bank have old SED password and it still works.
+        5. Check that tpm primary and secondary bank have the new SED password and it still works.
     """
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     min_len, max_len = vendor_sed_class.get_min_and_max_pass_len(duthost)
@@ -264,8 +264,14 @@ def test_reboot_recovery_interrupted_change(duthosts, enum_rand_one_per_hwsku_ho
 
         if disk_holds == "new":
             with allure.step("Setting the disk password to the new value, leaving bank B on the old value"):
-                vendor_sed_class.set_disk_sed_password(duthost, old_pass, new_pass)
-                disk_updated = True
+                try:
+                    vendor_sed_class.set_disk_sed_password(duthost, old_pass, new_pass)
+                    disk_updated = True
+                except Exception:
+                    # sedutil-cli can change the disk and still fail (lost SSH, etc.).
+                    # Probe the new password so teardown restores the password that unlocks.
+                    disk_updated = vendor_sed_class.verify_sed_pass_works(duthost, new_pass)
+                    raise
 
         with allure.step("Rebooting the system"):
             reboot_started = True

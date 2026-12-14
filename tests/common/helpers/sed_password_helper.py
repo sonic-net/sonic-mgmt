@@ -127,22 +127,23 @@ class SED_Change_Password_General:
 
     def get_disk_name(self, duthost):
         """
-        Return The disk device path
+        Return the first OPAL 2 disk from sedutil-cli --scan.
+
+        The product SED helper only accepts OPAL 2. Taking the first /dev/
+        path can pick a USB stick listed ahead of the NVMe drive.
         """
         result = duthost.shell("sudo sedutil-cli --scan", module_ignore_errors=True)
         pytest_assert(result['rc'] == 0, f"Failed to scan for SED disks: {result['stderr']}")
 
-        output = result['stdout']
-        if '/dev/' in output:
-            # Find /dev/xxx pattern
-            start = output.find("/dev/")
-            if start != -1:
-                end = output.find(" ", start)
-                if end != -1:
-                    return output[start:end]
-                return output[start:].split()[0]
+        for line in result['stdout'].splitlines():
+            parts = line.split()
+            if len(parts) < 2 or not parts[0].startswith("/dev/"):
+                continue
+            if parts[1] != "2":
+                continue
+            return parts[0]
 
-        pytest_assert(False, "Cannot find SED-enabled disk device")
+        pytest_assert(False, "Cannot find OPAL 2 SED-enabled disk device")
 
     def verify_sed_pass_works(self, duthost, password):
         """
