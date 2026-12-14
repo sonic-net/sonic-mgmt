@@ -49,12 +49,17 @@ added_routes = set()
 
 
 def is_isolated_multi_asic(duthost):
-    """Check if the DUT is multi-ASIC with no backend ASICs and no internal ports (ASICs not connected)."""
+    """
+    Check if the DUT is multi-ASIC with ASICs that are not connected to each other:
+    no backend ASICs, not a VOQ/chassis-packet system, and no internal (Int/Inb/Rec) ports.
+    """
     if not duthost.is_multi_asic or duthost.backend_asics:
+        return False
+    if duthost.facts.get('switch_type') in ['voq', 'chassis-packet']:
         return False
     for asic in duthost.frontend_asics:
         ports = asic.config_facts(source="running")['ansible_facts'].get('PORT', {})
-        if any(port.get('role') == 'Int' for port in ports.values()):
+        if any(port.get('role') in ('Int', 'Inb', 'Rec') for port in ports.values()):
             return False
     return True
 
@@ -231,7 +236,10 @@ def wait_all_bgp_up(duthost, asic=None):
     else:
         config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
     bgp_neighbors = config_facts.get('BGP_NEIGHBOR', {})
-    if not wait_until(300, 10, 0, duthost.check_bgp_session_state, list(bgp_neighbors.keys())):
+    # On multi-ASIC DUTs check the sessions of the tested ASIC only, peer IPs can repeat on other ASICs
+    host = asic if asic is not None else duthost
+    neigh_ips = [ip.lower() for ip in bgp_neighbors.keys()]
+    if not wait_until(300, 10, 0, host.check_bgp_session_state, neigh_ips):
         pytest.fail("not all bgp sessions are up after config reload")
 
 

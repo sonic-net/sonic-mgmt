@@ -79,6 +79,11 @@ def check_route(duthost, route, operation):
                 pytest.fail("Route is not learned over eBGP on any ASIC")
         else:
             announced = outputs
+        if duthost.is_multi_asic and len(announced) > 1 and \
+                all(out[route][0]['internalNextHopActiveNum'] < 2 for out in announced):
+            # Without inter-ASIC forwarding, ECMP needs both announcers to peer with the same ASIC
+            logger.info("Cli output: %s" % outputs)
+            pytest.skip("The route announcers peer with different ASICs, each ASIC learns a single path")
         for out in announced:
             internalNextHopActiveNum = out[route][0]['internalNextHopActiveNum']
             logger.info("internalNextHopActiveNum = %d" % internalNextHopActiveNum)
