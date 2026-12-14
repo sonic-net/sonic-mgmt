@@ -482,7 +482,7 @@ def enable_frr_mgmt_framework(duthost, restore_config_db, upstream_neighbors, du
     enabled = duthost.get_frr_mgmt_framework_config()
     if not enabled:
         config_db_command(duthost, "hset", BGP_GLOBALS_KEY,
-                   local_asn=dut_as_number, router_id=router_id, ebgp_requires_policy="false")
+                          local_asn=dut_as_number, router_id=router_id, ebgp_requires_policy="false")
         config_db_command(duthost, "hset", "DEVICE_METADATA|localhost", frr_mgmt_framework_config="true")
     # frrcfgd addresses a neighbor as vrf|ip. Rewrite a key that has no vrf, then restart bgp so it applies.
     # The module teardown reloads the original config_db and turns the flag back off when this test turned it on.
@@ -704,7 +704,7 @@ def test_inbound_route_map(duthost, bgp_peers, dut_as_number):
     def default(peer, *items, **kwargs):
         return path_contains(duthost, DEFAULT_PREFIX, *items, peer=peer, **kwargs)
 
-    with change_config_field(duthost, IBGP_PEER_GROUP_KEY, {"route_map_in": ["BR-IN-V6"]}, refresh=(ibgp1, ibgp2)),\
+    with change_config_field(duthost, IBGP_PEER_GROUP_KEY, {"route_map_in": ["BR-IN-V6"]}, refresh=(ibgp1, ibgp2)), \
             change_route_map(duthost, "BR-IN-V6", "10", refresh=(ibgp1,)) as replace:
         wait_for(lambda: default(IBGP_PEER_1, prepend, own, tagged, "no-export", metric=4111)
                  and default(IBGP_PEER_2, metric=4000) and not default(IBGP_PEER_2, own),
@@ -734,7 +734,7 @@ def test_inbound_drain_policy(duthost, bgp_peers, dut_as_number):
     ibgp1, ibgp2 = bgp_peers["ibgp1"], bgp_peers["ibgp2"]
     # DRAIN-BR-IN-V6: sequences 10-30 restamp ibgp1, and deny 40 drops the unmatched prefixes.
     with change_config_field(duthost, NEIGHBOR_IPV6_KEY.format(IBGP_PEER_1), {"route_map_in": ["DRAIN-BR-IN-V6"]},
-                                refresh=(ibgp1,)):
+                             refresh=(ibgp1,)):
         sequences = (
             (DEFAULT_PREFIX, 6111, (" ".join([dut_as_number] * 4),),
              "drain seq 10 did not add 6000 and keep the prepend"),
@@ -755,7 +755,7 @@ def test_inbound_drain_policy(duthost, bgp_peers, dut_as_number):
 
     # DRAIN-BGP-IN-V6: add 2000 on ibgp2, then deny every route from that peer.
     with change_config_field(duthost, NEIGHBOR_IPV6_KEY.format(IBGP_PEER_2), {"route_map_in": ["DRAIN-BGP-IN-V6"]},
-                                refresh=(ibgp2,)):
+                             refresh=(ibgp2,)):
         wait_for(lambda: path_contains(duthost, PREPEND_PREFIX, peer=IBGP_PEER_2, metric=2000),
                  "DRAIN-BGP-IN did not add 2000")
         with change_route_map(duthost, "DRAIN-BGP-IN-V6", "10", refresh=(ibgp2,)) as replace:
@@ -790,7 +790,7 @@ def test_outbound_drain_policy(duthost, bgp_peers, dut_as_number, loopback_addre
     wait_for(lambda: path_contains(duthost, LOOPBACK_PREFIX, dut_as_number + ":100"),
              "CONNECTED-TO-BGP did not tag the loopback")
     with change_config_field(duthost, NEIGHBOR_IPV6_KEY.format(IBGP_PEER_2), {"route_map_out": ["DRAIN-BR-OUT-V6"]},
-                                refresh=(ibgp2,)):
+                             refresh=(ibgp2,)):
         wait_for(lambda: routes_from_neighbor(
                      duthost, IBGP_PEER_2, out=True).get(LOOPBACK_PREFIX, {}).get("metric") == 2000,
                  "DRAIN-BR-OUT did not advertise {} at metric 2000".format(LOOPBACK_PREFIX))
@@ -904,13 +904,13 @@ def test_extended_community(duthost, bgp_peers, dut_as_number):
     write_config_entry(duthost, static_key, {"blackhole": "true"})
     try:
         with change_config_field(duthost, NEIGHBOR_IPV6_KEY.format(EBGP_PEER_2), {"route_map_out": ["EXT-SET-V6"]},
-                                    refresh=(ebgp2,)):
+                                 refresh=(ebgp2,)):
             wait_for(lambda: eos_has_route(ebgp2, EXTENDED_COMMUNITY_PREFIX, route_target),
                      "ebgp2 did not see the route-target")
         wait_for(lambda: not eos_has_route(ebgp2, EXTENDED_COMMUNITY_PREFIX, route_target),
                  "the route-target stayed after EXT-SET was unbound")
         with change_config_field(duthost, NEIGHBOR_IPV6_KEY.format(IBGP_PEER_1), {"route_map_in": ["EXT-MATCH-V6"]},
-                                    refresh=(ibgp1,)):
+                                 refresh=(ibgp1,)):
             wait_for(lambda: COMMUNITY_PREFIX in routes_from_neighbor(duthost, IBGP_PEER_1)
                      and not {METRIC_PREFIX, TIMED_PREFIX} & set(routes_from_neighbor(duthost, IBGP_PEER_1)),
                      "the extended-community match did not keep only the RT route")
@@ -930,8 +930,8 @@ def test_always_compare_med(duthost, bgp_peers, ebgp_metrics):
     wait_for(lambda: best() == [EBGP_PEER_1] and path_contains(duthost, SHARED_PREFIX, metric=50),
              "always-compare-med did not select ebgp1's lower MED")
     with change_config_field(duthost, BGP_GLOBALS_KEY,
-                                {"always_compare_med": "false", "external_compare_router_id": "true"},
-                                refresh=(ebgp1, ebgp2)):
+                             {"always_compare_med": "false", "external_compare_router_id": "true"},
+                             refresh=(ebgp1, ebgp2)):
         wait_for(lambda: best() == [EBGP_PEER_2], "without always-compare-med the lower router-id did not win")
 
 
@@ -965,14 +965,14 @@ def test_maximum_prefix_restart(duthost, bgp_peers):
     static = ["ipv6 route {} Null0".format(prefix) for prefix in EXTRA_PREFIXES]
     bgp = ["router bgp " + ibgp1["asn"], "address-family ipv6"]
     apply_eos_commands(ibgp1["host"], static + bgp + ["network " + prefix for prefix in EXTRA_PREFIXES]
-                 + ["exit", "exit", "route-map RPL-TAG-OUT permit 100", "exit"])
+                       + ["exit", "exit", "route-map RPL-TAG-OUT permit 100", "exit"])
     try:
         wait_for(lambda: not established(), "the 11th prefix did not reset IBGP-V6", 60)
         show = read_frr(duthost, "show bgp neighbors {}".format(IBGP_PEER_1))
     finally:
         apply_eos_commands(ibgp1["host"], bgp + ["no network " + prefix for prefix in EXTRA_PREFIXES]
-                     + ["exit", "exit", "no route-map RPL-TAG-OUT permit 100"]
-                     + ["no " + line for line in static], ignore_errors=True)
+                           + ["exit", "exit", "no route-map RPL-TAG-OUT permit 100"]
+                           + ["no " + line for line in static], ignore_errors=True)
     for needle, message in (("Maximum prefixes allowed 10", "the prefix limit was not 10"),
                             ("restart interval 15 min", "the restart interval was not 15 minutes"),
                             ("exceeded the max", "FRR did not record the prefix-limit reset")):

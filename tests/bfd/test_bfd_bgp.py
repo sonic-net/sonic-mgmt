@@ -386,9 +386,9 @@ def configure_bfd_on_bgp_sessions(duthost, sessions, vms, timers=DEFAULT_TIMERS)
     sequences = {}
     for name, preference in (("BFD-PRIMARY-IN", "200"), ("BFD-BACKUP-IN", "50")):
         sequences["{}|10".format(name)] = {"route_operation": "permit", "match_prefix_set": "BFD-V4",
-                                            "set_local_pref": preference, "set_local_preference": preference}
+                                           "set_local_pref": preference, "set_local_preference": preference}
         sequences["{}|20".format(name)] = {"route_operation": "permit", "match_prefix_set": "BFD-V6",
-                                            "set_local_pref": preference, "set_local_preference": preference}
+                                           "set_local_pref": preference, "set_local_preference": preference}
         sequences["{}|30".format(name)] = {"route_operation": "permit"}
     write_config_db(duthost, {
         "PREFIX_SET": {"BFD-V4": {"mode": "IPv4"}, "BFD-V6": {"mode": "IPv6"}},
