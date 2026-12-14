@@ -282,6 +282,21 @@ def test_docker_config_stops_on_cli_error_even_when_process_succeeds(docker_host
     ]
 
 
+def test_docker_candidate_preserves_session_context_and_refuses_commit(docker_host_class):
+    server = SimpleNamespace(hostname="vm-hypervisor", command=Mock(return_value={"rc": 0, "stdout": ""}))
+    host = docker_host_class(server, "lab-set", "VM01126", allow_config=True)
+    start = "configure session SM_CHECK_0123456789abcdef"
+    commands = [start, "router bgp 65000", "neighbor NEW weight 30", "end"]
+    host.eos_session_commands(commands)
+    host.eos_session_commands([start + " abort"])
+    assert [call.kwargs["argv"][-1] for call in server.command.call_args_list] == [
+        "\n".join(commands), start + " abort",
+    ]
+    with pytest.raises(pytest.fail.Exception, match="uncommitted"):
+        host.eos_session_commands([start, "commit"])
+    assert server.command.call_count == 2
+
+
 @pytest.fixture
 def role_selection():
     source = MODULE.with_name("test_bgp_unnumbered_roles.py")

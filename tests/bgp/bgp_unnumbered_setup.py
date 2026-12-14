@@ -100,11 +100,14 @@ def _numbered_peer(facts, name, neighbor):
 
 def _eos_neighbor_migration(source, dut_asn):
     numbered = {ipaddress.ip_address(value): version for version, value in source["locals"].items()}
-    settings = {None: {4: {}, 6: {}}, 4: {4: {}, 6: {}}, 6: {4: {}, 6: {}}}
-    portable = {
-        "description", "maximum-routes", "next-hop-self", "send-community", "timers",
-        "route-map", "prefix-list", "filter-list",
+    settings = {af: {4: [], 6: []} for af in (None, 4, 6)}
+    # These settings are tied to the old transport, inheritance, or credentials.
+    nonportable = {
+        "peer", "peer-group", "peer-filter", "inherit", "password", "authentication", "key-chain", "tcp-ao",
+        "update-source", "local-as", "ebgp-multihop", "ttl-security", "transport",
+        "disable-connected-check", "shutdown", "listen", "dynamic", "bfd",
     }
+    problems = []
     scope = []
     for raw in source["running_bgp"].splitlines():
         line = raw.strip()
@@ -123,50 +126,55 @@ def _eos_neighbor_migration(source, dut_asn):
                 af = 4
             elif parents == [router, "address-family ipv6"]:
                 af = 6
-            else:
-                pytest_assert(parents == [router], "Unsupported EOS configuration scope for selected neighbor")
+            elif parents != [router]:
+                problems.append(f"IPv{version}: unsupported configuration scope")
+                continue
             body = match[3]
             keyword = body.split()[0]
-            pytest_assert(
-                not match[1] and (keyword in portable or
-                                  keyword == "remote-as" and af is None or
-                                  body == "activate" and af == version or
-                                  body == "next-hop address-family ipv6 originate" and af == version == 4),
-                "Cannot migrate EOS neighbor command {}{} in IPv{} scope".format(
-                    "no " if match[1] else "", keyword, af or "4/6 global",
-                ),
+            label = f"IPv{version} in {'global' if af is None else f'IPv{af}'} scope"
+            structural_conflict = (
+                keyword == "remote-as" and af is not None
+                or keyword == "activate" and (body != "activate" or af != version)
+                or body.startswith("next-hop address-family") and (
+                    body != "next-hop address-family ipv6 originate" or af != 4 or version != 4
+                )
             )
-            pytest_assert(not re.search(r"[\r\n;|\x00]", body), "Unsupported delimiter in EOS " + keyword)
-            # In/out policies are separate settings under the same keyword.
-            direction = body.split()[-1] if keyword in {"route-map", "prefix-list", "filter-list"} else None
-            if direction is not None:
-                pytest_assert(len(body.split()) == 3 and direction in ("in", "out"),
-                              "Unsupported EOS neighbor policy form: " + keyword)
-            key = (keyword, direction)
-            commands = settings[af][version]
-            pytest_assert(key not in commands, "Duplicate EOS neighbor setting: " + keyword)
-            commands[key] = body
+            if match[1] or keyword in nonportable or structural_conflict or re.search(r"[\x00-\x1f\x7f;|]", body):
+                problems.append(f"{label}: cannot migrate neighbor command {keyword}")
+                continue
+            settings[af][version].append(body)
         scope.append((indent, line))
 
+    def by_keyword(commands):
+        grouped = {}
+        for body in commands:
+            grouped.setdefault(body.split()[0], []).append(body)
+        return grouped
+
     for version in (4, 6):
-        remote_as = settings[None][version].pop(("remote-as", None), "")
-        pytest_assert(remote_as.split() == ["remote-as", str(dut_asn)],
-                      "EOS IPv{} neighbor must explicitly use the DUT's AS {}".format(version, dut_asn))
-    ipv4, ipv6 = settings[None][4], settings[None][6]
-    conflicts = sorted({key[0] for key in ipv4.keys() | ipv6.keys() if ipv4.get(key) != ipv6.get(key)})
-    pytest_assert(not conflicts, "Cannot merge differing global EOS neighbor settings: " + ", ".join(conflicts))
-    migrated = {None: list(ipv4.values())}
+        commands = settings[None][version]
+        remote_as = [body.split() for body in commands if body.split()[0] == "remote-as"]
+        if remote_as != [["remote-as", str(dut_asn)]]:
+            problems.append(f"IPv{version}: neighbor must explicitly use the DUT AS {dut_asn}")
+        settings[None][version] = [body for body in commands if body.split()[0] != "remote-as"]
+    ipv4, ipv6 = (by_keyword(settings[None][version]) for version in (4, 6))
+    conflicts = sorted(key for key in ipv4.keys() | ipv6.keys() if ipv4.get(key) != ipv6.get(key))
+    if conflicts:
+        problems.append("Cannot merge differing global EOS neighbor settings: " + ", ".join(conflicts))
+    migrated = {None: settings[None][4]}
     for version in (4, 6):
-        configured = settings[version][version]
-        other = settings[version][6 if version == 4 else 4]
-        pytest_assert(all(configured.get(key) == value for key, value in other.items()),
-                      "Cannot merge EOS settings on the other session in IPv{} address family".format(version))
-        commands = list(configured.values())
+        configured = by_keyword(settings[version][version])
+        other = by_keyword(settings[version][6 if version == 4 else 4])
+        conflicts = sorted(key for key, value in other.items() if configured.get(key) != value)
+        if conflicts:
+            problems.append(f"Cannot merge EOS settings on the other session in IPv{version}: {', '.join(conflicts)}")
+        commands = list(settings[version][version])
         if "activate" not in commands:
             commands.append("activate")
         if version == 4 and "next-hop address-family ipv6 originate" not in commands:
             commands.append("next-hop address-family ipv6 originate")
         migrated[version] = commands
+    pytest_assert(not problems, "EOS neighbor migration preflight failed:\n" + "\n".join(problems))
     return migrated
 
 
@@ -426,6 +434,9 @@ def configure_numbered_link(request, duthost, nbrhosts, names, scenario="plain",
     logger.info("Validating numbered baseline for selected peers %s before configuration changes", names)
     plan = _conversion_plan(duthost, nbrhosts, names, scenario, role_run)
     plan["role_run"] = role_run
+    for link in plan["links"]:
+        batches = _eos_conversion_batches(link, plan["dut_asn"], group)
+        _validate_eos_candidate(link["peer"], batches, "SM_CHECK_" + token[:16])
     _dut(duthost, ["sudo", "sh", "-c", "umask 077; config save -y " + shlex.quote(backup)])
     state["dut_backup"] = True
     _dut(duthost, ["sudo", "chmod", "600", backup])
@@ -509,6 +520,61 @@ def _flap_converted_interface(duthost, interface):
     )
 
 
+def _validate_eos_candidate(peer, batches, session):
+    host = peer["host"]
+    start = f"configure session {session}"
+    abort = f"{start} abort"
+    commands = [start]
+    for parents, lines in batches:
+        commands.extend(parents)
+        commands.extend(lines)
+        commands.extend(["exit"] * len(parents))
+    commands.append("end")
+
+    def run(commands):
+        if isinstance(host, CeosDockerHost):
+            return host.eos_session_commands(commands)
+        result = host.eos_command(commands=commands)
+        output = result.get("stdout", [])
+        pytest_assert(
+            not result.get("failed") and len(output) == len(commands)
+            and all(isinstance(text, str) and not re.search(r"(?m)^\s*%", text) for text in output),
+            "{}: EOS rejected candidate session command(s)".format(peer["name"]),
+        )
+
+    logger.info("Checking uncommitted EOS migration candidate %s on %s", session, peer["name"])
+    try:
+        run(commands)
+    finally:
+        run([abort])
+
+
+def _eos_conversion_batches(link, dut_asn, group):
+    source = link["peer"]
+    router = "router bgp " + str(source["asn"])
+    settings = link["eos_settings"]
+    batches = [
+        ([router], ["no neighbor " + value for value in source["locals"].values()]),
+        ([], ["ip routing ipv6 interfaces", "ipv6 unicast-routing"]),
+        (["interface " + link["eos_interface"]], [
+            "ipv6 enable", "no ipv6 nd ra disabled",
+            "no ip address " + link["eos_prefixes"][4],
+            "no ipv6 address " + link["eos_prefixes"][6],
+        ]),
+        ([router], [f"neighbor {group} peer group"] + [
+            f"neighbor {group} {command}" for command in settings[None]
+        ]),
+    ]
+    for version in (4, 6):
+        batches.append(([router, f"address-family ipv{version}"], [
+            f"neighbor {group} {command}" for command in settings[version]
+        ]))
+    batches.append(([router], [
+        "neighbor interface {} peer-group {} remote-as {}".format(link["eos_interface"], group, dut_asn),
+    ]))
+    return batches
+
+
 def _convert_link(duthost, link, dut_asn, group):
     source = link["peer"]
     for key in source["keys"].values():
@@ -526,26 +592,8 @@ def _convert_link(duthost, link, dut_asn, group):
         logger.info("Waiting 5 seconds after removing %s from %s", prefix, link["interface"])
         time.sleep(5)
     _dut(duthost, ["sudo", "config", "interface", "ipv6", "enable", "use-link-local-only", link["interface"]])
-    _eos_config(source["host"], ["no neighbor " + value for value in source["locals"].values()],
-                parents="router bgp " + str(source["asn"]))
-    _eos_config(source["host"], ["ip routing ipv6 interfaces", "ipv6 unicast-routing"])
-    _eos_config(source["host"], [
-        "ipv6 enable", "no ipv6 nd ra disabled",
-        "no ip address " + link["eos_prefixes"][4],
-        "no ipv6 address " + link["eos_prefixes"][6],
-    ], parents="interface " + link["eos_interface"])
-    router = "router bgp " + str(source["asn"])
-    settings = link["eos_settings"]
-    _eos_config(source["host"], ["neighbor {} peer group".format(group)] + [
-        "neighbor {} {}".format(group, command) for command in settings[None]
-    ], parents=router)
-    for version in (4, 6):
-        _eos_config(source["host"], [
-            "neighbor {} {}".format(group, command) for command in settings[version]
-        ], parents=[router, "address-family ipv" + str(version)])
-    _eos_config(source["host"], [
-        "neighbor interface {} peer-group {} remote-as {}".format(link["eos_interface"], group, dut_asn),
-    ], parents=router)
+    for parents, lines in _eos_conversion_batches(link, dut_asn, group):
+        _eos_config(source["host"], lines, parents=parents[0] if len(parents) == 1 else parents)
     arguments = ["sudo", "sonic-db-cli", "CONFIG_DB", "HSET", "BGP_NEIGHBOR|" + link["interface"]]
     for key, value in sorted(link["session"].items()):
         arguments.extend([key, value])

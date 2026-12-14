@@ -423,13 +423,16 @@ test-specific lock, but that lock cannot stop unrelated administrators/jobs.
 - The two original session entries have compatible attributes so they can be
   merged into one interface neighbor.
 - For each converted link, independently read its two numbered sessions
-  from that EOS endpoint's running BGP configuration. Copy compatible global
-  settings (including `maximum-routes` and its options) to that link's interface
-  peer group and keep supported address-family settings
-  in their original family. Direct route maps and prefix/filter lists retain
-  their names and direction. Conflicting global settings, authentication,
-  peer-group inheritance, and unsupported commands stop conversion before
-  configuration changes instead of silently dropping settings.
+  from that EOS endpoint's running BGP configuration. Generate the candidate
+  from the original commands, preserving their parameters and global or
+  address-family scope without a command allowlist. Settings tied to the old
+  transport, authentication, inheritance or incompatible scopes and conflicts
+  within a link are rejected with a combined preflight report.
+  Before changing the DUT or the EOS running configuration, stage the same
+  commands in a named EOS configuration session, then abort it without
+  committing. If staging or abort fails, stop; do not fall back to applying
+  the changes directly. The candidate check does not replace operational
+  route and forwarding verification.
 - The numbered topology already propagates both endpoint Loopbacks through the
   selected DUT peers in both directions, and source-specific Loopback pings
   pass for both address families before any configuration mutation.

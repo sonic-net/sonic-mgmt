@@ -70,6 +70,16 @@ class CeosDockerHost:
             self._run("\n".join(["configure terminal", *parents, line]), require_output=False)
         return {}
 
+    def eos_session_commands(self, commands):
+        pytest_assert(self.allow_config, "cEOS candidate validation requires explicit opt-in")
+        pytest_assert(
+            commands and re.fullmatch(r"configure session SM_CHECK_[0-9a-f]{16}(?: abort)?", commands[0])
+            and all(re.fullmatch(r"[^\x00-\x1f\x7f;|]+", line) for line in commands)
+            and all(not re.match(r"\s*commit(?:\s|$)", line, re.IGNORECASE) for line in commands),
+            "Expected uncommitted cEOS candidate session commands",
+        )
+        self._run("\n".join(commands), require_output=False)
+
     def get_route(self, prefix):
         network = ipaddress.ip_network(prefix)
         command = "show {} bgp {}".format("ip" if network.version == 4 else "ipv6", network)

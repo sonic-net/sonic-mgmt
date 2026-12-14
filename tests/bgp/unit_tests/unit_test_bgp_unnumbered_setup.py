@@ -67,10 +67,12 @@ def lab(setup_functions):
         "   neighbor 10.1.0.0 description to DUT\n"
         "   neighbor 10.1.0.0 next-hop-self\n"
         "   neighbor 10.1.0.0 maximum-routes 0\n"
+        "   neighbor 10.1.0.0 allowas-in 1\n"
         "   neighbor 2001:db8:1:: remote-as 65100\n"
         "   neighbor 2001:db8:1:: description to DUT\n"
         "   neighbor 2001:db8:1:: next-hop-self\n"
         "   neighbor 2001:db8:1:: maximum-routes 0\n"
+        "   neighbor 2001:db8:1:: allowas-in 1\n"
         "   address-family ipv6\n"
         "      neighbor 2001:db8:1:: activate\n"
     )
@@ -78,6 +80,11 @@ def lab(setup_functions):
     fault = {"at": None}
 
     def eos_command(commands):
+        if isinstance(commands[0], str):
+            events.append(("candidate", commands))
+            if fault["at"] == "candidate" and len(commands) > 1:
+                return {"stdout": ["% Invalid input"] * len(commands)}
+            return {"stdout": [""] * len(commands)}
         command = commands[0]["command"]
         events.append(("eos-command", command))
         if command.startswith("copy running-config"):
@@ -150,7 +157,7 @@ def _dut_commands(lab):
     return [event[1] for event in lab.events if event[0] == "dut"]
 
 
-def test_conversion_applies_running_prefix_limit_before_binding_interface(lab):
+def test_conversion_applies_running_settings_before_binding_interface(lab):
     _convert(lab)
     writes = [(event[1], event[2].get("parents")) for event in lab.events if event[0] == "eos-config"]
     maximum = [(i, line, parents) for i, (lines, parents) in enumerate(writes)
@@ -161,16 +168,33 @@ def test_conversion_applies_running_prefix_limit_before_binding_interface(lab):
     assert parents == "router bgp 65200"
     assert f"neighbor {group} description to DUT" in writes[index][0]
     assert f"neighbor {group} next-hop-self" in writes[index][0]
+    assert f"neighbor {group} allowas-in 1" in writes[index][0]
     bind = next(i for i, (lines, _) in enumerate(writes) if any(
         line == f"neighbor interface Ethernet1 peer-group {group} remote-as 65100" for line in lines
     ))
     assert index < bind
     assert not any("send-community" in line for lines, _ in writes for line in lines)
+    candidate, abort = [event[1] for event in lab.events if event[0] == "candidate"]
+    assert f"neighbor {group} maximum-routes 0" in candidate
+    assert f"neighbor interface Ethernet1 peer-group {group} remote-as 65100" in candidate
+    assert abort == [candidate[0] + " abort"]
+    assert not any(command.startswith("commit") for command in candidate)
+
+
+def test_rejected_eos_candidate_stops_before_dut_mutation(lab):
+    lab.fault["at"] = "candidate"
+    with pytest.raises(pytest.fail.Exception, match="EOS rejected candidate"):
+        _convert(lab)
+    lab.finalizers[0]()
+    candidate, abort = [event[1] for event in lab.events if event[0] == "candidate"]
+    assert abort == [candidate[0] + " abort"]
+    assert not any("CONFIG_DB DEL" in command or "config save" in command for command in _dut_commands(lab))
 
 
 @pytest.mark.parametrize(("ipv6_global", "error"), [
-    ("maximum-routes 100 warning-only", None),
-    ("maximum-routes 200 warning-only", "differing global.*maximum-routes"),
+    ("maximum-routes 100 warning-only\n   neighbor 2001:DB8::1 allowas-in 1", None),
+    ("maximum-routes 200 warning-only\n   neighbor 2001:DB8::1 allowas-in 1", "differing global.*maximum-routes"),
+    ("maximum-routes 100 warning-only\n   neighbor 2001:DB8::1 allowas-in 2", "differing global.*allowas-in"),
     ("password value-not-to-be-rendered", "command password"),
 ])
 def test_eos_migration_preserves_scopes_and_rejects_unmergeable_settings(setup_functions, ipv6_global, error):
@@ -180,7 +204,10 @@ def test_eos_migration_preserves_scopes_and_rejects_unmergeable_settings(setup_f
             "router bgp 65200\n"
             "   neighbor 192.0.2.1 remote-as 65100\n"
             "   neighbor 192.0.2.1 maximum-routes 100 warning-only\n"
+            "   neighbor 192.0.2.1 allowas-in 1\n"
+            "   neighbor 192.0.2.1 weight 30\n"
             "   neighbor 2001:DB8::1 remote-as 65100\n"
+            "   neighbor 2001:DB8::1 weight 30\n"
             f"   neighbor 2001:DB8::1 {ipv6_global}\n"
             "   neighbor 192.0.2.99 maximum-routes 500\n"
             "   !\n"
@@ -190,6 +217,7 @@ def test_eos_migration_preserves_scopes_and_rejects_unmergeable_settings(setup_f
             "   !\n"
             "   address-family ipv6\n"
             "      neighbor 2001:DB8::1 route-map V6-IN in\n"
+            "      neighbor 2001:DB8::1 allowas-in 3\n"
             "      neighbor 2001:DB8::1 activate\n"
         ),
     }
@@ -200,9 +228,9 @@ def test_eos_migration_preserves_scopes_and_rejects_unmergeable_settings(setup_f
         assert "value-not-to-be-rendered" not in str(failure.value)
     else:
         assert migrate(source, 65100) == {
-            None: ["maximum-routes 100 warning-only"],
+            None: ["maximum-routes 100 warning-only", "allowas-in 1", "weight 30"],
             4: ["route-map V4-IN in", "route-map V4-OUT out", "activate", "next-hop address-family ipv6 originate"],
-            6: ["route-map V6-IN in", "activate"],
+            6: ["route-map V6-IN in", "allowas-in 3", "activate"],
         }
 
 
@@ -443,7 +471,10 @@ def test_restore_failure_attempts_both_devices_and_retains_recovery_material(lab
 
 
 def test_unconfirmed_eos_backup_prevents_config_mutation(lab):
-    lab.eos.eos_command.side_effect = lambda commands: {"stdout": ["No confirmed backup"]}
+    original = lab.eos.eos_command.side_effect
+    lab.eos.eos_command.side_effect = lambda commands: (
+        original(commands) if isinstance(commands[0], str) else {"stdout": ["No confirmed backup"]}
+    )
     with pytest.raises(pytest.fail.Exception, match="backup was not confirmed"):
         _convert(lab)
     lab.finalizers[0]()
@@ -621,6 +652,8 @@ def test_confed_only_rolls_back_after_complete_success(lab, scenario, outcome):
     dual = scenario == "confed_internal_dual"
     if dual:
         def second_command(commands):
+            if isinstance(commands[0], str):
+                return lab.eos.eos_command(commands=commands)
             command = commands[0]["command"]
             lab.events.append(("second-command", command))
             if command.startswith("copy running-config") and outcome == "second-backup-error":
