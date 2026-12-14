@@ -440,13 +440,13 @@ def parse_dpg(dpg, hname):
                 vlandhcpservers = vintf_node.text
             else:
                 vlandhcpservers = ""
-            dhcp_servers = vlandhcpservers.split(";")
+            dhcp_servers = vlandhcpservers.split(";") if vlandhcpservers else []
             vintf_node = vintf.find(str(QName(ns, "Dhcpv6Relays")))
             if vintf_node is not None and vintf_node.text is not None:
                 vlandhcpservers = vintf_node.text
             else:
                 vlandhcpservers = ""
-            dhcpv6_servers = vlandhcpservers.split(";")
+            dhcpv6_servers = vlandhcpservers.split(";") if vlandhcpservers else []
             for i, member in enumerate(vmbr_list):
                 # Skip PortChannel inside Vlan
                 if member in pcs:
