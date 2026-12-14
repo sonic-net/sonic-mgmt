@@ -119,7 +119,7 @@ class MultiAsicSonicHost(object):
                 continue
             if config_facts['FEATURE'][service]['has_per_asic_scope'] == "False":
                 continue
-            if config_facts['FEATURE'][service]['state'] == "disabled":
+            if config_facts['FEATURE'][service]['state'] in ("disabled", "always_disabled"):
                 continue
             filtered_asic_services.append(service)
         self.sonichost.DEFAULT_ASIC_SERVICES = filtered_asic_services
