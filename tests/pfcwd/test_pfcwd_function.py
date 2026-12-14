@@ -1336,6 +1336,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         start_wd_on_ports(dut, port, restore_time, detect_time, action)
         send_tx_egress(self.traffic_inst, action, False, async_mode=True, pkt_count=5000000)
 
+        body_passed = False
         try:
             time.sleep(2)
             self.storm_hndle.start_storm()
@@ -1370,16 +1371,21 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                     counter, port, queue))
                 pytest_assert(val2 >= val1, "{} regressed during storm on port {} queue {}".format(
                     counter, port, queue))
+            body_passed = True
 
         finally:
             self.ptf.shell("pkill -f 'pfc_wd.PfcWdTest'", module_ignore_errors=True)
             self.storm_hndle.stop_storm()
-            # Warn rather than assert: raising here would mask any exception already
-            # propagating out of the try block above.
-            if not wait_until(30, 2, 5, verify_pfc_storm_in_expected_state,
-                              dut, port, queue, "restored"):
-                logger.warning("PFC storm on port %s queue %s did not restore within 30s "
-                               "after pfcwd action '%s'", port, queue, action)
+            restored = wait_until(30, 2, 5, verify_pfc_storm_in_expected_state,
+                                  dut, port, queue, "restored")
+            restore_msg = "PFC storm was not restored on port {} queue {} within 30s (pfcwd action '{}')".format(
+                port, queue, action)
+            # Only fail on restoration when the checks above passed; otherwise raising here
+            # would replace the failure already propagating out of the try block.
+            if body_passed:
+                pytest_assert(restored, restore_msg)
+            elif not restored:
+                logger.warning(restore_msg)
 
     def test_pfcwd_storm_during_traffic(self, request, setup_pfc_test, manage_lag_config,    # noqa: F811
                                         setup_dut_test_params, enum_fanout_graph_facts, ptfhost,  # noqa: F811
