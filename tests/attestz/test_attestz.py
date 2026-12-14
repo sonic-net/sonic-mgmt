@@ -48,9 +48,7 @@ SUPPORTED_HASH_ALGOS = {
     "SHA256": ("sha256", 64),
     "SHA384": ("sha384", 96),
 }
-REMOTE_AGENT_DIR = "/tmp/sonic-attestz-test"
-REMOTE_AGENT_BIN = f"{REMOTE_AGENT_DIR}/sonic-attestz-agent"
-REMOTE_AGENT_PID = f"{REMOTE_AGENT_DIR}/agent.pid"
+REMOTE_AGENT_DIR_TEMPLATE = "/tmp/sonic-attestz-test.XXXXXX"
 EVENTLOG_PATH = "/sys/kernel/security/tpm0/binary_bios_measurements"
 AGENT_START_TIMEOUT = 15
 AGENT_POLL_INTERVAL = 1
@@ -64,7 +62,8 @@ def _format_host_port(host, port):
         if ipaddress.ip_address(host).version == 6:
             return f"[{host}]:{port}"
     except ValueError:
-        pass
+        # Host is a hostname rather than an IP literal; leave unbracketed.
+        return f"{host}:{port}"
     return f"{host}:{port}"
 
 
@@ -184,6 +183,7 @@ def attestz_env(duthosts, rand_one_dut_hostname):
     agent_bin_local = os.path.join(workdir, "sonic-attestz-agent")
     enrollz_bin_local = os.path.join(workdir, "enrollz-cli")
     attest_bin_local = os.path.join(workdir, "attest-cli")
+    remote_agent_dir = None
     agent_pid = None
 
     try:
@@ -203,22 +203,39 @@ def attestz_env(duthosts, rand_one_dut_hostname):
         os.chmod(enrollz_bin_local, 0o700)
         os.chmod(attest_bin_local, 0o700)
 
+        # Allocate a fresh root-owned 0700 directory on the DUT so an
+        # unprivileged user cannot pre-create/symlink paths before root runs
+        # the staged agent binary.
+        mktemp_res = duthost.shell(
+            f"sudo mktemp -d {shlex.quote(REMOTE_AGENT_DIR_TEMPLATE)}"
+        )
+        candidate_dir = mktemp_res["stdout"].strip()
+        prefix = "/tmp/sonic-attestz-test."
+        pytest_assert(
+            candidate_dir.startswith(prefix) and len(candidate_dir) > len(prefix),
+            f"Unexpected remote temp directory path: {candidate_dir!r}",
+        )
+        remote_agent_dir = candidate_dir
+        duthost.shell(f"sudo chmod 0700 {shlex.quote(remote_agent_dir)}")
+
+        remote_agent_bin = f"{remote_agent_dir}/sonic-attestz-agent"
+        remote_agent_pid = f"{remote_agent_dir}/agent.pid"
+
         # Stage binary and test PKI onto the DUT.
-        duthost.shell(f"mkdir -p {shlex.quote(REMOTE_AGENT_DIR)}")
-        duthost.copy(src=agent_bin_local, dest=REMOTE_AGENT_BIN, mode="0700")
-        duthost.copy(src=pki["owner_crt"], dest=f"{REMOTE_AGENT_DIR}/owner_ca.crt", mode="0644")
-        duthost.copy(src=pki["vendor_crt"], dest=f"{REMOTE_AGENT_DIR}/vendor_ca.crt", mode="0644")
-        duthost.copy(src=pki["vendor_key"], dest=f"{REMOTE_AGENT_DIR}/vendor_ca.key", mode="0600")
+        duthost.copy(src=agent_bin_local, dest=remote_agent_bin, mode="0700")
+        duthost.copy(src=pki["owner_crt"], dest=f"{remote_agent_dir}/owner_ca.crt", mode="0644")
+        duthost.copy(src=pki["vendor_crt"], dest=f"{remote_agent_dir}/vendor_ca.crt", mode="0644")
+        duthost.copy(src=pki["vendor_key"], dest=f"{remote_agent_dir}/vendor_ca.key", mode="0600")
 
         card_serial = duthost.hostname
 
         agent_cmd = [
-            REMOTE_AGENT_BIN,
+            remote_agent_bin,
             f"--listen=0.0.0.0:{DEFAULT_ATTESTZ_PORT}",
             "--tpm_path=/dev/tpmrm0",
-            f"--owner_ca_cert={REMOTE_AGENT_DIR}/owner_ca.crt",
-            f"--vendor_ca_cert={REMOTE_AGENT_DIR}/vendor_ca.crt",
-            f"--vendor_ca_key={REMOTE_AGENT_DIR}/vendor_ca.key",
+            f"--owner_ca_cert={remote_agent_dir}/owner_ca.crt",
+            f"--vendor_ca_cert={remote_agent_dir}/vendor_ca.crt",
+            f"--vendor_ca_key={remote_agent_dir}/vendor_ca.key",
             f"--card_serial={card_serial}",
             f"--san_ips=127.0.0.1,{mgmt_ip}",
             f"--san_dns=localhost,{card_serial}",
@@ -230,8 +247,8 @@ def attestz_env(duthosts, rand_one_dut_hostname):
 
         quoted_cmd = " ".join(shlex.quote(c) for c in agent_cmd)
         launch_script = (
-            f"nohup {quoted_cmd} >{shlex.quote(REMOTE_AGENT_DIR)}/agent.log 2>&1 < /dev/null & "
-            f"echo $! > {shlex.quote(REMOTE_AGENT_PID)} && cat {shlex.quote(REMOTE_AGENT_PID)}"
+            f"nohup {quoted_cmd} >{shlex.quote(remote_agent_dir)}/agent.log 2>&1 < /dev/null & "
+            f"echo $! > {shlex.quote(remote_agent_pid)} && cat {shlex.quote(remote_agent_pid)}"
         )
         launch_res = duthost.shell(f"sudo sh -c {shlex.quote(launch_script)}")
         pid_text = launch_res["stdout"].strip()
@@ -287,7 +304,8 @@ def attestz_env(duthosts, rand_one_dut_hostname):
                 f"sudo kill -9 {shlex.quote(agent_pid)} 2>/dev/null || true; fi",
                 module_ignore_errors=True,
             )
-        duthost.shell(f"sudo rm -rf {shlex.quote(REMOTE_AGENT_DIR)}", module_ignore_errors=True)
+        if remote_agent_dir is not None:
+            duthost.shell(f"sudo rm -rf {shlex.quote(remote_agent_dir)}", module_ignore_errors=True)
         shutil.rmtree(workdir, ignore_errors=True)
 
 
