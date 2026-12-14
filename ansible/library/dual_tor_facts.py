@@ -13,6 +13,9 @@ except ImportError:
     sys.path.append('..')
     from ansible.module_utils.dualtor_utils import generate_mux_cable_facts
 
+# DUT subtype (topo topology.DUT.device_subtype), also the config_db DEVICE_METADATA subtype
+EVPN_MH_SUBTYPE = 'L3EvpnMH'
+
 
 def load_topo_file(topo_name):
     """Load topo definition yaml file."""
@@ -67,9 +70,12 @@ class DualTorParser:
         self.dual_tor_facts['positions'] = {
             'upper': self.testbed_facts['duts'][0], 'lower': self.testbed_facts['duts'][1]}
 
-    def parse_loopback_ips(self):
+    def parse_loopback_ips(self, require_addl_loopbacks=True):
         '''
         Parses the IPv4 and IPv6 loopback IPs for the DUTs
+
+        Loopback1-3 are required unless require_addl_loopbacks is False (L3EvpnMH), in which case only
+        the ones defined by the topology are read.
 
         Similar to `parse_tor_position`, the ToR which comes first in the testbed file is always assigned the first IP
         '''
@@ -80,10 +86,14 @@ class DualTorParser:
         for dut_num, dut in enumerate(self.testbed_facts['duts']):
             loopback_ips[dut]['ipv4'] = self.vm_config['DUT']['loopback']['ipv4'][dut_num]
             loopback_ips[dut]['ipv6'] = self.vm_config['DUT']['loopback']['ipv6'][dut_num]
+            # Keep an entry for every DUT so templates can iterate it when no additional loopbacks exist
+            addl_loopback_ips[dut] = {}
 
             # Generate two additional loopback IPs, Loopback1, Loopback2, and Loopback3
             for loopback_num in range(1, 4):
                 loopback_key = 'loopback{}'.format(loopback_num)
+                if not require_addl_loopbacks and loopback_key not in self.vm_config['DUT']:
+                    continue
                 loopback_dict = {}
                 loopback_dict['ipv4'] = self.vm_config['DUT'][loopback_key]['ipv4'][dut_num]
                 loopback_dict['ipv6'] = self.vm_config['DUT'][loopback_key]['ipv6'][dut_num]
@@ -114,12 +124,21 @@ class DualTorParser:
         '''
         Gathers facts related to a dual ToR configuration
         '''
-        if 'dualtor' in self.testbed_facts['topo']:
+        evpn_mh = self.vm_config['DUT'].get('device_subtype') == EVPN_MH_SUBTYPE
+        if 'dualtor' in self.testbed_facts['topo'] or evpn_mh:
             self.parse_neighbor_tor()
             self.parse_tor_position()
-            self.generate_cable_names()
-            self.parse_loopback_ips()
-            self.generate_mux_cable_facts()
+            self.parse_loopback_ips(require_addl_loopbacks=not evpn_mh)
+            if evpn_mh:
+                # L3EvpnMH: no linkmgrd/MuxCable feature on the DUT,
+                # so skip MUX_CABLE-table fact generation entirely (it
+                # assumes an IPInIP MuxTunnel0 + mux_simulator model that
+                # doesn't apply here) - only the neighbor/loopback facts
+                # above (used by the DUT<->T2 EVPN sessions) are needed.
+                self.dual_tor_facts['evpn_enabled'] = True
+            else:
+                self.generate_cable_names()
+                self.generate_mux_cable_facts()
 
         return self.dual_tor_facts
 

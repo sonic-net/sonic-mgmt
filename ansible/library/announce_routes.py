@@ -165,13 +165,14 @@ def get_change_routes_ports(vm, topo):
 
 def get_topo_type(topo_name):
     pattern = re.compile(
-        r'^(t0-mclag|t0|t1|ptf|fullmesh|dualtor|t2|mgmttor|m0|mc0|mx|m1|c0|dpu|smartswitch-t1|lt2|ft2|lrh|urh|uma|lma)')
+        r'^(t0-mclag|t0|t1|ptf|fullmesh|dualtor|bgp-evpn-mh|t2|mgmttor|m0|mc0|mx|m1|c0|dpu|smartswitch-t1|'
+        r'lt2|ft2|lrh|urh|uma|lma)')
     match = pattern.match(topo_name)
     if not match:
         return "unsupported"
     topo_type = match.group()
-    if topo_type in ['dualtor', 'mgmttor']:
-        # set dualtor/mgmttor topology type to 't0' to avoid adding it in each test script.
+    if topo_type in ['dualtor', 'bgp-evpn-mh', 'mgmttor']:
+        # set dualtor/bgp-evpn-mh/mgmttor topology type to 't0' to avoid adding it in each test script.
         topo_type = 't0'
     if topo_type in ['mc0']:
         topo_type = 'm0'

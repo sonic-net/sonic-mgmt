@@ -281,7 +281,7 @@ class TestbedInfo(object):
 
     def get_testbed_type(self, topo_name):
         pattern = re.compile(
-            r'^(wan|t0|t1|ptf|fullmesh|dualtor|ciscovs|force10-7nodes|t2|lt2|ft2|tgen|'
+            r'^(wan|t0|t1|ptf|fullmesh|dualtor|bgp-evpn-mh|ciscovs|force10-7nodes|t2|lt2|ft2|tgen|'
             r'mgmttor|m0|mc0|mx|m1|c0|dpu|ptp|smartswitch|nut|bmc|urh|lrh|lma|uma)'
         )
         match = pattern.match(topo_name)
@@ -289,7 +289,7 @@ class TestbedInfo(object):
             logger.warning("Unsupported testbed type - {}".format(topo_name))
             return "unsupported"
         tb_type = match.group()
-        if tb_type in ['mgmttor', 'dualtor', 'ciscovs-7nodes', 'ciscovs-5nodes']:
+        if tb_type in ['mgmttor', 'dualtor', 'bgp-evpn-mh', 'ciscovs-7nodes', 'ciscovs-5nodes']:
             # certain testbed types are in 't0' category with different names.
             tb_type = 't0'
         if tb_type in ['mc0']:
