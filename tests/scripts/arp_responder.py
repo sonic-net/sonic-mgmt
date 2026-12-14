@@ -213,6 +213,8 @@ def parse_args():
     parser.add_argument('--macsec-info', type=str, dest='macsec_info',
                         default=ptf_macsec.MACSEC_INFO_FILE if ptf_macsec else None,
                         help='MACsec key pickle written by the harness; ports listed in it are answered encrypted')
+    parser.add_argument('--ready-file', type=str,
+                        help='create this file when packet capture is ready')
     args = parser.parse_args()
 
     return args
@@ -292,7 +294,20 @@ def main():
     ARPResponder.sockets = sockets
     ARPResponder.codec = codec
 
-    scapy.sniff(prn=ARPResponder.action, opened_socket=inverse_sockets, store=False)
+    def notify_ready():
+        if args.ready_file:
+            with open(args.ready_file, 'w'):
+                pass
+
+    try:
+        scapy.sniff(prn=ARPResponder.action, opened_socket=inverse_sockets, store=False,
+                    started_callback=notify_ready)
+    finally:
+        if args.ready_file:
+            try:
+                os.remove(args.ready_file)
+            except FileNotFoundError:
+                pass
 
 
 if __name__ == '__main__':
