@@ -669,29 +669,22 @@ def get_ptf_recv_port(duthost, vm_name, tbinfo, multi_vrf_topo=False):
     """
     Get ptf receive port
     """
+    mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
     if multi_vrf_topo:
-        # When using multi-vrf topologies, the vm_name alone is not unique enough to be used as an
-        # index into the lldp table.  In this scenario, only the host container is listed by name,
-        # with multiple interfaces. So, in order to get the right dut interface, we need to figure
-        # out which host and interface are being used for the passed peer.  The POSIX string for
-        # whitespace is used to avoid python escaping backslashes in the pattern.
+        # In multi-VRF topologies, resolve the converged host container and peer interface from topology data.
         vrf_data = tbinfo["topo"]["properties"]["convergence_data"]
         host_map = {vrf: host for host, vrfs in vrf_data["convergence_mapping"].items() for vrf in vrfs}
         host = host_map[vm_name]
         peer_config = vrf_data["converged_peers"][host]["vrf"][vm_name]
         host_if = [k for k in peer_config.keys() if "Ethernet" in k][0]
-        pattern = "{}[[:space:]]*{}".format(host, host_if)
+        ports = [port for port, neighbor in mg_facts['minigraph_neighbors'].items()
+                 if neighbor['name'] == host and neighbor.get('port') == host_if]
+        pytest_assert(ports, "No minigraph ports connect to neighbor {} {}".format(host, host_if))
     else:
         # Capture/traffic endpoints come from the topology, not transient LLDP advertisements.
-        mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
         ports = [port for port, neighbor in mg_facts['minigraph_neighbors'].items()
                  if neighbor['name'] == vm_name]
         pytest_assert(ports, "No minigraph ports connect to neighbor {}".format(vm_name))
-        return [mg_facts['minigraph_ptf_indices'][port] for port in ports]
-
-    ports_output = duthost.shell("show lldp table | grep -w {} | awk '{{print $1}}'".format(pattern))['stdout']
-    ports = [line.strip() for line in ports_output.split('\n') if line.strip()]
-    mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
     return [mg_facts['minigraph_ptf_indices'][port] for port in ports]
 
 
