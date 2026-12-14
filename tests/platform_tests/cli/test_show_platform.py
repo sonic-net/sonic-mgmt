@@ -9,10 +9,8 @@ Tests for the `show platform ...` commands in SONiC
 # TODO: Add tests for `show platform firmware updates`
 # TODO: Add tests for `show platform firmware version`
 
-import glob
 import json
 import logging
-import os
 import re
 import pytest
 import six
@@ -24,7 +22,6 @@ from tests.common.platform.device_utils import get_dut_psu_line_pattern
 from tests.common.utilities import get_inventory_files, get_host_visible_vars
 from tests.common.utilities import skip_release_for_platform
 from tests.common.utilities import wait_until
-from tests.platform_tests.utils import get_config_from_yaml
 from tests.common.fixtures.duthost_utils import is_support_fan, is_support_psu, is_support_pdb, check_pdb_support  # noqa F401
 
 
@@ -43,7 +40,6 @@ VPD_DATA_FILE = "/var/run/hw-management/eeprom/vpd_data"
 
 BF_3_PLATFORM = 'arm64-nvda_bf-bf3comdpu'
 AMD_ELBA_PLATFORM = 'arm64-elba-asic-flash128-r0'
-SENSOR_THRESHOLD_CONFIG_GLOB = os.path.join(os.path.dirname(__file__), "show_platform_sensor_thresholds*.yml")
 
 
 @pytest.fixture(scope='module')
@@ -800,15 +796,9 @@ def test_show_platform_pcieinfo(duthosts, enum_rand_one_per_hwsku_hostname):
 def test_show_platform_sensor_thresholds(duthosts, enum_rand_one_per_hwsku_hostname):
     """
     @summary: Verify warning thresholds sit inside critical ones (high <= crit high, low >= crit low)
-              for every sensor in `show platform temperature|voltage|current`. Known violations are
-              allow-listed per platform in show_platform_sensor_thresholds*.yml and logged as warnings.
+              for every sensor in `show platform temperature|voltage|current`.
     """
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-    allowed = []
-    for path in sorted(glob.glob(SENSOR_THRESHOLD_CONFIG_GLOB)):
-        for platform_regexp, sensors in (get_config_from_yaml(path) or {}).items():
-            if re.fullmatch(platform_regexp, duthost.facts["platform"]):
-                allowed.extend(sensors or [])
 
     def value(cell):
         try:
@@ -822,17 +812,11 @@ def test_show_platform_sensor_thresholds(duthosts, enum_rand_one_per_hwsku_hostn
         for row in rows:
             high, crit_high = value(row.get("high th")), value(row.get("crit high th"))
             low, crit_low = value(row.get("low th")), value(row.get("crit low th"))
-            problems = []
+            sensor = "{} sensor {}".format(kind, row.get("sensor"))
             if None not in (high, crit_high) and high > crit_high:
-                problems.append("high threshold {} > crit high {}".format(high, crit_high))
+                failures.append("{}: high threshold {} > crit high {}".format(sensor, high, crit_high))
             if None not in (low, crit_low) and low < crit_low:
-                problems.append("low threshold {} < crit low {}".format(low, crit_low))
-            for problem in problems:
-                message = "{} sensor {}: {}".format(kind, row.get("sensor"), problem)
-                if any(re.fullmatch(pattern, row.get("sensor", "")) for pattern in allowed):
-                    logging.warning("Allow-listed " + message)
-                else:
-                    failures.append(message)
+                failures.append("{}: low threshold {} < crit low {}".format(sensor, low, crit_low))
 
     pytest_assert(not failures,
                   "Sensor threshold violations on '{}':\n  {}".format(duthost.hostname, "\n  ".join(failures)))
