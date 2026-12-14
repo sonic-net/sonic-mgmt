@@ -341,4 +341,3 @@ def pytest_pycollect_makemodule(module_path, parent):
     if _is_within(path, MOCK_DIR) and path.name.startswith("test_") and path.suffix == ".py":
         return SkippedMockModule.from_parent(parent, path=path)
     return None
-
