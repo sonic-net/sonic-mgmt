@@ -1,47 +1,47 @@
-- available_to_review: true
-  commit_count: 477
+- available_to_review: false
+  commit_count: 491
   emails:
   - wangxin.wang@gmail.com
   - xiwang5@microsoft.com
   github_id: 913946
   github_login: wangxin
-  last_commit_ts: 2025-12-18 13:41:12+08:00
+  last_commit_ts: 2026-06-12 04:42:46+08:00
   name: Xin Wang
   organization: MSFT
 - available_to_review: true
-  commit_count: 37
+  commit_count: 57
   emails:
   - 47554099+javier-tan@users.noreply.github.com
   github_id: 47554099
   github_login: Javier-Tan
-  last_commit_ts: 2025-11-14 14:43:00+11:00
+  last_commit_ts: 2026-09-23 00:56:32+00:00
   name: Javier Tan
   organization: OTHER
 - available_to_review: false
-  commit_count: 153
+  commit_count: 218
   emails:
   - 103085864+echuawu@users.noreply.github.com
   github_id: 103085864
   github_login: echuawu
-  last_commit_ts: 2025-12-18 16:52:45+08:00
+  last_commit_ts: 2026-11-22 11:43:05+00:00
   name: Chuan Wu
   organization: OTHER
 - available_to_review: true
-  commit_count: 59
+  commit_count: 92
   emails:
   - wcr@live.cn
   github_id: 30227319
   github_login: BYGX-wcr
-  last_commit_ts: 2025-12-17 17:15:21-08:00
+  last_commit_ts: 2026-09-29 22:47:06+00:00
   name: Changrong Wu
   organization: OTHER
 - available_to_review: true
-  commit_count: 115
+  commit_count: 151
   emails:
   - 164845223+sdszhang@users.noreply.github.com
   github_id: 164845223
   github_login: sdszhang
-  last_commit_ts: 2025-12-24 14:33:26+11:00
+  last_commit_ts: 2026-12-10 03:19:54+00:00
   name: Dashuai Zhang
   organization: OTHER
 - available_to_review: false
@@ -54,69 +54,70 @@
   name: Canute Rolin Cardoza
   organization: ANET
 - available_to_review: true
-  commit_count: 62
+  commit_count: 64
   emails:
   - qiluo-msft@users.noreply.github.com
   github_id: 11406616
   github_login: qiluo-msft
-  last_commit_ts: 2025-12-12 00:01:52-08:00
+  last_commit_ts: 2026-02-16 11:23:27-08:00
   name: Qi Luo
   organization: MSFT
 - available_to_review: true
-  commit_count: 72
+  commit_count: 93
   emails:
   - 89824293+stormliangms@users.noreply.github.com
   github_id: 89824293
   github_login: StormLiangMS
-  last_commit_ts: 2025-12-30 21:45:56+11:00
+  last_commit_ts: 2026-09-08 23:38:03+00:00
   name: StormLiangMS
   organization: MSFT
-- available_to_review: false
-  commit_count: 58
+- available_to_review: true
+  commit_count: 136
   emails:
   - 154216071+weiguo-nvidia@users.noreply.github.com
   github_id: 154216071
   github_login: weiguo-nvidia
-  last_commit_ts: 2025-12-18 16:30:33+08:00
+  last_commit_ts: 2026-12-08 07:28:00+00:00
   name: weguo-NV
   organization: NVDA
-- available_to_review: false
-  commit_count: 11
+- available_to_review: true
+  commit_count: 35
   emails:
   - xixuej@nvidia.com
   github_id: 192669470
   github_login: xixuej
-  last_commit_ts: 2025-12-16 11:20:50+08:00
+  last_commit_ts: 2026-11-22 11:38:09+00:00
   name: xixuej
   organization: NVDA
 - available_to_review: true
-  commit_count: 50
+  commit_count: 84
   emails:
   - zhangjing@microsoft.com
   - zjsw1206@gmail.com
   github_id: 26625909
   github_login: zjswhhh
-  last_commit_ts: 2025-08-18 14:53:43-07:00
+  last_commit_ts: 2026-11-06 17:42:16+00:00
   name: Jing Zhang
   organization: MSFT
 - available_to_review: true
-  commit_count: 22
+  commit_count: 44
   emails:
   - nikolay.a.mirin@gmail.com
+  - nmirin@nvidia.com
   github_id: 29677895
   github_login: nikamirrr
-  last_commit_ts: 2025-12-11 20:59:47-08:00
+  last_commit_ts: 2026-08-08 16:52:10-07:00
   name: Nikolay Mirin
   organization: NVDA
 - available_to_review: true
-  commit_count: 100
+  commit_count: 162
   emails:
   - austinpham@microsoft.com
   - contact@auspham.dev
   - rockmanvnx6@gmail.com
   github_id: 16440123
   github_login: auspham
-  last_commit_ts: 2025-12-30 16:17:32+11:00
+  last_commit_ts: 2026-10-29 22:46:50+00:00
   name: Austin (Thang Pham)
   organization: MSFT
 - available_to_review: false
@@ -131,150 +132,151 @@
   name: roman_savchuk
   organization: NVDA
 - available_to_review: true
-  commit_count: 118
+  commit_count: 119
   emails:
   - 78413612+nhe-nv@users.noreply.github.com
+  - nhe@nvidia.com
   github_id: 78413612
   github_login: nhe-NV
-  last_commit_ts: 2025-11-07 00:49:11+08:00
+  last_commit_ts: 2026-12-14 06:12:32+02:00
   name: Nana@Nvidia
   organization: NVDA
-- available_to_review: false
-  commit_count: 35
+- available_to_review: true
+  commit_count: 42
   emails:
   - 37450862+illia-kotvitskyi@users.noreply.github.com
   github_id: 37450862
   github_login: illia-kotvitskyi
-  last_commit_ts: 2025-12-18 10:38:20+02:00
+  last_commit_ts: 2026-06-25 02:33:33+03:00
   name: Illia
   organization: NVDA
-- available_to_review: false
-  commit_count: 145
+- available_to_review: true
+  commit_count: 174
   emails:
   - jbao@nvidia.com
   github_id: 7019768
   github_login: JibinBao
-  last_commit_ts: 2025-12-18 16:55:19+08:00
+  last_commit_ts: 2026-11-26 15:14:59+00:00
   name: Jibin Bao
   organization: NVDA
-- available_to_review: false
-  commit_count: 145
+- available_to_review: true
+  commit_count: 199
   emails:
   - 97947969+congh-nvidia@users.noreply.github.com
   github_id: 97947969
   github_login: congh-nvidia
-  last_commit_ts: 2025-12-18 16:27:25+08:00
+  last_commit_ts: 2026-11-13 20:13:51+00:00
   name: Cong Hou
   organization: NVDA
 - available_to_review: true
-  commit_count: 46
+  commit_count: 63
   emails:
   - 736034564@qq.com
   - zitingguo@microsoft.com
   github_id: 19384917
   github_login: Gfrom2016
-  last_commit_ts: 2025-10-28 14:52:27+08:00
+  last_commit_ts: 2026-07-03 06:18:32+08:00
   name: zitingguo-ms
   organization: MSFT
 - available_to_review: true
-  commit_count: 103
+  commit_count: 133
   emails:
   - 58446052+rraghav-cisco@users.noreply.github.com
   github_id: 58446052
   github_login: rraghav-cisco
-  last_commit_ts: 2025-12-11 21:21:01-08:00
+  last_commit_ts: 2026-11-04 00:21:10+00:00
   name: rraghav-cisco
   organization: CSCO
 - available_to_review: true
-  commit_count: 128
+  commit_count: 143
   emails:
   - lawlee@microsoft.com
   - lfqlee314@gmail.com
   github_id: 6006991
   github_login: theasianpianist
-  last_commit_ts: 2025-10-07 16:03:38-07:00
+  last_commit_ts: 2026-10-20 13:13:44+00:00
   name: Lawrence Lee
   organization: MSFT
 - available_to_review: true
-  commit_count: 41
+  commit_count: 55
   emails:
   - r12f.code@gmail.com
   github_id: 1533278
   github_login: r12f
-  last_commit_ts: 2025-11-27 03:13:04-08:00
+  last_commit_ts: 2026-08-03 18:26:17-07:00
   name: Riff
   organization: OTHER
 - available_to_review: true
-  commit_count: 27
+  commit_count: 31
   emails:
   - 152394203+vkjammala-arista@users.noreply.github.com
   github_id: 152394203
   github_login: vkjammala-arista
-  last_commit_ts: 2025-12-19 05:03:43+05:30
+  last_commit_ts: 2026-03-26 08:05:04+05:30
   name: vkjammala-arista
   organization: ANET
 - available_to_review: false
-  commit_count: 22
+  commit_count: 32
   emails:
   - nnelluri@cisco.com
   github_id: 192652567
   github_login: nnelluri-cisco
-  last_commit_ts: 2025-12-15 10:40:04-08:00
+  last_commit_ts: 2026-11-03 01:31:52+00:00
   name: nnelluri-cisco
   organization: CSCO
 - available_to_review: false
-  commit_count: 3
+  commit_count: 4
   emails:
   - smekalak@cisco.com
   github_id: 208940929
   github_login: siva-prasad-cisco
-  last_commit_ts: 2025-07-31 00:02:06+05:30
+  last_commit_ts: 2026-12-07 23:17:20+00:00
   name: siva-prasad-cisco
   organization: CSCO
 - available_to_review: true
-  commit_count: 46
+  commit_count: 72
   emails:
   - 94405414+arista-nwolfe@users.noreply.github.com
   github_id: 94405414
   github_login: arista-nwolfe
-  last_commit_ts: 2025-11-12 21:06:17-05:00
+  last_commit_ts: 2026-11-20 19:02:11+00:00
   name: arista-nwolfe
   organization: ANET
 - available_to_review: true
-  commit_count: 21
+  commit_count: 22
   emails:
   - v-backumar@microsoft.com
   github_id: 200611691
   github_login: bachalla
-  last_commit_ts: 2025-12-23 13:02:14+05:30
+  last_commit_ts: 2026-01-08 10:38:32+05:30
   name: bachalla
   organization: MSFT
 - available_to_review: true
-  commit_count: 168
+  commit_count: 173
   emails:
   - 595101714@qq.com
   - jianquanye@microsoft.com
   github_id: 4735332
   github_login: yejianquan
-  last_commit_ts: 2025-08-22 14:15:40+10:00
+  last_commit_ts: 2026-08-12 17:53:03+10:00
   name: Jianquan Ye
   organization: MSFT
 - available_to_review: true
-  commit_count: 111
+  commit_count: 148
   emails:
   - 112069142+xuchen-msft@users.noreply.github.com
   github_id: 112069142
   github_login: XuChen-MSFT
-  last_commit_ts: 2025-09-22 15:53:43+08:00
+  last_commit_ts: 2026-06-17 05:28:52+08:00
   name: Xu Chen
   organization: MSFT
-- available_to_review: true
-  commit_count: 324
+- available_to_review: false
+  commit_count: 328
   emails:
   - 90831468+yutongzhang-microsoft@users.noreply.github.com
   github_id: 90831468
   github_login: yutongzhang-microsoft
-  last_commit_ts: 2025-09-30 10:05:30+08:00
+  last_commit_ts: 2026-07-15 01:38:28+08:00
   name: Yutong Zhang
   organization: MSFT
 - available_to_review: false
@@ -287,12 +289,12 @@
   name: Hua Liu
   organization: OTHER
 - available_to_review: true
-  commit_count: 62
+  commit_count: 99
   emails:
   - 110003254+opcoder0@users.noreply.github.com
   github_id: 110003254
   github_login: opcoder0
-  last_commit_ts: 2025-12-08 11:10:14+11:00
+  last_commit_ts: 2026-12-10 06:19:53+00:00
   name: Sai Kiran
   organization: OTHER
 - available_to_review: false
@@ -305,60 +307,61 @@
   name: shwnaik
   organization: CSCO
 - available_to_review: false
-  commit_count: 7
+  commit_count: 14
   emails:
   - kanasani.sravani@hcltech.com
   github_id: 196306286
   github_login: ksravani-hcl
-  last_commit_ts: 2025-07-29 17:39:28+05:30
+  last_commit_ts: 2026-03-07 02:12:26+05:30
   name: ksravani-hcl
   organization: HCLTECH
 - available_to_review: true
-  commit_count: 286
+  commit_count: 345
   emails:
   - 96218837+xwjiang-ms@users.noreply.github.com
   - 96218837+xwjiang2021@users.noreply.github.com
   github_id: 96218837
   github_login: xwjiang-ms
-  last_commit_ts: 2025-12-17 22:12:23-08:00
+  last_commit_ts: 2026-12-11 04:50:39+00:00
   name: xwjiang-ms
   organization: MSFT
 - available_to_review: true
-  commit_count: 384
+  commit_count: 456
   emails:
   - 35479537+lolyu@users.noreply.github.com
   github_id: 35479537
   github_login: lolyu
-  last_commit_ts: 2025-12-03 11:47:00+11:00
+  last_commit_ts: 2026-12-13 12:39:05+00:00
   name: Longxiang Lyu
   organization: OTHER
 - available_to_review: true
-  commit_count: 105
+  commit_count: 166
   emails:
   - 108326363+lipxu@users.noreply.github.com
   github_id: 108326363
   github_login: lipxu
-  last_commit_ts: 2025-12-19 13:12:18+11:00
+  last_commit_ts: 2026-11-24 11:15:30+00:00
   name: Liping Xu
   organization: OTHER
 - available_to_review: true
-  commit_count: 81
+  commit_count: 101
   emails:
   - ganze718@gmail.com
   github_id: 18609639
   github_login: Pterosaur
-  last_commit_ts: 2025-12-16 14:07:51+11:00
+  last_commit_ts: 2026-12-07 04:17:18+00:00
   name: Ze Gan
   organization: OTHER
 - available_to_review: true
-  commit_count: 7
+  commit_count: 37
   emails:
   - 5716438+zypgithub@users.noreply.github.com
+  - yanpengz@nvidia.com
   github_id: 5716438
   github_login: zypgithub
-  last_commit_ts: 2025-09-24 16:24:03+08:00
+  last_commit_ts: 2026-12-08 07:27:01+00:00
   name: Yanpeng Zhang
-  organization: OTHER
+  organization: NVDA
 - available_to_review: false
   commit_count: 10
   emails:
@@ -369,150 +372,151 @@
   name: pragnya-arista
   organization: ANET
 - available_to_review: false
-  commit_count: 15
+  commit_count: 16
   emails:
   - patrick@patrickmacarthur.net
   - pmacarthur@arista.com
   github_id: 134449
   github_login: patrickmacarthur
-  last_commit_ts: 2025-08-08 20:32:58-04:00
+  last_commit_ts: 2026-02-18 13:26:56-05:00
   name: Patrick MacArthur
   organization: ANET
 - available_to_review: true
-  commit_count: 382
+  commit_count: 440
   emails:
   - 66248323+bingwang-ms@users.noreply.github.com
   github_id: 66248323
   github_login: bingwang-ms
-  last_commit_ts: 2025-12-16 14:16:59-08:00
+  last_commit_ts: 2026-12-11 18:25:55+00:00
   name: bingwang-ms
   organization: MSFT
 - available_to_review: true
-  commit_count: 16
+  commit_count: 35
   emails:
   - mramezani@microsoft.com
   github_id: 182177298
   github_login: mramezani95
-  last_commit_ts: 2025-12-02 14:00:14-08:00
+  last_commit_ts: 2026-09-03 22:43:27+00:00
   name: mramezani95
   organization: MSFT
 - available_to_review: false
-  commit_count: 4
+  commit_count: 17
   emails:
   - 5427064+az-pz@users.noreply.github.com
   github_id: 5427064
   github_login: az-pz
-  last_commit_ts: 2025-09-03 23:31:57-04:00
+  last_commit_ts: 2026-11-10 03:13:55+00:00
   name: Ariz Zubair
   organization: OTHER
 - available_to_review: false
-  commit_count: 7
+  commit_count: 10
   emails:
   - dhanasekar@arista.com
   github_id: 197040844
   github_login: dhanasekar-arista
-  last_commit_ts: 2025-09-02 14:08:56+05:30
+  last_commit_ts: 2026-03-13 11:15:52+05:30
   name: Dhanasekar Rathinavel
   organization: ANET
 - available_to_review: false
-  commit_count: 7
+  commit_count: 25
   emails:
   - rgarofano@arista.com
   github_id: 207748671
   github_login: rgarofano-arista
-  last_commit_ts: 2025-12-02 15:01:52-08:00
+  last_commit_ts: 2026-08-27 15:56:17+00:00
   name: Ryan Garofano
   organization: ANET
 - available_to_review: false
-  commit_count: 3
+  commit_count: 4
   emails:
   - suwinkumar@arista.com
   github_id: 200175642
   github_login: suwinkumar-arista
-  last_commit_ts: 2025-09-10 14:30:51+05:30
+  last_commit_ts: 2026-03-19 10:24:46+05:30
   name: suwinkumar-arista
   organization: ANET
 - available_to_review: true
-  commit_count: 8
+  commit_count: 11
   emails:
   - 26731235+ndancejic@users.noreply.github.com
   github_id: 26731235
   github_login: Ndancejic
-  last_commit_ts: 2025-11-04 14:23:21-08:00
+  last_commit_ts: 2026-04-22 07:09:15-07:00
   name: Nikola Dancejic
   organization: OTHER
 - available_to_review: false
-  commit_count: 12
+  commit_count: 18
   emails:
   - 57159499+kamalsahu0001@users.noreply.github.com
+  - kamal.sahu@keysight.com
   github_id: 57159499
   github_login: kamalsahu0001
-  last_commit_ts: 2025-07-24 21:43:44-07:00
+  last_commit_ts: 2026-12-10 19:20:50+00:00
   name: kamalsahu0001
-  organization: OTHER
+  organization: KEYS
 - available_to_review: false
-  commit_count: 5
+  commit_count: 30
   emails:
   - peterbailey@arista.com
   github_id: 185857107
   github_login: peterbailey-arista
-  last_commit_ts: 2025-11-26 18:07:46-08:00
+  last_commit_ts: 2026-12-10 20:08:50+00:00
   name: Peter Bailey
   organization: ANET
-- available_to_review: true
-  commit_count: 5
+- available_to_review: false
+  commit_count: 7
   emails:
   - vivekreddykarri98@gmail.com
   - vkarri@nvidia.com
   github_id: 25481823
   github_login: vivekrnv
-  last_commit_ts: 2025-07-24 12:15:58-07:00
+  last_commit_ts: 2026-07-02 10:51:23-07:00
   name: Vivek
   organization: NVDA
 - available_to_review: true
-  commit_count: 3
+  commit_count: 11
   emails:
   - bhouse@nexthop.ai
   github_id: 201617817
   github_login: bhouse-nexthop
-  last_commit_ts: 2025-07-23 16:01:49-04:00
+  last_commit_ts: 2026-11-24 02:14:32+00:00
   name: Brad House - NextHop
   organization: NXHP
 - available_to_review: true
-  commit_count: 30
+  commit_count: 37
   emails:
   - 94370721+aharonmalkin@users.noreply.github.com
   github_id: 94370721
   github_login: AharonMalkin
-  last_commit_ts: 2025-11-25 15:40:39+02:00
+  last_commit_ts: 2026-11-11 16:25:32+00:00
   name: AharonMalkin
   organization: OTHER
 - available_to_review: true
-  commit_count: 90
+  commit_count: 100
   emails:
   - 49756587+cyw233@users.noreply.github.com
   github_id: 49756587
   github_login: cyw233
-  last_commit_ts: 2025-12-12 09:56:14+11:00
+  last_commit_ts: 2026-06-24 16:21:38+10:00
   name: Chenyang Wang
   organization: OTHER
 - available_to_review: true
-  commit_count: 24
+  commit_count: 62
   emails:
   - augusdn@gmail.com
   - augustinelee@microsoft.com
   github_id: 14029052
   github_login: augusdn
-  last_commit_ts: 2025-10-23 18:41:15+11:00
+  last_commit_ts: 2026-11-28 01:30:14+00:00
   name: augusdn
   organization: MSFT
 - available_to_review: true
-  commit_count: 29
+  commit_count: 47
   emails:
   - janet970527@gmail.com
   github_id: 41528500
   github_login: Janetxxx
-  last_commit_ts: 2025-11-29 19:55:14+11:00
+  last_commit_ts: 2026-12-03 00:09:08+00:00
   name: Janet Cui
   organization: OTHER
 - available_to_review: false
@@ -525,14 +529,15 @@
   name: Chun'ang Li
   organization: OTHER
 - available_to_review: true
-  commit_count: 13
+  commit_count: 43
   emails:
   - 112018033+mihirpat1@users.noreply.github.com
+  - patelmi@microsoft.com
   github_id: 112018033
   github_login: mihirpat1
-  last_commit_ts: 2025-10-30 15:20:48-07:00
-  name: mihirpat1
-  organization: OTHER
+  last_commit_ts: 2026-10-13 21:26:59+00:00
+  name: Mihir Patel
+  organization: MSFT
 - available_to_review: false
   commit_count: 4
   emails:
@@ -543,30 +548,30 @@
   name: sivanuka-arista
   organization: ANET
 - available_to_review: false
-  commit_count: 26
+  commit_count: 27
   emails:
   - 150791552+okaravasi@users.noreply.github.com
   github_id: 150791552
   github_login: okaravasi
-  last_commit_ts: 2025-12-03 19:08:45+02:00
+  last_commit_ts: 2026-01-08 07:34:36+02:00
   name: Olympia Karavasili Arapogianni
   organization: OTHER
 - available_to_review: true
-  commit_count: 35
+  commit_count: 49
   emails:
   - yawenni@microsoft.com
   github_id: 169747366
   github_login: yyynini
-  last_commit_ts: 2025-12-16 17:56:45+11:00
+  last_commit_ts: 2026-11-24 09:40:15+00:00
   name: Yawen
   organization: MSFT
 - available_to_review: false
-  commit_count: 9
+  commit_count: 37
   emails:
   - dypeters@cisco.com
   github_id: 177042123
   github_login: dypet
-  last_commit_ts: 2025-12-11 22:05:28-07:00
+  last_commit_ts: 2026-12-11 02:51:48+00:00
   name: dypet
   organization: CSCO
 - available_to_review: false
@@ -579,93 +584,94 @@
   name: GauravNagesh
   organization: OTHER
 - available_to_review: true
-  commit_count: 51
+  commit_count: 54
   emails:
   - 55814491+arlakshm@users.noreply.github.com
   github_id: 55814491
   github_login: arlakshm
-  last_commit_ts: 2025-07-18 08:48:11-07:00
+  last_commit_ts: 2026-06-22 20:18:30-07:00
   name: Arvindsrinivasan Lakshmi Narasimhan
   organization: OTHER
 - available_to_review: true
-  commit_count: 7
+  commit_count: 14
   emails:
   - ryanzhu@microsoft.com
   github_id: 169100964
   github_login: ryanzhu706
-  last_commit_ts: 2025-12-11 21:17:25-08:00
+  last_commit_ts: 2026-09-03 07:31:18+00:00
   name: ryanzhu706
   organization: MSFT
 - available_to_review: false
-  commit_count: 23
+  commit_count: 31
   emails:
   - 156943338+ccroy-arista@users.noreply.github.com
   github_id: 156943338
   github_login: ccroy-arista
-  last_commit_ts: 2025-09-15 21:25:41-07:00
+  last_commit_ts: 2026-06-28 20:15:07-07:00
   name: Chris
   organization: ANET
 - available_to_review: false
-  commit_count: 36
+  commit_count: 43
   emails:
   - 113053330+dayouliu1@users.noreply.github.com
   github_id: 113053330
   github_login: dayouliu1
-  last_commit_ts: 2025-11-26 19:20:33-08:00
+  last_commit_ts: 2026-06-17 11:39:37-07:00
   name: Dayou Liu
   organization: OTHER
 - available_to_review: false
-  commit_count: 6
+  commit_count: 17
   emails:
   - rajkumar1@arista.com
   github_id: 203394195
   github_login: rajkumar1-arista
-  last_commit_ts: 2025-11-13 08:38:09+05:30
+  last_commit_ts: 2026-09-09 05:29:07+00:00
   name: rajkumar1-arista
   organization: ANET
 - available_to_review: false
-  commit_count: 44
+  commit_count: 46
   emails:
   - 137406113+vivekverma-arista@users.noreply.github.com
   github_id: 137406113
   github_login: vivekverma-arista
-  last_commit_ts: 2025-08-12 07:11:25+05:30
+  last_commit_ts: 2026-08-09 05:26:45+05:30
   name: Vivek Verma
   organization: ANET
-- available_to_review: false
-  commit_count: 9
+- available_to_review: true
+  commit_count: 22
   emails:
   - ytzur@nvidia.com
   github_id: 199934235
   github_login: ytzur1
-  last_commit_ts: 2025-12-18 11:05:50+02:00
+  last_commit_ts: 2026-06-17 00:24:46+03:00
   name: Yael Tzur
   organization: NVDA
 - available_to_review: true
-  commit_count: 16
+  commit_count: 22
   emails:
   - liamkearney@microsoft.com
   github_id: 180382105
   github_login: liamkearney-msft
-  last_commit_ts: 2025-07-16 09:11:57+10:00
+  last_commit_ts: 2026-07-24 08:47:01+10:00
   name: liamkearney-msft
   organization: MSFT
 - available_to_review: false
-  commit_count: 9
+  commit_count: 20
   emails:
   - hpandya@arista.com
   github_id: 174065729
   github_login: arista-hpandya
-  last_commit_ts: 2025-07-15 13:08:26-07:00
+  last_commit_ts: 2026-10-28 17:31:01+00:00
   name: HP
   organization: ANET
 - available_to_review: true
-  commit_count: 15
+  commit_count: 29
   emails:
+  - yatishkoul+svc@gmail.com
   - yatishkoul@microsoft.com
   github_id: 178226795
   github_login: YatishSVC
-  last_commit_ts: 2025-08-04 08:38:15-07:00
+  last_commit_ts: 2026-12-05 00:05:58+00:00
   name: Yatish
   organization: MSFT
 - available_to_review: false
@@ -689,30 +695,30 @@
   name: Yuqing Zhao(Alibaba Inc)
   organization: BABA
 - available_to_review: false
-  commit_count: 26
+  commit_count: 45
   emails:
   - 158334735+amitpawar12@users.noreply.github.com
   github_id: 158334735
   github_login: amitpawar12
-  last_commit_ts: 2025-10-25 05:31:08-04:00
+  last_commit_ts: 2026-12-01 23:55:28+00:00
   name: Amit Pawar
   organization: OTHER
 - available_to_review: true
-  commit_count: 18
+  commit_count: 22
   emails:
   - andymo96@gmail.com
   github_id: 15720572
   github_login: yanmo96
-  last_commit_ts: 2025-11-10 08:37:45-08:00
+  last_commit_ts: 2026-02-10 12:51:41-08:00
   name: Yan Mo
   organization: OTHER
 - available_to_review: true
-  commit_count: 56
+  commit_count: 80
   emails:
   - 114024719+sanjair-git@users.noreply.github.com
   github_id: 114024719
   github_login: sanjair-git
-  last_commit_ts: 2025-11-25 22:36:40-05:00
+  last_commit_ts: 2026-11-07 16:19:24+00:00
   name: sanjair-git
   organization: OTHER
 - available_to_review: false
@@ -725,12 +731,12 @@
   name: jingwenxie
   organization: MSFT
 - available_to_review: true
-  commit_count: 150
+  commit_count: 184
   emails:
   - zhijianli@microsoft.com
   github_id: 10472742
   github_login: lizhijianrd
-  last_commit_ts: 2025-12-16 04:08:03+11:00
+  last_commit_ts: 2026-08-25 11:40:29+00:00
   name: Zhijian Li
   organization: MSFT
 - available_to_review: true
@@ -752,39 +758,39 @@
   name: NobutomoNakano
   organization: OTHER
 - available_to_review: true
-  commit_count: 77
+  commit_count: 82
   emails:
   - 47282568+developfast@users.noreply.github.com
   github_id: 47282568
   github_login: developfast
-  last_commit_ts: 2025-10-29 10:07:31-07:00
+  last_commit_ts: 2026-07-08 15:57:41-07:00
   name: Dev Ojha
   organization: OTHER
 - available_to_review: true
-  commit_count: 25
+  commit_count: 58
   emails:
   - 163894573+vvolam@users.noreply.github.com
   github_id: 163894573
   github_login: vvolam
-  last_commit_ts: 2025-10-28 18:13:02-07:00
+  last_commit_ts: 2026-12-02 00:51:51+00:00
   name: Vasundhara Volam
   organization: MSFT
 - available_to_review: true
-  commit_count: 46
+  commit_count: 51
   emails:
   - 99770260+zbud-msft@users.noreply.github.com
   github_id: 99770260
   github_login: zbud-msft
-  last_commit_ts: 2025-09-30 21:06:52-07:00
+  last_commit_ts: 2026-12-02 10:06:28+00:00
   name: Zain Budhwani
   organization: MSFT
 - available_to_review: true
-  commit_count: 21
+  commit_count: 29
   emails:
   - maibui@microsoft.com
   github_id: 39065593
   github_login: maipbui
-  last_commit_ts: 2025-09-12 16:57:14-04:00
+  last_commit_ts: 2026-05-05 10:52:49-07:00
   name: Mai Bui
   organization: MSFT
 - available_to_review: false
@@ -796,40 +802,40 @@
   last_commit_ts: 2025-10-09 20:55:34+08:00
   name: Wenda Chu
   organization: OTHER
-- available_to_review: true
-  commit_count: 209
+- available_to_review: false
+  commit_count: 237
   emails:
   - 94606222+zhaohuis@users.noreply.github.com
   github_id: 94606222
   github_login: ZhaohuiS
-  last_commit_ts: 2025-12-10 10:19:03+08:00
+  last_commit_ts: 2026-06-01 15:06:03+08:00
   name: Zhaohui Sun
   organization: OTHER
 - available_to_review: false
-  commit_count: 7
+  commit_count: 10
   emails:
   - rminnikanti@marvell.com
   github_id: 89188277
   github_login: rminnikanti
-  last_commit_ts: 2025-10-18 01:23:44+05:30
+  last_commit_ts: 2026-05-25 10:48:14+05:30
   name: Ravi Minnikanti(Marvell)
   organization: MRVL
-- available_to_review: false
-  commit_count: 8
+- available_to_review: true
+  commit_count: 15
   emails:
   - otrabelsi@nvidia.com
   github_id: 201650313
   github_login: OriTrabelsi
-  last_commit_ts: 2025-11-04 23:32:50+02:00
+  last_commit_ts: 2026-03-01 12:05:33+02:00
   name: OriTrabelsi
   organization: NVDA
 - available_to_review: false
-  commit_count: 3
+  commit_count: 7
   emails:
   - gupurush@gmail.com
   github_id: 192649916
   github_login: gupurush
-  last_commit_ts: 2025-11-04 18:14:05-08:00
+  last_commit_ts: 2026-06-11 11:56:12-07:00
   name: Nanma Purushotam
   organization: OTHER
 - available_to_review: false
@@ -842,48 +848,48 @@
   name: honllum
   organization: OTHER
 - available_to_review: true
-  commit_count: 29
+  commit_count: 38
   emails:
   - 108555774+prabhataravind@users.noreply.github.com
   github_id: 108555774
   github_login: prabhataravind
-  last_commit_ts: 2025-12-17 11:41:07-08:00
+  last_commit_ts: 2026-12-11 16:24:47+00:00
   name: prabhataravind
   organization: OTHER
 - available_to_review: true
-  commit_count: 46
+  commit_count: 57
   emails:
   - 44230426+zhixzhu@users.noreply.github.com
   github_id: 44230426
   github_login: zhixzhu
-  last_commit_ts: 2025-09-10 17:53:27-07:00
+  last_commit_ts: 2026-11-10 11:34:03+00:00
   name: Zhixin Zhu
   organization: OTHER
 - available_to_review: true
-  commit_count: 111
+  commit_count: 140
   emails:
   - shiyanwang@microsoft.com
   github_id: 1931001
   github_login: wsycqyz
-  last_commit_ts: 2025-11-05 09:15:29+08:00
+  last_commit_ts: 2026-11-26 06:22:50+00:00
   name: ShiyanWangMS
   organization: MSFT
 - available_to_review: false
-  commit_count: 37
+  commit_count: 46
   emails:
   - 113939367+ansrajpu-git@users.noreply.github.com
   github_id: 113939367
   github_login: ansrajpu-git
-  last_commit_ts: 2025-07-02 13:10:20-04:00
+  last_commit_ts: 2026-11-01 06:17:59+00:00
   name: ansrajpu-git
   organization: OTHER
 - available_to_review: false
-  commit_count: 32
+  commit_count: 44
   emails:
   - 51811017+justin-wong-ce@users.noreply.github.com
   github_id: 51811017
   github_login: justin-wong-ce
-  last_commit_ts: 2025-11-13 00:23:11-08:00
+  last_commit_ts: 2026-12-10 03:52:39+00:00
   name: Justin Wong
   organization: OTHER
 - available_to_review: false
@@ -908,12 +914,12 @@
   name: Matthew Soulsby
   organization: MSFT
 - available_to_review: true
-  commit_count: 79
+  commit_count: 161
   emails:
   - lukelin0907@gmail.com
   github_id: 30065554
   github_login: Xichen96
-  last_commit_ts: 2025-12-18 13:52:23+11:00
+  last_commit_ts: 2026-12-13 23:20:43+00:00
   name: Xichen96
   organization: OTHER
 - available_to_review: false
@@ -926,13 +932,13 @@
   name: Balakrishna-goshika
   organization: MSFT
 - available_to_review: true
-  commit_count: 4
+  commit_count: 11
   emails:
   - jinlinchengyu@gmail.com
   - linjin@microsoft.com
   github_id: 196917510
   github_login: LinJin23
-  last_commit_ts: 2025-06-26 15:15:16+10:00
+  last_commit_ts: 2026-11-13 17:14:20+00:00
   name: LinJin23
   organization: MSFT
 - available_to_review: false
@@ -945,13 +951,13 @@
   name: ganglv
   organization: OTHER
 - available_to_review: false
-  commit_count: 2
+  commit_count: 5
   emails:
   - 156189121+gnanapriya27@users.noreply.github.com
   - gsethuramara@marvell.com
   github_id: 156189121
   github_login: Gnanapriya27
-  last_commit_ts: 2025-06-25 21:30:07+05:30
+  last_commit_ts: 2026-02-24 07:08:06+05:30
   name: Gnanapriya [Marvell]
   organization: MRVL
 - available_to_review: false
@@ -964,87 +970,87 @@
   name: Manoharan Sundaramoorthy
   organization: NXHP
 - available_to_review: false
-  commit_count: 16
+  commit_count: 17
   emails:
   - v-jessgeorge@microsoft.com
   github_id: 202997781
   github_login: v-jessgeorge
-  last_commit_ts: 2025-06-25 10:44:15+05:30
+  last_commit_ts: 2026-03-10 23:16:12+05:30
   name: v-jessgeorge
   organization: MSFT
 - available_to_review: true
-  commit_count: 15
+  commit_count: 22
   emails:
   - ryangwaite@gmail.com
   github_id: 16096111
   github_login: Ryangwaite
-  last_commit_ts: 2025-12-03 16:39:34+10:00
+  last_commit_ts: 2026-12-02 06:35:48+00:00
   name: Ryangwaite
   organization: OTHER
 - available_to_review: true
-  commit_count: 22
+  commit_count: 37
   emails:
   - daweihuang@microsoft.com
   - dwhuang9@gmail.com
   github_id: 1479213
   github_login: hdwhdw
-  last_commit_ts: 2025-12-18 12:59:24-08:00
+  last_commit_ts: 2026-11-12 05:13:49+00:00
   name: Dawei Huang
   organization: MSFT
 - available_to_review: true
-  commit_count: 109
+  commit_count: 125
   emails:
   - saiarcot895@gmail.com
   - sarcot@microsoft.com
   github_id: 5923875
   github_login: saiarcot895
-  last_commit_ts: 2025-12-15 08:57:53-08:00
+  last_commit_ts: 2026-11-26 07:04:47+00:00
   name: Saikrishna Arcot
   organization: MSFT
 - available_to_review: true
-  commit_count: 1
+  commit_count: 2
   emails:
   - keshavg@marvell.com
   github_id: 123375613
   github_login: Keshavg-marvell
-  last_commit_ts: 2025-06-20 02:37:34+05:30
+  last_commit_ts: 2026-02-19 05:53:01+05:30
   name: Keshav Gupta
   organization: MRVL
 - available_to_review: false
-  commit_count: 3
+  commit_count: 10
   emails:
   - venu@nexthop.ai
   github_id: 181012579
   github_login: venu-nexthop
-  last_commit_ts: 2025-12-15 18:17:45-08:00
+  last_commit_ts: 2026-06-12 14:29:48-07:00
   name: Venu
   organization: NXHP
 - available_to_review: false
-  commit_count: 10
+  commit_count: 15
   emails:
   - 99767762+nissampa@users.noreply.github.com
   github_id: 99767762
   github_login: nissampa
-  last_commit_ts: 2025-09-29 15:33:46-07:00
+  last_commit_ts: 2026-05-13 20:23:26-07:00
   name: nissampa
   organization: OTHER
 - available_to_review: true
-  commit_count: 13
+  commit_count: 20
   emails:
   - 147451452+xincunli-sonic@users.noreply.github.com
   github_id: 147451452
   github_login: xincunli-sonic
-  last_commit_ts: 2025-11-02 23:43:54-08:00
+  last_commit_ts: 2026-03-25 21:25:12-07:00
   name: Xincun Li
   organization: OTHER
 - available_to_review: false
-  commit_count: 44
+  commit_count: 55
   emails:
   - randallbpittman@gmail.com
   - rapittma@cisco.com
   github_id: 7769933
   github_login: rbpittman
-  last_commit_ts: 2025-12-11 22:07:09-05:00
+  last_commit_ts: 2026-09-24 00:58:01+00:00
   name: rbpittman
   organization: CSCO
 - available_to_review: true
@@ -1057,21 +1063,21 @@
   name: shanmukhakambala
   organization: MSFT
 - available_to_review: false
-  commit_count: 47
+  commit_count: 57
   emails:
   - 40899231+selldinesh@users.noreply.github.com
   github_id: 40899231
   github_login: selldinesh
-  last_commit_ts: 2025-12-23 14:15:46-08:00
+  last_commit_ts: 2026-10-20 22:19:34+00:00
   name: Dinesh Kumar Sellappan
   organization: OTHER
 - available_to_review: false
-  commit_count: 6
+  commit_count: 8
   emails:
   - adhanabalan@marvell.com
   github_id: 139962979
   github_login: AnandhiDhanabalan
-  last_commit_ts: 2025-12-12 11:03:10+05:30
+  last_commit_ts: 2026-06-13 02:22:06+05:30
   name: Anandhi Dhanabalan
   organization: MRVL
 - available_to_review: true
@@ -1085,30 +1091,30 @@
   name: Perumal Venkatesh
   organization: CSCO
 - available_to_review: false
-  commit_count: 7
+  commit_count: 30
   emails:
   - wrideout@arista.com
   github_id: 175248838
   github_login: wrideout-arista
-  last_commit_ts: 2025-12-17 18:10:09-05:00
+  last_commit_ts: 2026-07-09 16:35:51-04:00
   name: wrideout-arista
   organization: ANET
 - available_to_review: true
-  commit_count: 23
+  commit_count: 27
   emails:
   - 85581939+tjchadaga@users.noreply.github.com
   github_id: 85581939
   github_login: tjchadaga
-  last_commit_ts: 2025-12-03 14:26:40-08:00
+  last_commit_ts: 2026-10-23 00:35:34+00:00
   name: Tejaswini Chadaga
   organization: OTHER
 - available_to_review: false
-  commit_count: 10
+  commit_count: 16
   emails:
   - anders@nexthop.ai
   github_id: 190535869
   github_login: anders-nexthop
-  last_commit_ts: 2025-11-18 15:19:38-07:00
+  last_commit_ts: 2026-05-01 14:40:01-06:00
   name: Anders Linn
   organization: NXHP
 - available_to_review: false
@@ -1139,12 +1145,12 @@
   name: pmuthu-hcl
   organization: HCLTECH
 - available_to_review: false
-  commit_count: 1
+  commit_count: 2
   emails:
   - 169114916+fountzou@users.noreply.github.com
   github_id: 169114916
   github_login: fountzou
-  last_commit_ts: 2025-05-28 18:54:28+03:00
+  last_commit_ts: 2026-05-13 19:46:38+03:00
   name: fountzou
   organization: OTHER
 - available_to_review: false
@@ -1157,12 +1163,12 @@
   name: dt-nexthop
   organization: NXHP
 - available_to_review: true
-  commit_count: 20
+  commit_count: 21
   emails:
   - fenpan@microsoft.com
   github_id: 97083744
   github_login: FengPan-Frank
-  last_commit_ts: 2025-05-28 03:55:01+10:00
+  last_commit_ts: 2026-05-18 16:03:24+10:00
   name: Feng-msft
   organization: MSFT
 - available_to_review: false
@@ -1184,39 +1190,39 @@
   name: Mei Xu
   organization: OTHER
 - available_to_review: false
-  commit_count: 2
+  commit_count: 3
   emails:
   - ymd@arista.com
   github_id: 196114354
   github_login: ymd-arista
-  last_commit_ts: 2025-09-02 17:12:16-04:00
+  last_commit_ts: 2026-03-27 06:09:04-04:00
   name: Mohan Yelugoti
   organization: ANET
 - available_to_review: true
-  commit_count: 22
+  commit_count: 26
   emails:
   - 64041228+ysmanman@users.noreply.github.com
   github_id: 64041228
   github_login: ysmanman
-  last_commit_ts: 2025-05-21 10:56:05-07:00
+  last_commit_ts: 2026-12-11 12:23:14+00:00
   name: Song Yuan
   organization: OTHER
 - available_to_review: false
-  commit_count: 14
+  commit_count: 15
   emails:
   - 127479400+anantkishorsharma@users.noreply.github.com
   github_id: 127479400
   github_login: AnantKishorSharma
-  last_commit_ts: 2025-05-21 10:16:56+05:30
+  last_commit_ts: 2026-07-03 03:47:06+05:30
   name: Anant
   organization: OTHER
 - available_to_review: false
-  commit_count: 6
+  commit_count: 10
   emails:
   - sudarshan.kumar4893@gmail.com
   github_id: 21272520
   github_login: sudarshankumar4893
-  last_commit_ts: 2025-12-29 23:55:29-08:00
+  last_commit_ts: 2026-07-13 22:43:18-07:00
   name: sudarshankumar4893
   organization: OTHER
 - available_to_review: false
@@ -1229,12 +1235,12 @@
   name: andywongarista
   organization: ANET
 - available_to_review: true
-  commit_count: 42
+  commit_count: 47
   emails:
   - 53951155+judyjoseph@users.noreply.github.com
   github_id: 53951155
   github_login: judyjoseph
-  last_commit_ts: 2025-05-15 09:35:26-07:00
+  last_commit_ts: 2026-12-03 03:02:10+00:00
   name: judyjoseph
   organization: OTHER
 - available_to_review: false
@@ -1256,30 +1262,30 @@
   name: sainath-nexthop
   organization: NXHP
 - available_to_review: false
-  commit_count: 12
+  commit_count: 13
   emails:
   - wu.miao@nokia.com
   github_id: 11049036
   github_login: wumiaont
-  last_commit_ts: 2025-05-14 13:49:28-04:00
+  last_commit_ts: 2026-03-25 14:00:23-04:00
   name: wumiao_nokia
   organization: NOK
 - available_to_review: false
-  commit_count: 2
+  commit_count: 4
   emails:
   - kalash@nexthop.ai
   github_id: 189653958
   github_login: kalash-nexthop
-  last_commit_ts: 2025-05-14 00:36:34-07:00
+  last_commit_ts: 2026-04-20 14:09:03-07:00
   name: Kalash Nainwal
   organization: NXHP
 - available_to_review: false
-  commit_count: 2
+  commit_count: 8
   emails:
   - vishal.prakash@nokia.com
   github_id: 198767379
   github_login: vishal-nokia
-  last_commit_ts: 2025-10-29 03:22:08-04:00
+  last_commit_ts: 2026-06-28 23:01:40-04:00
   name: Vishal Prakash
   organization: NOK
 - available_to_review: true
@@ -1292,48 +1298,48 @@
   name: Prince George
   organization: OTHER
 - available_to_review: false
-  commit_count: 6
+  commit_count: 30
   emails:
   - 166534786+aronovic@users.noreply.github.com
   github_id: 166534786
   github_login: aronovic
-  last_commit_ts: 2025-11-10 12:30:25-05:00
+  last_commit_ts: 2026-06-12 01:06:04+03:00
   name: aronovic
-  organization: OTHER
-- available_to_review: false
-  commit_count: 2
-  emails:
-  - 701916+akeelali@users.noreply.github.com
-  github_id: 701916
-  github_login: AkeelAli
-  last_commit_ts: 2025-05-09 16:30:03-04:00
-  name: AkeelAli
   organization: OTHER
 - available_to_review: false
   commit_count: 16
   emails:
+  - 701916+akeelali@users.noreply.github.com
+  github_id: 701916
+  github_login: AkeelAli
+  last_commit_ts: 2026-12-03 23:52:53+00:00
+  name: AkeelAli
+  organization: OTHER
+- available_to_review: false
+  commit_count: 17
+  emails:
   - byu@arista.com
   github_id: 23108548
   github_login: byu343
-  last_commit_ts: 2025-11-12 19:16:35-08:00
+  last_commit_ts: 2026-11-07 04:14:37+00:00
   name: byu343
   organization: ANET
 - available_to_review: false
-  commit_count: 1
+  commit_count: 2
   emails:
   - 163091262+verma-anukul@users.noreply.github.com
   github_id: 163091262
   github_login: Verma-Anukul
-  last_commit_ts: 2025-05-07 11:44:12+05:30
+  last_commit_ts: 2026-03-17 01:52:45+05:30
   name: Anukul Verma
   organization: OTHER
 - available_to_review: false
-  commit_count: 12
+  commit_count: 20
   emails:
   - 156464693+jongorel@users.noreply.github.com
   github_id: 156464693
   github_login: jongorel
-  last_commit_ts: 2025-05-06 12:26:41-04:00
+  last_commit_ts: 2026-12-10 03:19:27+00:00
   name: jongorel
   organization: OTHER
 - available_to_review: false
@@ -1347,21 +1353,21 @@
   name: Mukesh Moopath Velayudhan
   organization: OTHER
 - available_to_review: false
-  commit_count: 2
+  commit_count: 4
   emails:
   - eyakubch@cisco.com
   github_id: 195294542
   github_login: eyakubch
-  last_commit_ts: 2025-05-05 21:25:04+02:00
+  last_commit_ts: 2026-12-10 05:55:41+00:00
   name: eyakubch
   organization: CSCO
 - available_to_review: false
-  commit_count: 19
+  commit_count: 21
   emails:
   - 117375955+veronica-arista@users.noreply.github.com
   github_id: 117375955
   github_login: veronica-arista
-  last_commit_ts: 2025-04-29 12:06:55-07:00
+  last_commit_ts: 2026-04-18 17:22:23-07:00
   name: veronica-arista
   organization: ANET
 - available_to_review: false
@@ -1375,30 +1381,30 @@
   name: Gregory Boudreau
   organization: CSCO
 - available_to_review: false
-  commit_count: 1
+  commit_count: 13
   emails:
   - v-cshekar@microsoft.com
   github_id: 207074324
   github_login: v-cshekar
-  last_commit_ts: 2025-04-24 20:44:11-07:00
+  last_commit_ts: 2026-12-08 20:31:21+00:00
   name: v-cshekar
   organization: MSFT
 - available_to_review: false
-  commit_count: 4
+  commit_count: 6
   emails:
   - vhlushko@cisco.com
   github_id: 198959520
   github_login: vhlushko-cisco
-  last_commit_ts: 2025-08-08 08:43:49+02:00
+  last_commit_ts: 2026-05-10 16:56:09+02:00
   name: Vadym Hlushko
   organization: CSCO
 - available_to_review: true
-  commit_count: 8
+  commit_count: 38
   emails:
   - 132678244+yue-fred-gao@users.noreply.github.com
   github_id: 132678244
   github_login: yue-fred-gao
-  last_commit_ts: 2025-12-08 10:45:36-06:00
+  last_commit_ts: 2026-12-03 23:52:20+00:00
   name: yue-fred-gao
   organization: OTHER
 - available_to_review: false
@@ -1411,12 +1417,12 @@
   name: vikshaw-Nokia
   organization: NOK
 - available_to_review: false
-  commit_count: 53
+  commit_count: 63
   emails:
   - 76687950+antonhryshchuk@users.noreply.github.com
   github_id: 76687950
   github_login: AntonHryshchuk
-  last_commit_ts: 2025-12-18 10:59:55+02:00
+  last_commit_ts: 2026-11-25 19:16:33+00:00
   name: Anton Hryshchuk
   organization: OTHER
 - available_to_review: false
@@ -1429,12 +1435,12 @@
   name: Kevin Wang
   organization: OTHER
 - available_to_review: true
-  commit_count: 12
+  commit_count: 22
   emails:
   - 54692434+anamehra@users.noreply.github.com
   github_id: 54692434
   github_login: anamehra
-  last_commit_ts: 2025-12-21 19:47:47-08:00
+  last_commit_ts: 2026-12-09 00:35:05+00:00
   name: anamehra
   organization: OTHER
 - available_to_review: true
@@ -1475,48 +1481,48 @@
   name: Rida Hanif
   organization: OTHER
 - available_to_review: true
-  commit_count: 23
+  commit_count: 52
   emails:
   - 115033986+deepak-singhal0408@users.noreply.github.com
   github_id: 115033986
   github_login: deepak-singhal0408
-  last_commit_ts: 2025-08-20 13:57:56-07:00
+  last_commit_ts: 2026-11-24 23:25:29+00:00
   name: Deepak Singhal
   organization: OTHER
 - available_to_review: false
-  commit_count: 1
+  commit_count: 8
   emails:
   - mdubrovs@cisco.com
   github_id: 202859213
   github_login: mike-dubrovsky
-  last_commit_ts: 2025-03-26 19:05:50-07:00
+  last_commit_ts: 2026-11-10 07:13:48+00:00
   name: Mike Dubrovsky
   organization: CSCO
 - available_to_review: false
-  commit_count: 1
+  commit_count: 2
   emails:
   - baorliu@cisco.com
   github_id: 96146196
   github_login: baorliu
-  last_commit_ts: 2025-03-25 14:30:30-07:00
+  last_commit_ts: 2026-06-10 16:43:44-07:00
   name: Baorong Liu
   organization: CSCO
-- available_to_review: false
-  commit_count: 1
+- available_to_review: true
+  commit_count: 5
   emails:
   - gpunathilell@nvidia.com
   github_id: 156230092
   github_login: gpunathilell
-  last_commit_ts: 2025-03-24 10:00:28-07:00
+  last_commit_ts: 2026-07-30 16:41:22-07:00
   name: Gagan Punathil Ellath
   organization: NVDA
 - available_to_review: false
-  commit_count: 12
+  commit_count: 21
   emails:
   - 92752170+harish-kalyanaraman@users.noreply.github.com
   github_id: 92752170
   github_login: harish-kalyanaraman
-  last_commit_ts: 2025-03-21 03:32:23-04:00
+  last_commit_ts: 2026-07-14 23:06:52-04:00
   name: Harish Kalyanaraman
   organization: OTHER
 - available_to_review: false
@@ -1529,49 +1535,49 @@
   name: santoss3
   organization: OTHER
 - available_to_review: false
-  commit_count: 13
+  commit_count: 19
   emails:
   - 148895369+rick-arista@users.noreply.github.com
   github_id: 148895369
   github_login: rick-arista
-  last_commit_ts: 2025-12-16 14:54:22-08:00
+  last_commit_ts: 2026-07-02 14:47:47-07:00
   name: rick-arista
   organization: ANET
 - available_to_review: true
-  commit_count: 13
+  commit_count: 14
   emails:
   - kperumal@microsoft.com
   github_id: 27736116
   github_login: kperumalbfn
-  last_commit_ts: 2025-03-19 09:27:53-07:00
+  last_commit_ts: 2026-05-01 14:07:06-07:00
   name: Kumaresh Perumal
   organization: MSFT
 - available_to_review: false
-  commit_count: 5
+  commit_count: 15
   emails:
   - harjosin@cisco.com
   - harjotpawrawork@gmail.com
   github_id: 172309827
   github_login: harjotsinghpawra
-  last_commit_ts: 2025-03-18 19:18:08-07:00
+  last_commit_ts: 2026-12-07 23:16:24+00:00
   name: harjotsinghpawra
   organization: CSCO
 - available_to_review: false
-  commit_count: 17
+  commit_count: 18
   emails:
   - cchitale@cisco.com
   github_id: 11918875
   github_login: CharudattaSChitale
-  last_commit_ts: 2025-03-07 09:53:50-08:00
+  last_commit_ts: 2026-02-27 23:03:05-08:00
   name: Charudatta Chitale
   organization: CSCO
 - available_to_review: true
-  commit_count: 12
+  commit_count: 15
   emails:
   - shilongliu@microsoft.com
   github_id: 25922744
   github_login: liushilongbuaa
-  last_commit_ts: 2025-03-06 21:33:15-08:00
+  last_commit_ts: 2026-03-20 10:49:43+08:00
   name: Liu Shilong
   organization: MSFT
 - available_to_review: false
@@ -1621,12 +1627,12 @@
   name: gechiang
   organization: OTHER
 - available_to_review: false
-  commit_count: 7
+  commit_count: 9
   emails:
   - 86369558+albertovillarreal-keys@users.noreply.github.com
   github_id: 86369558
   github_login: albertovillarreal-keys
-  last_commit_ts: 2025-12-18 14:06:22-06:00
+  last_commit_ts: 2026-06-18 13:40:31-05:00
   name: Alberto Villarreal
   organization: KEYS
 - available_to_review: true
@@ -1658,12 +1664,12 @@
   name: Yijiao Qin
   organization: BABA
 - available_to_review: true
-  commit_count: 102
+  commit_count: 109
   emails:
   - 58047199+abdosi@users.noreply.github.com
   github_id: 58047199
   github_login: abdosi
-  last_commit_ts: 2025-02-21 13:24:42-08:00
+  last_commit_ts: 2026-08-27 04:04:11+00:00
   name: abdosi
   organization: OTHER
 - available_to_review: false
@@ -1676,12 +1682,12 @@
   name: raaghavendrakra-arista
   organization: ANET
 - available_to_review: false
-  commit_count: 2
+  commit_count: 12
   emails:
   - isiddeeq@cisco.com
   github_id: 195973138
   github_login: isiddeeq-cisco
-  last_commit_ts: 2025-09-04 20:30:57-07:00
+  last_commit_ts: 2026-12-12 00:17:05+00:00
   name: isiddeeq-cisco
   organization: CSCO
 - available_to_review: false
@@ -1721,12 +1727,12 @@
   name: jfeng-arista
   organization: ANET
 - available_to_review: false
-  commit_count: 45
+  commit_count: 47
   emails:
   - 86314901+mannytaheri@users.noreply.github.com
   github_id: 86314901
   github_login: mannytaheri
-  last_commit_ts: 2025-08-13 14:26:52-04:00
+  last_commit_ts: 2026-02-18 13:35:11-05:00
   name: mannytaheri
   organization: OTHER
 - available_to_review: true
@@ -1741,12 +1747,12 @@
   name: Sudharsan Dhamal Gopalarathnam
   organization: DELL
 - available_to_review: true
-  commit_count: 19
+  commit_count: 27
   emails:
   - 65668547+rawal01@users.noreply.github.com
   github_id: 65668547
   github_login: rawal01
-  last_commit_ts: 2025-08-14 07:46:20-04:00
+  last_commit_ts: 2026-11-30 20:14:05+00:00
   name: rawal01
   organization: OTHER
 - available_to_review: false
@@ -1798,12 +1804,12 @@
   name: Anshul Dubela [Marvell]
   organization: CSCO
 - available_to_review: true
-  commit_count: 4
+  commit_count: 7
   emails:
   - 119699263+eddieruan-alibaba@users.noreply.github.com
   github_id: 119699263
   github_login: eddieruan-alibaba
-  last_commit_ts: 2024-11-26 00:27:10-08:00
+  last_commit_ts: 2026-07-09 08:38:21-07:00
   name: Eddie Ruan
   organization: BABA
 - available_to_review: true
@@ -1862,21 +1868,21 @@
   name: Sai
   organization: OTHER
 - available_to_review: false
-  commit_count: 6
+  commit_count: 8
   emails:
   - 84595962+longhuan-cisco@users.noreply.github.com
   github_id: 84595962
   github_login: longhuan-cisco
-  last_commit_ts: 2025-08-13 22:37:09-07:00
+  last_commit_ts: 2026-03-17 21:12:50-07:00
   name: longhuan-cisco
   organization: CSCO
 - available_to_review: true
-  commit_count: 79
+  commit_count: 90
   emails:
   - 91497961+wenyiz2021@users.noreply.github.com
   github_id: 91497961
   github_login: wenyiz2021
-  last_commit_ts: 2024-11-11 11:33:23-08:00
+  last_commit_ts: 2026-12-11 16:51:00+00:00
   name: wenyiz2021
   organization: OTHER
 - available_to_review: false
@@ -1916,21 +1922,21 @@
   name: parmarkj
   organization: OTHER
 - available_to_review: false
-  commit_count: 3
+  commit_count: 4
   emails:
   - alawing@gmail.com
   github_id: 2439997
   github_login: alawing
-  last_commit_ts: 2024-10-01 11:00:39-07:00
+  last_commit_ts: 2026-10-12 17:53:24+00:00
   name: alawing
   organization: OTHER
 - available_to_review: false
-  commit_count: 4
+  commit_count: 8
   emails:
   - 142842429+maunnikr-cisco@users.noreply.github.com
   github_id: 142842429
   github_login: maunnikr-cisco
-  last_commit_ts: 2025-08-17 19:01:19-07:00
+  last_commit_ts: 2026-11-25 08:04:39+00:00
   name: Malavika Unnikrishnan
   organization: CSCO
 - available_to_review: false
@@ -1961,12 +1967,12 @@
   name: Yanzhao Zhang
   organization: MSFT
 - available_to_review: true
-  commit_count: 4
+  commit_count: 5
   emails:
   - 93353051+kenneth-arista@users.noreply.github.com
   github_id: 93353051
   github_login: kenneth-arista
-  last_commit_ts: 2024-08-19 08:47:12-07:00
+  last_commit_ts: 2026-10-28 21:43:08+00:00
   name: kenneth-arista
   organization: ANET
 - available_to_review: false
@@ -1988,21 +1994,21 @@
   name: Bobby McGonigle
   organization: ANET
 - available_to_review: true
-  commit_count: 37
+  commit_count: 43
   emails:
   - 67024108+isabelmsft@users.noreply.github.com
   github_id: 67024108
   github_login: isabelmsft
-  last_commit_ts: 2024-07-15 18:55:16-05:00
+  last_commit_ts: 2026-09-23 22:57:22+00:00
   name: isabelmsft
   organization: MSFT
 - available_to_review: true
-  commit_count: 2
+  commit_count: 3
   emails:
   - 30709399+bmridul@users.noreply.github.com
   github_id: 30709399
   github_login: bmridul
-  last_commit_ts: 2024-06-24 00:26:24-07:00
+  last_commit_ts: 2026-05-03 21:58:39-07:00
   name: Mridul Bajpai
   organization: OTHER
 - available_to_review: false
@@ -2093,12 +2099,12 @@
   name: Neetha John
   organization: MSFT
 - available_to_review: false
-  commit_count: 13
+  commit_count: 19
   emails:
   - 119973184+vikumarks@users.noreply.github.com
   github_id: 119973184
   github_login: vikumarks
-  last_commit_ts: 2025-12-03 14:17:48-08:00
+  last_commit_ts: 2026-08-05 17:16:59-07:00
   name: Vinod Kumar
   organization: OTHER
 - available_to_review: false
@@ -2256,13 +2262,13 @@
   name: Kebo Liu
   organization: NVDA
 - available_to_review: true
-  commit_count: 261
+  commit_count: 307
   emails:
   - ying.xie@microsoft.com
   - yxieca@users.noreply.github.com
   github_id: 18753401
   github_login: yxieca
-  last_commit_ts: 2025-12-14 10:00:53-08:00
+  last_commit_ts: 2026-12-08 20:17:49+00:00
   name: Ying Xie
   organization: MSFT
 - available_to_review: false
@@ -2329,7 +2335,7 @@
   last_commit_ts: 2023-11-22 01:22:02+02:00
   name: Yakiv Huryk
   organization: NVDA
-- available_to_review: true
+- available_to_review: false
   commit_count: 2
   emails:
   - yevfast@gmail.com
@@ -2386,23 +2392,23 @@
   name: Rama Sasthri, Kristipati
   organization: OTHER
 - available_to_review: false
-  commit_count: 3
+  commit_count: 4
   emails:
   - mircea-dan.gheorghe@keysight.com
   - mirceadan@gmail.com
   github_id: 32941360
   github_login: mgheorghe
-  last_commit_ts: 2023-10-13 10:33:20-07:00
+  last_commit_ts: 2026-08-26 23:04:51+00:00
   name: MirceaDan
   organization: KEYS
-- available_to_review: true
-  commit_count: 38
+- available_to_review: false
+  commit_count: 63
   emails:
   - 672454911@qq.com
   - jika@microsoft.com
   github_id: 6898708
   github_login: Blueve
-  last_commit_ts: 2023-10-13 17:08:33+08:00
+  last_commit_ts: 2026-05-22 09:50:10+08:00
   name: Jing Kan
   organization: MSFT
 - available_to_review: false
@@ -2424,12 +2430,12 @@
   name: Arun Saravanan Balachandran
   organization: OTHER
 - available_to_review: true
-  commit_count: 25
+  commit_count: 26
   emails:
   - 107662061+guangyao6@users.noreply.github.com
   github_id: 107662061
   github_login: guangyao6
-  last_commit_ts: 2025-09-08 11:52:31+10:00
+  last_commit_ts: 2026-05-20 10:55:36+10:00
   name: guangyao6
   organization: OTHER
 - available_to_review: false
@@ -2506,12 +2512,12 @@
   name: Bala Venkatesh Javvaji
   organization: OTHER
 - available_to_review: true
-  commit_count: 22
+  commit_count: 23
   emails:
   - 46945843+vmittal-msft@users.noreply.github.com
   github_id: 46945843
   github_login: vmittal-msft
-  last_commit_ts: 2025-12-01 09:21:22-08:00
+  last_commit_ts: 2026-11-26 09:25:48+00:00
   name: Vineet  Mittal
   organization: MSFT
 - available_to_review: false
@@ -2643,22 +2649,22 @@
   name: ezio_chen
   organization: OTHER
 - available_to_review: false
-  commit_count: 6
+  commit_count: 15
   emails:
   - 54458415+yenlu-keith@users.noreply.github.com
   github_id: 54458415
   github_login: yenlu-keith
-  last_commit_ts: 2025-12-04 14:46:56-08:00
+  last_commit_ts: 2026-11-03 01:30:07+00:00
   name: Keith Lu
   organization: OTHER
-- available_to_review: true
-  commit_count: 87
+- available_to_review: false
+  commit_count: 88
   emails:
   - 38952541+stepanblyschak@users.noreply.github.com
   - stepanb@mellanox.com
   github_id: 38952541
   github_login: stepanblyschak
-  last_commit_ts: 2025-09-02 09:29:21+03:00
+  last_commit_ts: 2026-03-18 09:51:46+02:00
   name: Stepan Blyshchak
   organization: NVDA
 - available_to_review: false
@@ -2927,7 +2933,7 @@
   last_commit_ts: 2022-11-14 13:12:31+05:30
   name: Lokesh
   organization: MRVL
-- available_to_review: true
+- available_to_review: false
   commit_count: 6
   emails:
   - 62022266+vadymhlushko-mlnx@users.noreply.github.com
@@ -3221,12 +3227,12 @@
   name: MirceaDan
   organization: OTHER
 - available_to_review: true
-  commit_count: 32
+  commit_count: 33
   emails:
   - prince.sunny@microsoft.com
   github_id: 17460631
   github_login: prsunny
-  last_commit_ts: 2022-03-02 18:29:17-08:00
+  last_commit_ts: 2026-01-14 12:02:41-08:00
   name: Prince Sunny
   organization: MSFT
 - available_to_review: false
@@ -3330,12 +3336,12 @@
   name: Yuxuan Ye
   organization: OTHER
 - available_to_review: false
-  commit_count: 8
+  commit_count: 9
   emails:
   - 44376847+anish-n@users.noreply.github.com
   github_id: 44376847
   github_login: anish-n
-  last_commit_ts: 2021-12-06 16:55:44-08:00
+  last_commit_ts: 2026-04-24 18:48:23-07:00
   name: Anish Narsian
   organization: OTHER
 - available_to_review: false
@@ -3467,12 +3473,12 @@
   name: Ashok Daparthi-Dell
   organization: DELL
 - available_to_review: false
-  commit_count: 9
+  commit_count: 12
   emails:
   - 31708881+andonisanguesa@users.noreply.github.com
   github_id: 31708881
   github_login: AndoniSanguesa
-  last_commit_ts: 2025-11-25 10:45:11-08:00
+  last_commit_ts: 2026-08-05 15:21:40-07:00
   name: Andoni Sanguesa
   organization: OTHER
 - available_to_review: true
@@ -3568,7 +3574,7 @@
   last_commit_ts: 2021-05-06 07:22:10+05:30
   name: aganguly-keysight
   organization: KEYS
-- available_to_review: true
+- available_to_review: false
   commit_count: 18
   emails:
   - ichekh@nvidia.com
@@ -4243,7 +4249,7 @@
   last_commit_ts: 2017-12-04 16:35:05-08:00
   name: Rodny Molina
   organization: OTHER
-- available_to_review: true
+- available_to_review: false
   commit_count: 13
   emails:
   - marianp@mellanox.com
@@ -4298,7 +4304,7 @@
   last_commit_ts: 2016-10-03 10:13:26-07:00
   name: John Arnold
   organization: MSFT
-- available_to_review: false
+- available_to_review: true
   commit_count: 1
   emails:
   - orapaport@nvidia.com
@@ -4308,15 +4314,15 @@
   name: RapaportOded
   organization: NVDA
 - available_to_review: true
-  commit_count: 2
+  commit_count: 3
   emails:
   - eswaran@nexthop.ai
   github_id: 192280215
   github_login: eswaran-nexthop
-  last_commit_ts: 2025-08-26 20:26:27-07:00
+  last_commit_ts: 2026-05-14 21:40:46-07:00
   name: eswaran-nexthop
   organization: NXHP
-- available_to_review: false
+- available_to_review: true
   commit_count: 1
   emails:
   - 73100906+yairraviv@users.noreply.github.com
@@ -4326,84 +4332,84 @@
   name: Yair Raviv
   organization: NVDA
 - available_to_review: false
-  commit_count: 1
+  commit_count: 8
   emails:
   - v-ryeluri@microsoft.com
   github_id: 227423972
   github_login: ravaliyel
-  last_commit_ts: 2025-09-03 20:20:12-07:00
+  last_commit_ts: 2026-08-19 05:25:20+00:00
   name: ravaliyel
   organization: MSFT
 - available_to_review: false
-  commit_count: 4
+  commit_count: 59
   emails:
   - markxiao@arista.com
   github_id: 222540239
   github_login: markx-arista
-  last_commit_ts: 2025-12-10 08:55:20-08:00
+  last_commit_ts: 2026-12-04 03:16:44+00:00
   name: Mark Xiao
   organization: ANET
 - available_to_review: false
-  commit_count: 1
+  commit_count: 2
   emails:
   - 56138111+leyza@users.noreply.github.com
   github_id: 56138111
   github_login: Leyza
-  last_commit_ts: 2025-11-14 09:47:57-08:00
+  last_commit_ts: 2026-04-01 19:29:58-07:00
   name: Leyza
   organization: OTHER
 - available_to_review: false
-  commit_count: 4
+  commit_count: 20
   emails:
   - dcaugher@cisco.com
   github_id: 222488115
   github_login: dcaugher
-  last_commit_ts: 2025-12-09 18:40:35-05:00
+  last_commit_ts: 2026-11-16 15:32:21+00:00
   name: Dan Caugherty
   organization: CSCO
 - available_to_review: false
-  commit_count: 1
+  commit_count: 5
   emails:
   - manish1@arista.com
   github_id: 216661299
   github_login: manish1-arista
-  last_commit_ts: 2025-11-13 23:22:30+05:30
+  last_commit_ts: 2026-11-16 20:55:58+00:00
   name: manish1-arista
   organization: ANET
 - available_to_review: false
-  commit_count: 1
+  commit_count: 7
   emails:
   - ashu@cisco.com
   github_id: 16312495
   github_login: ashutosh-agrawal
-  last_commit_ts: 2025-11-05 02:44:47-08:00
+  last_commit_ts: 2026-12-12 16:46:20+00:00
   name: Ashutosh Agrawal
   organization: CSCO
-- available_to_review: false
-  commit_count: 6
+- available_to_review: true
+  commit_count: 16
   emails:
   - gshemesh@nvidia.com
   github_id: 193797483
   github_login: gshemesh2
-  last_commit_ts: 2025-12-18 11:02:51+02:00
+  last_commit_ts: 2026-12-10 03:18:24+00:00
   name: gshemesh2
   organization: NVDA
 - available_to_review: false
-  commit_count: 1
+  commit_count: 5
   emails:
   - prajjwal@arista.com
   github_id: 229693371
   github_login: prajjwal-arista
-  last_commit_ts: 2025-11-13 08:42:18+05:30
+  last_commit_ts: 2026-09-03 01:39:59+00:00
   name: prajjwal-arista
   organization: ANET
 - available_to_review: false
-  commit_count: 1
+  commit_count: 4
   emails:
   - dakotac@arista.com
   github_id: 206685106
   github_login: dakotac-arista
-  last_commit_ts: 2025-10-31 09:04:48-07:00
+  last_commit_ts: 2026-09-06 12:45:13+00:00
   name: dakotac-arista
   organization: ANET
 - available_to_review: false
@@ -4416,48 +4422,49 @@
   name: Abdul Wahab
   organization: OTHER
 - available_to_review: false
-  commit_count: 1
+  commit_count: 6
   emails:
   - rrewadka@cisco.com
   github_id: 225254221
   github_login: RishiRewadkarCisco
-  last_commit_ts: 2025-09-27 20:31:31-07:00
+  last_commit_ts: 2026-11-11 00:28:28+00:00
   name: RishiRewadkarCisco
   organization: CSCO
 - available_to_review: false
-  commit_count: 1
+  commit_count: 10
   emails:
+  - 227313140+domingo-nexthop@users.noreply.github.com
   - domingo@nexthop.ai
   github_id: 227313140
   github_login: domingo-nexthop
-  last_commit_ts: 2025-09-17 08:21:33-07:00
+  last_commit_ts: 2026-11-10 11:14:11+00:00
   name: domingo-nexthop
   organization: NXHP
 - available_to_review: false
-  commit_count: 2
+  commit_count: 3
   emails:
   - 146126091+kewei-arista@users.noreply.github.com
   github_id: 146126091
   github_login: kewei-arista
-  last_commit_ts: 2025-09-11 23:41:42-07:00
+  last_commit_ts: 2026-01-28 21:58:54-08:00
   name: kewei-arista
   organization: ANET
 - available_to_review: false
-  commit_count: 1
+  commit_count: 3
   emails:
   - xiaohuh@cisco.com
   github_id: 230651575
   github_login: xiaohu1234578
-  last_commit_ts: 2025-09-10 18:18:20-07:00
+  last_commit_ts: 2026-12-10 05:56:02+00:00
   name: xiaohu1234578
   organization: CSCO
 - available_to_review: false
-  commit_count: 1
+  commit_count: 9
   emails:
   - 58802632+cshivashgit@users.noreply.github.com
   github_id: 58802632
   github_login: cshivashgit
-  last_commit_ts: 2025-09-18 22:25:13+05:30
+  last_commit_ts: 2026-08-26 04:36:44+00:00
   name: Shivashankar C R
   organization: CSCO
 - available_to_review: false
@@ -4470,21 +4477,21 @@
   name: nimicho
   organization: NOK
 - available_to_review: false
-  commit_count: 1
+  commit_count: 4
   emails:
   - ajaykumar.eedara@nokia.com
   github_id: 205064828
   github_login: aeedara-nokia
-  last_commit_ts: 2025-11-19 13:08:35-05:00
+  last_commit_ts: 2026-12-02 18:51:53+00:00
   name: aeedara-nokia
   organization: NOK
 - available_to_review: false
-  commit_count: 5
+  commit_count: 9
   emails:
   - 125133451+wiperi@users.noreply.github.com
   github_id: 125133451
   github_login: wiperi
-  last_commit_ts: 2025-12-29 14:19:02+11:00
+  last_commit_ts: 2026-05-11 15:12:54+10:00
   name: Cliff Chen
   organization: MSFT
 - available_to_review: false
@@ -4497,21 +4504,21 @@
   name: prathyushabathula
   organization: OTHER
 - available_to_review: false
-  commit_count: 1
+  commit_count: 2
   emails:
   - v-shitapatil@microsoft.com
   github_id: 220888452
   github_login: shitalpatil148
-  last_commit_ts: 2025-12-19 11:15:55+05:30
+  last_commit_ts: 2026-01-05 12:47:26+05:30
   name: shitalpatil148
   organization: MSFT
 - available_to_review: false
-  commit_count: 3
+  commit_count: 6
   emails:
   - apathiya@amd.com
   github_id: 232679478
   github_login: anilal-amd
-  last_commit_ts: 2025-12-12 09:57:26-08:00
+  last_commit_ts: 2026-04-15 00:58:17-07:00
   name: Anilal Pathiyappara
   organization: OTHER
 - available_to_review: false
@@ -4542,21 +4549,21 @@
   name: Litao Yu
   organization: OTHER
 - available_to_review: false
-  commit_count: 1
+  commit_count: 14
   emails:
   - deerao@microsoft.com
   github_id: 246165299
   github_login: deerao02
-  last_commit_ts: 2025-12-17 16:43:32-08:00
+  last_commit_ts: 2026-08-27 18:12:05+00:00
   name: deerao02
   organization: MSFT
 - available_to_review: false
-  commit_count: 1
+  commit_count: 4
   emails:
   - senthil@nexthop.ai
   github_id: 193271316
   github_login: senthil-nexthop
-  last_commit_ts: 2025-12-11 22:50:05-08:00
+  last_commit_ts: 2026-08-13 17:49:19+00:00
   name: senthil-nexthop
   organization: NXHP
 - available_to_review: false
@@ -4569,11 +4576,1623 @@
   name: soumyamishra-msft
   organization: MSFT
 - available_to_review: false
-  commit_count: 1
+  commit_count: 38
   emails:
   - 77935498+priyanshtratiya@users.noreply.github.com
+  - 77935498+thisptr-sh@users.noreply.github.com
   github_id: 77935498
   github_login: PriyanshTratiya
-  last_commit_ts: 2025-12-03 09:22:58-08:00
+  last_commit_ts: 2026-12-13 11:35:29+00:00
   name: Priyansh
   organization: MSFT
+- available_to_review: true
+  commit_count: 36
+  emails:
+  - 78403981+sakshamkhurana21@users.noreply.github.com
+  github_id: 78403981
+  github_login: sakshamkhurana21
+  last_commit_ts: 2026-12-14 01:08:19+00:00
+  name: Saksham Khurana
+  organization: MSFT
+- available_to_review: true
+  commit_count: 5
+  emails:
+  - 102875484+bojun-feng@users.noreply.github.com
+  github_id: 102875484
+  github_login: Bojun-Feng
+  last_commit_ts: 2026-12-10 16:08:46+00:00
+  name: Bojun Feng
+  organization: OTHER
+- available_to_review: true
+  commit_count: 7
+  emails:
+  - chinmoy@nexthop.ai
+  github_id: 232362974
+  github_login: chinmoy-nexthop
+  last_commit_ts: 2026-12-10 18:46:29+00:00
+  name: Chinmoy Dey
+  organization: NXHP
+- available_to_review: true
+  commit_count: 10
+  emails:
+  - julia@micasnetworks.com
+  - versatilem@126.com
+  github_id: 256040530
+  github_login: JuliaLin-Micas
+  last_commit_ts: 2026-12-10 22:55:52+00:00
+  name: JuliaLin-Micas
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - rnwolfe@users.noreply.github.com
+  github_id: 7844722
+  github_login: rnwolfe
+  last_commit_ts: 2026-12-10 06:01:57+00:00
+  name: Ryan
+  organization: OTHER
+- available_to_review: true
+  commit_count: 44
+  emails:
+  - ediwibowo@microsoft.com
+  github_id: 262249257
+  github_login: ediwibowo-msft
+  last_commit_ts: 2026-12-10 04:42:43+00:00
+  name: Edi Wibowo
+  organization: MSFT
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - ssithaian@ebay.com
+  github_id: 204030820
+  github_login: ssithaia-ebay
+  last_commit_ts: 2026-12-10 06:02:00+00:00
+  name: ssithaia-ebay
+  organization: OTHER
+- available_to_review: true
+  commit_count: 12
+  emails:
+  - 58665763+fzjalfred@users.noreply.github.com
+  github_id: 58665763
+  github_login: fzjalfred
+  last_commit_ts: 2026-12-09 02:42:16+00:00
+  name: ZIJIAN FENG
+  organization: NVDA
+- available_to_review: true
+  commit_count: 48
+  emails:
+  - 79238446+mssonicbld@users.noreply.github.com
+  github_id: 79238446
+  github_login: mssonicbld
+  last_commit_ts: 2026-12-08 07:59:58+00:00
+  name: mssonicbld
+  organization: OTHER
+- available_to_review: true
+  commit_count: 17
+  emails:
+  - 29139614+renovate[bot]@users.noreply.github.com
+  github_id: 29139614
+  github_login: renovate[bot]
+  last_commit_ts: 2026-12-09 02:42:11+00:00
+  name: renovate[bot]
+  organization: OTHER
+- available_to_review: true
+  commit_count: 20
+  emails:
+  - pnakka@microsoft.com
+  github_id: 257608433
+  github_login: pnakka28
+  last_commit_ts: 2026-12-05 02:14:22+00:00
+  name: pnakka28
+  organization: MSFT
+- available_to_review: true
+  commit_count: 4
+  emails:
+  - vijay.chennepalli@viavisolutions.com
+  github_id: 36756815
+  github_login: vchennepalli
+  last_commit_ts: 2026-12-08 07:27:14+00:00
+  name: Vijay Chennepalli
+  organization: OTHER
+- available_to_review: true
+  commit_count: 21
+  emails:
+  - nikhilhegde@microsoft.com
+  github_id: 275827939
+  github_login: nhegde-microsoft
+  last_commit_ts: 2026-12-08 03:28:20+00:00
+  name: nhegde-microsoft
+  organization: MSFT
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - gengbo428@gmail.com
+  github_id: 245770644
+  github_login: gengbo428-pixel
+  last_commit_ts: 2026-12-07 20:16:21+00:00
+  name: Bo-Hisense
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - samittal@ciena.com
+  github_id: 336593211
+  github_login: samittal-ciena
+  last_commit_ts: 2026-12-08 11:24:05+00:00
+  name: Saurabh Mittal
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - aftabansari@arista.com
+  github_id: 291880157
+  github_login: aftabarista
+  last_commit_ts: 2026-12-04 03:17:03+00:00
+  name: aftabarista
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 105001468+hashcoder-deepanshi@users.noreply.github.com
+  github_id: 105001468
+  github_login: hashcoder-deepanshi
+  last_commit_ts: 2026-12-03 15:56:46+00:00
+  name: Deepanshi Chourasia
+  organization: OTHER
+- available_to_review: true
+  commit_count: 11
+  emails:
+  - narasimhang@microsoft.com
+  github_id: 280547433
+  github_login: narasim-microsoft
+  last_commit_ts: 2026-12-03 05:13:08+00:00
+  name: narasim-microsoft
+  organization: MSFT
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - klkh1993@gmail.com
+  github_id: 243481447
+  github_login: KarthikH1993
+  last_commit_ts: 2026-12-03 05:54:57+00:00
+  name: Karthik H
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 40119706+navdhajindal@users.noreply.github.com
+  github_id: 40119706
+  github_login: NavdhaJindal
+  last_commit_ts: 2026-12-01 10:38:49+00:00
+  name: Navdha Jindal
+  organization: OTHER
+- available_to_review: true
+  commit_count: 7
+  emails:
+  - conradf@arista.com
+  github_id: 240752994
+  github_login: conradf-arista
+  last_commit_ts: 2026-11-30 19:42:56+00:00
+  name: conradf-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - vinayakj@arista.com
+  github_id: 330293572
+  github_login: vinayakj-arista
+  last_commit_ts: 2026-11-26 00:19:31+00:00
+  name: vinayakj-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 27
+  emails:
+  - yijingyan@microsoft.com
+  github_id: 242078139
+  github_login: yijingyan2
+  last_commit_ts: 2026-11-26 22:21:50+00:00
+  name: yijingyan2
+  organization: MSFT
+- available_to_review: true
+  commit_count: 17
+  emails:
+  - wenjwang@nvidia.com
+  github_id: 267856009
+  github_login: wenjwang-nv
+  last_commit_ts: 2026-11-27 02:16:42+00:00
+  name: wenjwang-nv
+  organization: NVDA
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - arawat@nexthop.ai
+  github_id: 232333094
+  github_login: arawat-nexthop
+  last_commit_ts: 2026-12-07 19:48:31+00:00
+  name: arawat-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 6
+  emails:
+  - liang@nexthop.ai
+  github_id: 283806742
+  github_login: liang-nexthop
+  last_commit_ts: 2026-11-25 20:22:07+00:00
+  name: liang-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - antonio@nexthop.ai
+  github_id: 214410878
+  github_login: antonio-nexthop
+  last_commit_ts: 2026-11-30 19:39:13+00:00
+  name: antonio-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - nshntsharma86@gmail.com
+  github_id: 9980289
+  github_login: nishant111
+  last_commit_ts: 2026-11-26 12:57:04+11:00
+  name: nishant111
+  organization: OTHER
+- available_to_review: true
+  commit_count: 12
+  emails:
+  - vinay@nexthop.ai
+  github_id: 230037594
+  github_login: vinay-nexthop
+  last_commit_ts: 2026-11-29 00:14:49+00:00
+  name: vinay-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 4
+  emails:
+  - sireesha.n@arista.com
+  github_id: 318553383
+  github_login: sireesha-n-arista
+  last_commit_ts: 2026-11-23 04:02:50+00:00
+  name: sireesha-n-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - karthik@nexthop.ai
+  github_id: 295738366
+  github_login: karthik-nexthop
+  last_commit_ts: 2026-11-21 07:24:47+05:30
+  name: karthik-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 15
+  emails:
+  - 45407153+donghaolicd@users.noreply.github.com
+  github_id: 45407153
+  github_login: donghaolicd
+  last_commit_ts: 2026-11-20 18:15:15+00:00
+  name: dhl
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - balaji@nexthop.ai
+  github_id: 320418836
+  github_login: balaji-nexthop
+  last_commit_ts: 2026-11-20 00:18:22+00:00
+  name: balaji-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - srodd@nexthop.ai
+  github_id: 220666995
+  github_login: srodd-nexthop
+  last_commit_ts: 2026-11-17 20:03:55+00:00
+  name: satishkumar rodd
+  organization: NXHP
+- available_to_review: true
+  commit_count: 9
+  emails:
+  - aakashtiwari2630@gmail.com
+  - aaktiwar@cisco.com
+  github_id: 234492097
+  github_login: aakashtiwari2630-max
+  last_commit_ts: 2026-11-19 02:24:48+00:00
+  name: Aakash Tiwari
+  organization: CSCO
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - vinamra@nexthop.ai
+  github_id: 309610257
+  github_login: vinamra-nexthop
+  last_commit_ts: 2026-11-18 19:44:09+00:00
+  name: Vinamra Shrivastava
+  organization: NXHP
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - rimunagala@microsoft.com
+  github_id: 260759373
+  github_login: rimunagala
+  last_commit_ts: 2026-11-17 23:53:32+00:00
+  name: rimunagala
+  organization: MSFT
+- available_to_review: true
+  commit_count: 25
+  emails:
+  - ronan@nexthop.ai
+  github_id: 241659453
+  github_login: ronan-nexthop
+  last_commit_ts: 2026-11-17 16:30:25+00:00
+  name: Ronan Mac Fhlannchadha
+  organization: NXHP
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - sgershuni@nvidia.com
+  github_id: 307916299
+  github_login: sarah-gershuni
+  last_commit_ts: 2026-11-17 00:09:50+00:00
+  name: sarah-gershuni
+  organization: NVDA
+- available_to_review: true
+  commit_count: 8
+  emails:
+  - nori.meher@arista.com
+  github_id: 272754898
+  github_login: norimeher-arista
+  last_commit_ts: 2026-11-16 20:56:22+00:00
+  name: Meher Ashish Nori
+  organization: ANET
+- available_to_review: true
+  commit_count: 4
+  emails:
+  - 155569926+dlanov@users.noreply.github.com
+  github_id: 155569926
+  github_login: dlanov
+  last_commit_ts: 2026-11-13 23:41:37+00:00
+  name: Dennis Lanov
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - 163803758+rujiazou@users.noreply.github.com
+  github_id: 163803758
+  github_login: RujiaZou
+  last_commit_ts: 2026-11-10 03:14:27+00:00
+  name: RujiaZou
+  organization: OTHER
+- available_to_review: true
+  commit_count: 7
+  emails:
+  - 17232861+lunyue-ms@users.noreply.github.com
+  github_id: 17232861
+  github_login: lunyue-ms
+  last_commit_ts: 2026-11-12 01:14:12+00:00
+  name: Lun Yue
+  organization: MSFT
+- available_to_review: true
+  commit_count: 9
+  emails:
+  - saravanan@nexthop.ai
+  github_id: 219726192
+  github_login: saravanan-nexthop
+  last_commit_ts: 2026-11-09 21:55:33+00:00
+  name: saravanan sellappa
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - napaliwa@cisco.com
+  github_id: 224894781
+  github_login: napaliwa
+  last_commit_ts: 2026-11-16 22:11:25+00:00
+  name: napaliwa
+  organization: CSCO
+- available_to_review: true
+  commit_count: 6
+  emails:
+  - gordon@nexthop.ai
+  github_id: 193729121
+  github_login: gordon-nexthop
+  last_commit_ts: 2026-11-10 17:45:50+00:00
+  name: gordon-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 12
+  emails:
+  - 82425405+aaronber0614@users.noreply.github.com
+  github_id: 82425405
+  github_login: aaronber0614
+  last_commit_ts: 2026-11-07 07:54:29+00:00
+  name: Aaron Bernardino
+  organization: MSFT
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 44662240+zedzean@users.noreply.github.com
+  github_id: 44662240
+  github_login: zedzean
+  last_commit_ts: 2026-11-07 01:30:40+00:00
+  name: Zaahir Ahmed Syed
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - 53956339+taran9999@users.noreply.github.com
+  github_id: 53956339
+  github_login: taran9999
+  last_commit_ts: 2026-11-09 19:44:06+00:00
+  name: Taran D
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - kyledavidson@arista.com
+  github_id: 346518435
+  github_login: kyledavidson-arista
+  last_commit_ts: 2026-11-03 16:38:35+00:00
+  name: kyledavidson-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 5
+  emails:
+  - pinky@nexthop.ai
+  github_id: 213384653
+  github_login: pinky-nexthop
+  last_commit_ts: 2026-11-06 22:55:30+00:00
+  name: pinky-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - tbohne@nexthop.ai
+  github_id: 336738454
+  github_login: tbohne-nexthop
+  last_commit_ts: 2026-11-06 17:14:53+00:00
+  name: tbohne-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 44
+  emails:
+  - pdam@arista.com
+  github_id: 26724564
+  github_login: pdam-arista
+  last_commit_ts: 2026-11-05 03:44:37+00:00
+  name: Pratik Dam
+  organization: ANET
+- available_to_review: true
+  commit_count: 5
+  emails:
+  - 240801350+mmananja@users.noreply.github.com
+  - mmananja@cisco.com
+  github_id: 240801350
+  github_login: mmananja
+  last_commit_ts: 2026-10-31 01:57:59+00:00
+  name: mmananja
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - remi.siffert@arista.com
+  github_id: 317974972
+  github_login: remi-siffert-arista
+  last_commit_ts: 2026-10-28 14:52:46+00:00
+  name: Rémi Siffert
+  organization: ANET
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - roee@arista.com
+  github_id: 179036680
+  github_login: roeebar-arista
+  last_commit_ts: 2026-10-21 18:00:36+00:00
+  name: Roee Bar
+  organization: ANET
+- available_to_review: true
+  commit_count: 7
+  emails:
+  - vitor@arista.com
+  github_id: 254800806
+  github_login: vitor-arista
+  last_commit_ts: 2026-11-04 00:19:37+00:00
+  name: vitor-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - whiteberg@arista.com
+  github_id: 290146418
+  github_login: whiteberg-arista
+  last_commit_ts: 2026-10-28 07:10:48+00:00
+  name: whiteberg-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - venky@nexthop.ai
+  github_id: 203701337
+  github_login: venky-nexthop
+  last_commit_ts: 2026-11-03 01:46:03+00:00
+  name: venky-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 4
+  emails:
+  - 57505760+seveerap79@users.noreply.github.com
+  github_id: 57505760
+  github_login: seveerap79
+  last_commit_ts: 2026-10-22 23:46:17+00:00
+  name: Senthilnathan Veerappan
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - verghese.jithin@gmail.com
+  github_id: 23744624
+  github_login: jithinv86
+  last_commit_ts: 2026-10-22 21:30:03-04:00
+  name: jithinv86
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - vardhanrawat@arista.com
+  github_id: 330720060
+  github_login: vardhanrawat-arista
+  last_commit_ts: 2026-10-21 12:27:11+00:00
+  name: vardhanrawat-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 13
+  emails:
+  - shreyansh@nexthop.ai
+  github_id: 232314632
+  github_login: shreyansh-nexthop
+  last_commit_ts: 2026-10-21 15:47:53+00:00
+  name: Shreyansh Jain
+  organization: NXHP
+- available_to_review: true
+  commit_count: 9
+  emails:
+  - yongjiao.liu@viavisolutions.com
+  github_id: 28587089
+  github_login: dragonforeverliu
+  last_commit_ts: 2026-10-20 21:59:13+00:00
+  name: yongjiao.liu@viavisolutions.com
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - kjia@nexthop.ai
+  github_id: 323292017
+  github_login: kjia-nexthop
+  last_commit_ts: 2026-10-20 05:34:48+00:00
+  name: kjia-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - 113904726+baijupn@users.noreply.github.com
+  github_id: 113904726
+  github_login: baijupn
+  last_commit_ts: 2026-10-19 14:34:43-04:00
+  name: baijupn
+  organization: MSFT
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - vitalyshelofast@gmail.com
+  github_id: 22820647
+  github_login: shallowfast
+  last_commit_ts: 2026-10-16 07:05:42+00:00
+  name: shallowfast
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - nilkamal@nexthop.ai
+  github_id: 293742226
+  github_login: nilkamal-nexthop
+  last_commit_ts: 2026-10-14 02:42:38+00:00
+  name: nilkamal-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - prashanth@nexthop.ai
+  github_id: 228573632
+  github_login: prashanth-nexthop
+  last_commit_ts: 2026-10-12 21:51:39+00:00
+  name: prashanth-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - elybarnea@microsoft.com
+  github_id: 274666867
+  github_login: elybarneams
+  last_commit_ts: 2026-10-09 23:07:56+00:00
+  name: elybarneams
+  organization: MSFT
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - pkawatkar@microsoft.com
+  github_id: 320624531
+  github_login: pkawatkar14
+  last_commit_ts: 2026-10-06 14:16:53-04:00
+  name: pkawatkar14
+  organization: MSFT
+- available_to_review: true
+  commit_count: 9
+  emails:
+  - 171176331+arista-setu@users.noreply.github.com
+  github_id: 171176331
+  github_login: arista-setu
+  last_commit_ts: 2026-10-01 02:13:13+00:00
+  name: Setu Patel
+  organization: ANET
+- available_to_review: true
+  commit_count: 6
+  emails:
+  - matthoffman@microsoft.com
+  github_id: 284178992
+  github_login: mdhoff-ms
+  last_commit_ts: 2026-09-28 00:17:14+00:00
+  name: Matt Hoffman
+  organization: MSFT
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 49699333+dependabot[bot]@users.noreply.github.com
+  github_id: 49699333
+  github_login: dependabot[bot]
+  last_commit_ts: 2026-09-30 14:57:36-07:00
+  name: dependabot[bot]
+  organization: OTHER
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - aisjoshi@cisco.com
+  github_id: 318352709
+  github_login: aisjoshi-cisco
+  last_commit_ts: 2026-10-03 08:38:03+00:00
+  name: aisjoshi-cisco
+  organization: CSCO
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - bdhanapa@cisco.com
+  github_id: 229722484
+  github_login: Bharath-cisco
+  last_commit_ts: 2026-09-29 04:45:12+00:00
+  name: Bharath
+  organization: CSCO
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - sumati.vp@arista.com
+  github_id: 227117392
+  github_login: sumati3031-arista
+  last_commit_ts: 2026-10-01 00:18:51+00:00
+  name: sumati3031-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - barajan2@cisco.com
+  github_id: 301205190
+  github_login: barajan2-cisco
+  last_commit_ts: 2026-09-26 09:50:23+00:00
+  name: barajan2-cisco
+  organization: CSCO
+- available_to_review: true
+  commit_count: 6
+  emails:
+  - david.huang@eoptolink.com
+  github_id: 256781363
+  github_login: DavidHuang666
+  last_commit_ts: 2026-09-25 20:10:16+00:00
+  name: David Huang
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - thumati.gopi@arista.com
+  github_id: 262735109
+  github_login: gopi-arista
+  last_commit_ts: 2026-09-24 03:20:03+00:00
+  name: Thumati Gopi (thumati.gopi)
+  organization: ANET
+- available_to_review: true
+  commit_count: 19
+  emails:
+  - kumarsourabh@microsoft.com
+  github_id: 65007658
+  github_login: Sourabh-Kumar7
+  last_commit_ts: 2026-09-18 21:36:37+00:00
+  name: Sourabh Kumar
+  organization: MSFT
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - yifei@micasnetworks.com
+  github_id: 218178657
+  github_login: yifei-micas
+  last_commit_ts: 2026-09-20 12:36:06+00:00
+  name: yifei-micas
+  organization: OTHER
+- available_to_review: true
+  commit_count: 5
+  emails:
+  - 40771295+sonumm@users.noreply.github.com
+  github_id: 40771295
+  github_login: sonumm
+  last_commit_ts: 2026-09-22 03:32:32+00:00
+  name: Sonum Mathur
+  organization: CSCO
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - akvarr08@gmail.com
+  github_id: 308038545
+  github_login: varukann
+  last_commit_ts: 2026-09-22 16:33:00+00:00
+  name: Varun Aiyaswamy Kannan
+  organization: NOK
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - chander@nexthop.ai
+  github_id: 210301402
+  github_login: chander-nexthop
+  last_commit_ts: 2026-09-18 18:50:21+00:00
+  name: Chandrasekaran Swaminathan
+  organization: NXHP
+- available_to_review: true
+  commit_count: 4
+  emails:
+  - yaopingzhu@arista.com
+  github_id: 259460701
+  github_login: yaopingzhu-arista
+  last_commit_ts: 2026-09-17 17:21:33+00:00
+  name: yaopingzhu
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - sdeotarse@microsoft.com
+  github_id: 269521836
+  github_login: sdeotarse-msft
+  last_commit_ts: 2026-09-17 19:59:35+00:00
+  name: sdeotarse-msft
+  organization: MSFT
+- available_to_review: true
+  commit_count: 6
+  emails:
+  - atul@nexthop.ai
+  github_id: 253015058
+  github_login: atul-nexthop
+  last_commit_ts: 2026-09-17 00:07:37+00:00
+  name: Atul Anand
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - jasper@micasnetworks.com
+  github_id: 204985242
+  github_login: jasper-hou-micas
+  last_commit_ts: 2026-09-18 00:03:27+00:00
+  name: Jasper Hou
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - frank@nexthop.ai
+  github_id: 197664470
+  github_login: frank-nexthop
+  last_commit_ts: 2026-09-18 01:36:22+00:00
+  name: frank-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - abhi@nexthop.ai
+  github_id: 247239850
+  github_login: abhi-nexthop
+  last_commit_ts: 2026-09-10 13:22:48+00:00
+  name: abhi-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 6
+  emails:
+  - 267839773+xq9mend@users.noreply.github.com
+  github_id: 267839773
+  github_login: xq9mend
+  last_commit_ts: 2026-09-11 17:19:45-07:00
+  name: xq9mend
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - xuecheng.xiong@viavisolutions.com
+  - xxc00a@163.com
+  github_id: 19185474
+  github_login: xiongxuecheng
+  last_commit_ts: 2026-09-11 13:17:35+00:00
+  name: xiongxuecheng
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - roger@nexthop.ai
+  github_id: 250390527
+  github_login: roger-nexthop
+  last_commit_ts: 2026-09-05 07:08:35+00:00
+  name: roger-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - shiviprakash@microsoft.com
+  github_id: 271614823
+  github_login: shiviprakash
+  last_commit_ts: 2026-09-02 17:15:28-07:00
+  name: shiviprakash
+  organization: MSFT
+- available_to_review: true
+  commit_count: 6
+  emails:
+  - ashish.alok@arista.com
+  github_id: 179587248
+  github_login: ashishalok-arista
+  last_commit_ts: 2026-08-31 06:11:58+00:00
+  name: ashishalok-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - vaibhavcall@gmail.com
+  github_id: 270475863
+  github_login: rookie-who
+  last_commit_ts: 2026-09-04 00:16:40+00:00
+  name: rookie-who
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - michail-nektarios.karatzidis@nokia.com
+  - mike.karat@yahoo.com
+  github_id: 112430294
+  github_login: Doxakis1
+  last_commit_ts: 2026-08-27 11:38:29+00:00
+  name: Michail Karatzidis
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - 150314094+v2lsbglhbvpoyw5n@users.noreply.github.com
+  github_id: 150314094
+  github_login: V2lsbGlhbVpoYW5n
+  last_commit_ts: 2026-08-27 01:50:32+00:00
+  name: WilliamZhang
+  organization: OTHER
+- available_to_review: true
+  commit_count: 6
+  emails:
+  - lakshmi@nexthop.ai
+  github_id: 193985796
+  github_login: lakshmi-nexthop
+  last_commit_ts: 2026-08-21 20:57:03+00:00
+  name: lakshmi-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - mahekharivansh2008@gmail.com
+  github_id: 212772283
+  github_login: MahekPatel-2403
+  last_commit_ts: 2026-08-19 05:24:11+00:00
+  name: MahekPatel-2403
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - ypandit@cisco.com
+  - ypcisco@gmail.com
+  github_id: 172413723
+  github_login: ypcisco
+  last_commit_ts: 2026-08-19 05:26:07+00:00
+  name: Yash Pandit
+  organization: CSCO
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - 198982749+copilot@users.noreply.github.com
+  github_id: 198982749
+  github_login: Copilot
+  last_commit_ts: 2026-08-21 06:23:25+00:00
+  name: Copilot
+  organization: OTHER
+- available_to_review: true
+  commit_count: 11
+  emails:
+  - 125845681+sresri2@users.noreply.github.com
+  github_id: 125845681
+  github_login: sresri2
+  last_commit_ts: 2026-08-18 23:37:21+00:00
+  name: Sreesh Srinivasan
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - sutter.lum@pinewave.com
+  github_id: 291113613
+  github_login: Sutter-Pinewave
+  last_commit_ts: 2026-08-19 18:48:02+00:00
+  name: Sutter Lum
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - abhishekdosi@gmail.com
+  github_id: 271613325
+  github_login: abdosi-agentic
+  last_commit_ts: 2026-08-17 20:39:51+00:00
+  name: abdosi-agentic
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - 43161235+rameshraghupathy@users.noreply.github.com
+  github_id: 43161235
+  github_login: rameshraghupathy
+  last_commit_ts: 2026-08-12 20:34:22+00:00
+  name: rameshraghupathy
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 114764658+codor07@users.noreply.github.com
+  github_id: 114764658
+  github_login: codor07
+  last_commit_ts: 2026-08-04 12:26:01+05:30
+  name: Prashant Srivastava
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - fraserg@arista.com
+  github_id: 235531379
+  github_login: fraserg-arista
+  last_commit_ts: 2026-07-30 11:55:00-04:00
+  name: Fraser Gordon
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - madhukiranadkar@gmail.com
+  github_id: 22841660
+  github_login: MadhukiranAS
+  last_commit_ts: 2026-08-11 02:47:17+05:30
+  name: MadhukiranAS
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - 274629584+gauravnagesh-msft@users.noreply.github.com
+  github_id: 274629584
+  github_login: gauravnagesh-msft
+  last_commit_ts: 2026-07-22 20:30:39-05:00
+  name: Gaurav Nagesh
+  organization: MSFT
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - saty@nexthop.ai
+  github_id: 232300394
+  github_login: saty-nexthop
+  last_commit_ts: 2026-07-21 20:20:28+05:30
+  name: Satyaanshu
+  organization: NXHP
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - purush@nexthop.ai
+  github_id: 243658746
+  github_login: purush-nexthop
+  last_commit_ts: 2026-07-30 08:55:48-07:00
+  name: purush-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - erickm@nexthop.ai
+  github_id: 300606116
+  github_login: erickm-nexthop
+  last_commit_ts: 2026-07-20 22:09:52-07:00
+  name: Erick Muljadi
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - tilakrathore.16@gmail.com
+  github_id: 298141037
+  github_login: tilakrathore16
+  last_commit_ts: 2026-07-02 18:19:47-07:00
+  name: Tilak Raj Singh Rathore
+  organization: CSCO
+- available_to_review: true
+  commit_count: 11
+  emails:
+  - securely1g@gmail.com
+  github_id: 261336123
+  github_login: securely1g
+  last_commit_ts: 2026-07-08 08:57:45-07:00
+  name: securely1g
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - simon.chen@terahop.com
+  github_id: 247861122
+  github_login: simonchen1109
+  last_commit_ts: 2026-07-20 10:55:12-07:00
+  name: Simon Chen
+  organization: OTHER
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - 85916201+cpackham-atlnz@users.noreply.github.com
+  github_id: 85916201
+  github_login: cpackham-atlnz
+  last_commit_ts: 2026-07-09 03:16:34+12:00
+  name: cpackham-atlnz
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - eder@arista.com
+  github_id: 261086353
+  github_login: eder-arista
+  last_commit_ts: 2026-08-03 10:02:45-07:00
+  name: eder-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - spandan@nexthop.ai
+  github_id: 213339535
+  github_login: spandan-nexthop
+  last_commit_ts: 2026-06-23 08:04:45-07:00
+  name: Spandan Chowdhury
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - bchovva@marvell.com
+  github_id: 178390078
+  github_login: bchovva
+  last_commit_ts: 2026-07-08 21:42:52+05:30
+  name: Bhavana Chovva
+  organization: MRVL
+- available_to_review: true
+  commit_count: 5
+  emails:
+  - sbiyer@google.com
+  github_id: 206508643
+  github_login: sreeiyer-1
+  last_commit_ts: 2026-06-24 20:33:01+05:30
+  name: Sree Iyer
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 170601209+rejithomas-arista@users.noreply.github.com
+  github_id: 170601209
+  github_login: rejithomas-arista
+  last_commit_ts: 2026-06-13 02:49:51+05:30
+  name: rejithomas-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - kazinator@arista.com
+  github_id: 195034043
+  github_login: kazinator-arista
+  last_commit_ts: 2026-06-23 20:32:05-07:00
+  name: kazinator-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 8
+  emails:
+  - n3t0ban1@gmail.com
+  github_id: 272978975
+  github_login: netobani
+  last_commit_ts: 2026-06-12 16:05:10-07:00
+  name: 'NetoBani '
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - rjojupom@cisco.com
+  github_id: 236882761
+  github_login: rjojupom-cisco
+  last_commit_ts: 2026-06-16 14:14:09-07:00
+  name: rjojupom-cisco
+  organization: CSCO
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - caleb@nexthop.ai
+  github_id: 248772333
+  github_login: caleb-nexthop
+  last_commit_ts: 2026-06-12 10:29:32-07:00
+  name: Caleb
+  organization: NXHP
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - sudheer@nexthop.ai
+  github_id: 211786421
+  github_login: sudheer-nexthop
+  last_commit_ts: 2026-06-08 21:20:42+05:30
+  name: sudheer-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - indrashis@nexthop.ai
+  github_id: 260349596
+  github_login: indrashis-nexthop
+  last_commit_ts: 2026-06-13 02:01:23+05:30
+  name: Indrashis Das
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - ymohanku@cisco.com
+  github_id: 229077340
+  github_login: Yogapriya-cisco
+  last_commit_ts: 2026-06-10 21:06:51+05:30
+  name: Yogapriya-cisco
+  organization: CSCO
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - chartsai@nvidia.com
+  github_id: 266146368
+  github_login: chartsai-nvidia
+  last_commit_ts: 2026-06-07 22:55:42-07:00
+  name: chartsai-nvidia
+  organization: NVDA
+- available_to_review: true
+  commit_count: 6
+  emails:
+  - nanali19871126@gmail.com
+  github_id: 223791183
+  github_login: nali1126
+  last_commit_ts: 2026-06-01 10:32:18+08:00
+  name: Na Li
+  organization: OTHER
+- available_to_review: true
+  commit_count: 5
+  emails:
+  - 15215725268@163.com
+  github_id: 261100762
+  github_login: lightsyou
+  last_commit_ts: 2026-06-05 16:00:09+08:00
+  name: lightsyou
+  organization: OTHER
+- available_to_review: true
+  commit_count: 6
+  emails:
+  - sireesha-ext@arista.com
+  github_id: 246220173
+  github_login: sireesha-arista
+  last_commit_ts: 2026-06-04 21:32:50+05:30
+  name: Sireesha Lingareddy
+  organization: ANET
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - abhishek@nexthop.ai
+  github_id: 224710862
+  github_login: abhishek-nexthop
+  last_commit_ts: 2026-05-15 04:55:54+05:30
+  name: abhishek-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 5
+  emails:
+  - guoyuan@microsoft.com
+  github_id: 223618689
+  github_login: Guoyuan001
+  last_commit_ts: 2026-05-18 09:58:56+08:00
+  name: Guoqiang Yuan
+  organization: MSFT
+- available_to_review: true
+  commit_count: 4
+  emails:
+  - 51734789+shixizhang@users.noreply.github.com
+  github_id: 51734789
+  github_login: shixizhang
+  last_commit_ts: 2026-05-27 14:46:15+08:00
+  name: Shixi Zhang
+  organization: MSFT
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - k.kosciuszkiewicz@arista.com
+  github_id: 183535090
+  github_login: kkosciuszkiewicz-arista
+  last_commit_ts: 2026-05-15 10:10:40+02:00
+  name: Krzysztof Kościuszkiewicz
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - donggyu@nexthop.ai
+  github_id: 268731209
+  github_login: donggyu-nexthop
+  last_commit_ts: 2026-05-13 10:55:54-07:00
+  name: donggyu-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - nsoma@cisco.com
+  github_id: 275910486
+  github_login: nsoma26
+  last_commit_ts: 2026-05-08 18:42:16-07:00
+  name: nsoma-cisco
+  organization: CSCO
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - rajshekhar@nexthop.ai
+  github_id: 216824484
+  github_login: rajshekhar-nexthop
+  last_commit_ts: 2026-05-06 20:50:21+05:30
+  name: rajshekhar-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - madbabu@cisco.com
+  github_id: 207791026
+  github_login: madbabu-cisco
+  last_commit_ts: 2026-04-30 13:18:05-07:00
+  name: madbabu-cisco
+  organization: CSCO
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 131848987+msriram-arista@users.noreply.github.com
+  github_id: 131848987
+  github_login: msriram-arista
+  last_commit_ts: 2026-04-19 05:30:07+05:30
+  name: msriram-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - mohan.kumar@arista.com
+  github_id: 262054854
+  github_login: mohankumar-arista
+  last_commit_ts: 2026-04-23 08:29:41+05:30
+  name: Mohan Kiran Kumar Kotyada
+  organization: ANET
+- available_to_review: true
+  commit_count: 4
+  emails:
+  - fkong@cisco.com
+  github_id: 207787355
+  github_login: fkong-cisco
+  last_commit_ts: 2026-04-22 18:24:42-07:00
+  name: fkong-cisco
+  organization: CSCO
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - gbhatt0729@gmail.com
+  github_id: 10084004
+  github_login: gbhatt07
+  last_commit_ts: 2026-04-16 19:25:15-07:00
+  name: Gaurav Bhatt
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - mfan@upscaleai.com
+  github_id: 223763559
+  github_login: mfan-upscale
+  last_commit_ts: 2026-04-17 16:15:11-07:00
+  name: Minbo Fan
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - ganze_12345@qq.com
+  github_id: 267788664
+  github_login: 50n1c-rnsft
+  last_commit_ts: 2026-04-15 10:10:48+10:00
+  name: 50n1c-rnsft
+  organization: OTHER
+- available_to_review: false
+  commit_count: 8
+  emails:
+  - wxinwang@outlook.com
+  github_id: 267799110
+  github_login: wangxinbot
+  last_commit_ts: 2026-04-13 16:10:24+08:00
+  name: Xin Wang - Bot
+  organization: MSFT
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - 180321815+shankam2@users.noreply.github.com
+  github_id: 180321815
+  github_login: Shankam2
+  last_commit_ts: 2026-04-08 19:46:10-07:00
+  name: Shravan Kumar Ankam
+  organization: MSFT
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - sumalatha.g@xoriant.com
+  github_id: 252548593
+  github_login: Sumalatha-G-ML
+  last_commit_ts: 2026-04-09 08:12:08+05:30
+  name: Sumalatha-G-ML
+  organization: OTHER
+- available_to_review: true
+  commit_count: 34
+  emails:
+  - 245760149+rustiqly@users.noreply.github.com
+  github_id: 245760149
+  github_login: rustiqly
+  last_commit_ts: 2026-04-04 09:09:18-07:00
+  name: Rustiqly (agent of lihuay)
+  organization: OTHER
+- available_to_review: true
+  commit_count: 7
+  emails:
+  - sarabjeets@marvell.com
+  github_id: 191561291
+  github_login: sarabjeetsingh1509
+  last_commit_ts: 2026-03-27 04:32:15+05:30
+  name: Sarabjeet Singh [Marvell]
+  organization: MRVL
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - kmalarcz@cisco.com
+  github_id: 262568228
+  github_login: kmalarcz
+  last_commit_ts: 2026-04-01 02:52:36+02:00
+  name: kmalarcz
+  organization: CSCO
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 146889852+jmlu-arista@users.noreply.github.com
+  github_id: 146889852
+  github_login: jmlu-arista
+  last_commit_ts: 2026-03-27 02:45:13-07:00
+  name: jmlu-arista
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - mmahmoud2201@gmail.com
+  - mmahmoud@cisco.com
+  github_id: 12748167
+  github_login: msherif1234
+  last_commit_ts: 2026-03-30 00:29:11-04:00
+  name: Mohamed S. Mahmoud
+  organization: CSCO
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - ryannikaan@gmail.com
+  - v-ryannikan@microsoft.com
+  github_id: 258337318
+  github_login: rnikan
+  last_commit_ts: 2026-03-25 11:08:54-07:00
+  name: rnikan
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - bhatnagar_shailendra@yahoo.com
+  github_id: 72265867
+  github_login: bhatnagar123
+  last_commit_ts: 2026-03-24 20:41:21-04:00
+  name: Shailendra Bhatnagar
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 250206677+devesh-nexthop@users.noreply.github.com
+  github_id: 250206677
+  github_login: devesh-nexthop
+  last_commit_ts: 2026-03-20 22:39:53-07:00
+  name: devesh-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - anirudh.ayya@nokia.com
+  github_id: 255374093
+  github_login: Anirudh-nokia
+  last_commit_ts: 2026-03-22 01:24:00-04:00
+  name: Anirudh-nokia
+  organization: NOK
+- available_to_review: true
+  commit_count: 3
+  emails:
+  - apannerselva@marvell.com
+  github_id: 189628756
+  github_login: apannerselva
+  last_commit_ts: 2026-03-21 00:45:59+05:30
+  name: Ashok Kumar Pannerselvam [Marvell]
+  organization: MRVL
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - roy@nexthop.ai
+  github_id: 191910625
+  github_login: roy-nexthop
+  last_commit_ts: 2026-03-19 23:38:55-04:00
+  name: roy-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - vrajeshe@cisco.com
+  github_id: 124991630
+  github_login: vrajeshe
+  last_commit_ts: 2026-03-23 23:03:39+05:30
+  name: Venkata Gouri Rajesh Etla
+  organization: CSCO
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - darius@nexthop.ai
+  github_id: 251085018
+  github_login: darius-nexthop
+  last_commit_ts: 2026-03-19 20:42:56-07:00
+  name: darius-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - chris@micasnetworks.com
+  github_id: 265791127
+  github_login: chrisma113
+  last_commit_ts: 2026-03-13 08:28:04+08:00
+  name: chrisma113
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - nate@nexthop.ai
+  github_id: 195954820
+  github_login: nate-nexthop
+  last_commit_ts: 2026-03-02 19:22:39+00:00
+  name: nate-nexthop
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 40252687+justin-oliver@users.noreply.github.com
+  github_id: 40252687
+  github_login: justin-oliver
+  last_commit_ts: 2026-02-27 05:03:35-08:00
+  name: Justin Oliver
+  organization: ANET
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - adarshbheemr@marvell.com
+  github_id: 194200975
+  github_login: patiladarsh99
+  last_commit_ts: 2026-02-27 06:20:11+05:30
+  name: Adarsh Patil
+  organization: MRVL
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - joshle2@cisco.com
+  github_id: 206595723
+  github_login: joshle2
+  last_commit_ts: 2026-02-27 22:47:28-08:00
+  name: Josh Lee
+  organization: CSCO
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - donlope@cisco.com
+  github_id: 254973075
+  github_login: donlope-cisco
+  last_commit_ts: 2026-03-04 07:27:13-08:00
+  name: donlope-cisco
+  organization: CSCO
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 36687725+peteranish@users.noreply.github.com
+  github_id: 36687725
+  github_login: peteranish
+  last_commit_ts: 2026-02-24 06:49:53+05:30
+  name: Anish Peter
+  organization: MRVL
+- available_to_review: true
+  commit_count: 6
+  emails:
+  - sonicly1g@gmail.com
+  github_id: 260982968
+  github_login: sonicly1g
+  last_commit_ts: 2026-02-19 18:17:50-08:00
+  name: SONiC Community Agent
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - dbhutyal@marvell.com
+  github_id: 194756708
+  github_login: Deepika133-web
+  last_commit_ts: 2026-02-24 06:35:53+05:30
+  name: Deepika Bhutyal
+  organization: MRVL
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - yifan@nexthop.ai
+  github_id: 230001616
+  github_login: yifan-nexthop
+  last_commit_ts: 2026-02-04 15:08:17-05:00
+  name: YiFan Wang
+  organization: NXHP
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - 157390204+akshath-17@users.noreply.github.com
+  github_id: 157390204
+  github_login: Akshath-17
+  last_commit_ts: 2026-02-02 19:10:35+05:30
+  name: Akshath TR
+  organization: OTHER
+- available_to_review: true
+  commit_count: 2
+  emails:
+  - abdusyedwork04@gmail.com
+  - t-asyed@microsoft.com
+  github_id: 252114009
+  github_login: abdusyedwork
+  last_commit_ts: 2026-01-07 15:51:51+11:00
+  name: abdusyedwork
+  organization: MSFT
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - carlflottmann@gmail.com
+  github_id: 99853305
+  github_login: art1f1c3R
+  last_commit_ts: 2026-01-20 16:28:27+10:00
+  name: Carl Flottmann
+  organization: OTHER
+- available_to_review: true
+  commit_count: 1
+  emails:
+  - aravindraj@arista.com
+  github_id: 230138335
+  github_login: aravindraj-arista
+  last_commit_ts: 2026-01-12 13:17:20+05:30
+  name: aravindraj-arista
+  organization: ANET
