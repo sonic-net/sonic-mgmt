@@ -1,2 +1,3 @@
 PyYAML>=6.0
 requests>=2.31.0
+PyJWT[crypto]>=2.10.1
