@@ -23,9 +23,10 @@ from tests.common import constants
 
 import ptf.testutils as testutils
 
-from ipaddress import ip_network, IPv6Network, IPv4Network
+from ipaddress import ip_interface, ip_network, IPv6Network, IPv4Network
 
 from tests.common.fixtures.ptfhost_utils import remove_ip_addresses     # noqa: F401
+from tests.common.fixtures.ptfhost_utils import run_icmp_responder     # noqa: F401
 from tests.common.gu_utils import expect_op_success, expect_op_failure
 from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
 from tests.common.gu_utils import apply_formed_json_patch
@@ -35,8 +36,10 @@ from tests.generic_config_updater.gu_utils import format_and_apply_template, loa
 from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_rand_selected_tor  # noqa: F401
 from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports  # noqa: F401
 from tests.common.dualtor.dual_tor_utils import setup_standby_ports_on_rand_unselected_tor  # noqa: F401
+from tests.common.dualtor.dual_tor_utils import show_muxcable_status
+from tests.common.dualtor.dual_tor_common import mux_config  # noqa: F401
 from tests.common.utilities import get_all_upstream_neigh_type, get_all_downstream_neigh_type, \
-    increment_ipv4_addr, increment_ipv6_addr, is_ipv6_only_topology
+    increment_ipv4_addr, increment_ipv6_addr, is_ipv6_only_topology, wait_until
 from tests.common.dualtor.dual_tor_utils import rand_selected_interface  # noqa: F401
 from tests.common.dualtor.dual_tor_mock import set_mux_state  # noqa: F401
 
@@ -59,6 +62,7 @@ CREATE_THREE_DROP_RULES_TEMPLATE = "create_three_drop_rules.j2"
 CREATE_ARP_FORWARD_RULE_FILE = "create_arp_forward_rule.json"
 CREATE_NDP_FORWARD_RULE_FILE = "create_ndp_forward_rule.json"
 CREATE_DHCP_FORWARD_RULE_FILE = "create_dhcp_forward_rule_both.json"
+CREATE_ICMP_IPV4V6_DST_IP_FORWARD_RULES_TEMPLATE = "create_icmp_ipv4v6_dst_ip_forward_rules.j2"
 REPLACE_RULES_TEMPLATE = "replace_rules.j2"
 REPLACE_NONEXISTENT_RULE_FILE = "replace_nonexistent_rule.json"
 REMOVE_RULE_TEMPLATE = "remove_rule.j2"
@@ -1156,6 +1160,70 @@ def dynamic_acl_apply_forward_scale_rules(duthost, setup):
         expect_acl_rule_match(duthost, rule_name, expected_content, setup, timeout=60)
 
 
+def dynamic_acl_create_icmp_dst_ip_forward_rules(duthost, setup):
+    """Allow IPv4 and IPv6 heartbeat traffic above the scale rules."""
+    if not setup["is_dualtor"]:
+        return
+
+    # Render and verify each ToR separately; the shared helpers otherwise also target its peer.
+    dut_setup = dict(setup, is_dualtor=False)
+    for dut in [duthost, setup["rand_unselected_dut"]]:
+        config_facts = dut.get_running_config_facts()
+        loopback_config = config_facts.get("LOOPBACK_INTERFACE", {}).get("Loopback2", {})
+        extra_vars = {}
+        for subnet in loopback_config:
+            if "/" not in subnet:
+                continue
+            address = ip_interface(subnet).ip
+            extra_vars["ipv{}_subnet".format(address.version)] = "{}/{}".format(address, address.max_prefixlen)
+
+        pytest_assert("ipv4_subnet" in extra_vars and "ipv6_subnet" in extra_vars,
+                      "{} requires IPv4 and IPv6 Loopback2 heartbeat addresses".format(dut.hostname))
+        outputs = format_and_apply_template(
+            dut, CREATE_ICMP_IPV4V6_DST_IP_FORWARD_RULES_TEMPLATE, extra_vars, dut_setup)
+        for output in outputs:
+            expect_op_success(dut, output)
+
+        expected_rules = {
+            "ICMP_IPV4_DST_IP": [
+                "DYNAMIC_ACL_TABLE", "ICMP_IPV4_DST_IP", "900", "FORWARD",
+                "IP_PROTOCOL: 1", "DST_IP: " + extra_vars["ipv4_subnet"], "Active"
+            ],
+            "ICMP_IPV6_DST_IP": [
+                "DYNAMIC_ACL_TABLE", "ICMP_IPV6_DST_IP", "899", "FORWARD",
+                "IP_PROTOCOL: 58", "DST_IPV6: " + extra_vars["ipv6_subnet"], "Active"
+            ]
+        }
+        for rule_name, expected_content in expected_rules.items():
+            expect_acl_rule_match(dut, rule_name, expected_content, dut_setup, timeout=60)
+
+
+def dynamic_acl_verify_mux_health(duthost, setup, mux_config):  # noqa: F811
+    """Check all configured MUX ports on both ToRs within one polling window."""
+    if not setup["is_dualtor"]:
+        return
+
+    pytest_assert(mux_config, "No configured MUX ports found on dual-ToR testbed")
+    failed_ports = {}
+
+    def mux_ports_healthy():
+        failed_ports.clear()
+        for dut in [duthost, setup["rand_unselected_dut"]]:
+            mux_status = show_muxcable_status(dut)
+            failed_ports[dut.hostname] = {
+                port: mux_status.get(port)
+                for port in mux_config
+                if mux_status.get(port, {}).get("health") != "healthy"
+            }
+        if any(failed_ports.values()):
+            logger.warning("MUX ports unhealthy or missing: %s", failed_ports)
+            return False
+        return True
+
+    pytest_assert(wait_until(10, 1, 0, mux_ports_healthy),
+                  "MUX ports unhealthy or missing after ACL scale test: {}".format(failed_ports))
+
+
 def dynamic_acl_apply_drop_scale_rules(duthost, setup):
     """Apply a large amount of drop rules to the duthost"""
 
@@ -1489,13 +1557,15 @@ def test_gcu_acl_forward_rule_removal(rand_selected_dut,
 
 
 def test_gcu_acl_scale_rules(rand_selected_dut, rand_unselected_dut, ptfadapter, setup, dynamic_acl_create_table,
-                             toggle_all_simulator_ports_to_rand_selected_tor, tbinfo):  # noqa:F811
+                             toggle_all_simulator_ports_to_rand_selected_tor, tbinfo, mux_config):  # noqa:F811
     """Perform a scale test, creating 150 forward rules with top priority,
     and then creating a drop rule for every single VLAN port on our device.
     Select any one of our blocked ports, as well as the ips for two of our forward rules,
-    and confirm that packet forwarding and dropping works as expected even with this large amount of rules"""
+    and confirm that packet forwarding and dropping works as expected even with this large amount of rules.
+    Allow heartbeat traffic with higher-priority rules and verify MUX health on dual-ToR testbeds."""
 
     dynamic_acl_apply_forward_scale_rules(rand_selected_dut, setup)
+    dynamic_acl_create_icmp_dst_ip_forward_rules(rand_selected_dut, setup)
     dynamic_acl_apply_drop_scale_rules(rand_selected_dut, setup)
 
     # select one of our src ports blocked by these scale rules
@@ -1515,6 +1585,8 @@ def test_gcu_acl_scale_rules(rand_selected_dut, rand_unselected_dut, ptfadapter,
                                generate_packets(setup, tbinfo, DST_IP_BLOCKED, DST_IPV6_BLOCKED),
                                packets_dropped=True,
                                src_port=blocked_scale_port)
+
+    dynamic_acl_verify_mux_health(rand_selected_dut, setup, mux_config)
 
 
 @pytest.mark.topology("dualtor")
