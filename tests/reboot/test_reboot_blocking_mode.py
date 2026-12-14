@@ -3,6 +3,7 @@ import re
 from tests.common.config_reload import _wait_for_smartswitch_dpu_states
 from tests.common.reboot import reboot
 from tests.common.platform.processes_utils import wait_critical_processes
+from tests.common.utilities import wait_until
 from tests.common.helpers.assertions import pytest_assert
 
 pytestmark = [
@@ -68,9 +69,26 @@ def restore_systemctl_reboot_and_reboot(duthost, localhost):
             execute_command(duthost, "sudo rm -f /tmp/bridge_midplane_dhcp_state.bak")
             if dhcp_state == "enabled":
                 duthost.restart_service("dhcp_server")
-        duthost.start_service("pmon")
+        for svc in ("swss", "pmon"):
+            duthost.start_service(svc)
         wait_critical_processes(duthost)
         _wait_for_smartswitch_dpu_states(duthost)
+        dpu_keys = get_command_result(duthost, 'redis-cli -n 4 keys "CHASSIS_MODULE|DPU*"').splitlines()
+        enabled_dpus = [
+            k.split("|", 1)[1].strip() for k in dpu_keys if "|" in k
+            and get_command_result(duthost, f'sonic-db-cli CONFIG_DB hget "{k.strip()}" admin_status').strip().lower() != "down"
+        ]
+        if enabled_dpus:
+            pytest_assert(
+                wait_until(
+                    180, 10, 0,
+                    lambda: all(
+                        "online" in get_command_result(duthost, f"show chassis module status | grep -w {dpu}").lower()
+                        for dpu in enabled_dpus
+                    ),
+                ),
+                f"Enabled DPUs did not reach explicit Online status before recovery reboot: {enabled_dpus}",
+            )
     reboot(duthost, localhost, safe_reboot=True)
 
 
