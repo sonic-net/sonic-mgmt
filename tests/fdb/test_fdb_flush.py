@@ -260,10 +260,17 @@ class TestFdbFlush:
             up_interfaces = []
             ifs_status = duthost.get_interfaces_status(asic.namespace)
             logging.info("ifs_status {} ".format(ifs_status))
+            vlan_members = None
+            if duthost.is_multi_asic:
+                # The static FDB entries use this ASIC's first VLAN, so the target ports must be its members
+                cfg_facts = asic.config_facts(source="running")['ansible_facts']
+                vlan_name = list(cfg_facts['VLAN'].keys())[0]
+                vlan_members = set(cfg_facts.get('VLAN_MEMBER', {}).get(vlan_name, {}).keys())
 
             for _, interface_info in ifs_status.items():
                 if (r'N\/A' != interface_info['alias']) and (r'N\/A' != interface_info['type']) \
-                        and ('up' == interface_info['oper']):
+                        and ('up' == interface_info['oper']) \
+                        and (vlan_members is None or interface_info['interface'] in vlan_members):
                     up_interfaces.append(interface_info['interface'])
 
             if len(up_interfaces) >= 3:

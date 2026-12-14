@@ -137,15 +137,21 @@ class TestFdbMacLearning:
                 ASIC that owns the selected DUT ports
         """
         duthost = duthosts[rand_one_dut_hostname]
+        ptf_ports_available_in_topo = ptfhost.host.options['variable_manager'].extra_vars.get("ifaces_map")
         # Get 4 UP ports which will be used for the test. On multi-ASIC DUTs the FDB is per ASIC,
-        # so all of them are taken from one ASIC.
+        # so all of them are taken from one ASIC. Only ports connected to the PTF can be used.
         for asic in get_frontend_asics(duthost):
+            conf_facts = asic.config_facts(host=duthost.hostname, source="persistent")['ansible_facts']
+            port_index_map = get_port_ptf_index_map(duthost, conf_facts, tbinfo)
+            ptf_connected_ports = {name for name, idx in port_index_map.items()
+                                   if idx in ptf_ports_available_in_topo}
             up_interfaces = []
             ifs_status = duthost.get_interfaces_status(asic.namespace)
             logging.info("ifs_status {} ".format(ifs_status))
             for _, interface_info in ifs_status.items():
                 if (r'N\/A' != interface_info['alias']) and (r'N\/A' != interface_info['type']) \
-                        and ('up' == interface_info['oper']) and (interface_info['vlan'] == 'trunk'):
+                        and ('up' == interface_info['oper']) and (interface_info['vlan'] == 'trunk') \
+                        and interface_info['interface'] in ptf_connected_ports:
                     up_interfaces.append(interface_info['interface'])
             if len(up_interfaces) >= 4:
                 break
@@ -162,10 +168,7 @@ class TestFdbMacLearning:
         logging.info("DUT interfaces selected for running the test are {} ".format(target_ports))
 
         # Get a mapping between selected DUT ports and PTF ports
-        conf_facts = asic.config_facts(host=duthost.hostname, source="persistent")['ansible_facts']
-        port_index_map = get_port_ptf_index_map(duthost, conf_facts, tbinfo)
         port_index_to_name = {v: k for k, v in list(port_index_map.items())}
-        ptf_ports_available_in_topo = ptfhost.host.options['variable_manager'].extra_vars.get("ifaces_map")
         target_ports_to_ptf_mapping = [[] for _ in range(len(target_ports))]
         for i in range(len(target_ports)):
             target_ports_to_ptf_mapping[i].append(target_ports[i])
