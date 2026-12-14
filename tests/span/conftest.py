@@ -161,7 +161,7 @@ def session_info(request, ports_for_test):
 
 
 @pytest.fixture
-def setup_session(duthosts, rand_one_dut_hostname, session_info):
+def setup_session(duthosts, rand_one_dut_hostname, session_info, erspan_capabilities):
     '''
     Used to add/remove mirroring session on DUT
 
@@ -169,10 +169,17 @@ def setup_session(duthosts, rand_one_dut_hostname, session_info):
         duthosts: All DUTs belonging to the testbed.
         rand_one_dut_hostname: hostname of a random chosen dut to run test.
         session_info: pytest fixture containing mirroring session info
+        erspan_capabilities: switch capability facts from STATE_DB
 
     Return:
         dict: ptf port indices for session source ports and monitor port
     '''
+    direction = session_info["session_direction"]
+    if direction in ("rx", "both") and erspan_capabilities.get("PORT_INGRESS_MIRROR_CAPABLE", "").lower() == "false":
+        pytest.skip("Ingress port mirroring is not supported (PORT_INGRESS_MIRROR_CAPABLE == false)")
+    if direction in ("tx", "both") and erspan_capabilities.get("PORT_EGRESS_MIRROR_CAPABLE", "").lower() == "false":
+        pytest.skip("Egress port mirroring is not supported (PORT_EGRESS_MIRROR_CAPABLE == false)")
+
     duthost = duthosts[rand_one_dut_hostname]
     # Add mirroring session
     duthost.command('config mirror_session span add {} {} {} {}'.format(
