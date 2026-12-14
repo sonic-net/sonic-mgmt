@@ -261,18 +261,28 @@ def test_bgp_max_prefix_behavior(duthosts, rand_one_dut_hostname, af):
     try:
         # Test 1: Strict max-prefix behavior
         max_prefix_limit = max(1, route_count - 100)
-        pytest_assert(
-            configure_max_prefix(duthost, target_neighbor, max_prefix_limit, use_frr=use_frr),
-            f"Failed to configure max-prefix limit for {target_neighbor}"
+        strict_loganalyzer = LogAnalyzer(
+            ansible_host=duthost,
+            marker_prefix="bgp_max_prefix_strict",
+            additional_files={"/var/log/frr/bgpd.log": ""}
         )
+        strict_loganalyzer.load_common_config()
+        strict_loganalyzer.expect_regex = [".*%MAXPFXEXCEED.*"]
+        strict_loganalyzer.match_regex = []
 
-        restart_bgp_session(duthost, neighbor=target_neighbor)
+        with strict_loganalyzer:
+            pytest_assert(
+                configure_max_prefix(duthost, target_neighbor, max_prefix_limit, use_frr=use_frr),
+                f"Failed to configure max-prefix limit for {target_neighbor}"
+            )
 
-        # Wait for session to go down
-        pytest_assert(
-            wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor, "idle"),
-            f"BGP session for {target_neighbor} should be down due to max-prefix violation"
-        )
+            restart_bgp_session(duthost, neighbor=target_neighbor)
+
+            # Wait past administrative clear for bgpd to trip MAXPFXEXCEED and hold peer Idle
+            pytest_assert(
+                wait_until(60, 2, 5, check_bgp_session_state, duthost, target_neighbor, "idle"),
+                f"BGP session for {target_neighbor} should be down due to max-prefix violation"
+            )
 
         # Remove max-prefix config
         pytest_assert(
