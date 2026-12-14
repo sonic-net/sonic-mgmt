@@ -1,3 +1,18 @@
+# Keep the host receive backlog above the kernel default without lowering tuned values.
+- name: Read host network input backlog
+  slurp:
+    src: /proc/sys/net/core/netdev_max_backlog
+  register: netdev_max_backlog_current
+
+- name: Persist a host network input backlog of at least 2000
+  sysctl:
+    name: net.core.netdev_max_backlog
+    value: "{{ [2000, (netdev_max_backlog_current.content | b64decode | trim | int)] | max | string }}"
+    state: present
+    sysctl_set: true
+    reload: true
+    sysctl_file: /etc/sysctl.d/99-ptf-backlog.conf
+  become: yes
 
 # The PTF image built from different branches may be incompatible. The ptf_imagetag variable added here is to
 # support using different PTF images for different branches. When the ptf_imagetag variable is not specified,
@@ -257,6 +272,13 @@
   - include_tasks: add_csonic_list.yml
     when: vm_type is defined and (vm_type == "csonic") and 'bmc' not in topo
 
+  # starting the simulator below is a no-op while a previous one still runs, so it would keep serving the old topology
+  - name: Stop nic simulator
+    include_tasks: control_nic_simulator.yml
+    vars:
+      nic_simulator_action: stop
+    when: topology.host_interfaces_active_active is defined and topology.host_interfaces_active_active|length > 0
+
   - name: Bind topology {{ topo }} to VMs. base vm = {{ VM_base }}
     vm_topology:
       cmd: "bind"
@@ -436,6 +458,14 @@
       ptf_portchannel_action: start
     when: "'bmc' not in topo"
 
+  - name: Patch exabgp in PTF container
+    include_tasks: patch_exabgp.yml
+    when:
+      - topo != 'fullmesh'
+      - not 'ptf' in topo
+      - not 'cable' in topo
+      - not 'bmc' in topo
+
   - name: Announce routes
     include_tasks: announce_routes.yml
     when:
@@ -458,7 +488,6 @@
 
   - name: Start tacacs+ daily daemon
     include_tasks: start_tacacs_daily_daemon.yml
-    when: not (ptf_use_docker_network | default(false))
 
   when: container_type == "PTF"
 
