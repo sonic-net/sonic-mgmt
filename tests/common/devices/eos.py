@@ -6,8 +6,6 @@ import re
 import os
 import stat
 
-import paramiko
-
 from tests.common.devices.base import AnsibleHostBase
 from tests.common.errors import RunAnsibleModuleFail
 from retry import retry
@@ -383,21 +381,18 @@ class EosHost(AnsibleHostBase):
         self._ansible_python_compatible = compatible
         return compatible
 
+    def _open_ssh_client(self):
+        from tests.common.utilities import paramiko_ssh
+        return paramiko_ssh(
+            str(self.mgmt_ip), self.eos_user, self.eos_passwd)
+
     def copy_file(self, src, dest):
         """Copy a local file over SFTP without remote Python."""
         if not os.path.isfile(src):
             raise RuntimeError("Local file does not exist: {}".format(src))
 
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        client = self._open_ssh_client()
         try:
-            client.connect(
-                str(self.mgmt_ip),
-                username=self.eos_user,
-                password=self.eos_passwd,
-                allow_agent=False,
-                look_for_keys=False,
-                timeout=10)
             sftp = client.open_sftp()
             try:
                 remote_path = dest
@@ -406,7 +401,7 @@ class EosHost(AnsibleHostBase):
                         remote_path = posixpath.join(
                             dest, os.path.basename(src))
                 except IOError:
-                    pass
+                    remote_path = dest
                 sftp.put(src, remote_path)
             finally:
                 sftp.close()
