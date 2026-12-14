@@ -631,6 +631,7 @@ t1-lag:
 
 t1-lag-vpp:
   - acl/test_acl.py
+  - acl/test_stress_acl.py
   - arp/test_arp_l3_no_rx_drop.py
   - arp/test_arpall.py
   - arp/test_neighbor_mac.py
@@ -752,6 +753,7 @@ t1-lag-vpp:
   - ssh/test_ssh_stress.py
   - srv6/test_srv6_dataplane.py
   - srv6/test_srv6_static_config.py
+  - stress/test_stress_routes.py
   - sub_port_interfaces/test_show_subinterface.py
   - sub_port_interfaces/test_sub_port_interfaces.py
   - vxlan/test_vxlan_ecmp.py
@@ -772,7 +774,11 @@ t1-lag-vpp:
 
 
 t0-vpp:
+  - acl/custom_acl_table/test_custom_acl_table.py
+  - acl/null_route/test_null_route_helper.py
   - acl/test_acl.py
+  - acl/test_acl_outer_vlan.py
+  - acl/test_stress_acl.py
   - arp/test_arp_extended.py
   - arp/test_arp_l3_no_rx_drop.py
   - arp/test_arp_update.py
@@ -786,13 +792,23 @@ t0-vpp:
   - bgp/test_bgp_dual_asn.py
   - bgp/test_bgp_fact.py
   - bgp/test_bgp_gr_helper.py
+  - bgp/test_bgp_gr_suppress_fib.py
+  - bgp/test_bgp_link_local.py
+  - bgp/test_bgp_max_route.py
   - bgp/test_bgp_peer_shutdown.py
   - bgp/test_bgp_route_neigh_learning.py
+  - bgp/test_bgp_route_weight.py
   - bgp/test_bgp_router_id.py
   - bgp/test_bgp_session.py
+  - bgp/test_bgp_speaker.py
   - bgp/test_bgp_stress_link_flap.py
+  - bgp/test_bgp_update_replication.py
   - bgp/test_bgp_update_timer.py
+  - bgp/test_bgp_vnet.py
   - bgp/test_bgpmon.py
+  - bgp/test_frr_config_check.py
+  - bgp/test_frr_set_src_route_map.py
+  - bgp/test_ping_bgp_neighbor.py
   - bmp/test_bmp_configdb.py
   - bmp/test_bmp_redis_instance.py
   - bmp/test_bmp_statedb.py
@@ -893,6 +909,7 @@ t0-vpp:
   - srv6/test_srv6_dataplane.py
   - srv6/test_srv6_static_config.py
   - srv6/test_srv6_vlan_forwarding.py
+  - stress/test_stress_routes.py
   - sub_port_interfaces/test_show_subinterface.py
   - sub_port_interfaces/test_sub_port_interfaces.py
   - sub_port_interfaces/test_sub_port_l2_forwarding.py
