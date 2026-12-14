@@ -421,8 +421,14 @@ test-specific lock, but that lock cannot stop unrelated administrators/jobs.
   test link prefixes.
 - The two original session entries have compatible attributes so they can be
   merged into one interface neighbor.
-- EOS neighbor policy/authentication/peer-group inheritance is not migrated.
-  Such a baseline is rejected instead of silently dropping restrictions.
+- For each converted link, independently read its two numbered sessions
+  from that EOS endpoint's running BGP configuration. Copy compatible global
+  settings (including `maximum-routes` and its options) to that link's interface
+  peer group and keep supported address-family settings
+  in their original family. Direct route maps and prefix/filter lists retain
+  their names and direction. Conflicting global settings, authentication,
+  peer-group inheritance, and unsupported commands stop conversion before
+  configuration changes instead of silently dropping settings.
 - The numbered topology already propagates both endpoint Loopbacks through the
   selected DUT peers in both directions, and source-specific Loopback pings
   pass for both address families before any configuration mutation.

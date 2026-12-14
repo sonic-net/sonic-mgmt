@@ -61,7 +61,19 @@ def setup_functions():
 def lab(setup_functions):
     events = []
     setup_functions["time"] = SimpleNamespace(sleep=lambda seconds: events.append(("sleep", seconds)))
-    initial_bgp = "router bgp 65200\n neighbor 10.1.0.0 remote-as 65100\n"
+    initial_bgp = (
+        "router bgp 65200\n"
+        "   neighbor 10.1.0.0 remote-as 65100\n"
+        "   neighbor 10.1.0.0 description to DUT\n"
+        "   neighbor 10.1.0.0 next-hop-self\n"
+        "   neighbor 10.1.0.0 maximum-routes 0\n"
+        "   neighbor 2001:db8:1:: remote-as 65100\n"
+        "   neighbor 2001:db8:1:: description to DUT\n"
+        "   neighbor 2001:db8:1:: next-hop-self\n"
+        "   neighbor 2001:db8:1:: maximum-routes 0\n"
+        "   address-family ipv6\n"
+        "      neighbor 2001:db8:1:: activate\n"
+    )
     initial_interface = "interface Ethernet1\n no switchport\n ip address 10.1.0.1/31\n"
     fault = {"at": None}
 
@@ -108,6 +120,7 @@ def lab(setup_functions):
         "eos_interface": "Ethernet1",
         "eos_prefixes": {4: "10.1.0.1/31", 6: "2001:db8:1::1/64"},
         "eos_running_interface": initial_interface,
+        "eos_settings": setup_functions["_eos_neighbor_migration"](source, 65100),
         "session": {"name": "peer-a", "asn": "65200", "admin_status": "up", "address_family": "both"},
     }
     plan = {"peers": [source, {"name": "peer-b"}], "links": [link], "dut_asn": 65100}
@@ -135,6 +148,62 @@ def _convert(lab):
 
 def _dut_commands(lab):
     return [event[1] for event in lab.events if event[0] == "dut"]
+
+
+def test_conversion_applies_running_prefix_limit_before_binding_interface(lab):
+    _convert(lab)
+    writes = [(event[1], event[2].get("parents")) for event in lab.events if event[0] == "eos-config"]
+    maximum = [(i, line, parents) for i, (lines, parents) in enumerate(writes)
+               for line in lines if "maximum-routes" in line]
+    [(index, line, parents)] = maximum
+    group = line.split()[1]
+    assert line == f"neighbor {group} maximum-routes 0"
+    assert parents == "router bgp 65200"
+    assert f"neighbor {group} description to DUT" in writes[index][0]
+    assert f"neighbor {group} next-hop-self" in writes[index][0]
+    bind = next(i for i, (lines, _) in enumerate(writes) if any(
+        line == f"neighbor interface Ethernet1 peer-group {group} remote-as 65100" for line in lines
+    ))
+    assert index < bind
+    assert not any("send-community" in line for lines, _ in writes for line in lines)
+
+
+@pytest.mark.parametrize(("ipv6_global", "error"), [
+    ("maximum-routes 100 warning-only", None),
+    ("maximum-routes 200 warning-only", "differing global.*maximum-routes"),
+    ("password value-not-to-be-rendered", "command password"),
+])
+def test_eos_migration_preserves_scopes_and_rejects_unmergeable_settings(setup_functions, ipv6_global, error):
+    source = {
+        "asn": 65200, "locals": {4: "192.0.2.1", 6: "2001:db8::1"},
+        "running_bgp": (
+            "router bgp 65200\n"
+            "   neighbor 192.0.2.1 remote-as 65100\n"
+            "   neighbor 192.0.2.1 maximum-routes 100 warning-only\n"
+            "   neighbor 2001:DB8::1 remote-as 65100\n"
+            f"   neighbor 2001:DB8::1 {ipv6_global}\n"
+            "   neighbor 192.0.2.99 maximum-routes 500\n"
+            "   !\n"
+            "   address-family ipv4\n"
+            "      neighbor 192.0.2.1 route-map V4-IN in\n"
+            "      neighbor 192.0.2.1 route-map V4-OUT out\n"
+            "   !\n"
+            "   address-family ipv6\n"
+            "      neighbor 2001:DB8::1 route-map V6-IN in\n"
+            "      neighbor 2001:DB8::1 activate\n"
+        ),
+    }
+    migrate = setup_functions["_eos_neighbor_migration"]
+    if error:
+        with pytest.raises(pytest.fail.Exception, match=error) as failure:
+            migrate(source, 65100)
+        assert "value-not-to-be-rendered" not in str(failure.value)
+    else:
+        assert migrate(source, 65100) == {
+            None: ["maximum-routes 100 warning-only"],
+            4: ["route-map V4-IN in", "route-map V4-OUT out", "activate", "next-hop address-family ipv6 originate"],
+            6: ["route-map V6-IN in", "activate"],
+        }
 
 
 @pytest.mark.parametrize("enabled", [None, False, True])
@@ -429,6 +498,8 @@ def test_conversion_plan_uses_current_addresses_and_rejects_unsafe_baselines(set
     bgp = (
         "router bgp 65200\n neighbor 10.1.0.0 remote-as 65100\n"
         " neighbor 2001:db8:1:: remote-as 65100\n"
+        " neighbor 10.1.0.0 maximum-routes 1000\n"
+        " neighbor 2001:db8:1:: maximum-routes 1000\n"
     )
     dut_bgp = "router bgp 65100\n"
     downstream_bgp = "router bgp 65300\n"
@@ -442,6 +513,8 @@ def test_conversion_plan_uses_current_addresses_and_rejects_unsafe_baselines(set
             downstream_bgp += (
                 " bgp confederation identifier 64500\n bgp confederation peers 65100\n"
                 " neighbor 10.2.0.0 remote-as 65100\n neighbor 2001:db8:2:: remote-as 65100\n"
+                " neighbor 10.2.0.0 maximum-routes 200\n"
+                " neighbor 2001:db8:2:: maximum-routes 200\n"
             )
         if unsupported == "second-link-policy":
             downstream_bgp += " neighbor 10.2.0.0 route-map KEEP_FILTER in\n"
@@ -491,6 +564,10 @@ def test_conversion_plan_uses_current_addresses_and_rejects_unsafe_baselines(set
         plan = setup_functions["_conversion_plan"](dut, inventory, ["peer-a", "peer-b"], scenario)
         expected_ports = ["Ethernet0", "Ethernet4"] if scenario == "confed_internal_dual" else ["Ethernet0"]
         assert [link["interface"] for link in plan["links"]] == expected_ports
+        expected_limits = ["maximum-routes 1000"]
+        if scenario == "confed_internal_dual":
+            expected_limits.append("maximum-routes 200")
+        assert [link["eos_settings"][None] for link in plan["links"]] == [[limit] for limit in expected_limits]
         first = plan["links"][0]
         assert first["eos_interface"] == "Ethernet1"
         assert plan["dut_asn"] == 65100
