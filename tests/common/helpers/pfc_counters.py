@@ -21,6 +21,7 @@ PFC_GEN_FILE_PATH = os.path.normpath(os.path.join(
     'ansible', 'roles', 'test', 'files', 'helpers', 'pfc_gen.py'))
 """ Expected PFC generator path at the leaf fanout switch """
 PFC_GEN_FILE_DEST = r'~/pfc_gen.py'
+EOS_PFC_GEN_FILE_DEST = r'/mnt/flash/pfc_gen.py'
 PFC_GEN_FILE_ABSOLUTE_PATH = r'/root/pfc_gen_cpu.py'
 
 """ Number of generated packets for each test case """
@@ -77,7 +78,35 @@ def setup_testbed(fanouthosts, duthost, leaf_fanouts):                   # noqa:
             continue
 
         peerdev_ans = fanouthosts[peer_device]
-        peerdev_ans.host.copy(src=PFC_GEN_FILE_PATH, dest=PFC_GEN_FILE_DEST, force=True)
+        if _use_eos_cli(peerdev_ans):
+            peerdev_ans.copy_file(PFC_GEN_FILE_PATH, EOS_PFC_GEN_FILE_DEST)
+        else:
+            peerdev_ans.host.copy(src=PFC_GEN_FILE_PATH, dest=PFC_GEN_FILE_DEST, force=True)
+
+
+def _use_eos_cli(peerdev_ans):
+    return (
+        peerdev_ans.get_fanout_os() == "eos"
+        and not peerdev_ans.has_compatible_ansible_python()
+    )
+
+
+def _run_fanout_command(peerdev_ans, cmd):
+    if not _use_eos_cli(peerdev_ans):
+        peerdev_ans.host.command(cmd)
+        return
+
+    rc, output = peerdev_ans.run_bash_command(cmd)
+    if rc != 0:
+        pytest.fail(
+            "Failed to run command on {}: {}".format(
+                peerdev_ans.hostname, output))
+
+
+def _pfc_gen_path(peerdev_ans):
+    if _use_eos_cli(peerdev_ans):
+        return EOS_PFC_GEN_FILE_DEST
+    return PFC_GEN_FILE_DEST
 
 
 def _resolve_peer_port_name(peerdev_ans, enum_fanout_graph_facts, peer_port):       # noqa: F811
@@ -151,8 +180,8 @@ def send_pfc_frame(peerdev_ans, peer_port_name, fanout_hwsku, priority,
         peerdev_ans.host.config(cmd)
     else:
         cmd = "sudo python %s -i %s -p %d -t %d -n %d" % (
-            PFC_GEN_FILE_DEST, peer_port_name, 2 ** priority, pause_time, pkt_count)
-        peerdev_ans.host.command(cmd)
+            _pfc_gen_path(peerdev_ans), peer_port_name, 2 ** priority, pause_time, pkt_count)
+        _run_fanout_command(peerdev_ans, cmd)
 
 
 def run_test(fanouthosts, duthost, conn_graph_facts, enum_fanout_graph_facts, leaf_fanouts,       # noqa: F811
@@ -213,8 +242,8 @@ def run_test(fanouthosts, duthost, conn_graph_facts, enum_fanout_graph_facts, le
                         peerdev_ans.host.config(cmd)
                     else:
                         cmd = "sudo python %s -i %s -g -t %d -n %d" % (
-                            PFC_GEN_FILE_DEST, peer_port_name, pause_time, PKT_COUNT)
-                        peerdev_ans.host.command(cmd)
+                            _pfc_gen_path(peerdev_ans), peer_port_name, pause_time, PKT_COUNT)
+                        _run_fanout_command(peerdev_ans, cmd)
 
         expected_prios_by_intf = {}
         for intf in active_phy_intfs:
