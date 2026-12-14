@@ -668,7 +668,7 @@ def ipv6_only_mgmt_enabled(request):
 
 
 @pytest.fixture(scope="session", autouse=True)
-def enhance_inventory(request, tbinfo):
+def enhance_inventory(request):
     """
     This fixture is to enhance the capability of parsing the value of pytest cli argument '--inventory'.
     The pytest-ansible plugin always assumes that the value of cli argument '--inventory' is a single
@@ -688,6 +688,7 @@ def enhance_inventory(request, tbinfo):
 
     if request.config.getoption("trim_inv"):
         target_hostname = get_target_hostname(request)
+        _, tbinfo = get_tbinfo(request)
         trim_inventory(inv_files, tbinfo, target_hostname)
 
     try:
@@ -740,7 +741,7 @@ def get_parallel_mode(request):
     return request.config.getoption("--parallel_mode")
 
 
-def get_tbinfo(request):
+def get_tbinfo(request, load_generic=False):
     """
     Helper function to create and return testbed information
     """
@@ -750,19 +751,25 @@ def get_tbinfo(request):
         raise ValueError("testbed and testbed_file are required!")
 
     testbedinfo = cache.read(tbname, 'tbinfo')
-    if testbedinfo is cache.NOTEXIST:
+    cached_generic = testbedinfo is not cache.NOTEXIST and \
+        testbedinfo.testbed_topo.get(tbname, {}).get("topo", {}).get("type") == "generic"
+    if testbedinfo is cache.NOTEXIST or cached_generic:
         testbedinfo = TestbedInfo(tbfile)
-        cache.write(tbname, 'tbinfo', testbedinfo)
+        selected = testbedinfo.testbed_topo.get(tbname, {})
+        if selected.get("topo", {}).get("type") != "generic":
+            cache.write(tbname, 'tbinfo', testbedinfo)
 
+    if load_generic:
+        return tbname, testbedinfo.load_runtime_topology(tbname, request.getfixturevalue)
     return tbname, testbedinfo.testbed_topo.get(tbname, {})
 
 
 @pytest.fixture(scope="session")
-def tbinfo(request):
+def tbinfo(request, enhance_inventory):
     """
     Create and return testbed information
     """
-    _, testbedinfo = get_tbinfo(request)
+    _, testbedinfo = get_tbinfo(request, load_generic=True)
     return testbedinfo
 
 
