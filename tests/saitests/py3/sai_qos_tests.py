@@ -5058,6 +5058,33 @@ class WRRtest(sai_base_test.ThriftInterfaceDataPlane):
 
 
 class LossyQueueTest(sai_base_test.ThriftInterfaceDataPlane):
+    def _get_positive_cell_size(self, context):
+        raw_cell_size = self.test_params.get('cell_size')
+        if isinstance(raw_cell_size, bool) or raw_cell_size is None:
+            raise ValueError(
+                "cell_size must be a positive integer for {}, got {!r}".format(
+                    context, raw_cell_size))
+        if isinstance(raw_cell_size, int):
+            cell_size = raw_cell_size
+        elif isinstance(raw_cell_size, str):
+            stripped = raw_cell_size.strip()
+            digits = stripped[1:] if stripped[:1] in ('+', '-') else stripped
+            if not digits or not all('0' <= ch <= '9' for ch in digits):
+                raise ValueError(
+                    "cell_size must be a positive integer for {}, "
+                    "got {!r}".format(context, raw_cell_size))
+            cell_size = int(stripped, 10)
+        else:
+            raise ValueError(
+                "cell_size must be a positive integer for {}, got {!r}".format(
+                    context, raw_cell_size))
+
+        if cell_size <= 0:
+            raise ValueError(
+                "cell_size must be a positive integer for {}, got {!r}".format(
+                    context, raw_cell_size))
+        return cell_size
+
     def runTest(self):
         switch_init(self.clients)
         initialize_diag_counter(self)
@@ -5094,25 +5121,45 @@ class LossyQueueTest(sai_base_test.ThriftInterfaceDataPlane):
 
         pkts_num_leak_out = int(self.test_params['pkts_num_leak_out'])
         pkts_num_trig_egr_drp = int(self.test_params['pkts_num_trig_egr_drp'])
-        cell_size = int(self.test_params['cell_size'])
-        # Special tuning for cisco gr2 lossy traffic: subtract egress_lossy_pool
-        # base watermark from pkts_num_trig_egr_drp. The value is in cells at
-        # this point (YAML provides bytes // cell_size), so bytes_per_unit = cell_size.
-        pkts_num_trig_egr_drp = adjust_lossy_pkts_for_cisco_gr2(
-            self, asic_type, dut_asic, pkts_num_trig_egr_drp,
-            cell_size,
-            param_name='pkts_num_trig_egr_drp')
-        if 'packet_size' in list(self.test_params.keys()):
-            packet_length = int(self.test_params['packet_size'])
-            if packet_length != 64:
-                cell_occupancy = (packet_length + cell_size + descriptor_size - 1) // cell_size
-                pkts_num_trig_egr_drp //= cell_occupancy
-                # It is possible that pkts_num_trig_egr_drp * cell_occupancy < original pkts_num_trig_egr_drp,
-                # which probably can fail the assert (xmit_counters[EGRESS_DROP] > xmit_counters_base[EGRESS_DROP])
-                # due to not sending enough packets.
-                # To avoid that we need a larger margin
-        else:
+        raw_packet_size = self.test_params.get('packet_size')
+        if raw_packet_size is None or (
+                isinstance(raw_packet_size, str)
+                and not raw_packet_size.strip()):
             packet_length = 64
+        else:
+            packet_length = int(raw_packet_size)
+
+        # cell_size is optional (omitted on e.g. Broadcom TH 64B path); read
+        # and validate it only when Cisco GR2 watermark tuning or non-64B
+        # cell occupancy calculation actually requires it.
+        use_cisco_gr2_adjust = bool(
+            asic_type and 'cisco-8000' in asic_type and dut_asic == 'gr2'
+            and self.test_params.get('lossy_buf_pool_roid')
+        )
+        cell_size = None
+        if use_cisco_gr2_adjust:
+            cell_size = self._get_positive_cell_size(
+                'Cisco GR2 lossy buffer watermark adjustment')
+            # Special tuning for cisco gr2 lossy traffic: subtract
+            # egress_lossy_pool base watermark from pkts_num_trig_egr_drp.
+            # The value is in cells at this point (YAML provides
+            # bytes // cell_size), so bytes_per_unit = cell_size.
+            pkts_num_trig_egr_drp = adjust_lossy_pkts_for_cisco_gr2(
+                self, asic_type, dut_asic, pkts_num_trig_egr_drp,
+                cell_size,
+                param_name='pkts_num_trig_egr_drp')
+
+        if packet_length != 64:
+            if cell_size is None:
+                cell_size = self._get_positive_cell_size(
+                    'non-64B packet_size ({})'.format(packet_length))
+            cell_occupancy = (
+                packet_length + cell_size + descriptor_size - 1) // cell_size
+            pkts_num_trig_egr_drp //= cell_occupancy
+            # It is possible that pkts_num_trig_egr_drp * cell_occupancy < original pkts_num_trig_egr_drp,
+            # which probably can fail the assert (xmit_counters[EGRESS_DROP] > xmit_counters_base[EGRESS_DROP])
+            # due to not sending enough packets.
+            # To avoid that we need a larger margin
 
         pkt_dst_mac = router_mac if router_mac != '' else dst_port_mac
         if ip_type == 'ipv6':
