@@ -2,11 +2,19 @@ import random
 import re
 import logging
 
+from tests.common.portstat_utilities import parse_portstat
+from tests.common.utilities import parse_rif_counters, wait_until
+
 logger = logging.getLogger(__name__)
 
-# Placeholder value emitted by portstat / intfstat when a counter has not
-# been populated in COUNTERS_DB yet (e.g. immediately after clearing counters).
+# Placeholder value emitted by portstat / intfstat when a stat key is absent
+# from COUNTERS_DB (either not yet populated by the counter poller, or
+# unsupported on the platform).
 UNAVAILABLE_COUNTER_VALUE = "N/A"
+
+# Bounded timeout for waiting until post-wait portstat/RIF counters are
+# populated (non-'N/A') before evaluating assertions.
+COUNTER_READY_TIMEOUT = 10
 
 
 def _format_counter_label(iface=None, column=None):
@@ -23,9 +31,10 @@ def parse_optional_int_counter(value, iface=None, column=None):
     """Parse a counter cell from portstat/intfstat output into int or None.
 
     Returns None only when the cell is the exact 'N/A' placeholder emitted
-    while COUNTERS_DB is not yet populated. Raises ValueError for None, empty
-    strings, other non-numeric placeholders (which indicate a column misparse),
-    or malformed values.
+    when a stat key is absent from COUNTERS_DB (either not yet polled or
+    unsupported on the platform; strict reads fail if it stays 'N/A'). Raises
+    ValueError for None, empty strings, other non-numeric placeholders (which
+    indicate a column misparse), or malformed values.
     """
     if value is None:
         raise ValueError("{} is None".format(_format_counter_label(iface, column)))
@@ -57,13 +66,45 @@ def require_int_counter(value, iface=None, column=None):
 def are_counters_numeric(counter_out, iface_columns):
     """Return True iff every (iface, column) pair has a numeric counter value.
 
-    Returns False if any requested cell is 'N/A' (transiently unavailable).
+    Returns False if any requested cell is 'N/A' (absent from COUNTERS_DB).
     Raises KeyError/ValueError if a requested cell is missing or malformed.
     """
     for iface, column in iface_columns:
         if parse_optional_int_counter(counter_out[iface][column], iface=iface, column=column) is None:
             return False
     return True
+
+
+def read_counters_when_ready(duthost, portstat_checks, rif_support=False, rif_checks=(),
+                             timeout=COUNTER_READY_TIMEOUT):
+    """Read portstat (and optional RIF) counters, polling briefly if any
+    required cell is transiently 'N/A'.
+
+    Publishes both portstat and RIF snapshots only after both reads succeed in
+    the same poll iteration so a failed RIF read cannot pair fresh port
+    counters with a stale RIF table. If any required counter stays 'N/A' past
+    timeout, the caller's strict require_int_counter / sum_ifaces_counts read
+    raises ValueError naming the exact counter and interface.
+    """
+    snapshot = {"portstat": None, "rif": None}
+
+    def _poll():
+        portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
+        rif_counter_out = None
+        if rif_support:
+            rif_counter_out = parse_rif_counters(
+                duthost.command("show interfaces counters rif")["stdout_lines"])
+        snapshot["portstat"] = portstat_out
+        snapshot["rif"] = rif_counter_out
+        if not are_counters_numeric(portstat_out, portstat_checks):
+            return False
+        if rif_support and rif_checks and not are_counters_numeric(rif_counter_out, rif_checks):
+            return False
+        return True
+
+    if not wait_until(timeout, 1, 0, _poll):
+        logger.warning("Counters remained 'N/A' after %ss timeout", timeout)
+    return snapshot["portstat"], snapshot["rif"]
 
 
 def sum_ifaces_counts(counter_out, ifaces, column):

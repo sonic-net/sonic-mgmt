@@ -12,10 +12,10 @@ from tests.common.portstat_utilities import parse_portstat
 from tests.common.helpers.dut_utils import is_mellanox_fanout, get_dut_ports_with_checksum_modifying_fanouts
 from tests.common.utilities import parse_rif_counters, wait_until
 from tests.ip.ip_util import (
-    are_counters_numeric,
     parse_interfaces,
     parse_optional_int_counter,
     random_mac,
+    read_counters_when_ready,
     require_int_counter,
     sum_ifaces_counts,
 )
@@ -42,10 +42,6 @@ class TestIPPacket(object):
     # inter-chunk delay keeps the vring from overflowing.
     VPP_KVM_CHUNK_SIZE = 200
     VPP_KVM_CHUNK_DELAY = 0.02   # seconds between chunks
-
-    # Bounded timeout for waiting until post-wait portstat/RIF counters are
-    # populated (non-'N/A') before evaluating assertions.
-    COUNTER_READY_TIMEOUT = 10
 
     @staticmethod
     def check_rx_ok(duthost, ingress_iface, pkt_num_min):
@@ -80,36 +76,6 @@ class TestIPPacket(object):
         return max(rx_drp, rx_err) >= pkt_num_min
 
     @staticmethod
-    def read_counters_when_ready(duthost, portstat_checks, rif_support=False, rif_checks=()):
-        """Read portstat (and optional RIF) counters, polling briefly if any
-        required cell is transiently 'N/A'.
-
-        Returns the latest (portstat_out, rif_counter_out) snapshot. If any
-        required counter stays 'N/A' past COUNTER_READY_TIMEOUT, the caller's
-        strict require_int_counter / sum_ifaces_counts read raises ValueError
-        naming the exact counter and interface.
-        """
-        snapshot = {"portstat": None, "rif": None}
-
-        def _poll():
-            portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-            snapshot["portstat"] = portstat_out
-            rif_counter_out = None
-            if rif_support:
-                rif_counter_out = parse_rif_counters(
-                    duthost.command("show interfaces counters rif")["stdout_lines"])
-                snapshot["rif"] = rif_counter_out
-            if not are_counters_numeric(portstat_out, portstat_checks):
-                return False
-            if rif_support and rif_checks and not are_counters_numeric(rif_counter_out, rif_checks):
-                return False
-            return True
-
-        if not wait_until(TestIPPacket.COUNTER_READY_TIMEOUT, 1, 0, _poll):
-            logger.warning("Counters remained 'N/A' after %ss timeout", TestIPPacket.COUNTER_READY_TIMEOUT)
-        return snapshot["portstat"], snapshot["rif"]
-
-    @staticmethod
     def _read_forwarding_counters(duthost, rx_iface, out_ifaces, rif_support, rif_rx_ifaces, out_rif_ifaces,
                                   use_rif_tx_ok=False):
         """Poll until required rx/tx portstat and RIF counters are numeric,
@@ -128,7 +94,7 @@ class TestIPPacket(object):
                     rif_checks.append((iface, "tx_ok"))
                 rif_checks.append((iface, "tx_err"))
 
-        portstat_out, rif_counter_out = TestIPPacket.read_counters_when_ready(
+        portstat_out, rif_counter_out = read_counters_when_ready(
             duthost, portstat_checks, rif_support=rif_support, rif_checks=rif_checks)
 
         rx_ok = require_int_counter(portstat_out[rx_iface]["rx_ok"], iface=rx_iface, column="rx_ok")

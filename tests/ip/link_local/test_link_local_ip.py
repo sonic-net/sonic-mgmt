@@ -16,8 +16,8 @@ from tests.common.portstat_utilities import parse_portstat
 from tests.common.utilities import parse_rif_counters, wait_until
 from tests.common.vpp_data import set_vpp_link_local_drop
 from tests.ip.ip_util import (
-    are_counters_numeric,
     parse_optional_int_counter,
+    read_counters_when_ready,
     require_int_counter,
     sum_ifaces_counts,
 )
@@ -485,8 +485,6 @@ class TestLinkLocalIPacket:
             exp_pkt.set_do_not_care_scapy(scapy.IP, "ttl")
         return exp_pkt
 
-    COUNTER_READY_TIMEOUT = 10
-
     @staticmethod
     def check_portstat_rx_ok(duthost, dut_rx_iface):
         """Check if portstat rx_ok counter has converged to expected packet count."""
@@ -498,30 +496,6 @@ class TestLinkLocalIPacket:
             return False
         logger.debug(f"portstat rx_ok={rx_ok} on {dut_rx_iface}, expected >= {PKT_NUM}")
         return rx_ok >= PKT_NUM
-
-    @staticmethod
-    def read_counters_when_ready(duthost, portstat_checks, rif_support=False, rif_checks=()):
-        """Read portstat (and optional RIF) counters, polling briefly if any
-        required cell is transiently 'N/A'."""
-        snapshot = {"portstat": None, "rif": None}
-
-        def _poll():
-            portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-            snapshot["portstat"] = portstat_out
-            rif_counter_out = None
-            if rif_support:
-                rif_counter_out = parse_rif_counters(
-                    duthost.command("show interfaces counters rif")["stdout_lines"])
-                snapshot["rif"] = rif_counter_out
-            if not are_counters_numeric(portstat_out, portstat_checks):
-                return False
-            if rif_support and rif_checks and not are_counters_numeric(rif_counter_out, rif_checks):
-                return False
-            return True
-
-        if not wait_until(TestLinkLocalIPacket.COUNTER_READY_TIMEOUT, 1, 0, _poll):
-            logger.warning("Counters remained 'N/A' after %ss timeout", TestLinkLocalIPacket.COUNTER_READY_TIMEOUT)
-        return snapshot["portstat"], snapshot["rif"]
 
     @staticmethod
     def send_packets(duthost, ptfadapter, ptf_idx, pkt):
@@ -554,7 +528,7 @@ class TestLinkLocalIPacket:
                 for iface in out_rif_ifaces:
                     rif_checks.append((iface, "tx_err"))
 
-        portstat_out, rif_counter_out = TestLinkLocalIPacket.read_counters_when_ready(
+        portstat_out, rif_counter_out = read_counters_when_ready(
             duthost, portstat_checks, rif_support=rif_support, rif_checks=rif_checks)
         if rif_support:
             rx_err = (
