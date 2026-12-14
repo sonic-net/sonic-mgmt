@@ -13,7 +13,7 @@ from tests.common import config_reload
 from tests.common.cisco_data import is_cisco_device
 from tests.common.devices.eos import EosHost
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.helpers.sonic_db import redis_hgetall
+from tests.common.helpers.sonic_db import redis_hget, redis_hgetall
 from tests.common.mellanox_data import is_mellanox_device
 
 # If the version of the Python interpreter is greater or equal to 3, set the unicode variable to the str class.

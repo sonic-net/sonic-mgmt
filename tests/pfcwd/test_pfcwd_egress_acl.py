@@ -22,11 +22,13 @@ logger = logging.getLogger(__name__)
 
 
 @pytest.fixture(scope="module", autouse=True)
-def fresh_pfcwd_acl_state(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ip_version):
+def fresh_pfcwd_acl_state(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ip_version,
+                          pfcwd_recovery_mode):
     """
     orchagent caches the shared PFCWD egress ACL table across handlers and 'pfcwd stop', so a
-    storm from an earlier module or ip_version would be reused instead of re-created against
-    full banks. Autouse makes this reload run before setup_pfc_test/manage_lag_config.
+    storm from an earlier module, ip_version or recovery phase would be reused instead of
+    re-created against full banks. Autouse makes this reload run before
+    setup_pfc_test/manage_lag_config; the staged recovery mode survives the reload.
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     pytest_require(not is_pfcwd_hw_recovery_enabled(duthost),
