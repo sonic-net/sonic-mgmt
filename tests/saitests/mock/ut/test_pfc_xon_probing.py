@@ -734,3 +734,304 @@ class TestPfcXonDesignParamConformance:
                 prefixes[kw['name']] = kw['iteration_prefix']
         assert prefixes.get("xon_range") == 22, f"Range prefix: {prefixes}"
         assert prefixes.get("xon_point") == 23, f"Point prefix: {prefixes}"
+
+
+class TestPfcXonLagMemberRoleBinding:
+    """Verify LAG actual member resolution preserves drain and holder roles.
+
+    Regression coverage for LAG egress resolution:
+    - StreamManager.generate_packets() resolves actual_port_id on each dst
+      PortInfo, but configured probing_port_ids[1]/[2] remain unchanged and
+      StreamManager.get_port_ids("dst") uses a set that does not preserve role
+      ordering.
+    - PfcXonProbing must retain role-specific PortInfo bindings so Step 1-4
+      PfcXoff chain uses actual drain, and Step 5 XOn executors use actual
+      drain and actual holder by role.
+    """
+
+    @staticmethod
+    def _load_real_stream_manager():
+        if 'stream_manager' in sys.modules and isinstance(
+            sys.modules['stream_manager'], MagicMock
+        ):
+            del sys.modules['stream_manager']
+        import stream_manager
+        return stream_manager
+
+    @staticmethod
+    def _load_real_buffer_controller():
+        if 'buffer_occupancy_controller' in sys.modules and isinstance(
+            sys.modules['buffer_occupancy_controller'], MagicMock
+        ):
+            del sys.modules['buffer_occupancy_controller']
+        import buffer_occupancy_controller
+        return buffer_occupancy_controller.BufferOccupancyController
+
+    @staticmethod
+    def _pkt_ctor(length, dmac, smac, sip, dip, dscp, vlan, ecn=0, ttl=64):
+        return {"sip": sip, "dip": dip, "dscp": dscp, "length": length}
+
+    @pytest.mark.order(1380)
+    def test_lag_resolved_members_drive_xoff_chain_and_xon_roles(self):
+        """Configured dst=(28, 29) -> actual dst=(31, 26):
+        configured != actual, and sorted actual [26, 31] != role order [31, 26].
+        XOFF chain must probe actual drain (31); XON executors must use actual
+        drain (31) and actual holder (26)."""
+        sm = self._load_real_stream_manager()
+
+        pfc = _PfcXonProbingFixture()
+        pfc.probing_port_ids = [24, 28, 29]
+        pfc.dataplane.get_mac.side_effect = lambda dev, port: f"00:00:00:00:00:{port:02x}"
+        pfc.test_params = {
+            "pfcxoff_point": 20035,
+            "enable_xoff_chain_probe": True,
+            "enable_xon_range_probe": True,
+        }
+        pfc.parse_param()
+        pfc.get_pool_size = MagicMock(return_value=1000000)
+        pfc.create_executor = MagicMock(return_value=MagicMock())
+
+        # Map configured drain 28 -> actual 31, configured holder 29 -> actual 26.
+        # Sorted actual [26, 31] intentionally differs from role order (31, 26).
+        lag_map = {28: 31, 29: 26}
+        pfc.get_rx_port = MagicMock(
+            side_effect=lambda src_id, dmac, dip, sip, dst_id, vlan: lag_map[dst_id]
+        )
+
+        with patch.multiple(
+            'pfc_xon_probing',
+            PortInfo=sm.PortInfo,
+            FlowConfig=sm.FlowConfig,
+            StreamManager=sm.StreamManager,
+            determine_traffic_dmac=sm.determine_traffic_dmac,
+            construct_ip_pkt=self._pkt_ctor,
+        ):
+            pfc.setup_traffic()
+
+        assert sorted([lag_map[28], lag_map[29]]) == [26, 31] != [31, 26]
+
+        with patch('pfc_xon_probing.UpperBoundProbingAlgorithm') as mock_upper, \
+                patch('pfc_xon_probing.LowerBoundProbingAlgorithm') as mock_lower, \
+                patch('pfc_xon_probing.ThresholdRangeProbingAlgorithm') as mock_range, \
+                patch('pfc_xon_probing.ThresholdPointProbingAlgorithm') as mock_point, \
+                patch('pfc_xon_probing.ThresholdResult') as mock_result, \
+                patch('pfc_xon_probing.ProbingObserver'):
+            mock_upper.return_value.run.return_value = (40000, 0.1)
+            mock_lower.return_value.run.return_value = (10000, 0.1)
+
+            range_chain = MagicMock()
+            range_chain.run.return_value = (20000, 20040, 0.1)
+            range_xon = MagicMock()
+            range_xon.run.return_value = (10, 20, 0.2)
+            mock_range.side_effect = [range_chain, range_xon]
+
+            point_chain = MagicMock()
+            point_chain.run.return_value = (20036, 20037, 0.1)
+            point_xon = MagicMock()
+            point_xon.run.return_value = (12, 12, 0.2)
+            mock_point.side_effect = [point_chain, point_xon]
+
+            pfc.probe()
+
+        # Step 1-4 XOFF chain must use actual drain=31 across all 4 phases
+        assert mock_upper.return_value.run.call_args == ((24, 31, 1000000), {"pg": 3})
+        assert mock_lower.return_value.run.call_args == ((24, 31, 40000), {"pg": 3})
+        assert range_chain.run.call_args == ((24, 31, 10000, 40000), {"pg": 3})
+        assert point_chain.run.call_args.kwargs["src_port"] == 24
+        assert point_chain.run.call_args.kwargs["dst_port"] == 31
+
+        # Step 5b XON executors must internalize actual holder=26 and measured xoff
+        xon_exec_calls = [
+            c for c in pfc.create_executor.call_args_list
+            if c.args[0] == "pfc_xon"
+        ]
+        assert len(xon_exec_calls) == 2
+        for call in xon_exec_calls:
+            assert call.kwargs["holder_port"] == 26
+            assert call.kwargs["pfcxoff_point"] == 20037
+
+        # Step 5c/5d XON Range and Point must pass actual drain=31 as dst_port
+        assert range_xon.run.call_args == ((24, 31, 0, 20037), {"pg": 3})
+        assert point_xon.run.call_args.kwargs["src_port"] == 24
+        assert point_xon.run.call_args.kwargs["dst_port"] == 31
+        mock_result.from_bounds.assert_called_once_with(12, 12)
+
+    @pytest.mark.order(1381)
+    def test_lag_resolved_members_drive_physical_executor_tx_and_streams(self):
+        """End-to-end check with real StreamManager, BufferOccupancyController,
+        and PfcXonProbingExecutor: TX hold/drain and packet streams target
+        resolved drain=31 and holder=26, never configured 28/29 or swapped."""
+        sm = self._load_real_stream_manager()
+        BufferOccupancyController = self._load_real_buffer_controller()
+        import pfc_xon_probing_executor  # registers physical executor
+
+        pfc = _PfcXonProbingFixture()
+        pfc.EXECUTOR_ENV = "physical"
+        pfc.POINT_PROBING_STEP_SIZE = 1
+        pfc.probing_port_ids = [24, 28, 29]
+        pfc.dataplane.get_mac.side_effect = lambda dev, port: f"00:00:00:00:00:{port:02x}"
+        pfc.test_params = {
+            "pfcxoff_point": 10,
+            "enable_xoff_chain_probe": False,
+            "enable_xon_range_probe": False,
+        }
+        pfc.parse_param()
+
+        lag_map = {28: 31, 29: 26}
+        pfc.get_rx_port = MagicMock(
+            side_effect=lambda src_id, dmac, dip, sip, dst_id, vlan: lag_map[dst_id]
+        )
+
+        with patch.multiple(
+            'pfc_xon_probing',
+            PortInfo=sm.PortInfo,
+            FlowConfig=sm.FlowConfig,
+            StreamManager=sm.StreamManager,
+            determine_traffic_dmac=sm.determine_traffic_dmac,
+            construct_ip_pkt=self._pkt_ctor,
+        ):
+            pfc.setup_traffic()
+
+        hold_calls = []
+        drain_calls = []
+        sent_packets = []
+        queued_by_port = {}
+        in_xoff = [False]
+        pause_cnt = [0]
+        true_xon_offset = 2
+
+        def hold_fn(_client, _asic, port_ids):
+            hold_calls.append(list(port_ids))
+
+        def drain_fn(_client, _asic, port_ids, last_port=False):
+            drain_calls.append(list(port_ids))
+            was_xoff = in_xoff[0]
+            drained = sum(queued_by_port.pop(p, 0) for p in port_ids)
+            if was_xoff and drained >= true_xon_offset:
+                in_xoff[0] = False
+            if not queued_by_port:
+                in_xoff[0] = False
+
+        def send_fn(_ref, src_port_id, pkt, count):
+            sent_packets.append((src_port_id, pkt["dip"], count))
+            dst_actual = 31 if pkt["dip"] == "10.0.0.2" else 26
+            queued_by_port[dst_actual] = queued_by_port.get(dst_actual, 0) + count
+            if sum(queued_by_port.values()) >= 10 and not in_xoff[0]:
+                pause_cnt[0] += 1
+                in_xoff[0] = True
+
+        def fake_read_pause(_self_exec, _src_port):
+            if in_xoff[0]:
+                pause_cnt[0] += 10
+            return pause_cnt[0]
+
+        pfc.buffer_ctrl = BufferOccupancyController(
+            hold_buf_fn=hold_fn,
+            drain_buf_fn=drain_fn,
+            stream_mgr=pfc.stream_mgr,
+            send_packet_fn=send_fn,
+            ptftest_ref=pfc,
+            thrift_client=pfc.dst_client,
+            asic_type=pfc.asic_type,
+        )
+
+        with patch.object(
+            pfc_xon_probing_executor.PfcXonProbingExecutor,
+            '_read_pause_count',
+            fake_read_pause,
+        ), patch('pfc_xon_probing_executor.time.sleep'):
+            result = pfc.probe()
+
+        assert result.lower_bound == 2
+        assert result.upper_bound == 2
+        # Every TX disable targeted [31, 26] (actual drain + actual holder)
+        assert hold_calls
+        assert all(ports == [31, 26] for ports in hold_calls)
+        # Drain phase specifically opened [31] (actual drain) while 26 stayed held
+        assert [31] in drain_calls
+        assert all(set(ports).issubset({31, 26}) for ports in drain_calls)
+        # First iteration (D=1): 1 pkt to drain (10.0.0.2), 9 pkts to holder (10.0.0.3)
+        assert sent_packets[0] == (24, "10.0.0.2", 1)
+        assert sent_packets[1] == (24, "10.0.0.3", 9)
+
+    @pytest.mark.order(1382)
+    def test_setup_traffic_and_probe_when_actual_equals_configured(self):
+        """When actual LAG/physical members equal configured ports (28->28, 29->29),
+        XOFF chain and XON executors preserve existing behavior."""
+        sm = self._load_real_stream_manager()
+
+        pfc = _PfcXonProbingFixture()
+        pfc.probing_port_ids = [24, 28, 29]
+        pfc.dataplane.get_mac.side_effect = lambda dev, port: f"00:00:00:00:00:{port:02x}"
+        pfc.test_params = {
+            "pfcxoff_point": 1000,
+            "enable_xoff_chain_probe": True,
+            "enable_xon_range_probe": False,
+        }
+        pfc.parse_param()
+        pfc.get_pool_size = MagicMock(return_value=50000)
+        pfc.create_executor = MagicMock(return_value=MagicMock())
+        pfc.get_rx_port = MagicMock(
+            side_effect=lambda src_id, dmac, dip, sip, dst_id, vlan: dst_id
+        )
+
+        with patch.multiple(
+            'pfc_xon_probing',
+            PortInfo=sm.PortInfo,
+            FlowConfig=sm.FlowConfig,
+            StreamManager=sm.StreamManager,
+            determine_traffic_dmac=sm.determine_traffic_dmac,
+            construct_ip_pkt=self._pkt_ctor,
+        ):
+            pfc.setup_traffic()
+
+        with patch('pfc_xon_probing.UpperBoundProbingAlgorithm') as mock_upper, \
+                patch('pfc_xon_probing.LowerBoundProbingAlgorithm') as mock_lower, \
+                patch('pfc_xon_probing.ThresholdRangeProbingAlgorithm') as mock_range, \
+                patch('pfc_xon_probing.ThresholdPointProbingAlgorithm') as mock_point, \
+                patch('pfc_xon_probing.ThresholdResult'), \
+                patch('pfc_xon_probing.ProbingObserver'):
+            mock_upper.return_value.run.return_value = (2000, 0.1)
+            mock_lower.return_value.run.return_value = (500, 0.1)
+            mock_range.return_value.run.return_value = (990, 1010, 0.1)
+            pt_chain = MagicMock()
+            pt_chain.run.return_value = (1000, 1000, 0.1)
+            pt_xon = MagicMock()
+            pt_xon.run.return_value = (13, 13, 0.1)
+            mock_point.side_effect = [pt_chain, pt_xon]
+
+            pfc.probe()
+
+        assert mock_upper.return_value.run.call_args == ((24, 28, 50000), {"pg": 3})
+        xon_exec_calls = [
+            c for c in pfc.create_executor.call_args_list
+            if c.args[0] == "pfc_xon"
+        ]
+        assert all(c.kwargs["holder_port"] == 29 for c in xon_exec_calls)
+        assert pt_xon.run.call_args.kwargs["dst_port"] == 28
+
+    @pytest.mark.order(1383)
+    def test_setup_traffic_insufficient_ports_clears_previous_role_bindings(self):
+        """If setup_traffic fails port-count validation on a reused instance,
+        stale dst_drain / dst_holder PortInfo bindings are cleared."""
+        sm = self._load_real_stream_manager()
+
+        pfc = _PfcXonProbingFixture()
+        pfc.probing_port_ids = [24, 28, 29]
+        pfc.dataplane.get_mac.side_effect = lambda dev, port: f"00:00:00:00:00:{port:02x}"
+        pfc.get_rx_port = MagicMock(side_effect=lambda s, m, dip, sip, d, v: d)
+
+        with patch.multiple(
+            'pfc_xon_probing',
+            PortInfo=sm.PortInfo,
+            FlowConfig=sm.FlowConfig,
+            StreamManager=sm.StreamManager,
+            determine_traffic_dmac=sm.determine_traffic_dmac,
+            construct_ip_pkt=self._pkt_ctor,
+        ):
+            pfc.setup_traffic()
+            pfc.probing_port_ids = [24, 28]
+            pfc.setup_traffic()
+
+        assert pfc.dst_drain is None
+        assert pfc.dst_holder is None
