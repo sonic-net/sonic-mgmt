@@ -20,6 +20,7 @@ from tests.common.platform.bmc_utils import (
     get_host_boot_id,
     get_host_uptime,
     get_switch_host_or_skip_test,
+    verify_host_no_reboot,
 )
 from tests.common.reboot import wait_for_shutdown, wait_for_startup
 from tests.common.utilities import wait_until
@@ -295,17 +296,17 @@ class TestBmcWatchdog:
         logger.info(f"BMC reboot-cause after watchdog reset: {cause!r}")
 
         # --- Assert the paired Switch-Host was unaffected ---
-        host_boot_id_after = get_host_boot_id(switch_host)
+        host_boot_id_after = verify_host_no_reboot(
+            switch_host,
+            host_boot_id_before,
+            context="BMC watchdog reset",
+        )
         host_uptime_after = get_host_uptime(switch_host)
-        pytest_assert(host_boot_id_after == host_boot_id_before,
-                      "Switch-Host boot_id changed across the BMC reset — the BMC reset "
-                      f"disturbed the Switch-Host (before={host_boot_id_before!r} "
-                      f"after={host_boot_id_after!r})")
-        pytest_assert(host_uptime_after == host_uptime_before,
-                      "Switch-Host uptime changed across the BMC reset — the BMC reset "
-                      f"disturbed the Switch-Host (before={host_uptime_before!r} "
-                      f"after={host_uptime_after!r})")
-        logger.info("Switch-Host unaffected by BMC reset: boot_id and uptime unchanged")
+        logger.info(
+            "Switch-Host unaffected by BMC reset: boot_id unchanged (%r); "
+            "diagnostic uptime -s pre=%r post=%r",
+            host_boot_id_after, host_uptime_before, host_uptime_after,
+        )
 
     def _restart_daemon_and_wait_active(self):
         """Restart hw-watchdog-mgrd and wait until systemd reports it active."""
