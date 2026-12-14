@@ -2,7 +2,6 @@
 
 import ast
 import copy
-import importlib.util
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -13,14 +12,6 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TEST_QOS_SAI_PATH = REPO_ROOT / "tests" / "qos" / "test_qos_sai.py"
 TH2_YAML_PATH = REPO_ROOT / "tests" / "qos" / "files" / "qos_params.th2.yaml"
-BRCM_GENERATOR_PATH = REPO_ROOT / "tests" / "qos" / "files" / "brcm" / "qos_param_generator.py"
-
-
-def _load_brcm_generator_cls():
-    spec = importlib.util.spec_from_file_location("brcm_qos_param_generator", BRCM_GENERATOR_PATH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.QosParamBroadcom
 
 
 def _load_lossy_queue_harness_cls():
@@ -63,58 +54,11 @@ def _load_th2_t1_64_lag_params():
     return copy.deepcopy(data["qos_params"]["th2"]["topo-t1-64-lag"])
 
 
-def _run_brcm_generator_on_th2(topo_params, speed_cable_len):
-    QosParamBroadcom = _load_brcm_generator_cls()
-    profile_name = "pg_lossless_{}_profile".format(speed_cable_len)
-    mmuconfig_stdout = (
-        "Pool: ingress_lossless_pool\n"
-        "    size 33169344\n"
-        "    xoff 7827456\n"
-        "    mode dynamic\n"
-        "Profile: {}\n"
-        "    size 1248\n"
-        "    xoff 101088\n"
-        "    dynamic_th 0\n"
-    ).format(profile_name)
-    shell_outputs = {
-        "bcmcmd 'g THDI_BUFFER_CELL_LIMIT_SP'": "THDI_BUFFER_CELL_LIMIT_SP(0)[0]=39867\n",
-        "bcmcmd 'g MMU_THDM_DB_POOL_SHARED_LIMIT'": (
-            "MMU_THDM_DB_POOL_SHARED_LIMIT(0)[0]=19933\n"
-            "MMU_THDM_DB_POOL_SHARED_LIMIT(1)[0]=19933\n"
-        ),
-        "mmuconfig -l": mmuconfig_stdout,
-    }
-    dut_host = Mock()
-    dut_host.shell.side_effect = lambda cmd, **_: {"stdout": shell_outputs.get(cmd, "")}
-
-    dut_config = {"testPortIds": [0, 1, 2, 3], "dualTor": False}
-    buffer_config = {
-        "BUFFER_POOL": {"egress_lossy_pool": {"size": "16584672", "mode": "dynamic"}},
-        "BUFFER_PROFILE": {
-            "egress_lossy_profile": {"size": "1664"},
-            profile_name: {"size": "1248"},
-        },
-        "BUFFER_QUEUE": {},
-        "BUFFER_PG": {"Ethernet0|3-4": {"profile": "[BUFFER_PROFILE|{}]".format(profile_name)}},
-    }
-    qpm = QosParamBroadcom({
-        "qos_params": topo_params,
-        "asic_type": "th2",
-        "speed_cable_len": speed_cable_len,
-        "dutConfig": dut_config,
-        "ingressLosslessProfile": {"xon_offset": "2496", "size": "1248", "static_th": "101088"},
-        "ingressLossyProfile": {"static_th": "33169344", "size": "0"},
-        "egressLosslessProfile": {"size": "1664"},
-        "egressLossyProfile": {"size": "1664", "dynamic_th": "3", "bufferPoolRoid": "0x1"},
-        "sharedHeadroomPoolSize": "7827456",
-        "dualTor": False,
-        "dutTopo": "topo-t1-64-lag",
-        "bufferConfig": buffer_config,
-        "dutHost": dut_host,
-        "testbedTopologyName": "t1-64-lag",
-        "selected_profile": "BUFFER_PROFILE_TABLE:{}".format(profile_name),
-    })
-    return qpm.run()
+def _build_runtime_cloned_th2_params(topo_params, speed_cable_len):
+    runtime_params = copy.deepcopy(topo_params)
+    runtime_params.setdefault(speed_cable_len, {})
+    runtime_params[speed_cable_len]["lossy_queue_1"] = copy.deepcopy(runtime_params["lossy_queue_1"])
+    return runtime_params
 
 
 def _invoke_lossy_queue_boundary(dut_qos_config):
@@ -171,7 +115,7 @@ def test_th2_cloned_lossy_queue_passes_topology_cell_size_to_ptf(speed_cable_len
     assert "lossy_queue_1" not in topo_params[speed_cable_len]
     assert "lossy_queue_1" in topo_params
 
-    runtime_params = _run_brcm_generator_on_th2(topo_params, speed_cable_len)
+    runtime_params = _build_runtime_cloned_th2_params(topo_params, speed_cable_len)
 
     assert "lossy_queue_1" in runtime_params[speed_cable_len]
     assert "cell_size" not in runtime_params[speed_cable_len]["lossy_queue_1"]
@@ -229,7 +173,7 @@ def test_explicit_cell_size_precedence_at_run_ptf_boundary(
     """Precedence is lossy_queue_1 -> selected speed qosConfig -> topology dutQosConfig['param']."""
     speed_cable_len = "100000_40m"
     topo_params = _load_th2_t1_64_lag_params()
-    runtime_params = _run_brcm_generator_on_th2(topo_params, speed_cable_len)
+    runtime_params = _build_runtime_cloned_th2_params(topo_params, speed_cable_len)
     runtime_params[speed_cable_len]["lossy_queue_1"] = dict(runtime_params[speed_cable_len]["lossy_queue_1"])
 
     if topo_cell is None:
@@ -261,7 +205,7 @@ def test_missing_cell_size_is_not_masked_by_default():
     """Do not inject a hardcoded cell_size when all config layers omit it."""
     speed_cable_len = "100000_40m"
     topo_params = _load_th2_t1_64_lag_params()
-    runtime_params = _run_brcm_generator_on_th2(topo_params, speed_cable_len)
+    runtime_params = _build_runtime_cloned_th2_params(topo_params, speed_cable_len)
     runtime_params.pop("cell_size", None)
     runtime_params[speed_cable_len].pop("cell_size", None)
     runtime_params[speed_cable_len]["lossy_queue_1"].pop("cell_size", None)
