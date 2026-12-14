@@ -366,9 +366,10 @@ def bgp_bfd(duthosts, enum_rand_one_per_hwsku_frontend_hostname, nbrhosts, tbinf
         if not established:
             logger.error('Not all BGP sessions are Established after teardown, running config reload')
             config_reload(duthost, safe_reload=True, check_intf_up_ports=True, wait_for_bgp=True)
-        bgp_config_after = sorted(bfd.vtysh('show running-config bgpd').splitlines())
-        changed = sorted(set(bgp_config_before) ^ set(bgp_config_after))
-        pytest_assert(not changed, 'The BGP configuration changed during the test: {}'.format(changed))
+    # Runs only after a normal teardown, so that it does not replace an error raised during setup
+    bgp_config_after = sorted(bfd.vtysh('show running-config bgpd').splitlines())
+    changed = sorted(set(bgp_config_before) ^ set(bgp_config_after))
+    pytest_assert(not changed, 'The BGP configuration changed during the test: {}'.format(changed))
 
 
 @pytest.fixture
@@ -489,12 +490,13 @@ def test_session_follows_bgp_config(bfd_cacl_allow, ignore_bfd_down_logs):
         pytest_assert(wait_until(10, 1, 0, lambda: peer.ip not in bfd.sessions()),
                       '{}: a BFD session remains for the removed neighbor'.format(peer))
     finally:
+        # Only restore the entry here, so that a failure above is not hidden by a check of the restore
         args = ' '.join("'{}' '{}'".format(k, v) for k, v in fields.items())
         duthost.shell("sonic-db-cli CONFIG_DB HSET '{}' {}".format(key, args))
-        pytest_assert(wait_until(30, 2, 0, lambda: bool(bfd.bgp(peer))),
-                      '{}: the BGP neighbor is not restored'.format(peer))
-        bfd.ensure_timers([peer])
-        bfd.enable_peer(peer)
+    pytest_assert(wait_until(30, 2, 0, lambda: bool(bfd.bgp(peer))),
+                  '{}: the BGP neighbor is not restored'.format(peer))
+    bfd.ensure_timers([peer])
+    bfd.enable_peer(peer)
     bfd.wait_all_up(timeout=90, peers=[peer])
 
 
