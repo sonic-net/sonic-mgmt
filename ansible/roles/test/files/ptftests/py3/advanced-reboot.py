@@ -2401,16 +2401,16 @@ class ReloadTest(BaseTest):
         self.assertTrue(packets, "Sniffer failed to capture any traffic")
         self.fails['dut'].clear()
         prev_payload = None
+        received_counter = 0    # Counts packets from dut.
+        received_but_not_sent_packets = set()
+        sent_counter = 0
+        received_t1_to_vlan = 0
+        received_vlan_to_t1 = 0
+        missed_vlan_to_t1 = 0
+        missed_t1_to_vlan = 0
         if packets:
             prev_payload, prev_time = -1, 0
             sent_payload = 0
-            received_counter = 0    # Counts packets from dut.
-            received_but_not_sent_packets = set()
-            sent_counter = 0
-            received_t1_to_vlan = 0
-            received_vlan_to_t1 = 0
-            missed_vlan_to_t1 = 0
-            missed_t1_to_vlan = 0
             flooded_pkts = []
             self.disruption_start, self.disruption_stop = None, None
             for packet in packets:
@@ -2489,7 +2489,10 @@ class ReloadTest(BaseTest):
                             this_sent_packet_time = sent_packets[received_payload]
                             disrupt = this_sent_packet_time - prev_sent_packet_time
                         else:
-                            disrupt = (last_lost_sent_packet_time - prev_sent_packet_time) + self.send_interval
+                            disrupt = max(
+                                (last_lost_sent_packet_time - prev_sent_packet_time) + self.send_interval,
+                                (received_time - prev_time) - self.send_interval,
+                            )
 
                         # Add disrupt to the dict:
                         self.lost_packets[prev_payload] = (
