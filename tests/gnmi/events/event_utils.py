@@ -169,7 +169,7 @@ def find_test_vlan(duthost, tbinfo=None):
     Returns dictionary of vlan port name, dhcrelay process name, ipv4 address,
     dhc6relay process name, ipv6 address, and member interfaces
     """
-    is_ipv6_only = tbinfo and is_ipv6_only_topology(tbinfo)
+    is_ipv6_only = tbinfo is not None and is_ipv6_only_topology(tbinfo)
     vlan_brief = duthost.get_vlan_brief()
     for vlan in vlan_brief:
         dhcrelay_process = None
