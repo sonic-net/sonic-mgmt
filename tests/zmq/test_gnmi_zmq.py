@@ -44,7 +44,7 @@ def save_reload_config(duthost):
 
 def _wait_for_dut_stabilized(duthost):
     duthost.critical_services_tracking_list()
-    pytest_assert(wait_until(360, 10, 120, duthost.critical_services_fully_started),
+    pytest_assert(wait_until(360, 10, 0, duthost.critical_services_fully_started),
                   "Not all critical services are fully started")
     wait_critical_processes(duthost)
     pytest_assert(wait_until(360, 10, 0, check_interface_status_of_up_ports, duthost),
