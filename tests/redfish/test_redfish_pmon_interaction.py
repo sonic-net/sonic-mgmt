@@ -29,7 +29,6 @@ import pytest
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.assertions import pytest_require as pyrequire
 from tests.common.helpers.sonic_db import (
-    CONFIG_DB,
     STATE_DB,
     redis_del,
     redis_hgetall,
@@ -43,6 +42,7 @@ from tests.redfish.redfish_utils import (
     assert_status_ok,
     command_keys,
     host_is_settled_on,
+    require_host_safe_rack_mgr_alerts,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,10 +63,6 @@ MODULE_INFO_KEY = "CHASSIS_MODULE_TABLE|SWITCH-HOST"
 ALERT_TABLE = "RACK_MANAGER_ALERT"
 ALERT_KEY_GLOB = "{}|*".format(ALERT_TABLE)
 LEAK_KEY = "{}|Rack_level_leak".format(ALERT_TABLE)
-LEAK_CONTROL_POLICY_KEY = "LEAK_CONTROL_POLICY"
-# bmcctld defaults when LEAK_CONTROL_POLICY is absent (pmon-bmc-design.md 2.3.1).
-DEFAULT_RACK_MGR_LEAK_POLICY = "enabled"
-DEFAULT_RACK_MGR_CRITICAL_ALERT_ACTION = "syslog_only"
 
 BMCCTLD = "bmcctld"
 PMON_CONTAINER = "pmon"
@@ -151,16 +147,6 @@ def _leak_alert_is(bmc_duthost, severity):
     return redis_hgetall(bmc_duthost, STATE_DB, LEAK_KEY).get("leak") == severity
 
 
-def _rack_mgr_policy(bmc_duthost):
-    """Effective rack manager alert policy: CONFIG_DB LEAK_CONTROL_POLICY over bmcctld defaults."""
-    policy = {
-        "rack_mgr_leak_policy": DEFAULT_RACK_MGR_LEAK_POLICY,
-        "rack_mgr_critical_alert_action": DEFAULT_RACK_MGR_CRITICAL_ALERT_ACTION,
-    }
-    policy.update(redis_hgetall(bmc_duthost, CONFIG_DB, LEAK_CONTROL_POLICY_KEY))
-    return policy
-
-
 def _bmcctld_pid(bmc_duthost):
     status, pid = bmc_duthost.get_pmon_daemon_status(BMCCTLD)
     return pid if status == "RUNNING" else -1
@@ -228,15 +214,12 @@ def critical_alert_blocks_power_on(bmc_duthost):
     bmcctld only checks RACK_MANAGER_ALERT when rack_mgr_leak_policy is enabled,
     and on a CRITICAL alert it dispatches rack_mgr_critical_alert_action. The
     interlock is observable without a power change only when that action is
-    syslog_only.
+    syslog_only. The policy is read from LEAK_CONTROL_POLICY|policy as bmcctld
+    reads it, and a policy that cannot be read skips the test.
     """
-    policy = _rack_mgr_policy(bmc_duthost)
-    logger.info("Effective rack manager alert policy: {}".format(policy))
+    policy = require_host_safe_rack_mgr_alerts(bmc_duthost, CRITICAL_LEAK_PAYLOAD)
     pyrequire(policy["rack_mgr_leak_policy"] != "disabled",
               "LEAK_CONTROL_POLICY rack_mgr_leak_policy=disabled, bmcctld ignores rack manager alerts")
-    pyrequire(policy["rack_mgr_critical_alert_action"] == "syslog_only",
-              "LEAK_CONTROL_POLICY rack_mgr_critical_alert_action={!r} would act on the switch host; "
-              "refusing to inject a CRITICAL rack manager alert".format(policy["rack_mgr_critical_alert_action"]))
 
 
 @pytest.fixture(scope="function")
