@@ -365,7 +365,11 @@ def reboot_smartswitch(duthost, pool, reboot_type=REBOOT_TYPE_COLD, reboot_helpe
 def check_dshell_ready(duthost):
     show_command = "sudo show platform npu rx cgm_global"
     err_msg = "debug shell server for asic 0 is not running"
+    enable_cmd = "config platform cisco sdk-debug enable"
     output = duthost.command(show_command)['stdout']
+    if enable_cmd in output:
+        duthost.command(f"sudo {enable_cmd}", module_ignore_errors=True)
+        output = duthost.command(show_command)['stdout']
     if err_msg in output:
         return False
     return True
