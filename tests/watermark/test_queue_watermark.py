@@ -2,6 +2,8 @@ import pytest
 import logging
 import time
 import ptf.testutils as testutils
+from functools import partial
+from shlex import quote
 
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
@@ -22,15 +24,20 @@ PACKET_SIZE = 128  # total size of each packet in bytes
 TOLERANCE = 5
 
 
-def apply_blocking_scheduler(duthost, egress_ports, queues):
+def apply_blocking_scheduler(request, duthost, egress_ports, queues):
     """
     For each egress port, sets the scheduler of each specified queue to the blocking scheduler.
     """
+    sonic_db_cli = get_sonic_db_cli()
     for port in egress_ports:
         for queue in queues:
+            # Unblock each queue before the next traffic type or IP version reuses it.
+            field = f"'QUEUE|{port}|{queue}' 'scheduler'"
+            original = duthost.shell(f"{sonic_db_cli} CONFIG_DB HGET {field}")["stdout"].strip()
+            restore = f"HSET {field} {quote(original)}" if original else f"HDEL {field}"
+            request.addfinalizer(partial(duthost.shell, f"{sonic_db_cli} CONFIG_DB {restore}"))
             logger.info(f"Setting the scheduler of {port}|{queue} to '{BLOCKING_SCHEDULER}'...")
-            duthost.shell(f"{get_sonic_db_cli()} CONFIG_DB HSET 'QUEUE|{port}|{queue}' "
-                          f"'scheduler' '{BLOCKING_SCHEDULER}'")
+            duthost.shell(f"{sonic_db_cli} CONFIG_DB HSET {field} '{BLOCKING_SCHEDULER}'")
     logger.info(f"Waiting {ASIC_DB_SYNC_TIME} seconds for the configuration to take effect...")
     time.sleep(ASIC_DB_SYNC_TIME)  # Wait for the configuration to take effect
 
@@ -82,7 +89,7 @@ class QueueWatermarkTest(WatermarkTestBase):
 
     @pytest.mark.dualtor_active_standby_toggle_to_upper_tor
     @pytest.mark.dualtor_active_active_setup_standby_on_lower_tor
-    def test_watermarks(self, duthost, ptfadapter, setup):
+    def test_watermarks(self, request, duthost, ptfadapter, setup):
         """
         Blocks selected egress queues and then sends IPv4/IPv6 packets to the blocked queues and verifies
         that both the persistent and user watermarks for the corresponding queues are increased as expected,
@@ -90,7 +97,7 @@ class QueueWatermarkTest(WatermarkTestBase):
         """
         queues = list(setup["container_to_dscp"].keys())
         ports = setup["egress_ports"]
-        apply_blocking_scheduler(duthost, ports, queues)
+        apply_blocking_scheduler(request, duthost, ports, queues)
         run_queue_watermark_test(duthost, ptfadapter, setup)
 
 
