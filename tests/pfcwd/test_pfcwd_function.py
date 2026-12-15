@@ -305,39 +305,42 @@ class PfcPktCntrs(object):
         if self.asic_type == 'vs':
             logger.info("Skipping get packet cnt on vs")
             return
+        queue_cntrs = self.cntr_val.setdefault(queue_oid, dict())
         test_state = ['end', 'begin']
         state = test_state[begin]
-        self.cntr_val["tx_{}".format(state)] = int(PfcCmd.counter_cmd(self.dut, queue_oid, self.pkt_cntrs_tx[0]))
+        queue_cntrs["tx_{}".format(state)] = int(PfcCmd.counter_cmd(self.dut, queue_oid, self.pkt_cntrs_tx[0]))
         if self.check_rx:
-            self.cntr_val["rx_{}".format(state)] = int(
+            queue_cntrs["rx_{}".format(state)] = int(
                 PfcCmd.counter_cmd(self.dut, queue_oid, self.pkt_cntrs_rx[0]))
 
         if not begin:
-            self.cntr_val["tx_last"] = int(PfcCmd.counter_cmd(self.dut, queue_oid, self.pkt_cntrs_tx[1]))
+            queue_cntrs["tx_last"] = int(PfcCmd.counter_cmd(self.dut, queue_oid, self.pkt_cntrs_tx[1]))
             if self.check_rx:
-                self.cntr_val["rx_last"] = int(
+                queue_cntrs["rx_last"] = int(
                     PfcCmd.counter_cmd(self.dut, queue_oid, self.pkt_cntrs_rx[1]))
 
-    def verify_pkt_cnts(self, port_type, pkt_cnt):
+    def verify_pkt_cnts(self, queue_oid, port_type, pkt_cnt):
         """
         Validate the packet cnts after the test
 
         Args:
+            queue_oid(string) : queue oid
             port_type(string) : the type of port (eg. portchannel, vlan, interface)
             pkt_cnt(int) : Number of test packets sent from the PTF
         """
         if self.asic_type == 'vs':
             logger.info("Skipping packet cnt check on vs")
             return
+        queue_cntrs = self.cntr_val[queue_oid]
         logger.info("--- Checking Tx {} cntrs ---".format(self.tx_action))
-        tx_diff = self.cntr_val["tx_end"] - self.cntr_val["tx_begin"]
+        tx_diff = queue_cntrs["tx_end"] - queue_cntrs["tx_begin"]
         if (port_type in ['vlan', 'interface'] and tx_diff != pkt_cnt) or tx_diff <= 0:
-            err_msg = self.err_msg_tx[0].format(self.cntr_val["tx_begin"], self.cntr_val["tx_end"], pkt_cnt, tx_diff)
+            err_msg = self.err_msg_tx[0].format(queue_cntrs["tx_begin"], queue_cntrs["tx_end"], pkt_cnt, tx_diff)
             pytest.fail(err_msg)
 
-        if (port_type in ['vlan', 'interface'] and self.cntr_val["tx_last"] != pkt_cnt) \
-                or self.cntr_val["tx_last"] <= 0:
-            err_msg = self.err_msg_tx[1].format(pkt_cnt, self.cntr_val["tx_last"])
+        if (port_type in ['vlan', 'interface'] and queue_cntrs["tx_last"] != pkt_cnt) \
+                or queue_cntrs["tx_last"] <= 0:
+            err_msg = self.err_msg_tx[1].format(pkt_cnt, queue_cntrs["tx_last"])
             pytest.fail(err_msg)
 
         if not self.check_rx:
@@ -345,14 +348,14 @@ class PfcPktCntrs(object):
             return
 
         logger.info("--- Checking Rx {} cntrs ---".format(self.rx_action))
-        rx_diff = self.cntr_val["rx_end"] - self.cntr_val["rx_begin"]
+        rx_diff = queue_cntrs["rx_end"] - queue_cntrs["rx_begin"]
         if (port_type in ['vlan', 'interface'] and rx_diff != pkt_cnt) or rx_diff <= 0:
-            err_msg = self.err_msg_rx[0].format(self.cntr_val["rx_begin"], self.cntr_val["rx_end"], pkt_cnt, rx_diff)
+            err_msg = self.err_msg_rx[0].format(queue_cntrs["rx_begin"], queue_cntrs["rx_end"], pkt_cnt, rx_diff)
             pytest.fail(err_msg)
 
-        if (port_type in ['vlan', 'interface'] and self.cntr_val["rx_last"] != pkt_cnt) \
-                or self.cntr_val["rx_last"] <= 0:
-            err_msg = self.err_msg_rx[1].format(pkt_cnt, self.cntr_val["rx_last"])
+        if (port_type in ['vlan', 'interface'] and queue_cntrs["rx_last"] != pkt_cnt) \
+                or queue_cntrs["rx_last"] <= 0:
+            err_msg = self.err_msg_rx[1].format(pkt_cnt, queue_cntrs["rx_last"])
             pytest.fail(err_msg)
 
 
@@ -887,7 +890,8 @@ class TestPfcwdFunc(SetupPfcwdFunc):
             logger.info("--- Storm restoration path for port {} ---".format(port))
             self.storm_restore_path(dut, loganalyzer, port, action)
             logger.info("--- Verify PFCwd counters for port {} ---".format(port))
-            self.stats.verify_pkt_cnts(self.pfc_wd['port_type'], self.pfc_wd['test_pkt_count'])
+            self.stats.verify_pkt_cnts(
+                self.queue_oid, self.pfc_wd['port_type'], self.pfc_wd['test_pkt_count'])
 
     def run_no_traffic_test(self, dut, port):
         """
@@ -1022,12 +1026,12 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                     self.run_test(self.dut, port, action)
 
                 finally:
-                    if self.storm_hndle:
-                        logger.info("--- Stop pfc storm on port {}".format(port))
-                        self.storm_hndle.stop_storm()
-                    else:
+                    if self.pfc_wd.get('fake_storm'):
                         logger.info("--- Disabling fake storm on port {} queue {}".format(port, self.queue_oid))
                         PfcCmd.set_storm_status(self.dut, self.queue_oid, "disabled")
+                    elif self.storm_hndle:
+                        logger.info("--- Stop pfc storm on port {}".format(port))
+                        self.storm_hndle.stop_storm()
                     logger.info("--- Stop PFC WD ---")
                     self.dut.command("pfcwd stop")
 
@@ -1101,12 +1105,14 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                         " which is necessary for PFCwd test setup.")
 
         for count in range(2):
+            storm_states = []
             try:
                 for idx, port in enumerate(selected_ports):
                     logger.info("")
                     logger.info("--- Testing on {} ---".format(port))
                     self.setup_test_params(
                         port, setup_info['vlan'], init=not idx, toggle=idx and count, ip_version=ip_version)
+                    storm_states.append((port, self.queue_oid, self.pfc_wd['fake_storm'], self.pfc_wd['queue_index']))
                     self.traffic_inst = SendVerifyTraffic(
                                                           self.ptf,
                                                           duthost.get_dut_iface_mac(self.pfc_wd['rx_port'][0]),
@@ -1123,6 +1129,20 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                     self.run_test(self.dut, port, "drop", detect=False)
 
             finally:
+                for port, queue_oid, is_fake_storm, queue_idx in storm_states:
+                    if is_fake_storm:
+                        logger.info("--- Disabling fake storm on port {} queue {}".format(port, queue_oid))
+                        PfcCmd.set_storm_status(self.dut, queue_oid, "disabled")
+                    elif self.storm_hndle:
+                        if self.dut.facts['asic_type'] != 'vs':
+                            peer_dev = self.ports[port]['peer_device']
+                            peer_info = {'peerdevice': peer_dev,
+                                         'hwsku': self.peer_dev_list[peer_dev],
+                                         'pfc_fanout_interface': self.neighbors[port]['peerport']}
+                            self.storm_hndle.update_queue_index(queue_idx)
+                            self.storm_hndle.update_peer_info(peer_info)
+                        logger.info("--- Stop pfc storm on port {}".format(port))
+                        self.storm_hndle.stop_storm()
                 logger.info("--- Stop PFC WD ---")
                 self.dut.command("pfcwd stop")
 
@@ -1224,7 +1244,10 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                 self.dut.command("pfcwd stop")
 
         finally:
-            if self.storm_hndle:
+            if self.pfc_wd.get('fake_storm'):
+                logger.info("--- Disabling fake storm on port {} queue {}".format(port, self.queue_oid))
+                PfcCmd.set_storm_status(self.dut, self.queue_oid, "disabled")
+            elif self.storm_hndle:
                 logger.info("--- Stop pfc storm on port {}".format(port))
                 self.storm_hndle.stop_storm()
             # restore alpha
@@ -1336,12 +1359,12 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                     pytest.fail(result)
 
             finally:
-                if self.storm_hndle:
-                    logger.info("--- Stop PFC storm on port {}".format(port))
-                    self.storm_hndle.stop_storm()
-                else:
+                if self.pfc_wd.get('fake_storm'):
                     logger.info("--- Disabling fake storm on port {} queue {}".format(port, self.queue_oid))
                     PfcCmd.set_storm_status(self.dut, self.queue_oid, "disabled")
+                elif self.storm_hndle:
+                    logger.info("--- Stop PFC storm on port {}".format(port))
+                    self.storm_hndle.stop_storm()
                 logger.info("--- Stop PFCWD ---")
                 self.dut.command("pfcwd stop")
 
