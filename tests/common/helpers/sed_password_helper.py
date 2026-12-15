@@ -439,9 +439,9 @@ class SED_Change_Password_Mellanox(SED_Change_Password_General):
             Skips test if not.
         """
         logger.info("Check SED-enabled NVME disk exists")
-        scan = duthost.shell("sedutil-cli --scan | grep -q '/dev/nvme'", module_ignore_errors=True)
+        scan = duthost.shell("sedutil-cli --scan | grep -qE '^/dev/nvme[0-9]+ +2 '", module_ignore_errors=True)
         if scan['rc'] != 0:
-            pytest.skip("No SED-enabled NVME disk found")
+            pytest.skip("No OPAL 2 SED-enabled NVME disk found")
 
         super().verify_sed_pass_change_feature_enabled(duthost)
 

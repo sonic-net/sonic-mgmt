@@ -267,7 +267,7 @@ def test_reboot_recovery_interrupted_change(duthosts, enum_rand_one_per_hwsku_ho
                 try:
                     vendor_sed_class.set_disk_sed_password(duthost, old_pass, new_pass)
                     disk_updated = True
-                except Exception:
+                except BaseException:
                     # sedutil-cli can change the disk and still fail (lost SSH, etc.).
                     # Probe the new password so teardown restores the password that unlocks.
                     disk_updated = vendor_sed_class.verify_sed_pass_works(duthost, new_pass)
