@@ -87,13 +87,18 @@ def read_counters_when_ready(duthost, portstat_checks, rif_support=False, rif_ch
     raises ValueError naming the exact counter and interface.
     """
     snapshot = {"portstat": None, "rif": None}
+    last_error = [None]
 
     def _poll():
-        portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
-        rif_counter_out = None
-        if rif_support:
-            rif_counter_out = parse_rif_counters(
-                duthost.command("show interfaces counters rif")["stdout_lines"])
+        try:
+            portstat_out = parse_portstat(duthost.command("portstat")["stdout_lines"])
+            rif_counter_out = None
+            if rif_support:
+                rif_counter_out = parse_rif_counters(
+                    duthost.command("show interfaces counters rif")["stdout_lines"])
+        except Exception as exc:
+            last_error[0] = exc
+            raise
         snapshot["portstat"] = portstat_out
         snapshot["rif"] = rif_counter_out
         if not are_counters_numeric(portstat_out, portstat_checks):
@@ -103,6 +108,12 @@ def read_counters_when_ready(duthost, portstat_checks, rif_support=False, rif_ch
         return True
 
     if not wait_until(timeout, 1, 0, _poll):
+        if snapshot["portstat"] is None or (rif_support and snapshot["rif"] is None):
+            raise RuntimeError(
+                "Failed to read counter snapshot within {}s timeout (last error: {!r})".format(
+                    timeout, last_error[0]
+                )
+            ) from last_error[0]
         logger.warning("Counters remained 'N/A' after %ss timeout", timeout)
     return snapshot["portstat"], snapshot["rif"]
 
