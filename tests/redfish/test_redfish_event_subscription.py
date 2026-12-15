@@ -94,6 +94,12 @@ PTF_RECEIVER_PKILL = "pkill -f '[p]ython3 {}' || true".format(PTF_RECEIVER_SCRIP
 # bmcweb delivers asynchronously and the PTF receiver's output is read over SSH per poll.
 DELIVERY_TIMEOUT = 30
 DELIVERY_POLL = 2
+# Upper bound for a STATE_DB change to become visible over Redfish. The
+# sonic-redfish design (section 5.2) gives a typical latency below 1 second for
+# its event-driven updates; the bound is looser so a busy BMC does not fail,
+# and still far below the bridge's 30 second polling fallback.
+PROPAGATION_BOUND = 5
+PROPAGATION_POLL = 0.2
 NO_DELIVERY_SETTLE = 8
 BMCWEB_READY_TIMEOUT = 90
 BRIDGE_READY_TIMEOUT = 60
@@ -1013,6 +1019,50 @@ class TestRedfishEventSubscription:
             assert_field_equals(body, "Id", LEAK_SENSOR)
             logger.info("Verified %s DetectorState=%s Health=%s", LEAK_ORIGIN, state,
                         body.get("Status", {}).get("Health"))
+
+    def test_leak_state_propagation_latency(self, redfish_client, leak_event):
+        """
+        A STATE_DB change is visible over Redfish within the propagation bound.
+
+        sonic-dbus-bridge follows STATE_DB through keyspace notifications, so
+        a change does not wait for its polling fallback. The synthetic leak
+        sensor is moved OK -> Warning -> OK and the LeakDetector resource is
+        read until it reports each state. The clock starts when the STATE_DB
+        write has returned and only a GET sent within PROPAGATION_BOUND
+        seconds counts, so the time the write command itself takes cannot
+        fail the test. MINOR is used so nothing CRITICAL is injected.
+        """
+        def _detector_state():
+            try:
+                response = redfish_client.get(LEAK_ORIGIN)
+            except requests.exceptions.RequestException as e:
+                return "no answer ({})".format(e)
+            if response.status_code != 200:
+                return "HTTP {}".format(response.status_code)
+            return response.json().get("DetectorState")
+
+        pytest_assert(_detector_state() == "OK",
+                      "{} must report DetectorState OK before the measurement".format(LEAK_ORIGIN))
+
+        for state in ("Warning", "OK"):
+            leak_event(state)
+            written = time.monotonic()
+            seen = None
+            while True:
+                elapsed = time.monotonic() - written
+                if elapsed > PROPAGATION_BOUND:
+                    break
+                seen = _detector_state()
+                if seen == state:
+                    break
+                time.sleep(PROPAGATION_POLL)
+            pytest_assert(
+                seen == state and elapsed <= PROPAGATION_BOUND,
+                "{} did not report DetectorState {} within {}s of the {} write, last answer: {}".format(
+                    LEAK_ORIGIN, state, PROPAGATION_BOUND, LEAK_SENSOR_KEY, seen)
+            )
+            logger.info("Verified %s DetectorState=%s visible %.2fs after the %s write (bound %ss)",
+                        LEAK_ORIGIN, state, elapsed, LEAK_SENSOR_KEY, PROPAGATION_BOUND)
 
     def test_leak_detector_resource_shape(self, redfish_client, leak_event):
         """
