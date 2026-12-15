@@ -47,7 +47,8 @@ def ignore_host_lane_count_loganalyzer(enum_rand_one_per_hwsku_frontend_hostname
         # when loganalyzer is disabled, the object could be None
         if loganalyzer:
             ignoreRegex = [
-                (".*ERR pmon#xcvrd.*: no suitable app for the port appl .* host_lane_count [0-9] host_speed.*"),
+                (".*ERR pmon#(?:xcvrd|CmisManagerTask).*: no suitable app for the port appl .* "
+                 "host_lane_count [0-9] host_speed.*"),
             ]
             loganalyzer[enum_rand_one_per_hwsku_frontend_hostname].ignore_regex.extend(ignoreRegex)
 
@@ -83,13 +84,22 @@ def setup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo):
     up_ports = list(minigraph_facts['minigraph_ports'].keys())
     default_interfaces = list(port_alias_facts['port_name_map'].keys())
     minigraph_portchannels = minigraph_facts['minigraph_portchannels']
-    port_speed_facts = port_alias_facts['port_speed']
-    if not port_speed_facts:
-        all_vars = duthost.host.options['variable_manager'].get_vars()
-        iface_speed = all_vars['hostvars'][duthost.hostname]['iface_speed']
-        iface_speed = str(iface_speed)
-        port_speed_facts = {_: iface_speed for _ in
-                            list(port_alias_facts['port_alias_map'].keys())}
+    # Read the configured speed from CONFIG_DB rather than port_config.ini.
+    # port_alias_facts['port_speed'] reflects the hardware default in
+    # port_config.ini which the minigraph routinely overrides to match
+    # the connected fanout (e.g. 400G). Using the hardware default as
+    # `native_speed` causes test_config_interface_speed to
+    # "restore" the port to a speed the fanout does not support, leaving the
+    # link oper-down for every subsequent test on that port.
+    port_speed_by_intf = {}
+    for intf in default_interfaces:
+        asic = duthost.asic_instance(duthost.get_port_asic_instance(intf).asic_index)
+        speed = duthost.command(
+            'sudo {} CONFIG_DB HGET "PORT|{}" speed'.format(asic.sonic_db_cli, intf)
+        )['stdout'].strip()
+        if speed:
+            port_speed_by_intf[intf] = speed
+    port_speed_fallback = port_alias_facts['port_speed'] or {}
 
     port_alias = list()
     port_name_map = dict()
@@ -105,7 +115,8 @@ def setup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo):
         port_alias.append(port_alias_new)
         port_name_map[item] = port_alias_new
         port_alias_map[port_alias_new] = item
-        port_speed[port_alias_new] = port_speed_facts[port_alias_old]
+        port_speed[port_alias_new] = (port_speed_by_intf.get(item)
+                                      or port_speed_fallback.get(port_alias_old))
 
         # sonic-db-cli command
         db_cmd = 'sudo {} CONFIG_DB HSET "PORT|{}" alias {}'\
@@ -444,40 +455,62 @@ class TestShowInterfaces():
     def test_show_interfaces_counter(self, setup, setup_config_mode):
         """
         Checks whether 'show interfaces counter' lists the interface names
-        as per the configured naming mode
+        as per the configured naming mode.
+
+        Interfaces not present in the frontend port mappings, such as
+        SmartSwitch internal backplane ports, are ignored. At least one
+        mapped frontend interface must be present for the test to pass.
         """
         dutHostGuest, mode, ifmode = setup_config_mode
         regex_int = re.compile(r'(\S+)(\d+)')
-        interfaces = list()
+        interfaces = []
 
-        show_intf_counter = dutHostGuest.shell('SONIC_CLI_IFACE_MODE={} show interfaces counter'.format(ifmode))
-        logger.info('show_intf_counter:\n{}'.format(show_intf_counter['stdout']))
+        show_intf_counter = dutHostGuest.shell(
+            'SONIC_CLI_IFACE_MODE={} show interfaces counter'.format(ifmode)
+        )
+        logger.info(
+            'show_intf_counter:\n{}'.format(show_intf_counter['stdout'])
+        )
 
         for line in show_intf_counter['stdout_lines']:
-            line = line.strip()
-            if regex_int.match(line):
-                interfaces.append(regex_int.match(line).group(0))
+            match = regex_int.match(line.strip())
+            if match:
+                interfaces.append(match.group(0))
 
-        assert (len(interfaces) > 0), (
-            "No interfaces were found in the output of 'show interfaces counter'. "
+        assert interfaces, (
+            "No interfaces were found in the output of "
+            "'show interfaces counter'. "
             "Expected at least one interface entry, but none were found.\n"
             "Parsed interfaces: {}"
         ).format(interfaces)
 
-        for item in interfaces:
-            if mode == 'alias':
-                assert item in setup['port_alias'], (
-                    "Interface '{}' not found in the list of port aliases. "
-                    "Expected the interface to match a known port alias in the test setup.\n"
-                    "Port aliases in setup: {}"
-                ).format(item, setup['port_alias'])
+        expected_interfaces = None
+        if mode == 'alias':
+            expected_interfaces = setup['port_alias']
+        elif mode == 'default':
+            expected_interfaces = setup['default_interfaces']
+        else:
+            pytest.fail(
+                "Unsupported interface naming mode: '{}'".format(mode)
+            )
 
-            elif mode == 'default':
-                assert item in setup['default_interfaces'], (
-                    "Interface '{}' not found in the list of default interfaces. "
-                    "Expected the interface to match a known default interface in the test setup.\n"
-                    "Default interfaces in setup: {}"
-                ).format(item, setup['default_interfaces'])
+        assert expected_interfaces is not None, (
+            "Failed to resolve expected interfaces for naming mode '{}'"
+        ).format(mode)
+
+        matched_interfaces = set(interfaces) & set(expected_interfaces)
+
+        assert matched_interfaces, (
+            "No mapped frontend interfaces were found in the output of "
+            "'show interfaces counter'.\n"
+            "Naming mode: {}\n"
+            "Parsed interfaces: {}\n"
+            "Expected interfaces: {}"
+        ).format(
+            mode,
+            interfaces,
+            expected_interfaces
+        )
 
     def test_show_interfaces_description(self, setup_config_mode, sample_intf):
         """
@@ -777,6 +810,10 @@ class TestShowQueue():
 
             configDbCli = SonicDbCli(asic, "CONFIG_DB")
             buffer_queue_keys = configDbCli.get_keys("BUFFER_QUEUE|*", raise_error_when_not_found=False)
+            if not buffer_queue_keys:
+                if tbinfo["topo"]["type"] in ("uma", "lma"):
+                    pytest.skip("Buffer queues are not configured on DMA topologies")
+                pytest.fail("No BUFFER_QUEUE entries found in CONFIG_DB")
             interfaces = set()
 
             for key in buffer_queue_keys:
@@ -797,9 +834,9 @@ class TestShowQueue():
                     # so fields[-3] is the namespace. Filter by it to match per-ASIC query scope.
                     # On non-T2 multi-ASIC, SonicDbCli(asic) already queries per-ASIC CONFIG_DB,
                     # keys are just BUFFER_QUEUE|Ethernet0|0-2, so fields[-3] is "BUFFER_QUEUE"
-                    # and must NOT be filtered.
-                    if (duthost.is_multi_asic and tbinfo["topo"]["type"] == "t2"
-                            and fields[-3] != asic.namespace):
+                    # and must NOT be filtered. Single-ASIC VOQ keys also carry an ASIC field
+                    # (e.g. 'Asic0') while asic.namespace is None, so match on asic_index instead.
+                    if len(fields) == 5 and fields[-3].lower() != "asic{}".format(asic.asic_index):
                         continue
                     interfaces.add(fields[-2])
                 except IndexError:
@@ -815,6 +852,8 @@ class TestShowQueue():
             intfsChecked = 0
             if mode == 'alias':
                 for intf in interfaces:
+                    if intf not in setup['port_name_map']:
+                        continue
                     alias = setup['port_name_map'][intf]
                     assert (
                         re.search(QUEUE_COUNTERS_RE_FMT.format(alias), queue_counter) is not None
@@ -1262,7 +1301,8 @@ class TestConfigInterface():
                       "LLDP neighbor should exist for interface {}".format(test_intf))
 
     def test_config_interface_speed(self, setup_config_mode, sample_intf,
-                                    duthosts, enum_rand_one_per_hwsku_frontend_hostname,
+                                    duthosts, fanouthosts,
+                                    enum_rand_one_per_hwsku_frontend_hostname,
                                     ignore_host_lane_count_loganalyzer):
         """
         Checks whether 'config interface speed <intf> <speed>' sets
@@ -1284,8 +1324,23 @@ class TestConfigInterface():
         # testbed is configured at a non-platform-default speed.
         if supported_speeds is not None and native_speed in supported_speeds:
             supported_speeds.remove(native_speed)
+            # Skip speeds the connected fanout will not negotiate. A mismatch
+            # leaves the link oper-down past the test, breaking every
+            # subsequent test on this port.
+            fanout, fanout_port = fanout_switch_port_lookup(
+                fanouthosts, duthost.hostname, interface)
+            if fanout is not None:
+                fanout_speeds = fanout.get_supported_speeds(fanout_port) or []
+                supported_speeds = [s for s in supported_speeds if s in fanout_speeds]
         # Set speed to configure
         configure_speed = supported_speeds[0] if supported_speeds else native_speed
+        # Arista-7060XE7: an in-place change to a speed far from the native one (e.g. 800G to 100G)
+        # also changes the other port of the same cage, and the native speed cannot be restored in
+        # place; the ports must be removed and re-added (config interface breakout, or config reload).
+        # Use the closest lower speed, which can be changed and restored in place.
+        if 'Arista-7060XE7' in duthost.facts['hwsku'] and supported_speeds:
+            lower = [s for s in supported_speeds if int(s) < int(native_speed)]
+            configure_speed = max(lower, key=int) if lower else min(supported_speeds, key=int)
 
         ignore_host_lane_count_loganalyzer(ignore_condition=duthost.facts['hwsku'] in ["Arista-7060X6-64PE-P32O64",
                                                                                        "Arista-7060X6-64PE-P64"])

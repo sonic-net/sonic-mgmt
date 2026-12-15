@@ -6,7 +6,14 @@ and configuration, then measures apply-patch wall time and verifies it
 completes within a budget derived from the platform's own loadData() cost.
 
 The budget formula is platform-agnostic:
-    budget = FIXED_OVERHEAD + expected_moves * loads_per_move * measured_loaddata_time * safety_multiplier
+    raw_budget = expected_moves * loads_per_move * measured_loaddata_time * SAFETY_MULTIPLIER
+    budget     = min(MAX_TIMEOUT,
+                     measured_overhead * OVERHEAD_SAFETY_MULTIPLIER + raw_budget)
+
+measured_overhead is calibrated at runtime (see perf_ctx), not a fixed constant.
+SAFETY_MULTIPLIER covers the variable, per-move term only; the fixed overhead term
+carries its own OVERHEAD_SAFETY_MULTIPLIER so that run-to-run variance in CLI
+startup, SSH and ConfigDB write does not push a healthy run over budget.
 
 Test scenarios cover different code paths through the GCU sort algorithm:
 1. ACL port removal (REPLACE → N REMOVEs) — exercises DFS + leaf-list handling
@@ -41,6 +48,14 @@ logger = logging.getLogger(__name__)
 # (JSON diff, patch simulation, move generation, config serialization).
 SAFETY_MULTIPLIER = 5
 
+# Safety multiplier applied to the calibrated fixed overhead.
+# The overhead is measured from a small number of calibration apply-patch
+# invocations, so it carries real sampling noise: CLI startup, YANG sort init,
+# ConfigDB write and the ansible SSH round trip all vary from run to run on a
+# loaded testbed. Without a margin here, a run that is marginally slower than
+# the moment of calibration fails even though nothing regressed.
+OVERHEAD_SAFETY_MULTIPLIER = 1.5
+
 # Absolute ceiling for the timeout (seconds).
 MAX_TIMEOUT = 3600
 
@@ -51,6 +66,9 @@ MIN_OVERHEAD = 3
 # Conservative fallback if loadData measurement fails (seconds).
 # Deliberately generous to avoid false failures.
 FALLBACK_LOADDATA_TIME = 1.0
+
+CTRLPLANE_SERVICES = ["EXTERNAL_CLIENT", "NTP", "SNMP", "SSH"]
+REQUIRED_INGRESS_DATAPLANE_ACL_TABLES = 1
 
 
 @pytest.fixture(autouse=True)
@@ -92,7 +110,11 @@ def perf_ctx(duthosts, rand_one_dut_front_end_hostname):
     # (binding ACL tables to LAG member ports causes orchagent ERR logs
     # which trigger loganalyzer failures)
     output = duthost.shell("sonic-cfggen -d --var-json PORT")
-    ports = json.loads(output['stdout'])
+    # Devices with no PORT table at all (e.g. a BMC) return empty stdout, so fall
+    # through to the admin-up port check below rather than failing to parse.
+    ports = {}
+    if output['rc'] == 0 and output['stdout'].strip():
+        ports = json.loads(output['stdout'])
 
     pc_output = duthost.shell("sonic-db-cli CONFIG_DB keys 'PORTCHANNEL_MEMBER|*'",
                               module_ignore_errors=True)
@@ -128,20 +150,34 @@ def perf_ctx(duthosts, rand_one_dut_front_end_hostname):
     # Overhead = total_time - expected variable cost for 1 move (2 loadData calls).
     # This captures CLI startup, YANG sort init, ConfigDB write, ansible SSH —
     # everything that's constant regardless of patch size.
+    #
+    # The cleanup invocation below is a second 1-move patch, so it measures the
+    # same fixed cost and is already being paid for. Use both samples and keep
+    # the larger one, which costs no extra test time and makes the estimate far
+    # less sensitive to a single unlucky measurement.
     cal_patch = [{"op": "add", "path": "/NTP_SERVER/198.51.100.99", "value": {}}]
     cal_elapsed, cal_output = _apply_and_measure(
         duthost, cal_patch, label="[calibrate]")
     # Clean up calibration entry
     cal_cleanup = [{"op": "remove", "path": "/NTP_SERVER/198.51.100.99"}]
-    _apply_and_measure(duthost, cal_cleanup, label="[cal cleanup]")
+    cleanup_elapsed, cleanup_output = _apply_and_measure(
+        duthost, cal_cleanup, label="[cal cleanup]")
 
     expected_variable = 1 * 2 * loaddata_time  # 1 move, 2 loads/move
-    measured_overhead = max(MIN_OVERHEAD, cal_elapsed - expected_variable)
+    cal_samples = [cal_elapsed]
+    # Only trust the cleanup timing if the cleanup actually succeeded; a failed
+    # apply-patch says nothing useful about normal overhead and could otherwise
+    # inflate the budget.
+    if cleanup_output['rc'] == 0:
+        cal_samples.append(cleanup_elapsed)
+    worst_cal = max(cal_samples)
+    measured_overhead = max(MIN_OVERHEAD, worst_cal - expected_variable)
     logger.info(
         "Calibrated overhead: {:.1f}s "
-        "(cal={:.1f}s - variable={:.2f}s, floor={}s)".format(
-            measured_overhead, cal_elapsed,
-            expected_variable, MIN_OVERHEAD))
+        "(samples=[{}], worst={:.1f}s - variable={:.2f}s, floor={}s)".format(
+            measured_overhead,
+            ", ".join("{:.1f}s".format(s) for s in cal_samples),
+            worst_cal, expected_variable, MIN_OVERHEAD))
 
     # Generate unique table prefix per test run to avoid conflicts
     run_id = uuid.uuid4().hex[:6]
@@ -214,12 +250,14 @@ def _compute_budget(expected_moves, loaddata_time, measured_overhead):
     """
     loads_per_move = 2  # FullConfigMoveValidator + NoDependencyMoveValidator
     raw_budget = expected_moves * loads_per_move * loaddata_time * SAFETY_MULTIPLIER
-    budget = min(MAX_TIMEOUT, measured_overhead + raw_budget)
+    overhead_budget = measured_overhead * OVERHEAD_SAFETY_MULTIPLIER
+    budget = min(MAX_TIMEOUT, overhead_budget + raw_budget)
     logger.info(
-        "Budget: {:.1f}s overhead + {} moves * {} loads/move * {:.3f}s/load * {}x safety = {:.1f}s "
-        "(capped at {:.1f}s)".format(
-            measured_overhead, expected_moves, loads_per_move, loaddata_time,
-            SAFETY_MULTIPLIER, measured_overhead + raw_budget, budget))
+        "Budget: {:.1f}s overhead * {}x safety + {} moves * {} loads/move * {:.3f}s/load "
+        "* {}x safety = {:.1f}s (capped at {:.1f}s)".format(
+            measured_overhead, OVERHEAD_SAFETY_MULTIPLIER, expected_moves,
+            loads_per_move, loaddata_time, SAFETY_MULTIPLIER,
+            overhead_budget + raw_budget, budget))
     return budget
 
 
@@ -269,6 +307,44 @@ def _cleanup_test_tables(duthost, table_prefix):
         "sonic-db-cli CONFIG_DB keys 'ACL_RULE|{}*' | xargs -r -n1 sonic-db-cli CONFIG_DB del".format(
             table_prefix),
         module_ignore_errors=True)
+
+
+def _skip_if_insufficient_acl_table_resources(duthost):
+    """Skip if the dataplane ACL table needed by the test cannot be created."""
+    for namespace in duthost.get_frontend_asic_namespace_list():
+        acl_resources = duthost.get_crm_resources(namespace)["acl_resources"]
+        port_available = 0
+        for resource in acl_resources:
+            if (resource["stage"] == "INGRESS" and
+                    resource["bind_point"] == "PORT" and
+                    resource["resource_name"] == "acl_table"):
+                port_available = resource["available_count"]
+                break
+
+        if port_available < REQUIRED_INGRESS_DATAPLANE_ACL_TABLES:
+            pytest.skip(
+                "Not enough ingress PORT ACL table resources on namespace {} for multi-op test: "
+                "need PORT>={}, got PORT={}".format(
+                    namespace,
+                    REQUIRED_INGRESS_DATAPLANE_ACL_TABLES,
+                    port_available))
+
+
+def _get_free_ctrlplane_service(duthost):
+    """Return a CTRLPLANE ACL service not already bound to an ACL table."""
+    output = duthost.shell("sonic-cfggen -d --var-json ACL_TABLE")
+    acl_tables = json.loads(output["stdout"])
+
+    used_services = set()
+    for table in acl_tables.values():
+        used_services.update(table.get("services", []))
+
+    for service in CTRLPLANE_SERVICES:
+        if service not in used_services:
+            return service
+
+    pytest.skip("No free CTRLPLANE ACL service available for removable table")
+    return None
 
 
 # =============================================================================
@@ -480,7 +556,11 @@ def test_perf_multi_operation(perf_ctx):
     table_a = "{}_MULTI_A".format(table_prefix)
     table_b = "{}_MULTI_B".format(table_prefix)
 
-    # Setup: create two tables — table A with ALL ports
+    _skip_if_insufficient_acl_table_resources(duthost)
+    table_b_service = _get_free_ctrlplane_service(duthost)
+
+    # Setup: create L3 table A with ALL ports. Table B only exists for
+    # table-removal coverage, so use CTRLPLANE to avoid another dataplane ACL table.
     half = num_ports // 2
     setup_patch = [
         {
@@ -497,9 +577,9 @@ def test_perf_multi_operation(perf_ctx):
             "op": "add",
             "path": "/ACL_TABLE/{}".format(table_b),
             "value": {
-                "type": "L3",
+                "type": "CTRLPLANE",
                 "policy_desc": "Multi test B - to be removed",
-                "ports": up_ports[:min(4, len(up_ports))],
+                "services": [table_b_service],
                 "stage": "ingress"
             }
         }

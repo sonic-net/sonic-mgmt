@@ -24,8 +24,7 @@ agent Bfd shutdown
 !
 hostname {{ hostname }}
 !
-vrf definition MGMT
- rd 1:1
+vrf instance MGMT
 !
 spanning-tree mode mstp
 !
@@ -112,6 +111,9 @@ interface {{ bp_ifname }}
  no shutdown
 !
 router bgp {{ host['bgp']['asn'] }}
+ vrf MGMT
+  rd 1:1
+ exit
  router-id {{ host['interfaces']['Loopback0']['ipv4'] | ansible.utils.ipaddr('address') }}
  !
 {% if host['bgp']['confed_asn'] is defined and host['bgp']['confed_peers'] is defined %}
@@ -125,7 +127,10 @@ router bgp {{ host['bgp']['asn'] }}
  neighbor {{ remote_ip }} remote-as {{ asn }}
  neighbor {{ remote_ip }} maximum-routes 0
  neighbor {{ remote_ip }} description {{ asn }}
+{% if host['bgp']['confed_asn'] is not defined or host['bgp']['confed_peers'] is not defined %}
+{# Confed leaves share a member AS; without allowas-in they drop their own prefixes bounced back by the DUT as confed-external. #}
  neighbor {{ remote_ip }} allowas-in
+{% endif %}
  neighbor {{ remote_ip }} next-hop-self
 {% if remote_ip | ansible.utils.ipv6 %}
  address-family ipv6
