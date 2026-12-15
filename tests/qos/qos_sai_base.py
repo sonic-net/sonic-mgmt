@@ -4217,9 +4217,10 @@ def clear_pg_watermark(interface):
         counterpoll_configs = []
         for duthost in get_src_dst_asic_and_duts['all_duts']:
             for dut_asic in duthost.asics:
+                reader = redis_cli_argv(dut_asic, 'CONFIG_DB', use_tcp=False)
                 for group in ('WRED_ECN_QUEUE', 'WRED_ECN_PORT'):
                     key = 'FLEX_COUNTER_TABLE|{}'.format(group)
-                    fields = dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'hgetall', key])
+                    fields = dut_asic.run_redis_cmd(argv=reader + ['HGETALL', key])
                     counterpoll_configs.append((dut_asic, key, fields))
 
         try:
@@ -4239,9 +4240,10 @@ def clear_pg_watermark(interface):
                         ConterpollHelper.disable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
                     except Exception as e:  # VS/KVM counterpoll may not support -n namespace
                         logging.error(f"Failed to disable counterpoll for {dut_asic.hostname} with error: {e}")
+            writer = ['sonic-db-cli', '-s', '--authenticate', '--', 'CONFIG_DB']
             for dut_asic, key, fields in counterpoll_configs:
-                dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'del', key])
+                dut_asic.run_redis_cmd(argv=writer + ['DEL', key])
                 if fields:
-                    dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'hset', key] + fields)
+                    dut_asic.run_redis_cmd(argv=writer + ['HSET', key] + fields)
             for duthost in get_src_dst_asic_and_duts['all_duts']:
                 duthost.command("sudo config save -y")
