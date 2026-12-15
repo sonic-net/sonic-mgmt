@@ -71,7 +71,7 @@ def prepare(duts, reboot, path, mode, allow_tcp_exceptions=False):
                 raise ValueError('TCP exceptions require an explicitly scoped acceptance run')
             checked(dut, ['python3', '-c',
                           'import sys; sys.path.insert(0, {!r}); import redis_auth_startup as s; '
-                          's.check_topology(); s.configured_instances()'.format(str(Path(STARTUP).parent))])
+                          's.configured_instances(s.check_topology())'.format(str(Path(STARTUP).parent))])
         state['hosts'][dut.hostname] = {
             'original': original, 'original_mode': original_mode,
             'permissions': info.get('mode'), 'uid': info.get('uid'), 'gid': info.get('gid'),

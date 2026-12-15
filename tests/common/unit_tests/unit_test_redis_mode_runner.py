@@ -28,7 +28,7 @@ sys.exit(9 if os.environ.get('FAIL_STAGE') == action else 0)
 '''
 
 
-def run_hook(tmp_path, mode='enforce', fail='', skip='', main_rc=0, signal=False, no_state=False):
+def run_hook(tmp_path, mode='enforce', fail='', skip='', main_rc=0, signal=None, no_state=False):
     source = Path(__file__).resolve().parents[2] / 'run_tests.sh'
     text = source.read_text()
     functions = []
@@ -46,9 +46,11 @@ def run_hook(tmp_path, mode='enforce', fail='', skip='', main_rc=0, signal=False
         'LOG_PATH=' + shlex.quote(str(tmp_path / 'logs')),
         'PYTEST_COMMON_OPTS=""', 'TEST_METHOD=group',
         'EXTRA_PARAMETERS=' + shlex.quote('--redis-protection-mode=' + mode if mode else '')])
-    finish = 'kill -TERM $$' if signal else 'exit ' + str(main_rc)
+    finish = 'kill -{} $$'.format(signal) if signal else 'exit ' + str(main_rc)
     script.write_text(prelude + '\n' + '\n'.join(functions) + '\n' + text[start:end]
-                      + '\necho main >> "$EVENTS"\n' + finish + '\n')
+                      + '\nif [[ ${REDIS_PROTECTION_MODE} == enforce && '
+                      + '$(printenv SONIC_REDIS_MODE_ACTION) != run ]]; then exit 68; fi\n'
+                      + 'echo main >> "$EVENTS"\n' + finish + '\n')
     env = dict(os.environ, EVENTS=str(events), FAIL_STAGE=fail, SKIP_STAGE=skip,
                NO_STATE='yes' if no_state else 'no')
     result = subprocess.run(['bash', str(script)], env=env, capture_output=True, text=True, timeout=30)
@@ -89,8 +91,8 @@ def test_required_skips_fail_the_job(tmp_path, stage):
     assert events[-1] == 'restore'
 
 
-@pytest.mark.parametrize('signal,expected', [(False, 4), (True, 143)])
-def test_suite_failure_or_term_preserves_exit_and_restores(tmp_path, signal, expected):
+@pytest.mark.parametrize('signal,expected', [(None, 4), ('INT', 130), ('TERM', 143)])
+def test_suite_failure_or_signal_preserves_exit_and_restores(tmp_path, signal, expected):
     result, events = run_hook(tmp_path, main_rc=4, signal=signal)
     assert result.returncode == expected
     assert events[-2:] == ['after', 'restore']

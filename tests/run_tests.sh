@@ -677,6 +677,7 @@ if [[ -n ${REDIS_PROTECTION_MODE} ]]; then
     [[ -f ${SONIC_REDIS_MODE_STATE} ]] || exit 65
     REDIS_MODE_PREPARED=True
     redis_mode_acceptance before || exit 65
+    export SONIC_REDIS_MODE_ACTION=run
 fi
 
 if [[ x"${TEST_METHOD}" != x"debug" && x"${BYPASS_UTIL}" == x"False" ]]; then
