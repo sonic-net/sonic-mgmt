@@ -137,6 +137,7 @@ class AdvancedReboot:
         self.postRebootCheckScript = self.request.config.getoption("--post_reboot_check_script")
         self.bgpV4V6TimeDiff = self.request.config.getoption("--bgp_v4_v6_time_diff")
         self.new_docker_image = self.request.config.getoption("--new_docker_image")
+        self.serviceWarmRestartDataplaneCheck = self.request.config.getoption("--service_warm_restart_dataplane_check")
         self.neighborType = self.request.config.getoption("--neighbor_type")
         self.ceosNeighLacpMultiplier = self.request.config.getoption("--ceos_neighbor_lacp_multiplier")
         self.csonicNeighLacpMultiplier = self.request.config.getoption("--csonic_neighbor_lacp_multiplier")
@@ -973,6 +974,7 @@ class AdvancedReboot:
             "alt_password": passwords,
             "service_list": None if self.rebootType != 'service-warm-restart' else self.service_list,
             "service_data": None if self.rebootType != 'service-warm-restart' else self.service_data,
+            "service_warm_restart_dataplane_check": self.serviceWarmRestartDataplaneCheck,
             "neighbor_type": self.neighborType,
             "kvm_support": True,
             "ceos_neighbor_lacp_multiplier": self.ceosNeighLacpMultiplier,
