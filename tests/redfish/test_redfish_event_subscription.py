@@ -762,6 +762,24 @@ class TestRedfishEventSubscription:
         logger.info("Leak events advertised: %s registry=%s, %s resource type=%s", LEAK_REGISTRY,
                     LEAK_REGISTRY in prefixes, LEAK_RESOURCE_TYPE, LEAK_RESOURCE_TYPE in body.get("ResourceTypes", []))
 
+    def test_event_service_delivery_retry_settings(self, redfish_client):
+        """
+        EventService reports the delivery retry budget the design documents.
+
+        sonic-redfish design section 7.6 step 5: bmcweb retries a failed
+        delivery DeliveryRetryAttempts times (default 3) at
+        DeliveryRetryIntervalSeconds (default 30). A rack manager sizes its
+        own outage handling on these, and no test changes them, so the
+        defaults must be what the service reports.
+        """
+        response = redfish_client.get(EVENT_SERVICE_PATH)
+        assert_status_ok(response, EVENT_SERVICE_PATH)
+        body = response.json()
+        assert_field_equals(body, "DeliveryRetryAttempts", 3)
+        assert_field_equals(body, "DeliveryRetryIntervalSeconds", 30)
+        logger.info("Verified %s retries a failed delivery %s times every %ss", EVENT_SERVICE_PATH,
+                    body["DeliveryRetryAttempts"], body["DeliveryRetryIntervalSeconds"])
+
     def test_event_service_advertises_rack_manager_filters(self, redfish_client):
         """
         EventService advertises the filters the rack manager's subscriptions use.
