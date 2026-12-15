@@ -6,7 +6,6 @@ import time
 
 import pytest
 
-from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.dut_utils import (
     get_container_processes,
     kill_container_processes,
@@ -18,7 +17,6 @@ from tests.common.helpers.gnmi_utils import (
     del_gnmi_client_common_name,
     dump_gnmi_log,
     dump_system_status,
-    wait_for_gnmi_ready,
 )
 from tests.common.helpers.ntp_helper import (  # noqa: F401
     NtpDaemon,
@@ -42,7 +40,7 @@ def is_mgmt_vrf_enabled(duthost):
     return res == "true"
 
 
-def apply_cert_config(duthost, vrf_name=None, wait_ready=False):
+def apply_cert_config(duthost, vrf_name=None):
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
     # Get subtype
     cfg_facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
@@ -93,11 +91,6 @@ def apply_cert_config(duthost, vrf_name=None, wait_ready=False):
         dump_gnmi_log(duthost)
         dump_system_status(duthost)
         pytest.fail("Failed to start gnmi server")
-
-    # Listening on the port does not mean the gRPC service accepts RPCs yet (sonic-mgmt#26737)
-    if wait_ready and not wait_for_gnmi_ready(duthost, vrf_name):
-        pytest.fail("gnmi server is listening but not yet responsive to gNMI requests")
-
     if duthost.facts["platform"] != "x86_64-kvm_x86_64-r0":
         is_time_synced = wait_until(80, 3, 0, check_system_time_sync, duthost)
         assert is_time_synced, "Failed to synchronize DUT system time with NTP Server"
@@ -186,28 +179,6 @@ def build_pygnmi_client(duthost, cert_name: str = "gnmiclient", timeout: int = 3
         client_key=os.path.abspath(f"{cert_name}.key"),
         timeout=timeout,
         connect=False,
-    )
-
-
-def wait_for_gnmi_server(duthost) -> None:
-    """
-    Wait until the gNMI server completes a TLS handshake and an RPC with the client certs.
-
-    The server restarts its listener as it notices each new cert file, so after certs are copied
-    or the server is restarted, retry until a request succeeds. A port check (wait_tcp_connection)
-    isn't enough: the old server listens too, so it can pass before the reload.
-    """
-    # A short timeout, so a failed attempt returns in time for wait_until to retry: pygnmi waits
-    # up to twice the timeout for a channel before failing.
-    client = build_pygnmi_client(duthost, timeout=3)
-
-    def server_accepts_certs() -> bool:
-        client.capabilities()
-        return True
-
-    pytest_assert(
-        wait_until(GNMI_SERVER_START_WAIT_TIME * 2, 3, 0, server_accepts_certs),
-        "gNMI server did not accept the client certs",
     )
 
 

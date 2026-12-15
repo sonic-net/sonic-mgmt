@@ -11,7 +11,6 @@ from tests.common.helpers.assertions import pytest_assert as py_assert
 from tests.common.helpers.assertions import pytest_require as pyrequire
 from tests.common.helpers.dut_utils import check_container_state
 from tests.common.helpers.gnmi_utils import (
-    GNMI_CLI_HOST_PATH,
     copy_certificate_to_dut,
     copy_certificate_to_ptf,
     create_gnmi_certs,
@@ -21,6 +20,7 @@ from tests.common.helpers.gnmi_utils import (
     prepare_client_cert,
     prepare_root_cert,
     prepare_server_cert,
+    wait_for_gnmi_server,
 )
 from tests.common.helpers.ntp_helper import check_ntp_sync_status, setup_ntp_context
 from tests.common.pygnmi_client import PygnmiClient
@@ -30,7 +30,6 @@ from tests.gnmi.helper import (
     apply_cert_config,
     build_pygnmi_client,
     recover_cert_config,
-    wait_for_gnmi_server,
 )
 
 logger = logging.getLogger(__name__)
@@ -96,7 +95,7 @@ def setup_gnmi_server(duthosts, rand_one_dut_hostname, localhost, ptfhost, vrf_c
     create_gnmi_certs(duthost, localhost, ptfhost, dut_ip=vrf_config.get("dut_ip"))
 
     create_checkpoint(duthost, SETUP_ENV_CP)
-    stopped_programs = apply_cert_config(duthost, vrf_config.get("vrf"), wait_ready=True)
+    stopped_programs = apply_cert_config(duthost, vrf_config.get("vrf"))
 
     yield
 
@@ -108,9 +107,6 @@ def setup_gnmi_server(duthosts, rand_one_dut_hostname, localhost, ptfhost, vrf_c
     cmd = "config save -y"
     duthost.shell(cmd, module_ignore_errors=True)
     recover_cert_config(duthost, stopped_programs)
-    if vrf_config.get("vrf") and vrf_config.get("vrf") != "default":
-        # Staged by the readiness probe for a non-default VRF
-        duthost.shell("sudo rm -f %s" % GNMI_CLI_HOST_PATH, module_ignore_errors=True)
 
 
 def rotate_gnmi_certs(duthost, localhost, ptfhost):

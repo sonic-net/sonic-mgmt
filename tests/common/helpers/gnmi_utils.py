@@ -1,5 +1,6 @@
 import ipaddress
 import logging
+import os
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -7,19 +8,10 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.x509.oid import NameOID
 
+from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
-
-# gnmi_cli's own client-side dial timeout (seen verbatim in its error message, e.g.
-# "Dialer(127.0.0.1:8080, 30s): context deadline exceeded" in sonic-mgmt#26737). A single failed
-# gnmi_capabilities() probe can therefore block for this entire duration.
-GNMI_DIAL_TIMEOUT_SECONDS = 30
-GNMI_READINESS_POLL_INTERVAL = 5
-# Must exceed one full failed probe plus the poll interval, otherwise a single dial-timeout
-# failure consumes the whole budget and wait_until() never attempts a second probe.
-GNMI_READINESS_POLL_TIMEOUT = 2 * GNMI_DIAL_TIMEOUT_SECONDS + GNMI_READINESS_POLL_INTERVAL
-GNMI_CLI_HOST_PATH = "/usr/local/bin/gnmi_cli"
 
 
 GNMI_CERT_NAME = "test.client.gnmi.sonic"
@@ -491,67 +483,64 @@ def verify_tcp_port(localhost, ip, port):
     logger.info("TCP: " + res['stdout'] + res['stderr'])
 
 
-def gnmi_capabilities(duthost, localhost, vrf_name=None, dump_on_failure=True):
+def gnmi_capabilities(duthost, localhost):
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
     duthost_mgmt_info = duthost.get_mgmt_ip()
     ip = duthost_mgmt_info['mgmt_ip']
     addr = f"[{ip}]" if duthost_mgmt_info['version'] == 'v6' else f"{ip}"
 
     port = env.gnmi_port
-    if vrf_name and vrf_name != "default":
-        # For a non-default VRF the gnmi container does not have `ip vrf exec` privileges, so run
-        # gnmi_cli on the DUT host in the target VRF instead (same approach as
-        # gnmi_subscribe_polling()). The binary runs as root, so always stage a fresh copy in a
-        # root-owned directory rather than reusing whatever is in world-writable /tmp.
-        staged = duthost.shell(
-            "sudo docker cp %s:/usr/sbin/gnmi_cli %s && sudo chmod 755 %s"
-            % (env.gnmi_container, GNMI_CLI_HOST_PATH, GNMI_CLI_HOST_PATH),
-            module_ignore_errors=True,
-        )
-        if staged['rc'] != 0:
-            return -1, "failed to stage gnmi_cli on the DUT host: %s" % staged['stderr']
-        cmd = "sudo ip vrf exec %s %s -client_types=gnmi -a %s:%s " % (vrf_name, GNMI_CLI_HOST_PATH, addr, port)
-    else:
-        # Run gnmi_cli in gnmi container as workaround
-        cmd = "docker exec %s gnmi_cli -client_types=gnmi -a %s:%s " % (env.gnmi_container, addr, port)
+    # Run gnmi_cli in gnmi container as workaround
+    cmd = "docker exec %s gnmi_cli -client_types=gnmi -a %s:%s " % (env.gnmi_container, addr, port)
     cmd += "-client_crt /etc/sonic/telemetry/gnmiclient.crt "
     cmd += "-client_key /etc/sonic/telemetry/gnmiclient.key "
     cmd += "-ca_crt /etc/sonic/telemetry/gnmiCA.pem "
     cmd += "-logtostderr -capabilities"
     output = duthost.shell(cmd, module_ignore_errors=True)
     if output['stderr']:
-        if dump_on_failure:
-            dump_gnmi_log(duthost)
-            dump_system_status(duthost)
-            verify_tcp_port(localhost, ip, port)
+        dump_gnmi_log(duthost)
+        dump_system_status(duthost)
+        verify_tcp_port(localhost, ip, port)
         return -1, output['stderr']
     else:
         return 0, output['stdout']
 
 
-def wait_for_gnmi_ready(duthost, vrf_name=None, timeout=GNMI_READINESS_POLL_TIMEOUT,
-                        interval=GNMI_READINESS_POLL_INTERVAL):
+def wait_for_gnmi_server(duthost, cert_dir=".", timeout=30, interval=3):
     """
-    Poll until the gNMI server completes a real Capabilities RPC, not just a TCP bind.
+    Wait until the gNMI server completes a TLS handshake and an RPC with the client certs.
 
-    Probes run without per-attempt log dumps; the gNMI log and process status are dumped once
-    if the server never becomes responsive. Returns True when ready, False on timeout.
+    The server restarts its listener as it notices each new cert file, so after certs are copied
+    or the server is restarted, retry until a request succeeds. A port check (wait_tcp_connection)
+    isn't enough: the old server listens too, so it can pass before the reload.
+
+    cert_dir holds gnmiCA.pem, gnmiclient.crt and gnmiclient.key.
     """
-    last_error = []
+    # pygnmi is only needed here; importing it lazily keeps this module importable from
+    # tests/conftest.py (via gnmi_setup) on hosts without pygnmi.
+    from tests.common.pygnmi_client import PygnmiClient
 
-    def _gnmi_server_responsive():
-        ret, output = gnmi_capabilities(duthost, None, vrf_name, dump_on_failure=False)
-        if ret != 0:
-            last_error[:] = [output]
-        return ret == 0
+    env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
+    # A short timeout, so a failed attempt returns in time for wait_until to retry: pygnmi waits
+    # up to twice the timeout for a channel before failing.
+    client = PygnmiClient(
+        duthost.mgmt_ip,
+        env.gnmi_port,
+        ca_cert=os.path.abspath(os.path.join(cert_dir, "gnmiCA.pem")),
+        client_cert=os.path.abspath(os.path.join(cert_dir, "gnmiclient.crt")),
+        client_key=os.path.abspath(os.path.join(cert_dir, "gnmiclient.key")),
+        timeout=3,
+        connect=False,
+    )
 
-    if wait_until(timeout, interval, 0, _gnmi_server_responsive):
+    def server_accepts_certs():
+        client.capabilities()
         return True
-    logger.warning("gNMI server not responsive after %ss; last error: %s",
-                   timeout, last_error[0] if last_error else "none")
-    dump_gnmi_log(duthost)
-    dump_system_status(duthost)
-    return False
+
+    pytest_assert(
+        wait_until(timeout, interval, 0, server_accepts_certs),
+        "gNMI server did not accept the client certs",
+    )
 
 
 def ensure_gnmi_insecure_mode(duthost):

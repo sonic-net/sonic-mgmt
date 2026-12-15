@@ -64,7 +64,7 @@ def test_gnmi_not_exit(duthosts, rand_one_dut_hostname, localhost):
     # The container restart above dropped the client-cert-authorized server that
     # setup_gnmi_server established for the module (fixtures here are module
     # scoped), so re-apply it to leave the remaining tests a serving state.
-    apply_cert_config(duthost, wait_ready=True)
+    apply_cert_config(duthost)
 
 
 def test_gnmi_post_cert_del(duthosts, rand_one_dut_hostname, ptfhost, localhost):
