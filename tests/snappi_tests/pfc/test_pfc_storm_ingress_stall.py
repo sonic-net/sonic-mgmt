@@ -25,7 +25,6 @@ from tests.common.snappi_tests.snappi_fixtures import (  # noqa: F401
     snappi_api_serv_ip,
     snappi_api_serv_port,
     get_snappi_ports_single_dut,
-    snappi_testbed_config,
     get_snappi_ports_multi_dut,
     snappi_port_selection,
     tgen_port_info,
@@ -37,15 +36,14 @@ from tests.common.snappi_tests.qos_fixtures import (  # noqa: F401
     prio_dscp_map,
     lossless_prio_list
 )
-from tests.snappi_tests.files.helper import reboot_duts  # noqa: F401
 from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
 from tests.common.snappi_tests.common_helpers import clear_counters
-from tests.snappi_tests.cisco.helper import disable_voq_watchdog  # noqa: F401
 from tests.snappi_tests.pfc.files.pfc_storm_ingress_stall_helper import (
     PAUSE_NAME_SINGLE,
     baseline_blocking_pps,
     quanta_sweep_pause_pps,
     run_stall_case_with_pause_params,
+    verify_background_flows,
     verify_pause_stream_dropped,
     verify_quanta_sweep_constant_pps_case,
     verify_pps_sweep_sub_blocking_case,
@@ -141,6 +139,14 @@ def test_pfc_storm_quanta_sweep_constant_pps(snappi_api,                    # no
             snappi_extra_params=snappi_extra_params,
         )
         verify_pause_stream_dropped(flow_stats, PAUSE_NAME_SINGLE)
+        verify_background_flows(
+            flow_stats=flow_stats,
+            in_flight_metrics=in_flight_metrics,
+            speed_gbps=speed_gbps,
+            bg_prio_list=bg_prio_list,
+            data_flow_dur_sec=data_sec,
+            label="quanta 0x{:X}".format(pause_quanta),
+        )
 
         verify_quanta_sweep_constant_pps_case(
             pause_quanta=pause_quanta,
@@ -250,6 +256,14 @@ def test_pfc_storm_pps_sweep_constant_quanta(snappi_api,                    # no
             snappi_extra_params=snappi_extra_params,
         )
         verify_pause_stream_dropped(flow_stats, PAUSE_NAME_SINGLE)
+        verify_background_flows(
+            flow_stats=flow_stats,
+            in_flight_metrics=in_flight_metrics,
+            speed_gbps=speed_gbps,
+            bg_prio_list=bg_prio_list,
+            data_flow_dur_sec=data_sec,
+            label="{} PPS {}".format(pps_case, pause_pps),
+        )
         if pps_case == "high":
             verify_stall_on_lossless(flow_stats, test_prio_list)
         else:

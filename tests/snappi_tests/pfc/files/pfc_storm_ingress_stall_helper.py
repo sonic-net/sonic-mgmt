@@ -61,20 +61,28 @@ def _expected_test_flow_throughput_mbps(speed_gbps, rate_percent):
     return (rate_percent / 100.0) * float(speed_gbps) * 1000.0
 
 
-def _tx_rx_mbps_from_in_flight(flow_metrics, prio):
-    """Read in-flight TX/RX throughput for a test-flow priority."""
-    row = _find_test_flow_metric(flow_metrics, prio)
-    pytest_assert(row is not None, "Missing in-flight tgen stats for test prio {}".format(prio))
+def _tx_rx_mbps_from_in_flight(flow_metrics, prio, flow_name_prefix=TEST_FLOW_NAME):
+    """Read in-flight TX/RX throughput for a flow priority."""
+    row = _find_flow_metric(flow_metrics, flow_name_prefix, prio)
+    pytest_assert(
+        row is not None,
+        "Missing in-flight tgen stats for {} prio {}".format(flow_name_prefix, prio),
+    )
     return float(row.tx_rate_mbps), float(row.rx_rate_mbps)
 
 
 def _tx_rx_mbps_with_counter_fallback(
-    in_flight_metrics, flow_stats, prio, flow_dur_sec, trust_in_flight_rx=False,
+    in_flight_metrics, flow_stats, prio, flow_dur_sec,
+    trust_in_flight_rx=False, flow_name_prefix=TEST_FLOW_NAME,
 ):
     """Use in-flight rates, or derive L1 rates from final counters when they are stale."""
-    tx_mbps, rx_mbps = _tx_rx_mbps_from_in_flight(in_flight_metrics, prio)
-    row = _find_test_flow_metric(flow_stats, prio)
-    pytest_assert(row is not None, "Missing final tgen stats for test prio {}".format(prio))
+    tx_mbps, rx_mbps = _tx_rx_mbps_from_in_flight(
+        in_flight_metrics, prio, flow_name_prefix=flow_name_prefix)
+    row = _find_flow_metric(flow_stats, flow_name_prefix, prio)
+    pytest_assert(
+        row is not None,
+        "Missing final tgen stats for {} prio {}".format(flow_name_prefix, prio),
+    )
 
     stale_tx = tx_mbps <= 0 and row.frames_tx > 0
     stale_rx = rx_mbps <= 0 and row.frames_rx > 0 and not trust_in_flight_rx
@@ -87,18 +95,22 @@ def _tx_rx_mbps_with_counter_fallback(
     if stale_rx:
         rx_mbps = row.frames_rx * bits_per_l1_frame / float(flow_dur_sec) / 1e6
     logger.info(
-        "Prio %s: using counter-derived rates because in-flight rates were stale: "
-        "tx=%.1f rx=%.1f Mbps", prio, tx_mbps, rx_mbps,
+        "%s prio %s: using counter-derived rates because in-flight rates were stale: "
+        "tx=%.1f rx=%.1f Mbps", flow_name_prefix, prio, tx_mbps, rx_mbps,
     )
     return tx_mbps, rx_mbps
 
 
-def _find_test_flow_metric(flow_metrics, prio):
-    needle = "{} Prio {}".format(TEST_FLOW_NAME, prio)
+def _find_flow_metric(flow_metrics, flow_name_prefix, prio):
+    needle = "{} Prio {}".format(flow_name_prefix, prio)
     for row in flow_metrics:
         if needle in row.name:
             return row
     return None
+
+
+def _find_test_flow_metric(flow_metrics, prio):
+    return _find_flow_metric(flow_metrics, TEST_FLOW_NAME, prio)
 
 
 def _snapshot_pfc_counts(duthost, peer_port, pause_prio_list):
@@ -505,17 +517,53 @@ def _loss_ratio(frames_tx, frames_rx):
     return 1.0 - (float(frames_rx) / float(frames_tx))
 
 
-def _avg_lossless_test_flow_loss_ratio(flow_stats, lossless_prio_list):
-    ratios = []
-    for prio in lossless_prio_list:
-        needle = "{} Prio {}".format(TEST_FLOW_NAME, prio)
-        for row in flow_stats:
-            if needle in row.name:
-                ratios.append(_loss_ratio(row.frames_tx, row.frames_rx))
-                break
-    pytest_assert(len(ratios) == len(lossless_prio_list),
-                  "Could not find test flow stats for all lossless priorities; found {}".format(len(ratios)))
-    return sum(ratios) / len(ratios)
+def verify_background_flows(
+    flow_stats,
+    in_flight_metrics,
+    speed_gbps,
+    bg_prio_list,
+    data_flow_dur_sec,
+    label="",
+):
+    """
+    Verify non-paused background flows are unaffected (no loss and expected TX/RX throughput).
+    """
+    pytest_assert(
+        len(bg_prio_list) > 0,
+        "bg_prio_list must not be empty when verifying background flows",
+    )
+    prefix = "{} ".format(label) if label else ""
+    pytest_assert(
+        in_flight_metrics is not None,
+        "{}missing in-flight flow metrics from run_traffic".format(prefix),
+    )
+    bg_rate_pct = int(BG_FLOW_AGGR_RATE_PERCENT / len(bg_prio_list))
+    expected_bg_mbps = _expected_test_flow_throughput_mbps(speed_gbps, bg_rate_pct)
+
+    for prio in bg_prio_list:
+        row = _find_flow_metric(flow_stats, BG_FLOW_NAME, prio)
+        pytest_assert(
+            row is not None,
+            "{}missing final tgen stats for {} prio {}".format(prefix, BG_FLOW_NAME, prio),
+        )
+        pytest_assert(
+            row.frames_tx > 0 and row.frames_rx == row.frames_tx,
+            "{}expected no loss on {}, tx={} rx={}".format(
+                prefix, row.name, row.frames_tx, row.frames_rx),
+        )
+        tx_mbps, rx_mbps = _tx_rx_mbps_with_counter_fallback(
+            in_flight_metrics, flow_stats, prio, data_flow_dur_sec,
+            flow_name_prefix=BG_FLOW_NAME,
+        )
+        tag = "{}bg prio {}".format(prefix, prio)
+        _assert_throughput_mbps_near(tx_mbps, expected_bg_mbps, "{} tx".format(tag))
+        _assert_throughput_mbps_near(rx_mbps, expected_bg_mbps, "{} rx".format(tag))
+        rel = abs(tx_mbps - rx_mbps) / max(tx_mbps, rx_mbps, 1e-6)
+        pytest_assert(
+            rel < QUANTA_SWEEP_TX_RX_RATE_REL_TOL,
+            "{}: in-flight TX and RX throughput should match, tx={:.1f} rx={:.1f} Mbps".format(
+                tag, tx_mbps, rx_mbps),
+        )
 
 
 def verify_pause_stream_dropped(flow_stats, pause_flow_name):
@@ -867,9 +915,22 @@ def verify_pps_sweep_sub_blocking_case(
 
 
 def verify_stall_on_lossless(flow_stats, lossless_prio_list):
-    avg = _avg_lossless_test_flow_loss_ratio(flow_stats, lossless_prio_list)
-    pytest_assert(avg >= STALL_LOSS_RATIO,
-                  "Expected ingress stall (avg loss ratio >= {:.2f}), got {:.3f}".format(STALL_LOSS_RATIO, avg))
+    pytest_assert(
+        len(lossless_prio_list) > 0,
+        "lossless_prio_list must not be empty when verifying ingress stall",
+    )
+    for prio in lossless_prio_list:
+        row = _find_test_flow_metric(flow_stats, prio)
+        pytest_assert(
+            row is not None,
+            "Missing test flow stats for lossless prio {}".format(prio),
+        )
+        ratio = _loss_ratio(row.frames_tx, row.frames_rx)
+        pytest_assert(
+            ratio >= STALL_LOSS_RATIO,
+            "Expected ingress stall on prio {} (loss ratio >= {:.2f}), got {:.3f} (tx={} rx={})".format(
+                prio, STALL_LOSS_RATIO, ratio, row.frames_tx, row.frames_rx),
+        )
 
 
 def baseline_blocking_pps(speed_gbps, oversubscription_ratio=1):
@@ -886,6 +947,7 @@ def quanta_sweep_pause_pps(speed_gbps, pause_quanta):
 
 __all__ = [
     "run_stall_case_with_pause_params",
+    "verify_background_flows",
     "verify_stall_on_lossless",
     "verify_quanta_sweep_constant_pps_case",
     "verify_pps_sweep_sub_blocking_case",
