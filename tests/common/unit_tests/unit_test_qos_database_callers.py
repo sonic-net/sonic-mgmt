@@ -118,7 +118,7 @@ def test_trim_profile_keeps_negative_threshold_as_redis_data():
                                  {'create_trim_queue_test_buffer_profile'},
                                  {'logger': Mock(), 'TRIM_QUEUE_PROFILE': 'trim_queue_test_profile',
                                   'TRIM_QUEUE_PROFILE_CONFIG': {'pool': 'egress_lossy_pool',
-                                                               'dynamic_th': -7, 'size': 0}})
+                                                                'dynamic_th': -7, 'size': 0}})
     dut = Mock()
     namespace['create_trim_queue_test_buffer_profile'](dut)
     dut.shell.assert_called_once_with(

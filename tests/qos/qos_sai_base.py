@@ -3170,7 +3170,9 @@ class QosSaiBase(QosBase):
         """
         ptf_port_dut_port_dict = dict(zip(mgFacts["minigraph_ptf_indices"].values(),
                                           mgFacts["minigraph_ptf_indices"].keys()))
-        get_interface_cable_length_info = (redis_cli_command(duthost, 'CONFIG_DB', use_tcp=False) + ' hgetall "CABLE_LENGTH|AZURE"')
+        get_interface_cable_length_info = (
+            redis_cli_command(duthost, 'CONFIG_DB', use_tcp=False) + ' hgetall "CABLE_LENGTH|AZURE"'
+        )
         interface_cable_length_list = duthost.shell(get_interface_cable_length_info)['stdout_lines']
         interface_status = duthost.show_interface(command="status")["ansible_facts"]['int_status']
 
