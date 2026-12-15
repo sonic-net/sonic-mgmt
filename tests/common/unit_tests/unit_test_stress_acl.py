@@ -34,8 +34,11 @@ def helpers():
     ("t1-lag-vpp", "spine", "t1"),
     ("t1-lag", "spine", "t1"),
     ("t0-vpp", "leaf", "t0"),
+    ("t0", "leaf", "t0"),
+    ("t0-backend", "leaf", "t0"),
 ])
 def test_scale_destinations_are_announced_upstream(helpers, topology, router_type, topo_type):
+    """Keep every scale destination upstream-reachable, including without a default route."""
     with (ROOT / "ansible/vars" / f"topo_{topology}.yml").open() as stream:
         common = yaml.safe_load(stream)["configuration_properties"]["common"]
     parameters = {
@@ -58,6 +61,7 @@ def test_scale_destinations_are_announced_upstream(helpers, topology, router_typ
 
 @pytest.mark.parametrize("count", [200, 767])
 def test_scale_rules_keep_distinct_matches_and_alternate_actions(helpers, count):
+    """Preserve distinct ACL matches and both packet actions at debug and maximum scale."""
     rules = helpers["generate_acl_rules"]("STRESS_ACL_MANY", count)["ACL_RULE"]
     assert len(rules) == count
     assert len({rule["DST_IP"] for rule in rules.values()}) == count
