@@ -148,27 +148,6 @@ def setup_mvrf(duthosts, rand_one_dut_hostname, localhost, check_ntp_sync,
         restore_config_db(duthost)
 
 
-@pytest.fixture(scope='module')
-def ntp_servers(duthosts, rand_one_dut_hostname):
-    duthost = duthosts[rand_one_dut_hostname]
-    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
-    ntp_servers = config_facts.get('NTP_SERVER', {})
-    return ntp_servers
-
-
-@pytest.fixture()
-def ntp_teardown(ptfhost, duthosts, rand_one_dut_hostname, ntp_servers):
-    yield
-
-    duthost = duthosts[rand_one_dut_hostname]
-    # stop ntp server
-    ptfhost.service(name="ntp", state="stopped")
-    # reset ntp client configuration
-    duthost.command("config ntp del %s" % ptfhost.mgmt_ip, module_ignore_errors=True)
-    for ntp_server in ntp_servers:
-        duthost.command("config ntp add %s" % ntp_server, module_ignore_errors=True)
-
-
 @pytest.fixture()
 def change_critical_services(duthosts, rand_one_dut_hostname):
     duthost = duthosts[rand_one_dut_hostname]
@@ -269,9 +248,8 @@ class TestMvrfOutbound():
 
 
 class TestServices():
-    @pytest.mark.usefixtures("ntp_teardown")
     def test_ntp(self, duthosts, rand_one_dut_hostname, ptfhost, check_ntp_sync,
-                 ntp_servers, ntp_daemon_in_use):  # noqa: F811
+                 ntp_daemon_in_use):  # noqa: F811
         duthost = duthosts[rand_one_dut_hostname]
         # Check if ntp was not in sync with ntp server before enabling mvrf, if yes then setup ntp server on ptf
         if check_ntp_sync:
