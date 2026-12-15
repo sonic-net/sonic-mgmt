@@ -37,8 +37,6 @@ all:
           - t0-118
           - t0-backend
           - t0-88-o8c80
-          - t0-isolated-d24u4s4-asic0
-          - t0-isolated-d24u4s4-asic1
           - t0-isolated-d48u8s8-2asic
           - dualtor
           - dualtor-vpp

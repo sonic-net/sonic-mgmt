@@ -323,16 +323,6 @@ hw_port_cfg = {
                          "peer_ports": [28, 29, 30, 31, 60, 61, 62, 63],
                          "skip_ports": [],
                          "panel_port_step": 1},
-    'd24u4s4-asic0':    {"ds_breakout": 1, "us_breakout": 1, "ds_link_step": 1, "us_link_step": 1,
-                         "uplink_ports": [24, 25, 26, 27],
-                         "peer_ports": [28, 29, 30, 31],
-                         "skip_ports": list(range(32, 64)),
-                         "panel_port_step": 1},
-    'd24u4s4-asic1':    {"ds_breakout": 1, "us_breakout": 1, "ds_link_step": 1, "us_link_step": 1,
-                         "uplink_ports": [56, 57, 58, 59],
-                         "peer_ports": [60, 61, 62, 63],
-                         "skip_ports": list(range(0, 32)),
-                         "panel_port_step": 1},
 }
 
 overwrite_file_name = {
@@ -348,8 +338,6 @@ overwrite_file_name = {
         'isolated-mix': "t0-isolated-d32u32s2-mix",
         # 2-ASIC isolated layouts share port counts, so pin the ASIC suffix.
         'isolated-2asic': "t0-isolated-d48u8s8-2asic",
-        'isolated-asic0': "t0-isolated-d24u4s4-asic0",
-        'isolated-asic1': "t0-isolated-d24u4s4-asic1",
     }
 }
 
@@ -922,8 +910,6 @@ def main(role: str, keyword: str, template: str, port_count: int, uplinks: str, 
     - ./generate_topo.py -r t1 -k isolated -t t1-isolated -c 32 -l 'd28u4'  # 28 DL + 4 UL
     - ./generate_topo.py -r t0 -k isolated -t t0-isolated -c 16 -l 'd960u16s8'  # 960 DL + 16 UL + 8 peer
     - ./generate_topo.py -r t0 -k isolated-2asic -t t0-isolated -c 64 -l 'd48u8s8-2asic'  # 2 isolated ASICs
-    - ./generate_topo.py -r t0 -k isolated-asic0 -t t0-isolated -c 64 -l 'd24u4s4-asic0'  # only asic0 cabled
-    - ./generate_topo.py -r t0 -k isolated-asic1 -t t0-isolated -c 64 -l 'd24u4s4-asic1'  # only asic1 cabled
     - ./generate_topo.py -r t1 -t t1-hub -c 28 -l 'd96u4'  # 96 backend DLs (60 BT0 + 32 BT1 + 4 BT2) + 4 T2 ULs
     - ./generate_topo.py -r lt2 -k o128 -t lt2_128 -c 64 -l 'o128lt2'
     - ./generate_topo.py -r lt2 -k p32o64 -t lt2_p32o64 -c 64 -l 'p32o64lt2'
