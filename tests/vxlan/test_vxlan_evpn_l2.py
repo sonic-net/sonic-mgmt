@@ -47,7 +47,8 @@ Cases:
                                      has resolved is probed at most twice in 45 s, not retried
   test_remote_vni_withdraw_after_refused_vni
                                      after orchagent refused a remote VNI (VNI 16777215, accepted by the CLI), a Type-3
-                                     withdraw of another leaf still removes it from the flood set
+                                     withdraw of another leaf still removes it from the flood set; skips where orchagent
+                                     accepts VNI 16777215, as since sonic-net/sonic-swss#4965
 Dataplane cases (the remote state comes from the leaves; frames are counted per PTF port by a payload tag):
   test_l2_encap_outer_header[unicast|flood]
                                      the outer header of every copy: programmed TTL whatever the inner TTL, no
@@ -1439,9 +1440,13 @@ def test_neigh_resolve_after_mac_age_out(evpn_rig, ptfadapter):
 # --------------------------------------------------------------------------------------------------------------------
 # a remote VNI that orchagent refuses must not swallow a later remote VNI withdraw
 # --------------------------------------------------------------------------------------------------------------------
-VLAN_C, VNI_REFUSED = 2102, 16777215     # the CLI accepts VNI 16777215 (1..16777215); orchagent refuses it
+VLAN_C, VNI_REFUSED = 2102, 16777215     # the CLI accepts VNI 16777215 (1..16777215); older orchagents refuse it
 VLAN_C_NAME = "Vlan{}".format(VLAN_C)
 REFUSED_VNI_LOG = [r".*swss#orchagent.*[Vv]ni id is too big.*", r".*swss#orchagent.*{}.*".format(VNI_REFUSED)]
+
+
+class VniNotRefused(Exception):
+    """orchagent accepted the remote VNI that the case needs refused."""
 
 
 def dut_vni_commands(dut_asn, vni, add):
@@ -1458,10 +1463,12 @@ def test_remote_vni_withdraw_after_refused_vni(evpn_rig, ptfadapter, loganalyzer
     """A Type-3 withdraw is applied after orchagent refused another remote VNI.
 
     The DUT maps VLAN C to VNI 16777215 and l1 serves that VNI: fdbsyncd writes l1's remote VNI for VLAN C, which
-    orchagent refuses (its VNI range ends below 16777215; an orchagent that accepts it, putting l1 in VLAN C's ASIC
-    flood set, leaves the case not exercised). Then l2 withdraws its Type-3 for VNI A: l2 must leave VNI A's ASIC
-    flood set and its BUM must stop, as in test_type3_flood_set_per_vni. A delete that read the VNI of the last
-    remote VNI request instead of its key is dropped here and leaves l2 in the flood set.
+    an orchagent whose VNI range ends below 16777215 refuses. Then l2 withdraws its Type-3 for VNI A: l2 must leave
+    VNI A's ASIC flood set and its BUM must stop, as in test_type3_flood_set_per_vni. A delete that read the VNI of
+    the last remote VNI request instead of its key is dropped here and leaves l2 in the flood set.
+
+    Since sonic-net/sonic-swss#4965 orchagent accepts VNI 16777215, so no VNI the CLI accepts is refused and nothing
+    can precede the withdraw. Where orchagent puts l1 in VLAN C's ASIC flood set, the case skips once the rig is clean.
     """
     r = evpn_rig
     d = r.duthost
@@ -1470,6 +1477,7 @@ def test_remote_vni_withdraw_after_refused_vni(evpn_rig, ptfadapter, loganalyzer
     gone = r.expect_flood - {(VLAN_A, r.l2.vtep)}
     built = []
     restore = Steps("undoing VLAN C and l2's withdraw")
+    accepted = None
 
     def _cleanup():
         if "withdraw" in built:
@@ -1512,8 +1520,10 @@ def test_remote_vni_withdraw_after_refused_vni(evpn_rig, ptfadapter, loganalyzer
         time.sleep(5)
         flood_c = [p for p in asic_flood_members(d) if p[0] == VLAN_C]
         if flood_c:
-            pytest.fail("not exercised: orchagent accepted l1's remote VNI {} (ASIC flood set of {}: {}), so no "
-                        "refused request precedes the withdraw".format(VNI_REFUSED, VLAN_C_NAME, flood_c))
+            accepted = ("orchagent accepts l1's remote VNI {} (ASIC flood set of {}: {}), as since "
+                        "sonic-net/sonic-swss#4965, so no refused remote VNI can precede the withdraw".format(
+                            VNI_REFUSED, VLAN_C_NAME, flood_c))
+            raise VniNotRefused()
         built.append("withdraw")
         r.leaves.vni("down", r.l2.name, VNI_A)
         wait_for(CONVERGE, 3, lambda: (VLAN_A_NAME, r.l2.vtep) not in appl_remote_vnis(d),
@@ -1525,9 +1535,13 @@ def test_remote_vni_withdraw_after_refused_vni(evpn_rig, ptfadapter, loganalyzer
         assert delivered(got["l1"]) and got["l2"] == 0, (
             "after {}'s Type-3 withdraw, VLAN {} BUM ({} frames) per leaf {}: expected l1 only. Copies: {}".format(
                 r.l2.name, VLAN_A, N, got, summarize(copies)))
+    except VniNotRefused:
+        pass
     finally:
         _cleanup()
     restore.finish()
+    if accepted:
+        pytest.skip(accepted)
 
 
 # --------------------------------------------------------------------------------------------------------------------
