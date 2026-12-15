@@ -56,11 +56,28 @@ method via AST without importing Linux/testbed dependencies. It covers both
 air-cooled startup paths, liquid-cooled boot-relative delay thresholds, missing
 or malformed evidence, reboot/health failures, platform API JSON boolean type checking,
 and PDU outlet restoration after individual controller exceptions.
+PDU resolution uses strict complete-wiring checks: lookup errors abort before
+configuration access, and PSU fallback requires confirmed absence of wiring.
+Approved SKUs dispatch through `PSU_POWER_CYCLE_HANDLERS`; handler preflight
+returns a platform-specific command without cycling, leaving execution and
+recovery verification to the shared cycle helper.
+The startup test calls the selected handler directly before changing configuration;
+the shared cycle helper also resolves an approved handler before issuing its command.
+If no approved handler exists, the shared helper logs a warning and returns without
+device operations; the startup test continues to skip unsupported unwired SKUs before mutation.
+Handlers use `@register_psu_power_cycle(hwsku)` for exact, case-sensitive SKU
+registration; duplicate registrations fail rather than replacing an approved handler.
 It also exercises BMC-only cold reboot with an explicit nonzero delay, verifies
 positive delay-bypass and host-isolation evidence, and checks configuration
 restoration on success and failures. Failed or malformed delay snapshots must
 abort before configuration changes, cleanup, or reboot.
-Physical startup behavior still requires a BMC chassis with a wired PDU.
+Physical startup behavior still requires a BMC chassis with a wired PDU or the
+allowlisted full-system PSU cycle API.
+
+The PSU command runs synchronously. A disconnect is logged, but shutdown,
+SSH recovery, and changed boot IDs on both devices are still required.
+A blocked SSH call can delay shutdown observation and miss the shutdown window;
+the helper does not provide process-tree cancellation.
 
 ```bash
 python3 -m pytest --noconftest --confcutdir=tests/common/unit_tests \
