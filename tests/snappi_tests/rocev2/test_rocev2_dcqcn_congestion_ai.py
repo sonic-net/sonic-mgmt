@@ -67,6 +67,11 @@ pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
 # exercise DCQCN. A fixed window keeps congestion sustained so ECN/CNP/PFC are driven
 # for the whole test; 60 s is sufficient (a longer duration adds no coverage).
 TRAFFIC_DURATION = 60      # seconds
+# Lossy DATA queues (plan: Q0/Q1/Q2). The active set is derived per-DUT at runtime via
+# select_lossy_queues(priority_to_dscp, LOSSY_QUEUES): a SKU missing a priority (e.g.
+# B-O128 has no TC 2) drops only that queue instead of KeyError-ing. This is the lossy-
+# DATA source list ONLY -- ACK (ACK_QUEUE) and CNP (CNP_QUEUE) are separate constants
+# and are never derived from this list or from the DSCP map.
 LOSSY_QUEUES = [0, 1, 2]
 ACK_QUEUE = 6              # common queue carrying ACK/NAK for all (lossless + lossy) flows
 CNP_QUEUE = 5              # CNP control queue; its DSCP comes from the DUT DSCP->TC map
@@ -124,7 +129,6 @@ def test_rocev2_dcqcn_congestion_ai(
                                     fanout_graph_facts_multidut,
                                     get_snappi_ports,
                                     duthosts,
-                                    prio_dscp_map,
                                     ecn_ce,
                                     endpoints,
                                     scenario,
@@ -144,10 +148,6 @@ def test_rocev2_dcqcn_congestion_ai(
     # port, not front-panel interface). So skip a modular/VOQ chassis for now, and scope the
     # incast to ONE non-modular box's tester ports (the first box with >=4). build_incast_topology
     # then picks 1 Rx and the rest Tx (last Tx = lossy) within that single box.
-    is_modular = bool(duthosts[0].get_facts().get("modular_chassis"))
-    pytest_require(not is_modular,
-                   "TC3 latency-cap derivation does not support a VOQ/modular chassis yet "
-                   "(QUEUE keyed by system port); non-modular DUT required")
     by_host = {}
     for p in snappi_port_list:
         by_host.setdefault(getattr(p["duthost"], "hostname", str(p["duthost"])), []).append(p)
@@ -157,10 +157,24 @@ def test_rocev2_dcqcn_congestion_ai(
                    f"{[(h, len(ps)) for h, ps in by_host.items()]}")
     snappi_port_list = one_box
 
+    # Read the DUT facts the test keys off (modular gate + DSCP->TC map) from the box
+    # actually under test (one_box), not duthosts[0] / the prio_dscp_map fixture's
+    # randomly-chosen host, which can be a different box on a multi-box mixed-SKU testbed.
+    one_box_duthost = one_box[0]["duthost"]
+    is_modular = bool(one_box_duthost.get_facts().get("modular_chassis"))
+    pytest_require(not is_modular,
+                   "TC3 latency-cap derivation does not support a VOQ/modular chassis yet "
+                   "(QUEUE keyed by system port); non-modular DUT required")
+    one_box_prio_dscp_map = prio_dscp_map_from_dut(one_box_duthost)
+    pytest_require(one_box_prio_dscp_map is not None,
+                   f"No single DSCP_TO_TC_MAP on {one_box_duthost.hostname}; cannot derive DSCPs")
+
     tconfig, plist, sports = snappi_dut_base_config(duthosts, snappi_port_list, snappi_api)
     snappi_dut_port_map = snappi_dut_port_mapping(sports)
     port_ids = [pc.id for pc in plist]
-    priority_to_dscp = derive_priority_to_dscp(prio_dscp_map)
+    priority_to_dscp = derive_priority_to_dscp(one_box_prio_dscp_map)
+    lossy_qs = select_lossy_queues(priority_to_dscp, LOSSY_QUEUES, logger)
+    pytest_require(lossy_qs, f"No lossy queues from {LOSSY_QUEUES} are in the DUT DSCP->TC map")
     lossless_spec = DCQCN_SCENARIOS[scenario]
 
     port_cfg = {"transmit_type": "target_line_rate", "target_line_rate": LINE_RATE_PCT}
@@ -173,11 +187,11 @@ def test_rocev2_dcqcn_congestion_ai(
     # queues, the rest are lossless senders whose QPs all land on the rx. Cap n_qp so the
     # rx aggregate stays within the IxNetwork per-port QP limit.
     num_lossless_senders = max(1, len(port_ids) - 2)   # exclude the rx and the lossy sender
-    qp_cap = (MAX_QP_PER_PORT - len(LOSSY_QUEUES)) // num_lossless_senders
+    qp_cap = (MAX_QP_PER_PORT - len(lossy_qs)) // num_lossless_senders
     if n_qp > qp_cap:
         logger.info(f"Capping endpoints per lossless pair {n_qp} -> {qp_cap} to stay within the "
                     f"IxNetwork {MAX_QP_PER_PORT} QP/port limit ({num_lossless_senders} lossless "
-                    f"senders -> 1 rx, {len(LOSSY_QUEUES)} lossy QPs)")
+                    f"senders -> 1 rx, {len(lossy_qs)} lossy QPs)")
         n_qp = qp_cap
     orig_recursion_limit = sys.getrecursionlimit()
     if n_qp > 100:
@@ -202,7 +216,7 @@ def test_rocev2_dcqcn_congestion_ai(
     lossy_cfg = {
         "mtu": 5000,
         "qp_configs": [{"message_size_unit": "kb", "message_size": 128,
-                        "dscp": priority_to_dscp[q], "ecn": ecn_ce} for q in LOSSY_QUEUES],
+                        "dscp": priority_to_dscp[q], "ecn": ecn_ce} for q in lossy_qs],
         "cnp": cnp_cfg,
         "dcqcn_settings": {"enable_dcqcn": True},
         "connection_type": _conn(ACK_QUEUE, ecn_ce, priority_to_dscp),   # ACK/NAK on the common ACK queue
@@ -219,17 +233,21 @@ def test_rocev2_dcqcn_congestion_ai(
     # enabled AND only on SKUs that implement the stat. Meaningful only for ect_0/ect_1
     # (DUT is the marker); for the `ce` input the DUT PRESERVES CE rather than marking,
     # so EcnMarked stays ~0 and is not compared.
-    ecn_poll_saved = enable_ecn_marked_counterpoll(snappi_dut_port_map)
+    # Enable INSIDE the try so a failure here still reaches the finally (which restores
+    # the recursion limit raised above for ep4k, plus the poll state); otherwise a raised
+    # recursion limit would leak into later tests (the round-1 regression).
+    ecn_poll_saved = {}
     try:
+        ecn_poll_saved = enable_ecn_marked_counterpoll(snappi_dut_port_map)
         # wred counters keep a separate snapshot; sonic-clear queuecounters (in
         # run_rocev2_step) does NOT clear them, so clear here for a per-run reading.
         clear_ecn_marked_counters(snappi_dut_port_map)
         # ---- run incast + collect DUT-side data (universal collector) ----------
-        qids = [f"UC{q}" for q in used_lossless + LOSSY_QUEUES + [ACK_QUEUE, CNP_QUEUE]]
+        qids = [f"UC{q}" for q in used_lossless + lossy_qs + [ACK_QUEUE, CNP_QUEUE]]
         merged_df, _, dut_queue_df, _, _ = collect_flow_queue_stats(
             snappi_api=snappi_api, duthosts=duthosts, plist=plist, tconfig=tconfig,
             snappi_dut_port_map=snappi_dut_port_map, topology=topology,
-            prio_dscp_map=prio_dscp_map, queue_ids=qids, traffic_duration=TRAFFIC_DURATION,
+            prio_dscp_map=one_box_prio_dscp_map, queue_ids=qids, traffic_duration=TRAFFIC_DURATION,
             sample_start=RATE_SAMPLE_START, config_name=request.node.name)
         ecn_marked_df = ecn_marked_counters(snappi_dut_port_map, used_lossless)
 
