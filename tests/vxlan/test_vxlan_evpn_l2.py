@@ -44,7 +44,8 @@ Cases:
   test_neigh_resolve_after_mac_age_out
                                      an SVI neighbour whose MAC ages out is re-resolved, and once the host answers the
                                      NEIGH_RESOLVE_TABLE request is gone; a resolve request for a neighbour the kernel
-                                     has resolved is probed at most twice in 45 s, not retried
+                                     has resolved is probed at most twice in 45 s, not retried (xfails on a DUT that
+                                     does not probe a REACHABLE neighbour, see below)
   test_remote_vni_withdraw_after_refused_vni
                                      after orchagent refused a remote VNI (VNI 16777215, accepted by the CLI), a Type-3
                                      withdraw of another leaf still removes it from the flood set; skips where orchagent
@@ -84,6 +85,11 @@ has, else the first it can pull; VXLAN_EVPN_LEAF_IMAGE replaces the list). The m
 none of them and cannot pull one. FRR bgpd without https://github.com/FRRouting/frr/pull/23629 advertises a sticky MAC
 without the sticky flag once its MAC Mobility sequence number is above 0. test_local_mac_replaced_by_remote[sticky]
 xfails, naming that fix, when the DUT is seen to receive the moved MAC from such a leaf, and runs in full otherwise.
+
+nbrmgrd without RESOLVE_PROBE_FIX sends no ARP request for a resolve request while the kernel neighbour is REACHABLE
+(it only marks the entry used), so a MAC age-out that finds the neighbour REACHABLE leaves its NEIGH_RESOLVE_TABLE
+request behind. test_neigh_resolve_after_mac_age_out xfails, naming that fix, when the DUT is seen to do so: a request
+written by hand for the REACHABLE neighbour draws no ARP request. It runs in full otherwise.
 
 On hardware, test_remote_mac_replaced_by_local runs with MAC sync over FPM (CONFIG_DB FDB_SYNC|global mac_sync_mode
 "fpm"): the SAI reports the move of a remote MAC to a local port, which reaches zebra over FPM, not through the kernel.
@@ -1283,6 +1289,36 @@ AGE_S = 20                 # FDB aging time for the case
 ANSWER_AFTER_AGE_S = 25    # the host keeps answering this long after its MAC aged out
 REPROBE_WINDOW_S = 45      # a retry every 10 s or more would probe 3 times or more in this window
 REPROBE_MAX = 2            # the resolve itself probes once; one more is the kernel's own
+UNPROBED_CHECK_S = 8       # how long a probe check answers ARP after its resolve request
+RESOLVE_PROBE_FIX = "https://github.com/sonic-net/sonic-swss/pull/5300"
+
+
+class ResolveNotProbed(Exception):
+    """The DUT sends no ARP request for a resolve request while the kernel neighbour is REACHABLE."""
+
+
+def host_kernel_neigh(duthost):
+    return sh(duthost, "ip neigh show {} dev {}; true".format(HOST_IP, VLAN_A_NAME)).strip()
+
+
+def reachable_not_probed(r, ptfadapter, duthost):
+    """With the host's kernel neighbour REACHABLE, a resolve request written by hand draws no ARP request within
+    UNPROBED_CHECK_S. Returns the kernel entry when so, else None (not REACHABLE, or probed)."""
+    entry = host_kernel_neigh(duthost)
+    if not entry.endswith("REACHABLE"):
+        return None
+    swss_apply(duthost, [{RESOLVE_KEY: {"mac": HOST_MAC}, "OP": "SET"}], name="vxlan_evpn_resolve")
+    start = time.time()
+    probes = answer_as_host(r, ptfadapter, lambda: time.time() - start >= UNPROBED_CHECK_S)
+    logger.info("ARP requests for %s within %s s of a resolve request on REACHABLE (%s): %d",
+                HOST_IP, UNPROBED_CHECK_S, entry, len(probes))
+    return None if probes else entry
+
+
+def not_probed_reason(entry, failure):
+    return ("the DUT sends no ARP request for a resolve request while the kernel neighbour is REACHABLE ({}), so an "
+            "age-out that finds it REACHABLE is never re-resolved; the DUT needs {} ({})".format(
+                entry, RESOLVE_PROBE_FIX, failure))
 
 
 def arp(op, src_mac, src_ip, dst_mac, dst_ip, eth_dst):
@@ -1336,6 +1372,7 @@ def test_neigh_resolve_after_mac_age_out(evpn_rig, ptfadapter):
     marker = "neigh-resolve-{}".format(tag("m"))
     restore = Steps("the SVI, the neighbour and the aging time")
     svi = aging = hand_key = False
+    not_probed = None
 
     def aging_back():
         swss_apply(d, [{"SWITCH_TABLE:switch": {"fdb_aging_time": prev_age or "600"}, "OP": "SET"}],
@@ -1404,11 +1441,17 @@ def test_neigh_resolve_after_mac_age_out(evpn_rig, ptfadapter):
         wait_until(20, 2, 0, lambda: not db_keys(d, "APPL_DB", RESOLVE_KEY))
         left = db_keys(d, "APPL_DB", RESOLVE_KEY)
         neigh = db_hget(d, "APPL_DB", neigh_key, "neigh").lower()
-        assert after_age and neigh == HOST_MAC and not left, (
-            "{} aged out and orchagent asked for {} to be resolved again ({}); the host answered {} ARP requests "
-            "after the age-out; APPL_DB {} neigh '{}' (want {}); {} {}".format(
-                HOST_MAC, HOST_IP, resolved.splitlines()[-1][-160:], len(after_age), neigh_key, neigh, HOST_MAC,
-                RESOLVE_KEY, "still present: the resolve request was never cleared" if left else "cleared"))
+        failure = ("{} aged out and orchagent asked for {} to be resolved again ({}); the host answered {} ARP "
+                   "requests after the age-out; APPL_DB {} neigh '{}' (want {}); {} {}".format(
+                       HOST_MAC, HOST_IP, resolved.splitlines()[-1][-160:], len(after_age), neigh_key, neigh,
+                       HOST_MAC, RESOLVE_KEY,
+                       "still present: the resolve request was never cleared" if left else "cleared"))
+        if after_age and neigh == HOST_MAC and left:
+            hand_key = True
+            entry = reachable_not_probed(r, ptfadapter, d)
+            if entry:
+                raise ResolveNotProbed(not_probed_reason(entry, failure))
+        assert after_age and neigh == HOST_MAC and not left, failure
 
         # with the aging time at AGE_S, every later age-out raises a resolve request (and a probe) of its own
         aging_back()
@@ -1423,18 +1466,26 @@ def test_neigh_resolve_after_mac_age_out(evpn_rig, ptfadapter):
         except AssertionError:
             pytest.fail("not exercised: {} not on {} with no {} within 60 s of the aging time going back".format(
                 HOST_MAC, r.h0, RESOLVE_KEY))
+        entry = host_kernel_neigh(d)
         swss_apply(d, [{RESOLVE_KEY: {"mac": HOST_MAC}, "OP": "SET"}], name="vxlan_evpn_resolve")
         hand_key = True
         start = time.time()
         probes = answer_as_host(r, ptfadapter, lambda: time.time() - start >= REPROBE_WINDOW_S)
+        if not probes and entry.endswith("REACHABLE"):
+            raise ResolveNotProbed(not_probed_reason(
+                entry, "a resolve request for {} drew no ARP request in {} s".format(HOST_IP, REPROBE_WINDOW_S)))
         assert 1 <= len(probes) <= REPROBE_MAX, (
             "a resolve request for {}, which the kernel has resolved, was probed {} times in {} s (at {} s): want "
             "one probe and at most {} ({})".format(
                 HOST_IP, len(probes), REPROBE_WINDOW_S, [round(t - start, 1) for t in probes], REPROBE_MAX,
                 "none: the request was not acted on" if not probes else "a retry of a resolved neighbour"))
+    except ResolveNotProbed as e:
+        not_probed = str(e)
     finally:
         _cleanup()
     restore.finish()
+    if not_probed:
+        pytest.xfail(not_probed)
 
 
 # --------------------------------------------------------------------------------------------------------------------
