@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from six.moves.urllib.parse import urlparse
 import tests.common.fixtures.grpc_fixtures  # noqa: F401
 from tests.common.helpers.assertions import pytest_assert
-from tests.common import reboot
+from tests.common import config_reload, reboot
 from tests.common.helpers.multi_thread_utils import SafeThreadPoolExecutor
 from tests.common.reboot import get_reboot_cause, reboot_ctrl_dict
 from tests.common.reboot import REBOOT_TYPE_WARM, REBOOT_TYPE_COLD
 from tests.common.platform.reboot_utils import reboot_and_check
 from tests.common.utilities import wait_until, setup_ferret
 from tests.common.platform.device_utils import check_neighbors
+from tests.common.constants import GOLDEN_CONFIG_DB_PATH, GOLDEN_CONFIG_DB_PATH_ORI
 from typing import Optional, Sequence, Tuple, Union, Dict
 SYSTEM_STABILIZE_MAX_TIME = 300
 logger = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ class GnoiUpgradeConfig:
     upgrade_type: str
     protocol: str = "HTTP"
     allow_fail: bool = False
-    to_version: Optional[str] = None  # Optional expected version string to validate after upgrade
+    to_version: Optional[str] = None  # Expected version to validate; empty/None => derive from image
     ss_target_type: Optional[str] = None   # e.g. "dpu"
     ss_target_index: Optional[int] = None  # e.g. 3
     metadata: Optional[GrpcMetadata] = None
@@ -71,6 +72,60 @@ def restore_image(localhost, duthosts, rand_one_dut_hostname, upgrade_path_lists
         install_sonic(duthost, restore_to_image, tbinfo)
         # Perform a cold reboot
         reboot(duthost, localhost)
+
+
+def regenerate_and_apply_golden_config_db(dut, tbinfo, conn_graph_facts, preserved_config):
+    if 't2_single_node' in tbinfo['topo']['name']:
+        common = tbinfo['topo']['properties'].get('configuration_properties', {}).get('common', {})
+        dut.copy(content=json.dumps({"DNS_NAMESERVER": preserved_config["dns"]}),
+                 dest="/tmp/dns_config.json", mode="0600", verbose=False)
+
+        dut.generate_golden_config_db(
+            topo_name=tbinfo['topo']['name'],
+            num_asics=dut.facts['num_asic'],
+            bgp_confd_asn=common.get('dut_confed_asn'),
+            bgp_confd_peers=common.get('dut_confed_peers'),
+            device_conn=conn_graph_facts.get('device_conn', {}).get(dut.hostname, {}))
+
+        profiles = preserved_config["macsec_profiles"]
+        if profiles:
+            golden_config = json.loads(dut.shell("cat {}".format(GOLDEN_CONFIG_DB_PATH), verbose=False)['stdout'])
+            for namespace, table in profiles.items():
+                namespace_config = golden_config[namespace] if dut.is_multi_asic else golden_config
+                namespace_config["MACSEC_PROFILE"] = table
+            for path in (GOLDEN_CONFIG_DB_PATH, GOLDEN_CONFIG_DB_PATH_ORI):
+                dut.copy(content=json.dumps(golden_config), dest=path, mode="0600", verbose=False)
+        config_reload(dut, config_source="minigraph", override_config=True,
+                      safe_reload=True, wait_for_bgp=True)
+
+
+@pytest.fixture
+def restore_image_ut2(localhost, duthosts, upgrade_path_lists, tbinfo, conn_graph_facts):
+    """Restore a standalone UT2 image and its golden configuration after the test."""
+    preserved_config = None
+    dut = None
+    if 't2_single_node' in tbinfo['topo']['name']:
+        dut = duthosts[0]
+        config = json.loads(dut.shell("sonic-cfggen -d --print-data", verbose=False)['stdout'])
+        preserved_config = {"dns": config.get("DNS_NAMESERVER", {}), "macsec_profiles": {}}
+        namespaces = dut.get_asic_namespace_list() if dut.is_multi_asic else [None]
+        for namespace in namespaces:
+            namespace_config = config
+            if dut.is_multi_asic:
+                namespace_config = json.loads(dut.shell(
+                    "sonic-cfggen -n {} -d --print-data".format(namespace), verbose=False)['stdout'])
+            profiles = namespace_config.get("MACSEC_PROFILE", {})
+            if profiles:
+                preserved_config["macsec_profiles"][namespace] = profiles
+
+    yield preserved_config
+
+    restore_to_image = upgrade_path_lists[3]
+    if dut and preserved_config and restore_to_image:
+        logger.info("Preparing to cleanup and restore to {}".format(restore_to_image))
+        install_sonic(dut, restore_to_image, tbinfo)
+        reboot(dut, localhost)
+        regenerate_and_apply_golden_config_db(dut, tbinfo, conn_graph_facts, preserved_config)
 
 
 def get_reboot_command(duthost, upgrade_type):
@@ -375,16 +430,34 @@ def perform_gnoi_upgrade(
     res = duthost.shell(f"test -s {cfg.dut_image_path}", module_ignore_errors=True)
     pytest_assert(res.get("rc", 1) == 0, f"Downloaded file not found or empty on DUT: {cfg.dut_image_path}")
 
+    # ---- 2b) Extract target version from the image binary if not provided ----
+    # Empty/None to_version means "always use the version extracted from the image".
+    target_version = cfg.to_version
+    if not target_version:
+        ver_result = duthost.shell(
+            "sonic_installer binary_version {} 2>&1".format(cfg.dut_image_path)
+            + " | grep 'SONiC-OS-' | awk -F'SONiC-OS-' '{print $2}'",
+            module_ignore_errors=True,
+        )
+        extracted_version = ver_result.get("stdout", "").strip()
+        pytest_assert(
+            extracted_version,
+            "Failed to extract version from {}: {}".format(
+                cfg.dut_image_path, ver_result.get("stderr", "")
+            ),
+        )
+        target_version = "SONiC-OS-{}".format(extracted_version)
+        logger.info("Extracted target version from image: %s", target_version)
+
     # ---- 3) SetPackage (via wrapper) ----
     setpkg_resp = ptf_gnoi.system_set_package(
         local_path=cfg.dut_image_path,
-        version=cfg.to_version,
+        version=target_version,
         activate=True,
     )
     logger.info("SetPackage response: %s", setpkg_resp)
     pytest_assert(isinstance(setpkg_resp, dict), "SetPackage did not return a JSON object")
 
-    pytest_assert(cfg.to_version, "cfg.to_version must be provided for validation")
     # ---- 4) Reboot (via reboot_and_check) ----
     pytest_assert(localhost is not None, "localhost must be provided for reboot_and_check")
     pytest_assert(conn_graph_facts is not None, "conn_graph_facts must be provided for reboot_and_check")
@@ -423,8 +496,8 @@ def perform_gnoi_upgrade(
     images = _get_images_from_sonic_installer_list(duthost)
     logger.info("sonic-installer list parsed: %s", images)
     pytest_assert(
-        images.get("current") == cfg.to_version,
-        f"Current image mismatch after reboot. current={images.get('current')} expected={cfg.to_version}. full={images}"
+        images.get("current") == target_version,
+        f"Current image mismatch after reboot. current={images.get('current')} expected={target_version}. full={images}"
     )
 
     return {"transfer_resp": transfer_resp, "setpkg_resp": setpkg_resp}

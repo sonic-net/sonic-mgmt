@@ -4,6 +4,9 @@
 
 Main purpose of this script is to upgrade SONiC image for nightly tests. Based on the arguments passed in, the script
 may power cycle the devices before upgrade. Or only power cycle the devices only when they are unreachable.
+If no PDU manager is available, it attempts /sbin/reboot over SSH using Ansible privilege escalation instead.
+This fallback requires working SSH;
+it cannot recover an SSH-unreachable device.
 
 Before upgrade to the target image, this script may upgrade to a previous image firstly. This is to avoid that the
 devices are already running the target image. Then image upgrading could be skipped. The problem is that the current
@@ -23,10 +26,10 @@ from common import get_pdu_managers, check_reachability
 _self_dir = os.path.dirname(os.path.abspath(__file__))
 base_path = os.path.realpath(os.path.join(_self_dir, ".."))
 if base_path not in sys.path:
-    sys.path.append(base_path)
+    sys.path.insert(0, base_path)
 ansible_path = os.path.realpath(os.path.join(_self_dir, "../ansible"))
 if ansible_path not in sys.path:
-    sys.path.append(ansible_path)
+    sys.path.insert(0, ansible_path)
 
 
 from devutil.devices.factory import init_localhost, init_testbed_sonichosts, init_sonichosts  # noqa: E402
@@ -157,6 +160,24 @@ def upgrade_dpu_images(sonichosts, dpu_image_url):
         return False
 
 
+def reboot_without_pdu(sonichosts, hostname):
+    """Request an asynchronous SSH reboot of only this host when no PDU manager is available."""
+    logger.warning("No PDU manager for %s, trying /sbin/reboot over SSH with Ansible privilege escalation", hostname)
+    try:
+        sonichosts.command(
+            "/sbin/reboot",
+            target_hosts=[hostname],
+            module_attrs={"become": True, "async": 300, "poll": 0}
+        )
+    except HostsUnreachable as e:
+        logger.error("Cannot reboot %s over SSH: host is SSH-unreachable; manual recovery required: %s", hostname, e)
+        return False
+    except RunAnsibleModuleFailed as e:
+        logger.error("Failed to request SSH reboot for %s: %s", hostname, e)
+        return False
+    return True
+
+
 def main(args):
     logger.info("Validating arguments")
     validate_args(args)
@@ -198,14 +219,24 @@ def main(args):
     # Power cycle before upgrade
     if args.always_power_cycle:
         logger.info("Always do power cycle before upgrade")
+        reboot_failed = False
         for hostname, pdu_manager in pdu_managers.items():
+            if pdu_manager is None:
+                if not reboot_without_pdu(sonichosts, hostname):
+                    reboot_failed = True
+                continue
             logger.info("Turn off power outlets to {}".format(hostname))
             pdu_manager.turn_off_outlet()
         localhost.pause(seconds=30, prompt="Pause between power off/on")
         for hostname, pdu_manager in pdu_managers.items():
+            if pdu_manager is None:
+                continue
             logger.info("Turn on power outlets to {}".format(hostname))
             pdu_manager.turn_on_outlet()
         localhost.pause(seconds=180, prompt="Add some sleep to allow power cycled DUTs to come back")
+        if reboot_failed:
+            logger.error("Pre-upgrade SSH reboot failed, abort image upgrading")
+            sys.exit(RC_SHUTDOWN_FAILED)
 
     # Power cycle when unreachable
     elif args.power_cycle_unreachable:
@@ -213,10 +244,16 @@ def main(args):
         hosts_reachability = check_reachability(localhost, sonichosts)
 
         power_cycle_performed = False
+        reboot_performed = False
         for hostname, host_reachable in hosts_reachability.items():
             if not host_reachable:
+                pdu_manager = pdu_managers.get(hostname)
+                if pdu_manager is None:
+                    if reboot_without_pdu(sonichosts, hostname):
+                        reboot_performed = True
+                    continue
                 logger.info("Trying to power off {}".format(hostname))
-                pdu_managers[hostname].turn_off_outlet()
+                pdu_manager.turn_off_outlet()
                 power_cycle_performed = True
 
         if power_cycle_performed:
@@ -224,10 +261,13 @@ def main(args):
 
         for hostname, host_reachable in hosts_reachability.items():
             if not host_reachable:
+                pdu_manager = pdu_managers.get(hostname)
+                if pdu_manager is None:
+                    continue
                 logger.info("Trying to power on {}".format(hostname))
-                pdu_managers[hostname].turn_on_outlet()
+                pdu_manager.turn_on_outlet()
 
-        if power_cycle_performed:
+        if power_cycle_performed or reboot_performed:
             localhost.pause(seconds=180, prompt="Add some sleep to allow power cycled DUTs to come back")
 
     logger.info("Check reachability again after possible power cycle")
@@ -436,7 +476,7 @@ if __name__ == "__main__":
         type=distutils.util.strtobool,
         dest="always_power_cycle",
         default=0,
-        help="Always power cycle DUTs before upgrade."
+        help="Always power cycle DUTs before upgrade; try sudo /sbin/reboot over SSH when no PDU manager is available."
     )
 
     parser.add_argument(
@@ -444,7 +484,7 @@ if __name__ == "__main__":
         type=distutils.util.strtobool,
         dest="power_cycle_unreachable",
         default=1,
-        help="Only power cycle unreachable DUTs."
+        help="Only power cycle unreachable DUTs; without a PDU manager, try sudo /sbin/reboot (requires working SSH)."
     )
 
     parser.add_argument(
