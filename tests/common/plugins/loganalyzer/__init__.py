@@ -222,8 +222,8 @@ def ignore_errors_on_vpp(duthosts, loganalyzer):
         # VPP preserves the live learn count when datapath learning overlaps
         # an l2fib scan, but clib_warning reaches syslog with ERR severity.
         # See https://github.com/FDio/vpp/commit/6ad56defd07fe82e75b24d1ae2d3323294d4b1bf
-        r".*ERR syncd.*#syncd#vpp\[\d\]: l2fib_scan:\d: Global learn count not updated due to "
-        r"datapath learning during l2fib_scan: glc-at-start \d, glc-at-end \d",
+        r".*ERR syncd.*#syncd#vpp\[\d+\]: l2fib_scan:\d+: Global learn count not updated due to "
+        r"datapath learning during l2fib_scan: glc-at-start \d+, glc-at-end \d+",
     ]
     for duthost in duthosts:
         if duthost.facts.get("asic_type") == "vpp":
