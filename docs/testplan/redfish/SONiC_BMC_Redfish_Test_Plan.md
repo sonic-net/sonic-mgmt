@@ -357,6 +357,35 @@ The single Chassis is the switch, built from the chassis object sonic-dbus-bridg
 2. Validate the status is `404` with an `@Message.ExtendedInfo` entry whose `MessageId` ends in `.ResourceNotFound`.
 3. Validate `MessageArgs` is `["Chassis", "nochassis"]` for the three unknown chassis cases and `["LeakDetector", "DoesNotExist"]` for the two unknown detector cases.
 
+### Test Case \#101: The Chassis PowerState agrees with bmcctld's `HOST_STATE|switch-host` row
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_chassis_power_state_follows_host_state` |
+| **Priority** | P0 |
+| **Endpoint** | `GET /redfish/v1/Chassis/chassis` |
+
+**Steps:**
+
+1. Skip unless STATE_DB `HOST_STATE|switch-host` exists (bmcctld running). The case does not change the power state.
+2. Poll for up to 30s (every 2s): read `HOST_STATE|switch-host` and `GET /redfish/v1/Chassis/chassis` until the row is settled and `PowerState` matches it.
+3. Derive the expected value from a settled row only (`device_power_state` `POWERED_ON`, `POWER_CYCLE`, `POWERED_OFF` or `GRACEFUL_SHUTDOWN`): `On` or `Off` from `device_status` `ONLINE` or `OFFLINE`. The bridge derives the `State.Chassis` `CurrentPowerState` from the same row as the ComputerSystem `PowerState` (sonic-redfish design, section 7.9); the transitional states are covered on `Systems/system` by Test Case \#11.
+4. Validate the row settled within the window and the last Chassis `PowerState` equals the expected value.
+
+### Test Case \#102: LeakDetectorType follows the type of the leak sensor
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_leak_detector_type_follows_sensor_type` |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1/Chassis/chassis/LeakDetectors/{id}` |
+
+**Steps:**
+
+1. Read the STATE_DB `LIQUID_COOLING_INFO|*` keys; skip when the platform publishes no leak sensor.
+2. For each row, read its `type` field and send `GET /redfish/v1/Chassis/chassis/LeakDetectors/<sensor>`; validate the status is `200`.
+3. Validate `LeakDetectorType` is `FloatSwitch` when `type` contains `float` and `Moisture` otherwise (sonic-redfish design, section 7.6: Redfish defines only these two types).
+
 ---
 
 ## Section 3: Computer System
