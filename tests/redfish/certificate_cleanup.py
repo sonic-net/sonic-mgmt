@@ -186,8 +186,16 @@ def freeze_expected(certs, destination, raw_port):
     """
     destination = Path(destination)
     destination.mkdir(mode=0o700)
+    canonical = Path(certs["dir"]).resolve()
     names = (SERVER_CERT_NAME, SERVER_KEY_NAME, CA_CERT_NAME, CLIENT_CERT_NAME, CLIENT_KEY_NAME)
-    data = [(Path(certs["dir"]) / name).read_bytes() for name in names]
+    data = []
+    for name in names:
+        canonical_path = canonical / name
+        info = canonical_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise LocalCleanupError("Unsafe Redfish artifact target")
+        canonical_path.chmod(0o600)
+        data.append(canonical_path.read_bytes())
     for name, content in zip(names, data):
         path = destination / name
         with path.open("xb") as handle:
@@ -200,7 +208,7 @@ def freeze_expected(certs, destination, raw_port):
                          "files": [hashlib.sha256(b).hexdigest() for b in data[:3]],
                          "fingerprint": hashlib.sha256(b"".join(data[:3])).hexdigest()})
     return MappingProxyType({"remote": remote, "dir": destination, "port": certs["port"],
-                             "canonical": Path(certs["dir"]).resolve(),
+                             "canonical": canonical,
                              "digests": tuple(hashlib.sha256(b).digest() for b in data),
                              "server_der": ssl.PEM_cert_to_DER_cert(data[0].decode())})
 
