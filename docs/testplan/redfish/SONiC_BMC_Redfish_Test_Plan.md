@@ -1397,7 +1397,7 @@ Module: `test_redfish_concurrency.py` — inventory GETs, `ComputerSystem.Reset`
 
 Module: `test_redfish_restart_recovery.py` — `supervisorctl restart sonic-dbus-bridge` inside the `redfish` container, `systemctl restart redfish` on the host
 
-bmcweb owns no inventory; everything is assembled per request from the bridge's D-Bus objects and ObjectMapper. Each test snapshots the Redfish view and the ObjectMapper view, restarts, and checks both come back identical.
+bmcweb owns no inventory; everything is assembled per request from the bridge's D-Bus objects and ObjectMapper. Each test snapshots the Redfish view and the ObjectMapper view, restarts, and checks both come back identical. Cases \#54 and \#55 restart in an orderly way; Test Case \#110 covers the unplanned exit of a critical process.
 
 ### Test Case \#54: A running bmcweb rediscovers a restarted sonic-dbus-bridge
 
@@ -1430,6 +1430,24 @@ bmcweb owns no inventory; everything is assembled per request from the bridge's 
 3. Run `sudo systemctl restart redfish` and validate the service is fully started within 180s, then that `bmcweb` is RUNNING and `GET /redfish/v1` with the client certificate returns HTTP 200 within 180s.
 4. Validate within 90s the ObjectMapper tree and the Redfish inventory snapshot match the baselines.
 5. Send `GET <Location>` and validate HTTP 200 with the original `Destination` and `Context`; the subscription is deleted afterwards.
+
+### Test Case \#110: Redfish recovers by itself after a critical process is killed
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet (2 cases: `bmcweb`, `sonic-dbus-bridge`) |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1`<br>`GET /redfish/v1/Chassis`<br>`GET /redfish/v1/UpdateService/FirmwareInventory` |
+
+**Disruptive:** the Redfish API is down until the recovery completes. The switch host power state must not change; validate `HOST_STATE|switch-host` is the same before and after.
+
+**Steps:**
+
+1. Take the Redfish inventory and ObjectMapper baselines as in \#54, and create one subscription as in \#55.
+2. Send `SIGKILL` to the process under test inside the `redfish` container (`docker exec redfish pkill -9 -x <process>`). No other action is taken: the orderly `supervisorctl` and `systemctl` restarts are cases \#54 and \#55.
+3. Validate that, with no operator action, both `bmcweb` and `sonic-dbus-bridge` are `RUNNING` and `GET /redfish/v1` with the client certificate returns HTTP 200 within 180s. Both are critical processes of the container (sonic-redfish design, section 6.2.2), so the exit is recovered by supervisord or by the feature auto-restart.
+4. Validate within 90s the ObjectMapper tree and the Redfish inventory snapshot match the baselines.
+5. Validate the subscription is still served with its `Destination` and `Context`, then delete it.
 
 ---
 
