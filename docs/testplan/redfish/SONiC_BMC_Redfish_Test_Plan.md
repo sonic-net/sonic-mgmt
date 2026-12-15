@@ -9,6 +9,7 @@
 | 3   | 8th October 2026 | Chinmoy Dey    | Align with the sonic-mgmt test code: ComputerSystem, Chassis leak detection, event subscriptions, Rack Manager alert, pmon interaction, concurrency and restart recovery |
 | 4   | 28th October 2026 | Shreyansh Jain | Align the certificate section with `test_redfish_certificates.py` and the Redfish certificate provisioning HLD |
 | 5   | 18th November 2026 | Chinmoy Dey   | Add leak sensor fault, late leak sensor, unknown switch-host power state, reset queue limit and bridge-unavailable reset cases (\#93 to \#100); four-field MessageIds; `Retry-After` on 503; service root Chassis link; owning D-Bus bus names (sonic-mgmt issue 28186); inventory source precedence; fixture scopes and `LEAK_CONTROL_POLICY` database corrected |
+| 6   | 15th December 2026 | Chinmoy Dey   | Add cases \#101 to \#117: Chassis PowerState, LeakDetectorType, ComputerSystem identity, bmc version source, `Updateable` false, command rows of GracefulShutdown and PowerCycle, leak fault that keeps the leak, delivery retry budget, exempt resources and password refusal; planned cases for repeated leak writes, delivery retries, a killed critical process and a new Section 13 (reliability, endurance and lifecycle) |
 
 # Related documents
 
@@ -2165,29 +2166,35 @@ Counts are test functions; parametrized cases expand to the collected total in t
 | Section                              | \# Tests | Collected | Priority | Status |
 | :----------------------------------- | :------- | :-------- | :------- | :----- |
 | Service Root Discovery               | 2        | 2         | P0       | NA     |
-| Chassis Inventory and Leak Detection | 6        | 10        | P0/P1    | NA     |
-| Computer System                      | 5        | 8         | P0/P1    | NA     |
-| Firmware Inventory                   | 4        | 4         | P1       | NA     |
+| Chassis Inventory and Leak Detection | 8        | 12        | P0/P1    | NA     |
+| Computer System                      | 6        | 9         | P0/P1    | NA     |
+| Firmware Inventory                   | 6        | 6         | P1       | NA     |
 | Computer System Reset                | 8        | 8         | P0/P1    | NA     |
 | Rack Manager Alert                   | 5        | 10        | P0/P1    | NA     |
 | Rack Manager Telemetry               | 6        | 16        | P0/P1    | NA     |
-| Event Service and Subscriptions      | 18       | 29        | P0/P1    | NA     |
+| Event Service and Subscriptions      | 20       | 32        | P0/P1    | NA     |
 | Redfish to pmon Interaction          | 4        | 4         | P0/P1    | NA     |
 | Concurrency                          | 3        | 3         | P1       | NA     |
 | Restart Recovery                     | 2        | 2         | P1       | NA     |
-| Certificates and Client Authentication | 37     | 37        | P0/P1    | NA     |
-| **Total**                            | **100**  | **133**   |          |        |
+| Certificates and Client Authentication | 39     | 41        | P0/P1    | NA     |
+| Reliability, Endurance and Lifecycle | 0        | 0         | P1/P2    | Planned |
+| **Total**                            | **109**  | **145**   |          |        |
+
+The counts are the automated tests. Eight more cases are planned and not automated yet, so they are not counted: \#108 and \#109 (Section 8), \#110 (Section 11) and \#113 to \#117 (Section 13).
 
 # Open Items
 
 1. Graceful degradation (Section 10 of revision 2: Redis unavailable, FRU EEPROM unreadable) has no case in this plan. The restart recovery cases restart a healthy bridge against a populated Redis and the bridge-unavailable cases stop the bridge entirely, so neither runs the bridge against a degraded data source. The robust-startup behaviour of the sonic-redfish design (sections 5.2 and 7.7: precedence fallback, firmware `N/A`, empty `LeakDetectors`, `Product=SONiCBMC`) is delegated to the sonic-redfish gtests in `tests/unit-tests/inventory_model_test.cpp` (`DefaultsWhenAllSourcesAbsent`, `BaseMacEmptyWhenConfigDbMissing` and the precedence tests named in Sections 2 and 3), because FRU and platform.json cannot be safely manipulated on a live BMC. The missing `HOST_STATE` source is covered on hardware by Test Case \#100.
 2. Standalone D-Bus health tests from revision 2 are not implemented. ObjectMapper and the bridge's objects are checked through the restart recovery cases (\#54, \#55) and the concurrency cases.
 3. Standalone error handling tests (404 on an unknown resource, 405 on an unsupported method) are covered inside the leak detection unknown-id cases and the alert/telemetry bad-request cases rather than as separate tests.
-4. `SubmitTestEvent`, SSE, subscription PATCH and delivery retry policies of the EventService are not exercised.
+4. `SubmitTestEvent`, SSE and subscription PATCH of the EventService are not exercised. The delivery retry budget is read (Test Case \#107); the retries and the `DeliveryRetryPolicy` are planned in Test Case \#109 and not automated.
 5. The `bios` firmware entry reports `Version: N/A` in the current BMC build, so only its schema shape is asserted.
 6. The sub-second propagation latency of the sonic-redfish design (section 5.2) is not asserted; every timing check here is a settling upper bound. No read endpoint has a response-time bound, and the maximum number of concurrent subscriptions or HTTPS sessions is neither stated nor tested (sonic-mgmt issues 29009, 27291).
 7. Test Case \#46 waits for `ResourcePoweredOff` straight after the `ForceOff` `204`, without checking the `RACK_MANAGER_COMMAND` row or `HOST_STATE` in between as \#21 does, so a failure cannot be localised to command execution, state publication or event delivery (sonic-mgmt issue 29198).
-8. No case disables and re-enables `FEATURE|redfish` to prove the toggle stops and starts the container; the `redfish_feature_enabled` fixture only enables it.
-9. No case proves the provisioned certificate state survives `config reload` or a BMC reboot; Section 12 restarts bmcweb or recreates the container only.
+8. Disabling and re-enabling `FEATURE|redfish` is planned in Test Case \#116 and not automated; the `redfish_feature_enabled` fixture only enables it.
+9. A BMC reboot of a provisioned unit is planned in Test Case \#117 and not automated; Section 12 restarts bmcweb or recreates the container only. `config reload` has no case: neither design document states what it must preserve for the Redfish service, so the expected result needs to be agreed first.
 10. `POST /redfish/v1/TelemetryService/MetricReports` is not covered; telemetry is tested through the OEM `SONiC.SubmitTelemetry` action only. Refusal of plaintext HTTP is not covered either.
 11. Removal of bmcweb MutualTLS sessions with their connection, and the 60 second idle timeout of HTTP/1 keep-alive and HTTP/2 connections (sonic-redfish issue 44), have no case. They need many short-lived mTLS connections and a view of bmcweb's session table or memory, which this suite does not have.
+12. The seven tests of `test_redfish_audit_log.py` have no section in this plan.
+13. Behaviour of the sonic-redfish design that still has no case, because it needs fault injection or a long wait on a live BMC: the order in which queued reset commands are published and the 600 s command timeout (section 7.4), a command pending across a bridge restart (section 10 lists it as open), `SubmitAlert` with the bridge off the bus and the `MINOR` alert action (section 7.5), the fatal and non-fatal startup failures and the data source health report (section 7.7), and the log levels of the command results. The certificate provisioning HLD cases for an expired or common-name-less client certificate, an expired server certificate, a partial or removed `REDFISH|certs` entry and a client certificate without the `clientAuth` EKU have no case either (sonic-mgmt issue 29904).
+14. Not planned, as outside a functional sonic-mgmt suite: first boot of a freshly installed image, a missing `platform.json` (see item 1), and the platform waiting for Redfish after a BMC firmware update. No Redfish firmware update action exists; `Updateable` is `false` (Test Case \#105).
