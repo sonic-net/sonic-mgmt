@@ -41,6 +41,27 @@ def test_asic_command_preserves_namespace_and_writer_opt_in(authenticate):
     host.sonichost.command.assert_called_once_with(prefix + ' ' + command, verbose=False)
 
 
+@pytest.mark.parametrize('name,peer_addr', [
+    ('test_bgpmon_v4', '192.0.2.10'),
+    ('test_bgpmon_v6', '2001:db8::10'),
+])
+def test_bgpmon_cleanup_authenticates_on_selected_asic(name, peer_addr):
+    source = ROOT / 'bgp/test_bgpmon.py'
+    tree = ast.parse(source.read_text())
+    bgp_test = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+    cleanup = next(
+        stmt for node in bgp_test.body if isinstance(node, ast.Try)
+        for stmt in node.finalbody if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr == 'run_sonic_db_cli_cmd'
+    )
+    asichost, duthost = Mock(), Mock()
+    namespace = {'asichost': asichost, 'duthost': duthost, 'peer_addr': peer_addr}
+    exec(compile(ast.Module(body=[cleanup], type_ignores=[]), str(source), 'exec'), namespace)
+    asichost.run_sonic_db_cli_cmd.assert_called_once_with(
+        "CONFIG_DB del 'BGP_MONITORS|{}'".format(peer_addr), authenticate=True)
+    duthost.run_sonic_db_cli_cmd.assert_not_called()
+
+
 @pytest.mark.parametrize('class_name,database,use_tcp', [('SonicDbCli', 'APPL_DB', False),
                                                          ('VoqDbCli', 'CHASSIS_APP_DB', True)])
 def test_database_helpers_keep_chassis_on_tcp(class_name, database, use_tcp):
