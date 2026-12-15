@@ -76,8 +76,7 @@ def _save_legacy_dhcp_servers(duthost, vlan_iface):
     key = "VLAN|{}".format(vlan_iface)
     saved = {}
     for field in LEGACY_DHCP_SERVER_FIELDS:
-        value = duthost.shell(
-            'sonic-db-cli CONFIG_DB HGET "{}" "{}"'.format(key, field))['stdout'].strip()
+        value = duthost.command(argv=['sonic-db-cli', '-s', 'CONFIG_DB', 'HGET', key, field])['stdout'].strip()
         if value:
             saved[field] = value
     return saved
@@ -90,15 +89,16 @@ def _remove_legacy_dhcp_servers(duthost, vlan_iface, saved):
     while they are set the CLI refuses to remove the VLAN's last IP or bind the
     VLAN to a VRF. The SONiC DHCPv4 relay under test does not use them.
     """
+    key = "VLAN|{}".format(vlan_iface)
     for field in saved:
-        duthost.shell('sonic-db-cli CONFIG_DB HDEL "VLAN|{}" "{}"'.format(vlan_iface, field))
+        duthost.command(argv=['sonic-db-cli', '-s', '--authenticate', 'CONFIG_DB', 'HDEL', key, field])
 
 
 def _restore_legacy_dhcp_servers(duthost, vlan_iface, saved):
     """Restore the legacy DHCP servers saved by _save_legacy_dhcp_servers."""
+    key = "VLAN|{}".format(vlan_iface)
     for field, value in saved.items():
-        duthost.shell(
-            'sonic-db-cli CONFIG_DB HSET "VLAN|{}" "{}" "{}"'.format(vlan_iface, field, value))
+        duthost.command(argv=['sonic-db-cli', '-s', '--authenticate', 'CONFIG_DB', 'HSET', key, field, value])
 
 
 pytestmark = [
