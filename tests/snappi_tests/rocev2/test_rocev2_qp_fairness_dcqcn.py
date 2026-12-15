@@ -49,10 +49,11 @@ FAIRNESS_SCENARIOS = {
     "single_q3": [(3, 1)],
     "dual_q3q4": [(3, 1), (4, 1)],
 }
-LOSSY_QUEUES = [0, 1]    # plan: rank2 lossy, one QP per lossy queue (Q0/Q1/Q2). On the
-#                          validated DUT, DSCP_TO_TC_MAP has no DSCP for TC2 (the upstream
-#                          AZURE map does: DSCP 5 -> TC2), so only Q0/Q1 are usable here
-#                          (same as the sibling TC4/congestion tests).
+LOSSY_QUEUES = [0, 1, 2]  # lossy DATA source list (plan rank2 lossy: Q0/Q1/Q2). The active
+#                           set is derived per-DUT via select_lossy_queues(): a SKU whose
+#                           DSCP_TO_TC_MAP lacks a priority (the validated DUT has no TC2;
+#                           the upstream AZURE map does: DSCP 5 -> TC2) drops only that queue
+#                           instead of KeyError-ing. Never includes ACK_QUEUE/CNP_QUEUE.
 
 
 def _conn(q, ecn_value, priority_to_dscp):
@@ -76,14 +77,15 @@ def test_rocev2_qp_fairness_dcqcn(
                                     conn_graph_facts,
                                     fanout_graph_facts_multidut,
                                     get_snappi_ports,
-                                    prio_dscp_map,
                                     ecn_ce,
                                     scenario,
                                 ):
     """
     N:1 incast with a lossy last-Tx, DCQCN on. Validate DCQCN keeps the lossless
     queues loss-free (strict: no loss, no NAK/sequence errors) and shares bandwidth
-    fairly - within-queue and DWRR-weighted cross-queue (deviation <= FAIRNESS_DEVIATION_PCT).
+    fairly - DWRR-weighted cross-queue (always) and within-queue when a queue has >=2 ranks
+    (deviation <= FAIRNESS_DEVIATION_PCT). On a port-limited box dual_q3q4 runs one rank per
+    queue and asserts the cross-queue oracle only.
     """
     snappi_port_list = get_snappi_ports
     pytest_require(len(snappi_port_list) >= 4, "Need minimum of 4 ports")
@@ -121,21 +123,36 @@ def test_rocev2_qp_fairness_dcqcn(
                        f"per-box counts: {[(h, len(ps)) for h, ps in by_host.items()]}")
         snappi_port_list = one_box
 
+    # Read the DSCP->TC map from THE BOX the traffic runs on, not the prio_dscp_map fixture
+    # (which reads a rand_one_dut host that can be a different box on a multi-box testbed). On
+    # a mixed-SKU testbed the chosen box's own map is what the config AND the checks must agree
+    # on. For a modular chassis snappi_port_list is the full list; its first linecard shares the
+    # one chassis-wide DSCP->TC map, so reading from port[0]'s duthost is correct in both cases.
+    one_box_duthost = snappi_port_list[0]["duthost"]
+    one_box_prio_dscp_map = prio_dscp_map_from_dut(one_box_duthost)
+    pytest_require(one_box_prio_dscp_map is not None,
+                   "DUT DSCP->TC map unavailable (need exactly one DSCP_TO_TC_MAP profile)")
+
     tconfig, plist, sports = snappi_dut_base_config(duthosts, snappi_port_list, snappi_api)
     snappi_dut_port_map = snappi_dut_port_mapping(sports)
     port_ids = [pc.id for pc in plist]
-    priority_to_dscp = derive_priority_to_dscp(prio_dscp_map)
+    priority_to_dscp = derive_priority_to_dscp(one_box_prio_dscp_map)
+    lossy_qs = select_lossy_queues(priority_to_dscp, LOSSY_QUEUES, logger)
+    pytest_require(lossy_qs, f"No lossy queues from {LOSSY_QUEUES} are in the DUT DSCP->TC map")
     lossless_spec = FAIRNESS_SCENARIOS[scenario]
 
-    # Within-queue fairness is only meaningful with >=2 ranks sharing a queue; with 1 rank
-    # build_rank_fairness reports deviation 0 and the check passes vacuously (brb #2). Each
-    # lossless queue in the scenario needs >=2 ranks: n_lossless_senders (= ports - rx -
-    # lossy last_tx) >= 2 * (number of lossless queues in the scenario).
+    # n_lossless_senders = ports - rx - lossy last_tx. Need >=1 rank per lossless queue to run
+    # the cross-queue DWRR oracle at all; skip only below that.
     n_lossless_senders = len(port_ids) - 2
-    pytest_require(n_lossless_senders >= 2 * len(lossless_spec),
-                   f"Scenario {scenario} needs >=2 ranks per lossless queue "
-                   f"(>= {2 * len(lossless_spec) + 2} tester ports); have "
+    pytest_require(n_lossless_senders >= len(lossless_spec),
+                   f"Scenario {scenario} needs >=1 rank per lossless queue "
+                   f"(>= {len(lossless_spec) + 2} tester ports); have "
                    f"{n_lossless_senders} lossless senders")
+    # Within-queue fairness is only meaningful with >=2 ranks sharing a queue; with 1 rank
+    # build_rank_fairness reports deviation 0 and the check passes vacuously. Assert
+    # the within-queue checks only when every lossless queue gets >=2 ranks; otherwise validate
+    # the cross-queue DWRR oracle alone (on 4 ports dual_q3q4 runs one rank/queue).
+    within_queue_valid = n_lossless_senders >= 2 * len(lossless_spec)
 
     port_cfg = {"transmit_type": "target_line_rate", "target_line_rate": LINE_RATE_PCT}
     cnp_dscp = priority_to_dscp[CNP_QUEUE]
@@ -161,7 +178,7 @@ def test_rocev2_qp_fairness_dcqcn(
     lossy_cfg = {
         "mtu": 5000,   # same ib_mtu clamp: frame mtu=5000 -> ibMTU 4096
         "qp_configs": [{"message_size_unit": "mb", "message_size": 1,
-                        "dscp": priority_to_dscp[q], "ecn": ecn_ce} for q in LOSSY_QUEUES],
+                        "dscp": priority_to_dscp[q], "ecn": ecn_ce} for q in lossy_qs],
         "cnp": cnp_cfg,
         "dcqcn_settings": {"enable_dcqcn": True},
         "connection_type": _conn(ACK_QUEUE, ecn_ce, priority_to_dscp),
@@ -170,7 +187,7 @@ def test_rocev2_qp_fairness_dcqcn(
     topology, rx, last_tx, used = build_incast_topology(port_ids, lossless_cfg, lossless_spec, lossy_cfg)
     used_lossless = sorted({q for q, _ in used})
     lossless_dscps = [priority_to_dscp[q] for q in used_lossless]
-    lossy_dscps = [priority_to_dscp[q] for q in LOSSY_QUEUES]
+    lossy_dscps = [priority_to_dscp[q] for q in lossy_qs]
     logger.info(f"[{scenario}/{ecn_ce}] fairness incast rx={rx} lossless_qs={used_lossless}\n{topology}")
 
     # ---- run summary banner (attributes every stats table below to its config) ----
@@ -183,18 +200,20 @@ def test_rocev2_qp_fairness_dcqcn(
         f"  data ECN        : {ecn_ce}\n"
         f"  line rate       : {LINE_RATE_PCT}%   duration: {TRAFFIC_DURATION}s\n"
         f"  lossless queues : {used_lossless} -> DSCPs {lossless_dscps}\n"
-        f"  lossy queues    : {LOSSY_QUEUES} -> DSCPs {lossy_dscps}\n"
+        f"  lossy queues    : {lossy_qs} -> DSCPs {lossy_dscps}\n"
         f"  ACK/NAK queue   : {ACK_QUEUE} -> DSCP {priority_to_dscp[ACK_QUEUE]}\n"
         f"  CNP queue       : {CNP_QUEUE} -> DSCP {cnp_dscp}\n"
-        f"  fairness spec   : within-queue + DWRR-weighted cross-queue, dev <= {FAIRNESS_DEVIATION_PCT}%\n"
+        f"  fairness spec   : DWRR-weighted cross-queue"
+        f"{' + within-queue' if within_queue_valid else ' (within-queue skipped: 1 rank/queue)'}"
+        f", dev <= {FAIRNESS_DEVIATION_PCT}%\n"
         "==============================================="
     )
 
-    qids = [f"UC{q}" for q in used_lossless + LOSSY_QUEUES + [ACK_QUEUE, CNP_QUEUE]]
+    qids = [f"UC{q}" for q in used_lossless + lossy_qs + [ACK_QUEUE, CNP_QUEUE]]
     merged_df, flow_df, dut_queue_df, sched_df, port_stats_df = collect_flow_queue_stats(
         snappi_api=snappi_api, duthosts=duthosts, plist=plist, tconfig=tconfig,
         snappi_dut_port_map=snappi_dut_port_map, topology=topology,
-        prio_dscp_map=prio_dscp_map, queue_ids=qids, traffic_duration=TRAFFIC_DURATION,
+        prio_dscp_map=one_box_prio_dscp_map, queue_ids=qids, traffic_duration=TRAFFIC_DURATION,
         sample_start=RATE_SAMPLE_START, config_name=request.node.name)
 
     cnp_q_col = f"UC{CNP_QUEUE} totalpacket"
@@ -300,22 +319,31 @@ def test_rocev2_qp_fairness_dcqcn(
                 f"Few/no PFC on lossless priority {used_lossless} (DCQCN)",
                 f"DUT Tx PFC should be <= {PFC_TOLERANCE_FRAMES} on {used_lossless} under DCQCN",
                 override_df=pfc_sum_df),
-        # --- Fairness: weight-aware (yxieca P2; vmittal #2) ---
+        # --- Fairness: weight-aware cross-queue (always); within-queue only with >=2 ranks/queue ---
         make_check(f"pct_err > {FAIRNESS_DEVIATION_PCT}",
                 ["port_rx", "tc", "weight", "n_flows", "offered", "rx_rate", "expected_rate", "pct_err"],
                 "Cross-queue DWRR-weighted rate fairness",
                 f"each lossless queue must be within {FAIRNESS_DEVIATION_PCT}% of its DWRR-weighted share",
                 override_df=byq_df),
-        make_check(f"n_ranks < 2 or deviation_pct > {FAIRNESS_DEVIATION_PCT}",
-                ["tc", "n_ranks", "min_rate", "max_rate", "mean_rate", "deviation_pct"],
-                "Within-queue rank Tx-rate fairness",
-                f"rank Tx-rate deviation within each lossless queue must be <= {FAIRNESS_DEVIATION_PCT}%",
-                override_df=within_df),
-        make_check("min_rate <= 0",
-                ["tc", "n_ranks", "min_rate", "max_rate"],
-                "Within-queue positive traffic (every rank)",
-                "every lossless rank must show a positive Tx rate in the sampling window",
-                override_df=within_df),
     ]
+    # Within-queue fairness needs >=2 ranks per queue; with 1 rank/queue (e.g. dual_q3q4 on a
+    # 4-port box) build_rank_fairness is vacuous, so assert only the cross-queue oracle there
+    # Where every queue has >=2 ranks, add both within-queue checks.
+    if within_queue_valid:
+        checks += [
+            make_check(f"n_ranks < 2 or deviation_pct > {FAIRNESS_DEVIATION_PCT}",
+                    ["tc", "n_ranks", "min_rate", "max_rate", "mean_rate", "deviation_pct"],
+                    "Within-queue rank Tx-rate fairness",
+                    f"rank Tx-rate deviation within each lossless queue must be <= {FAIRNESS_DEVIATION_PCT}%",
+                    override_df=within_df),
+            make_check("min_rate <= 0",
+                    ["tc", "n_ranks", "min_rate", "max_rate"],
+                    "Within-queue positive traffic (every rank)",
+                    "every lossless rank must show a positive Tx rate in the sampling window",
+                    override_df=within_df),
+        ]
+    else:
+        logger.info(f"[{scenario}] within-queue fairness skipped: {n_lossless_senders} lossless "
+                    f"sender(s) => 1 rank/queue; asserting the cross-queue DWRR oracle only")
     assert_queries(merged_df, checks)
     logger.info(f"*** TC6 QP fairness DCQCN [{scenario}/{ecn_ce}] PASSED ***")
