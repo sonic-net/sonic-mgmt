@@ -299,6 +299,34 @@ class TestRedfishChassis:
         )
         logger.info("Verified both LeakDetectors collections serve %s", detector_ids[CANONICAL_LEAK_DETECTORS_PATH])
 
+    def test_leak_detector_type_follows_sensor_type(self, redfish_client, bmc_duthost):
+        """
+        LeakDetectorType is FloatSwitch for a float sensor and Moisture for every other one.
+
+        sonic-redfish design section 7.6: Redfish defines only these two
+        types, so sonic-dbus-bridge maps the platform type in the
+        LIQUID_COOLING_INFO row to FloatSwitch when it contains "float" and
+        to Moisture otherwise (rope, spot and the like). Every detector the
+        platform publishes is read at its canonical URI and compared.
+        """
+        keys = sorted(redis_keys(bmc_duthost, STATE_DB, LEAK_SENSOR_KEY_GLOB))
+        pyrequire(keys, "No {} row, this platform publishes no leak sensors".format(LEAK_SENSOR_KEY_GLOB))
+
+        for key in keys:
+            sensor = key.split("|", 1)[1]
+            sensor_type = redis_hgetall(bmc_duthost, STATE_DB, key).get("type", "")
+            expected = "FloatSwitch" if "float" in sensor_type else "Moisture"
+            path = "{}/{}".format(CANONICAL_LEAK_DETECTORS_PATH, sensor)
+            response = redfish_client.get(path)
+            assert_status_ok(response, path)
+            detector_type = response.json().get("LeakDetectorType")
+            pytest_assert(
+                detector_type == expected,
+                "{} LeakDetectorType must be {} for {} type={!r}, got: {!r}".format(
+                    path, expected, key, sensor_type, detector_type)
+            )
+            logger.info("Verified %s LeakDetectorType=%s for %s type=%r", path, expected, key, sensor_type)
+
     @pytest.mark.parametrize("case", list(UNKNOWN_ID_CASES))
     def test_leak_detection_unknown_ids_rejected(self, redfish_client, case):
         """
