@@ -2,6 +2,7 @@
 """Unit tests for get_test_scripts.py dedup and data-plane detection."""
 
 import ast
+import importlib.util
 import os
 import re
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 import shutil
 import builtins
 from types import SimpleNamespace
+from unittest.mock import patch
 
 # Ensure the module under test is importable
 sys.path.insert(0, os.path.dirname(__file__))
@@ -73,18 +75,15 @@ def test_bgp_session_flap_keeps_classic_topology_selection():
 
 @pytest.fixture(scope="module")
 def topology_collection():
+    """Load the real marker plugin without unrelated DUT fixture dependencies."""
     tests_dir = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "..", "..", "tests")
     )
     plugin = os.path.join(tests_dir, "common", "plugins", "custom_markers", "__init__.py")
-    with open(plugin) as stream:
-        tree = ast.parse(stream.read())
-    check_topology = next(
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "check_topology"
-    )
-    namespace = {}
-    exec(compile(ast.Module(body=[check_topology], type_ignores=[]), plugin, "exec"), namespace)
+    spec = importlib.util.spec_from_file_location("custom_markers_under_test", plugin)
+    custom_markers = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {"tests.common.plugins": SimpleNamespace(test_completeness=None)}):
+        spec.loader.exec_module(custom_markers)
 
     def collect(script, topology):
         with open(os.path.join(tests_dir, script)) as stream:
@@ -107,7 +106,7 @@ def topology_collection():
             getoption=options.get,
             hook=SimpleNamespace(pytest_deselected=lambda items: None),
         ))
-        namespace["check_topology"](session, item)
+        custom_markers.check_topology(session, item)
         return bool(session.items)
 
     return collect
