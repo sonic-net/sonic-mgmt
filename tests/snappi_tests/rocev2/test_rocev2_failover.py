@@ -16,8 +16,10 @@ Phased run (mirrors plan steps 3/4/5):
     baseline  - traffic up, note which uplinks carry it (step 3).
     failover  - admin-DOWN the busiest uplink on the sender leaf; traffic must move
                 to the other uplinks with no loss (step 4).
-    recovery  - admin-UP the uplink; traffic returns (resilient ECMP) or stays on
-                the alternate - both allowed by the plan (step 5).
+    recovery  - admin-UP the uplink; by default (EXPECT_RESTORED_LINK_REUSE=True) traffic
+                must return to the restored uplink (standard ECMP). Staying on the
+                alternates (resilient/consistent hashing) is allowed only with
+                EXPECT_RESTORED_LINK_REUSE=False (step 5).
 
 Checks (all HARD unless noted):
     * no frame drops across the whole event (frame_delta <= DROP_TOLERANCE_PCT of tx)
@@ -32,7 +34,9 @@ Checks (all HARD unless noted):
     * latency within the DUT-derived congestion caps on Q3.
     * OBSERVATIONAL (log): per-phase uplink distribution and WHICH uplink flows re-hash to
       on restore - back to the victim (standard ECMP) vs staying on the alternates
-      (resilient ECMP) - both allowed by the plan.
+      (resilient/consistent hashing). With EXPECT_RESTORED_LINK_REUSE=True (default) the
+      restored uplink must carry traffic again; staying entirely on the alternates is
+      allowed only with EXPECT_RESTORED_LINK_REUSE=False.
 
 """
 import pytest
@@ -242,7 +246,10 @@ def test_rocev2_failover(
         start_stop(snappi_api, operation="start", op_type="protocols")
         clear_fabric_counters(fabric)   # leaves + spine, so egress reads per-run deltas
         start_stop(snappi_api, operation="start", op_type="traffic")
-        t_traffic_start = time.time()   # baseline counter is cumulative since here
+        # Baseline as a delta between two _flow_tx_rx snapshots (like the fail/rec windows), so the
+        # ~10s start_stop poll can't skew the elapsed time vs the counter window (brb round-2 #5).
+        fx_base_start = _flow_tx_rx(snappi_api)
+        t_base_start = time.time()
 
         logger.info(
             "\n===== TC10 verification sources =====\n"
@@ -364,8 +371,8 @@ def test_rocev2_failover(
         # diluted by clean baseline/recovery traffic (the whole-run average could hide it).
         # Divide by the REAL elapsed time of each window : the counters are cumulative and
         # the snapshots carry portstat/get_stats latency, so the nominal *_SEC constants skew rates.
-        base_elapsed = max(t_base - t_traffic_start, 1e-9)
-        base_rate = {fn: (v["rx"] / base_elapsed) for fn, v in fx_base.items()}
+        base_flow = _phase_flow_delta(fx_base, fx_base_start, t_base - t_base_start)
+        base_rate = {r["flow_name"]: r["rx_rate"] for _, r in base_flow.iterrows()}
         fail_flow = _phase_flow_delta(fx_down, fx_down_start, t_down - t_down_start)
         rec_flow = _phase_flow_delta(fx_up, fx_up_start, t_up - t_up_start)
         logger.info(f"[TESTER] failover: per-flow reception during the DOWN window:\n"
