@@ -263,6 +263,18 @@ def _offline_client():
     return PygnmiClient("", 0, plaintext=True)
 
 
+class _FakeSubscriber:
+    """A pygnmi subscriber whose receiver thread hasn't failed and has an update for every get_update()."""
+
+    error = None
+
+    def get_update(self, timeout):
+        return {"update": {}}
+
+    def close(self):
+        pass
+
+
 def test_build_subscribe_request_passthrough():
     """Test _build_subscribe_request forwards extra options verbatim."""
     client = _offline_client()
@@ -551,16 +563,7 @@ def test_subscribe_closes_channel_before_subscriber(monkeypatch):
 def test_subscribe_ignores_error_from_its_own_shutdown(monkeypatch):
     """Test a completed subscription doesn't report the CANCELLED that pygnmi stores when its channel closes."""
 
-    class FakeSubscriber:
-        error = None
-
-        def get_update(self, timeout):
-            return {"update": {}}
-
-        def close(self):
-            pass
-
-    subscriber = FakeSubscriber()
+    subscriber = _FakeSubscriber()
 
     class FakeGnmiClient:
         def connect(self):
@@ -582,15 +585,6 @@ def test_set_during_subscription_leaves_subscription_channel_open(monkeypatch):
     """Test a set() on the subscribing client opens its own channel, so the subscription keeps receiving."""
     channels = []
 
-    class FakeSubscriber:
-        error = None
-
-        def get_update(self, timeout):
-            return {"update": {}}
-
-        def close(self):
-            pass
-
     class FakeGnmiClient:
         closed = False
 
@@ -598,7 +592,7 @@ def test_set_during_subscription_leaves_subscription_channel_open(monkeypatch):
             pass
 
         def subscribe2(self, **kwargs):
-            return FakeSubscriber()
+            return _FakeSubscriber()
 
         def set(self, **kwargs):
             return {"response": []}
