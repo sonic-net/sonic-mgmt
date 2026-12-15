@@ -72,7 +72,7 @@ This test plan validates the Redfish API exposed by sonic-redfish on SONiC BMC p
 
 This test plan covers:
 
-- Authentication (certificate-based mTLS with common name validation; the service root answers without a certificate, every other resource requires one)
+- Authentication (certificate-based mTLS with common name validation; the service root, `/redfish`, `$metadata` and `odata` answer without a certificate, every other resource requires one)
 - Redfish service root discovery (`/redfish/v1`)
 - Chassis inventory and the leak detection tree (`/redfish/v1/Chassis/chassis`, `LeakDetectors`, `ThermalSubsystem/LeakDetection`)
 - Computer system inventory, power state and `ResetActionInfo` (`/redfish/v1/Systems/system`)
@@ -1455,7 +1455,7 @@ bmcweb owns no inventory; everything is assembled per request from the bridge's 
 
 Module: `test_redfish_certificates.py`. It covers certificate staging, rotation, fail-closed behaviour, client certificate authentication and common name validation.
 
-The design is in the [Redfish Certificate Provisioning HLD](https://github.com/sonic-net/SONiC/pull/2461). Certificates are not copied into the container: a provisioning agent delivers them on the host at the paths named in CONFIG_DB `REDFISH|certs` (`server_crt`, `server_key`, `ca_crt`), and `stage-credentials.sh` in the `redfish` container stages them into what bmcweb reads (`server.pem` and the CA truststore), bounces bmcweb, and publishes its state to STATE_DB `REDFISH_CERT_STATUS|global`. Once provisioned, the device fails closed rather than fall back to a self-signed certificate. bmcweb runs with `TLS` on and `TLSStrict` off: every client is asked for a certificate, the service root answers without one, and every other resource needs a certificate issued by the staged CA whose common name is in `client_crt_cname`. There are no local users or passwords.
+The design is in the [Redfish Certificate Provisioning HLD](https://github.com/sonic-net/SONiC/pull/2461). Certificates are not copied into the container: a provisioning agent delivers them on the host at the paths named in CONFIG_DB `REDFISH|certs` (`server_crt`, `server_key`, `ca_crt`), and `stage-credentials.sh` in the `redfish` container stages them into what bmcweb reads (`server.pem` and the CA truststore), bounces bmcweb, and publishes its state to STATE_DB `REDFISH_CERT_STATUS|global`. Once provisioned, the device fails closed rather than fall back to a self-signed certificate. bmcweb runs with `TLS` on and `TLSStrict` off: every client is asked for a certificate, the service root and the other resources DSP0266 exempts (`/redfish`, `$metadata` and `odata`) answer without one, and every other resource needs a certificate issued by the staged CA whose common name is in `client_crt_cname`. There are no local users or passwords.
 
 The `bmc_tls_certs` fixture plays the provisioning agent. It records the `REDFISH|config` and `REDFISH|certs` fields and sets aside the device files it will overwrite (the delivered certificates, the provisioned marker and the staging stamp), generates a CA, server and client chain in the sonic-mgmt container, writes the delivery paths and `client_crt_cname`, delivers the files to `/etc/sonic/credentials`, and waits for `in_sync`. Its teardown restores the recorded fields and files and recreates the container, so the device returns to the state it was in. Cases that unprovision, corrupt or rotate certificates return the device to the provisioned state after themselves.
 
@@ -2033,6 +2033,32 @@ The `bmc_tls_certs` fixture plays the provisioning agent. It records the `REDFIS
 3. Send `GET /redfish/v1/Managers` over mTLS with the new client certificate, verifying against the new CA, and validate HTTP 200.
 4. Send the same request with the original client certificate (verifying against the new CA) and validate either HTTP 401/403 or a TLS handshake failure.
 5. Redeliver the original trio, validate `in_sync` is `true` with `applied_fingerprint` changed within 150s, and validate the original client certificate gets HTTP 200 on `/redfish/v1/Managers`.
+
+### Test Case \#111: The version, metadata and OData documents answer without a certificate
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_exempt_resources_readable_without_a_certificate` (3 cases) |
+| **Priority** | P0 |
+| **Endpoint** | `GET /redfish`<br>`GET /redfish/v1/$metadata`<br>`GET /redfish/v1/odata` |
+
+**Steps:**
+
+1. With certificates staged and mTLS enforced, send a GET for the path with the CA for server verification and no client certificate.
+2. Validate HTTP 200 with a non-empty body. With the service root (Test Case \#65) these are the resources DSP0266 13.3.2 exempts from authentication and the certificate provisioning HLD keeps reachable.
+
+### Test Case \#112: A user name and password do not authenticate
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_password_refused_without_a_certificate` |
+| **Priority** | P0 |
+| **Endpoint** | `GET /redfish/v1/Managers` |
+
+**Steps:**
+
+1. Send `GET /redfish/v1/Managers` with HTTP Basic credentials, the CA for server verification and no client certificate.
+2. Validate HTTP 401: the container has no local accounts, so password authentication cannot succeed (certificate provisioning HLD, client authentication).
 
 ---
 
