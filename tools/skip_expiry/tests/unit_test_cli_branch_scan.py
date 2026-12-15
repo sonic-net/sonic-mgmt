@@ -129,6 +129,31 @@ def test_branch_scan_accepts_an_absolute_mark_dir(shallow_clone: Path) -> None:
     assert issues == {_issue(2)}
 
 
+def test_report_scan_reads_release_entries_and_keeps_source_paths(shallow_clone: Path) -> None:
+    """Report the selected branch without leaking temporary export paths."""
+    entries = cli._collect_branch_report_entries(shallow_clone, MARK_DIR, "202411")
+
+    assert len(entries) == 1
+    assert entries[0]["issue_ref"] == _issue(2)
+    assert Path(entries[0]["condition_file"]) == Path(MARK_DIR) / "tests_mark_conditions.yaml"
+    assert _git(shallow_clone, "branch", "--show-current") == "master"
+
+
+@pytest.mark.parametrize("content", ["test_a.py: [unclosed\n", "[]\n", "{}\n"])
+def test_report_scan_rejects_invalid_or_empty_branch_data(tmp_path: Path, content: str) -> None:
+    """Do not reconcile project rows against partial or empty input."""
+    _git(tmp_path, "init", "-q", "-b", "master")
+    _write_marks(tmp_path, _mark_yaml(1))
+    (tmp_path / MARK_DIR / "tests_mark_conditions_bad.yaml").write_text(content, encoding="utf-8")
+    if content == "{}\n":
+        _write_marks(tmp_path, content)
+    _commit_all(tmp_path, "marks")
+    _git(tmp_path, "remote", "add", "origin", tmp_path.as_uri())
+
+    with pytest.raises(ValueError):
+        cli._collect_branch_report_entries(tmp_path, MARK_DIR, "master")
+
+
 def test_branch_scan_fails_when_a_mark_file_does_not_parse(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -154,6 +179,7 @@ class FakeRunManager:
 
     def __init__(self, **kwargs) -> None:
         self.processed: List[IssueRef] = []
+        self.evaluated: List[IssueRef] = []
         self.released: List[IssueRef] = []
         FakeRunManager.instance = self
 
@@ -164,8 +190,14 @@ class FakeRunManager:
     def release_unreferenced_issue(self, issue_ref: IssueRef) -> None:
         self.released.append(issue_ref)
 
+    def evaluate_issue(self, issue_ref: IssueRef):
+        self.evaluated.append(issue_ref)
+        return None
 
-def _run_cli(tmp_path: Path, monkeypatch, scan_result: Optional[Set[IssueRef]], labelled: List[IssueRef]):
+
+def _run_cli(
+    tmp_path: Path, monkeypatch, scan_result: Optional[Set[IssueRef]], labelled: List[IssueRef], reporter=None
+):
     """Run cli.run() with the current checkout referencing issue 1 and the branch scan returning `scan_result`.
 
     A None `scan_result` makes the branch scan raise.
@@ -186,11 +218,14 @@ def _run_cli(tmp_path: Path, monkeypatch, scan_result: Optional[Set[IssueRef]], 
         ),
     )
     monkeypatch.setattr(
-        cli, "load_skip_expiry_config", lambda path: SkipExpiryConfig(maintainers=["maintainer"], expiry_days=90)
+        cli, "load_skip_expiry_config",
+        lambda path: SkipExpiryConfig(
+            maintainers=["maintainer"], expiry_days=90, report_branches=["master", "202605"]
+        ),
     )
     monkeypatch.setattr(cli, "GitHubApiClient", lambda token: FakeRunApiClient(labelled))
     monkeypatch.setattr(cli, "SkipExpiryManager", FakeRunManager)
-    monkeypatch.setattr(cli, "create_reporter_from_env", lambda **kwargs: None)
+    monkeypatch.setattr(cli, "create_reporter_from_env", lambda **kwargs: reporter)
 
     def fake_collect_tracked_issues(**kwargs):
         if scan_result is None:
@@ -226,3 +261,48 @@ def test_run_keeps_every_label_when_the_branch_scan_finds_nothing(tmp_path: Path
     assert rc == 1
     assert manager.processed == [_issue(1)]
     assert manager.released == []
+
+
+@pytest.mark.parametrize("failure", [None, "scan", "update"])
+def test_run_reports_branches_independently_and_evaluates_shared_issues_once(
+    tmp_path: Path, monkeypatch, failure: Optional[str]
+) -> None:
+    """A failed release scan or update must not archive release rows."""
+    cross_repo = IssueRef(owner="sonic-net", repo="sonic-buildimage", number=10)
+
+    class Reporter:
+        def __init__(self):
+            self.rows = []
+            self.archived = []
+
+        def upsert_project_item(self, row):
+            if row.branch == "202605" and failure == "update":
+                raise RuntimeError("update failed")
+            self.rows.append(row)
+
+        def archive_stale_items(self, branch, active_test_ids):
+            self.archived.append((branch, active_test_ids))
+
+        def summary(self):
+            return {"created": 0, "updated": len(self.rows), "skipped": 0}
+
+    def collect(repo_root, conditional_mark_dir, branch):
+        if branch == "202605" and failure == "scan":
+            raise ValueError("invalid release YAML")
+        return [
+            {"test_id": "test_a.py", "issue_ref": _issue(1)},
+            {"test_id": "test_cross.py", "issue_ref": cross_repo},
+        ]
+
+    reporter = Reporter()
+    monkeypatch.setattr(cli, "_collect_branch_report_entries", collect)
+    rc, manager = _run_cli(tmp_path, monkeypatch, {_issue(1)}, [], reporter=reporter)
+
+    assert rc == (1 if failure else 0)
+    assert manager.processed == [_issue(1)]
+    assert manager.evaluated == [cross_repo]
+    branches = ["master"] if failure else ["master", "202605"]
+    assert reporter.archived == [(branch, {"test_a.py", "test_cross.py"}) for branch in branches]
+    assert [(row.branch, row.test_id) for row in reporter.rows] == [
+        (branch, test_id) for branch in branches for test_id in ("test_a.py", "test_cross.py")
+    ]
