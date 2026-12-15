@@ -912,7 +912,7 @@ Telemetry is persisted to `RACK_MANAGER_DATA|<sensor>` and consumed by nothing o
 
 Module: `test_redfish_event_subscription.py` — `GET /redfish/v1/EventService`, `GET/POST/DELETE /redfish/v1/EventService/Subscriptions[/{id}]`
 
-The test plays the rack manager: it subscribes with the PTF webhook URL, raises events on the BMC and checks what the webhook received. Leak events come from a synthetic `LIQUID_COOLING_INFO|<sensor>` row the test flips (standing in for thermalctld), mirrored by the bridge as a `LeakDetector` and turned into `Environmental.1.1.LeakDetected*` events by bmcweb. Switch-host power events come from real `ComputerSystem.Reset` transitions and bmcctld's `HOST_STATE` row, turned into `ResourceEvent.1.3.ResourcePower*` events. `SubmitTestEvent`, SSE, PATCH and retry policies are out of scope.
+The test plays the rack manager: it subscribes with the PTF webhook URL, raises events on the BMC and checks what the webhook received. Leak events come from a synthetic `LIQUID_COOLING_INFO|<sensor>` row the test flips (standing in for thermalctld), mirrored by the bridge as a `LeakDetector` and turned into `Environmental.1.1.LeakDetected*` events by bmcweb. Switch-host power events come from real `ComputerSystem.Reset` transitions and bmcctld's `HOST_STATE` row, turned into `ResourceEvent.1.3.ResourcePower*` events. `SubmitTestEvent`, SSE and PATCH are out of scope; the delivery retry budget is read in Test Case \#107 and the retries themselves are planned in Test Case \#109.
 
 A `MessageId` has the Redfish form `<Registry>.<Major>.<Minor>.<Key>`, for example `ResourceEvent.1.3.ResourcePoweredOn`. A subscription can be unfiltered, or filtered on `RegistryPrefixes` (`Environmental`, `ResourceEvent`) or `ResourceTypes` (`LeakDetector`, `ComputerSystem`). bmcweb also accepts `MessageIds` and `OriginResources` filters, but no SONiC event matches them, so the tests subscribe without them and match on `MessageId`.
 
@@ -1202,6 +1202,69 @@ A `MessageId` has the Redfish form `<Registry>.<Major>.<Minor>.<Key>`, for examp
 5. Wait 8s and validate no event was delivered.
 6. Start `bmcctld`, validate it republishes `HOST_STATE|switch-host` within 120s and the host settles on, then validate both resources report `PowerState` `On` with `Status.State` `Enabled` and the subscriber receives `ResourceEvent.1.3.ResourcePoweredOn`.
 7. Teardown removes any command row bmcctld did not consume, starts `bmcctld` if the test did not, and powers the host back on if it is not settled on.
+
+### Test Case \#106: A sensor that faults while it reports a leak keeps reporting the leak
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_leaking_detector_fault_keeps_the_leak` (2 cases) |
+| **Priority** | P0 |
+| **Endpoint** | `POST /redfish/v1/EventService/Subscriptions`<br>`GET /redfish/v1/Chassis/chassis/LeakDetectors/{id}`<br>`GET /redfish/v1/Chassis/chassis/ThermalSubsystem/LeakDetection/LeakDetectors/{id}` |
+
+**Steps:**
+
+1. Use the seeded sensor reset to OK, the PTF webhook listener and no existing subscriptions. Run once for a CRITICAL leak and once for a MINOR leak.
+2. Create an unfiltered subscription (201), write the leak to the sensor row and wait for the first delivery.
+3. Validate both LeakDetector URIs report `DetectorState` `Critical` (or `Warning`) with `Status.State` `Enabled` and the matching `Status.Health` within 30s.
+4. Write the same leak with `leak_sensor_status=Fault` and validate both URIs keep the `DetectorState` and `Status.Health` and report `Status.State` `UnavailableOffline`.
+5. Write the leak with a good sensor again and validate both URIs return to `Status.State` `Enabled` with the same `DetectorState`.
+6. After an 8s settle, validate the first delivery is `Environmental.1.1.LeakDetectedCritical` (or `LeakDetectedWarning`) and that no `LeakDetectedNormal` and no `ResourceStatusChangedOK` was delivered: the leak never cleared.
+
+### Test Case \#107: EventService reports the documented delivery retry budget
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_event_service_delivery_retry_settings` |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1/EventService` |
+
+**Steps:**
+
+1. Send `GET /redfish/v1/EventService` and validate the status is `200`.
+2. Validate `DeliveryRetryAttempts` is `3` and `DeliveryRetryIntervalSeconds` is `30`, the defaults a rack manager is told to plan with (sonic-redfish design, section 7.6 step 5). No case changes them.
+
+### Test Case \#108: A repeated identical leak write raises no second event
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P1 |
+| **Endpoint** | `POST /redfish/v1/EventService/Subscriptions` |
+
+**Steps:**
+
+1. Use the seeded sensor reset to OK, the PTF webhook listener and no existing subscriptions; create an unfiltered subscription (201).
+2. Write a CRITICAL leak to the sensor row and validate one `Environmental.1.1.LeakDetectedCritical` is delivered.
+3. Write the same fields with the same values to the row again, three times, one second apart.
+4. After an 8s settle, validate the listener still holds exactly one delivery: the bridge updates the D-Bus object only on a real change (sonic-redfish design, section 7.6 step 3).
+5. Reset the sensor to OK and validate exactly one `LeakDetectedNormal` follows.
+
+### Test Case \#109: A failed delivery is retried within the advertised budget
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P1 |
+| **Endpoint** | `POST /redfish/v1/EventService/Subscriptions` |
+
+This case takes several minutes because of the 30s retry interval. It pushes to the rack manager stand-in on the PTF host, as the other cases of this section do.
+
+**Steps:**
+
+1. Create a subscription to the PTF webhook listener with `DeliveryRetryPolicy` `SuspendRetries` (201), then stop the listener so the destination refuses connections.
+2. Write a CRITICAL leak to the sensor row and start the listener again within `DeliveryRetryAttempts` x `DeliveryRetryIntervalSeconds` (90s with the defaults of Test Case \#107).
+3. Validate the `LeakDetectedCritical` event is delivered by a retry, no later than one retry interval after the listener is back.
+4. Repeat with the listener kept down beyond the budget and validate the subscription is still listed (`SuspendRetries`), and that `GET /redfish/v1/Chassis/chassis/LeakDetectors/<sensor>` reports `DetectorState` `Critical`: a lost event does not lose the state (sonic-redfish design, section 7.6 step 5).
 
 ---
 
