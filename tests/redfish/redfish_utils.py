@@ -1,9 +1,11 @@
 """
 Shared Redfish test utilities for SONiC BMC Redfish API tests.
 """
+import email.utils
 import ipaddress
 import logging
 import os
+import shlex
 import socket
 import ssl
 
@@ -12,6 +14,7 @@ from cryptography import x509
 
 from tests.common.cert_utils import TlsCertificateGenerator
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.sonic_db import STATE_DB, redis_del, redis_hgetall, redis_keys
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
@@ -202,6 +205,52 @@ def assert_redfish_error(response, status, message, message_args=None, prop=None
         )
 
 
+def assert_retry_after(response, path):
+    """Assert a 503 carries a Retry-After header in either RFC 9110 form.
+
+    The value is delay-seconds (a non-negative integer) or an HTTP-date. The
+    sonic-redfish only promises the header, so any valid value is accepted.
+    Returns the header value as sent.
+    """
+    value = response.headers.get("Retry-After")
+    pytest_assert(
+        value is not None,
+        "HTTP 503 from {} must carry Retry-After, got headers: {}".format(path, dict(response.headers))
+    )
+    value = value.strip()
+    # isdigit() alone also accepts digits int() rejects, such as superscripts.
+    if value.isascii() and value.isdigit():
+        return value
+    try:
+        parsed = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        parsed = None
+    pytest_assert(
+        parsed is not None,
+        "Retry-After from {} must be delay-seconds or an HTTP-date, got: {!r}".format(path, value)
+    )
+    return value
+
+
+def assert_bridge_down_response(response, path):
+    """Assert the answer to a request made while sonic-dbus-bridge is off the bus.
+
+    Only the 503 the forward itself produces carries Retry-After. A 401 or 500
+    from the mTLS user lookup leaves the header unchecked, which is logged as
+    a warning so a run where it was never verified can be found.
+    """
+    pytest_assert(
+        response.status_code in BRIDGE_DOWN_STATUSES,
+        "Expected one of {} from {} with {} stopped, got: {} body={!r}".format(
+            BRIDGE_DOWN_STATUSES, path, BRIDGE_SERVICE, response.status_code, response.text[:300])
+    )
+    if response.status_code == 503:
+        logger.info("503 from %s carries Retry-After: %s", path, assert_retry_after(response, path))
+    else:
+        logger.warning("Retry-After not verified: %s answered %s with %s stopped, not 503",
+                       path, response.status_code, BRIDGE_SERVICE)
+
+
 def best_effort(fn, *args, **kwargs):
     """Run a teardown step, log and swallow any exception so later steps still run."""
     try:
@@ -320,9 +369,13 @@ def db_hdel(duthost, db, key, field):
 
 def snapshot_redfish_config(duthost):
     """Record the REDFISH CONFIG_DB fields the tests are about to overwrite."""
-    return {(table, field): db_get(duthost, "CONFIG_DB", table, field)
-            for table, fields in OWNED_FIELDS.items()
-            for field in fields}
+    snapshot = {}
+    for table, fields in OWNED_FIELDS.items():
+        for field in fields:
+            command = 'sonic-db-cli CONFIG_DB {{}} "{}" {}'.format(table, field)
+            exists = duthost.shell(command.format("hexists"))["stdout"].strip() == "1"
+            snapshot[table, field] = duthost.shell(command.format("hget"))["stdout"].rstrip("\n") if exists else None
+    return snapshot
 
 
 def restore_redfish_config(duthost, snapshot):
@@ -334,10 +387,11 @@ def restore_redfish_config(duthost, snapshot):
     original value was ever saved to disk.
     """
     for (table, field), value in sorted(snapshot.items()):
-        if value:
-            db_set(duthost, "CONFIG_DB", table, **{field: value})
+        if value is not None:
+            duthost.shell("sonic-db-cli CONFIG_DB hset {} {} {}".format(
+                shlex.quote(table), shlex.quote(field), shlex.quote(value)))
         else:
-            db_hdel(duthost, "CONFIG_DB", table, field)
+            duthost.shell('sonic-db-cli CONFIG_DB hdel "{}" {}'.format(table, field))
 
 
 def cert_status(duthost, field):
@@ -400,13 +454,32 @@ BACKUP_SUFFIX = ".sonic-mgmt.bak"
 
 
 def back_up_device_state(duthost):
-    """Set aside any device state the suite would overwrite; return what was saved."""
-    saved = []
+    """Back up device state, rolling back only this attempt's partial backups."""
+    # Preflight every destination before creating any backup. A stale backup on
+    # a later path must not leave new backups behind on earlier paths.
     for path in DEVICE_STATE_FILES:
-        res = duthost.shell("test -e {0} && cp -a {0} {0}{1}".format(path, BACKUP_SUFFIX),
-                            module_ignore_errors=True)
-        if res["rc"] == 0:
-            saved.append(path)
+        backup = path + BACKUP_SUFFIX
+        pytest_assert(not duthost.stat(path=backup)["stat"]["exists"],
+                      "Device state backup already exists: {}".format(backup))
+
+    saved = []
+    created = []
+    try:
+        for path in DEVICE_STATE_FILES:
+            if duthost.stat(path=path)["stat"]["exists"]:
+                backup = path + BACKUP_SUFFIX
+                # A failed copy can leave a partial destination, so track it
+                # before copying, not only after a successful return.
+                created.append(backup)
+                duthost.shell("cp -a {} {}".format(path, backup))
+                saved.append(path)
+    except Exception:
+        for backup in created:
+            try:
+                duthost.shell("rm -f {}".format(backup))
+            except Exception:
+                logger.exception("Failed to remove partial backup: %s", backup)
+        raise
     if saved:
         logger.info("Set aside existing device state: {}".format(", ".join(saved)))
     return saved
@@ -415,8 +488,7 @@ def back_up_device_state(duthost):
 def restore_device_state(duthost, saved):
     """Put back what back_up_device_state() set aside."""
     for path in saved:
-        best_effort(duthost.shell, "mv -f {0}{1} {0}".format(path, BACKUP_SUFFIX),
-                    module_ignore_errors=True)
+        duthost.shell("mv -f {0}{1} {0}".format(path, BACKUP_SUFFIX))
 
 
 def reset_to_bootstrap(duthost, snapshot, saved=()):
@@ -428,16 +500,33 @@ def reset_to_bootstrap(duthost, snapshot, saved=()):
     back provisioned with its own certificates. Recreating the container clears
     the staged files and bmcweb's persistent configuration with them.
     """
+    # Stop the watcher before restoring files/markers: it must not reconcile a
+    # partially restored set. Failure to stop is fatal; do not race it on disk.
+    duthost.shell("systemctl stop redfish")
+    errors = []
+
+    def restore_step(fn, *args):
+        try:
+            fn(*args)
+        except Exception as error:
+            logger.error("Redfish restoration failed: %s", error)
+            errors.append(str(error))
+
     for path in DEVICE_STATE_FILES:
-        best_effort(duthost.shell, "rm -f {}".format(path), module_ignore_errors=True)
-    restore_device_state(duthost, saved)
-    restore_redfish_config(duthost, snapshot)
-    best_effort(duthost.shell, "systemctl stop redfish", module_ignore_errors=True)
-    best_effort(duthost.shell, "docker rm -f {}".format(BMCWEB_CONTAINER),
-                module_ignore_errors=True)
-    best_effort(duthost.shell, "systemctl start redfish", module_ignore_errors=True)
-    best_effort(wait_until, BMCWEB_READY_TIMEOUT, BMCWEB_READY_POLL, 0,
-                _bmcweb_running, duthost)
+        if path in saved:
+            restore_step(restore_device_state, duthost, [path])
+        else:
+            restore_step(duthost.shell, "rm -f {}".format(path))
+    for key, value in snapshot.items():
+        restore_step(restore_redfish_config, duthost, {key: value})
+    restore_step(duthost.shell, "docker rm -f {}".format(BMCWEB_CONTAINER))
+    # Earlier restarts may have exhausted systemd's start limit. Clear it for
+    # this deliberate restoration start, but still report reset/start failures.
+    restore_step(duthost.shell, "systemctl reset-failed redfish.service")
+    restore_step(duthost.shell, "systemctl start redfish")
+    if not wait_until(BMCWEB_READY_TIMEOUT, BMCWEB_READY_POLL, 0, _bmcweb_running, duthost):
+        errors.append("bmcweb did not restart after restoring device state")
+    pytest_assert(not errors, "Failed to restore Redfish device state: {}".format("; ".join(errors)))
 
 
 # --- Lifecycle helpers -------------------------------------------------------
@@ -450,6 +539,58 @@ def reset_to_bootstrap(duthost, snapshot, saved=()):
 PRIVILEGED_PATH = "{}/Managers".format(REDFISH_ROOT)
 
 BRIDGE_SERVICE = "sonic-dbus-bridge"
+BRIDGE_STATE_TIMEOUT = 30
+BRIDGE_RECOVERY_TIMEOUT = 60
+# With the bridge off the bus the mTLS user lookup can fail before a request is
+# forwarded, so 500 or 401 are as valid as the 503 the forward itself produces.
+BRIDGE_DOWN_STATUSES = (401, 500, 503)
+
+BMCCTLD = "bmcctld"
+BMCCTLD_TIMEOUT = 120
+
+# Host power commands sonic-dbus-bridge publishes in STATE_DB for bmcctld.
+COMMAND_KEY_GLOB = "RACK_MANAGER_COMMAND|*"
+# status values bmcctld leaves on a command it has finished with.
+COMMAND_TERMINAL_STATUSES = ("DONE", "FAILED")
+COMMAND_ROW_TIMEOUT = 30
+COMMAND_DONE_TIMEOUT = 60
+
+
+def is_bmcctld_running(duthost):
+    """True when bmcctld is RUNNING in the pmon container."""
+    status, _ = duthost.get_pmon_daemon_status(BMCCTLD)
+    return status == "RUNNING"
+
+
+def command_keys(duthost):
+    """The RACK_MANAGER_COMMAND keys in STATE_DB."""
+    return set(redis_keys(duthost, STATE_DB, COMMAND_KEY_GLOB))
+
+
+def command_done(duthost, key):
+    """True once bmcctld has completed or failed the command row `key`."""
+    return redis_hgetall(duthost, STATE_DB, key).get("status") in COMMAND_TERMINAL_STATUSES
+
+
+def wait_for_new_commands_done(duthost, keys_before):
+    """Wait for an accepted reset's command row to be published and finished by a running bmcctld.
+
+    The bridge publishes the row after bmcweb has answered, and bmcctld writes
+    its status when it finishes, so a row deleted earlier than that would be
+    missed or written back.
+    """
+    def _new_keys():
+        return command_keys(duthost) - keys_before
+
+    return (wait_until(COMMAND_ROW_TIMEOUT, 1, 0, _new_keys)
+            and wait_until(COMMAND_DONE_TIMEOUT, 2, 0, lambda: all(command_done(duthost, key) for key in _new_keys())))
+
+
+def remove_new_commands(duthost, keys_before):
+    """Delete every RACK_MANAGER_COMMAND row created since `keys_before` was read."""
+    for key in command_keys(duthost) - keys_before:
+        logger.info("Removing %s: %s", key, redis_hgetall(duthost, STATE_DB, key))
+        redis_del(duthost, STATE_DB, key)
 
 
 def supervisor(duthost, action, program):

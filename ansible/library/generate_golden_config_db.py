@@ -177,6 +177,8 @@ class GenerateGoldenConfigDBModule(object):
     def __init__(self):
         self.module = AnsibleModule(argument_spec=dict(topo_name=dict(required=True, type='str'),
                                     port_index_map=dict(required=False, type='dict', default=None),
+                                    port_config=dict(type='dict', default={}),
+                                    finalize_generic_buffers=dict(type='bool', default=False),
                                     port_speeds=dict(required=False, type='dict', default=None),
                                     port_override_from_links=dict(required=False, type='bool', default=False),
                                     macsec_profile=dict(required=False, type='str', default=None),
@@ -222,6 +224,17 @@ class GenerateGoldenConfigDBModule(object):
         self.enabled_dpu_indices = self.module.params['enabled_dpu_indices']
         self.lacp_fast_rate = self.module.params['lacp_fast_rate']
         self.device_conn = self.module.params['device_conn'] or {}
+        self.generic = None
+        self.finalize_generic_buffers = self.module.params['finalize_generic_buffers']
+        layout = self.module.params['port_config']
+        if self.topo_name == "generic":
+            from ansible.module_utils.generic_config_db import GenericConfigDB
+
+            if self.port_override_from_links:
+                self.module.fail_json(msg="Generic port_config cannot be combined with port_override_from_links")
+            self.generic = GenericConfigDB(self.module, layout, dut_hwsku)
+        elif layout or self.finalize_generic_buffers:
+            self.module.fail_json(msg="port_config and finalize_generic_buffers are only supported on Generic")
 
     def _update_config_db_in_ns(self, config, table, value, namespaces_to_update='asic'):
         """Update a table entry across all ASIC namespaces for multi-ASIC platforms.
@@ -1153,7 +1166,7 @@ class GenerateGoldenConfigDBModule(object):
         return json.dumps(ori_config_db, indent=4)
 
     def update_swss_zmq_config(self, config):
-        """Enable SWSS ZMQ on T2 and DRH topologies via SYSTEM_DEFAULTS|swss_zmq.
+        """Enable SWSS ZMQ on T1, T2 and DRH topologies via SYSTEM_DEFAULTS|swss_zmq.
 
         The knob drives both the northbound (fpmsyncd<->orchagent) and southbound
         (orchagent<->syncd) route ZMQ channels, which run per ASIC. On multi-ASIC
@@ -1162,18 +1175,25 @@ class GenerateGoldenConfigDBModule(object):
         config. The ASIC count is autodetected because the golden config module is
         not always invoked with a reliable ``num_asics`` value.
 
-        Applies to the T2 family (``t2``, ``ft2``, ``lt2``, ``t2_single_node``)
-        and the disaggregated Regional Hub family (``lrh``, ``urh``, ``drh``),
-        which are the route-scaling roles that rely on the ZMQ route datapath.
+        Applies to the T1 family (``t1``), the T2 family (``t2``, ``ft2``,
+        ``lt2``, ``t2_single_node``) and the disaggregated Regional Hub family
+        (``lrh``, ``urh``, ``drh``), which are the route-scaling roles that rely
+        on the ZMQ route datapath.
         Chassis supervisors are excluded: they hold no BGP sessions and run no
         per-ASIC route programming, so the ZMQ knob does not apply to them.
+        SmartSwitch NPUs (DEVICE_METADATA subtype ``SmartSwitch``) are excluded:
+        their orchagent binds the northbound ZMQ endpoint on the midplane
+        interface, while fpmsyncd connects on localhost.
         """
         topo = self.topo_name
-        if not any(t in topo for t in ("t2", "lrh", "urh", "drh")):
+        if not any(t in topo for t in ("t1", "t2", "lrh", "urh", "drh")):
             return config
         if device_info.is_supervisor():
             return config
         ori_config_db = json.loads(config)
+        subtype = ori_config_db.get("DEVICE_METADATA", {}).get("localhost", {}).get("subtype")
+        if subtype == "SmartSwitch":
+            return config
         zmq_value = {"swss_zmq": {"status": "enabled"}}
         if multi_asic.is_multi_asic():
             for asic in range(multi_asic.get_num_asics()):
@@ -1287,10 +1307,7 @@ class GenerateGoldenConfigDBModule(object):
 
         # Add BGP confederation config
         if self.bgp_confd_asn and self.bgp_confd_peers:
-            golden_config["BGP_DEVICE_GLOBAL"] = ori_config.get("BGP_DEVICE_GLOBAL", {})
-            # Replace space in confg_peers with ; to align with NDM
-            golden_config["BGP_DEVICE_GLOBAL"]["CONFED"] = \
-                {"asn": str(self.bgp_confd_asn), "peers": str(self.bgp_confd_peers).replace(' ', ';')}
+            self._set_bgp_confed_config(golden_config)
 
         return json.dumps(golden_config, indent=4)
 
@@ -1486,9 +1503,14 @@ class GenerateGoldenConfigDBModule(object):
         return json.dumps(config, indent=4)
 
     def generate(self):
+        if self.finalize_generic_buffers:
+            self.generic.finalize_generic_lossless(GOLDEN_CONFIG_DB_PATH, GOLDEN_CONFIG_DB_PATH_ORI)
+            return
         module_msg = "Success to generate golden_config_db.json"
         # topo check
-        if self.topo_name == "mx" or "m0" in self.topo_name:
+        if self.generic:
+            config = self.generic.build(is_full_lossy_hwsku(self.generic.hwsku))
+        elif self.topo_name == "mx" or "m0" in self.topo_name:
             config = self.generate_mgfx_golden_config_db()
             module_msg = module_msg + " for mgfx"
             self.module.run_command("sudo rm -f {}".format(TEMP_DHCP_SERVER_CONFIG_PATH))
@@ -1580,7 +1602,7 @@ class GenerateGoldenConfigDBModule(object):
         if self.is_bmc_device() or "bmc" in self.topo_name.lower():
             bmc_enabled_features = [
                 "database", "gnmi", "lldp", "pmon", "redfish", "sysmgr",
-                "telemetry", "acms"
+                "acms"
             ]
             config = self.apply_bmc_feature_allowlist(config, bmc_enabled_features)
 
@@ -1599,6 +1621,9 @@ class GenerateGoldenConfigDBModule(object):
             if not dm.get("platform") and self.platform:
                 dm["platform"] = self.platform
             config = json.dumps(config_dict, indent=4)
+
+        if self.generic:
+            config = self.generic.generate_generic_qos_config(config)
 
         with open(GOLDEN_CONFIG_DB_PATH, "w") as temp_file:
             temp_file.write(config)

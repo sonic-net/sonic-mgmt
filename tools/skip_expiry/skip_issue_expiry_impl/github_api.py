@@ -176,6 +176,13 @@ class GitHubApiClient:
     def get_issue(self, issue: IssueRef) -> Dict[str, object]:
         return self._request("GET", issue.api_path).json()
 
+    def create_installation_token(self, installation_id: int, repository: str) -> Dict[str, object]:
+        return self._request(
+            "POST",
+            f"/app/installations/{installation_id}/access_tokens",
+            json_body={"repositories": [repository]},
+        ).json()
+
     def get_issue_timeline(self, issue: IssueRef) -> List[Dict[str, object]]:
         timeline_path = f"{issue.api_path}/timeline"
         return self._paginate(
@@ -195,6 +202,15 @@ class GitHubApiClient:
             if isinstance(branch_name, str) and branch_name.strip():
                 names.append(branch_name.strip())
         return names
+
+    def list_open_issues_with_label(self, owner: str, repo: str, label: str) -> List[IssueRef]:
+        items = self._paginate(f"/repos/{owner}/{repo}/issues", params={"state": "open", "labels": label})
+        # The issues endpoint also returns pull requests.
+        return [
+            IssueRef(owner=owner, repo=repo, number=int(item["number"]))
+            for item in items
+            if "pull_request" not in item
+        ]
 
     def add_label(self, issue: IssueRef, label: str) -> None:
         logger.info("Adding label %s to %s", label, issue.html_url)
