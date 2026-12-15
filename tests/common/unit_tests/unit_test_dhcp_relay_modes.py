@@ -3,6 +3,7 @@
 import ast
 from contextlib import ExitStack, contextmanager
 import ipaddress
+import json
 from pathlib import Path
 import shlex
 from unittest.mock import Mock, call
@@ -17,7 +18,7 @@ def load_functions(path, names, namespace):
     tree = ast.parse(path.read_text())
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     for function in functions:
-        if function.name == "enable_sonic_dhcpv4_relay_agent":
+        if function.name in {"enable_sonic_dhcpv4_relay_agent", "native_only_host"}:
             function.decorator_list = []
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
 
@@ -32,6 +33,7 @@ def relay_helpers():
         "contextmanager": contextmanager,
         "ExitStack": ExitStack,
         "ipaddress": ipaddress,
+        "json": json,
         "shlex": shlex,
         "pytest": pytest,
         "pytest_assert": check,
@@ -48,6 +50,9 @@ def relay_helpers():
         "configured_dhcpv4_relay_type", "dhcpv4_relay_agent_installed",
         "use_isc_dhcpv4_relay", "configure_sonic_dhcpv4_relay", "enable_sonic_dhcpv4_relay_agent",
         "sonic_dhcp_relay_config", "require_dhcpv4_relay_agent",
+    }, namespace)
+    load_functions(TESTS / "dhcp_relay" / "test_dhcp_relay_migration.py", {
+        "native_only_host", "apply_json",
     }, namespace)
     return namespace
 
@@ -223,3 +228,29 @@ def test_native_only_image_missing_native_relay_fails_even_if_isc_exists(relay_h
     relay_helpers["create_checkpoint"].assert_not_called()
     relay_helpers["restart_dhcp_service"].assert_not_called()
     assert dut.shell.call_count == 1
+
+
+def test_migration_cases_skip_previous_images(relay_helpers):
+    dut = Mock()
+    dut.stat.return_value = {"stat": {"exists": False}}
+    with pytest.raises(pytest.skip.Exception, match="not supported by this image"):
+        relay_helpers["native_only_host"](dut)
+    dut.shell.assert_not_called()
+
+
+def test_native_only_contract_rejects_shipped_isc(relay_helpers):
+    dut = Mock()
+    dut.stat.return_value = {"stat": {"exists": True}}
+    dut.shell.return_value = {"rc": 0}
+    with pytest.raises(AssertionError, match="still contains ISC"):
+        relay_helpers["native_only_host"](dut)
+
+
+@pytest.mark.parametrize("stage", ["copy", "shell"])
+def test_migration_case_removes_temporary_file_after_failure(relay_helpers, stage):
+    dut = Mock()
+    dut.tempfile.return_value = {"path": "/tmp/relay-migration-test.json"}
+    getattr(dut, stage).side_effect = RuntimeError("injected failure")
+    with pytest.raises(RuntimeError, match="injected failure"):
+        relay_helpers["apply_json"](dut, "config load -y", {})
+    dut.file.assert_called_once_with(path="/tmp/relay-migration-test.json", state="absent")
