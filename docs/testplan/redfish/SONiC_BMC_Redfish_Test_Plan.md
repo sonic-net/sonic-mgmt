@@ -473,6 +473,22 @@ The ComputerSystem is the switch host, built from the `State.Host` object the br
 4. Validate the status is `400` with `MessageId` ending in `.ActionParameterNotSupported` and `MessageArgs` `["ResetType", "Reset"]`.
 5. Wait 5s, then validate no new `RACK_MANAGER_COMMAND|*` key appeared and `HOST_STATE|switch-host` `device_power_state` is unchanged.
 
+### Test Case \#103: The ComputerSystem identity fields come from the FRU EEPROM or CONFIG_DB
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_system_identity_has_a_source` |
+| **Priority** | P0 |
+| **Endpoint** | `GET /redfish/v1/Systems/system` |
+
+**Steps:**
+
+1. Send `GET /redfish/v1/Systems/system` and validate the status is `200`.
+2. Read CONFIG_DB `DEVICE_METADATA|localhost` and validate it has a `platform` field.
+3. Validate `SerialNumber`, `Manufacturer` and `Model` are each a non-empty string.
+4. For each field whose CONFIG_DB fallback is present (`serial_number`, `manufacturer`, `platform`), validate the Redfish value is not `Unknown`: the bridge takes the FRU EEPROM value first and the CONFIG_DB value second (sonic-redfish design, section 7.9), so the default must not be served while a source exists.
+5. Log whether each value equals the CONFIG_DB one or differs from it (served from the FRU EEPROM). The FRU EEPROM is not read by the test, so a field with no CONFIG_DB fallback is logged and not asserted.
+
 ---
 
 ## Section 4: Firmware Inventory
