@@ -101,6 +101,28 @@ def test_default_cert_dir_is_working_directory(server):
 
 
 @pytest.fixture
+def apply_certs():
+    # The real gnmi_setup.apply_certs() with its DUT-side helpers mocked.
+    namespace = {"gu_utils": Mock(), "logger": Mock(), "apply_cert_config": Mock(),
+                 "wait_for_gnmi_server": Mock(), "GNMI_SERVER_READY_TIMEOUT": 150}
+    _load_functions(COMMON_DIR / "gnmi_setup.py", ["apply_certs"], namespace)
+    return SimpleNamespace(run=namespace["apply_certs"], wait=namespace["wait_for_gnmi_server"],
+                           apply_cert_config=namespace["apply_cert_config"], dut=SimpleNamespace(mgmt_ip="10.0.0.1"))
+
+
+def test_apply_certs_waits_for_server_with_cert_path(apply_certs):
+    apply_certs.run(apply_certs.dut, "before-applying-gnmi-certs", "/tmp/gnmi_certificates")
+    apply_certs.apply_cert_config.assert_called_once_with(apply_certs.dut)
+    apply_certs.wait.assert_called_once_with(apply_certs.dut, "/tmp/gnmi_certificates", timeout=150)
+
+
+def test_apply_certs_without_cert_path_does_not_wait(apply_certs):
+    apply_certs.run(apply_certs.dut, "before-applying-gnmi-certs")
+    apply_certs.apply_cert_config.assert_called_once_with(apply_certs.dut)
+    apply_certs.wait.assert_not_called()
+
+
+@pytest.fixture
 def session_fixture():
     # The session-scoped setup_gnmi_server fixture from tests/conftest.py, undecorated.
     gnmi_setup = Mock()
