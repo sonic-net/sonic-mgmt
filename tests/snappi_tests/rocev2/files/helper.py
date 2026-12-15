@@ -749,37 +749,55 @@ def enable_ecn_marked_counterpoll(snappi_dut_port_map):
     SKUs), which is why TC3's ECN-CE check is otherwise tester-side only.
 
     Only enabled where the DUT actually advertises the 'wredqueue' type. Returns a restore
-    token {duthost: prior} for restore_ecn_marked_counterpoll(): _ECN_POLL_UNSUPPORTED where
+    token {asic: prior} for restore_ecn_marked_counterpoll(): _ECN_POLL_UNSUPPORTED where
     the type is unsupported (never enabled), the prior status string where a row existed, or
     None where the row was absent (poll was enabled here and must be disabled on restore).
+
+    The poll is enabled per owning-ASIC namespace: SonicAsic.command()/show_and_parse() run
+    'counterpoll' inside 'ip netns exec asicN' on multi-ASIC DUTs, and as the plain host
+    command on single-ASIC (so single-ASIC behaviour is unchanged). Only the ASIC namespaces
+    that own the snappi test ports are touched.
     """
     from tests.common.helpers.counterpoll_helper import ConterpollHelper
     from tests.common.constants import CounterpollConstants
-    saved = {}
+    saved = {}           # {SonicAsic: prior status}  -- one entry per owning ASIC namespace
     newly_enabled = []   # DUTs where we turned the poll on; their counter reads N/A until first poll
     for duthost in snappi_dut_port_map:
-        name = getattr(duthost, "hostname", str(duthost))
-        try:
-            available = ConterpollHelper.get_available_counterpoll_types(duthost)
-        except Exception as exc:                        # noqa: BLE001 - best-effort enable
-            logger.warning(f"{name}: cannot list counterpoll types ({exc}); "
-                           "DUT EcnMarked counter stays N/A")
-            saved[duthost] = _ECN_POLL_UNSUPPORTED
-            continue
-        if CounterpollConstants.WRED_QUEUE not in available:
-            logger.info(f"{name}: counterpoll '{CounterpollConstants.WRED_QUEUE}' not supported; "
-                        "DUT EcnMarked counter stays N/A")
-            saved[duthost] = _ECN_POLL_UNSUPPORTED
-            continue
-        parsed = ConterpollHelper.get_parsed_counterpoll_show(
-            ConterpollHelper.get_counterpoll_show_output(duthost))
-        prior = parsed.get(CounterpollConstants.WRED_ECN_QUEUE_STAT_TYPE, {}).get(
-            CounterpollConstants.STATUS)
-        saved[duthost] = prior
-        ConterpollHelper.enable_counterpoll(duthost, [CounterpollConstants.WRED_QUEUE])
-        logger.info(f"{name}: enabled counterpoll '{CounterpollConstants.WRED_QUEUE}' (was {prior})")
-        if not str(prior).lower().startswith("enable"):
-            newly_enabled.append(duthost)   # was off/absent -> counter is N/A until the first poll
+        ports = snappi_dut_port_map[duthost]
+        owning_idx = {duthost.get_port_asic_instance(p).asic_index for p in ports}
+        turned_on_here = False
+        for asic in duthost.asics:
+            if asic.asic_index not in owning_idx:
+                continue                    # only the ASIC namespaces that own the test ports
+            name = f"{asic.hostname}/asic{asic.asic_index}"
+            # Pass the SonicAsic (not the duthost) to ConterpollHelper so 'counterpoll' runs in
+            # the owning ASIC's namespace (SonicAsic.command/show_and_parse wrap it in
+            # 'ip netns exec asicN' on multi-ASIC; plain host command on single-ASIC). The helper's
+            # parameter is named 'duthost' but only needs .command()/.show_and_parse().
+            try:
+                available = ConterpollHelper.get_available_counterpoll_types(asic)
+            except Exception as exc:                        # noqa: BLE001 - best-effort enable
+                logger.warning(f"{name}: cannot list counterpoll types ({exc}); "
+                               "DUT EcnMarked counter stays N/A")
+                saved[asic] = _ECN_POLL_UNSUPPORTED
+                continue
+            if CounterpollConstants.WRED_QUEUE not in available:
+                logger.info(f"{name}: counterpoll '{CounterpollConstants.WRED_QUEUE}' not supported; "
+                            "DUT EcnMarked counter stays N/A")
+                saved[asic] = _ECN_POLL_UNSUPPORTED
+                continue
+            parsed = ConterpollHelper.get_parsed_counterpoll_show(
+                ConterpollHelper.get_counterpoll_show_output(asic))
+            prior = parsed.get(CounterpollConstants.WRED_ECN_QUEUE_STAT_TYPE, {}).get(
+                CounterpollConstants.STATUS)
+            saved[asic] = prior
+            ConterpollHelper.enable_counterpoll(asic, [CounterpollConstants.WRED_QUEUE])
+            logger.info(f"{name}: enabled counterpoll via "
+                        f"'{asic.ns_arg}counterpoll {CounterpollConstants.WRED_QUEUE} enable' (was {prior})")
+            if not str(prior).lower().startswith("enable"):
+                turned_on_here = True       # was off/absent -> counter is N/A until the first poll
+        if turned_on_here:
+            newly_enabled.append(duthost)
 
     # The WRED_ECN_QUEUE poll reads N/A until its first cycle completes. Clearing before then
     # baselines from N/A (treated as 0), so the next read returns the total since boot and the
@@ -805,15 +823,16 @@ def restore_ecn_marked_counterpoll(saved):
     """
     from tests.common.helpers.counterpoll_helper import ConterpollHelper
     from tests.common.constants import CounterpollConstants
-    for duthost, prior in (saved or {}).items():
+    for asic, prior in (saved or {}).items():
+        name = f"{getattr(asic, 'hostname', asic)}/asic{getattr(asic, 'asic_index', '?')}"
         if prior == _ECN_POLL_UNSUPPORTED or str(prior).lower().startswith("enable"):
             continue                        # unsupported (never enabled), or already on before us
         # prior is None (row absent -> effectively disabled) or a disabled status: we enabled
         # it, so disable again.
         try:
-            ConterpollHelper.disable_counterpoll(duthost, [CounterpollConstants.WRED_QUEUE])
-            logger.info(f"{getattr(duthost, 'hostname', duthost)}: restored counterpoll "
-                        f"'{CounterpollConstants.WRED_QUEUE}' to disabled")
+            ConterpollHelper.disable_counterpoll(asic, [CounterpollConstants.WRED_QUEUE])
+            logger.info(f"{name}: restored counterpoll via "
+                        f"'{asic.ns_arg}counterpoll {CounterpollConstants.WRED_QUEUE} disable' (to disabled)")
         except Exception as exc:                         # noqa: BLE001 - best-effort restore
             logger.warning(f"Could not restore wredqueue counterpoll: {exc}")
 
