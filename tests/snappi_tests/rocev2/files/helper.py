@@ -78,6 +78,7 @@ __all__ = [
     "LATENCY_SPECS", "LATENCY_PROFILES",
     # base config / topology
     "snappi_dut_port_mapping", "configure_rocev2_topology", "derive_priority_to_dscp",
+    "select_lossy_queues", "prio_dscp_map_from_dut",
     "build_pairwise_topology", "build_incast_topology",
     # traffic control + metrics
     "start_stop", "is_traffic_running", "is_traffic_stopped", "wait_with_message",
@@ -711,6 +712,35 @@ def restore_wred(saved):
             logger.info(f"WRED restored on {duthost.hostname} QUEUE|{intf}|{q} -> {prof}")
 
 
+# Distinguishes "DUT does not support the wredqueue poll" (we never enabled it -> nothing to
+# restore) from a status of None meaning "the WRED_ECN_QUEUE counterpoll row was absent"
+# (default image): in the absent case we DID enable the poll and must disable it on restore.
+# Overloading None for both leaves the poll enabled on a default DUT (brb).
+_ECN_POLL_UNSUPPORTED = "__ecn_poll_unsupported__"
+ECN_POLL_SETTLE_TIMEOUT = 60   # s; max wait for the wredqueue poll's first sample after enable
+
+
+def _wredqueue_counter_populated(duthost, ports):
+    """
+    True once the WRED_ECN_QUEUE poll has produced at least one real sample (a numeric
+    EcnMarked value, not 'N/A') for the given interfaces -- i.e. the counter has been polled
+    and is safe to clear for a per-run baseline. Best-effort: any read error -> not-yet-ready.
+    """
+    try:
+        for ns_opt in {duthost.get_port_asic_instance(intf).cli_ns_option for intf in ports}:
+            wred = json.loads(duthost.shell(f"show queue wredcounters {ns_opt} --json")["stdout"])
+            for intf in ports:
+                for qname, stats in wred.get(intf, {}).items():
+                    if not str(qname).startswith("UC") or not isinstance(stats, dict):
+                        continue
+                    raw = str(stats.get("ecnmarkedpacket", "N/A")).strip()
+                    if raw and raw.upper() != "N/A":
+                        return True
+    except Exception as exc:                     # noqa: BLE001 - best-effort; treat as not ready
+        logger.debug(f"wredqueue populate check failed (treating as not ready): {exc}")
+    return False
+
+
 def enable_ecn_marked_counterpoll(snappi_dut_port_map):
     """
     Enable the WRED/ECN per-queue counter poll ('counterpoll wredqueue') on every DUT
@@ -718,13 +748,15 @@ def enable_ecn_marked_counterpoll(snappi_dut_port_map):
     COUNTERS_DB. That stat reads N/A while the poll is disabled (the default on many
     SKUs), which is why TC3's ECN-CE check is otherwise tester-side only.
 
-    Only enabled where the DUT actually advertises the 'wredqueue' type. Returns a
-    restore token {duthost: prior_status_or_None} for restore_ecn_marked_counterpoll();
-    the value is None where the type is unsupported (nothing to restore).
+    Only enabled where the DUT actually advertises the 'wredqueue' type. Returns a restore
+    token {duthost: prior} for restore_ecn_marked_counterpoll(): _ECN_POLL_UNSUPPORTED where
+    the type is unsupported (never enabled), the prior status string where a row existed, or
+    None where the row was absent (poll was enabled here and must be disabled on restore).
     """
     from tests.common.helpers.counterpoll_helper import ConterpollHelper
     from tests.common.constants import CounterpollConstants
     saved = {}
+    newly_enabled = []   # DUTs where we turned the poll on; their counter reads N/A until first poll
     for duthost in snappi_dut_port_map:
         name = getattr(duthost, "hostname", str(duthost))
         try:
@@ -732,12 +764,12 @@ def enable_ecn_marked_counterpoll(snappi_dut_port_map):
         except Exception as exc:                        # noqa: BLE001 - best-effort enable
             logger.warning(f"{name}: cannot list counterpoll types ({exc}); "
                            "DUT EcnMarked counter stays N/A")
-            saved[duthost] = None
+            saved[duthost] = _ECN_POLL_UNSUPPORTED
             continue
         if CounterpollConstants.WRED_QUEUE not in available:
             logger.info(f"{name}: counterpoll '{CounterpollConstants.WRED_QUEUE}' not supported; "
                         "DUT EcnMarked counter stays N/A")
-            saved[duthost] = None
+            saved[duthost] = _ECN_POLL_UNSUPPORTED
             continue
         parsed = ConterpollHelper.get_parsed_counterpoll_show(
             ConterpollHelper.get_counterpoll_show_output(duthost))
@@ -746,20 +778,38 @@ def enable_ecn_marked_counterpoll(snappi_dut_port_map):
         saved[duthost] = prior
         ConterpollHelper.enable_counterpoll(duthost, [CounterpollConstants.WRED_QUEUE])
         logger.info(f"{name}: enabled counterpoll '{CounterpollConstants.WRED_QUEUE}' (was {prior})")
+        if not str(prior).lower().startswith("enable"):
+            newly_enabled.append(duthost)   # was off/absent -> counter is N/A until the first poll
+
+    # The WRED_ECN_QUEUE poll reads N/A until its first cycle completes. Clearing before then
+    # baselines from N/A (treated as 0), so the next read returns the total since boot and the
+    # EcnMarked cross-check is weakened (brb). On DUTs we just enabled, wait for the first real
+    # sample before returning, so a following clear_ecn_marked_counters() is a true per-run reset.
+    for duthost in newly_enabled:
+        name = getattr(duthost, "hostname", str(duthost))
+        ports = snappi_dut_port_map[duthost]
+        if wait_until(ECN_POLL_SETTLE_TIMEOUT, 3, 0, _wredqueue_counter_populated, duthost, ports):
+            logger.info(f"{name}: wredqueue counter populated; safe to clear for a per-run baseline")
+        else:
+            logger.warning(f"{name}: wredqueue counter still N/A after {ECN_POLL_SETTLE_TIMEOUT}s; "
+                           "EcnMarked baseline may include pre-run counts")
     return saved
 
 
 def restore_ecn_marked_counterpoll(saved):
     """
-    Undo enable_ecn_marked_counterpoll(): disable the poll again only on DUTs where it
-    was disabled before the test (leave it on where it was already enabled, and skip
-    DUTs where it is unsupported). Never fails the test on a restore error.
+    Undo enable_ecn_marked_counterpoll(): disable the poll again on DUTs where it was
+    disabled OR its counterpoll row was absent before the test (both mean we turned it on);
+    leave it on where it was already enabled, and skip DUTs where it is unsupported (we never
+    enabled it there). Never fails the test on a restore error.
     """
     from tests.common.helpers.counterpoll_helper import ConterpollHelper
     from tests.common.constants import CounterpollConstants
     for duthost, prior in (saved or {}).items():
-        if prior is None or str(prior).lower().startswith("enable"):
-            continue                                    # unsupported, or already on before us
+        if prior == _ECN_POLL_UNSUPPORTED or str(prior).lower().startswith("enable"):
+            continue                        # unsupported (never enabled), or already on before us
+        # prior is None (row absent -> effectively disabled) or a disabled status: we enabled
+        # it, so disable again.
         try:
             ConterpollHelper.disable_counterpoll(duthost, [CounterpollConstants.WRED_QUEUE])
             logger.info(f"{getattr(duthost, 'hostname', duthost)}: restored counterpoll "
@@ -774,6 +824,8 @@ def clear_ecn_marked_counters(snappi_dut_port_map):
     subsequent ecn_marked_counters() read reflects only the next run. `sonic-clear
     queuecounters` (what run_rocev2_step issues) does NOT clear these - they keep a
     separate saved-counters snapshot - so a test that reads EcnMarked must clear here.
+    enable_ecn_marked_counterpoll() waits for the poll's first sample before returning, so
+    on a freshly-enabled DUT this clear is a true per-run baseline rather than N/A(=0).
     """
     for duthost in snappi_dut_port_map:
         duthost.command("sonic-clear queue wredcounters")
@@ -1033,6 +1085,42 @@ def derive_priority_to_dscp(prio_dscp_map):
     if key not in _priority_to_dscp_cache:
         _priority_to_dscp_cache[key] = {tc: random.choice(dscps) for tc, dscps in prio_dscp_map.items()}
     return _priority_to_dscp_cache[key]
+
+
+def select_lossy_queues(priority_to_dscp, requested=(0, 1, 2), logger=None):
+    """
+    Active lossy-DATA queues = the requested data queues that THIS DUT's DSCP->TC map
+    actually defines. Filters the explicit `requested` list (default = plan's Q0/Q1/Q2),
+    NEVER the full priority_to_dscp map, so a SKU missing a priority (e.g. B-O128 has no
+    TC 2, so priority_to_dscp[2] would KeyError) drops only that queue instead of
+    crashing. Because only `requested` (data queues) is iterated, the ACK and CNP control
+    queues can never enter the lossy set -- keep those as separate constants in the test.
+
+    Returns the kept queues (order preserved); logs any dropped if a logger is given.
+    """
+    kept = [q for q in requested if q in priority_to_dscp]
+    dropped = [q for q in requested if q not in priority_to_dscp]
+    if dropped and logger is not None:
+        logger.info(f"Lossy queues {dropped} absent from this DUT's DSCP->TC map; "
+                    f"using lossy queues {kept}")
+    return kept
+
+
+def prio_dscp_map_from_dut(duthost):
+    """DSCP->TC priority map read directly from a specific DUT (same logic as the
+    prio_dscp_map fixture) so a single-DUT (Topology 1) test can key off the box actually
+    under test rather than the fixture's randomly-chosen front-end host. Returns
+    {tc: [dscp,...]} or None if there is no single DSCP_TO_TC_MAP."""
+    config_facts = duthost.config_facts(host=duthost.hostname, asic_index=0,
+                                        source="running")['ansible_facts']
+    maps = config_facts.get("DSCP_TO_TC_MAP")
+    if not maps or len(maps) != 1:
+        return None
+    profile = list(maps.keys())[0]
+    result = {}
+    for dscp, tc in maps[profile].items():
+        result.setdefault(int(tc), []).append(int(dscp))
+    return result
 
 
 def build_pairwise_topology(port_ids, common_cfg, last_pair_qp_configs=None, last_pair_cfg=None):
