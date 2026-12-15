@@ -21,7 +21,7 @@ METADATA_KEY = "DEVICE_METADATA|localhost"
 def _running_config(duthost):
     # Do not use miss-tolerant HGET helpers: failure must not look like absence,
     # and empty values must remain distinct from absent fields.
-    result = duthost.shell("sonic-cfggen -d --print-data", module_ignore_errors=True)
+    result = duthost.shell("sonic-cfggen -d --redis-unix-socket --print-data", module_ignore_errors=True)
     if result.get("rc", 1) != 0:
         raise RuntimeError("Cannot snapshot AAA configuration: {}".format(result))
     config = json.loads(result["stdout"])
@@ -36,7 +36,7 @@ def _principal_mapping(duthost):
     # strings, delimiters and quotes without relying on CLI HGETALL formatting.
     script = "return cjson.encode(redis.call('HGETALL', KEYS[1]))"
     result = duthost.shell(
-        "sonic-db-cli CONFIG_DB EVAL {} 1 {}".format(shlex.quote(script), shlex.quote(ROLE_KEY)),
+        "sonic-db-cli -s CONFIG_DB EVAL {} 1 {}".format(shlex.quote(script), shlex.quote(ROLE_KEY)),
         module_ignore_errors=True,
     )
     if result.get("rc", 1) != 0:

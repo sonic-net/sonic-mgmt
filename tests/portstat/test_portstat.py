@@ -175,9 +175,10 @@ def get_port_counter(asic, port_oid, counter):
 def set_port_counter(asic, port_oid, counter, value):
     """Write a port counter to COUNTERS_DB, or remove it if value is None"""
     if value is None:
-        asic.run_sonic_db_cli_cmd('COUNTERS_DB HDEL COUNTERS:{} {}'.format(port_oid, counter))
+        asic.run_sonic_db_cli_cmd('COUNTERS_DB HDEL COUNTERS:{} {}'.format(port_oid, counter), authenticate=True)
     else:
-        asic.run_sonic_db_cli_cmd('COUNTERS_DB HSET COUNTERS:{} {} {}'.format(port_oid, counter, value))
+        asic.run_sonic_db_cli_cmd(
+            'COUNTERS_DB HSET COUNTERS:{} {} {}'.format(port_oid, counter, value), authenticate=True)
 
 
 def sample_overruns_received(duthost, asic, port, port_oid):
