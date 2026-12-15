@@ -313,7 +313,9 @@ def get_fdb_dict(ptfadapter, vlan_table, dummay_mac_count):
     return fdb
 
 
-def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, rand_one_dut_hostname, ptfhost,
+# rotate_syslog enum-parametrizes this test, so on active-standby dualtor only an enum-ToR marker sets up the mux.
+@pytest.mark.dualtor_active_standby_toggle_to_enum_tor_manual_mode
+def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost,
                       tbinfo, get_function_completeness_level, rotate_syslog, loganalyzer):
     """Learn TOTAL_FDB_ENTRIES MACs on the storm ports, flush, and repeat with
     the MACs moved to the next port.
@@ -324,7 +326,7 @@ def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, rand_one_dut_hostname, 
     adds that race the flush are for background MACs outside the test VLAN,
     relearned as soon as the flush removes them.
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     run_id = None
     if _ignore_dnx_fdb_flush_race(duthost, loganalyzer):
         run_id = "fdb-mac-move-{}".format(int(time.time()))
@@ -332,7 +334,7 @@ def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, rand_one_dut_hostname, 
 
     # Perform FDB clean up before each test
     with _flush_window(duthost, run_id):
-        fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
+        fdb_cleanup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, fanouthosts)
 
     normalized_level = get_function_completeness_level
     if normalized_level is None:
@@ -392,12 +394,12 @@ def test_fdb_mac_move(ptfadapter, duthosts, fanouthosts, rand_one_dut_hostname, 
             ptfadapter.dataplane.flush()
             time.sleep(10)
             with _flush_window(duthost, run_id):
-                fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
+                fdb_cleanup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, fanouthosts)
             # Wait for 10 seconds before starting next loop
             time.sleep(10)
     finally:
         with _flush_window(duthost, run_id):
-            fdb_cleanup(duthosts, rand_one_dut_hostname, fanouthosts)
+            fdb_cleanup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, fanouthosts)
             _restore_storm_ports(duthost, vlan_id, dut_ports, removed_ips, removed_lags)
 
     if run_id:
