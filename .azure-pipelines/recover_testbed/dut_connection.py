@@ -10,19 +10,19 @@ import yaml
 import jinja2
 
 from functools import lru_cache
-
-from tests.common.connections.console_host import ConsoleHost
 from paramiko.ssh_exception import AuthenticationException
 from constants import RC_SSH_FAILED, RC_PASSWORD_FAILED
-from tests.common.utilities import update_console_creds
 
 _self_dir = os.path.dirname(os.path.abspath(__file__))
 base_path = os.path.realpath(os.path.join(_self_dir, "../.."))
 if base_path not in sys.path:
-    sys.path.append(base_path)
+    sys.path.insert(0, base_path)
 ansible_path = os.path.realpath(os.path.join(_self_dir, "../../ansible"))
 if ansible_path not in sys.path:
-    sys.path.append(ansible_path)
+    sys.path.insert(0, ansible_path)
+
+from tests.common.connections.console_host import ConsoleHost  # noqa: E402
+from tests.common.utilities import update_console_creds  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,7 @@ def creds_on_dut(sonichost):
 
     for cred_var in cred_vars:
         if cred_var in creds:
-            creds[cred_var] = jinja2.Template(creds[cred_var]).render(**hostvars)
+            creds[cred_var] = jinja2.Template(creds[cred_var]).render(**hostvars)  # nosemgrep: direct-use-of-jinja2
 
     creds["console_login_options"] = hostvars.get("console_login_options", {})
 

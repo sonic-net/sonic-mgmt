@@ -199,14 +199,7 @@ class Responder(object):
         self.hexdump(data)
         if gre_type_r == 0x88be:   # Broadcom
             arp_request = data[0x26:]
-            if ASIC_TYPE == "barefoot":
-                # ERSPAN type 2
-                # Ethernet(14) + IP(20) + GRE(4) + ERSPAN(8) = 46 = 0x2e
-                # Note: Count GRE as 4 byte, only mandatory fields.
-                # References: https://tools.ietf.org/html/rfc1701
-                #             https://tools.ietf.org/html/draft-foschiano-erspan-00
-                arp_request = data[0x2E:]
-            elif ASIC_TYPE == "cisco-8000":
+            if ASIC_TYPE == "cisco-8000":
                 # Ethernet(14) + IP(20) + GRE(8) + ERSPAN(8) = 50 = 0x32
                 arp_request = data[0x32:]
 
@@ -324,11 +317,15 @@ def extract_iface_names(config_file):
     with open(config_file) as fp:
         graph = json.load(fp)
 
+    port_indices = graph['minigraph_port_indices']
     net_ports = []
-    for name, val in list(graph['minigraph_portchannels'].items()):
-        members = ['eth%d' % graph['minigraph_port_indices'][member]
+    for name, val in list(graph.get('minigraph_portchannels', {}).items()):
+        members = ['eth%d' % port_indices[member]
                    for member in val['members']]
         net_ports.extend(members)
+
+    if not net_ports:
+        net_ports = graph.get('net_ports', [])
 
     return net_ports
 

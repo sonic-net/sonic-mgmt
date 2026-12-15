@@ -8,7 +8,6 @@ Parameters:
 
 import logging
 import pytest
-import time
 import math
 import re
 
@@ -16,7 +15,7 @@ from collections import defaultdict
 
 from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common import port_toggle
-from tests.platform_tests.link_flap.link_flap_utils import build_test_candidates,\
+from tests.platform_tests.link_flap.link_flap_utils import build_test_candidates, \
     check_orch_cpu_utilization, check_bgp_routes, get_avg_redis_mem_usage, validate_redis_memory_increase
 from tests.common.utilities import wait_until
 from tests.common.devices.eos import EosHost
@@ -30,6 +29,8 @@ pytestmark = [
     pytest.mark.topology('any'),
     pytest.mark.supported_completeness_level(CompletenessLevel.confident, CompletenessLevel.thorough)
 ]
+
+FRR_BUFFER_DATA_PATTERN = re.compile(r'^\s*Buffer data\s*:\s*\d+\s+(?:\d+|variable)\s+(\d+)', re.MULTILINE)
 
 
 class TestContLinkFlap(object):
@@ -64,12 +65,34 @@ class TestContLinkFlap(object):
                 elif "Holding block headers:" in line:
                     holding_block_headers = TestContLinkFlap._parse_memory_value(line)
 
-            total_memory = used_ordinary_blocks + used_small_blocks + holding_block_headers
-            logging.info("{} total memory for asic{}: {} MiB; ordinary {}, small {}, holding {}".format(
-                daemon, asic.asic_index, total_memory, used_ordinary_blocks, used_small_blocks, holding_block_headers))
+            buffer_data_size = TestContLinkFlap.get_buffer_size(frr_daemon_memory_output)
+
+            total_memory = used_ordinary_blocks + used_small_blocks + holding_block_headers - buffer_data_size
+            logging.info("{} total memory for asic{}: {} MiB; ordinary {}, small {}, holding {}, "
+                         "excluded buffer data size {}".format(daemon, asic.asic_index, total_memory,
+                                                               used_ordinary_blocks, used_small_blocks,
+                                                               holding_block_headers, buffer_data_size))
             frr_daemon_memory_per_asics[asic.asic_index] = total_memory
 
         return frr_daemon_memory_per_asics
+
+    def check_frr_daemon_memory_stable(self, duthost, prev_usages_per_asic, threshold_percent=1):
+        unstable = False
+        for daemon, prev_usage in prev_usages_per_asic.items():
+            current_usage = self.get_frr_daemon_memory_usage(duthost, daemon)
+            pytest_assert(current_usage.keys() == prev_usage.keys(),
+                          "{} ASIC keys changed between frr memory stability checks: "
+                          "expected {}, got {}".format(daemon, set(prev_usage.keys()), set(current_usage.keys())))
+
+            for asic_index, prev_mem in prev_usage.items():
+                curr_mem = current_usage[asic_index]
+                change_percent = float('inf') if prev_mem == 0 else abs(curr_mem - prev_mem) / prev_mem * 100
+                if change_percent > threshold_percent:
+                    unstable = True
+                    logging.debug("asic%s FRR %s memory not stable: %.2f MiB -> %.2f MiB (%.1f%%)",
+                                  asic_index, daemon, prev_mem, curr_mem, change_percent)
+            prev_usages_per_asic[daemon] = current_usage
+        return not unstable
 
     @staticmethod
     def _parse_memory_value(line):
@@ -86,6 +109,15 @@ class TestContLinkFlap(object):
             return value
         else:
             return value
+
+    @staticmethod
+    def get_buffer_size(frr_daemon_memory_output):
+        match = FRR_BUFFER_DATA_PATTERN.search(frr_daemon_memory_output)
+        if not match:
+            return 0
+        buffer_size = int(match.group(1))
+        mib = 2 ** 20
+        return buffer_size / mib
 
     def test_cont_link_flap(self, request, duthosts, nbrhosts, enum_rand_one_per_hwsku_frontend_hostname,
                             fanouthosts, bring_up_dut_interfaces, tbinfo):
@@ -197,8 +229,13 @@ class TestContLinkFlap(object):
 
             pytest.fail(str(failmsg))
 
-        # Wait 30s for the memory usage to be stable
-        time.sleep(30)
+        # Wait for FRR daemon memory to stabilize
+        wait_timeout = 60 if 't2' in tbinfo['topo']['name'] else 30
+        memory_usages = {}
+        for daemon in frr_demons_to_check:
+            memory_usages[daemon] = self.get_frr_daemon_memory_usage(duthost, daemon)
+        if not wait_until(wait_timeout, 5, 5, self.check_frr_daemon_memory_stable, duthost, memory_usages):
+            logging.warning("FRR daemon memory did not stabilize within {}s, proceeding to check".format(wait_timeout))
 
         # Record memory status at end
         memory_output = duthost.shell("show system-memory")["stdout"]
@@ -211,7 +248,7 @@ class TestContLinkFlap(object):
         for daemon in frr_demons_to_check:
             for asic_index, asic_frr_memory in start_time_frr_daemon_memory[daemon].items():
                 incr_frr_daemon_memory_threshold[daemon][asic_index] = 10 if tbinfo["topo"]["type"] in ["m0", "mx"]\
-                                                                       else 5
+                    else 5
 
                 min_threshold_percent = 1 / float(asic_frr_memory) * 100
 

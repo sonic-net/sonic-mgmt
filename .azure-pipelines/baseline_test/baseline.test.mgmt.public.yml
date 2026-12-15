@@ -28,6 +28,10 @@ parameters:
     type: string
     default: "False"
 
+  - name: INCLUDE_JOBS
+    type: string
+    default: "t0_job,t1_job,t2_job,t0_2vlans_job,t0_sonic_job,dualtor_job,dpu_job,t1_multi_asic_job,t0_vpp_job,t1_lag_vpp_job,dualtor_aa_vpp_job,dualtor_vpp_job"
+
 variables:
   - group: SONiC-Elastictest
   - name: inventory
@@ -50,6 +54,7 @@ stages:
       RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
       STOP_ON_FAILURE: ${{ parameters.TEST_PLAN_STOP_ON_FAILURE }}
       TEST_PLAN_NUM: ${{ parameters.TEST_PLAN_NUM }}
+      INCLUDE_JOBS: ${{ parameters.INCLUDE_JOBS }}
 
 - stage: Test_round_2
   dependsOn:
@@ -62,6 +67,7 @@ stages:
       RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
       STOP_ON_FAILURE: ${{ parameters.TEST_PLAN_STOP_ON_FAILURE }}
       TEST_PLAN_NUM: ${{ parameters.TEST_PLAN_NUM }}
+      INCLUDE_JOBS: ${{ parameters.INCLUDE_JOBS }}
 
 - stage: Test_round_3
   dependsOn:
@@ -74,6 +80,7 @@ stages:
       RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
       STOP_ON_FAILURE: ${{ parameters.TEST_PLAN_STOP_ON_FAILURE }}
       TEST_PLAN_NUM: ${{ parameters.TEST_PLAN_NUM }}
+      INCLUDE_JOBS: ${{ parameters.INCLUDE_JOBS }}
 
 - stage: Test_round_4
   dependsOn:
@@ -86,3 +93,59 @@ stages:
       RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
       STOP_ON_FAILURE: ${{ parameters.TEST_PLAN_STOP_ON_FAILURE }}
       TEST_PLAN_NUM: ${{ parameters.TEST_PLAN_NUM }}
+      INCLUDE_JOBS: ${{ parameters.INCLUDE_JOBS }}
+
+- stage: NotifyFailure
+  displayName: Notify baseline pipeline failure
+  dependsOn:
+  - Test_round_1
+  - Test_round_2
+  - Test_round_3
+  - Test_round_4
+  condition: failed()
+  pool: sonic-ubuntu-1c
+  variables:
+  - group: sonicbld
+  jobs:
+  - job: Notify
+    displayName: Send failure notification
+    timeoutInMinutes: 5
+    steps:
+    - checkout: none
+    - bash: |
+        set +x
+        set -euo pipefail
+
+        if ! command -v jq >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends jq
+        fi
+
+        cert=$(printf '%s' "$CERT" | base64 -d |
+          openssl pkcs12 -nokeys -nodes -passin pass: |
+          openssl x509 -noout -fingerprint -sha1 |
+          sed 's/^.*=//' | tr -d ':' | tr 'A-Z' 'a-z')
+        if [[ ! "$cert" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "##vso[task.logissue type=error]Invalid notification certificate thumbprint"
+          exit 1
+        fi
+
+        payload=$(jq -cn \
+          --arg name "baseline_pipeline_failure" \
+          --arg pipeline "$BUILD_DEFINITIONNAME" \
+          --arg url "${SYSTEM_COLLECTIONURI}${SYSTEM_TEAMPROJECTID}/_build/results?buildId=${BUILD_BUILDID}" \
+          '{name: $name, pipeline: $pipeline, url: $url}')
+        response=$(curl --fail-with-body --silent --show-error \
+          --connect-timeout 10 --max-time 60 \
+          -H 'Content-Type: application/json' \
+          -H "thumbprint: $cert" \
+          -X POST https://notice-center.azurewebsites.net/noti_center/notice \
+          -d "$payload")
+        if ! printf '%s' "$response" | jq -e '.success == true' >/dev/null; then
+          echo "##vso[task.logissue type=error]Notice-center did not confirm the failure notification"
+          printf 'Notice-center response: %s\n' "$response" >&2
+          exit 1
+        fi
+      displayName: Notify notice-center
+      env:
+        CERT: $(cert-noti)

@@ -7,6 +7,7 @@ https://github.com/sonic-net/SONiC/blob/master/doc/pmon/sonic_platform_test_plan
 import logging
 import time
 import copy
+from contextlib import ExitStack
 from natsort import natsorted
 import pytest
 
@@ -307,8 +308,14 @@ def get_phy_intfs_to_test_per_asic(duthost,
                                      conn_graph_facts,
                                      enum_frontend_asic_index)
     if limited_ports and len(portmap) > PARTIAL_INTERFACES_MAX_COUNT:
-        # Take first PARTIAL_INTERFACES_MAX_COUNT interfaces from portmap if there are more
-        partial_interfaces = list(portmap.keys())[:PARTIAL_INTERFACES_MAX_COUNT]
+        # Take first PARTIAL_INTERFACES_MAX_COUNT interfaces (natsorted so cut is sequential).
+        # At most the last physical port is incomplete truncated; drop it using the same phy index
+        partial_interfaces = natsorted(portmap.keys())[:PARTIAL_INTERFACES_MAX_COUNT]
+        physical_port_idx_map = get_physical_port_indices(duthost, logical_intfs=list(portmap.keys()))
+        last_phy = physical_port_idx_map[partial_interfaces[-1]]
+        last_phy_logicals = [lintf for lintf, phy in physical_port_idx_map.items() if phy == last_phy]
+        if not set(last_phy_logicals).issubset(partial_interfaces):
+            partial_interfaces = [lintf for lintf in partial_interfaces if lintf not in last_phy_logicals]
         dev_conn = {k: dev_conn[k] for k in partial_interfaces if k in dev_conn}
     physical_port_idx_map = get_physical_port_indices(duthost, logical_intfs=dev_conn)
     phy_intfs_to_test_per_asic = {}
@@ -394,12 +401,16 @@ def test_check_sfputil_error_status(duthosts, enum_rand_one_per_hwsku_frontend_h
         pytest.skip("Skip test as error status isn't supported")
     parsed_presence = parse_output(sfp_error_status["stdout_lines"][2:])
     physical_port_index_map = get_physical_port_indices(duthost, conn_graph_facts["device_conn"][duthost.hostname])
+    admin_up_port_set = set(duthost.get_admin_up_ports())
+
     for intf in dev_conn:
         if intf not in xcvr_skip_list[duthost.hostname]:
             expected_state = 'OK'
             intf_index = physical_port_index_map[intf]
             if cmd_sfp_error_status == "sudo sfputil show error-status --fetch-from-hardware"\
                     and is_mellanox_device(duthost) and is_sw_control_enabled(duthost, intf_index):
+                if intf not in admin_up_port_set:
+                    continue
                 expected_state = get_port_expected_error_state_for_mellanox_device_on_sw_control_enabled(
                     intf, passive_cable_ports[duthost.hostname], cmis_cable_ports_and_ver[duthost.hostname])
             elif "Not supported" in sfp_error_status['stdout']:
@@ -561,9 +572,9 @@ def test_check_sfputil_reset(duthosts, enum_rand_one_per_hwsku_frontend_hostname
     )
 
 
-def test_check_sfputil_low_power_mode(duthosts, enum_rand_one_per_hwsku_frontend_hostname,
+def test_check_sfputil_low_power_mode(request, duthosts, enum_rand_one_per_hwsku_frontend_hostname,
                                       enum_frontend_asic_index, conn_graph_facts,
-                                      tbinfo, xcvr_skip_list, shutdown_ebgp):   # noqa: F811
+                                      tbinfo, xcvr_skip_list, shutdown_ebgp, port_list_with_flat_memory):   # noqa: F811
     """
     @summary: Check SFP low power mode
 
@@ -604,6 +615,8 @@ def test_check_sfputil_low_power_mode(duthosts, enum_rand_one_per_hwsku_frontend
 
     logging.info("Try to change SFP lpmode")
     tested_physical_ports = set()
+    restore_lpmode = ExitStack()
+    request.addfinalizer(restore_lpmode.close)
 
     not_supporting_lpm_physical_ports = set()
     for intf in dev_conn:
@@ -618,17 +631,16 @@ def test_check_sfputil_low_power_mode(duthosts, enum_rand_one_per_hwsku_frontend
             sfp_type_docker_cmd = asichost.get_docker_cmd(sfp_type_cmd, "database")
             sfp_type = duthost.command(sfp_type_docker_cmd)["stdout"]
 
-            power_class_cmd = 'redis-cli -n 6 hget "TRANSCEIVER_INFO|{}" ext_identifier'.format(intf)
-            power_class_docker_cmd = asichost.get_docker_cmd(power_class_cmd, "database")
-            power_class = duthost.command(power_class_docker_cmd)["stdout"]
-
-            if ("QSFP" not in sfp_type and "OSFP" not in sfp_type) or "Power Class 1" in power_class:
+            if ("QSFP" not in sfp_type and "OSFP" not in sfp_type) or \
+                    (intf in port_list_with_flat_memory[duthost.hostname]):
                 logging.info("skip testing port {} which doesn't support LPM".format(intf))
                 not_supporting_lpm_physical_ports.add(phy_intf)
                 continue
             tested_physical_ports.add(phy_intf)
             logging.info("setting {} physical interface {}".format(intf, phy_intf))
             new_lpmode = "off" if original_lpmode[intf].lower() == "on" else "on"
+            restore_lpmode.callback(
+                duthost.command, "{} {} {}".format(cmd_sfp_set_lpmode, original_lpmode[intf].lower(), intf))
             lpmode_set_result = duthost.command("{} {} {}".format(cmd_sfp_set_lpmode, new_lpmode, intf))
             assert lpmode_set_result["rc"] == 0, (
                 "'{} {} {}' failed"
@@ -720,14 +732,16 @@ def test_check_sfputil_low_power_mode(duthosts, enum_rand_one_per_hwsku_frontend
 
     namespace = duthost.get_namespace_from_asic_id(enum_frontend_asic_index)
     mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
+    admin_up_ports = set(duthost.get_admin_up_ports())
     # TODO Remove this logic when minigraph facts supports namespace in multi_asic
-    up_ports = mg_facts["minigraph_ports"]
+    up_ports = {k: v for k, v in mg_facts["minigraph_ports"].items() if k in admin_up_ports}
     if enum_frontend_asic_index is not None:
         # Check if the interfaces of this AISC is present in conn_graph_facts
-        up_ports = {k: v for k, v in list(portmap.items()) if k in mg_facts["minigraph_ports"]}
+        up_ports = {k: v for k, v in up_ports.items() if k in portmap}
     all_intf_up = wait_until(100, 10, 0, check_interfaces_up, duthost, namespace, up_ports)
     if not all_intf_up:
         intf_facts = duthost.interface_facts(namespace=namespace, up_ports=up_ports)["ansible_facts"]
         assert all_intf_up, (
             "Some interfaces are down: {}."
         ).format(intf_facts["ansible_interface_link_down_ports"])
+    restore_lpmode.pop_all()

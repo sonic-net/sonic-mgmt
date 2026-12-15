@@ -22,14 +22,14 @@
 
 - name: Set sonic_asic_type fact
   set_fact:
-    sonic_asic_type: barefoot
-  when: sonic_hwsku in barefoot_hwskus
+    sonic_asic_type: marvell
+  when: sonic_hwsku in marvell_hwskus
   tags: always
 
 - name: Set sonic_asic_type fact
   set_fact:
-    sonic_asic_type: marvell
-  when: sonic_hwsku in marvell_hwskus
+    sonic_asic_type: nokia-vs
+  when: sonic_hwsku in nokia_hwskus
   tags: always
 
 - name: update sonicadmin password

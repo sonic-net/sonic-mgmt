@@ -49,6 +49,11 @@
     fail: msg="Define duts_name variable with -e duts_name=something"
     when: duts_name is not defined
 
+  - name: Default unused VM base for Generic topology
+    set_fact:
+      VM_base: ""
+    when: topo | default('') == 'generic' and VM_base is not defined
+
   - name: Check that variable VM_base is defined
     fail: msg="Define VM_base variable with -e VM_base=something"
     when: VM_base is not defined
@@ -67,10 +72,13 @@
 
   - set_fact:
       base_topo: "{{ topo.split('_') | first }}"
-
-  - name: Check that variable topo is defined
-    fail: msg="Define topo variable with -e topo=something"
+  - set_fact:
+      base_topo: "{{ base_topo.split('-') | first }}"
     when: base_topo not in topologies
+
+  - name: Check that topo is a known topology
+    fail: msg="Unknown topology {{ topo }} in {{ topologies }}"
+    when: base_topo not in topologies and topo != 'generic'
 
   - name: Check that variable ptf_imagename is defined
     fail: msg="Define ptf_imagename variable with -e ptf_imagename=something"
@@ -80,8 +88,20 @@
     set_fact:
       package_installation: false
 
+  # Defensive bootstrap: even though we set package_installation=false to skip
+  # heavy host setup (apt, sysctl, docker), we still need `uv` and the persistent
+  # venv at {{ sonic_testbed_venv }} because the renumber flow calls into
+  # control_mux_simulator.yml / control_nic_simulator.yml which `uv pip install`
+  # Flask/Werkzeug unconditionally. ensure_python_env.yml is idempotent: it
+  # checks for `uv` and the venv first and only installs what is missing.
+  - name: Ensure uv and Python venv exist on the host
+    include_role:
+      name: vm_set
+      tasks_from: ensure_python_env.yml
+
   - name: Load topo variables
     include_vars: "vars/topo_{{ topo }}.yml"
+    when: topo != 'generic'
 
   - name: Read dut minigraph
     conn_graph_facts:
@@ -107,4 +127,4 @@
     when: base_topo == "t2" and (is_vs_testbed | default(false))
 
   roles:
-    - { role: vm_set, action: 'renumber_topo' }
+    - { role: vm_set, vm_set_action: 'renumber_topo' }
