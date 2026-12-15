@@ -14,9 +14,10 @@ from unittest.mock import MagicMock
 # Import test utilities
 sys.path.insert(0, '../../probe')
 
-from upper_bound_probing_algorithm import UpperBoundProbingAlgorithm  # noqa: E402
+from upper_bound_probing_algorithm import UpperBoundProbingAlgorithm, Timeout  # noqa: E402
 from probing_executor_protocol import ProbingExecutorProtocol  # noqa: E402
 from probing_observer import ProbingObserver  # noqa: E402
+from ptf_timeout_assertions import assert_algorithm_propagates_ptf_timeout  # noqa: E402
 
 
 class TestUpperBoundProbingAlgorithm:
@@ -325,6 +326,13 @@ class TestUpperBoundProbingAlgorithm:
         assert self.mock_executor.check.call_count == 3
         error_msg = self.mock_observer.on_error.call_args[0][0]
         assert "3x pool_size" in error_msg
+
+    @pytest.mark.order(8124)
+    def test_run_propagates_ptf_timeout(self):
+        """Test the PTF test-case timeout ends the run instead of being reported as a failure"""
+        assert_algorithm_propagates_ptf_timeout(
+            Timeout, UpperBoundProbingAlgorithm,
+            src_port=24, dst_port=28, initial_value=100)
 
 
 if __name__ == "__main__":

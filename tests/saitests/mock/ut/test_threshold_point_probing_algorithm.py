@@ -16,9 +16,10 @@ from unittest.mock import MagicMock
 # Import test utilities
 sys.path.insert(0, '../../probe')
 
-from threshold_point_probing_algorithm import ThresholdPointProbingAlgorithm  # noqa: E402
+from threshold_point_probing_algorithm import ThresholdPointProbingAlgorithm, Timeout  # noqa: E402
 from probing_executor_protocol import ProbingExecutorProtocol  # noqa: E402
 from probing_observer import ProbingObserver  # noqa: E402
+from ptf_timeout_assertions import assert_algorithm_propagates_ptf_timeout  # noqa: E402
 
 
 class TestThresholdPointProbingAlgorithm:
@@ -584,6 +585,13 @@ class TestThresholdPointProbingFixedRangeConvergence(unittest.TestCase):
         # Third iteration: still incremental
         assert calls[2][1]['value'] == 1
         assert calls[2][1]['drain_buffer'] is False
+
+    @pytest.mark.order(8621)
+    def test_run_propagates_ptf_timeout(self):
+        """Test the PTF test-case timeout ends the run instead of being reported as a failure"""
+        assert_algorithm_propagates_ptf_timeout(
+            Timeout, ThresholdPointProbingAlgorithm,
+            src_port=24, dst_port=28, lower_bound=100, upper_bound=200)
 
 
 if __name__ == "__main__":

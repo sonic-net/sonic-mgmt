@@ -46,7 +46,9 @@ setup_test_environment()
 from observer_config import ObserverConfig  # noqa: E402
 from probing_observer import ProbingObserver  # noqa: E402
 from sim_pfc_xon_probing_executor import SimPfcXonProbingExecutor  # noqa: E402
+from pfc_xon_probing_executor import Timeout as ExecutorTimeout  # noqa: E402
 from threshold_point_probing_algorithm import ThresholdPointProbingAlgorithm  # noqa: E402
+from threshold_point_probing_algorithm import Timeout as AlgorithmTimeout  # noqa: E402
 from threshold_range_probing_algorithm import ThresholdRangeProbingAlgorithm  # noqa: E402
 
 
@@ -224,3 +226,42 @@ class TestPfcXonRangeAndPoint:
         )
         assert lower == 150
         assert upper == 150
+
+
+@patch('pfc_xon_probing_executor.time.sleep')
+class TestPfcXonPtfTimeout:
+    """PTF test-case timeout crossing the executor and the algorithm.
+
+    The timeout is raised inside the real executor's counter read and asserted
+    with the algorithm module's own Timeout, so the two handlers must name the
+    same class for it to escape.
+    """
+
+    def setup_method(self):
+        self.observer = _make_observer("ptf_timeout", iteration_prefix=24)
+
+    @pytest.mark.order(9007)
+    def test_timeout_in_executor_ends_algorithm_run(self, mock_sleep):
+        """Test the PTF test-case timeout ends the run instead of being reported as a failure"""
+        executor = SimPfcXonProbingExecutor(
+            observer=self.observer,
+            pfcxoff_point=5000,
+            true_xon_offset=150,
+            holder_port=2,
+        )
+        algo = ThresholdPointProbingAlgorithm(
+            executor=executor,
+            observer=self.observer,
+            verification_attempts=1,
+            step_size=1,
+            always_full_cycle=True,
+        )
+
+        with patch.object(SimPfcXonProbingExecutor, '_read_pause_count',
+                          side_effect=ExecutorTimeout.TimeoutError()):
+            with pytest.raises(AlgorithmTimeout.TimeoutError):
+                algo.run(
+                    src_port=0, dst_port=1,
+                    lower_bound=100, upper_bound=200,
+                    pg=3,
+                )

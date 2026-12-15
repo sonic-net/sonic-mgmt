@@ -53,8 +53,7 @@ try:
 except ImportError:
     # Mock for testing environments
     class Timeout:
-        class TimeoutError(Exception):
-            pass
+        TimeoutError = TimeoutError
 
 try:
     from switch import (

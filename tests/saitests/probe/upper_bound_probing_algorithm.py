@@ -38,8 +38,7 @@ try:
 except ImportError:
     # Mock for testing environments
     class Timeout:
-        class TimeoutError(Exception):
-            pass
+        TimeoutError = TimeoutError
 
 
 class UpperBoundProbingAlgorithm:
