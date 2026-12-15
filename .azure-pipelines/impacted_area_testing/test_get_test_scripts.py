@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for get_test_scripts.py dedup and data-plane detection."""
 
+import ast
 import os
 import re
 import subprocess
@@ -10,6 +11,7 @@ import json
 import tempfile
 import shutil
 import builtins
+from types import SimpleNamespace
 
 # Ensure the module under test is importable
 sys.path.insert(0, os.path.dirname(__file__))
@@ -67,6 +69,72 @@ def test_bgp_session_flap_keeps_classic_topology_selection():
     script = "bgp/test_bgp_session_flap.py"
     assert script in result["t1_checker"]
     assert script in result["t2_checker"]
+
+
+@pytest.fixture(scope="module")
+def topology_collection():
+    tests_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "tests")
+    )
+    plugin = os.path.join(tests_dir, "common", "plugins", "custom_markers", "__init__.py")
+    with open(plugin) as stream:
+        tree = ast.parse(stream.read())
+    check_topology = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "check_topology"
+    )
+    namespace = {}
+    exec(compile(ast.Module(body=[check_topology], type_ignores=[]), plugin, "exec"), namespace)
+
+    def collect(script, topology):
+        with open(os.path.join(tests_dir, script)) as stream:
+            tree = ast.parse(stream.read())
+        marks = next(
+            node.value for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets)
+        )
+        marker = next(
+            node for node in marks.elts
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "topology"
+        )
+        item = SimpleNamespace(iter_markers=lambda name: [
+            SimpleNamespace(args=tuple(ast.literal_eval(arg) for arg in marker.args))
+        ])
+        options = {"--topology": f"{topology},any", "--collectonly": True}
+        session = SimpleNamespace(items=[item], config=SimpleNamespace(
+            getoption=options.get,
+            hook=SimpleNamespace(pytest_deselected=lambda items: None),
+        ))
+        namespace["check_topology"](session, item)
+        return bool(session.items)
+
+    return collect
+
+
+@pytest.mark.parametrize("script,topologies", [
+    ("drop_packets/test_configurable_drop_counters.py", ("t0", "dualtor", "mgmttor")),
+    ("fdb/test_fdb_churn.py", (
+        "t0", "dualtor", "mgmttor", "m0", "mc0", "mx", "ciscovs", "force10-7nodes", "tgen",
+    )),
+    ("decap/test_subnet_decap.py", ("t0", "dualtor")),
+])
+def test_vlan_modules_preserve_supported_topology_collection(topology_collection, script, topologies):
+    """Keep literal VLAN-bearing topology filters eligible after narrowing any."""
+    for topology in topologies:
+        assert topology_collection(script, topology), (script, topology)
+
+
+@pytest.mark.parametrize("script", [
+    "drop_packets/test_configurable_drop_counters.py",
+    "fdb/test_fdb_churn.py",
+    "decap/test_subnet_decap.py",
+])
+def test_vlan_modules_exclude_routed_topology_collection(topology_collection, script):
+    """Do not advertise VLAN-dependent suites on routed T1 or T2 testbeds."""
+    for topology in ("t1", "t2"):
+        assert not topology_collection(script, topology), (script, topology)
 
 
 # ── VPP allowlist intersection ────────────────────────────

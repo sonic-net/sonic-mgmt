@@ -35,7 +35,7 @@ from tests.common import config_reload
 
 
 pytestmark = [
-    pytest.mark.topology('t0')
+    pytest.mark.topology('t0', 'dualtor', 'mgmttor')
 ]
 
 PACKET_COUNT = 1000
