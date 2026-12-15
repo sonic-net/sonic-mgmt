@@ -554,6 +554,34 @@ Module: `test_redfish_firmware_inventory.py` — `GET /redfish/v1/UpdateService/
 3. Validate `Status.State` is `Enabled`, `Status.Health` and `Status.HealthRollup` are `OK`, `Updateable` is a boolean, and `Version` is a non-empty string.
 4. Validate `RelatedItem` includes `/redfish/v1/Systems/system/Bios`.
 
+### Test Case \#104: The BMC firmware version is the build version of the running image
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_firmware_bmc_version_matches_build_version` |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1/UpdateService/FirmwareInventory/bmc` |
+
+**Steps:**
+
+1. Read `build_version` from `/etc/sonic/sonic_version.yml` on the BMC (`sonic-cfggen -y /etc/sonic/sonic_version.yml -v build_version`) and validate it is not empty.
+2. Send `GET /redfish/v1/UpdateService/FirmwareInventory/bmc` and validate the status is `200`.
+3. Validate `Version` equals `build_version` (sonic-redfish design, sections 2.1 and 7.9).
+
+### Test Case \#105: The inventory holds exactly three entries and none is updateable
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_firmware_entries_are_not_updateable` |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1/UpdateService/FirmwareInventory[/{id}]` |
+
+**Steps:**
+
+1. Send `GET /redfish/v1/UpdateService/FirmwareInventory` and validate the status is `200`.
+2. Validate the member ids are exactly `bmc`, `bios` and `switch`.
+3. Send a GET for each member and validate the status is `200` and `Updateable` is `false` (sonic-redfish design, section 2.1: three read-only members, `Updateable` is always `false`).
+
 ---
 
 ## Section 5: Computer System Reset
