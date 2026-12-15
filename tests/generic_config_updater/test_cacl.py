@@ -58,10 +58,10 @@ def restore_test_env(duthosts, rand_one_dut_front_end_hostname):
     duthost = duthosts[rand_one_dut_front_end_hostname]
     hwsku = duthost.facts["hwsku"]
     original_pfcwd_value = None
-    if hwsku in LOSSY_ONLY_HWSKUS:
-        original_pfcwd_value = update_pfcwd_default_state(duthost, "/etc/sonic/init_cfg.json", "disable")
     golden_config_exists = file_exists_on_dut(duthost, DEFAULT_GOLDEN_CONFIG_PATH)
     try:
+        if hwsku in LOSSY_ONLY_HWSKUS:
+            original_pfcwd_value = update_pfcwd_default_state(duthost, "/etc/sonic/init_cfg.json", "disable")
         if golden_config_exists:
             config_reload(
                 duthost,
