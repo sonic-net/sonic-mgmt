@@ -6,10 +6,16 @@ This module provides a user-friendly wrapper around PtfGrpc for gNOI
 gRPC complexity behind clean, Pythonic method interfaces.
 """
 import logging
+import time
 from typing import Dict, Optional
 from urllib.parse import urlparse
 
+from tests.common.ptf_grpc import GrpcTimeoutError
+
 logger = logging.getLogger(__name__)
+
+TRANSFER_MAX_ATTEMPTS = 3   # retry image download on transient server-side deadline errors
+TRANSFER_RETRY_DELAY = 30   # seconds between attempts
 
 
 # Signal types as defined in gNOI system.proto
@@ -250,7 +256,20 @@ class PtfGnoi:
             "remote_download": remote_download,
         }
 
-        response = self.grpc_client.call_unary("gnoi.file.File", "TransferToRemote", request, metadata=metadata)
+        self.grpc_client.configure_max_time(3600)   # image download can take a long time
+        for attempt in range(1, TRANSFER_MAX_ATTEMPTS + 1):
+            start = time.time()
+            try:
+                response = self.grpc_client.call_unary(
+                    "gnoi.file.File", "TransferToRemote", request, metadata=metadata)
+                break
+            except GrpcTimeoutError as e:
+                logger.warning("TransferToRemote attempt %d/%d failed after %.1fs: %s",
+                               attempt, TRANSFER_MAX_ATTEMPTS, time.time() - start, e)
+                if attempt == TRANSFER_MAX_ATTEMPTS:
+                    raise GrpcTimeoutError(
+                        f"Image download failed after {attempt} attempts (url={url}): {e}") from e
+                time.sleep(TRANSFER_RETRY_DELAY)
         logger.info("TransferToRemote completed: %s -> %s", url, local_path)
         return response
 
@@ -410,3 +429,26 @@ class PtfGnoi:
         except Exception as e:
             logger.error(f"Failed to activate OS version {version}: {e}")
             raise
+
+    def reboot_status(self, metadata=None) -> Dict:
+        """
+        Get the reboot status from the DUT using gNOI System.RebootStatus.
+
+        Returns:
+            Dictionary containing:
+            - active: Boolean indicating if a reboot is in progress
+            - when: Unix timestamp of when the reboot will occur
+            - reason: Reason string for the pending reboot
+            - count: Number of reboots since last power cycle
+            - method: RebootMethod enum value of the pending reboot
+
+        Raises:
+            GrpcConnectionError: If connection fails
+            GrpcCallError: If the gRPC call fails
+            GrpcTimeoutError: If the call times out
+        """
+        logger.debug("Getting reboot status via gNOI System.RebootStatus")
+
+        response = self.grpc_client.call_unary("gnoi.system.System", "RebootStatus", metadata=metadata)
+        logger.debug(f"Reboot status: {response}")
+        return response

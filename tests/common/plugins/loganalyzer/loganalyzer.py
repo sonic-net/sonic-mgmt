@@ -188,7 +188,10 @@ class LogAnalyzer:
 
     def _add_end_marker(self, marker):
         """
-        @summary: Add stop marker into syslog on the DUT.
+        @summary: Add stop marker on the DUT. Markers always go to syslog; when
+        additional_files were initialized with the same paths as init() (empty
+        per-file start string), also pass --logs so the DUT loganalyzer places the
+        end marker into those files. Otherwise extract_log cannot bound those files.
 
         @return: True for successful execution False otherwise
         """
@@ -196,6 +199,13 @@ class LogAnalyzer:
 
         cmd = "python {run_dir}/loganalyzer.py --action add_end_marker --run_id {marker}"\
             .format(run_dir=self.dut_run_dir, marker=marker)
+
+        log_files_for_end = []
+        for idx, path in enumerate(self.additional_files):
+            if not self.additional_start_str or self.additional_start_str[idx] == '':
+                log_files_for_end.append(path)
+        if log_files_for_end:
+            cmd += " --logs {}".format(','.join(log_files_for_end))
 
         logging.debug("Adding end marker '{}'".format(marker))
         self.ansible_host.command(cmd)
@@ -484,7 +494,6 @@ class LogAnalyzer:
 
         logging.debug("Analyze files {}".format(file_list))
         logging.debug('    match_regex="{}"'.format(match_messages_regex.pattern if match_messages_regex else ''))
-        logging.debug('    ignore_regex="{}"'.format(ignore_messages_regex.pattern if ignore_messages_regex else ''))
         logging.debug('    expect_regex="{}"'.format(expect_messages_regex.pattern if expect_messages_regex else ''))
         analyzer_parse_result = self.ansible_loganalyzer.analyze_file_list(
             file_list, match_messages_regex, ignore_messages_regex, expect_messages_regex,
@@ -541,7 +550,7 @@ class LogAnalyzer:
 
         @param dest: File path to store downloaded log file.
         """
-        self.ansible_host.fetch(dest=dest, src=self.extracted_syslog, flat="yes")
+        self.ansible_host.fetch_no_slurp(src=self.extracted_syslog, dest=dest, flat=True)
 
     def save_extracted_file(self, dest, src):
         """
@@ -551,4 +560,4 @@ class LogAnalyzer:
 
         @param src: Source path to store downloaded file.
         """
-        self.ansible_host.fetch(dest=dest, src=src, flat="yes")
+        self.ansible_host.fetch_no_slurp(src=src, dest=dest, flat=True)

@@ -11,27 +11,44 @@ import subprocess
 import csv
 import json
 import os
+import yaml
+from ansible.utils.unsafe_proxy import AnsibleUnsafeText
 from copy import copy
+from tests.common.utilities import wait_until
 from tests.common.errors import RunAnsibleModuleFail
-from ipaddress import ip_address, IPv4Address, IPv6Address
+from ipaddress import ip_address, ip_network, IPv4Address, IPv6Address
 from tests.common.fixtures.conn_graph_facts import conn_graph_facts, fanout_graph_facts     # noqa: F401
 from tests.common.snappi_tests.common_helpers import get_addrs_in_subnet, get_peer_snappi_chassis, \
-    get_ipv6_addrs_in_subnet, parse_override
+    get_ipv6_addrs_in_subnet, parse_override, pfc_queue_group_size
 from tests.common.snappi_tests.snappi_helpers import SnappiFanoutManager, get_snappi_port_location, \
     get_macs, get_ip_addresses, subnet_mask_from_hosts   # noqa: F401
 from tests.common.snappi_tests.port import SnappiPortConfig, SnappiPortType
 from tests.common.helpers.assertions import pytest_assert, pytest_require   # noqa: F811
-from tests.common.snappi_tests.variables import pfcQueueGroupSize, pfcQueueValueDict, dut_ip_start, snappi_ip_start, \
+from tests.common.snappi_tests.variables import pfcQueueValueDict, dut_ip_start, snappi_ip_start, \
     prefix_length, dut_ipv6_start, snappi_ipv6_start, v6_prefix_length, dut_ip_for_non_macsec_port
 from tests.common.macsec.macsec_config_helper import set_macsec_profile, enable_macsec_port, disable_macsec_port, \
     delete_macsec_profile
-from tests.common.snappi_tests.uhd.uhd_helpers import NetworkConfigSettings, create_front_panel_ports, \
-    create_connections, create_uhdIp_list, create_arp_bypass, create_profiles
+from tests.common.snappi_tests.uhd.uhd_helpers import (NetworkConfigSettings, create_front_panel_ports,
+                                                       create_connections, create_connections_pl, create_uhdIp_list,
+                                                       create_arp_bypass, create_arp_bypass_pl, create_profiles)
+yaml.SafeDumper.add_representer(AnsibleUnsafeText, yaml.SafeDumper.represent_str)
 logger = logging.getLogger(__name__)
 _next_system_id = 1
 
-macsec_enabled_port = {}
+macsec_enabled_ports = []
+macsec_profile_duthosts = []
 macsec_profile_name = ""
+
+speed_type = {
+    '10000': 'speed_10_gbps',
+    '25000': 'speed_25_gbps',
+    '40000': 'speed_40_gbps',
+    '50000': 'speed_50_gbps',
+    '100000': 'speed_100_gbps',
+    '200000': 'speed_200_gbps',
+    '400000': 'speed_400_gbps',
+    '800000': 'speed_800_gbps',
+}
 
 
 @pytest.fixture(scope="module")
@@ -67,22 +84,52 @@ def snappi_api_serv_port(tbinfo, duthosts, rand_one_dut_hostname):
 
 @pytest.fixture(scope='module')
 def snappi_api(snappi_api_serv_ip,
-               snappi_api_serv_port):
+               snappi_api_serv_port,
+               duthosts,
+               rand_one_dut_hostname,
+               tbinfo):
     """
     Fixture for session handle,
     for creating snappi objects and making API calls.
     Args:
         snappi_api_serv_ip (pytest fixture): snappi_api_serv_ip fixture
-        snappi_api_serv_port (pytest fixture): snappi_api_serv_port fixture.
+        snappi_api_serv_port (pytest fixture): snappi_api_serv_port fixture
+        duthosts (pytest fixture): The duthosts fixture.
+        rand_one_dut_hostname (pytest fixture): hostname of a random DUT.
+        tbinfo (pytest fixture): fixture provides information about testbed.
     """
-    location = "https://" + snappi_api_serv_ip + ":" + str(snappi_api_serv_port)
-    # TODO: Currently extension is defaulted to ixnetwork.
-    # Going forward, we should be able to specify extension
-    # from command line while running pytest.
-    api = snappi.api(location=location, ext="ixnetwork")
-    # TODO - Uncomment to use. Prefer to use environment vars to retrieve this information
-    # api._username = "<please mention the username if other than default username>"
-    # api._password = "<please mention the password if other than default password>"
+
+    ptf_image_name = tbinfo.get("ptf_image_name", "")
+    if not ptf_image_name:
+        logger.warning('Cannot get ptf_image_name in tbinfo {}, defaulting to ixnetwork'.format(tbinfo))
+
+    if "docker-stc-api-server" in ptf_image_name:
+        logger.info("for docker-stc-api-server")
+        location = snappi_api_serv_ip + ":" + str(snappi_api_serv_port)
+        api = snappi.api(location=location, transport="grpc")
+        api.request_timeout = 300
+    else:
+        logger.info("for docker-keysight-api-server")
+        location = "https://" + snappi_api_serv_ip + ":" + str(snappi_api_serv_port)
+        api = snappi.api(location=location, ext="ixnetwork")
+
+        # Read IxNetwork credentials from the DUT's ansible inventory variable
+        # `snappi_api_server.user` / `.password` (same source as the rest_port
+        # read by snappi_api_serv_port). When a key is absent the value stays
+        # None and the snappi library default applies, preserving behavior for
+        # testbeds that don't define these keys.
+        duthost = duthosts[rand_one_dut_hostname]
+        snappi_api_server = (duthost.host.options['variable_manager']
+                             ._hostvars[duthost.hostname]
+                             .get('snappi_api_server', {}))
+        snappi_api_serv_user = snappi_api_server.get('user')
+        snappi_api_serv_password = snappi_api_server.get('password')
+
+        if snappi_api_serv_user:
+            api._username = snappi_api_serv_user
+        if snappi_api_serv_password:
+            api._password = snappi_api_serv_password
+
     yield api
 
     if getattr(api, 'assistant', None) is not None:
@@ -97,7 +144,7 @@ def __gen_mac(id):
     Returns:
         MAC address (string)
     """
-    return '00:{:02d}:22:33:44:01'.format(id)
+    return '00:{:02x}:22:33:44:01'.format(id)
 
 
 def __gen_pc_mac(id):
@@ -347,13 +394,11 @@ def __portchannel_intf_config(config, port_config_list, duthost, snappi_ports):
 
         # Added fix to select member_port_id based on peer_port and peer_dut
         member_port_ids = [
-            int(sp['port_id'])
-            for sp in (snappi_ports)
-            for m in members
-            if ((sp['peer_port'] == m) and (sp['peer_device'] == duthost.hostname))]
-
-        member_port_ids = [int(sp['port_id']) for sp in (snappi_ports) for m in members if
-                           ((sp['peer_port'] == m) and (sp['peer_device'] == duthost.hostname))]
+            port_index
+            for port_index, sp in enumerate(snappi_ports)
+            for member in members
+            if ((sp['peer_port'] == member) and
+                (sp['peer_device'] == duthost.hostname))]
 
         if not member_port_ids:
             continue
@@ -366,8 +411,7 @@ def __portchannel_intf_config(config, port_config_list, duthost, snappi_ports):
         for phy in members:
             # Added fix to select snappi_ports based on peer-device and peer-hostname.
             port_ids = [
-                int(sp['port_id'])
-                for sp in (snappi_ports)
+                i for i, sp in enumerate(snappi_ports)
                 if ((sp['peer_port'] == phy) and (sp['peer_device'] == duthost.hostname))]
 
             if len(port_ids) != 1:
@@ -465,6 +509,46 @@ def is_pfc_enabled(duthosts, rand_one_dut_front_end_hostname):
     return False
 
 
+@pytest.fixture(scope="module")
+def rand_one_dut_snappi_portname_oper_up(conn_graph_facts, fanout_graph_facts,  # noqa: F811
+                                         rand_one_dut_hostname):
+    """
+    Return a random operationally-up DUT port that is wired to the Snappi chassis,
+    in 'dut_hostname|port_name' format.  This prevents the generic
+    rand_one_dut_portname_oper_up fixture from accidentally picking a port that is
+    not connected to the traffic generator, which would silently skip every test.
+    """
+    snappi_fanout = get_peer_snappi_chassis(conn_data=conn_graph_facts,
+                                            dut_hostname=rand_one_dut_hostname)
+    pytest_assert(snappi_fanout is not None,
+                  'No Snappi chassis found for DUT {}'.format(rand_one_dut_hostname))
+    # get_peer_snappi_chassis returns a list of chassis names; use the first one.
+    snappi_fanout = snappi_fanout[0]
+
+    snappi_fanout_id = list(fanout_graph_facts.keys()).index(snappi_fanout)
+    snappi_fanout_list = SnappiFanoutManager(fanout_graph_facts)
+    snappi_fanout_list.get_fanout_device_details(device_number=snappi_fanout_id)
+
+    snappi_ports = snappi_fanout_list.get_ports(peer_device=rand_one_dut_hostname)
+    snappi_port_names = [p['peer_port'] for p in snappi_ports]
+
+    pytest_assert(len(snappi_port_names) > 0,
+                  'No ports on DUT {} are connected to the Snappi chassis'.format(rand_one_dut_hostname))
+
+    chosen = random.choice(snappi_port_names)
+    return '{}|{}'.format(rand_one_dut_hostname, chosen)
+
+
+def _config_pfc_classes(api, config, pfc):
+    """Program the PFC class -> TX queue mapping using the queue-group size the
+    tgen port honors (testbed override > detected from the port > default 8):
+    identity mapping for 8, folded per pfcQueueValueDict for 4."""
+    size = pfc_queue_group_size(api=api, config=config)
+    pytest_assert(size in (4, 8), 'pfcQueueGroupSize value is not 4 or 8')
+    for prio in range(8):
+        setattr(pfc, 'pfc_class_{}'.format(prio), prio if size == 8 else pfcQueueValueDict[prio])
+
+
 @pytest.fixture(scope="function")
 def snappi_testbed_config(conn_graph_facts, fanout_graph_facts,     # noqa: F811
                           duthosts, rand_one_dut_hostname, is_pfc_enabled,
@@ -513,8 +597,8 @@ def snappi_testbed_config(conn_graph_facts, fanout_graph_facts,     # noqa: F811
         if port_speed is None:
             port_speed = int(snappi_ports[i]['speed'])
 
-        pytest_assert(port_speed == int(snappi_ports[i]['speed']),
-                      'Ports have different link speeds')
+        pytest_require(port_speed == int(snappi_ports[i]['speed']),
+                       'Ports have different link speeds')
 
     speed_gbps = int(port_speed/1000)
 
@@ -560,26 +644,7 @@ def snappi_testbed_config(conn_graph_facts, fanout_graph_facts,     # noqa: F811
     if is_pfc_enabled:
         pfc = l1_config.flow_control.ieee_802_1qbb
         pfc.pfc_delay = 0
-        if pfcQueueGroupSize == 8:
-            pfc.pfc_class_0 = 0
-            pfc.pfc_class_1 = 1
-            pfc.pfc_class_2 = 2
-            pfc.pfc_class_3 = 3
-            pfc.pfc_class_4 = 4
-            pfc.pfc_class_5 = 5
-            pfc.pfc_class_6 = 6
-            pfc.pfc_class_7 = 7
-        elif pfcQueueGroupSize == 4:
-            pfc.pfc_class_0 = pfcQueueValueDict[0]
-            pfc.pfc_class_1 = pfcQueueValueDict[1]
-            pfc.pfc_class_2 = pfcQueueValueDict[2]
-            pfc.pfc_class_3 = pfcQueueValueDict[3]
-            pfc.pfc_class_4 = pfcQueueValueDict[4]
-            pfc.pfc_class_5 = pfcQueueValueDict[5]
-            pfc.pfc_class_6 = pfcQueueValueDict[6]
-            pfc.pfc_class_7 = pfcQueueValueDict[7]
-        else:
-            pytest_assert(False, 'pfcQueueGroupSize value is not 4 or 8')
+        _config_pfc_classes(snappi_api, config, pfc)
     else:
         logger.info('PFC is not enabled on the DUT, skipping PFC configuration on TGEN')
 
@@ -606,12 +671,375 @@ def snappi_testbed_config(conn_graph_facts, fanout_graph_facts,     # noqa: F811
     return config, port_config_list
 
 
+def _normalize_sonic_config_asn(asn_field):
+    if asn_field is None:
+        return None
+    if isinstance(asn_field, bytes):
+        return int(asn_field.decode('utf-8'))
+    return int(asn_field)
+
+
+def _merged_bgp_neighbor_table(config_facts):
+    nbrs = {}
+    nbrs.update(config_facts.get('BGP_NEIGHBOR') or {})
+    nbrs.update(config_facts.get('BGP_INTERNAL_NEIGHBOR') or {})
+    nbrs.update(config_facts.get('BGP_VOQ_CHASSIS_NEIGHBOR') or {})
+    return nbrs
+
+
+def _peer_asn_from_bgp_neighbor_table(bgp_table, neighbor_ip):
+    if not neighbor_ip:
+        return None
+    ent = bgp_table.get(str(neighbor_ip))
+    if not ent:
+        return None
+    return _normalize_sonic_config_asn(ent.get('asn'))
+
+
+def _tgen_ports_from_portchannel(duthost, conn_graph_facts, fanout_graph_facts, config_facts):       # noqa: F811
+    """
+    Build tgen_ports list from config_db PORTCHANNEL and PORTCHANNEL_INTERFACE.
+    Used when --bgp_pc_config is set (port-channels preconfigured on testbed).
+    Returns same format as tgen_ports (INTERFACE path).
+    """
+    pc_interface = config_facts.get('PORTCHANNEL_INTERFACE') or {}
+    pc_member = config_facts.get('PORTCHANNEL_MEMBER') or {}
+    if not pc_interface or not pc_member:
+        return None
+    # Normalize PORTCHANNEL_INTERFACE: keys may be "PortChannel1" or "PortChannel1|1.1.1.1/24"
+    pc_ips = {}
+    for key, val in list(pc_interface.items()):
+        if '|' in key:
+            pc_name, addr = key.split('|', 1)
+            pc_ips.setdefault(pc_name, []).append(addr)
+        else:
+            addrs = list(val.keys()) if isinstance(val, dict) else list(val)
+            pc_ips[key] = addrs
+    # PortChannel names in stable order (PortChannel1, PortChannel2, ...)
+    pc_names = sorted(
+        pc_ips.keys(),
+        key=lambda x: (
+            int(x.replace('PortChannel', ''))
+            if x.replace('PortChannel', '').isdigit()
+            else 0
+        )
+    )
+    snappi_fanouts = get_peer_snappi_chassis(conn_data=conn_graph_facts, dut_hostname=duthost.hostname)
+    if snappi_fanouts is None:
+        return None
+    snappi_fanout_list = SnappiFanoutManager(fanout_graph_facts)
+    for snappi_fanout in snappi_fanouts:
+        snappi_fanout_id = list(fanout_graph_facts.keys()).index(snappi_fanout)
+        snappi_fanout_list.get_fanout_device_details(device_number=snappi_fanout_id)
+        snappi_ports = snappi_fanout_list.get_ports(peer_device=duthost.hostname)
+        break
+    else:
+        return None
+    port_speeds = {int(p['speed']) for p in snappi_ports}
+    if len(port_speeds) != 1:
+        return None
+    port_speed = port_speeds.pop()
+    peer_port_to_snappi = {p['peer_port']: p for p in snappi_ports}
+    # BGP_NEIGHBOR: key = neighbor (TGEN) IP, value has 'local_addr' = DUT IP
+    # Map local_addr -> neighbor_ip to get TGEN IP from DUT IP on the port-channel
+    bgp_neighbors = config_facts.get('BGP_NEIGHBOR') or {}
+    local_to_neighbor = {}
+    for neighbor_ip, props in list(bgp_neighbors.items()):
+        local_addr = props.get('local_addr')
+        # Changing IP addresses esp IPv6 to lower case.
+        if local_addr:
+            local_to_neighbor[local_addr.lower()] = neighbor_ip.lower()
+    bgp_merged = _merged_bgp_neighbor_table(config_facts)
+    dm_local = (config_facts.get('DEVICE_METADATA') or {}).get('localhost') or {}
+    dut_asn_global = _normalize_sonic_config_asn(dm_local.get('bgp_asn'))
+    pytest_assert(
+        dut_asn_global is not None,
+        'DEVICE_METADATA localhost bgp_asn missing; cannot attach ASN fields to tgen_ports')
+    result = []
+    for port_id, pc_name in enumerate(pc_names):
+        members = pc_member.get(pc_name)
+        if members is None:
+            members = [m.split('|', 1)[1] for m in list(pc_member.keys()) if m.startswith(pc_name + '|')]
+        else:
+            members = list(members.keys()) if isinstance(members, dict) else members
+        # Skip portchannel if it has no ports or has more than 2 ports as members.
+        if (not members) or (len(members) >= 2):
+            continue
+        pc_port_member = members[0]
+        sp = peer_port_to_snappi.get(pc_port_member)
+        if sp is None:
+            continue
+        addrs = pc_ips.get(pc_name, [])
+        peer_ip = peer_ipv6 = prefix = ipv6_prefix = None
+        for a in addrs:
+            if ':' in a:
+                peer_ipv6, ipv6_prefix = a.split('/')
+            else:
+                peer_ip, prefix = a.split('/')
+        if peer_ip is None and peer_ipv6 is None:
+            continue
+        entry = {
+            'card_id': sp.get('card_id', '1'),
+            'location': sp['location'],
+            'peer_device': duthost.hostname,
+            'peer_port': pc_name,
+            'port_id': str(port_id),
+            'speed': speed_type.get(str(port_speed), sp.get('speed', 'speed_400_gbps')),
+        }
+        if peer_ip:
+            entry['peer_ip'] = peer_ip
+            entry['prefix'] = prefix
+            # Prefer BGP_NEIGHBOR (neighbor IP = TGEN side) when local_addr matches DUT IP
+            entry['ip'] = local_to_neighbor.get(peer_ip) or get_addrs_in_subnet(
+                peer_ip + '/' + prefix, 1, exclude_ips=[peer_ip])[0]
+        else:
+            entry['peer_ip'] = ''
+            entry['prefix'] = '24'
+            entry['ip'] = ''
+        if peer_ipv6:
+            entry['peer_ipv6'] = peer_ipv6.lower()
+            entry['ipv6_prefix'] = ipv6_prefix
+            # Prefer BGP_NEIGHBOR (neighbor IP = TGEN side) when local_addr matches DUT IPv6
+            entry['ipv6'] = local_to_neighbor.get(peer_ipv6.lower()) or get_addrs_in_subnet(
+                peer_ipv6 + '/' + ipv6_prefix, 1, exclude_ips=[peer_ipv6])[0]
+        else:
+            entry['peer_ipv6'] = ''
+            entry['ipv6_prefix'] = '64'
+            entry['ipv6'] = ''
+        asn4 = _peer_asn_from_bgp_neighbor_table(bgp_merged, entry.get('ip') or '')
+        asn6 = _peer_asn_from_bgp_neighbor_table(bgp_merged, entry.get('ipv6') or '')
+        if asn4 is not None and asn6 is not None:
+            pytest_assert(
+                asn4 == asn6,
+                'BGP neighbor ASN mismatch for {}: IPv4 TGEN {} asn {} vs IPv6 TGEN {} asn {}'.format(
+                    pc_name, entry.get('ip'), asn4, entry.get('ipv6'), asn6))
+        peer_asn = asn4 if asn4 is not None else asn6
+        pytest_assert(
+            peer_asn is not None,
+            'No BGP neighbor asn for {} (TGEN ip={}, ipv6={})'.format(
+                pc_name, entry.get('ip'), entry.get('ipv6')))
+        entry['dut_asn'] = dut_asn_global
+        entry['peer_asn'] = peer_asn
+        result.append(entry)
+    return result if result else None
+
+
+def _peer_asn_from_bgp_neighbor_table(bgp_table, neighbor_ip):  # noqa: F811
+    if not neighbor_ip:
+        return None
+    ent = bgp_table.get(str(neighbor_ip))
+    if not ent:
+        return None
+    return _normalize_sonic_config_asn(ent.get('asn'))
+
+
+def convert_to_routed_port(duthost, snappi_ports):
+    """
+    Checks if the ports defined in links.csv is part of vlan or portchannel and
+    removes them from the respective vlan/portchannel to avoid any conflict while testing with snappi.
+    Args:
+        duthost (pytest fixture): duthost fixture
+        snappi_ports (list): list of snappi ports info
+    Return:
+        Boolean: True
+    """
+    mg_facts = duthost.minigraph_facts(host=duthost.hostname)['ansible_facts']
+    pc_facts = mg_facts['minigraph_portchannels']
+    vlan_facts = mg_facts['minigraph_vlans']
+    if not pc_facts and not vlan_facts:
+        return True
+    pc_members = {k: v['members'] for k, v in pc_facts.items()}
+    for sp in snappi_ports:
+        for pc, members in pc_members.items():
+            if sp['peer_port'] in members:
+                logger.warning(f"Removing port {sp['peer_port']} from portchannel {pc} for snappi testing")
+                duthost.command(
+                    f"sudo config portchannel member del {pc} {sp['peer_port']}"
+                )
+    vlan_members = {k: v['members'] for k, v in vlan_facts.items()}
+    for sp in snappi_ports:
+        for vlan, members in vlan_members.items():
+            if sp['peer_port'] in members:
+                logger.warning(f"Removing port {sp['peer_port']} from vlan {vlan.split('Vlan')[-1]} for snappi testing")
+                duthost.command(
+                    f"sudo config vlan member del {vlan.split('Vlan')[-1]} {sp['peer_port']}"
+                )
+    return True
+
+
 @pytest.fixture(scope="module")
-def tgen_ports(duthost, conn_graph_facts, fanout_graph_facts):      # noqa: F811
+def setup_bgp_testbed(duthost):     # noqa: F811
+    """
+    Fixture to backup and restore config for bgp tests. This is required as we are making changes to
+    DUT config in bgp tests and we want to restore the original config after the test is done.
+    Args:
+    duthost (pytest fixture): duthost fixture
+    """
+    duthost.command("sudo cp /etc/sonic/config_db.json /etc/sonic/bgp_backup.json \n")
+    logger.info('Backing up the initial config to /etc/sonic/bgp_backup.json \n')
+    yield
+    logger.info('\n Restoring the initial config as part of teardown \n')
+    error = duthost.command("sudo config reload /etc/sonic/bgp_backup.json -f -y \n")['stderr']
+    if 'Error' in error:
+        pytest_assert('Error' not in duthost.shell("sudo config reload /etc/sonic/bgp_backup.json -y \n")['stderr'],
+                      'Error while reloading config in {} !!!!!'.format(duthost.hostname))
+    logger.info("Wait until the system is stable")
+    pytest_assert(wait_until(300, 20, 0, duthost.critical_services_fully_started),
+                  "Not all critical services are fully started")
+    duthost.command("sudo cp /etc/sonic/bgp_backup.json /etc/sonic/config_db.json \n")
+
+
+def _normalize_sonic_config_asn(asn_field):  # noqa: F811
+    if asn_field is None:
+        return None
+    if isinstance(asn_field, bytes):
+        return int(asn_field.decode('utf-8'))
+    return int(asn_field)
+
+
+def _merged_bgp_neighbor_table(config_facts):   # noqa: F811
+    nbrs = {}
+    nbrs.update(config_facts.get('BGP_NEIGHBOR') or {})
+    nbrs.update(config_facts.get('BGP_INTERNAL_NEIGHBOR') or {})
+    nbrs.update(config_facts.get('BGP_VOQ_CHASSIS_NEIGHBOR') or {})
+    return nbrs
+
+
+def _tgen_ports_from_portchannel(duthost, conn_graph_facts, fanout_graph_facts, config_facts):       # noqa: F811
+    """
+    Build tgen_ports list from config_db PORTCHANNEL and PORTCHANNEL_INTERFACE.
+    Used when --bgp_pc_config is set (port-channels preconfigured on testbed).
+    Returns same format as tgen_ports (INTERFACE path).
+    """
+    pc_interface = config_facts.get('PORTCHANNEL_INTERFACE') or {}
+    pc_member = config_facts.get('PORTCHANNEL_MEMBER') or {}
+    if not pc_interface or not pc_member:
+        return None
+    # Normalize PORTCHANNEL_INTERFACE: keys may be "PortChannel1" or "PortChannel1|1.1.1.1/24"
+    pc_ips = {}
+    for key, val in list(pc_interface.items()):
+        if '|' in key:
+            pc_name, addr = key.split('|', 1)
+            pc_ips.setdefault(pc_name, []).append(addr)
+        else:
+            addrs = list(val.keys()) if isinstance(val, dict) else list(val)
+            pc_ips[key] = addrs
+    # PortChannel names in stable order (PortChannel1, PortChannel2, ...)
+    pc_names = sorted(
+        pc_ips.keys(),
+        key=lambda x: (
+            int(x.replace('PortChannel', ''))
+            if x.replace('PortChannel', '').isdigit()
+            else 0
+        )
+    )
+    snappi_fanouts = get_peer_snappi_chassis(conn_data=conn_graph_facts, dut_hostname=duthost.hostname)
+    if snappi_fanouts is None:
+        return None
+    snappi_fanout_list = SnappiFanoutManager(fanout_graph_facts)
+    for snappi_fanout in snappi_fanouts:
+        snappi_fanout_id = list(fanout_graph_facts.keys()).index(snappi_fanout)
+        snappi_fanout_list.get_fanout_device_details(device_number=snappi_fanout_id)
+        snappi_ports = snappi_fanout_list.get_ports(peer_device=duthost.hostname)
+        break
+    else:
+        return None
+    port_speeds = {int(p['speed']) for p in snappi_ports}
+    if len(port_speeds) != 1:
+        return None
+    port_speed = port_speeds.pop()
+    peer_port_to_snappi = {p['peer_port']: p for p in snappi_ports}
+    # BGP_NEIGHBOR: key = neighbor (TGEN) IP, value has 'local_addr' = DUT IP
+    # Map local_addr -> neighbor_ip to get TGEN IP from DUT IP on the port-channel
+    bgp_neighbors = config_facts.get('BGP_NEIGHBOR') or {}
+    local_to_neighbor = {}
+    for neighbor_ip, props in list(bgp_neighbors.items()):
+        local_addr = props.get('local_addr')
+        # Changing IP addresses esp IPv6 to lower case.
+        if local_addr:
+            local_to_neighbor[local_addr.lower()] = neighbor_ip.lower()
+    bgp_merged = _merged_bgp_neighbor_table(config_facts)
+    dm_local = (config_facts.get('DEVICE_METADATA') or {}).get('localhost') or {}
+    dut_asn_global = _normalize_sonic_config_asn(dm_local.get('bgp_asn'))
+    pytest_assert(
+        dut_asn_global is not None,
+        'DEVICE_METADATA localhost bgp_asn missing; cannot attach ASN fields to tgen_ports')
+    result = []
+    for port_id, pc_name in enumerate(pc_names):
+        members = pc_member.get(pc_name)
+        if members is None:
+            members = [m.split('|', 1)[1] for m in list(pc_member.keys()) if m.startswith(pc_name + '|')]
+        else:
+            members = list(members.keys()) if isinstance(members, dict) else members
+        # Skip portchannel if it has no ports or has more than 2 ports as members.
+        if (not members) or (len(members) >= 2):
+            continue
+        pc_port_member = members[0]
+        sp = peer_port_to_snappi.get(pc_port_member)
+        if sp is None:
+            continue
+        addrs = pc_ips.get(pc_name, [])
+        peer_ip = peer_ipv6 = prefix = ipv6_prefix = None
+        for a in addrs:
+            if ':' in a:
+                peer_ipv6, ipv6_prefix = a.split('/')
+            else:
+                peer_ip, prefix = a.split('/')
+        if peer_ip is None and peer_ipv6 is None:
+            continue
+        entry = {
+            'card_id': sp.get('card_id', '1'),
+            'location': sp['location'],
+            'peer_device': duthost.hostname,
+            'peer_port': pc_name,
+            'port_id': str(port_id),
+            'speed': speed_type.get(str(port_speed), sp.get('speed', 'speed_400_gbps')),
+        }
+        if peer_ip:
+            entry['peer_ip'] = peer_ip
+            entry['prefix'] = prefix
+            # Prefer BGP_NEIGHBOR (neighbor IP = TGEN side) when local_addr matches DUT IP
+            entry['ip'] = local_to_neighbor.get(peer_ip) or get_addrs_in_subnet(
+                peer_ip + '/' + prefix, 1, exclude_ips=[peer_ip])[0]
+        else:
+            entry['peer_ip'] = ''
+            entry['prefix'] = '24'
+            entry['ip'] = ''
+        if peer_ipv6:
+            entry['peer_ipv6'] = peer_ipv6.lower()
+            entry['ipv6_prefix'] = ipv6_prefix
+            # Prefer BGP_NEIGHBOR (neighbor IP = TGEN side) when local_addr matches DUT IPv6
+            entry['ipv6'] = local_to_neighbor.get(peer_ipv6.lower()) or get_addrs_in_subnet(
+                peer_ipv6 + '/' + ipv6_prefix, 1, exclude_ips=[peer_ipv6])[0]
+        else:
+            entry['peer_ipv6'] = ''
+            entry['ipv6_prefix'] = '64'
+            entry['ipv6'] = ''
+        asn4 = _peer_asn_from_bgp_neighbor_table(bgp_merged, entry.get('ip') or '')
+        asn6 = _peer_asn_from_bgp_neighbor_table(bgp_merged, entry.get('ipv6') or '')
+        if asn4 is not None and asn6 is not None:
+            pytest_assert(
+                asn4 == asn6,
+                'BGP neighbor ASN mismatch for {}: IPv4 TGEN {} asn {} vs IPv6 TGEN {} asn {}'.format(
+                    pc_name, entry.get('ip'), asn4, entry.get('ipv6'), asn6))
+        peer_asn = asn4 if asn4 is not None else asn6
+        pytest_assert(
+            peer_asn is not None,
+            'No BGP neighbor asn for {} (TGEN ip={}, ipv6={})'.format(
+                pc_name, entry.get('ip'), entry.get('ipv6')))
+        entry['dut_asn'] = dut_asn_global
+        entry['peer_asn'] = peer_asn
+        result.append(entry)
+    return result if result else None
+
+
+@pytest.fixture(scope="module")
+def tgen_ports(duthost, get_snappi_ports, conn_graph_facts, fanout_graph_facts, request):      # noqa: F811
     """
     Populate tgen ports info of T0 testbed and returns as a list
     Args:
         duthost (pytest fixture): duthost fixture
+        get_snappi_ports (pytest fixture): snappi ports
         conn_graph_facts (pytest fixture): connection graph
         fanout_graph_facts (pytest fixture): fanout graph
     Return:
@@ -640,20 +1068,23 @@ def tgen_ports(duthost, conn_graph_facts, fanout_graph_facts):      # noqa: F811
         'prefix': u'24',
         'speed': 'speed_400_gbps'}]
     """
-    speed_type = {
-                  '10000': 'speed_10_gbps',
-                  '25000': 'speed_25_gbps',
-                  '40000': 'speed_40_gbps',
-                  '50000': 'speed_50_gbps',
-                  '100000': 'speed_100_gbps',
-                  '200000': 'speed_200_gbps',
-                  '400000': 'speed_400_gbps',
-                  '800000': 'speed_800_gbps'}
+    use_bgp_pc_config = request.config.getoption("--bgp_pc_config", default=False)
     config_facts = duthost.config_facts(host=duthost.hostname,
                                         source="running")['ansible_facts']
+
+    if use_bgp_pc_config:
+        tgen_ports_list = _tgen_ports_from_portchannel(
+            duthost, conn_graph_facts, fanout_graph_facts, config_facts
+        )
+        pytest_assert(tgen_ports_list is not None,
+                      'Failed to build tgen_ports from port-channel (PORTCHANNEL_INTERFACE / PORTCHANNEL_MEMBER)')
+        return tgen_ports_list
+    gs = get_snappi_ports
+    convert_to_routed_port(duthost, gs)
     snappi_fanouts = get_peer_snappi_chassis(conn_data=conn_graph_facts,
                                              dut_hostname=duthost.hostname)
     pytest_assert(snappi_fanouts is not None, 'Fail to get snappi_fanout')
+    dut_port_table = config_facts.get('PORT', {})
     snappi_fanout_list = SnappiFanoutManager(fanout_graph_facts)
     for snappi_fanout in snappi_fanouts:
         snappi_fanout_id = list(fanout_graph_facts.keys()).index(snappi_fanout)
@@ -669,22 +1100,29 @@ def tgen_ports(duthost, conn_graph_facts, fanout_graph_facts):      # noqa: F811
         dutv6Ips = create_ip_list(dut_ipv6_start, len(snappi_ports), mask=v6_prefix_length)
         tgenv6Ips = create_ip_list(snappi_ipv6_start, len(snappi_ports), mask=v6_prefix_length)
         for port_id, port in enumerate(snappi_ports):
+            port['port_id'] = str(port_id + 1)
+            dut_port_info = dut_port_table.get(port['peer_port'], {})
+            port['autoneg'] = dut_port_info.get('autoneg') == 'on'
+            port['fec'] = str(dut_port_info.get('fec', '')).strip().lower().startswith('rs')
+            link_training_value = str(dut_port_info.get('link_training', '')).strip().lower()
+            port['link_training'] = link_training_value in ['on', 'true', 'yes', '1']
             port['speed'] = speed_type.get(str(port_speed), port['speed'])
             peer_port = port['peer_port']
-            int_addrs = list(config_facts['INTERFACE'][peer_port].keys())
+
+            asic = duthost.get_port_asic_instance(peer_port)
+            asic_config_facts = asic.config_facts(
+                host=duthost.hostname, source="running"
+            )['ansible_facts']
+            entry = bool(asic_config_facts.get('INTERFACE', {}).get(peer_port))
+
             for ipver, addr_type in (("ipv4", "IPv4"), ("ipv6", "IPv6")):
-                entry = next((a for a in int_addrs if (":" in a) == (ipver == "ipv6")), None)
                 if ipver == "ipv4":
                     dut_list, tgen_list, mask = dutIps, tgenIps, prefix_length
                     peer_ip_key, prefix_key, ip_key = "peer_ip", "prefix", "ip"
                 else:
                     dut_list, tgen_list, mask = dutv6Ips, tgenv6Ips, v6_prefix_length
                     peer_ip_key, prefix_key, ip_key = "peer_ipv6", "ipv6_prefix", "ipv6"
-                if entry:
-                    # Already configured on DUT
-                    port[peer_ip_key], port[prefix_key] = entry.split("/")
-                    port[ip_key] = get_addrs_in_subnet(entry, 1, exclude_ips=[entry.split("/")[0]])[0]
-                else:
+                if not entry:
                     # Assign and configure new IPs
                     port[peer_ip_key] = dut_list[port_id]
                     port[prefix_key] = mask
@@ -694,14 +1132,17 @@ def tgen_ports(duthost, conn_graph_facts, fanout_graph_facts):      # noqa: F811
                             f"Pre-configuring {addr_type}: {duthost.hostname} "
                             f"port {peer_port} -> {dut_list[port_id]}/{mask}"
                         )
-                        duthost.command(
-                            f"sudo config interface ip add {peer_port} {dut_list[port_id]}/{mask}"
-                        )
+                        asic.config_ip_intf(peer_port, f"{dut_list[port_id]}/{mask}", 'add')
                     except Exception as e:
                         pytest.fail(
                             f"Unable to configure {addr_type} on {peer_port}: {e}",
                             pytrace=False,
                         )
+                else:
+                    int_addrs = list(asic_config_facts['INTERFACE'][peer_port].keys())
+                    entry = next((a for a in int_addrs if (":" in a) == (ipver == "ipv6")), None)
+                    port[peer_ip_key], port[prefix_key] = entry.split("/")
+                    port[ip_key] = get_addrs_in_subnet(entry, 1, exclude_ips=[entry.split("/")[0]])[0]
     return snappi_ports
 
 
@@ -738,6 +1179,12 @@ def snappi_multi_base_config(duthost_list,
         logger.info('Rx and  Tx ports have different link speeds')
     [config.ports.port(name='Port {}'.format(sp['port_id']), location=sp['location']) for sp in new_snappi_ports]
 
+    # Resolve the PFC queue-group size once, while the config holds only ports
+    # (detection applies it to bring the session vports up), instead of from
+    # inside the per-port loop below where only part of the L1 config exists.
+    # The _config_pfc_classes calls then read the cached value.
+    pfc_queue_group_size(api=snappi_api, config=config)
+
     # Generating L1 config for both the snappi_ports.
     for port in config.ports:
         for index, snappi_port in enumerate(new_snappi_ports):
@@ -752,26 +1199,7 @@ def snappi_multi_base_config(duthost_list,
                 l1_config.auto_negotiation.rs_fec = True
                 pfc = l1_config.flow_control.ieee_802_1qbb
                 pfc.pfc_delay = 0
-            if pfcQueueGroupSize == 8:
-                pfc.pfc_class_0 = 0
-                pfc.pfc_class_1 = 1
-                pfc.pfc_class_2 = 2
-                pfc.pfc_class_3 = 3
-                pfc.pfc_class_4 = 4
-                pfc.pfc_class_5 = 5
-                pfc.pfc_class_6 = 6
-                pfc.pfc_class_7 = 7
-            elif pfcQueueGroupSize == 4:
-                pfc.pfc_class_0 = pfcQueueValueDict[0]
-                pfc.pfc_class_1 = pfcQueueValueDict[1]
-                pfc.pfc_class_2 = pfcQueueValueDict[2]
-                pfc.pfc_class_3 = pfcQueueValueDict[3]
-                pfc.pfc_class_4 = pfcQueueValueDict[4]
-                pfc.pfc_class_5 = pfcQueueValueDict[5]
-                pfc.pfc_class_6 = pfcQueueValueDict[6]
-                pfc.pfc_class_7 = pfcQueueValueDict[7]
-            else:
-                pytest_assert(False, 'pfcQueueGroupSize value is not 4 or 8')
+                _config_pfc_classes(snappi_api, config, pfc)
 
     port_config_list = []
 
@@ -805,7 +1233,7 @@ def snappi_dut_base_config(duthost_list,
 
     new_snappi_ports = [dict(list(sp.items()) + [('port_id', i)])
                         for i, sp in enumerate(snappi_ports) if sp['location'] in tgen_ports]
-    pytest_assert(len(set([sp['speed'] for sp in new_snappi_ports])) == 1, 'Ports have different link speeds')
+    pytest_require(len(set([sp['speed'] for sp in new_snappi_ports])) == 1, 'Ports have different link speeds')
     [config.ports.port(name='Port {}'.format(sp['port_id']), location=sp['location']) for sp in new_snappi_ports]
     speed_gbps = int(int(new_snappi_ports[0]['speed'])/1000)
 
@@ -824,26 +1252,7 @@ def snappi_dut_base_config(duthost_list,
 
     pfc = l1_config.flow_control.ieee_802_1qbb
     pfc.pfc_delay = 0
-    if pfcQueueGroupSize == 8:
-        pfc.pfc_class_0 = 0
-        pfc.pfc_class_1 = 1
-        pfc.pfc_class_2 = 2
-        pfc.pfc_class_3 = 3
-        pfc.pfc_class_4 = 4
-        pfc.pfc_class_5 = 5
-        pfc.pfc_class_6 = 6
-        pfc.pfc_class_7 = 7
-    elif pfcQueueGroupSize == 4:
-        pfc.pfc_class_0 = pfcQueueValueDict[0]
-        pfc.pfc_class_1 = pfcQueueValueDict[1]
-        pfc.pfc_class_2 = pfcQueueValueDict[2]
-        pfc.pfc_class_3 = pfcQueueValueDict[3]
-        pfc.pfc_class_4 = pfcQueueValueDict[4]
-        pfc.pfc_class_5 = pfcQueueValueDict[5]
-        pfc.pfc_class_6 = pfcQueueValueDict[6]
-        pfc.pfc_class_7 = pfcQueueValueDict[7]
-    else:
-        pytest_assert(False, 'pfcQueueGroupSize value is not 4 or 8')
+    _config_pfc_classes(snappi_api, config, pfc)
 
     port_config_list = []
 
@@ -853,6 +1262,23 @@ def snappi_dut_base_config(duthost_list,
         config=config,
         port_config_list=port_config_list,
         snappi_ports=new_snappi_ports))
+
+
+def _skip_macsec_portchannel_members(duthost_list, snappi_ports):
+    for duthost in duthost_list:
+        mg_facts = duthost.minigraph_facts(host=duthost.hostname)['ansible_facts']
+        selected_ports = {
+            port['peer_port']
+            for port in snappi_ports
+            if port['peer_device'] == duthost.hostname
+        }
+
+        for portchannel, portchannel_data in (mg_facts.get('minigraph_portchannels') or {}).items():
+            unsupported_ports = selected_ports & set(portchannel_data.get('members', []))
+            if unsupported_ports:
+                pytest.skip(
+                    'Snappi MACsec supports Ethernet interfaces only; {} on {} are members of {}'.format(
+                        sorted(unsupported_ports), duthost.hostname, portchannel))
 
 
 def setup_dut_ports(
@@ -897,6 +1323,9 @@ def setup_dut_ports(
         return found_ports()
 
     ptype = "--snappi_macsec" in sys.argv
+
+    if ptype and setup:
+        _skip_macsec_portchannel_members(duthost_list, snappi_ports)
 
     # if not MACSEC and setup=True, find usual ports for the test.
     if ((not ptype) and setup):
@@ -1059,6 +1488,10 @@ def __intf_config_multidut(config, port_config_list, duthost, snappi_ports, setu
                                                                                 port['peer_port'],
                                                                                 dutIp,
                                                                                 prefix_length))
+            # During GCU-testing-enabled run, the startup config and running-golden-config
+            # only have the minimal RSB configs, which means we need to make sure whatever
+            # interfaces we are using have to be brought up again.
+            duthost.command(f"sudo config interface startup {port['peer_port']}")
         else:
             duthost.command('sudo config interface -n {} ip {} {} {}/{} \n' .format(
                                                                                     port['asic_value'],
@@ -1066,6 +1499,7 @@ def __intf_config_multidut(config, port_config_list, duthost, snappi_ports, setu
                                                                                     port['peer_port'],
                                                                                     dutIp,
                                                                                     prefix_length))
+            duthost.command(f"sudo config interface -n {port['asic_value']} startup {port['peer_port']}")
         if setup:
             gen_data_flow_dest_ip(tgenIp, duthost, port['peer_port'], port['asic_value'], setup)
         if setup is False:
@@ -1099,6 +1533,78 @@ def __intf_config_multidut(config, port_config_list, duthost, snappi_ports, setu
 reconfigure_port = {}
 
 
+def _ensure_macsec_profile(duthost, profile_name, profile):
+    """Reuse a compatible profile without deleting another port's MACsec configuration."""
+    namespaces = duthost.get_asic_namespace_list() if duthost.is_multi_asic else [None]
+    pytest_assert(namespaces, "No ASIC namespaces found for MACsec setup on {}".format(duthost.hostname))
+    configs = {
+        namespace: duthost.config_facts(
+            host=duthost.hostname, source="running", namespace=namespace)["ansible_facts"]
+        for namespace in namespaces
+    }
+    fields = ("priority", "cipher_suite", "primary_cak", "primary_ckn", "policy", "send_sci", "rekey_period")
+    existing_profiles = [facts.get("MACSEC_PROFILE", {}).get(profile_name) for facts in configs.values()]
+    if all(existing is not None
+           and all(str(existing.get(field, "0" if field == "rekey_period" else None)) == str(profile[field])
+                   for field in fields)
+           and str(existing.get("enable_replay_protect", "false")).lower() == "false"
+           for existing in existing_profiles):
+        logger.info("Reusing existing MACsec profile %s on %s", profile_name, duthost.hostname)
+        return False
+
+    bound_ports = sorted({
+        interface
+        for facts in configs.values()
+        for interface, settings in facts.get("PORT", {}).items()
+        if settings.get("macsec") == profile_name
+    })
+    pytest_assert(
+        not bound_ports,
+        "Cannot replace MACsec profile {} on {} while bound to {}: all ASIC namespaces must match "
+        "the test settings and have replay protection disabled for fixed-PN traffic".
+        format(profile_name, duthost.hostname, bound_ports))
+    if any(existing is not None for existing in existing_profiles):
+        logger.info("Removing unused incompatible MACsec profile %s on %s", profile_name, duthost.hostname)
+        delete_macsec_profile(duthost, profile_name)
+        for namespace in namespaces:
+            facts = duthost.config_facts(
+                host=duthost.hostname, source="running", namespace=namespace)["ansible_facts"]
+            pytest_assert(profile_name not in facts.get("MACSEC_PROFILE", {}),
+                          "Failed to remove MACsec profile {} on {} namespace {}".
+                          format(profile_name, duthost.hostname, namespace))
+    set_macsec_profile(duthost, profile_name, *(profile[field] for field in fields))
+    return True
+
+
+def _select_macsec_rx_subnet(config_facts, peer_port, original_subnet, prefix_length):
+    """Choose an expanded RX subnet without overlapping another configured IPv4 interface."""
+    occupied = []
+    for table in ('INTERFACE', 'PORTCHANNEL_INTERFACE', 'VLAN_INTERFACE',
+                  'LOOPBACK_INTERFACE', 'VLAN_SUB_INTERFACE'):
+        for interface, addresses in config_facts.get(table, {}).items():
+            for address in addresses:
+                if '/' not in address:
+                    continue
+                if table == 'INTERFACE' and interface == peer_port and address == original_subnet:
+                    continue
+                network = ip_network(address, strict=False)
+                if network.version == 4:
+                    occupied.append(network)
+
+    gateway = ip_address(dut_ip_for_non_macsec_port)
+    candidate = ip_network('{}/{}'.format(gateway, prefix_length), strict=False)
+    while True:
+        conflicts = [network for network in occupied if candidate.overlaps(network)]
+        if not conflicts:
+            return '{}/{}'.format(gateway, candidate.prefixlen)
+        next_address = int(max([candidate.broadcast_address] + [
+            network.broadcast_address for network in conflicts])) + 1
+        pytest_assert(next_address < 2 ** 32,
+                      'No non-overlapping IPv4 subnet available for MACsec RX interface {}'.format(peer_port))
+        candidate = ip_network((next_address, int(prefix_length)), strict=False)
+        gateway = candidate.network_address + 1
+
+
 def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=True):
     """
     Configures macsec on snappi interfaces
@@ -1111,11 +1617,26 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
     Returns:
         True if we successfully configure the interfaces or False
     """
-    global macsec_enabled_port, macsec_profile_name, reconfigure_port
-    ptype = "--snappi_macsec" in sys.argv
-    num_of_non_macsec_snappi_devices = 7
-    static_prefix_length = str(subnet_mask_from_hosts(num_of_non_macsec_snappi_devices))
-    for index, port in enumerate(snappi_ports):
+    ports = []
+    for port in snappi_ports:
+        if port['peer_device'] == duthost.hostname:
+            ports.append(port)
+    if not setup:
+        for port in ports:
+            gen_data_flow_dest_ip(port['ipAddress'], duthost, port['peer_port'], port['asic_value'], setup)
+        return True
+
+    global macsec_enabled_ports, macsec_profile_duthosts, macsec_profile_name, reconfigure_port
+    num_of_non_macsec_snappi_devices = 7*(len(snappi_ports) - 1)
+    # +3 to ignore the network and broadcast address and plus one extra buffer
+    # since the address is already configure on the dut interface
+    static_prefix_length = str(subnet_mask_from_hosts(num_of_non_macsec_snappi_devices + 3))
+    ports = []
+    for port in snappi_ports:
+        if port['peer_device'] == duthost.hostname:
+            ports.append(port)
+    original_profiles = {}
+    for index, port in enumerate(ports):
         if port['duthost'] == duthost:
             peer_port = port['peer_port']
             asic_inst = duthost.get_port_asic_instance(peer_port)
@@ -1123,9 +1644,12 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             facts = duthost.config_facts(host=duthost.hostname,
                                          source="running", namespace=namespace)
             config_facts = facts['ansible_facts']
+            original_profiles[peer_port] = config_facts.get("PORT", {}).get(peer_port, {}).get("macsec")
             int_addrs = list(config_facts['INTERFACE'][peer_port].keys())
             subnet = [ele for ele in int_addrs if "." in ele]
-            if port['port_id'] == 0 and int(subnet[0].split("/")[1]) > int(static_prefix_length):
+            if int(port['port_id']) == 0 and int(subnet[0].split("/")[1]) > int(static_prefix_length):
+                rx_subnet = _select_macsec_rx_subnet(
+                    config_facts, peer_port, subnet[0], static_prefix_length)
                 logger.info('Removing existing IP {} from interface {}'.format(subnet[0], port['peer_port']))
                 reconfigure_port = port
                 reconfigure_port['original_subnet'] = subnet[0]
@@ -1136,68 +1660,60 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
                     duthost.command('sudo config interface -n {} ip remove {} {}/{} \n' .
                                     format(port['asic_value'], port['peer_port'],
                                            subnet[0].split("/")[0], subnet[0].split("/")[1]))
-                logger.info('Adding IP {}/28 to interface {}'.format(dut_ip_for_non_macsec_port, port['peer_port']))
+                logger.info('Adding IP {} to interface {}'.format(rx_subnet, port['peer_port']))
                 if port['asic_value'] is None:
-                    duthost.command('sudo config interface ip add {} {}/{} \n'.
-                                    format(port['peer_port'], dut_ip_for_non_macsec_port, static_prefix_length))
+                    duthost.command('sudo config interface ip add {} {} \n'.
+                                    format(port['peer_port'], rx_subnet))
                 else:
-                    duthost.command('sudo config interface -n {} ip add {} {}/{} \n' .
-                                    format(port['asic_value'], port['peer_port'],
-                                           dut_ip_for_non_macsec_port, static_prefix_length))
-                subnet = [dut_ip_for_non_macsec_port + '/' + str(static_prefix_length)]
+                    duthost.command('sudo config interface -n {} ip add {} {} \n' .
+                                    format(port['asic_value'], port['peer_port'], rx_subnet))
+                subnet = [rx_subnet]
             port['ipAddress'] = get_addrs_in_subnet(subnet[0], 1, exclude_ips=[subnet[0].split("/")[0]])[0]
             if not subnet:
                 pytest_assert(False, "No IP address found for peer port {}".format(peer_port))
             port['ipGateway'], port['prefix'] = subnet[0].split("/")
             port['subnet'] = subnet[0]
-    ports = []
-    for port in snappi_ports:
-        if port['peer_device'] == duthost.hostname:
-            ports.append(port)
-    if ptype:
-        macsec_var_file = os.path.expanduser("../tests/snappi_tests/macsec_profile.json")
-        with open(macsec_var_file, "r") as f:
-            all_values = json.load(f)
+
+    macsec_var_file = os.path.expanduser("../tests/snappi_tests/macsec_profile.json")
+    with open(macsec_var_file, "r") as f:
+        all_values = json.load(f)
+
+    macsec_profile_name = '256_XPN_SCI'
+    if any(int(port['port_id']) >= 1 for port in ports) and not any(
+            dut.hostname == duthost.hostname for dut in macsec_profile_duthosts):
+        if _ensure_macsec_profile(duthost, macsec_profile_name, all_values[macsec_profile_name]):
+            macsec_profile_duthosts.append(duthost)
+
     for port in ports:
-        port_id = port['port_id']
+        port_id = int(port['port_id'])
         dutIp = port['ipGateway']
         tgenIp = port['ipAddress']
         prefix_length = int(port['prefix'])
         mac = __gen_mac(port_id+num_of_non_macsec_snappi_devices)
-        if not setup:
-            gen_data_flow_dest_ip(tgenIp, duthost, port['peer_port'], port['asic_value'], setup)
         if setup:
             gen_data_flow_dest_ip(tgenIp, duthost, port['peer_port'], port['asic_value'], setup)
-        if setup is False:
-            continue
         port['intf_config_changed'] = True
-        if ptype and port_id == 1:
+        if port_id >= 1:
             device = config.devices.device(name='Device Port {}'.format(port_id))[-1]
             ethernet = device.ethernets.add()
             ethernet.name = 'Ethernet Port {}'.format(port_id)
             ethernet.connection.port_name = config.ports[port_id].name
             ethernet.mac = mac
             # Configure MACsec on DUT
-            rawout = port['duthost'].command('show macsec {}'.format(port['peer_port']))['stdout']
-            for line in rawout.split('\n'):
-                if 'profile' in line:
-                    profile_name = line.split()[1]
-                    logger.info('Removing already configured Macsec profile {}'.format(profile_name))
-                    delete_macsec_profile(port['duthost'], port['peer_port'], profile_name)
-            macsec_enabled_port = port
-            macsec_profile_name = '256_XPN_SCI'
-            cipher = all_values[macsec_profile_name]['cipher_suite']
-            primary_cak = all_values[macsec_profile_name]['primary_cak']
-            primary_ckn = all_values[macsec_profile_name]['primary_ckn']
-            priority = all_values[macsec_profile_name]['priority']
-            policy = all_values[macsec_profile_name]['policy']
-            rekey_period = all_values[macsec_profile_name]['rekey_period']
-            send_sci = all_values[macsec_profile_name]['send_sci']
+            original_profile = original_profiles[port['peer_port']]
             logger.info('Configuring DUTHOST:{}'.format(port['duthost'].hostname))
             logger.info('Configuring MACSEC on DUT Interfaces: {}'.format(port['peer_port']))
-            set_macsec_profile(port['duthost'], port['peer_port'], macsec_profile_name, priority,
-                               cipher, primary_cak, primary_ckn, policy, send_sci, rekey_period)
-            enable_macsec_port(port['duthost'], port['peer_port'], macsec_profile_name)
+            if original_profile != macsec_profile_name:
+                if original_profile is not None:
+                    logger.info('Temporarily disabling MACsec profile %s on %s', original_profile, port['peer_port'])
+                    disable_macsec_port(port['duthost'], port['peer_port'])
+                port_state = {
+                    'duthost': port['duthost'], 'peer_port': port['peer_port'],
+                    'original_macsec_profile': original_profile, 'test_profile_enabled': False,
+                }
+                macsec_enabled_ports.append(port_state)
+                enable_macsec_port(port['duthost'], port['peer_port'], macsec_profile_name)
+                port_state['test_profile_enabled'] = True
             if port['asic_value'] is None:
                 duthost.command("sudo arp -i {} -s {} {} \n".
                                 format(port['peer_port'], tgenIp, mac))
@@ -1210,7 +1726,7 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
                             format(port['asic_value'], port['peer_port'], tgenIp, mac))
             # Tx Port
             ip1 = ethernet.ipv4_addresses.add()
-            ip1.name = "ip2"
+            ip1.name = "ip_{}".format(port_id)
             ip1.address = tgenIp
             ip1.prefix = int(prefix_length)
             ip1.gateway = dutIp
@@ -1223,7 +1739,7 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             macsec1_int = macsec1.ethernet_interfaces.add()
             macsec1_int.eth_name = ethernet.name
             secy1 = macsec1_int.secure_entity
-            secy1.name = "macsec1"
+            secy1.name = "macsec{}".format(port_id)
 
             # Data plane and crypto engine
             secy1.data_plane.choice = "encapsulation"
@@ -1238,6 +1754,10 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             # Data plane Tx SC PN
             secy1_dataplane_txsc1 = secy1_crypto_engine_enc_only.secure_channels.add()
             secy1_dataplane_txsc1.tx_pn.choice = all_values['snappi']['tx_pn_choice']
+            if all_values['snappi']['tx_pn_choice'] == 'fixed_pn':
+                # Fixed packet numbers require DUT replay protection to remain disabled.
+                secy1_dataplane_txsc1.tx_pn.fixed.pn = all_values['snappi'].get('tx_pn_fixed_pn', 6)
+                secy1_dataplane_txsc1.tx_pn.fixed.xpn = all_values['snappi'].get('tx_pn_fixed_xpn', '06')
 
             ####################
             # MKA
@@ -1245,7 +1765,7 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             secy1_key_gen_proto = secy1.key_generation_protocol
             secy1_key_gen_proto.choice = "mka"
             kay1 = secy1_key_gen_proto.mka
-            kay1.name = "mka1"
+            kay1.name = "mka1_{}".format(port_id)
             # Basic properties
             kay1.basic.key_derivation_function = all_values['snappi']['key_derivation_function']
             kay1.basic.actor_priority = all_values['snappi']['actor_priority']
@@ -1260,10 +1780,11 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             kay1_psk1.cak_value = all_values['snappi']['cak_value']
 
             kay1_psk1.start_offset_time.hh = 0
-            kay1_psk1.start_offset_time.mm = 22
+            kay1_psk1.start_offset_time.mm = 0
 
+            # A zero end offset tells snappi-ixnetwork that the CAK never expires.
             kay1_psk1.end_offset_time.hh = 0
-            kay1_psk1.end_offset_time.hh = 0
+            kay1_psk1.end_offset_time.mm = 0
 
             # Rekey mode
             kay_rekey_mode = kay1.basic.rekey_mode
@@ -1281,9 +1802,9 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             # Tx SC
             kay1_tx = kay1.tx
             kay1_txsc1 = kay1_tx.secure_channels.add()
-            kay1_txsc1.name = "txsc1"
+            kay1_txsc1.name = "txsc{}".format(port_id)
             kay1_txsc1.system_id = mac
-            # Remaining Tx SC settings autofilled
+            # Egress only tracking(eotr)
             eotr = config.egress_only_tracking
             eotr1 = eotr.add()
             eotr1.port_name = config.ports[port_id].name
@@ -1292,9 +1813,9 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             eotr1_filter1 = eotr1.filters.add()
             eotr1_filter1.choice = "auto_macsec"
 
-            # eotr metric tag for destination MAC 3rd byte from MSB: LS 4 bits
+            # Egress-only tracking uses a full-byte tag for PGID matching.
             eotr1_mt1 = eotr1.metric_tags.add()
-            eotr1_mt1.name = "pause traffic"
+            eotr1_mt1.name = "pause traffic {}".format(port_id)
             eotr1_mt1.rx_offset = 0
             eotr1_mt1.length = 8
             eotr1_mt1.tx_offset.choice = "custom"
@@ -1310,7 +1831,7 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
                                 peer_port=port['peer_port']
                             )
             port_config_list.append(port_config)
-        elif ptype and port_id == 0:
+        elif port_id == 0:
             ip_values = get_ip_addresses(tgenIp, num_of_non_macsec_snappi_devices)
             for nd in range(0, num_of_non_macsec_snappi_devices):
                 device = config.devices.device(name='Device Port {}_{}'.format(port_id, nd))[-1]
@@ -1319,7 +1840,8 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
                 ethernet.connection.port_name = config.ports[port_id].name
                 ethernet.mac = __gen_mac(nd)
                 ip_stack = ethernet.ipv4_addresses.add()
-                ip_stack.name = 'Ipv4 Port {}_{}'.format(port_id, nd)
+                left, right = divmod(nd, 7)
+                ip_stack.name = f"Ipv4 Port {left}_{right}"
                 ip_stack.address = ip_values[nd]
                 ip_stack.prefix = int(prefix_length)
                 ip_stack.gateway = dutIp
@@ -1345,7 +1867,7 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             # eotr filter
             eotr1_filter1 = eotr1.filters.add()
             eotr1_filter1.choice = "auto_macsec"
-            # eotr metric tag for destination MAC 3rd byte from MSB: LS 4 bits
+            # Egress-only tracking uses a full-byte tag for PGID matching.
             eotr1_mt1 = eotr1.metric_tags.add()
             eotr1_mt1.name = "ipv4_dscp"
             eotr1_mt1.rx_offset = 0
@@ -1383,6 +1905,8 @@ def create_ip_list(value, count, mask=32, incr=0):
 
 
 def cleanup_config(duthost_list, snappi_ports):
+    global macsec_enabled_ports, macsec_profile_duthosts, reconfigure_port
+
     ptype = "--snappi_macsec" in sys.argv
     if not ptype:
         if (duthost_list[0].facts['asic_type'] == "cisco-8000" and
@@ -1429,13 +1953,12 @@ def cleanup_config(duthost_list, snappi_ports):
             logger.info('Removing modified IP {} from interface {}'.
                         format(reconfigure_port['subnet'], reconfigure_port['peer_port']))
             if reconfigure_port['asic_value'] is None:
-                dut_obj.command('sudo config interface ip remove {} {}/{} \n'.
-                                format(reconfigure_port['peer_port'],
-                                       dut_ip_for_non_macsec_port, 28))
+                dut_obj.command('sudo config interface ip remove {} {} \n'.
+                                format(reconfigure_port['peer_port'], reconfigure_port['subnet']))
             else:
-                dut_obj.command('sudo config interface -n {} ip remove {} {}/{} \n' .
+                dut_obj.command('sudo config interface -n {} ip remove {} {} \n' .
                                 format(reconfigure_port['asic_value'],
-                                       reconfigure_port['peer_port'], dut_ip_for_non_macsec_port, 28))
+                                       reconfigure_port['peer_port'], reconfigure_port['subnet']))
             logger.info('Adding back the original IP {} to interface {}'.
                         format(reconfigure_port['original_subnet'], reconfigure_port['peer_port']))
             if reconfigure_port['asic_value'] is None:
@@ -1448,17 +1971,25 @@ def cleanup_config(duthost_list, snappi_ports):
                                 format(reconfigure_port['asic_value'], reconfigure_port['peer_port'],
                                        reconfigure_port['original_subnet'].split('/')[0],
                                        reconfigure_port['original_subnet'].split('/')[1]))
-            logger.info('Disabling MACsec on {} port {}'.
-                        format(macsec_enabled_port['duthost'].hostname,
-                               macsec_enabled_port['peer_port']))
-        logger.info('Disabling MACsec on {} port {}'.
-                    format(macsec_enabled_port['duthost'].hostname,
-                           macsec_enabled_port['peer_port']))
-        disable_macsec_port(macsec_enabled_port['duthost'],  macsec_enabled_port['peer_port'])
-        logger.info('Deleting macsec profile {} on {} port {}'.format(macsec_profile_name,
-                                                                      macsec_enabled_port['duthost'].hostname,
-                                                                      macsec_enabled_port['peer_port']))
-        delete_macsec_profile(macsec_enabled_port['duthost'], macsec_enabled_port['peer_port'], macsec_profile_name)
+            reconfigure_port = {}
+        while macsec_enabled_ports:
+            port = macsec_enabled_ports[-1]
+            if port['test_profile_enabled']:
+                logger.info('Disabling MACsec on {} port {}'.
+                            format(port['duthost'].hostname, port['peer_port']))
+                disable_macsec_port(port['duthost'], port['peer_port'])
+                port['test_profile_enabled'] = False
+            original_profile = port['original_macsec_profile']
+            if original_profile is not None:
+                logger.info('Restoring MACsec profile %s on %s', original_profile, port['peer_port'])
+                enable_macsec_port(port['duthost'], port['peer_port'], original_profile)
+            macsec_enabled_ports.pop()
+
+        for dut in macsec_profile_duthosts:
+            logger.info('Deleting macsec profile {} on {}'.
+                        format(macsec_profile_name, dut.hostname))
+            delete_macsec_profile(dut, macsec_profile_name)
+        macsec_profile_duthosts = []
 
 
 @pytest.fixture(scope="module")
@@ -1476,10 +2007,6 @@ def multidut_snappi_ports_for_bgp(duthosts,                                # noq
     Return:
         return tuple of duts and snappi ports
     """
-    speed_type = {'50000': 'speed_50_gbps',
-                  '100000': 'speed_100_gbps',
-                  '200000': 'speed_200_gbps',
-                  '400000': 'speed_400_gbps'}
     multidut_snappi_ports = []
 
     for duthost in duthosts:
@@ -1518,15 +2045,6 @@ def get_snappi_ports_single_dut(duthosts,  # noqa: F811
                                 rand_one_dut_hostname,
                                 rand_one_dut_portname_oper_up
                                 ):  # noqa: F811
-    speed_type = {
-                  '10000': 'speed_10_gbps',
-                  '25000': 'speed_25_gbps',
-                  '40000': 'speed_40_gbps',
-                  '50000': 'speed_50_gbps',
-                  '100000': 'speed_100_gbps',
-                  '200000': 'speed_200_gbps',
-                  '400000': 'speed_400_gbps',
-                  '800000': 'speed_800_gbps'}
 
     if is_snappi_multidut(duthosts):
         return []
@@ -1604,15 +2122,6 @@ def get_snappi_ports_multi_dut(duthosts,  # noqa: F811
             'speed': '100000'
         }]
     """
-    speed_type = {
-                  '10000': 'speed_10_gbps',
-                  '25000': 'speed_25_gbps',
-                  '40000': 'speed_40_gbps',
-                  '50000': 'speed_50_gbps',
-                  '100000': 'speed_100_gbps',
-                  '200000': 'speed_200_gbps',
-                  '400000': 'speed_400_gbps',
-                  '800000': 'speed_800_gbps'}
     multidut_snappi_ports = []
 
     if not is_snappi_multidut(duthosts):
@@ -1648,11 +2157,11 @@ def get_snappi_ports_multi_dut(duthosts,  # noqa: F811
 def is_snappi_multidut(duthosts):
     if duthosts is None or len(duthosts) == 0:
         return False
-    if not duthosts[0].get_facts().get("modular_chassis") and len(duthosts) == 1:
-        return False
-    if not duthosts[0].get_facts().get("modular_chassis") and len(duthosts) > 1:
+    if len(duthosts) > 1:
         return True
-    return duthosts[0].get_facts().get("modular_chassis")
+    # Single entry: treat as multi-DUT only for Cisco modular chassis,
+    # where one linecard is passed but the chassis spans multiple cards.
+    return bool(duthosts[0].get_facts().get("modular_chassis"))
 
 
 @pytest.fixture(scope="module")
@@ -1771,10 +2280,14 @@ def setup_config_uhd_connect(request, tbinfo, ha_test_case=None):
         ethpass_ports = [row for row in csv_data if row['EthernetPass'] == 'True']
         has_switchover = any(dpu.get('SwitchOverPort') == 'True' for dpu in dpu_ports)
 
+        service_type = tbinfo['service_type']
         uhdConnect_ip = tbinfo['uhd_ip']
         num_cps_cards = tbinfo['num_cps_cards']
         num_tcpbg_cards = tbinfo['num_tcpbg_cards']
         num_udpbg_cards = tbinfo['num_udpbg_cards']
+        vxlan_port = tbinfo.get('vxlan_port', 0)
+        vxlan_src_port = tbinfo.get('vxlan_src_port', 0)
+        vxlan_endpoint_vni = tbinfo.get('vxlan_endpoint_vni', 1000)
         num_dpu_ports = len(dpu_ports)
 
         cards_dict = {
@@ -1788,7 +2301,7 @@ def setup_config_uhd_connect(request, tbinfo, ha_test_case=None):
             'switchover_port': has_switchover
         }
 
-        uhdSettings = NetworkConfigSettings()  # noqa: F405
+        uhdSettings = NetworkConfigSettings(vxlan_endpoint_vni)  # noqa: F405
         uhdSettings.set_mac_addresses(tbinfo['l47_tg_clientmac'], tbinfo['l47_tg_servermac'], tbinfo['dut_mac'])
         total_cards = num_cps_cards + num_tcpbg_cards + num_udpbg_cards
         subnet_mask = uhdSettings.subnet_mask
@@ -1796,9 +2309,19 @@ def setup_config_uhd_connect(request, tbinfo, ha_test_case=None):
         logger.info(f"Configuring UHD connect for {uhdSettings.ENI_COUNT} ENIs")
         ip_list = create_uhdIp_list(subnet_mask, uhdSettings, cards_dict)  # noqa: F405
         fp_ports_list = create_front_panel_ports(int(total_cards * 2), uhdSettings, cards_dict)  # noqa: F405
-        arp_bypass_list = create_arp_bypass(fp_ports_list, ip_list, uhdSettings, cards_dict, subnet_mask)  # noqa: F405
-        connections_list = create_connections(fp_ports_list, ip_list, subnet_mask, uhdSettings,  # noqa: F405
-                                              cards_dict, arp_bypass_list)
+
+        if service_type == 'vnet2vnet':
+            file_name = "tempUhdConfig_vnet2vnet.json"
+            arp_bypass_list = create_arp_bypass(fp_ports_list, ip_list, uhdSettings, cards_dict,
+                                                subnet_mask)
+            connections_list = create_connections(fp_ports_list, ip_list, subnet_mask, uhdSettings,  # noqa: F405
+                                                  cards_dict, arp_bypass_list, vxlan_port, vxlan_src_port)
+        else:
+            # privatelink
+            file_name = "tempUhdConfig_pl.json"
+            arp_bypass_list = create_arp_bypass_pl(fp_ports_list, ip_list, uhdSettings, cards_dict, subnet_mask)
+            connections_list = create_connections_pl(fp_ports_list, ip_list, subnet_mask, uhdSettings, cards_dict,
+                                                     arp_bypass_list, vxlan_port, vxlan_src_port)
 
         config = {
             "profiles": create_profiles(uhdSettings),  # noqa: F405
@@ -1810,7 +2333,6 @@ def setup_config_uhd_connect(request, tbinfo, ha_test_case=None):
             'Content-Type': 'application/json'
         }
 
-        file_name = "tempUhdConfig.json"
         file_location = os.getcwd()
         uhd_post_url = uhdSettings.uhd_post_url
         url = "https://{}/{}".format(uhdConnect_ip, uhd_post_url)  # noqa: F841
@@ -1819,7 +2341,10 @@ def setup_config_uhd_connect(request, tbinfo, ha_test_case=None):
         logger.info(f"Pushing created UHD configuration file {file_name} to UHD Connect")
         uhdConf_cmd = ('curl -k -X POST -H \"Content-Type: application/json\" -d @\"{}/{}\"   '
                        '{}').format(file_location, file_name, url)
-        subprocess.run(uhdConf_cmd, shell=True, capture_output=True, text=True)
+        try:
+            res = subprocess.run(uhdConf_cmd, shell=True, capture_output=True, text=True)  # noqa: F841
+        except Exception as e:
+            logger.error(f"UHD config upload failed: {e}")
 
         if not save_uhd_config:
             logger.info("Removing UHD config file")
@@ -2134,20 +2659,20 @@ def tgen_port_info(request: pytest.FixtureRequest, snappi_port_selection, get_sn
                 "testbed {}, subtype {} in variables.override.yml".format(
                     testbed, testbed_subtype))
 
-        snappi_ports = get_snappi_ports
-        if is_snappi_multidut(duthosts):
-            snappi_ports = get_snappi_ports_for_rdma(
-                get_snappi_ports,
-                rdma_ports,
-                tx_port_count,
-                rx_port_count,
-                testbed
-            )
+        snappi_ports = get_snappi_ports_for_rdma(
+            get_snappi_ports,
+            rdma_ports,
+            tx_port_count,
+            rx_port_count,
+            testbed
+        )
         testbed_config, port_config_list, snappi_ports = snappi_dut_base_config(
             duthosts, snappi_ports, snappi_api, setup=True)
         yield (testbed_config, port_config_list, snappi_ports)
         logger.info('Snappi cleanup after test')
         setup_dut_ports(False, duthosts, testbed_config, port_config_list, snappi_ports)
+        if "--snappi_macsec" in sys.argv:
+            cleanup_config(duthosts, snappi_ports)
     else:
         flatten_skeleton_parameter = request.param
         speed, category = flatten_skeleton_parameter.split("-")
@@ -2160,7 +2685,13 @@ def tgen_port_info(request: pytest.FixtureRequest, snappi_port_selection, get_sn
         if not snappi_ports:
             pytest.skip(f"Unsupported combination for {flatten_skeleton_parameter}")
 
-        return snappi_dut_base_config(duthosts, snappi_ports, snappi_api, setup=True)
+        testbed_config, port_config_list, snappi_ports = snappi_dut_base_config(
+            duthosts, snappi_ports, snappi_api, setup=True)
+        yield (testbed_config, port_config_list, snappi_ports)
+        logger.info('Snappi cleanup after test')
+        setup_dut_ports(False, duthosts, testbed_config, port_config_list, snappi_ports)
+        if "--snappi_macsec" in sys.argv:
+            cleanup_config(duthosts, snappi_ports)
 
 
 def flatten_list(lst):

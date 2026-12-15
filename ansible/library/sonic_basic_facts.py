@@ -435,7 +435,7 @@ def gather_config_db_facts(config_db, basic_facts):
 
     # Update basic facts with metadata
     basic_facts['num_asic'] = basic_facts.get('asic_count', 1)
-    basic_facts['router_mac'] = localhost_metadata.get('mac', '')
+    basic_facts['router_mac'] = localhost_metadata.get('mac', '').lower()
     basic_facts['modular_chassis'] = is_chassis(basic_facts.get('asic_type', ''))
     basic_facts['switch_type'] = localhost_metadata.get('switch_type', '')
     basic_facts['router_type'] = localhost_metadata.get('type', '')
@@ -461,7 +461,7 @@ def main():
         basic_facts = get_basic_facts()
 
         # Connect to ConfigDB and gather additional facts
-        config_db = ConfigDBConnector()
+        config_db = ConfigDBConnector(use_unix_socket_path=True)
         config_db.connect()
         gather_config_db_facts(config_db, basic_facts)
 

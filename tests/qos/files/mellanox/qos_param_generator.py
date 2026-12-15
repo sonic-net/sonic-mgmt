@@ -34,6 +34,11 @@ class QosParamMellanox(object):
                 'cell_size': 192,
                 'headroom_overhead': 47,
                 'private_headroom': 30
+            },
+            'spc6': {
+                'cell_size': 256,
+                'headroom_overhead': 47,
+                'private_headroom': 30
             }
         }
         self.asic_type = asic_type
@@ -65,6 +70,7 @@ class QosParamMellanox(object):
         self.src_asic_index = src_asic_index
         self.dst_dut_index = dst_dut_index
         self.dst_asic_index = dst_asic_index
+        self.qos_params_mlnx['descriptor_size'] = 32 if self.asic_type == "spc6" else 0
         return
 
     def run(self):
@@ -298,11 +304,19 @@ class QosParamMellanox(object):
 
         if int(self.asic_type.split('spc')[1]) >= 4:
             margin_ratio = 0.02
-            self.qos_params_mlnx['lossy_queue_1']['pkts_num_margin'] = int(
+            margin_cells = int(
                 self.qos_params_mlnx['lossy_queue_1']['pkts_num_trig_egr_drp'] * margin_ratio)
-            wm_margin_ratio = 0.001
+            packet_size = self.qos_params_mlnx['lossy_queue_1']['packet_size']
+            descriptor_size = self.qos_params_mlnx['descriptor_size']
+            cell_occupancy = (packet_size + descriptor_size + self.cell_size - 1) // self.cell_size
+            self.qos_params_mlnx['lossy_queue_1']['pkts_num_margin'] = (
+                margin_cells + cell_occupancy - 1) // cell_occupancy
+            wm_margin_ratio = 0.002
             self.qos_params_mlnx['wm_pg_shared_lossy']['pkts_num_margin'] = max(
                 self.qos_params_mlnx['wm_pg_shared_lossy']['pkts_num_margin'],
+                int(self.qos_params_mlnx['wm_pg_shared_lossy']['pkts_num_trig_egr_drp'] * wm_margin_ratio))
+            self.qos_params_mlnx['wm_pg_shared_lossy']['pkts_num_margin_lower_bound'] = max(
+                self.qos_params_mlnx['wm_pg_shared_lossy'].get('pkts_num_margin_lower_bound', 0),
                 int(self.qos_params_mlnx['wm_pg_shared_lossy']['pkts_num_trig_egr_drp'] * wm_margin_ratio))
             self.qos_params_mlnx['wm_q_shared_lossy']['pkts_num_margin'] = max(
                 self.qos_params_mlnx['wm_q_shared_lossy']['pkts_num_margin'],

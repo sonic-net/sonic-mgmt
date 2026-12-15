@@ -79,9 +79,9 @@ def enable_zmq(duthost):
 def gnmi_set(duthost, ptfhost, delete_list, update_list, replace_list):
     ip = duthost.mgmt_ip
     port = 8080
-    cmd = '/root/env-python3/bin/python /root/gnxi/gnmi_cli_py/py_gnmicli.py '
-    cmd += '--timeout 30 --notls '
-    cmd += '--notls '
+    cmd = ('timeout --kill-after=5s 60s /root/env-python3/bin/python '
+           '/root/gnxi/gnmi_cli_py/py_gnmicli.py ')
+    cmd += '--timeout 30 -g -o example.com '
     cmd += '-t %s -p %u ' % (ip, port)
     cmd += '-xo sonic-db '
     cmd += '-m set-update '
@@ -108,6 +108,8 @@ def gnmi_set(duthost, ptfhost, delete_list, update_list, replace_list):
     cmd += ' '
     cmd += '--value ' + xvalue
     output = ptfhost.shell(cmd, module_ignore_errors=True)
+    pytest_assert(output.get('rc') == 0,
+                  "gNMI command failed: {}".format(output))
     error = "GRPC error\n"
     if error in output['stdout']:
         result = output['stdout'].split(error, 1)
@@ -118,10 +120,11 @@ def gnmi_set(duthost, ptfhost, delete_list, update_list, replace_list):
 def test_gnmi_zmq(duthosts,
                   rand_one_dut_hostname,
                   ptfhost,
+                  setup_gnmi_tls,
                   enable_zmq):
     duthost = duthosts[rand_one_dut_hostname]
 
-    command = 'ps -auxww | grep "/usr/sbin/telemetry -logtostderr --noTLS --port 8080"'
+    command = 'ps -auxww | grep "/usr/sbin/telemetry.*--port 8080"'
     gnmi_process = duthost.shell(command, module_ignore_errors=True)["stdout"]
     logger.debug("gnmi_process: {}".format(gnmi_process))
 
