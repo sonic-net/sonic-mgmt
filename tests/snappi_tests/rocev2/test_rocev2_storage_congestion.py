@@ -9,7 +9,9 @@ Objective:
 
 Topology:
     Test Topology 1 (single DUT, 4 TGEN ports), 3:1 incast (Rank0/1/2 -> Rank3),
-    100% line rate. Lossless Q3/Q4, lossy Q0/Q1 (DUT maps no priority 2), CNP -> Q5, ACK/NAK -> Q6.
+    100% line rate. Lossless Q3/Q4; lossy = plan Q0/Q1/Q2 derived per-DUT from the DSCP->TC
+    map (a priority the DUT doesn't map is dropped -- this SKU has no TC2, so Q0/Q1 here);
+    CNP -> Q5, ACK/NAK -> Q6.
     DSCPs come from the DUT DSCP->TC map (random pick when several map to a queue).
     Storage profile: 1 MB messages, 4K IB MTU. Data is ECT in BOTH phases.
 
@@ -53,7 +55,9 @@ logger = logging.getLogger(__name__)
 pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
 
 TRAFFIC_DURATION = 30      # seconds (duration-based; see module docstring)
-LOSSY_QUEUES = [0, 1, 2]   # this DUT's DSCP->TC map has no priority 2 (prio_dscp_map lacks key 2)
+LOSSY_QUEUES = [0, 1, 2]   # lossy DATA source list (plan Q0/Q1/Q2); active set derived per-DUT
+#                            via select_lossy_queues() -> drops a priority the DUT map lacks
+#                            (e.g. B-O128 has no TC 2). Never includes ACK_QUEUE/CNP_QUEUE.
 ACK_QUEUE = 6              # ACK/NAK control queue (per plan)
 CNP_QUEUE = 5              # CNP control queue; its DSCP comes from the DUT DSCP->TC map
 LINE_RATE_PCT = 100        # % - each Tx sends at full rate to create the incast
@@ -115,7 +119,6 @@ def test_rocev2_storage_congestion(
                                     fanout_graph_facts_multidut,
                                     get_snappi_ports,
                                     duthosts,
-                                    prio_dscp_map,
                                     mode,
                                     scenario,
                                     ecn_ce,
@@ -144,10 +147,22 @@ def test_rocev2_storage_congestion(
                        f"per-box counts: {[(h, len(ps)) for h, ps in by_host.items()]}")
         snappi_port_list = one_box
 
+    # Read the DSCP->TC map from THE BOX the traffic runs on, not the prio_dscp_map fixture
+    # (which reads a rand_one_dut host that can be a different box on a multi-box testbed). On
+    # a mixed-SKU testbed the chosen box's own map is what the config AND the checks must agree
+    # on. For a modular chassis snappi_port_list is the full list; its first linecard shares the
+    # one chassis-wide DSCP->TC map, so reading from port[0]'s duthost is correct in both cases.
+    one_box_duthost = snappi_port_list[0]["duthost"]
+    one_box_prio_dscp_map = prio_dscp_map_from_dut(one_box_duthost)
+    pytest_require(one_box_prio_dscp_map is not None,
+                   "DUT DSCP->TC map unavailable (need exactly one DSCP_TO_TC_MAP profile)")
+
     tconfig, plist, sports = snappi_dut_base_config(duthosts, snappi_port_list, snappi_api)
     snappi_dut_port_map = snappi_dut_port_mapping(sports)
     port_ids = [pc.id for pc in plist]
-    priority_to_dscp = derive_priority_to_dscp(prio_dscp_map)
+    priority_to_dscp = derive_priority_to_dscp(one_box_prio_dscp_map)
+    lossy_qs = select_lossy_queues(priority_to_dscp, LOSSY_QUEUES, logger)
+    pytest_require(lossy_qs, f"No lossy queues from {LOSSY_QUEUES} are in the DUT DSCP->TC map")
     lossless_spec = STORAGE_SCENARIOS[scenario]
 
     dcqcn_on = (mode == "dcqcn")
@@ -161,7 +176,7 @@ def test_rocev2_storage_congestion(
     # One rx + (len(port_ids)-1) tx; last tx is lossy, the rest lossless senders whose QPs all
     # land on the rx. Cap n_qp so the rx aggregate stays within the IxNetwork per-port QP limit.
     num_lossless_senders = max(1, len(port_ids) - 2)   # exclude the rx and the lossy sender
-    qp_cap = (MAX_QP_PER_PORT - len(LOSSY_QUEUES)) // num_lossless_senders
+    qp_cap = (MAX_QP_PER_PORT - len(lossy_qs)) // num_lossless_senders
     if n_qp > qp_cap:
         logger.info(f"Capping endpoints per lossless pair {n_qp} -> {qp_cap} to stay within the "
                     f"IxNetwork {MAX_QP_PER_PORT} QP/port limit")
@@ -189,7 +204,7 @@ def test_rocev2_storage_congestion(
     lossy_cfg = {
         "mtu": 5000,
         "qp_configs": [{"message_size_unit": "mb", "message_size": 1,
-                        "dscp": priority_to_dscp[q], "ecn": ecn} for q in LOSSY_QUEUES],
+                        "dscp": priority_to_dscp[q], "ecn": ecn} for q in lossy_qs],
         "cnp": cnp_cfg,
         "dcqcn_settings": {"enable_dcqcn": dcqcn_on},
         "connection_type": _conn(ACK_QUEUE, ecn, priority_to_dscp),
@@ -199,7 +214,7 @@ def test_rocev2_storage_congestion(
     topology, rx, last_tx, used = build_incast_topology(port_ids, lossless_cfg, lossless_spec, lossy_cfg)
     used_lossless = sorted({q for q, _ in used})
     lossless_dscps = [priority_to_dscp[q] for q in used_lossless]
-    lossy_dscps = [priority_to_dscp[q] for q in LOSSY_QUEUES]
+    lossy_dscps = [priority_to_dscp[q] for q in lossy_qs]
     logger.info(f"[{mode}/{scenario}] storage incast rx={rx} last_tx={last_tx} "
                 f"lossless_qs={used_lossless}\n{topology}")
 
@@ -212,7 +227,7 @@ def test_rocev2_storage_congestion(
         f"  data ECN        : {ecn}  (ECT in both phases)\n"
         f"  line rate       : {LINE_RATE_PCT}%   duration: {TRAFFIC_DURATION}s\n"
         f"  lossless queues : {used_lossless} -> DSCPs {lossless_dscps}\n"
-        f"  lossy queues    : {LOSSY_QUEUES} -> DSCPs {lossy_dscps}\n"
+        f"  lossy queues    : {lossy_qs} -> DSCPs {lossy_dscps}\n"
         f"  CNP queue       : {CNP_QUEUE} -> DSCP {cnp_dscp}\n"
         f"  ACK/NAK queue   : {ACK_QUEUE} -> DSCP {priority_to_dscp[ACK_QUEUE]}\n"
         f"  PFC expectation : {'few/no PFC (<= %d)' % PFC_TOLERANCE_FRAMES if dcqcn_on else 'PFC present (> 0)'} "
@@ -224,16 +239,20 @@ def test_rocev2_storage_congestion(
     # ('show queue wredcounters'), not just the tester side. Data is ECT in both phases,
     # so the DUT marks under congestion in both modes. Enabled only where the SKU
     # advertises the 'wredqueue' poll; N/A -> fall back to the tester-side presence check.
-    ecn_poll_saved = enable_ecn_marked_counterpoll(snappi_dut_port_map)
+    # Enable INSIDE the try so a failure (e.g. on a 2nd DUT) still reaches the finally, which
+    # restores the poll state on every DUT (and the recursion limit); otherwise an earlier
+    # DUT's poll / a raised recursion limit would leak into later tests.
+    ecn_poll_saved = {}
     try:
+        ecn_poll_saved = enable_ecn_marked_counterpoll(snappi_dut_port_map)
         # wred counters keep their own snapshot; sonic-clear queuecounters (in run_rocev2_step)
         # does NOT clear them, so clear here for a per-run reading.
         clear_ecn_marked_counters(snappi_dut_port_map)
-        qids = [f"UC{q}" for q in used_lossless + LOSSY_QUEUES + [ACK_QUEUE, CNP_QUEUE]]
+        qids = [f"UC{q}" for q in used_lossless + lossy_qs + [ACK_QUEUE, CNP_QUEUE]]
         merged_df, _, dut_queue_df, _, _ = collect_flow_queue_stats(
             snappi_api=snappi_api, duthosts=duthosts, plist=plist, tconfig=tconfig,
             snappi_dut_port_map=snappi_dut_port_map, topology=topology,
-            prio_dscp_map=prio_dscp_map, queue_ids=qids, traffic_duration=TRAFFIC_DURATION,
+            prio_dscp_map=one_box_prio_dscp_map, queue_ids=qids, traffic_duration=TRAFFIC_DURATION,
             sample_start=RATE_SAMPLE_START, config_name=request.node.name)
         ecn_marked_df = ecn_marked_counters(snappi_dut_port_map, used_lossless)
         logger.info(f"DUT ECN-marked (wredcounters):\n"
