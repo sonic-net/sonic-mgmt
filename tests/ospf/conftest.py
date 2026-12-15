@@ -10,8 +10,8 @@ from tests.ospf import ospf_helpers
 
 
 @pytest.fixture(scope="module")
-def trap_copp_ospf(duthosts, rand_one_dut_hostname):
-    duthost = duthosts[rand_one_dut_hostname]
+def trap_copp_ospf(ospf_selection):
+    duthost = ospf_selection["duthost"]
 
     copp_trap_ospf_rule_json = "/tmp/copp_trap_ospf.json"
 
@@ -45,7 +45,9 @@ EOF
 
 
 def _validate_selection(duthost, nbrhosts, tbinfo):
-    if nbrhosts and any(
+    if not nbrhosts:
+        pytest.skip("OSPF requires at least one neighbor")
+    if any(
         not ospf_helpers.is_supported_neighbor_host(info["host"])
         for info in nbrhosts.values()
     ):
@@ -56,6 +58,16 @@ def _validate_selection(duthost, nbrhosts, tbinfo):
     ):
         pytest.skip("cEOS neighbors are qualified only on exact t0 with a VPP DUT")
     return backend
+
+
+@pytest.fixture(scope="module")
+def ospf_selection(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo):
+    """Reject unsupported topologies before the CoPP fixture mutates the DUT."""
+    duthost = duthosts[rand_one_dut_hostname]
+    return {
+        "duthost": duthost,
+        "backend": _validate_selection(duthost, nbrhosts, tbinfo),
+    }
 
 
 def _route_prefixes(output, protocol):
@@ -72,10 +84,9 @@ def _expected_ospf_routes(bgp_routes):
 
 
 @pytest.fixture(scope="module")
-def ospf_Bfd_setup(duthosts, rand_one_dut_hostname, nbrhosts, trap_copp_ospf,
-                   tbinfo):
-    duthost = duthosts[rand_one_dut_hostname]
-    backend = _validate_selection(duthost, nbrhosts, tbinfo)
+def ospf_Bfd_setup(nbrhosts, ospf_selection, trap_copp_ospf, tbinfo):
+    duthost = ospf_selection["duthost"]
+    backend = ospf_selection["backend"]
     _, peer_addresses = ospf_helpers.collect_ospf_peers(duthost, nbrhosts, tbinfo)
 
     peers = {}
@@ -110,10 +121,9 @@ def ospf_Bfd_setup(duthosts, rand_one_dut_hostname, nbrhosts, trap_copp_ospf,
 
 
 @pytest.fixture(scope='module')
-def ospf_setup(duthosts, rand_one_dut_hostname, nbrhosts, tbinfo,
-               trap_copp_ospf):
-    duthost = duthosts[rand_one_dut_hostname]
-    backend = _validate_selection(duthost, nbrhosts, tbinfo)
+def ospf_setup(nbrhosts, tbinfo, ospf_selection, trap_copp_ospf):
+    duthost = ospf_selection["duthost"]
+    backend = ospf_selection["backend"]
     _, peer_addresses = ospf_helpers.collect_ospf_peers(duthost, nbrhosts, tbinfo)
 
     bgp_routes = _route_prefixes(duthost.shell("show ip route bgp")['stdout'], "B")

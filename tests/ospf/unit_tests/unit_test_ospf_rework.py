@@ -720,11 +720,15 @@ def test_source_has_no_direct_vpp_multicast_mutation():
     assert "ip mroute" not in source
 
 
-def test_both_ospf_fixtures_activate_the_sai_trap():
+def test_ospf_selection_precedes_sai_trap_side_effects():
+    fixture_names = ("ospf_setup", "ospf_Bfd_setup", "trap_copp_ospf")
     fixtures = {
         node.name: {argument.arg for argument in node.args.args}
         for node in _tree(_CONFTEST_PATH).body
-        if isinstance(node, ast.FunctionDef) and node.name in ("ospf_setup", "ospf_Bfd_setup")
+        if isinstance(node, ast.FunctionDef) and node.name in fixture_names
     }
     assert "trap_copp_ospf" in fixtures["ospf_setup"]
     assert "trap_copp_ospf" in fixtures["ospf_Bfd_setup"]
+    assert "ospf_selection" in fixtures["ospf_setup"]
+    assert "ospf_selection" in fixtures["ospf_Bfd_setup"]
+    assert "ospf_selection" in fixtures["trap_copp_ospf"]
