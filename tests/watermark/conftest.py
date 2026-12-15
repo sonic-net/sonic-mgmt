@@ -330,6 +330,107 @@ def select_random_containers(config_facts, ingress_port, container_ports, tc_lis
     return {container: random.choice(container_to_dscp[container]) for container in selected_containers}
 
 
+def _find_range_queue_scheduler(duthost, queue_key, queue):
+    """
+    Returns the scheduler from a range-keyed CONFIG_DB QUEUE entry covering ``queue``,
+    supporting both per-port range keys (e.g. 'QUEUE|Ethernet0|3-4') and comma-joined
+    port-list range keys (e.g. 'QUEUE|Ethernet0,Ethernet1,...|3-4'), or an empty string
+    if none exists.
+    """
+    key_prefix = queue_key.rsplit("|", 1)[0]
+    base_prefix, target_port = key_prefix.rsplit("|", 1)
+    db_cli = get_sonic_db_cli()
+    keys = duthost.shell(
+        f"{db_cli} CONFIG_DB KEYS '{base_prefix}|*|*-*'"
+    )["stdout"].splitlines()
+    queue_id = int(queue)
+    for raw_key in keys:
+        key = raw_key.strip()
+        if not key:
+            continue
+        cand_prefix, queue_range = key.rsplit("|", 1)
+        if "|" not in cand_prefix:
+            continue
+        cand_base, cand_ports = cand_prefix.rsplit("|", 1)
+        if cand_base != base_prefix:
+            continue
+        if cand_prefix != key_prefix and target_port not in cand_ports.split(","):
+            continue
+        parts = queue_range.split("-")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            if int(parts[0]) <= queue_id <= int(parts[1]):
+                sched = duthost.shell(
+                    f"{db_cli} CONFIG_DB HGET '{key}' 'scheduler'"
+                )["stdout"].strip()
+                if sched:
+                    return sched
+    return ""
+
+
+def apply_blocking_scheduler(duthost, egress_ports, queues):
+    """
+    For each egress port, sets the scheduler of each specified queue to the blocking scheduler
+    and returns a mapping of CONFIG_DB queue key -> original scheduler name (or empty string if
+    unset). Falls back to range-keyed QUEUE entries (both per-port 'QUEUE|<port>|3-4' and
+    comma-joined port-list 'QUEUE|<port1>,<port2>,...|3-4') when an exact single-queue entry
+    has no scheduler so restoration does not HDEL a queue back to NULL.
+    Rolls back any queues already modified if a subsequent operation fails.
+    """
+    db_cli = get_sonic_db_cli()
+    orig_schedulers = {}
+    try:
+        for port in egress_ports:
+            for queue in queues:
+                queue_key = f"QUEUE|{port}|{queue}"
+                orig = duthost.shell(
+                    f"{db_cli} CONFIG_DB HGET '{queue_key}' 'scheduler'"
+                )["stdout"].strip()
+                if not orig:
+                    orig = _find_range_queue_scheduler(duthost, queue_key, queue)
+                logger.info(f"Setting the scheduler of {queue_key} to '{BLOCKING_SCHEDULER}'...")
+                orig_schedulers[queue_key] = orig
+                duthost.shell(
+                    f"{db_cli} CONFIG_DB HSET '{queue_key}' 'scheduler' '{BLOCKING_SCHEDULER}'"
+                )
+    except Exception:
+        if orig_schedulers:
+            try:
+                restore_schedulers(duthost, orig_schedulers)
+            except Exception:
+                logger.exception("Failed to roll back blocking schedulers after apply failure")
+        raise
+    logger.info(f"Waiting {ASIC_DB_SYNC_TIME} seconds for the configuration to take effect...")
+    time.sleep(ASIC_DB_SYNC_TIME)  # Wait for the configuration to take effect
+    return orig_schedulers
+
+
+def restore_schedulers(duthost, orig_schedulers):
+    """
+    Restores each queue's original scheduler so buffered packets drain and control-plane
+    traffic (e.g. LACP/BGP on UC7) is not starved across subsequent watermark test cases.
+    Continues restoring remaining queues if one command fails, then raises after the loop.
+    """
+    db_cli = get_sonic_db_cli()
+    errors = []
+    for queue_key, orig in orig_schedulers.items():
+        try:
+            if orig:
+                logger.info(f"Restoring the scheduler of {queue_key} to '{orig}'...")
+                duthost.shell(f"{db_cli} CONFIG_DB HSET '{queue_key}' 'scheduler' '{orig}'")
+            else:
+                logger.info(f"Removing blocking scheduler from {queue_key}...")
+                duthost.shell(f"{db_cli} CONFIG_DB HDEL '{queue_key}' 'scheduler'")
+        except Exception as e:
+            logger.error(f"Failed to restore scheduler for {queue_key}: {e}")
+            errors.append((queue_key, e))
+    logger.info(f"Waiting {ASIC_DB_SYNC_TIME} seconds for scheduler restoration to take effect...")
+    time.sleep(ASIC_DB_SYNC_TIME)
+    if errors:
+        raise RuntimeError(
+            "Failed to restore schedulers for: " + ", ".join(f"{k} ({e})" for k, e in errors)
+        ) from errors[0][1]
+
+
 def get_congestion_packet(dest_mac, ip_version, dest_ip, dscp, pkt_len):
     if ip_version == "ipv4":
         pkt = testutils.simple_udp_packet(
@@ -425,8 +526,9 @@ class WatermarkTestBase(ABC):
     for every parameter combination:
       - `minigraph_facts` and `config_facts` (module-scoped) are collected once per test module.
       - `egress_interface`, `ingress_port`, and `tc_lists` (class-scoped) are computed once per IP version.
-    Only the PG/queue selection and blocking-scheduler application (which depend on the traffic type) are
-    done per traffic type, and they are shared across the watermark checks via the class-scoped `setup`.
+    Only the PG/queue selection (which depends on the traffic type) is done per traffic type and shared
+    across the watermark checks via the class-scoped `setup`; the blocking scheduler is applied and
+    restored per test case (or per PG).
     """
     # These are overridden by the concrete subclasses.
     IP_VERSION = None
