@@ -662,6 +662,11 @@ def dhcpv4_relay_agent_installed(duthost, relay_type):
 def require_dhcpv4_relay_agent(duthost, relay_type):
     if dhcpv4_relay_agent_installed(duthost, relay_type):
         return
+    if relay_type == "sonic":
+        marker = duthost.stat(path="/usr/share/sonic/dhcpv4-relay-native-only")["stat"]["exists"]
+        pytest_assert(isinstance(marker, bool), "Unable to inspect native-only DHCP relay image marker")
+        if marker:
+            pytest.fail("Native-only image is missing its required dhcp4relay executable")
     other = "sonic" if relay_type == "isc" else "isc"
     if not dhcpv4_relay_agent_installed(duthost, other):
         pytest.fail("No DHCPv4 relay executable is installed in the dhcp_relay container")

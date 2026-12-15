@@ -156,6 +156,7 @@ def test_native_only_checkpoint_restore_waits_for_native_relay(relay_helpers):
 
 def test_native_image_without_either_relay_fails_before_config_changes(relay_helpers):
     dut = Mock()
+    dut.stat.return_value = {"stat": {"exists": False}}
     dut.shell.return_value = {"rc": 1}
     request = Mock(keywords={}, fixturenames=[])
     request.getfixturevalue.return_value = "sonic-relay-agent"
@@ -169,6 +170,7 @@ def test_native_image_without_either_relay_fails_before_config_changes(relay_hel
 
 def test_old_isc_only_image_skips_native_cases(relay_helpers):
     dut = Mock()
+    dut.stat.return_value = {"stat": {"exists": False}}
     dut.shell.side_effect = [{"rc": 1}, {"rc": 0}]
 
     with pytest.raises(pytest.skip.Exception, match="sonic DHCPv4 relay is not installed"):
@@ -209,3 +211,15 @@ def test_isc_case_does_not_skip_an_image_without_either_relay(relay_helpers):
     dut.shell.return_value = {"rc": 1}
     with pytest.raises(pytest.fail.Exception, match="No DHCPv4 relay executable"):
         relay_helpers["require_dhcpv4_relay_agent"](dut, "isc")
+
+
+@pytest.mark.parametrize("isc_present", [False, True])
+def test_native_only_image_missing_native_relay_fails_even_if_isc_exists(relay_helpers, isc_present):
+    dut = Mock()
+    dut.stat.return_value = {"stat": {"exists": True}}
+    dut.shell.side_effect = [{"rc": 1}, {"rc": 0 if isc_present else 1}]
+    with pytest.raises(pytest.fail.Exception, match="Native-only image is missing"):
+        relay_helpers["require_dhcpv4_relay_agent"](dut, "sonic")
+    relay_helpers["create_checkpoint"].assert_not_called()
+    relay_helpers["restart_dhcp_service"].assert_not_called()
+    assert dut.shell.call_count == 1
