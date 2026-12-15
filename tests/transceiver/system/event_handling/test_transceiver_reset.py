@@ -19,7 +19,8 @@ Execution order::
                     each module with its sub-ports still admin-up -> one
                     shared I2C-recover wait -> post-reset check (every
                     sub-port oper-down -> one syslog scan asserting no OIR
-                    log line -> one batched LPMode read -> per port, if
+                    log line naming those sub-ports -> one batched LPMode
+                    read -> per port, if
                     low_pwr_request_hw_asserted and the port is CMIS
                     active optical, once per module verify DPDeactivated
                     on all host lanes + LowPwrAllowRequestHW) -> bulk
@@ -37,6 +38,7 @@ single pytest.fail at the end, so a single run surfaces all issues across
 all ports.
 """
 import logging
+import re
 
 import pytest
 
@@ -61,8 +63,23 @@ _DEFAULT_PORT_SHUTDOWN_WAIT_SEC = 5
 _DEFAULT_PORT_STARTUP_WAIT_SEC = 60
 _DEFAULT_RESET_I2C_RECOVER_SEC = 5
 
-# A reset is an in-place re-init, so xcvrd must not log an OIR event.
-_OIR_EVENT_PATTERN = r": Got SFP (removed|inserted) event"
+# A reset is an in-place re-init, so xcvrd must not log an OIR event for a reset port.
+# xcvrd logs "<logical_port>: Got SFP <removed|inserted> event"; the leading boundary keeps
+# Ethernet0 from matching inside another name, and the ':' ends the name (no Ethernet200).
+_OIR_EVENT_TEMPLATE = r"(^|[[:space:]])({ports}): Got SFP (removed|inserted) event"
+_OIR_EVENT_PORT_RE = re.compile(r"(?:^|\s)(\S+): Got SFP (?:removed|inserted) event")
+
+
+def _oir_event_pattern(ports):
+    """Build a ``grep -E`` pattern matching xcvrd OIR log lines for the given ports only.
+
+    Args:
+        ports: logical port names (e.g. ``["Ethernet0", "Ethernet4"]``) to match.
+
+    Returns:
+        str: ERE that matches an OIR line only when it names one of ``ports``.
+    """
+    return _OIR_EVENT_TEMPLATE.format(ports="|".join(re.escape(port) for port in ports))
 
 
 def test_system_transceiver_reset(
@@ -111,14 +128,21 @@ def test_system_transceiver_reset(
         # Ports are still admin-up, so only the reset can take the links down.
         check_failures = wait_ports_oper_status(duthost, ports, "down", shutdown_wait)
 
-        # xcvrd's OIR lines don't reliably name the port, so report them in aggregate.
-        oir_lines, scan_err = scan_new_syslog_lines(duthost, watermark, _OIR_EVENT_PATTERN)
+        # Scan only for the reset modules' sub-ports: an OIR on any other port is not
+        # caused by this reset.
+        oir_lines, scan_err = scan_new_syslog_lines(duthost, watermark, _oir_event_pattern(ports))
         if scan_err:
             check_failures.append(scan_err)
-        elif oir_lines:
-            check_failures.append(
-                f"reset of {len(reset_ports)} module(s) generated {len(oir_lines)} "
-                "unexpected OIR event log line(s): " + "; ".join(oir_lines[:3])
+        else:
+            oir_lines_by_port = {}
+            for line in oir_lines:
+                match = _OIR_EVENT_PORT_RE.search(line)
+                if match and match.group(1) in ports:
+                    oir_lines_by_port.setdefault(match.group(1), []).append(line)
+            check_failures.extend(
+                f"{port}: reset generated {len(lines)} unexpected OIR event log line(s): "
+                + "; ".join(lines[:3])
+                for port, lines in sorted(oir_lines_by_port.items())
             )
 
         check_failures.extend(scenario_ops.verify_ports_lpmode(
