@@ -34,7 +34,9 @@ def setup_my_sid(gnmi_tls):  # noqa: F811
     duthost = gnmi_tls.duthost
     cli = _sonic_db_cli(duthost)
     duthost.command(cli + " --authenticate CONFIG_DB HSET SRV6_MY_LOCATORS\\|loc1 prefix fcbb:bbbb:1:: func_len 0")
-    duthost.command(cli + " --authenticate CONFIG_DB HSET SRV6_MY_SIDS\\|loc1\\|fcbb:bbbb:1::/48 action uN decap_dscp_mode pipe")
+    duthost.command(
+        cli + " --authenticate CONFIG_DB HSET SRV6_MY_SIDS\\|loc1\\|fcbb:bbbb:1::/48 action uN decap_dscp_mode pipe"
+    )
     yield
     duthost.command(cli + " --authenticate CONFIG_DB DEL SRV6_MY_LOCATORS\\|loc1")
     duthost.command(cli + " --authenticate CONFIG_DB DEL SRV6_MY_SIDS\\|loc1\\|fcbb:bbbb:1::/48")
@@ -115,7 +117,9 @@ def test_poll_mode_srv6_sid_counters_with_mock_data(gnmi_tls, rand_one_dut_hostn
         cli + ' --authenticate COUNTERS_DB HSET "COUNTERS:oid:0x11110000001eb3" '
         "SAI_COUNTER_STAT_PACKETS 10 SAI_COUNTER_STAT_BYTES 40960"
     )
-    duthost.shell(cli + ' --authenticate COUNTERS_DB HSET "COUNTERS_SRV6_NAME_MAP" ' '"fcbb:bbbb:1::/48" "oid:0x11110000001eb3"')
+    duthost.shell(
+        cli + ' --authenticate COUNTERS_DB HSET "COUNTERS_SRV6_NAME_MAP" ' '"fcbb:bbbb:1::/48" "oid:0x11110000001eb3"'
+    )
 
     try:
         result = []
