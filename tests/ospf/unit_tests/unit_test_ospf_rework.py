@@ -861,6 +861,298 @@ def test_ceos_interface_status_uses_link_status_json(link_status, expected):
     assert helpers._ceos_interface_connected(host, "Ethernet1") is expected
 
 
+class _StatefulBfdFaultHost:
+    hostname = "ARISTA01T1"
+    bgp_vrf = None
+
+    def __init__(self, fail_stage=None, cleanup_failures=()):
+        self.fail_stage = fail_stage
+        self.cleanup_failures = set(cleanup_failures)
+        self.acl_created = False
+        self.acl_attached = False
+        self.events = []
+
+    def run_command(self, command):
+        if "section ip access-list" in command:
+            text = "ip access-list SONIC_MGMT_BFD_10_0_0_1" if self.acl_created else ""
+        elif "running-config interfaces" in command:
+            text = (
+                "ip access-group SONIC_MGMT_BFD_10_0_0_1 out"
+                if self.acl_attached else ""
+            )
+        elif "include SONIC_MGMT_BFD_10_0_0_1" in command:
+            text = (
+                "SONIC_MGMT_BFD_10_0_0_1"
+                if self.acl_created or self.acl_attached else ""
+            )
+        else:
+            text = ""
+        return {"failed": False, "stdout": text}
+
+    def run_command_json(self, command):
+        if command.startswith("show interfaces"):
+            return {
+                "interfaceStatuses": {
+                    "Ethernet1": {"linkStatus": "connected"},
+                }
+            }
+        return {
+            "vrfs": {
+                "default": {
+                    "ipv4Neighbors": {
+                        "10.0.0.0": {
+                            "peer": [{
+                                "status": "down" if self.acl_attached else "up",
+                            }],
+                        }
+                    }
+                }
+            }
+        }
+
+    def eos_config(self, lines, parents=None, **kwargs):
+        parents = parents or []
+        if parents and parents[0].startswith("ip access-list"):
+            self.events.append("create")
+            self.acl_created = True
+            return {"failed": self.fail_stage == "create"}
+        if lines[0].startswith("ip access-group"):
+            self.events.append("attach")
+            self.acl_attached = True
+            return {"failed": self.fail_stage == "attach"}
+        if lines[0].startswith("no ip access-group"):
+            self.events.append("detach")
+            if "detach" in self.cleanup_failures:
+                return {"failed": True}
+            self.acl_attached = False
+            return {"failed": False}
+        if lines[0].startswith("no ip access-list"):
+            self.events.append("delete")
+            if "delete" in self.cleanup_failures:
+                return {"failed": True}
+            self.acl_created = False
+            return {"failed": False}
+        raise AssertionError("Unexpected EOS configuration: {} {}".format(parents, lines))
+
+
+@pytest.mark.parametrize("fail_stage", ["create", "attach"])
+def test_ceos_bfd_fault_rolls_back_ambiguous_partial_setup(fail_stage):
+    helpers = _load_helpers()
+    host = _StatefulBfdFaultHost(fail_stage=fail_stage)
+
+    with pytest.raises(AssertionError, match="silent BFD-loss ACL"):
+        helpers._configure_ceos_bfd_fault(
+            host,
+            "Ethernet1",
+            "10.0.0.0",
+            "10.0.0.1",
+        )
+
+    assert host.acl_created is False
+    assert host.acl_attached is False
+    assert host.events[-1] == "delete"
+    if fail_stage == "attach":
+        assert "detach" in host.events
+
+
+def test_ceos_bfd_fault_cleanup_reports_failures_and_residue_after_all_attempts():
+    helpers = _load_helpers()
+    host = _StatefulBfdFaultHost(cleanup_failures=("detach", "delete"))
+    host.acl_created = True
+    host.acl_attached = True
+    fault = {
+        "acl_name": "SONIC_MGMT_BFD_10_0_0_1",
+        "interface": "Ethernet1",
+        "acl_created": True,
+        "acl_attached": True,
+    }
+
+    with pytest.raises(AssertionError, match="verifying BFD fault ACL removal"):
+        helpers._cleanup_ceos_bfd_fault(host, fault)
+
+    assert host.events == ["detach", "delete"]
+    assert host.acl_attached is True
+    assert host.acl_created is True
+
+
+def test_verify_bfd_failure_observes_down_withdrawal_cleanup_and_recovery():
+    helpers = _load_helpers()
+    host = _StatefulBfdFaultHost()
+
+    class Dut:
+        @staticmethod
+        def shell(command, **kwargs):
+            if "show bfd peers json" in command:
+                state = "down" if host.acl_attached else "up"
+                return {
+                    "rc": 0,
+                    "stdout": '{{"peer": "10.0.0.1", "status": "{}"}}'.format(state),
+                }
+            if "show ip route ospf" in command:
+                route = "" if host.acl_attached else "O>* 10.1.0.1/32 via 10.0.0.1"
+                return {"rc": 0, "stdout": route}
+            raise AssertionError("Unexpected DUT command: {}".format(command))
+
+    helpers.verify_bfd_failure(
+        {
+            "peers": {
+                "10.0.0.1": {
+                    "host": host,
+                    "dut_ip": "10.0.0.0",
+                    "routed_interface": "Ethernet1",
+                    "loopback": "10.1.0.1/32",
+                }
+            }
+        },
+        Dut(),
+    )
+
+    assert host.events == ["create", "attach", "detach", "delete"]
+    assert host.acl_attached is False
+    assert host.acl_created is False
+
+
+def test_ospf_waits_query_the_selected_asic_namespace():
+    helpers = _load_helpers()
+    commands = []
+    attempts = {"neighbor": 0, "route": 0}
+
+    def wait_until(timeout, interval, delay, function, *args):
+        return any(function(*args) for _ in range(3))
+
+    helpers.wait_until = wait_until
+
+    class Asic:
+        @staticmethod
+        def get_vtysh_cmd_for_namespace(command):
+            return "ASIC0 {}".format(command)
+
+    class Dut:
+        @staticmethod
+        def shell(command):
+            commands.append(command)
+            if "neighbor" in command:
+                attempts["neighbor"] += 1
+                state = "Init" if attempts["neighbor"] == 1 else "Full/DR"
+                return {
+                    "stdout": (
+                        "1.1.1.1 1 {} 33.447s 10.0.0.1 "
+                        "Ethernet8:10.0.0.0 0 0 0"
+                    ).format(state)
+                }
+            attempts["route"] += 1
+            route = (
+                "" if attempts["route"] == 1
+                else "O>* 10.1.0.1/32 via 10.0.0.1"
+            )
+            return {"stdout": route}
+
+    helpers.wait_for_ospf_peers(Dut(), ["10.0.0.1"], asic=Asic())
+    helpers.wait_for_ospf_routes(Dut(), ["10.1.0.1/32"], asic=Asic())
+
+    assert commands == [
+        'ASIC0 vtysh -c "show ip ospf neighbor"',
+        'ASIC0 vtysh -c "show ip ospf neighbor"',
+        'ASIC0 vtysh -c "show ip route ospf"',
+        'ASIC0 vtysh -c "show ip route ospf"',
+    ]
+
+
+def test_legacy_bfd_waits_for_peers_and_routes_before_discovery_and_failure():
+    events = []
+
+    class Asic:
+        @staticmethod
+        def get_vtysh_cmd_for_namespace(command):
+            return command
+
+    asic = Asic()
+
+    class Dut:
+        asics = [asic]
+
+        @staticmethod
+        def shell(command, **kwargs):
+            return {"failed": False, "rc": 0, "stdout": ""}
+
+        @staticmethod
+        def command(command):
+            if "show ip route ospf" in command:
+                events.append("route-query")
+                route = (
+                    "O>* 10.1.0.1/32 via 10.0.0.1"
+                    if events.count("route-query") == 1 else "O>* 10.2.0.1/32"
+                )
+                return {"failed": False, "stdout": route}
+            return {"failed": False, "rc": 0, "stdout": ""}
+
+    helper_stub = SimpleNamespace(
+        assert_command_succeeded=lambda result, description: result,
+        wait_for_ospf_peers=lambda dut, peers, asic=None: events.append("wait-peers"),
+        wait_for_ospf_routes=lambda dut, routes, asic=None: events.append("wait-routes"),
+        is_eos_setup=lambda setup: False,
+    )
+
+    def discover_interfaces(selected_asic):
+        assert events == ["wait-peers"]
+        events.append("discover")
+        return {
+            "1.1.1.1": {
+                "interface": "Ethernet8",
+                "ip": "10.0.0.0",
+            }
+        }
+
+    def inject_failure(selected_asic, interface):
+        assert "wait-routes" in events
+        events.append("inject")
+        return "10.0.0.1"
+
+    vtysh = _extract_function(_TEST_BFD_PATH, "_vtysh", {"shlex": shlex})
+    bfd_test = _extract_function(
+        _TEST_BFD_PATH,
+        "test_ospf_with_bfd",
+        {
+            "ospf_helpers": helper_stub,
+            "_vtysh": vtysh,
+            "_dut_ospf_commands": _extract_function(
+                _TEST_BFD_PATH, "_dut_ospf_commands"
+            ),
+            "_dut_bfd_commands": _extract_function(
+                _TEST_BFD_PATH, "_dut_bfd_commands"
+            ),
+            "get_ospf_dut_interfaces": discover_interfaces,
+            "simulate_link_failure": inject_failure,
+        },
+    )
+
+    bfd_test(
+        {
+            "eos_neighbors": False,
+            "peers": {
+                "10.0.0.1": {
+                    "asic": asic,
+                    "loopback": "10.1.0.1/32",
+                    "dut_interface": None,
+                }
+            },
+        },
+        {"dut": Dut()},
+        "dut",
+        None,
+        None,
+    )
+
+    assert events == [
+        "wait-peers",
+        "discover",
+        "wait-routes",
+        "route-query",
+        "inject",
+        "route-query",
+    ]
+
+
 @pytest.mark.parametrize("output", [
     """\
 Neighbor ID Pri State Dead Time Address Interface RXmtL RqstL DBsmL
@@ -898,7 +1190,11 @@ def test_legacy_frr_neighbor_parsers_support_layouts_with_and_without_uptime(out
         "1.1.1.1": {
             "interface": "PortChannel1",
             "ip": "10.0.0.0",
-        }
+        },
+        "2.2.2.2": {
+            "interface": "Ethernet8",
+            "ip": "10.0.0.2",
+        },
     }
 
 

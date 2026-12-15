@@ -445,14 +445,22 @@ def neighbor_ospf_setup(duthost, nbrhosts, peers, tbinfo, enable_bfd=False):
         _handle_cleanup_errors(primary_error, errors)
 
 
-def route_prefixes(duthost):
-    output = duthost.shell("show ip route ospf")["stdout"]
+def route_prefixes(duthost, asic=None):
+    command = "show ip route ospf"
+    if asic is not None:
+        command = asic.get_vtysh_cmd_for_namespace(
+            'vtysh -c "show ip route ospf"'
+        )
+    output = duthost.shell(command)["stdout"]
     pattern = re.compile(r"^\s*O[^\n]*?([0-9]+(?:\.[0-9]+){3}/[0-9]+)", re.MULTILINE)
     return sorted(set(pattern.findall(output)))
 
 
-def _ospf_peers_full(duthost, peer_ips):
-    output = duthost.shell('vtysh -c "show ip ospf neighbor"')["stdout"]
+def _ospf_peers_full(duthost, peer_ips, asic=None):
+    command = 'vtysh -c "show ip ospf neighbor"'
+    if asic is not None:
+        command = asic.get_vtysh_cmd_for_namespace(command)
+    output = duthost.shell(command)["stdout"]
     lines = [line.split() for line in output.splitlines()]
     return all(
         any(str(peer_ip) in columns and any(item.startswith("Full") for item in columns)
@@ -461,21 +469,21 @@ def _ospf_peers_full(duthost, peer_ips):
     )
 
 
-def wait_for_ospf_peers(duthost, peer_ips):
+def wait_for_ospf_peers(duthost, peer_ips, asic=None):
     peer_ips = list(peer_ips)
     assert peer_ips, "No OSPF peers were supplied"
-    assert wait_until(180, 5, 0, _ospf_peers_full, duthost, peer_ips), \
+    assert wait_until(180, 5, 0, _ospf_peers_full, duthost, peer_ips, asic), \
         "OSPF peers did not all reach Full: {}".format(peer_ips)
 
 
-def _ospf_routes_present(duthost, prefixes):
-    return set(prefixes).issubset(set(route_prefixes(duthost)))
+def _ospf_routes_present(duthost, prefixes, asic=None):
+    return set(prefixes).issubset(set(route_prefixes(duthost, asic)))
 
 
-def wait_for_ospf_routes(duthost, prefixes):
+def wait_for_ospf_routes(duthost, prefixes, asic=None):
     prefixes = list(prefixes)
     assert prefixes, "No expected OSPF routes were supplied"
-    assert wait_until(90, 5, 0, _ospf_routes_present, duthost, prefixes), \
+    assert wait_until(90, 5, 0, _ospf_routes_present, duthost, prefixes, asic), \
         "OSPF routes do not contain expected prefixes: {}".format(prefixes)
 
 

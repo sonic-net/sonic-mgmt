@@ -97,8 +97,8 @@ def test_ospf_with_bfd(ospf_Bfd_setup, duthosts, rand_one_dut_hostname,
             duthost.shell(command, module_ignore_errors=True),
             "configuring DUT OSPF",
         )
+        ospf_helpers.wait_for_ospf_peers(duthost, asic_peers, asic=asic)
 
-    time.sleep(15)
     ospf_interfaces = {}
     for peer_ip, details in peers.items():
         asic = details['asic']
@@ -131,7 +131,19 @@ def test_ospf_with_bfd(ospf_Bfd_setup, duthosts, rand_one_dut_hostname,
         ospf_helpers.verify_bfd_failure(ospf_Bfd_setup, duthost)
         return
 
-    time.sleep(15)
+    for asic in duthost.asics:
+        expected_routes = [
+            details['loopback']
+            for details in peers.values()
+            if details['asic'] is asic
+        ]
+        if expected_routes:
+            ospf_helpers.wait_for_ospf_routes(
+                duthost,
+                expected_routes,
+                asic=asic,
+            )
+
     for asic, interface_name in ospf_interfaces:
         route_command = asic.get_vtysh_cmd_for_namespace('vtysh -c "show ip route ospf"')
         ospf_routes = duthost.command(route_command)['stdout'].split("\n")
@@ -188,8 +200,8 @@ def get_ospf_dut_interfaces(asic):
 
     for line in ospf_neighbor_output.split('\n'):
         fields = _ospf_neighbor_fields(line)
-        if fields and 'PortChannel' in fields['interface']:
-            interface_info = fields['interface'].split(':', 1)
+        interface_info = fields['interface'].split(':', 1) if fields else []
+        if interface_info and interface_info[0].startswith(('PortChannel', 'Ethernet')):
             dut_int_info[fields['neighbor_id']] = {
                 'interface': interface_info[0],
                 'ip': interface_info[1] if len(interface_info) == 2 else '',
