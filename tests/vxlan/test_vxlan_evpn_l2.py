@@ -81,8 +81,8 @@ programmed on the tunnels in ASIC_DB (the kernel netdev, not those tunnels, enca
 The leaves run the stock FRR release image (vxlan_evpn_l2_helpers.DEFAULT_LEAF_IMAGES, the first one the test server
 has, else the first it can pull; VXLAN_EVPN_LEAF_IMAGE replaces the list). The module skips when the test server has
 none of them and cannot pull one. FRR bgpd without https://github.com/FRRouting/frr/pull/23629 advertises a sticky MAC
-without the sticky flag once its MAC Mobility sequence number is above 0, so test_local_mac_replaced_by_remote[sticky]
-fails with a leaf that lacks that fix, and says so.
+without the sticky flag once its MAC Mobility sequence number is above 0. test_local_mac_replaced_by_remote[sticky]
+xfails, naming that fix, when the DUT is seen to receive the moved MAC from such a leaf, and runs in full otherwise.
 
 On hardware, test_remote_mac_replaced_by_local runs with MAC sync over FPM (CONFIG_DB FDB_SYNC|global mac_sync_mode
 "fpm"): the SAI reports the move of a remote MAC to a local port, which reaches zebra over FPM, not through the kernel.
@@ -707,6 +707,10 @@ class StickyNotCarried(AssertionError):
     """A MAC a leaf added static reached APPL_DB as an ordinary (dynamic) remote MAC."""
 
 
+class LeafLacksStickyFix(Exception):
+    """The leaf's FRR advertised a moved static MAC without the sticky flag (STICKY_SEQ_FIX missing on the leaf)."""
+
+
 def leaf_mac(r, leaf, mac, static=False):
     """leaf adds mac on its host port; wait for its APPL_DB row (type static for a sticky MAC) and its one ASIC_DB
     entry on the tunnel to the leaf."""
@@ -958,8 +962,9 @@ def test_local_mac_replaced_by_remote(evpn_rig, ptfadapter, loganalyzer, kind):
 
     sticky: l1's local sequence for the MAC is 1 after the move, and the MAC must still reach the DUT as static.
     Where l1 itself is seen to advertise it without the sticky flag (the DUT's bgpd holds MM:1 with no sticky flag
-    from l1, after the control MAC of sequence 0 arrived sticky), the failure names the leaf's missing STICKY_SEQ_FIX;
-    a DUT that receives the flag and installs the MAC dynamic fails as a DUT failure.
+    from l1, after the control MAC of sequence 0 arrived sticky), the case xfails, naming the leaf's missing
+    STICKY_SEQ_FIX, once the rig is clean again; a DUT that receives the flag and installs the MAC dynamic fails as a
+    DUT failure.
 
     Control: with the MAC learned on H0 and both leaves pointing it at the DUT, unicast from H1 to it leaves on H0
     only. l1 then takes the MAC. ASIC_DB must hold one entry for it on the tunnel to l1, with the FDB type and
@@ -978,6 +983,7 @@ def test_local_mac_replaced_by_remote(evpn_rig, ptfadapter, loganalyzer, kind):
             r".*ERR swss#fdbsyncd: :- updateLocalMac: Failed cmd: bridge fdb del {} dev .* master dynamic "
             r"extern_learn vlan {}(?: proto \w+)?, res=, ret=255.*".format(mac, VLAN_A))
     restore = Steps("removing the replaced MAC")
+    leaf_lacks_fix = None
 
     def _cleanup():
         restore("replaced MAC", lambda: forget(r, [mac, MAC_M_CTRL]))
@@ -999,9 +1005,10 @@ def test_local_mac_replaced_by_remote(evpn_rig, ptfadapter, loganalyzer, kind):
             dropped = sticky_dropped_by_leaf(r, r.l1, mac)
             if dropped is None:
                 raise
-            pytest.fail("the leaf's FRR ({}) advertises the moved static MAC {} without the sticky flag, MAC Mobility "
-                        "(sequence, sticky) received from {}: {}; the leaf needs {} ({})".format(
-                            r.image, mac, r.l1.vtep, dropped, STICKY_SEQ_FIX, e))
+            raise LeafLacksStickyFix(
+                "the leaf's FRR ({}) advertises the moved static MAC {} without the sticky flag, MAC Mobility "
+                "(sequence, sticky) received from {}: {}; the leaf needs {} ({})".format(
+                    r.image, mac, r.l1.vtep, dropped, STICKY_SEQ_FIX, e))
         wait_until(30, 1, 0, lambda: remote_like(fdb_views(r, mac), ctrl, r.l1.vtep))
         # a stale event for the replaced local entry arrives after the replace, batched with other notifications
         if remote_like(fdb_views(r, mac), ctrl, r.l1.vtep):
@@ -1020,9 +1027,14 @@ def test_local_mac_replaced_by_remote(evpn_rig, ptfadapter, loganalyzer, kind):
         assert views == ([], None, None) and flooded(o), (
             "after l1 withdrew {}: ASIC_DB FDB entries {}, `show mac` port {}, STATE_DB {} (expected none); unicast "
             "to it must flood to {}, l1 and l2: {}".format(mac, views[0], views[1], views[2], r.h0, o.text))
+    except LeafLacksStickyFix as e:
+        leaf_lacks_fix = str(e)
     finally:
         _cleanup()
     restore.finish()
+    if leaf_lacks_fix:
+        # an xfailed case is reported as skipped, so the loganalyzer fixture does not analyze it
+        pytest.xfail(leaf_lacks_fix)
 
 
 # --------------------------------------------------------------------------------------------------------------------
