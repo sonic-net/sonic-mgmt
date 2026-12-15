@@ -635,8 +635,9 @@ The bridge keeps one host power command in flight and queues at most 10 behind i
 1. Ensure the switch host CPU is running (send `ResetType=On` and wait up to 120s if not).
 2. Send `POST /redfish/v1/Systems/system/Actions/ComputerSystem.Reset` with `{"ResetType": "GracefulShutdown"}`.
 3. Validate the status is `204` with an empty body.
-4. Validate the CPU is held in reset within 120s (polled every 5s).
-5. Restore the CPU to running with `ResetType=On` and validate it comes up within 120s.
+4. Validate exactly one new `RACK_MANAGER_COMMAND|*` key appears within 30s and its `command` is `GRACEFUL_SHUT`, not the `POWER_OFF` of ForceOff (sonic-redfish design, section 7.4).
+5. Validate the CPU is held in reset within 120s (polled every 5s).
+6. Restore the CPU to running with `ResetType=On` and validate it comes up within 120s.
 
 ### Test Case \#21: Reset with valid ResetType "ForceOff"
 
@@ -667,7 +668,8 @@ The bridge keeps one host power command in flight and queues at most 10 behind i
 1. Ensure the switch host CPU is running, resolve the switch host over SSH (retrying up to 300s), and read its `/proc/sys/kernel/random/boot_id`.
 2. Send `POST /redfish/v1/Systems/system/Actions/ComputerSystem.Reset` with `{"ResetType": "PowerCycle"}`.
 3. Validate the status is `204` with an empty body.
-4. Validate the switch host becomes reachable again with a different `boot_id` within 600s (polled every 10s).
+4. Validate exactly one new `RACK_MANAGER_COMMAND|*` key appears within 30s and its `command` is `POWER_CYCLE` (sonic-redfish design, section 7.4).
+5. Validate the switch host becomes reachable again with a different `boot_id` within 600s (polled every 10s).
 
 ### Test Case \#23: Reset with a ResetType outside the Redfish enum is rejected
 
