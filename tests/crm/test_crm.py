@@ -611,7 +611,7 @@ def configure_nexthop_groups(amount, interface, duthost, asichost, test_name):
     %s
     for s in {{neigh_ip_list}}
     do
-        ip -4 {{ns_prefix}} route del ${s}/32 nexthop via ${s} nexthop via 2.0.0.1
+        ip -4 {{ns_prefix}} route del 3.${s#2.}/32 nexthop via ${s} nexthop via 2.0.0.1
     done
     ip -4 {{ns_prefix}} route del 2.0.0.0/8 dev {{iface}}
     ip {{ns_prefix}} neigh del 2.0.0.1 lladdr 11:22:33:44:55:66 dev {{iface}}
@@ -631,7 +631,7 @@ def configure_nexthop_groups(amount, interface, duthost, asichost, test_name):
     %s
     for s in {{neigh_ip_list}}
     do
-        ip -4 {{ns_prefix}} route add ${s}/32 nexthop via ${s} nexthop via 2.0.0.1
+        ip -4 {{ns_prefix}} route add 3.${s#2.}/32 nexthop via ${s} nexthop via 2.0.0.1
     done""" % (NS_PREFIX_TEMPLATE)
 
     init_template = """

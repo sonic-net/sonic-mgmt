@@ -134,6 +134,13 @@ GOLDEN_CONFIG_DB_PATH = constants.GOLDEN_CONFIG_DB_PATH
 GOLDEN_CONFIG_DB_PATH_ORI = constants.GOLDEN_CONFIG_DB_PATH_ORI
 RUNTIME_MANAGED_CONFIG_RESTORE_TIMEOUT = 120
 RUNTIME_MANAGED_CONFIG_RESTORE_INTERVAL = 10
+ASIC_ENUM_FIXTURES = frozenset({
+    "enum_asic_index",
+    "enum_frontend_asic_index",
+    "enum_backend_asic_index",
+    "enum_rand_one_asic_index",
+    "enum_rand_one_frontend_asic_index",
+})
 
 pytest_plugins = ('tests.common.plugins.nasa_debug',
                   'tests.common.plugins.ptfadapter',
@@ -668,7 +675,7 @@ def ipv6_only_mgmt_enabled(request):
 
 
 @pytest.fixture(scope="session", autouse=True)
-def enhance_inventory(request, tbinfo):
+def enhance_inventory(request):
     """
     This fixture is to enhance the capability of parsing the value of pytest cli argument '--inventory'.
     The pytest-ansible plugin always assumes that the value of cli argument '--inventory' is a single
@@ -688,6 +695,7 @@ def enhance_inventory(request, tbinfo):
 
     if request.config.getoption("trim_inv"):
         target_hostname = get_target_hostname(request)
+        _, tbinfo = get_tbinfo(request)
         trim_inventory(inv_files, tbinfo, target_hostname)
 
     try:
@@ -740,7 +748,7 @@ def get_parallel_mode(request):
     return request.config.getoption("--parallel_mode")
 
 
-def get_tbinfo(request):
+def get_tbinfo(request, load_generic=False):
     """
     Helper function to create and return testbed information
     """
@@ -750,19 +758,25 @@ def get_tbinfo(request):
         raise ValueError("testbed and testbed_file are required!")
 
     testbedinfo = cache.read(tbname, 'tbinfo')
-    if testbedinfo is cache.NOTEXIST:
+    cached_generic = testbedinfo is not cache.NOTEXIST and \
+        testbedinfo.testbed_topo.get(tbname, {}).get("topo", {}).get("type") == "generic"
+    if testbedinfo is cache.NOTEXIST or cached_generic:
         testbedinfo = TestbedInfo(tbfile)
-        cache.write(tbname, 'tbinfo', testbedinfo)
+        selected = testbedinfo.testbed_topo.get(tbname, {})
+        if selected.get("topo", {}).get("type") != "generic":
+            cache.write(tbname, 'tbinfo', testbedinfo)
 
+    if load_generic:
+        return tbname, testbedinfo.load_runtime_topology(tbname, request.getfixturevalue)
     return tbname, testbedinfo.testbed_topo.get(tbname, {})
 
 
 @pytest.fixture(scope="session")
-def tbinfo(request):
+def tbinfo(request, enhance_inventory):
     """
     Create and return testbed information
     """
-    _, testbedinfo = get_tbinfo(request)
+    _, testbedinfo = get_tbinfo(request, load_generic=True)
     return testbedinfo
 
 
@@ -2550,9 +2564,7 @@ def pytest_generate_tests(metafunc):
     if duts_selected is None:
         duts_selected = [tbinfo["duts"][0]]
 
-    possible_asic_enums = ["enum_asic_index", "enum_frontend_asic_index", "enum_backend_asic_index",
-                           "enum_rand_one_asic_index", "enum_rand_one_frontend_asic_index"]
-    enums_asic_fixtures = set(metafunc.fixturenames).intersection(possible_asic_enums)
+    enums_asic_fixtures = set(metafunc.fixturenames).intersection(ASIC_ENUM_FIXTURES)
     assert len(enums_asic_fixtures) < 2, \
         "The number of asic_enum fixtures should be 1 or zero, " \
         "the following fixtures conflict one with each other: {}".format(str(enums_asic_fixtures))
@@ -4430,8 +4442,10 @@ def setup_dualtor_mux_ports(duthost, duthosts, tbinfo, request, mux_server_url, 
         return
 
     is_test_func_parametrized = hasattr(request.node, "callspec")
-    is_enum = is_test_func_parametrized and \
-        any(param.startswith("enum_") for param in request.node.callspec.params.keys())
+    is_enum = is_test_func_parametrized and any(
+        param.startswith("enum_") and param not in ASIC_ENUM_FIXTURES
+        for param in request.node.callspec.params.keys()
+    )
     rand_one_unselected_dut_hostname = _get_peer_dut_hostname(rand_one_dut_hostname_var)
 
     if is_dualtor_aa:
@@ -4496,7 +4510,14 @@ def setup_dualtor_mux_ports(duthost, duthosts, tbinfo, request, mux_server_url, 
                 yield False
                 return
 
-        if is_enum and not (dualtor_setup_config & DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_ENUM_TOR):
+        active_standby_toggle_markers = (
+            DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_ENUM_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_UPPER_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_LOWER_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_RANDOM_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_RANDOM_UNSELECTED_TOR
+        )
+        if is_enum and not (dualtor_setup_config & active_standby_toggle_markers):
             logging.info(
                 "skip setup dualtor mux cables on test with enum fixture")
             yield False
