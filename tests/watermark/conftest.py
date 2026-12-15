@@ -36,6 +36,7 @@ WATERMARK_TYPE_TO_STR = {
     "watermark": "user-watermark"
 }
 
+sonic_db_cli = "sonic-db-cli -s"
 namespace = ""
 
 
@@ -59,6 +60,7 @@ def set_namespace(duthost, enum_frontend_asic_index):
 
 
 def get_namespace_option():
+    global namespace
     if namespace:
         return f"-n {namespace}"
     else:
@@ -75,6 +77,12 @@ def get_sonic_db_cli():
     return f"sonic-db-cli -s {get_namespace_option()}".rstrip()
 
 
+@pytest.fixture(scope="module", autouse=True)
+def set_sonic_db_cli(set_namespace):  # noqa F811
+    global sonic_db_cli
+    sonic_db_cli = get_sonic_db_cli()
+
+
 @pytest.fixture(scope="module")
 def minigraph_facts(duthost, tbinfo):
     return duthost.get_extended_minigraph_facts(tbinfo)
@@ -87,7 +95,7 @@ def config_facts(duthost, set_namespace):  # noqa F811
 
 
 def count_keys(duthost, db, pattern):
-    result = duthost.shell(f"{get_sonic_db_cli()} {db} KEYS '{pattern}'")["stdout"].strip()
+    result = duthost.shell(f"{sonic_db_cli} {db} KEYS '{pattern}'")["stdout"].strip()
     if not result:
         return 0
     return len(result.splitlines())
@@ -113,11 +121,8 @@ def create_blocking_scheduler(duthost, config_facts):
         return
     old_scheduler_count = count_keys(duthost, "ASIC_DB", SCHEDULER_PATTERN)
     logger.info(f"Creating the blocking scheduler '{BLOCKING_SCHEDULER}' on the DUT.")
-    cmd = (
-        f"{get_sonic_db_cli()} --authenticate CONFIG_DB HSET "
-        f"'SCHEDULER|{BLOCKING_SCHEDULER}' 'type' 'DWRR' 'weight' '15'"
-        + " 'pir' '1' 'cir' '1'"
-    )
+    cmd = (f"{sonic_db_cli} --authenticate CONFIG_DB HSET 'SCHEDULER|{BLOCKING_SCHEDULER}' "
+           "'type' 'DWRR' 'weight' '15' 'pir' '1' 'cir' '1'")
     if duthost.facts["asic_type"] == "broadcom":
         cmd += " 'meter_type' 'packets'"
     duthost.shell(cmd)
