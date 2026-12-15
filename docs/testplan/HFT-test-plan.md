@@ -10,6 +10,7 @@
 - [Test Cases](#test-cases)
   - [Basic Functionality Tests](#basic-functionality-tests)
     - [Test HFT Full Queue Counters](#test-case-test-hft-full-queue-counters)
+    - [Test HFT Full Counters](#test-case-test-hft-full-counters)
     - [Test HFT Full Ingress Priority Group Counters](#test-case-test-hft-full-ingress-priority-group-counters)
     - [Test HFT Full Buffer Pool Counters](#test-case-test-hft-full-buffer-pool-counters)
     - [Test HFT Full Port Counters](#test-case-test-hft-full-port-counters)
@@ -175,6 +176,30 @@ boundary.
 **Expected Results**
 - Every configured queue/counter combination is present with nonnegative values.
 - Every series reports an average interval and CPS within 10% of the configured 10ms cadence; counter values are not required to increase.
+
+---
+
+#### Test Case: Test HFT Full Counters
+
+| Item | Description |
+|---|---|
+| **Test Name** | `test_hft_full_counters` |
+| **Objective** | Verify that one HFT profile streams the counters of several object types at the same time. |
+| **Fixtures** | `skip_unsupported_hft_test`, `hft_influxdb` |
+| **Topology** | `any` |
+
+**Test Steps**
+1. Select up to four objects with supported counters per type (port, queue, ingress priority group, buffer pool).
+   Skip if fewer than two types remain.
+2. Create a disabled `full_hft_profile` with the PORT group and a 10 ms poll interval.
+3. Add the remaining groups to the profile in one config patch. Wait for each group to have a `STATE_DB` session,
+   then enable the stream.
+4. Verify that each expected object/counter series has at least 20 samples in InfluxDB within 90 seconds.
+5. Clean up the HFT configuration.
+
+**Expected Results**
+- Every configured object/counter combination of every object type is present with exact SAI tags.
+- Counter values ≥ 0 are reported.
 
 ---
 
@@ -408,5 +433,4 @@ Pipeline:   metrics → [otlp] → [batch] → [influxdb]
 
 | Item | Notes |
 |---|---|
-| Mixed-object sessions | Add coverage when a target platform supports multiple object types in a single HFT session. |
 | Arista 7060X6 support | Platform is listed in conditional marks but has empty counter definitions — HFT tests not yet functional. |
