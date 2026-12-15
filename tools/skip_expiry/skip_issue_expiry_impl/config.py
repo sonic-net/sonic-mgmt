@@ -19,6 +19,7 @@ class SkipExpiryConfig:
     release_excludes: List[str] = field(default_factory=list)
     warning_days: int = 30
     maintainer_map: Dict[str, str] = field(default_factory=dict)
+    report_branches: List[str] = field(default_factory=lambda: ["master"])
 
 
 def load_skip_expiry_config(config_path: Path) -> SkipExpiryConfig:
@@ -76,6 +77,14 @@ def load_skip_expiry_config(config_path: Path) -> SkipExpiryConfig:
     normalized_release_excludes = [str(item).strip() for item in release_excludes if str(item).strip()]
 
     report_config = content.get("report") or {}
+    report_branches = report_config.get("branches", ["master"])
+    if (
+        not isinstance(report_branches, list)
+        or not report_branches
+        or any(not isinstance(branch, str) or not branch.strip() for branch in report_branches)
+    ):
+        raise ValueError("report.branches must be a non-empty list of branch names")
+    report_branches = list(dict.fromkeys(branch.strip() for branch in report_branches))
     warning_days_raw = report_config.get("warning_days", [30])
     warning_days_values: List[int] = []
     if isinstance(warning_days_raw, list):
@@ -118,4 +127,5 @@ def load_skip_expiry_config(config_path: Path) -> SkipExpiryConfig:
         release_excludes=normalized_release_excludes,
         warning_days=warning_days,
         maintainer_map=maintainer_map,
+        report_branches=report_branches,
     )
