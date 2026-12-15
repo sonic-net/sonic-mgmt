@@ -77,16 +77,20 @@ TEST_DATA = [
 @pytest.fixture(scope="module", autouse=True)
 def remove_data_everflow_acl_table(rand_selected_dut, duthosts):
     """
-    Remove DATAACL and EVERFLOWV6 to free TCAM resources.
+    Remove DATAACL, EVERFLOW and EVERFLOWV6 to free TCAM resources.
+    EVERFLOW is removed and restored together with EVERFLOWV6: on platforms where orchagent combines the
+    v4 and v6 mirror tables into one SAI table (e.g. Broadcom XGS, VS), removing EVERFLOWV6 also deletes
+    the SAI table backing EVERFLOW, and restoring only EVERFLOWV6 leaves EVERFLOW unprogrammed.
     The change is written to configdb as we don't want DATAACL recovered after reboot
     """
-    table_names = {'DATAACL': 'False', 'EVERFLOWV6': 'False'}
+    table_names = {'DATAACL': False, 'EVERFLOW': False, 'EVERFLOWV6': False}
 
     for duthost in duthosts:
         lines = duthost.shell(cmd="show acl table")['stdout_lines']
         for table_name in table_names.keys():
             for line in lines:
-                if table_name in line:
+                fields = line.split()
+                if fields and fields[0] == table_name:
                     table_names[table_name] = True
                     logger.info("Removing ACL table {}".format(table_name))
                     rand_selected_dut.shell(cmd="config acl remove table {}".format(table_name))
