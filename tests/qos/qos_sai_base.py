@@ -1787,6 +1787,7 @@ class QosSaiBase(QosBase):
         tor_hosts = (lower_tor_host, upper_tor_host)
         mux_ports = set(active_standby_ports) | set(active_active_ports)
         removed_session_ports = {tor_host.hostname: set() for tor_host in tor_hosts}
+        baseline_mux_health = {}
         has_nic_simulator = nic_simulator_info[0] is not None
         if active_active_ports and not has_nic_simulator:
             logger.info('No NIC simulator on %s; verify active-active mux state on both ToRs',
@@ -1872,8 +1873,9 @@ class QosSaiBase(QosBase):
             for tor_host in tor_hosts:
                 status = json.loads(tor_host.shell('show muxcable status --json')['stdout'])['MUX_CABLE']
                 if not mux_ports.issubset(status) or any(
-                        status[port]['HEALTH'] != 'healthy'
-                        or status[port]['HWSTATUS'] != 'consistent'
+                        status[port]['HWSTATUS'] != 'consistent'
+                        or (baseline_mux_health.get(tor_host.hostname, {}).get(port) == 'healthy'
+                            and status[port]['HEALTH'] != 'healthy')
                         for port in mux_ports):
                     return False
                 recovered_session_ports = {
@@ -1911,6 +1913,16 @@ class QosSaiBase(QosBase):
                 pytest_assert(
                     wait_until(60, 5, 0, active_active_ports_forward_only_on_lower),
                     'Active-active mux ports did not reach lower active / upper standby')
+
+            # Record health before stopping mux probes so teardown can detect
+            # ports that became unhealthy during the test.
+            for tor_host in tor_hosts:
+                status = json.loads(tor_host.shell('show muxcable status --json')['stdout'])['MUX_CABLE']
+                baseline_mux_health[tor_host.hostname] = {
+                    port: status[port]['HEALTH'] for port in mux_ports}
+                if any(health != 'healthy' for health in baseline_mux_health[tor_host.hostname].values()):
+                    logger.warning('Mux health was not healthy on %s before QoS tests',
+                                   tor_host.hostname)
 
             for tor_host in tor_hosts:
                 tor_host.shell('sudo config muxcable mode manual all')
