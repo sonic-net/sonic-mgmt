@@ -103,8 +103,20 @@ def test_ospf_dynamic_routing(ospf_setup, duthosts, rand_one_dut_hostname):
     host = first_neighbor['host']
     prefix = '192.168.10.1/32'
     nexthop = 'Null0'
-    route_owned = True
+    route_owned = False
     try:
+        route_state = host.get_static_route_state(prefix, nexthop)
+        ospf_helpers.assert_command_succeeded(
+            route_state,
+            "preflighting dynamic-test route on {}".format(host.hostname),
+        )
+        assert not route_state.get('exists'), (
+            "Refusing to overwrite pre-existing static route {} on {}"
+        ).format(prefix, host.hostname)
+
+        # Claim cleanup ownership before the add because a remote command can
+        # apply the route and still return an ambiguous failure.
+        route_owned = True
         result = host.add_static_route(prefix, nexthop)
         ospf_helpers.assert_command_succeeded(
             result,

@@ -200,7 +200,16 @@ def collect_ospf_peers(duthost, nbrhosts, tbinfo):
 
 def _validate_neighbor_hosts(nbrhosts):
     backend = neighbor_backend(nbrhosts)
-    required = ("add_static_route", "remove_static_route", "configure_ospf", "remove_ospf")
+    required = (
+        "add_static_route",
+        "get_static_route_state",
+        "remove_static_route",
+        "get_ospf_state",
+        "configure_ospf",
+        "remove_ospf",
+    )
+    if backend != "eos":
+        required += ("stop_ospf_daemons",)
     for info in nbrhosts.values():
         missing = [name for name in required if not callable(getattr(info["host"], name, None))]
         assert not missing, "{} lacks OSPF host APIs: {}".format(
@@ -268,6 +277,10 @@ def _restore_bfd_host_firewall(duthost, inserted):
 
 def _cleanup_neighbors(configured):
     errors = []
+
+    # Remove all configuration before stopping any shared-container daemon.
+    # Each phase keeps going after failures so one cleanup error cannot strand
+    # an independent piece of fixture-owned state.
     for details in reversed(configured):
         host = details["host"]
         try:
@@ -278,6 +291,9 @@ def _cleanup_neighbors(configured):
             assert_command_succeeded(result, "removing OSPF from {}".format(host.hostname))
         except Exception as error:
             errors.append(("removing OSPF from {}".format(host.hostname), error))
+
+    for details in reversed(configured):
+        host = details["host"]
         if details.get("bfd_agent_changed"):
             try:
                 _eos_config_or_raise(
@@ -287,6 +303,20 @@ def _cleanup_neighbors(configured):
                 )
             except Exception as error:
                 errors.append(("restoring BFD agent on {}".format(host.hostname), error))
+
+    for details in reversed(configured):
+        host = details["host"]
+        daemons = details.get("started_daemons", [])
+        if not daemons:
+            continue
+        try:
+            result = host.stop_ospf_daemons(daemons)
+            assert_command_succeeded(
+                result,
+                "stopping fixture-started FRR daemons on {}".format(host.hostname),
+            )
+        except Exception as error:
+            errors.append(("restoring FRR daemon state on {}".format(host.hostname), error))
     if errors:
         raise AssertionError("; ".join("{}: {}".format(*error) for error in errors))
 
@@ -299,9 +329,14 @@ def neighbor_ospf_setup(duthost, nbrhosts, peers, tbinfo, enable_bfd=False):
     if eos_neighbors:
         assert is_qualified_eos_backend(duthost, nbrhosts, tbinfo), \
             "cEOS OSPF is qualified only on exact t0 with a VPP DUT"
+    planned = []
     configured = []
     inserted_firewall = []
     try:
+        # Build every neighbor's plan and preflight all state before the first
+        # mutation. Cleanup removes whole OSPF processes, so accepting any
+        # pre-existing OSPF configuration would destroy state the fixture does
+        # not own.
         for name in sorted(peers):
             nbr_info = nbrhosts[name]
             host = nbr_info["host"]
@@ -336,12 +371,41 @@ def neighbor_ospf_setup(duthost, nbrhosts, peers, tbinfo, enable_bfd=False):
                 "bfd": enable_bfd,
                 "bfd_agent_changed": False,
                 "dut_interface": None,
+                "started_daemons": [],
             }
             # Platform-side interface lookup belongs only to the exact t0/VPP
             # cEOS qualification. Legacy SONiC/cSONiC keeps discovering the
             # DUT interface from the established OSPF neighbor rows.
             if eos_neighbors:
                 details["dut_interface"] = _linux_interface_for_peer(duthost, peers[name])
+
+            planned.append(details)
+
+        fixture_daemons = ["ospfd"] + (["bfdd"] if enable_bfd else [])
+        for details in planned:
+            host = details["host"]
+            state = host.get_ospf_state(bfd=enable_bfd)
+            assert_command_succeeded(
+                state,
+                "preflighting OSPF state on {}".format(host.hostname),
+            )
+            assert "configured" in state, \
+                "OSPF state from {} lacks configured status: {}".format(host.hostname, state)
+            assert not state["configured"], (
+                "Refusing to overwrite pre-existing OSPF state on {}: {}"
+            ).format(host.hostname, state.get("configuration", state))
+
+            daemon_states = state.get("daemons", {})
+            if not eos_neighbors:
+                assert all(daemon in daemon_states for daemon in fixture_daemons), (
+                    "OSPF state from {} lacks FRR daemon status: {}"
+                ).format(host.hostname, state)
+                details["started_daemons"] = [
+                    daemon for daemon in fixture_daemons if not daemon_states[daemon]
+                ]
+
+        for details in planned:
+            host = details["host"]
 
             # Register ownership before writes because a remote module can apply
             # configuration and still return an ambiguous failure.
@@ -355,8 +419,8 @@ def neighbor_ospf_setup(duthost, nbrhosts, peers, tbinfo, enable_bfd=False):
                 )
 
             result = host.configure_ospf(
-                interfaces,
-                router_id=loopback.split("/", 1)[0],
+                details["interfaces"],
+                router_id=details["loopback"].split("/", 1)[0],
                 bfd=enable_bfd,
             )
             assert_command_succeeded(result, "configuring OSPF on {}".format(host.hostname))

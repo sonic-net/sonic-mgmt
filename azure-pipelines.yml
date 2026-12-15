@@ -118,6 +118,48 @@ stages:
       name: DetectChanges
       displayName: "Check changed files under the GoBGP shim and speaker manager"
 
+  - job: detect_ospf_rework_changes
+    displayName: "Detect OSPF rework changes"
+    timeoutInMinutes: 10
+    continueOnError: false
+    pool: sonic-ubuntu-1c
+    steps:
+    - checkout: self
+      clean: true
+
+    - script: |
+        set -euo pipefail
+
+        TARGET_BRANCH="${SYSTEM_PULLREQUEST_TARGETBRANCH:-refs/heads/master}"
+        TARGET_BRANCH="${TARGET_BRANCH#refs/heads/}"
+        OSPF_PATHS=(
+          "tests/ospf"
+          "tests/common/devices/eos.py"
+          "tests/common/devices/sonic.py"
+          "tests/common/devices/csonic.py"
+          "azure-pipelines.yml"
+        )
+
+        # If change detection itself cannot be trusted, run rather than drop
+        # the required regression coverage.
+        CHANGED="true"
+        if git fetch origin "${TARGET_BRANCH}" --depth=1 &&
+           BASE_COMMIT=$(git merge-base "origin/${TARGET_BRANCH}" HEAD 2>/dev/null) &&
+           CHANGED_FILES=$(git diff --name-only "${BASE_COMMIT}" HEAD -- "${OSPF_PATHS[@]}" | tr '\n' ' '); then
+          if [[ -n "${CHANGED_FILES}" ]]; then
+            echo "Detected OSPF rework changes: ${CHANGED_FILES}"
+          else
+            CHANGED="false"
+            echo "No OSPF rework changes detected"
+          fi
+        else
+          echo "Cannot diff against origin/${TARGET_BRANCH}; running the OSPF rework unit tests"
+        fi
+
+        echo "##vso[task.setvariable variable=OSPF_REWORK_CHANGED;isOutput=true]${CHANGED}"
+      name: DetectChanges
+      displayName: "Check changed OSPF files"
+
   # The PR test jobs run the scripts that impact_rules.py selects. The unit tests also check that the rules
   # match pr_test_template.yml, so they run on every PR.
   - job: impacted_area_unit_tests
@@ -241,6 +283,38 @@ stages:
         set -euo pipefail
         python -m pytest ansible/roles/vm_set/files/gobgp/tests -q -rs
       displayName: "Run GoBGP shim and speaker manager unit tests"
+
+
+- stage: OSPF_Rework_Unit_Tests
+  displayName: "OSPF Rework Unit Tests"
+  dependsOn: Pre_test
+  condition: >-
+    and(
+      succeeded(),
+      not(canceled()),
+      eq(dependencies.Pre_test.outputs['detect_ospf_rework_changes.DetectChanges.OSPF_REWORK_CHANGED'], 'true')
+    )
+  jobs:
+  - job: run_ospf_rework_unit_tests
+    displayName: "Run OSPF rework unit tests"
+    timeoutInMinutes: 15
+    continueOnError: false
+    pool: sonic-ubuntu-1c
+    steps:
+    - checkout: self
+      clean: true
+
+    - script: |
+        set -euo pipefail
+        sudo uv pip install --system pytest
+      displayName: "Install OSPF unit test dependencies"
+
+    - script: |
+        set -euo pipefail
+        python3 -m pytest -q -p no:cacheprovider --noconftest \
+          --confcutdir=tests/ospf/unit_tests \
+          tests/ospf/unit_tests/unit_test_ospf_rework.py
+      displayName: "Run OSPF rework unit tests"
 
 
 - stage: Test

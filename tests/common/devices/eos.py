@@ -31,6 +31,20 @@ def _ospf_interface_options(interface):
     return interface, False
 
 
+def _ospf_result_text(result):
+    stdout = result.get('stdout', [])
+    if isinstance(stdout, str):
+        return stdout
+    return '\n'.join(str(item) for item in stdout)
+
+
+def _ospf_configuration_lines(output):
+    return [
+        line.strip() for line in output.splitlines()
+        if re.match(r'^\s*(?:router ospf(?:\s|$)|ip ospf(?:\s|$))', line)
+    ]
+
+
 FEC_MAP = {
     'fc': 'fire-code',
     'rs': 'reed-solomon'
@@ -733,6 +747,31 @@ class EosHost(AnsibleHostBase):
             lines=['ip route{} {} {}'.format(vrf_clause, prefix, nexthop)],
             module_ignore_errors=True,
         )
+
+    def get_static_route_state(self, prefix, nexthop, vrf=None):
+        """Return whether the exact route that the OSPF fixture would own exists."""
+        effective_vrf = vrf or self.bgp_vrf
+        vrf_clause = ' vrf {}'.format(effective_vrf) if effective_vrf else ''
+        route = 'ip route{} {} {}'.format(vrf_clause, prefix, nexthop)
+        result = self.run_command('show running-config')
+        output = _ospf_result_text(result)
+        return {
+            'failed': result.get('failed', False),
+            'exists': any(line.strip() == route for line in output.splitlines()),
+            'route': route,
+        }
+
+    def get_ospf_state(self, bfd=False):
+        """Snapshot pre-existing OSPF configuration before fixture mutation."""
+        result = self.run_command('show running-config')
+        configuration = _ospf_configuration_lines(_ospf_result_text(result))
+        return {
+            'failed': result.get('failed', False),
+            'configured': bool(configuration),
+            'configuration': configuration,
+            # EOS owns its routing daemons outside this fixture.
+            'daemons': {},
+        }
 
     def remove_static_route(self, prefix, nexthop, vrf=None):
         """Remove the static route added by :meth:`add_static_route`."""

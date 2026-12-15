@@ -20,6 +20,7 @@ _HELPERS_PATH = _REPO_ROOT / "tests/ospf/ospf_helpers.py"
 _CONFTEST_PATH = _REPO_ROOT / "tests/ospf/conftest.py"
 _TEST_OSPF_PATH = _REPO_ROOT / "tests/ospf/test_ospf.py"
 _TEST_BFD_PATH = _REPO_ROOT / "tests/ospf/test_ospf_bfd.py"
+_PIPELINE_PATH = _REPO_ROOT / "azure-pipelines.yml"
 
 INTERFACES = [
     {
@@ -146,13 +147,17 @@ def test_command_success_accepts_non_dict_ansible_mapping():
 def test_host_api_parity():
     required = {
         "add_static_route",
+        "get_static_route_state",
         "remove_static_route",
+        "get_ospf_state",
         "configure_ospf",
         "remove_ospf",
     }
     assert required.issubset(_class_methods(_EOS_PATH, "EosHost"))
     assert required.issubset(_class_methods(_SONIC_PATH, "SonicHost"))
     assert required.issubset(_class_methods(_CSONIC_PATH, "CsonicHost"))
+    assert "stop_ospf_daemons" in _class_methods(_SONIC_PATH, "SonicHost")
+    assert "stop_ospf_daemons" in _class_methods(_CSONIC_PATH, "CsonicHost")
 
 
 def test_eos_ospf_command_generation_uses_process_bfd():
@@ -203,6 +208,28 @@ def test_eos_vrf_ospf_preserves_bgp_redistribution_contract():
     assert "redistribute static" in calls[0]["lines"]
 
 
+def test_eos_state_api_rejects_process_and_interface_ospf_configuration():
+    host_class = _extract_class(
+        _EOS_PATH,
+        "EosHost",
+        ["get_ospf_state"],
+        ["_ospf_result_text", "_ospf_configuration_lines"],
+    )
+    host = host_class()
+    host.run_command = lambda command: {
+        "failed": False,
+        "stdout": [
+            "router ospf 1\n router-id 10.1.0.1\ninterface Ethernet1\n ip ospf area 0.0.0.0"
+        ],
+    }
+
+    state = host.get_ospf_state()
+
+    assert state["configured"] is True
+    assert state["configuration"] == ["router ospf 1", "ip ospf area 0.0.0.0"]
+    assert state["daemons"] == {}
+
+
 def test_sonic_ospf_command_generation_preserves_redistribution():
     host_class = _extract_class(
         _SONIC_PATH,
@@ -238,12 +265,19 @@ def test_static_route_command_generation_matches_host_apis():
     eos_class = _extract_class(
         _EOS_PATH,
         "EosHost",
-        ["add_static_route", "remove_static_route"],
+        ["add_static_route", "get_static_route_state", "remove_static_route"],
+        ["_ospf_result_text"],
     )
     eos = eos_class()
     eos.bgp_vrf = None
     eos_calls = []
     eos.eos_config = lambda **kwargs: eos_calls.append(kwargs) or {"failed": False}
+    eos.run_command = lambda command: {
+        "failed": False,
+        "stdout": ["ip route 192.0.2.1/32 Null0"],
+    }
+    assert eos.get_static_route_state("192.0.2.1/32", "Null0")["exists"] is True
+    assert eos.get_static_route_state("192.0.2.2/32", "Null0")["exists"] is False
     eos.add_static_route("192.0.2.1/32", "Null0")
     eos.remove_static_route("192.0.2.1/32", "Null0")
     assert eos_calls[0]["lines"] == ["ip route 192.0.2.1/32 Null0"]
@@ -252,7 +286,12 @@ def test_static_route_command_generation_matches_host_apis():
     sonic_class = _extract_class(
         _SONIC_PATH,
         "SonicHost",
-        ["_run_ospf_vtysh", "add_static_route", "remove_static_route"],
+        [
+            "_run_ospf_vtysh",
+            "add_static_route",
+            "get_static_route_state",
+            "remove_static_route",
+        ],
         ["_ospf_vtysh_failed"],
     )
     sonic = sonic_class()
@@ -260,11 +299,14 @@ def test_static_route_command_generation_matches_host_apis():
     sonic.shell = lambda command, **kwargs: sonic_commands.append(command) or {
         "rc": 0,
         "failed": False,
+        "stdout": "ip route 192.0.2.1/32 Null0\n",
     }
+    assert sonic.get_static_route_state("192.0.2.1/32", "Null0")["exists"] is True
+    assert sonic.get_static_route_state("192.0.2.2/32", "Null0")["exists"] is False
     sonic.add_static_route("192.0.2.1/32", "Null0")
     sonic.remove_static_route("192.0.2.1/32", "Null0")
-    assert "ip route 192.0.2.1/32 Null0" in sonic_commands[0]
-    assert "no ip route 192.0.2.1/32 Null0" in sonic_commands[1]
+    assert "ip route 192.0.2.1/32 Null0" in sonic_commands[-2]
+    assert "no ip route 192.0.2.1/32 Null0" in sonic_commands[-1]
 
 
 def test_route_comparisons_are_nonempty_and_real():
@@ -364,21 +406,41 @@ def test_selection_still_rejects_mixed_supported_neighbor_backends():
 class FakeNeighbor(SonicHostStub):
     hostname = "neighbor"
 
-    def __init__(self, configure_result=None):
+    def __init__(self, configure_result=None, ospf_state=None):
         self.configure_result = configure_result or {"rc": 0, "failed": False}
+        self.ospf_state = ospf_state or {
+            "rc": 0,
+            "failed": False,
+            "configured": False,
+            "configuration": [],
+            "daemons": {"ospfd": False, "bfdd": False},
+        }
         self.removed = []
+        self.configured = []
+        self.stopped_daemons = []
 
     def add_static_route(self, prefix, nexthop, vrf=None):
         return {"rc": 0, "failed": False}
 
+    def get_static_route_state(self, prefix, nexthop, vrf=None):
+        return {"rc": 0, "failed": False, "exists": False}
+
     def remove_static_route(self, prefix, nexthop, vrf=None):
         return {"rc": 0, "failed": False}
 
+    def get_ospf_state(self, bfd=False):
+        return self.ospf_state
+
     def configure_ospf(self, interfaces, router_id, area="0.0.0.0", bfd=False):
+        self.configured.append((interfaces, bfd))
         return self.configure_result
 
     def remove_ospf(self, interfaces=None, area="0.0.0.0", bfd=False):
         self.removed.append((interfaces, bfd))
+        return {"rc": 0, "failed": False}
+
+    def stop_ospf_daemons(self, daemons):
+        self.stopped_daemons.append(list(daemons))
         return {"rc": 0, "failed": False}
 
 
@@ -388,6 +450,10 @@ class FakeCsonicNeighbor(FakeNeighbor, CsonicHostStub):
 
 class FakeEosNeighbor(FakeNeighbor, EosHostStub):
     bgp_vrf = None
+
+    def __init__(self, configure_result=None, ospf_state=None):
+        super().__init__(configure_result=configure_result, ospf_state=ospf_state)
+        self.ospf_state["daemons"] = {}
 
     def run_command(self, command):
         return {"rc": 0, "failed": False, "stdout": ""}
@@ -474,6 +540,98 @@ def test_neighbor_setup_cleans_owned_ospf_state(configure_result, raises):
             pass
     assert len(neighbor.removed) == 1
     assert neighbor.removed[0][1] is True
+    assert neighbor.stopped_daemons == [["ospfd", "bfdd"]]
+
+
+def test_all_neighbors_are_preflighted_before_any_mutation():
+    helpers = _load_helpers()
+    clean = FakeNeighbor()
+    dirty = FakeNeighbor(ospf_state={
+        "rc": 0,
+        "failed": False,
+        "configured": True,
+        "configuration": ["router ospf"],
+        "daemons": {"ospfd": True},
+    })
+    dut = SimpleNamespace(facts={"asic_type": "broadcom"})
+
+    with pytest.raises(AssertionError, match="pre-existing OSPF state"):
+        with helpers.neighbor_ospf_setup(
+            dut,
+            {
+                "a-clean": _neighbor_info(clean),
+                "b-dirty": _neighbor_info(dirty),
+            },
+            {"a-clean": "10.0.0.1", "b-dirty": "10.0.0.1"},
+            {"topo": {"name": "t1"}},
+        ):
+            pytest.fail("dirty preflight must not yield")
+
+    assert clean.configured == []
+    assert dirty.configured == []
+    assert clean.removed == []
+    assert dirty.removed == []
+
+
+def test_cleanup_stops_only_daemon_absent_before_setup():
+    helpers = _load_helpers()
+    neighbor = FakeNeighbor(ospf_state={
+        "rc": 0,
+        "failed": False,
+        "configured": False,
+        "configuration": [],
+        "daemons": {"ospfd": True, "bfdd": False},
+    })
+    dut = SimpleNamespace(facts={"asic_type": "broadcom"})
+
+    with helpers.neighbor_ospf_setup(
+        dut,
+        {"neighbor": _neighbor_info(neighbor)},
+        {"neighbor": "10.0.0.1"},
+        {"topo": {"name": "t1"}},
+        enable_bfd=True,
+    ):
+        pass
+
+    assert neighbor.stopped_daemons == [["bfdd"]]
+
+
+def test_neighbor_cleanup_attempts_configuration_agent_and_daemon_restores():
+    helpers = _load_helpers()
+    calls = []
+
+    class Host:
+        hostname = "neighbor"
+
+        @staticmethod
+        def remove_ospf(interfaces, bfd=False):
+            calls.append("remove_ospf")
+            raise RuntimeError("remove failed")
+
+        @staticmethod
+        def eos_config(**kwargs):
+            calls.append("restore_agent")
+            return {"failed": False}
+
+        @staticmethod
+        def stop_ospf_daemons(daemons):
+            calls.append(("stop_daemons", list(daemons)))
+            return {"rc": 0, "failed": False}
+
+    with pytest.raises(AssertionError, match="remove failed"):
+        helpers._cleanup_neighbors([{
+            "host": Host(),
+            "interfaces": INTERFACES,
+            "bfd": True,
+            "bfd_agent_changed": True,
+            "started_daemons": ["ospfd", "bfdd"],
+        }])
+
+    assert calls == [
+        "remove_ospf",
+        "restore_agent",
+        ("stop_daemons", ["ospfd", "bfdd"]),
+    ]
 
 
 def test_eos_dut_interface_is_scoped_to_exact_qualified_backend():
@@ -546,6 +704,68 @@ def test_csonic_vrf_ospf_uses_named_vrf_process_for_configure_and_remove():
     assert "ospf router-id 10.1.0.1" in commands[1]
     assert "router ospf 1 vrf" not in commands[1]
     assert "no router ospf vrf VrfBlue" in commands[2]
+
+
+@pytest.mark.parametrize("path,class_name,executor", [
+    (_SONIC_PATH, "SonicHost", "shell"),
+    (_CSONIC_PATH, "CsonicHost", "_docker_exec"),
+])
+def test_legacy_backend_state_reports_configuration_and_daemons(
+    path, class_name, executor
+):
+    host_class = _extract_class(
+        path,
+        class_name,
+        ["_run_ospf_vtysh", "_ospf_daemon_state", "get_ospf_state"],
+        [
+            "_ospf_vtysh_failed",
+            "_ospf_configuration_lines",
+            "_ospf_daemon_states",
+        ],
+    )
+    host = host_class()
+
+    def execute(command, **kwargs):
+        if "show running-config" in command:
+            return {
+                "rc": 0,
+                "failed": False,
+                "stdout": "router ospf\n ip ospf bfd\n",
+                "stderr": "",
+            }
+        return {
+            "rc": 0,
+            "failed": False,
+            "stdout": "ospfd=running\nbfdd=stopped\n",
+            "stderr": "",
+        }
+
+    setattr(host, executor, execute)
+    state = host.get_ospf_state(bfd=True)
+
+    assert state["configured"] is True
+    assert state["configuration"] == ["router ospf", "ip ospf bfd"]
+    assert state["daemons"] == {"ospfd": True, "bfdd": False}
+
+
+def test_csonic_static_route_state_is_exact_and_vrf_scoped():
+    host_class = _extract_class(
+        _CSONIC_PATH,
+        "CsonicHost",
+        ["_run_ospf_vtysh", "get_static_route_state"],
+        ["_ospf_vtysh_failed"],
+    )
+    host = host_class()
+    host.bgp_vrf = "VrfBlue"
+    host._docker_exec = lambda command, **kwargs: {
+        "rc": 0,
+        "failed": False,
+        "stdout": "ip route 192.0.2.1/32 Null0 vrf VrfBlue\n",
+        "stderr": "",
+    }
+
+    assert host.get_static_route_state("192.0.2.1/32", "Null0")["exists"] is True
+    assert host.get_static_route_state("192.0.2.2/32", "Null0")["exists"] is False
 
 
 @pytest.mark.parametrize("path,class_name,executor", [
@@ -641,12 +861,19 @@ def test_ceos_interface_status_uses_link_status_json(link_status, expected):
     assert helpers._ceos_interface_connected(host, "Ethernet1") is expected
 
 
-def test_legacy_frr_neighbor_parsers_read_interface_column_not_retransmission():
-    output = """\
-Neighbor ID     Pri State           Dead Time Address         Interface                        RXmtL RqstL DBsmL
-1.1.1.1           1 Full/DR           33.447s 10.0.0.1       PortChannel1:10.0.0.0             0     0     0
-2.2.2.2           1 Full/Backup       31.112s 10.0.0.3       Ethernet8:10.0.0.2                0     0     0
-"""
+@pytest.mark.parametrize("output", [
+    """\
+Neighbor ID Pri State Dead Time Address Interface RXmtL RqstL DBsmL
+1.1.1.1 1 Full/DR 33.447s 10.0.0.1 PortChannel1:10.0.0.0 0 0 0
+2.2.2.2 1 Full/Backup 31.112s 10.0.0.3 Ethernet8:10.0.0.2 0 0 0
+""",
+    """\
+Neighbor ID Pri State Up Time Dead Time Address Interface RXmtL RqstL DBsmL
+1.1.1.1 1 Full/DR 1d02h03m 33.447s 10.0.0.1 PortChannel1:10.0.0.0 0 0 0
+2.2.2.2 1 Full/Backup 00:12:34 31.112s 10.0.0.3 Ethernet8:10.0.0.2 0 0 0
+""",
+])
+def test_legacy_frr_neighbor_parsers_support_layouts_with_and_without_uptime(output):
 
     class Asic:
         @staticmethod
@@ -657,8 +884,14 @@ Neighbor ID     Pri State           Dead Time Address         Interface         
         def shell(command):
             return {"stdout": output}
 
-    get_neighbor_ip = _extract_function(_TEST_BFD_PATH, "get_ospf_neighbor_ip")
-    get_interfaces = _extract_function(_TEST_BFD_PATH, "get_ospf_dut_interfaces")
+    fields = _extract_function(_TEST_BFD_PATH, "_ospf_neighbor_fields")
+    namespace = {"_ospf_neighbor_fields": fields}
+    get_neighbor_ip = _extract_function(
+        _TEST_BFD_PATH, "get_ospf_neighbor_ip", namespace
+    )
+    get_interfaces = _extract_function(
+        _TEST_BFD_PATH, "get_ospf_dut_interfaces", namespace
+    )
 
     assert get_neighbor_ip(Asic(), "PortChannel1") == "10.0.0.1"
     assert get_interfaces(Asic()) == {
@@ -712,6 +945,72 @@ def test_non_bfd_test_waits_before_snapshots_even_with_existing_rows():
         ("peers", ["10.0.0.1"]),
         ("routes", ["10.1.0.1/32"]),
     ]
+
+
+def test_dynamic_route_refuses_preexisting_exact_route_before_add_or_ownership():
+    calls = []
+
+    class Host:
+        hostname = "neighbor"
+
+        @staticmethod
+        def get_static_route_state(prefix, nexthop):
+            calls.append("preflight")
+            return {"rc": 0, "failed": False, "exists": True}
+
+        @staticmethod
+        def add_static_route(prefix, nexthop):
+            calls.append("add")
+            return {"rc": 0, "failed": False}
+
+        @staticmethod
+        def remove_static_route(prefix, nexthop):
+            calls.append("remove")
+            return {"rc": 0, "failed": False}
+
+    helper_stub = SimpleNamespace(
+        assert_command_succeeded=lambda result, description: result,
+        route_prefixes=lambda dut: [],
+    )
+    dynamic_test = _extract_function(
+        _TEST_OSPF_PATH,
+        "test_ospf_dynamic_routing",
+        {
+            "_configure_dut_ospf": lambda dut, setup: None,
+            "ospf_helpers": helper_stub,
+            "wait_until": lambda *args: True,
+            "sys": sys,
+            "logger": SimpleNamespace(error=lambda *args: None),
+        },
+    )
+    setup = {
+        "neighbors": {"neighbor": {"host": Host()}},
+        "nbr_addr": {"neighbor": "10.0.0.1"},
+    }
+
+    with pytest.raises(AssertionError, match="pre-existing static route"):
+        dynamic_test(setup, {"dut": object()}, "dut")
+
+    assert calls == ["preflight"]
+
+
+def test_required_pr_pipeline_routes_relevant_ospf_changes_to_unit_test():
+    source = _source(_PIPELINE_PATH)
+
+    assert "job: detect_ospf_rework_changes" in source
+    assert "stage: OSPF_Rework_Unit_Tests" in source
+    assert "job: run_ospf_rework_unit_tests" in source
+    assert "continueOnError: false" in source
+    for path in (
+        "tests/ospf",
+        "tests/common/devices/eos.py",
+        "tests/common/devices/sonic.py",
+        "tests/common/devices/csonic.py",
+    ):
+        assert '"{}"'.format(path) in source
+    assert "OSPF_REWORK_CHANGED;isOutput=true" in source
+    assert "--noconftest" in source
+    assert "tests/ospf/unit_tests/unit_test_ospf_rework.py" in source
 
 
 def test_source_has_no_direct_vpp_multicast_mutation():

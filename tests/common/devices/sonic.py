@@ -78,6 +78,22 @@ def _ospf_vtysh_failed(result):
     ))
 
 
+def _ospf_configuration_lines(output):
+    return [
+        line.strip() for line in output.splitlines()
+        if re.match(r'^\s*(?:router ospf(?:\s|$)|ip ospf(?:\s|$))', line)
+    ]
+
+
+def _ospf_daemon_states(output, daemons):
+    states = {}
+    for line in output.splitlines():
+        name, separator, state = line.strip().partition('=')
+        if separator and name in daemons and state in ('running', 'stopped'):
+            states[name] = state == 'running'
+    return states
+
+
 COUNTER_TYPE_CLI_MAP = {
     'QUEUE_STAT': 'queue',
     'PORT_STAT': 'port',
@@ -2886,6 +2902,64 @@ Totals               6450                 6449
             result['failed'] = True
         return result
 
+    def _ospf_daemon_state(self, daemons):
+        script = '; '.join(
+            'if pgrep -x {0} >/dev/null; then echo {0}=running; '
+            'else echo {0}=stopped; fi'.format(daemon)
+            for daemon in daemons
+        )
+        result = self.shell(
+            'docker exec bgp bash -lc {}'.format(shlex.quote(script)),
+            module_ignore_errors=True,
+        )
+        states = _ospf_daemon_states(result.get('stdout', ''), daemons)
+        if result.get('rc', 0) != 0 or len(states) != len(daemons):
+            result = dict(result)
+            result['failed'] = True
+            result['msg'] = 'Unable to determine FRR daemon state: {}'.format(result)
+        return result, states
+
+    def get_ospf_state(self, bfd=False):
+        """Snapshot OSPF configuration and fixture-managed FRR daemons."""
+        daemons = ['ospfd'] + (['bfdd'] if bfd else [])
+        daemon_result, daemon_states = self._ospf_daemon_state(daemons)
+        if daemon_result.get('failed'):
+            return daemon_result
+        config_result = self._run_ospf_vtysh(['show running-config'])
+        if config_result.get('failed'):
+            return config_result
+        configuration = _ospf_configuration_lines(config_result.get('stdout', ''))
+        return {
+            'rc': 0,
+            'failed': False,
+            'configured': bool(configuration),
+            'configuration': configuration,
+            'daemons': daemon_states,
+        }
+
+    def stop_ospf_daemons(self, daemons):
+        """Stop only FRR daemons recorded as absent before fixture setup."""
+        daemons = list(daemons)
+        if not daemons:
+            return {'rc': 0, 'failed': False, 'changed': False}
+        assert set(daemons).issubset({'ospfd', 'bfdd'}), \
+            'Unsupported fixture-managed FRR daemon(s): {}'.format(daemons)
+        script = 'status=0; '
+        script += '; '.join(
+            'if pgrep -x {0} >/dev/null; then '
+            'pkill -TERM -x {0} || status=1; '
+            'for attempt in 1 2 3 4 5 6 7 8 9 10; do '
+            'pgrep -x {0} >/dev/null || break; sleep 0.1; done; '
+            'if pgrep -x {0} >/dev/null; then echo "failed to stop {0}" >&2; status=1; fi; '
+            'fi'.format(daemon)
+            for daemon in daemons
+        )
+        script += '; exit $status'
+        return self.shell(
+            'docker exec bgp bash -lc {}'.format(shlex.quote(script)),
+            module_ignore_errors=True,
+        )
+
     def add_static_route(self, prefix, nexthop, vrf=None):
         """Add an FRR static route used by routing protocol tests."""
         route = 'ip route {} {}'.format(prefix, nexthop)
@@ -2897,6 +2971,23 @@ Totals               6450                 6449
             'do write',
             'end',
         ])
+
+    def get_static_route_state(self, prefix, nexthop, vrf=None):
+        """Return whether the exact route that the OSPF fixture would own exists."""
+        route = 'ip route {} {}'.format(prefix, nexthop)
+        if vrf:
+            route = '{} vrf {}'.format(route, vrf)
+        result = self._run_ospf_vtysh(['show running-config'])
+        if result.get('failed'):
+            return result
+        return {
+            'rc': 0,
+            'failed': False,
+            'exists': any(
+                line.strip() == route for line in result.get('stdout', '').splitlines()
+            ),
+            'route': route,
+        }
 
     def remove_static_route(self, prefix, nexthop, vrf=None):
         """Remove the static route added by :meth:`add_static_route`."""
@@ -2920,8 +3011,8 @@ Totals               6450                 6449
         daemons = ['ospfd']
         if bfd:
             daemons.append('bfdd')
-        starts = '; '.join(
-            'pgrep -x {0} >/dev/null || /usr/lib/frr/{0} -d'.format(daemon)
+        starts = ' && '.join(
+            'if ! pgrep -x {0} >/dev/null; then /usr/lib/frr/{0} -d; fi'.format(daemon)
             for daemon in daemons
         )
         result = self.shell(

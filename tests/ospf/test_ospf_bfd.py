@@ -153,14 +153,31 @@ def simulate_link_failure(asic, interface_name):
     return neighbor_ip
 
 
+def _ospf_neighbor_fields(line):
+    """Parse FRR neighbor rows from their stable trailing columns.
+
+    Older FRR omits ``Up Time`` while newer FRR inserts it before ``Dead
+    Time``. The address, interface, and three retransmission counters remain
+    the final five columns in both layouts.
+    """
+    columns = line.split()
+    if len(columns) < 9 or not columns[0][0].isdigit():
+        return None
+    return {
+        'neighbor_id': columns[0],
+        'address': columns[-5],
+        'interface': columns[-4],
+    }
+
+
 def get_ospf_neighbor_ip(asic, interface_name):
     cmd = asic.get_vtysh_cmd_for_namespace('vtysh -c "show ip ospf neighbor"')
     ospf_neighbor_output = asic.shell(cmd)['stdout']
 
     for line in ospf_neighbor_output.split('\n'):
-        columns = line.split()
-        if len(columns) >= 6 and columns[5].split(':', 1)[0] == interface_name:
-            return columns[4]
+        fields = _ospf_neighbor_fields(line)
+        if fields and fields['interface'].split(':', 1)[0] == interface_name:
+            return fields['address']
     return None
 
 
@@ -170,10 +187,10 @@ def get_ospf_dut_interfaces(asic):
     dut_int_info = {}
 
     for line in ospf_neighbor_output.split('\n'):
-        columns = line.split()
-        if len(columns) >= 6 and 'PortChannel' in columns[5]:
-            interface_info = columns[5].split(':', 1)
-            dut_int_info[columns[0]] = {
+        fields = _ospf_neighbor_fields(line)
+        if fields and 'PortChannel' in fields['interface']:
+            interface_info = fields['interface'].split(':', 1)
+            dut_int_info[fields['neighbor_id']] = {
                 'interface': interface_info[0],
                 'ip': interface_info[1] if len(interface_info) == 2 else '',
             }
