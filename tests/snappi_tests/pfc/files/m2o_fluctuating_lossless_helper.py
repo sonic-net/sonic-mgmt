@@ -297,7 +297,7 @@ def run_m2o_fluctuating_lossless_test(api,
     ingress_dut2 = tx_port[1]['duthost']
     ingress_port1 = tx_port[0]['peer_port']
     ingress_port2 = tx_port[1]['peer_port']
-    ptype = "--snappi_macsec" in sys.argv
+    ptype = "--snappi_macsec" in sys.argv and "--snappi_macsec_hw" not in sys.argv
     ingress_stats_1 = get_interface_stats(
         ingress_dut1, ingress_port1)[ingress_dut1.hostname][ingress_port1]
     ingress_stats_2 = get_interface_stats(
@@ -517,7 +517,10 @@ def __gen_data_flow(testbed_config,
     Returns:
         N/A
     """
-    ptype = "--snappi_macsec" in sys.argv
+    # SW (encrypt_only) MACsec: egress device bank and PGID stats; HW (inline_crypto): device flows on
+    # the standard snappi path
+    ptype = "--snappi_macsec" in sys.argv and "--snappi_macsec_hw" not in sys.argv
+    macsec_hw = "--snappi_macsec_hw" in sys.argv
     tx_port_config = next((x for x in port_config_list if x.id == src_port_id), None)
     rx_port_config = next((x for x in port_config_list if x.id == dst_port_id), None)
     tx_mac = tx_port_config.mac
@@ -593,12 +596,19 @@ def __gen_data_flow(testbed_config,
             index,
         )
     else:
-        flow.tx_rx.port.tx_name = testbed_config.ports[src_port_id].name
-        flow.tx_rx.port.rx_name = testbed_config.ports[dst_port_id].name
+        if macsec_hw:
+            # One MACsec device per port (see __intf_config_macsec); the devices supply the MAC and IP addresses
+            flow.tx_rx.device.tx_names = ["ip_{}".format(src_port_id)]
+            flow.tx_rx.device.rx_names = ["ip_{}".format(dst_port_id)]
+            flow.tx_rx.device.mode = flow.tx_rx.device.ONE_TO_ONE
+        else:
+            flow.tx_rx.port.tx_name = testbed_config.ports[src_port_id].name
+            flow.tx_rx.port.rx_name = testbed_config.ports[dst_port_id].name
         eth, ipv4, udp = flow.packet.ethernet().ipv4().udp()
 
-        eth.src.value = tx_mac
-        eth.dst.value = rx_mac
+        if not macsec_hw:
+            eth.src.value = tx_mac
+            eth.dst.value = rx_mac
 
         global UDP_PORT_START
         src_port = UDP_PORT_START
@@ -607,8 +617,9 @@ def __gen_data_flow(testbed_config,
         udp.src_port.increment.step = 1
         udp.src_port.increment.count = no_of_streams
 
-        ipv4.src.value = tx_port_config.ip
-        ipv4.dst.value = gen_data_flow_dest_ip(rx_port_config.ip)
+        if not macsec_hw:
+            ipv4.src.value = tx_port_config.ip
+            ipv4.dst.value = gen_data_flow_dest_ip(rx_port_config.ip)
 
     if pfc_queue_group_size() == 8:
         if 'Background Flow' in flow.name:
@@ -671,7 +682,7 @@ def verify_m2o_fluctuating_lossless_result(rows,
     Returns:
         N/A
     """
-    ptype = "--snappi_macsec" in sys.argv
+    ptype = "--snappi_macsec" in sys.argv and "--snappi_macsec_hw" not in sys.argv
     if ptype:
         test_row_keys = {
             identity
