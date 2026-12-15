@@ -184,9 +184,10 @@ cd /data/sonic-mgmt/ansible
   not available.
 - The ASICs are isolated: traffic between host ports of different ASICs is not switched or routed inside the DUT.
   Tests that expect a single VLAN spanning all host ports, or internal (backend) BGP sessions, do not apply.
-- `dhcp_relay` runs only in the host namespace, while the VLAN interfaces are in the ASIC namespaces, so it does not
-  work on a multi-ASIC ToR. It is disabled after `deploy-mg` (see [Deploy the testbed](#deploy-the-testbed)); a later
-  `config load_minigraph` enables it again.
+- `dhcp_relay` waits for the VLAN interfaces in the host STATE_DB, while they are in the ASIC namespaces, so its
+  processes never start on a multi-ASIC ToR
+  ([sonic-buildimage#31693](https://github.com/sonic-net/sonic-buildimage/issues/31693)). It is disabled after
+  `deploy-mg` (see [Deploy the testbed](#deploy-the-testbed)); a later `config load_minigraph` enables it again.
 - The VM uses VS SAI; performance, scale, buffer and QoS tests are not meaningful.
 - `vm_base` `VM0136` overlaps the VMs of other virtual testbeds (for example `vms-kvm-t0-4`); do not run them at the
   same time on one server.
