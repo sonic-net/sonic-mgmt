@@ -88,9 +88,9 @@ This test plan covers:
 
 # Scale and Performance
 
-This test plan is functional. Each Redfish endpoint is tested with a single BMC DUT. The concurrency tests (Section 10) issue a handful of parallel requests and the restart tests (Section 11) restart one service at a time; both prove functional correctness, not throughput or endurance. The reset queue case (\#93) checks the one documented limit, 10 queued commands.
+The automated cases of this test plan are functional. Each Redfish endpoint is tested with a single BMC DUT. The concurrency tests (Section 10) issue a handful of parallel requests and the restart tests (Section 11) restart one service at a time; both prove functional correctness, not throughput or endurance. Section 13 plans the endurance and lifecycle cases (sustained polling, a 24 hour run, repeated PowerCycle, the feature toggle and a BMC reboot); they are not automated yet. The reset queue case (\#93) checks the one documented limit, 10 queued commands.
 
-Not measured here, and listed under Open Items: response time of the read endpoints, the propagation latency from STATE_DB to Redfish, and the maximum number of concurrent EventService subscriptions or HTTPS sessions.
+Not measured here, and listed under Open Items because the design states no figure for them: response time of the read endpoints, the propagation latency from STATE_DB to Redfish, and the maximum number of concurrent EventService subscriptions or HTTPS sessions.
 
 # Test Infrastructure
 
@@ -2059,6 +2059,102 @@ The `bmc_tls_certs` fixture plays the provisioning agent. It records the `REDFIS
 
 1. Send `GET /redfish/v1/Managers` with HTTP Basic credentials, the CA for server verification and no client certificate.
 2. Validate HTTP 401: the container has no local accounts, so password authentication cannot succeed (certificate provisioning HLD, client authentication).
+
+---
+
+## Section 13: Reliability, Endurance and Lifecycle
+
+No module yet: the cases of this section are planned and not automated. They are kept apart from Sections 1 to 12 because each one runs long, or stops the Redfish service, power cycles the switch host or reboots the BMC, so they are meant for a scheduled run and not for the per-change run. Each case states what it disturbs.
+
+The sonic-redfish design gives no number for memory, file descriptors or response time (sections 5.2, 6.2.3 and 7.8 describe a small bounded object set, no large caches and event-driven updates). The thresholds below are therefore proposed values to be agreed in review; a case fails on growth, not on an absolute figure.
+
+### Test Case \#113: Sustained polling does not degrade the service
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1`<br>`GET /redfish/v1/Chassis/chassis`<br>`GET /redfish/v1/Chassis/chassis/LeakDetectors`<br>`GET /redfish/v1/Systems/system`<br>`GET /redfish/v1/UpdateService/FirmwareInventory` |
+
+**Non-destructive.** Read-only; adds about 10 minutes of run time.
+
+**Steps:**
+
+1. Take the Redfish inventory baseline as in \#54 and record the `bmcweb` and `sonic-dbus-bridge` pids.
+2. For 10 minutes, send the five GETs in turn once per second over one mTLS session, the read pattern the design asks a rack manager to keep as a safety net (sonic-redfish design, section 7.6 step 5).
+3. Validate every response is HTTP 200 and no request raised a connection or TLS error.
+4. Validate the inventory snapshot at the end equals the baseline and both pids are unchanged.
+5. Validate the syslog holds no `ERR` line from `redfish#bmcweb` or `redfish#sonic-dbus-bridge` for the polling window.
+
+### Test Case \#114: A long run under periodic polling shows no memory or file descriptor growth
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P2 |
+| **Endpoint** | `GET /redfish/v1`<br>`GET /redfish/v1/Chassis/chassis`<br>`GET /redfish/v1/Chassis/chassis/LeakDetectors`<br>`GET /redfish/v1/Systems/system`<br>`GET /redfish/v1/UpdateService/FirmwareInventory` |
+
+**Long run (24 hours).** Read-only, but it holds the testbed for a day, so it is not part of the regular run.
+
+**Steps:**
+
+1. With the `redfish` container up, poll the five GETs once every 10s for 24 hours.
+2. After the first hour, and then every hour, record for `bmcweb` and `sonic-dbus-bridge`: the resident set size (`VmRSS` in `/proc/<pid>/status`), the number of open file descriptors (`/proc/<pid>/fd`) and the pid.
+3. Validate both pids are unchanged for the whole run and every poll returned HTTP 200.
+4. Validate, per process, the last resident set size is within 10% of the first-hour value and the open file descriptor count is not above the first-hour count by more than 5 (proposed thresholds).
+
+### Test Case \#115: Repeated PowerCycle requests each cycle the switch host once
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P2 |
+| **Endpoint** | `POST /redfish/v1/Systems/system/Actions/ComputerSystem.Reset` |
+
+**Destructive for the switch host:** it is power cycled 10 times (about one hour). Requests are sent one at a time, so the command queue limit of Test Case \#93 is not reached.
+
+**Steps:**
+
+1. Ensure the switch host is settled on, as in \#22.
+2. Repeat 10 times: read the switch host `boot_id`, send `{"ResetType": "PowerCycle"}` (HTTP 204), validate exactly one new `RACK_MANAGER_COMMAND|*` row with `command=POWER_CYCLE` that ends `status=DONE`, and validate the host is reachable again with a different `boot_id` within 600s.
+3. Validate after each iteration that `GET /redfish/v1/Systems/system` reports `PowerState` `On` and `HOST_STATE|switch-host` is settled on before the next request is sent.
+4. Validate the `sonic-dbus-bridge` and `bmcweb` pids are the same after the last iteration as before the first.
+
+### Test Case \#116: Disabling the redfish feature stops the container and enabling it brings the API back
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1` |
+
+**Disruptive:** the Redfish API is down between the two commands. The case needs its own teardown that re-enables the feature, because the certificate fixtures expect the container to be up.
+
+**Steps:**
+
+1. With the feature enabled and certificates staged, validate `GET /redfish/v1` returns HTTP 200 and record `HOST_STATE|switch-host`.
+2. Run `sudo config feature state redfish disabled` and validate within 60s that the `redfish` container is not running and nothing answers on the Redfish port.
+3. Run `sudo config feature state redfish enabled` (the documented way to turn the service on, sonic-redfish design section 6.2) and validate the service is fully started within 180s.
+4. Validate `REDFISH_CERT_STATUS|global` reports `in_sync` `true` and `mtls_enforced` `true`, and that `GET /redfish/v1/Managers` with the client certificate returns HTTP 200: the provisioned state is back, with no self-signed phase.
+5. Validate `HOST_STATE|switch-host` is unchanged: the toggle must not touch the switch host.
+
+### Test Case \#117: A reboot of a provisioned BMC returns to the secured state
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1`<br>`GET /redfish/v1/Managers` |
+
+**Reboots the BMC.** Check before the run whether a BMC reboot affects the switch host on the platform under test; validate after the run that the switch host is in the state it was in before.
+
+**Steps:**
+
+1. With certificates staged and `in_sync` `true`, record the served certificate serial, the staging stamp and `applied_fingerprint`.
+2. Reboot the BMC and wait until the `redfish` container is up and `REDFISH_CERT_STATUS|global` reports `in_sync` `true`.
+3. Validate the served certificate serial equals the recorded one and `mtls_enforced` is `true`; while waiting, validate no handshake was answered with a self-signed certificate (certificate provisioning HLD, boot and restart behaviour, Test Case 3).
+4. Validate the provisioned marker exists and the staging stamp equals the recorded one.
+5. Validate `GET /redfish/v1/Managers` returns HTTP 200 with the client certificate and 401 or 403 without one.
 
 ---
 
