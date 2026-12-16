@@ -405,7 +405,7 @@ def test_setup_env_invalidates_cache_when_rollback_fails():
 
     assert create_cp.call_count == 3
     assert delete_cp.call_count == 2
-    assert rollback.call_count == 2
+    assert rollback.call_count == 3
 
 
 def test_setup_env_invalidates_cache_when_post_rollback_verification_fails():
