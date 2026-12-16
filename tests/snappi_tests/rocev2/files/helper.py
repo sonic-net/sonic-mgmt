@@ -515,6 +515,23 @@ def run_rocev2_step(api, base_config, port_config_list, topology, *, traffic_dur
 # ===========================================================================
 # 3. DUT-side data (counters + scheduler config)
 # ===========================================================================
+def _queue_cfg_entry(qmap, q):
+    """QUEUE may key a port's entries by a single queue ("3") or a range ("3-4") -- several
+    per-SKU qos.json.j2 templates use ranges. Return the entry covering queue q: an exact
+    key first, then any "a-b" range with a <= q <= b. {} if none match."""
+    if str(q) in qmap:
+        return qmap[str(q)]
+    for key, val in qmap.items():
+        if "-" in str(key):
+            try:
+                lo, hi = (int(x) for x in str(key).split("-", 1))
+            except ValueError:
+                continue
+            if lo <= q <= hi:
+                return val
+    return {}
+
+
 def ecn_queue_latency_caps(snappi_dut_port_map, lossless_queues,
                            avg_margin=3.0, max_margin=20.0, overhead_ns=10000,
                            required=True):
@@ -559,7 +576,7 @@ def ecn_queue_latency_caps(snappi_dut_port_map, lossless_queues,
                 if speed_mbps <= 0:
                     continue
                 for q in qnums:
-                    qv = queue_cfg.get(intf, {}).get(str(q), {})
+                    qv = _queue_cfg_entry(queue_cfg.get(intf, {}), q)
                     prof = qv.get("wred_profile")
                     thr = wred_cfg.get(prof, {}).get("green_max_threshold") if prof else None
                     if not thr:
@@ -570,8 +587,8 @@ def ecn_queue_latency_caps(snappi_dut_port_map, lossless_queues,
                                     prof, int(thr), speed_mbps, int(lat_ns)))
     if worst_ns <= 0 and not required:
         logger.info(f"No derivable ECN latency cap for lossless queues {qnums} "
-                    f"(no WRED green_max_threshold / PORT speed - e.g. VOQ QUEUE keying); "
-                    f"returning None")
+                    f"(no WRED green_max_threshold or PORT speed found for any test port; "
+                    f"single-queue and 'a-b' range QUEUE keys were both checked); returning None")
         return None
     pytest_assert(worst_ns > 0,
                   "Could not derive ECN latency cap: missing WRED green_max_threshold or "
@@ -741,17 +758,22 @@ def _wredqueue_counter_populated(duthost, ports):
     return False
 
 
-def enable_ecn_marked_counterpoll(snappi_dut_port_map):
+def enable_ecn_marked_counterpoll(snappi_dut_port_map, saved=None):
     """
     Enable the WRED/ECN per-queue counter poll ('counterpoll wredqueue') on every DUT
     in the port map so SAI_QUEUE_STAT_WRED_ECN_MARKED_PACKETS is populated in
     COUNTERS_DB. That stat reads N/A while the poll is disabled (the default on many
     SKUs), which is why TC3's ECN-CE check is otherwise tester-side only.
 
-    Only enabled where the DUT actually advertises the 'wredqueue' type. Returns a restore
-    token {asic: prior} for restore_ecn_marked_counterpoll(): _ECN_POLL_UNSUPPORTED where
-    the type is unsupported (never enabled), the prior status string where a row existed, or
-    None where the row was absent (poll was enabled here and must be disabled on restore).
+    Only enabled where the DUT actually advertises the 'wredqueue' type. Fills and returns a
+    restore token {asic: prior} for restore_ecn_marked_counterpoll(): _ECN_POLL_UNSUPPORTED
+    where the type is unsupported (never enabled), the prior status string where a row existed,
+    or None where the row was absent (poll was enabled here and must be disabled on restore).
+
+    Pass your own dict as `saved=` (the one your finally restores) so that if this call raises
+    partway through (a later DUT/ASIC), the tokens for the ASICs already enabled are still
+    visible to restore_ecn_marked_counterpoll(). The per-ASIC prior is recorded BEFORE its
+    enable, so even a failing enable leaves a token to undo.
 
     The poll is enabled per owning-ASIC namespace: SonicAsic.command()/show_and_parse() run
     'counterpoll' inside 'ip netns exec asicN' on multi-ASIC DUTs, and as the plain host
@@ -760,7 +782,8 @@ def enable_ecn_marked_counterpoll(snappi_dut_port_map):
     """
     from tests.common.helpers.counterpoll_helper import ConterpollHelper
     from tests.common.constants import CounterpollConstants
-    saved = {}           # {SonicAsic: prior status}  -- one entry per owning ASIC namespace
+    if saved is None:
+        saved = {}       # {SonicAsic: prior status}  -- one entry per owning ASIC namespace
     newly_enabled = []   # DUTs where we turned the poll on; their counter reads N/A until first poll
     for duthost in snappi_dut_port_map:
         ports = snappi_dut_port_map[duthost]
