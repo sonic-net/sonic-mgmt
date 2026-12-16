@@ -767,20 +767,14 @@ class SonicAsic(object):
         return mapping.get(resource_type).get(route_tag, {}).get(count_type)
 
     def count_routes(self, ROUTE_TABLE_NAME):
-        ns_prefix = ""
-        if self.sonichost.is_multi_asic:
-            ns_prefix = '-n ' + str(self.namespace)
         return int(self.shell(
-            'sonic-db-cli -s {} ASIC_DB eval "return #redis.call(\'keys\', \'{}*\')" 0'
-            .format(ns_prefix, ROUTE_TABLE_NAME),
+            '{} ASIC_DB eval "return #redis.call(\'keys\', \'{}*\')" 0'
+            .format(self.sonic_db_cli, ROUTE_TABLE_NAME),
             module_ignore_errors=True, verbose=True)['stdout'])
 
     def get_route_key(self, ROUTE_TABLE_NAME):
-        ns_prefix = ""
-        if self.sonichost.is_multi_asic:
-            ns_prefix = '-n ' + str(self.namespace)
-        return self.shell('sonic-db-cli -s {} ASIC_DB eval "return redis.call(\'keys\', \'{}*\')" 0'
-                          .format(ns_prefix, ROUTE_TABLE_NAME), verbose=False)['stdout_lines']
+        return self.shell('{} ASIC_DB eval "return redis.call(\'keys\', \'{}*\')" 0'
+                          .format(self.sonic_db_cli, ROUTE_TABLE_NAME), verbose=False)['stdout_lines']
 
     def show_and_parse(self, show_cmd, **kwargs):
         return self.sonichost.show_and_parse("{}{}".format(self.ns_arg, show_cmd), **kwargs)

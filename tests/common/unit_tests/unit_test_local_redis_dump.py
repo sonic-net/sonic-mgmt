@@ -151,7 +151,7 @@ def test_configlet_dump_keeps_keys_and_database(tmp_path, name, keys):
 
 
 @pytest.mark.parametrize('supports_netns', [False, True])
-@pytest.mark.parametrize('namespace', [None, 'asic0', 'asic with spaces'])
+@pytest.mark.parametrize('namespace', [None, '', 'asic0', 'asic with spaces'])
 @pytest.mark.parametrize('database', ['CONFIG_DB', 'database with spaces'])
 def test_dump_builder_quotes_arguments_and_probes_only_namespaces(
         dump_builder, supports_netns, namespace, database):
@@ -159,7 +159,7 @@ def test_dump_builder_quotes_arguments_and_probes_only_namespaces(
     host.command.return_value = {'stdout': '--netns NAMESPACE' if supports_netns else 'dump options'}
     command = dump_builder(host, database, namespace)
     expected = ['sonic-db-dump', '-t', 'unix_socket', '-n', database]
-    if namespace is not None:
+    if namespace:
         if supports_netns:
             expected += ['--netns', namespace]
         expected = ['sudo', 'ip', 'netns', 'exec', namespace] + expected

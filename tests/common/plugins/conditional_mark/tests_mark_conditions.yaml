@@ -735,6 +735,12 @@ bgp/test_bgpmon.py::test_bgpmon_v4:
       - "topo_type not in ['t0', 't1']"
 
 
+bgp/test_ping_bgp_neighbor.py:
+  skip:
+    reason: "Only supported on multi-ASIC devices. Tracking issue: https://github.com/sonic-net/sonic-mgmt/issues/26208"
+    conditions:
+      - "is_multi_asic==False"
+
 bgp/test_startup_tsa_tsb_service.py::test_tsa_tsb_service_with_supervisor_abnormal_reboot:
   skip:
     reason: "Not supported on T2 single node topology"
@@ -4328,7 +4334,7 @@ pfcwd/test_pfcwd_all_port_storm.py::TestPfcwdAllPortStorm::test_all_port_storm_r
       - "https://github.com/sonic-net/sonic-mgmt/issues/21067 and 't0-56' in topo_type and asic_type in ['mellanox']"
       - "https://github.com/sonic-net/sonic-mgmt/issues/21082 and topo_name in ['t0-88-o8c80', 't1-48-lag', 't1-lag', 't1-32-lag', 't1-64-lag'] and asic_type in ['mellanox']"
 
-pfcwd/test_pfcwd_cli.py:
+pfcwd/test_pfcwd_cli.py::TestPfcwdFunc::test_pfcwd_show_stat:
   xfail:
      reason: "Xfail due to https://github.com/sonic-net/sonic-mgmt/issues/21466 on Mellanox platform"
      conditions:

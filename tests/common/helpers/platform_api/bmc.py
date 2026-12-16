@@ -3,7 +3,14 @@ import ast
 import json
 import logging
 
+from tests.common.helpers.assertions import pytest_assert
+
 logger = logging.getLogger(__name__)
+
+# Values of the 'os' field of bmc_os.json in the HwSKU directory. They select the
+# protocol the switch host uses to reach the BMC: Redfish for OpenBMC, Redis for SONiC BMC.
+BMC_OS_SONIC = 'sonic'
+BMC_OS_OPENBMC = 'openbmc'
 
 
 def bmc_pmon_api(conn, name, args=None):
@@ -36,6 +43,26 @@ def is_bmc_exists(duthost):
         return True
     else:
         return False
+
+
+def get_bmc_os(duthost):
+    """Return the configured BMC OS, or None if the image lacks the os subcommand."""
+    cmd = 'show platform bmc os'
+    res = duthost.shell(cmd, module_ignore_errors=True)
+    output = f"{res['stdout']}\n{res['stderr']}".strip()
+    if res['rc'] == 2 and "Error: No such command 'os'." in output.splitlines():
+        return None
+
+    pytest_assert(res['rc'] == 0, f"'{cmd}' failed on {duthost.hostname} (rc={res['rc']}): {output}")
+    bmc_os = res['stdout'].strip()
+    pytest_assert(bmc_os in (BMC_OS_SONIC, BMC_OS_OPENBMC),
+                  f"Unexpected output from '{cmd}' on {duthost.hostname}: {res['stdout']!r}")
+    return bmc_os
+
+
+def is_sonic_bmc_os(duthost):
+    """Return True when the switch host reaches the BMC over Redis instead of Redfish."""
+    return get_bmc_os(duthost) == BMC_OS_SONIC
 
 
 def get_name(conn):

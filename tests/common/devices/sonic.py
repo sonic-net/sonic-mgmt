@@ -1870,7 +1870,7 @@ Totals               6450                 6449
     def get_sonic_db_dump_command(self, db_name, namespace=None):
         """Build a sonic-db-dump command compatible with the installed namespace options."""
         command = "sonic-db-dump -t unix_socket -n {}".format(shlex.quote(db_name))
-        if namespace is None:
+        if not namespace:
             return command
         help_text = self.command("sonic-db-dump --help")["stdout"]
         if "--netns" in help_text:

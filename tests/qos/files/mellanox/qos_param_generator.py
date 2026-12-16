@@ -304,8 +304,13 @@ class QosParamMellanox(object):
 
         if int(self.asic_type.split('spc')[1]) >= 4:
             margin_ratio = 0.02
-            self.qos_params_mlnx['lossy_queue_1']['pkts_num_margin'] = int(
+            margin_cells = int(
                 self.qos_params_mlnx['lossy_queue_1']['pkts_num_trig_egr_drp'] * margin_ratio)
+            packet_size = self.qos_params_mlnx['lossy_queue_1']['packet_size']
+            descriptor_size = self.qos_params_mlnx['descriptor_size']
+            cell_occupancy = (packet_size + descriptor_size + self.cell_size - 1) // self.cell_size
+            self.qos_params_mlnx['lossy_queue_1']['pkts_num_margin'] = (
+                margin_cells + cell_occupancy - 1) // cell_occupancy
             wm_margin_ratio = 0.002
             self.qos_params_mlnx['wm_pg_shared_lossy']['pkts_num_margin'] = max(
                 self.qos_params_mlnx['wm_pg_shared_lossy']['pkts_num_margin'],
