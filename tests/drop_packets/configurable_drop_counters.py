@@ -2,6 +2,7 @@
 """Utilities for interacting with configurable drop counters."""
 
 import logging
+import re
 from collections import namedtuple
 
 PORT_INGRESS_COUNTER_TYPE = "PORT_INGRESS_DROPS"
@@ -88,6 +89,9 @@ def get_device_capabilities(dut):
     if "does not support drop counters" in output["stdout"]:
         return {"counters": {}, "reasons": {}}
 
+    if dut.is_multi_asic:
+        return _get_multi_asic_device_capabilities(output)
+
     counters = {}
     reasons = {}
 
@@ -151,7 +155,8 @@ def get_drop_counts(dut, counter_type, counter_name, interface):
     Get the count for a given counter on a given interface.
 
     Note:
-        If the specified type is a SWITCH level counter, then the "interface" field is ignored.
+        For SWITCH level counters on multi-ASIC devices, "interface" selects the ingress ASIC.
+        The "interface" field is ignored for SWITCH level counters on single-ASIC devices.
 
     Args:
         dut (SonicHost): The target device.
@@ -169,8 +174,11 @@ def get_drop_counts(dut, counter_type, counter_name, interface):
 
     bind_point = interface if "PORT" in counter_type else dut.hostname
 
-    output = dut.command("show dropcounters counts -t {}".format(counter_type))["stdout_lines"]
-    counts = _parse_drop_counts(counter_type, output)
+    if dut.is_multi_asic:
+        counts = _get_multi_asic_drop_counts(dut, counter_type, interface)
+    else:
+        output = dut.command("show dropcounters counts -t {}".format(counter_type))["stdout_lines"]
+        counts = _parse_drop_counts(counter_type, output)
 
     # A counter only shows up in the output once it has been installed in hardware.
     # Return None (as this function documents) instead of raising TypeError, so callers
@@ -361,6 +369,97 @@ def _parse_drop_counts(counter_type, counts_output):
     counts_dict = {}
     for row in interface_counts:
         tokens = row.split()
+
+        interface = tokens[0].upper()
+        counts_dict[interface] = {}
+
+        # Skip over the status columns so the counter names and drop counts line up
+        drop_counts = tokens[status_columns:]
+
+        for i in range(len(drop_counts)):   # pylint: disable=consider-using-enumerate
+            counts_dict[interface][counter_names[i]] = drop_counts[i]
+
+    return counts_dict
+
+
+def _get_multi_asic_device_capabilities(output):
+    # Each ASIC prints its own capability table and supported reasons.
+    blocks = re.split(r"^For namespace:.*$", output["stdout"], flags=re.MULTILINE)
+    capabilities = [_parse_asic_capabilities(block.strip().splitlines())
+                    for block in blocks if block.strip()]
+
+    if not capabilities:
+        return None
+
+    # The install command runs on all ASICs, so require common support.
+    common = capabilities[0]
+    for capability in capabilities[1:]:
+        for counter_type in list(common["counters"]):
+            if counter_type not in capability["counters"]:
+                del common["counters"][counter_type]
+                del common["reasons"][counter_type]
+                continue
+            common["counters"][counter_type] = min(
+                common["counters"][counter_type], capability["counters"][counter_type])
+            common["reasons"][counter_type] = [
+                reason for reason in common["reasons"][counter_type]
+                if reason in capability["reasons"][counter_type]]
+    return common
+
+
+def _parse_asic_capabilities(output):
+    counters = {}
+    reasons = {}
+
+    # Delete the header.
+    output = output[2:]
+
+    # Extract the supported counter types and quantities from the first
+    # part of the output. We'll parse until we hit the empty line.
+    line = output.pop(0)
+    while line:
+        line = line.split()
+
+        counters[line[0]] = int(line[1])
+        reasons[line[0]] = []
+        line = output.pop(0)
+
+    # Extract the supported drop reasons from the second part of the output.
+    curr_type = []
+    for line in output:
+        if not line:
+            continue
+        elif line in counters:
+            curr_type = reasons[line]
+        else:
+            curr_type.append(line.strip())
+
+    return {"counters": counters, "reasons": reasons}
+
+
+def _get_multi_asic_drop_counts(dut, counter_type, interface):
+    command = "show dropcounters counts -t {}".format(counter_type)
+    if counter_type == SWITCH_INGRESS_COUNTER_TYPE:
+        # Switch-level rows share the DUT hostname; read the receiving ASIC.
+        asic = dut.get_port_asic_instance(interface)
+        command += " " + asic.cli_ns_option
+    output = dut.command(command)["stdout_lines"]
+    return _parse_multi_asic_drop_counts(counter_type, output)
+
+
+def _parse_multi_asic_drop_counts(counter_type, counts_output):
+    status_columns = _PARSER_PARAMETERS[counter_type].status_columns
+    header = "IFACE" if "PORT" in counter_type else "DEVICE"
+    counter_names = None
+    counts_dict = {}
+    for row in counts_output:
+        tokens = row.split()
+        if not tokens or tokens[0].startswith("-"):
+            continue
+        if tokens[0] == header:
+            # Each ASIC repeats the header; column names can differ by ASIC.
+            counter_names = tokens[status_columns:]
+            continue
 
         interface = tokens[0].upper()
         counts_dict[interface] = {}
