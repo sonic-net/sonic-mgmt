@@ -443,7 +443,7 @@ def are_mux_ports_initialized(duthost, interfaces):
     """Check that linkmgrd has populated APPL_DB state for the required MUX ports."""
     for intf in interfaces:
         result = duthost.shell(
-            'redis-cli -n 0 HGET "MUX_CABLE_TABLE:{}" "state"'.format(intf),
+            'sonic-db-cli -s APPL_DB HGET "MUX_CABLE_TABLE:{}" "state"'.format(intf),
             module_ignore_errors=True
         )
         if result['rc'] != 0 or result['stdout'].strip() not in ('active', 'standby'):

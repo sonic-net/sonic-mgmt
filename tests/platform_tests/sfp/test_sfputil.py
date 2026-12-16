@@ -36,7 +36,8 @@ cmd_intf_startup = "startup"
 cmd_intf_shutdown = "shutdown"
 cmd_dom_disable = "disable"
 cmd_dom_enable = "enable"
-db_cmd_dom_polling = "sonic-db-cli -s {} CONFIG_DB {} 'PORT|{}' 'dom_polling' {}"
+db_cmd_dom_polling_read = "sonic-db-cli -s {} CONFIG_DB HGET 'PORT|{}' 'dom_polling'"
+db_cmd_dom_polling_write = "sonic-db-cli -s --authenticate {} CONFIG_DB {} 'PORT|{}' 'dom_polling' {}"
 DOM_DISABLED = "disabled"
 DOM_ENABLED = "enabled"
 DOM_POLLING_CONFIG_VALUES = [DOM_DISABLED, DOM_ENABLED]
@@ -74,14 +75,9 @@ class LogicalInterfaceDisabler:
         self.cmd_enable_dom = cmd_config_intf_dom.format(self.namespace_cmd_opt,
                                                          logical_intf, cmd_dom_enable)
         self.cmd_sfp_presence = "{} -p {}".format(cmd_sfp_presence, logical_intf)
-        self.db_cmd_dom_polling_clear = db_cmd_dom_polling.format(self.namespace_cmd_opt,
-                                                                  "HDEL",
-                                                                  logical_intf,
-                                                                  "")
-        self.db_cmd_dom_polling_get = db_cmd_dom_polling.format(self.namespace_cmd_opt,
-                                                                "HGET",
-                                                                logical_intf,
-                                                                "")
+        self.db_cmd_dom_polling_clear = db_cmd_dom_polling_write.format(
+            self.namespace_cmd_opt, "HDEL", logical_intf, "")
+        self.db_cmd_dom_polling_get = db_cmd_dom_polling_read.format(self.namespace_cmd_opt, logical_intf)
         self.orig_dom_polling_value = None
         self.is_admin_up = is_admin_up
 
@@ -184,10 +180,10 @@ class DisablePhysicalInterface:
                         logical_intf_disabler.db_cmd_dom_polling_clear)
                 else:
                     restore_dom_result = logical_intf_disabler.duthost.command(
-                        db_cmd_dom_polling.format(logical_intf_disabler.namespace_cmd_opt,
-                                                  "HSET",
-                                                  logical_intf_disabler.logical_intf,
-                                                  logical_intf_disabler.orig_dom_polling_value))
+                        db_cmd_dom_polling_write.format(logical_intf_disabler.namespace_cmd_opt,
+                                                        "HSET",
+                                                        logical_intf_disabler.logical_intf,
+                                                        logical_intf_disabler.orig_dom_polling_value))
                 assert restore_dom_result["rc"] == 0, \
                     "Restore DOM polling failed for {}".format(logical_intf_disabler.logical_intf)
 
