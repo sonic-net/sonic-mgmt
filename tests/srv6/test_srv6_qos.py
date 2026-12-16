@@ -320,6 +320,12 @@ def srv6_qos_setup(request, duthost, srv6_qos_module_setup):
         f"{sonic_db_cli} CONFIG_DB HSET SRV6_MY_SIDS\\|{LOCATOR_NAME}\\|{LOCATOR_SID_PREFIX} {sid_fields}"
     )
     duthost.command(f"sudo config route add prefix {NEXTHOP_PREFIX} nexthop {neighbor_ip}")
+    # The fixture runs once per parametrization; remove the route afterwards so that the
+    # next "config route add" does not fail with "already exists". Register the cleanup
+    # before the checks below can fail.
+    request.addfinalizer(
+        lambda: duthost.command(f"sudo config route del prefix {NEXTHOP_PREFIX} nexthop {neighbor_ip}")
+    )
 
     # Check if ASIC DB is updated correctly
     srv6_my_sid_pattern = f'{SRV6_MY_SID_PATTERN_PREFIX}*\\"sid\\":\\"{LOCATOR_PREFIX}\\"*'
