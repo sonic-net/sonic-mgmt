@@ -230,7 +230,7 @@ def get_peer_group_warning_only_max_prefix(duthost, neighbor):
     peer_group = None
     max_prefix_commands = {}
     in_router_bgp = in_af = False
-    for line in duthost.shell("vtysh -c 'show running-config'")['stdout'].splitlines():
+    for line in duthost.shell("vtysh -c 'show running-config'", verbose=False)['stdout'].splitlines():
         words = line.split()
         if not words:
             continue
