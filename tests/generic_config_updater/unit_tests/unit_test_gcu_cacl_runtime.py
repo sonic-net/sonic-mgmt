@@ -279,10 +279,14 @@ def test_check_original_and_current_cacl_state_detects_iptables_or_table_mismatc
 
 
 def _run_setup_env(ns, cache, dut, node_name="test_cacl_tc1_acl_table_suite", prefix=""):
+    import inspect
     req = SimpleNamespace(node=SimpleNamespace(originalname=node_name))
     fn = ns["setup_env"]
     raw_fn = getattr(fn, "__wrapped__", fn)
-    gen = raw_fn(req, {dut.hostname: dut}, dut.hostname, None, prefix, cache)
+    if "request" in inspect.signature(raw_fn).parameters:
+        gen = raw_fn(req, {dut.hostname: dut}, dut.hostname, None, prefix, cache)
+    else:
+        gen = raw_fn({dut.hostname: dut}, dut.hostname, None, prefix, cache)
     next(gen)
     return gen
 
