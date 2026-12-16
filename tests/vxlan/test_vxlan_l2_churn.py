@@ -83,6 +83,7 @@ from tests.vxlan.vxlan_l2_helpers import (
     L2NHG_DEL_NOISE_LOG,
     GOOD,
     N,
+    STALE_RIF_NEIGH_ISSUE,
     TX_ALL,
     TX_SLACK,
     AsicView,
@@ -113,6 +114,7 @@ from tests.vxlan.vxlan_l2_helpers import (
     ptf_ports_of,
     raw_payloads,
     remote_fdb_dip,
+    remove_rif_addresses,
     rif_to_cycle,
     route_nexthop_ifaces,
     send_and_count,
@@ -1030,6 +1032,9 @@ def test_rif_churn(churn, ptfadapter, kind):
     portchannel: a PortChannel's addresses (its RIF goes and comes back; its BGP sessions and their routes in APPL_DB
     must return). svi: an address on the VNI-mapped VLAN. Each cycle must end with ASIC_DB and CRM counts at the
     baseline, the VNI keeps forwarding after every cycle, and the leaves' sessions and VTEP routes never move.
+
+    A neighbor that outlives the removed addresses and holds the RIF (vxlan_l2_helpers.remove_rif_addresses) is deleted
+    so the cycles go on; the case then xfails naming the issue if every other check passed.
     """
     r, d = churn, churn.duthost
     if kind == "portchannel":
@@ -1041,6 +1046,7 @@ def test_rif_churn(churn, ptfadapter, kind):
     fields = key_fields(d, "{}|{}".format(table, iface)) if kind == "portchannel" else {}
     vlan = VniVlan(r, {MAC_A: r.l1})
     rows, base, errors, removed, done = [], None, [], [], False
+    held = []         # neighbors that outlived the removed addresses and held the RIF (STALE_RIF_NEIGH_ISSUE)
 
     def restore_fields():
         # `config interface ip add` re-creates the interface key as NULL; put back what it carried
@@ -1085,10 +1091,7 @@ def test_rif_churn(churn, ptfadapter, kind):
         for c in range(CYCLES + 1):
             if c and not keep_going(r, rows):
                 break
-            for a in addrs:
-                sh(d, "sudo config interface ip remove {} {}".format(iface, a))
-                removed.append(a)
-            wait_for(60, 2, lambda: asic_count(d, "ROUTER_INTERFACE") == rif0 - 1, "the {} RIF to go".format(iface))
+            held += ["cycle {}: {}".format(c, n) for n in remove_rif_addresses(d, iface, addrs, removed, rif0 - 1)]
             time.sleep(3)
             for a in list(removed):
                 sh(d, "sudo config interface ip add {} {}".format(iface, a))
@@ -1115,6 +1118,9 @@ def test_rif_churn(churn, ptfadapter, kind):
         _cleanup()
     judge("RIF churn ({} {})".format(kind, iface), rows, base)
     assert not errors, "RIF churn ({}) cleanup: {}".format(kind, errors)
+    if held:
+        pytest.xfail("{}: neighbors outlived the removed addresses of {} and held its RIF until deleted ({}); every "
+                     "other check passed".format(STALE_RIF_NEIGH_ISSUE, iface, held))
 
 
 # --------------------------------------------------------------------------------------------------------------------

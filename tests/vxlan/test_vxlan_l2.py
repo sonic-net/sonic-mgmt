@@ -59,6 +59,7 @@ from tests.vxlan.vxlan_l2_helpers import (
     L2NHG_DEL_NOISE_LOG,
     MOVE_DEL_LOG,
     N,
+    STALE_RIF_NEIGH_ISSUE,
     TX_SLACK,
     AsicView,
     Steps,
@@ -92,6 +93,7 @@ from tests.vxlan.vxlan_l2_helpers import (
     raw_payloads,
     remote_mac_row,
     remote_vni_row,
+    remove_rif_addresses,
     remove_vxlan,
     resume_arp_refresh,
     rif_to_cycle,
@@ -609,7 +611,9 @@ def test_high_vid_vlans(rig, ptfadapter, order):
     The failure this guards is a VLAN that `config vlan add` accepts but that never reaches ASIC_DB (a ghost), when
     VLAN IDs and router interfaces compete for the same hardware resources. vlans_after_rifs creates the VLANs on a
     DUT that already has its RIFs; rif_after_vlans removes one PortChannel's addresses first (its RIF goes), creates
-    the VLANs, then restores the addresses, so a RIF is allocated while the high VLANs exist.
+    the VLANs, then restores the addresses, so a RIF is allocated while the high VLANs exist. A neighbor that outlives
+    the removed addresses and holds the RIF (vxlan_l2_helpers.remove_rif_addresses) is deleted so the case goes on; it
+    then xfails naming the issue if every other check passed.
     VID 3000 is the instrument control; VID 3500 is never configured and must not forward: no copy of it may reach
     any PTF port, in any form.
     """
@@ -623,7 +627,7 @@ def test_high_vid_vlans(rig, ptfadapter, order):
         pc, addrs, neighbors = cycled
     rif0 = asic_count(duthost, "ROUTER_INTERFACE")
     vlan0, member0 = asic_vlan_ids(duthost), asic_count(duthost, "VLAN_MEMBER")
-    created, members, removed, unrestored = [], [], [], []
+    created, members, removed, unrestored, held = [], [], [], [], []
 
     def _cleanup():
         # Flush the learned MACs while the members exist: deleting a member first makes fdbsyncd's kernel delete of
@@ -650,11 +654,7 @@ def test_high_vid_vlans(rig, ptfadapter, order):
 
     try:
         if pc:
-            for a in addrs:
-                sh(duthost, "sudo config interface ip remove {} {}".format(pc, a))
-                removed.append(a)
-            wait_for(60, 2, lambda: asic_count(duthost, "ROUTER_INTERFACE") == rif0 - 1,
-                     "the {} RIF to go".format(pc))
+            held += remove_rif_addresses(duthost, pc, addrs, removed, rif0 - 1)
         for vid in vids:
             sh(duthost, "sudo config vlan add {}".format(vid))
             created.append(vid)
@@ -714,6 +714,9 @@ def test_high_vid_vlans(rig, ptfadapter, order):
     # reached only when the case itself passed; a failure above keeps its own message and the cleanup is logged
     if unrestored:
         pytest.fail("cleanup did not restore the DUT: {}".format("; ".join(unrestored)))
+    if held:
+        pytest.xfail("{}: neighbors outlived the removed addresses of {} and held its RIF until deleted ({}); every "
+                     "other check passed".format(STALE_RIF_NEIGH_ISSUE, pc, held))
 
 
 # --------------------------------------------------------------------------------------------------------------------

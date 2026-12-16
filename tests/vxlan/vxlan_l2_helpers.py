@@ -19,6 +19,7 @@ the boot).
 
 import collections
 import contextlib
+import ipaddress
 import json
 import logging
 import random
@@ -706,6 +707,58 @@ def rif_to_cycle(mg, avoid_ptf_ports, borrowed):
         if neighbors:
             return pc, ["{}/{}".format(i["addr"], i["prefixlen"]) for i in intfs], neighbors
     return None
+
+
+STALE_RIF_NEIGH_ISSUE = "sonic-net/sonic-buildimage#22586"
+
+
+def neighbors_holding_rif(duthost, iface, addrs):
+    """[(ip, state)] of the kernel neighbors on iface, in a subnet of addrs, that APPL_DB still holds."""
+    nets = [ipaddress.ip_interface(a).network for a in addrs]
+    held = []
+    for line in sh(duthost, "ip -4 neigh show dev {i}; ip -6 neigh show dev {i}; true".format(i=iface)).splitlines():
+        toks = line.split()
+        if len(toks) < 2 or toks[-1] in ("FAILED", "INCOMPLETE"):
+            continue
+        try:
+            ip = ipaddress.ip_address(toks[0])
+        except ValueError:
+            continue
+        if any(ip in n for n in nets if n.version == ip.version) and \
+                db_keys(duthost, "APPL_DB", "NEIGH_TABLE:{}:{}".format(iface, toks[0])):
+            held.append((toks[0], toks[-1]))
+    return held
+
+
+def remove_rif_addresses(duthost, iface, addrs, removed, rifs_after, timeout=60):
+    """Remove addrs from iface (each appended to removed as it goes) and wait until ASIC_DB holds rifs_after router
+    interfaces.
+
+    The CLI flushes an address's neighbors before it removes the address, so a BGP session over iface can resolve its
+    peer again in between; that neighbor then outlives the address and keeps the router interface referenced
+    (STALE_RIF_NEIGH_ISSUE). Such neighbors are deleted so the router interface goes and the caller can finish its
+    checks; returns them as ["ip state", ...] ([] = the router interface went on its own). Raises if it stays for any
+    other reason.
+    """
+    for a in addrs:
+        sh(duthost, "sudo config interface ip remove {} {}".format(iface, a))
+        removed.append(a)
+
+    def gone():
+        return asic_count(duthost, "ROUTER_INTERFACE") == rifs_after
+
+    if wait_until(timeout, 2, 0, gone):
+        return []
+    held = neighbors_holding_rif(duthost, iface, addrs)
+    if not held:
+        raise AssertionError("timed out after {}s waiting for the {} RIF to go; no neighbor in {} holds it".format(
+            timeout, iface, addrs))
+    logger.warning("the %s RIF is held by neighbors %s that outlived its addresses (%s); deleting them", iface, held,
+                   STALE_RIF_NEIGH_ISSUE)
+    for ip, _state in held:
+        sh(duthost, "sudo ip neigh del {} dev {}".format(ip, iface), check=False)
+    wait_for(timeout, 2, gone, "the {} RIF to go once the neighbors {} holding it were deleted".format(iface, held))
+    return ["{} {}".format(ip, state) for ip, state in held]
 
 
 def release_port(duthost, port, own_ips):
