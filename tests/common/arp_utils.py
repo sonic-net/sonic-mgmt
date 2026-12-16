@@ -312,4 +312,7 @@ def run_wr_arp_test(request, duthost, ptfhost, creds, advance=False, ferret_endp
     finally:
         # Always capture logs after the warm-reboot attempt, regardless of whether
         # it succeeded, failed, or the DUT never rebooted.
-        fetch_wr_arp_logs(request.node.name, duthost)
+        try:
+            fetch_wr_arp_logs(request.node.name, duthost)
+        except OSError as error:
+            logger.warning("Failed to collect warm-reboot ARP logs for %s: %s", request.node.name, error)
