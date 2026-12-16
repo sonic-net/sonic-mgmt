@@ -229,6 +229,29 @@ def test_rocev2_qp_fairness_dcqcn(
     # Scoped to lossless_dscps so the lossy rank2 (may legitimately drop) is excluded.
     byq_df = build_rate_fairness_by_queue(merged_df[merged_df["ip_dscp"].isin(lossless_dscps)])
     logger.info(f"Per-queue DWRR-weighted fairness:\n{tabulate(byq_df, headers='keys', tablefmt='psql')}")
+    # Cross-queue DWRR assertion. byq_df's water-fill is vacuous as a check:
+    # its `offered` is the throttled Tx, which == Rx under lossless, so pct_err is ~0 for any
+    # split. Assert the weights directly: in this 100% line-rate incast every queue carrying
+    # traffic is backlogged, so each queue's expected share is the egress pipe split by DWRR
+    # weight (cap * weight / sum_weights); compare measured rx to that. Ports with <2 backlogged
+    # queues are left to the within-queue check.
+    ratio_rows = []
+    for port, grp in byq_df.groupby("port_rx"):
+        live = grp[(pd.to_numeric(grp["rx_rate"], errors="coerce") > 0)
+                   & (pd.to_numeric(grp["weight"], errors="coerce") > 0)]
+        if len(live) < 2:
+            continue
+        cap = live["rx_rate"].sum()
+        wsum = live["weight"].sum()
+        for _, r in live.iterrows():
+            exp = cap * r["weight"] / wsum if wsum else float("nan")
+            ratio_rows.append({
+                "port_rx": port, "tc": int(r["tc"]), "weight": r["weight"],
+                "rx_rate": round(r["rx_rate"], 3), "expected_rate": round(exp, 3),
+                "pct_err": round(abs(r["rx_rate"] - exp) / exp * 100, 2) if exp else float("nan"),
+            })
+    ratio_df = pd.DataFrame(ratio_rows)
+    logger.info(f"Cross-queue DWRR weight fairness:\n{tabulate(ratio_df, headers='keys', tablefmt='psql')}")
     within_rows = []
     for q in used_lossless:
         summ, per = build_rank_fairness(merged_df, dsps=[priority_to_dscp[q]], by="port_tx",
@@ -319,12 +342,13 @@ def test_rocev2_qp_fairness_dcqcn(
                 f"Few/no PFC on lossless priority {used_lossless} (DCQCN)",
                 f"DUT Tx PFC should be <= {PFC_TOLERANCE_FRAMES} on {used_lossless} under DCQCN",
                 override_df=pfc_sum_df),
-        # --- Fairness: weight-aware cross-queue (always); within-queue only with >=2 ranks/queue ---
+        # --- Fairness: weight-aware cross-queue (direct weight ratio); within-queue below ---
         make_check(f"pct_err > {FAIRNESS_DEVIATION_PCT}",
-                ["port_rx", "tc", "weight", "n_flows", "offered", "rx_rate", "expected_rate", "pct_err"],
-                "Cross-queue DWRR-weighted rate fairness",
-                f"each lossless queue must be within {FAIRNESS_DEVIATION_PCT}% of its DWRR-weighted share",
-                override_df=byq_df),
+                ["port_rx", "tc", "weight", "rx_rate", "expected_rate", "pct_err"],
+                "Cross-queue DWRR weight fairness (backlogged lossless queues)",
+                f"each backlogged lossless queue's rx_rate must be within {FAIRNESS_DEVIATION_PCT}% "
+                f"of its DWRR-weighted share of the egress pipe (rx_Q3:rx_Q4 tracks the weights)",
+                override_df=ratio_df),
     ]
     # Within-queue fairness needs >=2 ranks per queue; with 1 rank/queue (e.g. dual_q3q4 on a
     # 4-port box) build_rank_fairness is vacuous, so assert only the cross-queue oracle there
