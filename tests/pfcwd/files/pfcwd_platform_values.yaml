@@ -1,0 +1,23 @@
+# PFC watchdog platform values (the "Platform values" section of docs/testplan/pfcwd/PFCWD_HW_RECOVERY.md).
+# The format is described in tests/common/helpers/pfcwd_platform.py; add an entry only with hardware evidence.
+
+- hwskus: ["NH-4010*"]
+  sai_versions: ["16.1.0.0.0.0.0.0"]
+  # Measured with automatic detection-timer granularity and recovery that ends with the pause turned on.
+  hardware:
+    detection_window:
+      rule: step
+      steps: [{up_to_ms: 14, step_ms: 1}, {up_to_ms: 140, step_ms: 10}, {step_ms: 100}]
+      max_count: 15
+    hw_detection_time: window_start
+    # Deadlocks are scanned every 100 ms.
+    detection_report_delay_ms: 100
+    recovery_model: pause_ends
+    # The first deadlock scan after the pause stops, then orchagent's report.
+    restore_window: {min: [0, 0], max: [0, 300]}
+
+- hwskus: ["NH-4010*"]
+  chip_reads: broadcom_xgs
+  # orchagent's software watchdog with the Broadcom detect script.
+  software:
+    detection: poll_count

@@ -3,8 +3,14 @@
 """
 Script to generate PFC packets.
 
+With --duration-ms it sends one storm of that length on one interface at --fps, paced by the CPU clock, and prints
+one line of JSON: frames sent, the largest gap and how many gaps exceeded --max-gap-us. Run that pinned to an idle
+CPU at real-time priority; the send path can still stall past a pause, so the caller checks each storm on the DUT.
 """
 import binascii
+import errno
+import gc
+import json
 import sys
 import optparse
 import logging
@@ -19,6 +25,57 @@ logger.setLevel(logging.DEBUG)
 
 # Maximum number of processes to be created
 MAX_PROCESS_NUM = 4
+PACKET_QDISC_BYPASS = 20
+SOL_PACKET = 263
+clock = getattr(time, 'perf_counter', time.time)
+
+
+def report(**fields):
+    sys.stdout.write(json.dumps(fields) + "\n")
+    sys.stdout.flush()
+
+
+def send_until(sock, packet, end):
+    """Send one frame, retrying while the CPU port queue is full; False if the storm's time runs out first."""
+    while True:
+        try:
+            sock.send(packet)
+            return True
+        except EnvironmentError as exc:
+            if exc.errno not in (errno.ENOBUFS, errno.EAGAIN):
+                report(error=str(exc))
+                sys.exit(1)
+            if clock() >= end:
+                return False
+
+
+def send_paced(interface, packet, fps, duration_ms, max_gap_us):
+    """One storm of duration_ms at fps frames a second; reports what was sent."""
+    sock = socket(AF_PACKET, SOCK_RAW)
+    sock.bind((interface, 0))
+    sock.setsockopt(SOL_PACKET, PACKET_QDISC_BYPASS, 1)
+    gc.disable()    # a collection pause is longer than the pause a frame holds
+    interval = 1.0 / fps
+    sent, last, max_gap, long_gaps = 0, None, 0.0, 0
+    start_wall = time.time()
+    start = clock()
+    end = start + duration_ms / 1000.0
+    slot = start
+    while slot < end:
+        while clock() < slot:
+            pass
+        if not send_until(sock, packet, end):
+            break   # the storm's time ran out while the CPU port queue was full; that frame was not sent
+        now = clock()
+        if last is not None:
+            gap = now - last
+            max_gap = max(max_gap, gap)
+            long_gaps += gap * 1e6 > max_gap_us
+        last = now
+        sent += 1
+        slot += interval
+    report(start_wall=start_wall, elapsed_ms=(clock() - start) * 1000.0, sent=sent, max_gap_us=max_gap * 1e6,
+           long_gaps=long_gaps)
 
 
 class PacketSender():
@@ -80,6 +137,11 @@ def main():
                       help="Interval sending pfc frame", metavar="send_pfc_frame_interval", default=0)
     parser.add_option("-m", "--multiprocess", action="store_true", dest="multiprocess",
                       help="Use multiple processes to send packets", default=False)
+    parser.add_option("--duration-ms", type="float", dest="duration_ms",
+                      help="Send one paced storm of this length on one interface instead of -n frames")
+    parser.add_option("--fps", type="int", dest="fps", help="Frames per second of the paced storm")
+    parser.add_option("--max-gap-us", type="float", dest="max_gap_us",
+                      help="Longest gap that keeps the port paused, for the paced storm's report")
 
     (options, args) = parser.parse_args()
 
@@ -106,6 +168,9 @@ def main():
         sys.exit(1)
 
     interfaces = options.interface.split(',')
+    if options.duration_ms is not None and (len(interfaces) != 1 or options.multiprocess or not options.fps
+                                            or options.max_gap_us is None):
+        parser.error("--duration-ms needs one interface, --fps and --max-gap-us, and no --multiprocess")
 
     # Configure logging
     handler = logging.handlers.SysLogHandler(address=(options.rsyslog_server, 514))
@@ -178,7 +243,10 @@ def main():
     logger.debug(pre_str + '_STORM_DEBUG')
 
     # Start sending PFC pause frames
-    if options.multiprocess:
+    if options.duration_ms is not None:
+        logger.debug(pre_str + '_STORM_START')
+        send_paced(interfaces[0], packet, options.fps, options.duration_ms, options.max_gap_us)
+    elif options.multiprocess:
         senders = []
         interface_slices = [[] for i in range(MAX_PROCESS_NUM)]
         for i in range(0, len(interfaces)):
