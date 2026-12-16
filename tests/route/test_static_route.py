@@ -25,6 +25,7 @@ from tests.common import config_reload
 from tests.common.reboot import reboot
 from tests.common.mellanox_data import is_mellanox_device, is_issu_enabled
 from tests.common.plugins.allure_wrapper import allure_step_wrapper as allure
+from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer
 import ptf.testutils as testutils
 import ptf.mask as mask
 import ptf.packet as packet
@@ -539,6 +540,31 @@ def get_nexthops(duthost, tbinfo, ipv6=False, count=1):
     )
 
 
+def get_directly_connected_nexthop(duthost, tbinfo, ipv6=False):
+    """Pick a T1-facing PortChannel interface and its real BGP neighbor IP as a
+    directly-connected nexthop.
+
+    Unlike a VLAN member port (whose SVI stays up as long as any other member is
+    still up), a PortChannel uplink is a point-to-point L3 interface: shutting it
+    down removes its connected subnet from the RIB entirely, regardless of how
+    many physical members back it. The peer address is already live (it is the
+    real, BGP-peered T1 neighbor), so no ptfhost-side IP/ARP setup is needed.
+
+    Returns:
+        tuple: (nexthop_addr, dut_ifname)
+    """
+    mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
+    version = 6 if ipv6 else 4
+    pc_pairs = [
+        (pc['peer_addr'], pc['attachto'])
+        for pc in mg_facts['minigraph_portchannel_interfaces']
+        if ipaddress.ip_address(pc['peer_addr']).version == version
+    ]
+    pytest_require(pc_pairs, "No {} T1-facing PortChannel interface found".format("ipv6" if ipv6 else "ipv4"))
+
+    return random.choice(pc_pairs)
+
+
 def test_static_route(rand_selected_dut, rand_unselected_dut, ptfadapter, ptfhost, tbinfo,
                       setup_standby_ports_on_rand_unselected_tor, # noqa F811
                       toggle_all_simulator_ports_to_rand_selected_tor_m, is_route_flow_counter_supported): # noqa F811
@@ -756,6 +782,10 @@ def test_static_route_removal_after_config_reload(rand_selected_dut, rand_unsele
     3. After config reload, the route is no longer in the kernel routing table
     4. The route is no longer advertised to BGP neighbors
     """
+    if is_ipv6_only_topology(tbinfo):
+        pytest.skip("Will not program IPv4 static route on IPv6-only topology; "
+                    "covered by test_static_route_removal_after_config_reload_ipv6")
+
     duthost = rand_selected_dut
     unselected_duthost = rand_unselected_dut
     is_dual_tor = 'dualtor' in tbinfo['topo']['name'] and unselected_duthost is not None
@@ -888,6 +918,10 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
     is performed, the route still exists in the kernel because no daemon clears it.
 
     This test validates both IPv4 and IPv6 blackhole routes.
+
+    It also retains a blackhole-only IPv6 static route (only 'blackhole=true', no 'nexthop')
+    across config reload and verifies the route remains installed, staticroutebfd (when
+    configured) stays running with a stable PID, and staticroutebfd logs no traceback.
     """
     duthost = rand_selected_dut
     unselected_duthost = rand_unselected_dut
@@ -895,17 +929,19 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
 
     ipv4_prefix = "7.7.7.0/24"
     ipv6_prefix = "1000::/120"
+    blackhole_fields = 'blackhole true distance 0 ifname "" nexthop blackhole nexthop-vrf ""'
+    # Blackhole-only route: no 'nexthop' field, key in "<vrf>|<prefix>" form
+    blackhole_only_prefix = "1000:7::/120"
+    blackhole_only_key = "default|{}".format(blackhole_only_prefix)
 
-    def add_blackhole_route(prefix, ipv6=False):
+    def add_blackhole_route(prefix, ipv6=False, fields=blackhole_fields):
         """Add a blackhole static route via CONFIG_DB."""
         duthost.shell(
-            'sonic-db-cli CONFIG_DB hmset "STATIC_ROUTE|{}" '
-            'blackhole true distance 0 ifname "" nexthop blackhole nexthop-vrf ""'.format(prefix)
+            'sonic-db-cli CONFIG_DB hmset "STATIC_ROUTE|{}" {}'.format(prefix, fields)
         )
         if is_dual_tor and unselected_duthost:
             unselected_duthost.shell(
-                'sonic-db-cli CONFIG_DB hmset "STATIC_ROUTE|{}" '
-                'blackhole true distance 0 ifname "" nexthop blackhole nexthop-vrf ""'.format(prefix)
+                'sonic-db-cli CONFIG_DB hmset "STATIC_ROUTE|{}" {}'.format(prefix, fields)
             )
 
     def remove_blackhole_route(prefix):
@@ -927,10 +963,25 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
         output = duthost.shell(cmd, module_ignore_errors=True)["stdout"]
         return prefix in output
 
+    def get_staticroutebfd_status():
+        """Return the supervisorctl status of staticroutebfd in the bgp container."""
+        return duthost.shell("docker exec bgp supervisorctl status staticroutebfd",
+                             module_ignore_errors=True)["stdout"]
+
+    def get_staticroutebfd_pid():
+        """Return the PID of staticroutebfd, or None if it is not RUNNING."""
+        match = re.search(r"RUNNING\s+pid (\d+)", get_staticroutebfd_status())
+        return match.group(1) if match else None
+
+    loganalyzer = LogAnalyzer(ansible_host=duthost, marker_prefix="test_static_route_blackhole_only")
+    loganalyzer.match_regex = [r".*staticroutebfd.*Traceback.*"]
+    marker = loganalyzer.init()
+
     try:
         # Step 1: Add blackhole routes and save config
         add_blackhole_route(ipv4_prefix, ipv6=False)
         add_blackhole_route(ipv6_prefix, ipv6=True)
+        add_blackhole_route(blackhole_only_key, ipv6=True, fields="blackhole true")
         time.sleep(5)
 
         # Verify routes are present
@@ -942,10 +993,14 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
             wait_until(30, 5, 0, check_blackhole_route_present, ipv6_prefix, True),
             "IPv6 blackhole route {} not found after adding".format(ipv6_prefix)
         )
+        pytest_assert(
+            wait_until(30, 5, 0, check_blackhole_route_present, blackhole_only_prefix, True),
+            "Blackhole-only route {} not found after adding".format(blackhole_only_prefix)
+        )
 
         duthost.shell('config save -y')
 
-        # Step 2: Remove blackhole routes and save
+        # Step 2: Remove blackhole routes and save. The blackhole-only route stays in the saved config.
         remove_blackhole_route(ipv4_prefix)
         remove_blackhole_route(ipv6_prefix)
         duthost.shell('config save -y')
@@ -972,10 +1027,31 @@ def test_static_route_blackhole_removal_after_config_reload(rand_selected_dut, r
         check_route_redistribution(duthost, ipv4_prefix, ipv6=False, removed=True)
         check_route_redistribution(duthost, ipv6_prefix, ipv6=True, removed=True)
 
+        # Step 6: Verify the blackhole-only route is back and staticroutebfd did not crash on it
+        pytest_assert(
+            wait_until(60, 5, 0, check_blackhole_route_present, blackhole_only_prefix, True),
+            "Blackhole-only route {} not found after config reload".format(blackhole_only_prefix)
+        )
+        status = get_staticroutebfd_status()
+        logger.info("staticroutebfd status after config reload: {}".format(status))
+        # supervisorctl reports "no such process" when staticroutebfd is not configured in the bgp container
+        if "no such process" not in status:
+            pytest_assert(
+                wait_until(60, 5, 0, lambda: get_staticroutebfd_pid() is not None),
+                "staticroutebfd is not running after config reload: {}".format(get_staticroutebfd_status())
+            )
+            pid = get_staticroutebfd_pid()
+            pytest_assert(
+                pid is not None and not wait_until(20, 5, 0, lambda: get_staticroutebfd_pid() != pid),
+                "staticroutebfd restarted (PID was {}): {}".format(pid, get_staticroutebfd_status())
+            )
+        loganalyzer.analyze(marker)
+
     finally:
         # Cleanup: Ensure routes are removed
         remove_blackhole_route(ipv4_prefix)
         remove_blackhole_route(ipv6_prefix)
+        remove_blackhole_route(blackhole_only_key)
         duthost.shell('config save -y')
 
 
@@ -1056,3 +1132,136 @@ def test_static_route_no_bgp_churn(rand_selected_dut, clear_static_route, tbinfo
             f"Routes from swss delta {routes} do not match expected prefixes {prefixes}")
         logger.info(f"swss.rec ROUTE_TABLE prefixes: {routes}")
         logger.info(f"swss.rec delta raw:\n{delta}")  # noqa: E231
+
+
+@pytest.mark.parametrize("ipv6", [False, True], ids=["ipv4", "ipv6"])
+def test_static_route_bgp_withdraw_on_interface_down(rand_selected_dut, ptfadapter, ptfhost, tbinfo, ipv6):
+    """A directly-resolved static route must be withdrawn from BGP when its nexthop-owning
+    interface goes down, and re-advertised once the interface comes back up.
+    """
+    duthost = rand_selected_dut
+    pytest_require(tbinfo["topo"]["type"] == "t0", "Only supported on t0 topology")
+    pytest_require(not is_dualtor(tbinfo), "Not supported on dualtor topology")
+    if not ipv6 and is_ipv6_only_topology(tbinfo):
+        pytest.skip("Will not program IPv4 static route on IPv6-only topology")
+
+    prefix = "6000:1::/64" if ipv6 else "60.60.60.0/24"
+    nexthop_addr, dut_ifname = get_directly_connected_nexthop(duthost, tbinfo, ipv6=ipv6)
+
+    clear_arp_ndp(duthost, ipv6=ipv6)
+
+    try:
+        apply_static_route_config(duthost, None, prefix, [nexthop_addr], op="add")
+        duthost.shell("timeout 1 ping{} -c 1 -w 1 {}".format(" -6" if ipv6 else "", nexthop_addr),
+                      module_ignore_errors=True)
+
+        check_static_route(duthost, prefix, [nexthop_addr], ipv6=ipv6)
+        check_route_redistribution(duthost, prefix, ipv6=ipv6)
+
+        duthost.shutdown(dut_ifname)
+        try:
+            pytest_assert(
+                wait_until(60, 5, 0, check_static_route_removed, duthost, prefix, ipv6),
+                "Static route {} still installed after nexthop interface {} was shut down".format(
+                    prefix, dut_ifname)
+            )
+            check_route_redistribution(duthost, prefix, ipv6=ipv6, removed=True)
+        finally:
+            duthost.no_shutdown(dut_ifname)
+            # A failed removal check still reaches this finally. Wait for the T1 session
+            # before the next case; the outer cleanup only checks the route is gone.
+            pytest_assert(
+                wait_until(300, 10, 0, duthost.check_bgp_session_state, [nexthop_addr]),
+                "BGP session with {} did not recover after {} was brought back up".format(
+                    nexthop_addr, dut_ifname)
+            )
+
+        pytest_assert(
+            wait_until(60, 5, 0, lambda: not check_static_route_removed(duthost, prefix, ipv6)),
+            "Static route {} was not reinstalled after nexthop interface {} came back up".format(
+                prefix, dut_ifname)
+        )
+        check_static_route(duthost, prefix, [nexthop_addr], ipv6=ipv6)
+        check_route_redistribution(duthost, prefix, ipv6=ipv6)
+    finally:
+        apply_static_route_config(duthost, None, prefix, op="del")
+        check_route_redistribution(duthost, prefix, ipv6=ipv6, removed=True)
+        clear_arp_ndp(duthost, ipv6=ipv6)
+
+
+@pytest.mark.parametrize("ipv6", [False, True], ids=["ipv4", "ipv6"])
+def test_recursive_static_route_bgp_withdraw_on_interface_down(rand_selected_dut, ptfadapter, ptfhost, tbinfo, ipv6):
+    """A recursive static route (resolved over another static route) must be withdrawn from BGP
+    once the directly connected nexthop behind the chain becomes unreachable, and re-advertised
+    once the interface backing that nexthop comes back up.
+    """
+    duthost = rand_selected_dut
+    pytest_require(tbinfo["topo"]["type"] == "t0", "Only supported on t0 topology")
+    pytest_require(not is_dualtor(tbinfo), "Not supported on dualtor topology")
+    if not ipv6 and is_ipv6_only_topology(tbinfo):
+        pytest.skip("Will not program IPv4 static route on IPv6-only topology")
+
+    if ipv6:
+        inner_prefix, inner_nh_for_outer, outer_prefix = "7000:1::1/128", "7000:1::1", "8000:1::/64"
+    else:
+        inner_prefix, inner_nh_for_outer, outer_prefix = "70.70.70.1/32", "70.70.70.1", "80.80.80.0/24"
+
+    nexthop_addr, dut_ifname = get_directly_connected_nexthop(duthost, tbinfo, ipv6=ipv6)
+
+    clear_arp_ndp(duthost, ipv6=ipv6)
+
+    try:
+        # Inner route: directly connected nexthop. Outer route: recursively resolved via inner route.
+        apply_static_route_config(duthost, None, inner_prefix, [nexthop_addr], op="add")
+        apply_static_route_config(duthost, None, outer_prefix, [inner_nh_for_outer], op="add")
+
+        duthost.shell("timeout 1 ping{} -c 1 -w 1 {}".format(" -6" if ipv6 else "", nexthop_addr),
+                      module_ignore_errors=True)
+
+        check_static_route(duthost, inner_prefix, [nexthop_addr], ipv6=ipv6)
+        check_static_route(duthost, outer_prefix, [inner_nh_for_outer], ipv6=ipv6)
+        check_route_redistribution(duthost, inner_prefix, ipv6=ipv6)
+        check_route_redistribution(duthost, outer_prefix, ipv6=ipv6)
+
+        duthost.shutdown(dut_ifname)
+        try:
+            pytest_assert(
+                wait_until(60, 5, 0, check_static_route_removed, duthost, inner_prefix, ipv6),
+                "Inner static route {} still installed after nexthop interface {} was shut down".format(
+                    inner_prefix, dut_ifname)
+            )
+            pytest_assert(
+                wait_until(60, 5, 0, check_static_route_removed, duthost, outer_prefix, ipv6),
+                "Recursive static route {} still installed after nexthop interface {} was shut down".format(
+                    outer_prefix, dut_ifname)
+            )
+            check_route_redistribution(duthost, inner_prefix, ipv6=ipv6, removed=True)
+            check_route_redistribution(duthost, outer_prefix, ipv6=ipv6, removed=True)
+        finally:
+            duthost.no_shutdown(dut_ifname)
+            # A failed removal check still reaches this finally. Wait for the T1 session
+            # before the next case; the outer cleanup only checks the routes are gone.
+            pytest_assert(
+                wait_until(300, 10, 0, duthost.check_bgp_session_state, [nexthop_addr]),
+                "BGP session with {} did not recover after {} was brought back up".format(
+                    nexthop_addr, dut_ifname)
+            )
+
+        pytest_assert(
+            wait_until(60, 5, 0, lambda: not check_static_route_removed(duthost, inner_prefix, ipv6)),
+            "Inner static route {} was not reinstalled after nexthop interface {} came back up".format(
+                inner_prefix, dut_ifname)
+        )
+        pytest_assert(
+            wait_until(60, 5, 0, lambda: not check_static_route_removed(duthost, outer_prefix, ipv6)),
+            "Recursive static route {} was not reinstalled after nexthop interface {} came back up".format(
+                outer_prefix, dut_ifname)
+        )
+        check_route_redistribution(duthost, inner_prefix, ipv6=ipv6)
+        check_route_redistribution(duthost, outer_prefix, ipv6=ipv6)
+    finally:
+        apply_static_route_config(duthost, None, outer_prefix, op="del")
+        apply_static_route_config(duthost, None, inner_prefix, op="del")
+        check_route_redistribution(duthost, inner_prefix, ipv6=ipv6, removed=True)
+        check_route_redistribution(duthost, outer_prefix, ipv6=ipv6, removed=True)
+        clear_arp_ndp(duthost, ipv6=ipv6)

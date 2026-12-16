@@ -53,15 +53,15 @@ def get_sci(macaddress, port_identifer=1):
     return sci
 
 
-QUERY_MACSEC_PORT = "sonic-db-cli {} APPL_DB HGETALL 'MACSEC_PORT_TABLE:{}'"
+QUERY_MACSEC_PORT = "sonic-db-cli -s {} APPL_DB HGETALL 'MACSEC_PORT_TABLE:{}'"
 
-QUERY_MACSEC_INGRESS_SC = "sonic-db-cli {} APPL_DB HGETALL 'MACSEC_INGRESS_SC_TABLE:{}:{}'"
+QUERY_MACSEC_INGRESS_SC = "sonic-db-cli -s {} APPL_DB HGETALL 'MACSEC_INGRESS_SC_TABLE:{}:{}'"
 
-QUERY_MACSEC_EGRESS_SC = "sonic-db-cli {} APPL_DB HGETALL 'MACSEC_EGRESS_SC_TABLE:{}:{}'"
+QUERY_MACSEC_EGRESS_SC = "sonic-db-cli -s {} APPL_DB HGETALL 'MACSEC_EGRESS_SC_TABLE:{}:{}'"
 
-QUERY_MACSEC_INGRESS_SA = "sonic-db-cli {} APPL_DB HGETALL 'MACSEC_INGRESS_SA_TABLE:{}:{}:{}'"
+QUERY_MACSEC_INGRESS_SA = "sonic-db-cli -s {} APPL_DB HGETALL 'MACSEC_INGRESS_SA_TABLE:{}:{}:{}'"
 
-QUERY_MACSEC_EGRESS_SA = "sonic-db-cli {} APPL_DB HGETALL 'MACSEC_EGRESS_SA_TABLE:{}:{}:{}'"
+QUERY_MACSEC_EGRESS_SA = "sonic-db-cli -s {} APPL_DB HGETALL 'MACSEC_EGRESS_SA_TABLE:{}:{}:{}'"
 
 
 def getns_prefix(host, intf):
@@ -674,7 +674,10 @@ def get_macsec_counters(duthost, port):
 
 
 def clear_macsec_counters(duthost):
-    assert duthost.command("sonic-clear macsec")["failed"] is False
+    # don't let a raw RunAnsibleModuleFail hide the real error - assert with a readable message below
+    result = duthost.command("sonic-clear macsec", module_ignore_errors=True)
+    assert not result["failed"], \
+        "'sonic-clear macsec' failed on {}: {}".format(duthost.hostname, result.get("stderr", ""))
 
 
 __origin_dp_poll = testutils.dp_poll
