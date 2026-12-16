@@ -145,6 +145,7 @@ def filter_check_items(tbinfo, duthosts, check_items):
     if 'ft2' in tbinfo['topo']['name'] or \
         'lt2' in tbinfo['topo']['name'] or \
             't2' not in tbinfo['topo']['name'] or \
+            not duthosts.supervisor_nodes or \
             _is_voq_chassis(duthosts):
         if 'check_bfd_up_count' in filtered_check_items:
             filtered_check_items.remove('check_bfd_up_count')
