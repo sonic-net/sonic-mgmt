@@ -73,6 +73,24 @@ def test_bgp_session_flap_keeps_classic_topology_selection():
     assert script in result["t2_checker"]
 
 
+@pytest.mark.parametrize("feature,script", [
+    ("decap", "decap/test_subnet_decap.py"),
+    ("drop_packets", "drop_packets/test_configurable_drop_counters.py"),
+    ("fdb", "fdb/test_fdb_churn.py"),
+])
+def test_vlan_modules_preserve_classic_checker_selection(feature, script):
+    tests_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "tests")
+    )
+
+    result = collect_scripts_by_topology_type(feature, tests_dir)
+
+    assert script in result["t0_checker"]
+    assert script in result["dualtor_checker"]
+    assert script not in result.get("t1_checker", [])
+    assert script not in result.get("t2_checker", [])
+
+
 @pytest.fixture(scope="module")
 def topology_collection():
     """Load the real marker plugin without unrelated DUT fixture dependencies."""
