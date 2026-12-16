@@ -165,6 +165,7 @@ class AnsibleHostBase(object):
                 self.mgmt_ip = ansible_host
                 self.mgmt_ipv6 = ansible_hostv6
         self.hostname = hostname
+        self._host_module_lock = threading.RLock()
 
     def __getattr__(self, module_name):
         with _ansible_module_resolution_lock:
@@ -187,7 +188,6 @@ class AnsibleHostBase(object):
         filename, line_number, function_name, lines, index = inspect.getframeinfo(previous_frame)
 
         verbose = complex_args.pop('verbose', True)
-        module = self._get_ansible_module(module_name)
         if verbose:
             logger.debug(
                 "{}::{}#{}: [{}] AnsibleModule::{}, args={}, kwargs={}".format(
@@ -214,19 +214,21 @@ class AnsibleHostBase(object):
         module_ignore_errors = complex_args.pop('module_ignore_errors', False)
         module_async = complex_args.pop('module_async', False)
 
-        if module_async:
-            def run_module(module_args, complex_args):
-                with suppress_signal_registration_for_non_main_thread():
-                    return module(*module_args, **complex_args)[self.hostname]
-            pool = ThreadPool()
-            result = pool.apply_async(run_module, (module_args, complex_args))
-            return pool, result
-
         module_args = json.loads(json.dumps(module_args, cls=AnsibleHostBase.CustomEncoder))
         complex_args = json.loads(json.dumps(complex_args, cls=AnsibleHostBase.CustomEncoder))
 
-        with suppress_signal_registration_for_non_main_thread():
-            adhoc_res: AdHocResult = module(*module_args, **complex_args)
+        def _invoke_module():
+            with self._host_module_lock:
+                module = self._get_ansible_module(module_name)
+                with suppress_signal_registration_for_non_main_thread():
+                    return module(*module_args, **complex_args)
+
+        if module_async:
+            pool = ThreadPool()
+            result = pool.apply_async(lambda: _invoke_module()[self.hostname])
+            return pool, result
+
+        adhoc_res: AdHocResult = _invoke_module()
 
         if module_name == "meta":
             # The meta module is special in Ansible - it doesn't execute on remote hosts, it controls Ansible's behavior
