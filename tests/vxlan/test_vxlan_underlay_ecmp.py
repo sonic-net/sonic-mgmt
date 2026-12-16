@@ -416,9 +416,11 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
                 True,
                 check_underlay_ecmp=True)
         finally:
-            # Deletion of all static routes. Also done when the verification
-            # fails, so the following test cases do not inherit the routes or
-            # the narrowed t2_ports.
+            # Also when the verification fails, so that the following test cases
+            # do not inherit the narrowed t2_ports or the static routes. t2_ports
+            # first: a failing route deletion command must not skip it.
+            self.vxlan_test_setup[encap_type]['t2_ports'] = backup_t2_ports
+            # Deletion of all static routes
             gateway = all_t2_neighbors[t2_neighbor][outer_layer_version].lower()
             for _, nexthops in list(endpoint_nhmap.items()):
                 for nexthop in nexthops:
@@ -451,7 +453,6 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
                                 gateway))
 
                         self.vxlan_test_setup['duthost'].shell_cmds(cmds=static_route)
-            self.vxlan_test_setup[encap_type]['t2_ports'] = backup_t2_ports
 
         Logger.info(
             "Allow some time for recovery of default route"
