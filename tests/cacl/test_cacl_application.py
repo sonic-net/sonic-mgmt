@@ -1426,6 +1426,34 @@ def test_cacl_acl_loader(duthosts, enum_rand_one_per_hwsku_hostname, dummy_acl_r
     verify_cacl_show_acl_rule(duthost, dummy_acl_rules)
 
 
+def _caclmgrd_rules_quiescent(duthost):
+    """Return True once caclmgrd has finished applying rules in all namespaces."""
+    final_rule = "-A OUTPUT -o lo -p tcp -m tcp --dport 2601 -j DROP"
+    systemctl_output = duthost.command("sudo systemctl status caclmgrd")["stdout"]
+    if "active (running)" not in systemctl_output:
+        return False
+
+    # Wait until caclmgrd is no longer actively running iptables/ip6tables subprocesses
+    cgroup_section = systemctl_output.split("\n\n", 1)[0]
+    if re.search(r"\bip6?tables\b", cgroup_section):
+        return False
+
+    asic_ids = [None]
+    if duthost.is_multi_asic:
+        asic_ids.extend(duthost.get_asic_ids())
+
+    for asic_id in asic_ids:
+        host_or_asic = duthost.get_asic_or_sonic_host(asic_id)
+        iptables_rules = host_or_asic.command("iptables -S")["stdout"].strip().split("\n")
+        if final_rule not in iptables_rules:
+            return False
+        ip6tables_rules = host_or_asic.command("ip6tables -S")["stdout"].strip().split("\n")
+        if not any("-m hl --hl-lt 2" in rule for rule in ip6tables_rules):
+            return False
+
+    return True
+
+
 def test_caclmgrd_syslog(duthosts, enum_rand_one_per_hwsku_hostname,):
     """
     Test case to verify that caclmgrd is logging iptables rules to syslog.
@@ -1442,6 +1470,13 @@ def test_caclmgrd_syslog(duthosts, enum_rand_one_per_hwsku_hostname,):
     # Wait for caclmgrd to be active
     wait_until(30, 5, 0, lambda: "active (running)" in duthost.command("sudo systemctl status caclmgrd")["stdout"])
 
+    # Wait for caclmgrd to finish programming iptables/ip6tables rules across all namespaces
+    # so it does not race with subsequent CACL verification tests on multi-ASIC platforms.
+    pytest_assert(
+        wait_until(CACL_RULE_SYNC_TIMEOUT, CACL_RULE_SYNC_INTERVAL, 0, _caclmgrd_rules_quiescent, duthost),
+        "caclmgrd did not finish programming iptables/ip6tables rules across all namespaces after restart"
+    )
+
     # Check the syslog for the presence of "iptables"
     syslog_output = duthost.command("sudo grep 'Issuing the following iptables commands:' /var/log/syslog")["stdout"]
 
@@ -1451,6 +1486,11 @@ def test_caclmgrd_syslog(duthosts, enum_rand_one_per_hwsku_hostname,):
 
     pytest_assert("iptables -P INPUT ACCEPT" in syslog_output,
                   "Syslog does not contain 'iptables -P INPUT ACCEPT' after restarting caclmgrd")
+    if duthost.is_multi_asic:
+        for ns in duthost.get_asic_namespace_list():
+            expected_ns_cmd = "ip netns exec {} iptables -P INPUT ACCEPT".format(ns)
+            pytest_assert(expected_ns_cmd in syslog_output,
+                          "Syslog does not contain '{}' after restarting caclmgrd".format(expected_ns_cmd))
     systemctl_output = duthost.command("sudo systemctl status caclmgrd")["stdout"]
     match = re.search(r'(caclmgrd.*?iptables)', systemctl_output)
     mux_match = re.search(r'(caclmgrd.*?mux)', systemctl_output)
