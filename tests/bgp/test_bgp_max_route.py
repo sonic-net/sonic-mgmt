@@ -404,8 +404,12 @@ def test_bgp_max_prefix_behavior(duthosts, rand_one_dut_hostname, af):
 
     finally:
         # Cleanup
-        remove_max_prefix_config(duthost, target_neighbor, use_frr=use_frr)
-        if group_max_prefix:
-            run_bgp_af_command(duthost, target_neighbor, group_max_prefix)
-        restart_bgp_session(duthost, neighbor=target_neighbor)
-        wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor)
+        try:
+            remove_max_prefix_config(duthost, target_neighbor, use_frr=use_frr)
+        finally:
+            try:
+                if group_max_prefix:
+                    run_bgp_af_command(duthost, target_neighbor, group_max_prefix)
+            finally:
+                restart_bgp_session(duthost, neighbor=target_neighbor)
+                wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor)
