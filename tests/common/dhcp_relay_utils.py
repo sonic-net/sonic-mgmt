@@ -258,7 +258,7 @@ def query_dhcpmon_counter_result(duthost, query_key, is_v6=False):
     'Request':'0','Confirm':'0','Renew':'0','Rebind':'0','Reply':'0','Release':'0','Decline':'0','Reconfigure':'0',
     'Information-Request':'0','Relay-Forward':'0','Relay-Reply':'0','Malformed':'0'}"}
     '''
-    counters_query_string = 'sonic-db-cli COUNTERS_DB hgetall "DHCP{}_COUNTER_TABLE:{}"' \
+    counters_query_string = 'sonic-db-cli -s COUNTERS_DB hgetall "DHCP{}_COUNTER_TABLE:{}"' \
                             .format("V6" if is_v6 else "V4", query_key)
     shell_result = json.loads(
         duthost.shell(counters_query_string)['stdout'].replace("\"", "").replace("'", "\"")
@@ -610,8 +610,8 @@ def sonic_dhcpv4_flag_config_and_unconfig(duthost, dhcpv4_config_flag=False):
     """
     Enable or disable the SONiC DHCPv4 feature flag and restart the DHCP service on the DUT.
     """
-    duthost.shell('sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "{}"'
-                  .format(dhcpv4_config_flag))
+    duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hset '
+                  '"DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "{}"'.format(dhcpv4_config_flag))
 
     if dhcpv4_config_flag:
         relay_types = ['sonic']
@@ -673,6 +673,7 @@ def use_isc_dhcpv4_relay(duthost):
 
     # Restore the fields written here before the outer checkpoint rollback. GCU
     # otherwise removes each temporary helper separately and restarts the relay repeatedly.
+    config_db_write = "sonic-db-cli -s --authenticate CONFIG_DB"
     with ExitStack() as restore:
         for vlan, vlan_config in config.get("VLAN", {}).items():
             helpers = native.get(vlan, {}).get("dhcpv4_servers")
@@ -681,18 +682,18 @@ def use_isc_dhcpv4_relay(duthost):
                 continue
             key = shlex.quote("VLAN|" + vlan)
             if legacy_helpers is None:
-                restore.callback(duthost.shell, f"sonic-db-cli CONFIG_DB hdel {key} dhcp_servers@")
+                restore.callback(duthost.shell, f"{config_db_write} hdel {key} dhcp_servers@")
             else:
                 previous = shlex.quote(",".join(legacy_helpers))
-                restore.callback(duthost.shell, f"sonic-db-cli CONFIG_DB hset {key} dhcp_servers@ {previous}")
+                restore.callback(duthost.shell, f"{config_db_write} hset {key} dhcp_servers@ {previous}")
             values = shlex.quote(",".join((legacy_helpers or []) + helpers))
-            duthost.shell(f"sonic-db-cli CONFIG_DB hset {key} dhcp_servers@ {values}")
+            duthost.shell(f"{config_db_write} hset {key} dhcp_servers@ {values}")
 
         field = '"DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay"'
         if selector is None:
-            restore.callback(duthost.shell, f"sonic-db-cli CONFIG_DB hdel {field}")
+            restore.callback(duthost.shell, f"{config_db_write} hdel {field}")
         else:
-            restore.callback(duthost.shell, f"sonic-db-cli CONFIG_DB hset {field} {shlex.quote(str(selector))}")
+            restore.callback(duthost.shell, f"{config_db_write} hset {field} {shlex.quote(str(selector))}")
         sonic_dhcpv4_flag_config_and_unconfig(duthost, False)
         yield
 
@@ -775,7 +776,8 @@ def sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data, socket_check=True):
             if vlan in current:
                 # The update CLI appends addresses. Replace the test VLAN's list without touching its other fields.
                 key = shlex.quote("DHCPV4_RELAY|" + vlan)
-                duthost.shell(f"sonic-db-cli CONFIG_DB hset {key} dhcpv4_servers@ {dhcp_servers}")
+                duthost.shell("sonic-db-cli -s --authenticate CONFIG_DB hset "
+                              f"{key} dhcpv4_servers@ {dhcp_servers}")
             else:
                 duthost.shell(f"config dhcpv4_relay add --dhcpv4-servers {dhcp_servers} {shlex.quote(vlan)}")
 

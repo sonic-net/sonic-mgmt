@@ -11,6 +11,7 @@ import pytest
 
 
 TESTS = Path(__file__).resolve().parents[2]
+CONFIG_DB_WRITE = "sonic-db-cli -s --authenticate CONFIG_DB"
 
 
 def load_functions(path, names, namespace):
@@ -84,10 +85,10 @@ def test_isc_restores_temporary_fields_before_checkpoint_rollback(relay_helpers,
 
     def check_restored_fields(duthost, checkpoint):
         dut.shell.assert_has_calls([
-            call("sonic-db-cli CONFIG_DB hset 'VLAN|Vlan1000' dhcp_servers@ 192.0.2.10"),
-            call(f'sonic-db-cli CONFIG_DB hset {field} "False"'),
-            call(f"sonic-db-cli CONFIG_DB {restore_selector}"),
-            call("sonic-db-cli CONFIG_DB hdel 'VLAN|Vlan1000' dhcp_servers@"),
+            call(f"{CONFIG_DB_WRITE} hset 'VLAN|Vlan1000' dhcp_servers@ 192.0.2.10"),
+            call(f'{CONFIG_DB_WRITE} hset {field} "False"'),
+            call(f"{CONFIG_DB_WRITE} {restore_selector}"),
+            call(f"{CONFIG_DB_WRITE} hdel 'VLAN|Vlan1000' dhcp_servers@"),
         ])
 
     relay_helpers["rollback_or_reload"].side_effect = check_restored_fields
@@ -115,13 +116,13 @@ def test_isc_case_recovers_ipv4_helpers_with_an_existing_ipv6_helper(relay_helpe
 
     with relay_helpers["use_isc_dhcpv4_relay"](dut):
         assert dut.shell.call_args_list == [
-            call("sonic-db-cli CONFIG_DB hset 'VLAN|Vlan1000' dhcp_servers@ 2001:db8::1,192.0.2.10,192.0.2.11"),
-            call('sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "False"'),
+            call(f"{CONFIG_DB_WRITE} hset 'VLAN|Vlan1000' dhcp_servers@ 2001:db8::1,192.0.2.10,192.0.2.11"),
+            call(f'{CONFIG_DB_WRITE} hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "False"'),
         ]
 
     assert dut.shell.call_args_list[2:] == [
-        call('sonic-db-cli CONFIG_DB hdel "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay"'),
-        call("sonic-db-cli CONFIG_DB hset 'VLAN|Vlan1000' dhcp_servers@ 2001:db8::1"),
+        call(f'{CONFIG_DB_WRITE} hdel "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay"'),
+        call(f"{CONFIG_DB_WRITE} hset 'VLAN|Vlan1000' dhcp_servers@ 2001:db8::1"),
     ]
 
 
@@ -151,7 +152,7 @@ def test_switch_to_native_on_an_isc_default_image(relay_helpers):
 
     dut.shell.assert_has_calls([
         call("docker exec dhcp_relay supervisorctl status", module_ignore_errors=True),
-        call('sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "True"'),
+        call(f'{CONFIG_DB_WRITE} hset "DEVICE_METADATA|localhost" "has_sonic_dhcpv4_relay" "True"'),
     ])
     relay_helpers["restart_dhcp_service"].assert_called_once_with(dut, ["sonic"])
 

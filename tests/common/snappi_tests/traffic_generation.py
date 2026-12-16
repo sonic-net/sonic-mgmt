@@ -639,6 +639,15 @@ def check_for_crc_errors(api, snappi_extra_params):
     Returns:
         None
     """
+    if not hasattr(api, '_ixnetwork'):
+        # StatViewAssistant needs the IxNetwork REST client; gRPC-based snappi backends
+        # (e.g. GrpcApi) have no _ixnetwork attribute, so skip the check for them.
+        logger.warning(
+            "CRC check skipped for API type %s: the current implementation "
+            "requires IxNetwork REST statistics.",
+            type(api).__name__,
+        )
+        return
     ixnetwork = api._ixnetwork
     port_metrics = StatViewAssistant(ixnetwork, 'Port Statistics')
     for row in port_metrics.Rows:

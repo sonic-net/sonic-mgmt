@@ -122,7 +122,7 @@ def default_setup(duthost, vlan_intfs_list, relay_type):
     for vlan in vlan_intfs_list:
         helpers = ["192.0.{}.{}".format(vlan, i) for i in range(1, 5)]
         expected_content_dict[vlan] = helpers
-        cmds.append('sonic-db-cli CONFIG_DB hset "{}|Vlan{}" "{}@" "{}"'
+        cmds.append('sonic-db-cli -s --authenticate CONFIG_DB hset "{}|Vlan{}" "{}@" "{}"'
                     .format(table, vlan, field, ",".join(helpers)))
 
     duthost.shell_cmds(cmds=cmds)
