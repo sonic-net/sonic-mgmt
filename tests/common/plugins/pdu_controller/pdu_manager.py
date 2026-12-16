@@ -18,7 +18,13 @@
 """
 
 import logging
-from .snmp_pdu_controllers import get_pdu_controller
+import pysnmp
+if pysnmp.version[0] >= 5:
+    # Use pysnmp 5.x+ compatible implementation (includes 7.x)
+    from .snmp_pdu_controllers import get_pdu_controller
+else:
+    # Use pysnmp 4.x compatible implementation
+    from .snmp_pdu_controllers_legacy import get_pdu_controller
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +116,15 @@ class PduManager():
         where all of them contributes to the status of one PSU.
         """
         self.PSUs = {}
+        """
+        Track every PSU that was requested via add_controller, regardless of
+        whether the PSU was successfully built. This lets callers distinguish
+        between "PSU not configured in inventory" and "PSU configured but its
+        PDU controller could not be built (e.g. SNMP timeout)".
+
+        Mapping: psu_name -> {feed_name: {"peerdevice": <pdu>, "peerport": <port>}}
+        """
+        self.configured_psu_peers = {}
 
     def add_controller(self, psu_name, psu_peer, pdu_info, pdu_vars):
         """
@@ -122,10 +137,53 @@ class PduManager():
                 }
             }
         """
+        self.configured_psu_peers[psu_name] = psu_peer
         psu = PSU(psu_name, self.dut_hostname)
         if not psu.build_psu(psu_peer, pdu_info, pdu_vars):
             return
         self.PSUs[psu_name] = psu
+
+    def require_complete_power_coverage(self):
+        """Read-only admission check against every configured PSU/feed/outlet.
+
+        A partly built PSU is not complete power coverage. No trial power
+        operation is performed; resolution only proves configured coverage.
+        """
+        missing = []
+        for psu_name, peers in self.configured_psu_peers.items():
+            psu = self.PSUs.get(psu_name)
+            if not peers:
+                missing.append((psu_name, "no configured feeds"))
+            for feed_name in peers:
+                feed = psu.feeds.get(feed_name) if psu else None
+                if not feed or not feed.outlets or any(not outlet.get("outlet_id") for outlet in feed.outlets):
+                    missing.append((psu_name, feed_name))
+        if missing or not self.configured_psu_peers:
+            raise ValueError("Incomplete configured PDU power coverage: {}".format(missing))
+
+    def get_unreachable_psus(self):
+        """
+            @summary: Return PSUs that were configured (in inventory or
+                      connection graph) but whose PDU controller could not be
+                      built. The most common cause is the peer PDU being
+                      unreachable over SNMP, but it can also be missing
+                      pdu_info / pdu_vars or unsupported protocol.
+
+            @return: dict mapping unreachable psu_name -> list of unique peer
+                     PDU device names configured for that PSU. Returns an
+                     empty dict when every configured PSU is reachable.
+        """
+        unreachable = {}
+        for psu_name, psu_peer in self.configured_psu_peers.items():
+            if psu_name in self.PSUs:
+                continue
+            pdu_devices = []
+            for feed_info in psu_peer.values():
+                peerdevice = feed_info.get("peerdevice")
+                if peerdevice and peerdevice not in pdu_devices:
+                    pdu_devices.append(peerdevice)
+            unreachable[psu_name] = pdu_devices
+        return unreachable
 
     def _get_controller(self, outlet):
         return self.PSUs[outlet['psu_name']].feeds[outlet['feed_name']].controller
@@ -211,7 +269,7 @@ def _build_pdu_manager(pduman, pdu_links, pdu_info, pdu_vars):
     return len(pduman.PSUs) > 0
 
 
-def pdu_manager_factory(dut_hostname, pdu_links, pdu_info, pdu_vars):
+def pdu_manager_factory(dut_hostname, pdu_links, pdu_info, pdu_vars, require_complete=False):
     """
     factory method had 3 major inputs, pdu_hosts and pdu_vars are used for
     building from inventory, and conn_graph_facts and pdu_vars are used for building
@@ -230,7 +288,11 @@ def pdu_manager_factory(dut_hostname, pdu_links, pdu_info, pdu_vars):
     """
     logger.info('Creating pdu manager object')
     pduman = PduManager(dut_hostname)
-    if _build_pdu_manager(pduman, pdu_links, pdu_info, pdu_vars):
-        return pduman
-
-    return None
+    built = _build_pdu_manager(pduman, pdu_links, pdu_info, pdu_vars)
+    if require_complete:
+        if not pdu_links:
+            if pdu_info or pdu_vars:
+                raise ValueError("PDU metadata exists without explicit configured power links")
+            return None  # Explicitly empty wiring, not a failed resolution.
+        pduman.require_complete_power_coverage()
+    return pduman if built else None

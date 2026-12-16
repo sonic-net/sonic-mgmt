@@ -15,12 +15,12 @@ from tests.common.dualtor.dual_tor_utils import check_nexthops_single_downlink
 from tests.common.dualtor.dual_tor_utils import add_nexthop_routes, remove_static_routes
 from tests.common.dualtor.dual_tor_mock import set_mux_state
 from tests.common.dualtor.dual_tor_mock import is_mocked_dualtor
-from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports   # noqa F401
+from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports   # noqa: F401
 from tests.common.dualtor.server_traffic_utils import ServerTrafficMonitor
-from tests.common.dualtor.tunnel_traffic_utils import tunnel_traffic_monitor        # noqa F401
-from tests.common.fixtures.ptfhost_utils import run_icmp_responder                  # noqa F401
-from tests.common.fixtures.ptfhost_utils import run_garp_service                    # noqa F401
-from tests.common.fixtures.ptfhost_utils import change_mac_addresses                # noqa F401
+from tests.common.dualtor.tunnel_traffic_utils import tunnel_traffic_monitor        # noqa: F401
+from tests.common.fixtures.ptfhost_utils import run_icmp_responder                  # noqa: F401
+from tests.common.fixtures.ptfhost_utils import run_garp_service                    # noqa: F401
+from tests.common.fixtures.ptfhost_utils import change_mac_addresses                # noqa: F401
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
 
@@ -67,7 +67,7 @@ def neighbor_reachable(duthost, neighbor_ip):
 def test_active_tor_remove_neighbor_downstream_active(
     conn_graph_facts, ptfadapter, ptfhost, testbed_setup,
     rand_selected_dut, tbinfo, set_crm_polling_interval,
-    tunnel_traffic_monitor, vmhost      # noqa F811
+    tunnel_traffic_monitor, vmhost      # noqa: F811
 ):
     """
     @Verify those two scenarios:
@@ -80,7 +80,7 @@ def test_active_tor_remove_neighbor_downstream_active(
     @contextlib.contextmanager
     def remove_neighbor(ptfhost, duthost, server_ip, ip_version, neighbor_details):
         # restore ipv4 neighbor since it is statically configured
-        flush_neighbor_ct = flush_neighbor(duthost, server_ip, restore=ip_version == "ipv4" or "ipv6")
+        flush_neighbor_ct = flush_neighbor(duthost, server_ip, restore=ip_version == "ipv4")
         try:
             ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
             # stop garp_service since there is no equivalent in production
@@ -132,7 +132,7 @@ def test_active_tor_remove_neighbor_downstream_active(
             testutils.send(ptfadapter, int(ptf_t1_intf.strip("eth")), pkt, count=10)
     finally:
         # try to recover the removed neighbor so test_downstream_ecmp_nexthops could have a healthy mocked device
-        if removed_neighbor:
+        if removed_neighbor and removed_neighbor.get("lladdr"):
             if ip_version == "ipv4":
                 cmd = 'ip -4 neigh replace {} lladdr {} dev {}'\
                       .format(server_ip, removed_neighbor['lladdr'], removed_neighbor['dev'])
@@ -145,7 +145,7 @@ def test_active_tor_remove_neighbor_downstream_active(
 
 def test_downstream_ecmp_nexthops(
     ptfadapter, rand_selected_dut, tbinfo,
-    toggle_all_simulator_ports, tor_mux_intfs, ip_version   # noqa F811
+    toggle_all_simulator_ports, tor_mux_intfs, ip_version   # noqa: F811
 ):
     nexthops_count = 4
     set_mux_state(rand_selected_dut, tbinfo, 'active', tor_mux_intfs, toggle_all_simulator_ports)

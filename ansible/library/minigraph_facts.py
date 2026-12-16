@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/python
 from __future__ import print_function
 from ansible.module_utils.basic import AnsibleModule
 import calendar
@@ -298,7 +298,7 @@ def parse_host_loopback(dpg, hname):
         return lo_intfs
 
 
-def parse_dpg(dpg, hname):
+def parse_dpg(dpg, hname, config=None):
 
     def _parse_intf(intfname, ipprefix):
         ipn = ipaddress.IPNetwork(ipprefix)
@@ -370,15 +370,35 @@ def parse_dpg(dpg, hname):
             intfname = mgmtintf.find(str(QName(ns, "AttachTo"))).text
             ipprefix = mgmtintf.find(str(QName(ns1, "PrefixStr"))).text
             mgmtipn = ipaddress.IPNetwork(ipprefix)
-            # Ignore IPv6 management address
-            if mgmtipn.version == 6:
-                continue
-            ipaddr = mgmtipn.ip
-            prefix_len = str(mgmtipn.prefixlen)
-            ipmask = mgmtipn.netmask
             gwaddr = ipaddress.IPAddress(int(mgmtipn.network) + 1)
-            mgmt_intf = {'addr': ipaddr, 'alias': intfname,
-                         'prefixlen': prefix_len, 'mask': ipmask, 'gwaddr': gwaddr}
+            # Prefer IPv4 if present; otherwise fall back to IPv6 so that
+            # consumers (e.g., tests needing the alias) still have data.
+            if isinstance(mgmtipn, ipaddress.IPv4Network):
+                ipaddr = mgmtipn.ip
+                prefix_len = str(mgmtipn.prefixlen)
+                ipmask = mgmtipn.netmask
+                mgmt_intf = {
+                    'addr': ipaddr,
+                    'alias': intfname,
+                    'prefixlen': prefix_len,
+                    'mask': ipmask,
+                    'gwaddr': gwaddr
+                }
+                # Since IPv4 is preferred, we can break once found.
+                break
+            else:
+                # IPv6 management ip
+                if mgmt_intf is None:
+                    ipaddr = mgmtipn.ip
+                    prefix_len = str(mgmtipn.prefixlen)
+                    ipmask = str(mgmtipn.prefixlen)
+                    mgmt_intf = {
+                        'addr': ipaddr,
+                        'alias': intfname,
+                        'prefixlen': prefix_len,
+                        'mask': ipmask,
+                        'gwaddr': gwaddr
+                    }
 
         pcintfs = child.find(str(QName(ns, "PortChannelInterfaces")))
         pcs = {}
@@ -420,13 +440,13 @@ def parse_dpg(dpg, hname):
                 vlandhcpservers = vintf_node.text
             else:
                 vlandhcpservers = ""
-            dhcp_servers = vlandhcpservers.split(";")
+            dhcp_servers = vlandhcpservers.split(";") if vlandhcpservers else []
             vintf_node = vintf.find(str(QName(ns, "Dhcpv6Relays")))
             if vintf_node is not None and vintf_node.text is not None:
                 vlandhcpservers = vintf_node.text
             else:
                 vlandhcpservers = ""
-            dhcpv6_servers = vlandhcpservers.split(";")
+            dhcpv6_servers = vlandhcpservers.split(";") if vlandhcpservers else []
             for i, member in enumerate(vmbr_list):
                 # Skip PortChannel inside Vlan
                 if member in pcs:
@@ -458,11 +478,29 @@ def parse_dpg(dpg, hname):
                           " is attached to a Vlan interface, which is currently not supported", file=sys.stderr)
                 elif member in port_alias_to_name_map:
                     acl_intfs.append(port_alias_to_name_map[member])
+                elif member in port_name_to_alias_map:
+                    acl_intfs.append(member)
             if acl_intfs:
                 acls[aclname] = acl_intfs
 
+        if config is not None:
+            ports.clear()
+            ports.update({name: {"name": name, "alias": row.get("alias", name)}
+                          for name, row in config["PORT"].items()})
+            intfs = [_parse_intf(*key.split("|", 1))
+                     for table in ("INTERFACE", "VLAN_INTERFACE") for key in config.get(table, {}) if "|" in key]
+            vlans = {
+                name: {"name": name, "vlanid": row["vlanid"],
+                       "members": [key.split("|", 1)[1] for key in config.get("VLAN_MEMBER", {})
+                                   if key.split("|", 1)[0] == name]}
+                for name, row in config.get("VLAN", {}).items()
+            }
+            dhcp_servers = sorted({server for row in config.get("VLAN", {}).values()
+                                   for server in row.get("dhcp_servers", [])})
+            dhcpv6_servers = sorted({server for row in config.get("VLAN", {}).values()
+                                     for server in row.get("dhcpv6_servers", [])})
         return intfs, lo_intfs, mgmt_intf, vlans, pcs, acls, dhcp_servers, dhcpv6_servers
-    return None, None, None, None, None, None, None
+    return None, None, None, None, None, None, None, None
 
 
 def parse_cpg(cpg, hname):
@@ -522,6 +560,7 @@ def parse_meta(meta, hname):
     mgmt_routes = []
     deployment_id = None
     resource_type = None
+    zebra_nexthop = None
     device_metas = meta.find(str(QName(ns, "Devices")))
     for device in device_metas.findall(str(QName(ns1, "DeviceMetadata"))):
         if device.find(str(QName(ns1, "Name"))).text == hname:
@@ -540,7 +579,9 @@ def parse_meta(meta, hname):
                     deployment_id = value
                 elif name == "ResourceType":
                     resource_type = value
-    return syslog_servers, ntp_servers, mgmt_routes, deployment_id, resource_type
+                elif name == "ZebraNexthop":
+                    zebra_nexthop = value
+    return syslog_servers, ntp_servers, mgmt_routes, deployment_id, resource_type, zebra_nexthop
 
 
 def get_console_info(devices, dev, port):
@@ -631,25 +672,31 @@ def parse_linkmeta(meta, hname):
     macsec_neighbors = []
     macsec_enabled_ports = []
     for linkmeta in link.findall(str(QName(ns1, "LinkMetadata"))):
-        local_port = None
-        # Sample: ARISTA05T1:Ethernet1/33;switch-t0:fortyGigE0/4
-        key = linkmeta.find(str(QName(ns1, "Key"))).text
-        endpoints = key.split(';')
-        local_endpoint = endpoints[1]
-        remote_endpoint = endpoints[0]
-        t = local_endpoint.split(':')
-        if len(t) == 2 and t[0].lower() == hname.lower():
-            local_port = t[1]
-            macsec_enabled_ports.append(local_port)
-            neighbor_host = remote_endpoint.split(':')[0]
-            macsec_neighbors.append(neighbor_host)
-        else:
-            # Cannot find a matching hname, something went wrong
-            continue
+        linkprop = linkmeta.find(str(QName(ns1, "Properties")))
+        linkdevprop = linkprop.find(str(QName(ns1, "DeviceProperty")))
+        macsec_en_name = linkdevprop.find(str(QName(ns1, "Name"))).text
+        if macsec_en_name == "MacSecEnabled":
+            macsec_en_lnk = linkdevprop.find(str(QName(ns1, "Value"))).text
+            if macsec_en_lnk:
+                local_port = None
+                # Sample: ARISTA05T1:Ethernet1/33;switch-t0:fortyGigE0/4
+                key = linkmeta.find(str(QName(ns1, "Key"))).text
+                endpoints = key.split(';')
+                local_endpoint = endpoints[1]
+                remote_endpoint = endpoints[0]
+                t = local_endpoint.split(':')
+                if len(t) == 2 and t[0].lower() == hname.lower():
+                    local_port = t[1]
+                    macsec_enabled_ports.append(local_port)
+                    neighbor_host = remote_endpoint.split(':')[0]
+                    macsec_neighbors.append(neighbor_host)
+                else:
+                    # Cannot find a matching hname, something went wrong
+                    continue
     return macsec_enabled_ports, macsec_neighbors
 
 
-def parse_xml(filename, hostname, asic_name=None):
+def parse_xml(filename, hostname, asic_name=None, config=None):
     mini_graph_path, root = reconcile_mini_graph_locations(filename, hostname)
 
     u_neighbors = None
@@ -676,6 +723,7 @@ def parse_xml(filename, hostname, asic_name=None):
     mgmt_routes = []
     bgp_peers_with_range = []
     deployment_id = None
+    zebra_nexthop = None
     is_storage_device = None
     macsec_enabled_ports = []
     macsec_neighbors = []
@@ -714,7 +762,7 @@ def parse_xml(filename, hostname, asic_name=None):
         if asic_name is None:
             if child.tag == str(QName(ns, "DpgDec")):
                 (intfs, lo_intfs, mgmt_intf, vlans, pcs, acls,
-                 dhcp_servers, dhcpv6_servers) = parse_dpg(child, hostname)
+                 dhcp_servers, dhcpv6_servers) = parse_dpg(child, hostname, config)
             elif child.tag == str(QName(ns, "CpgDec")):
                 (bgp_sessions, bgp_asn, bgp_peers_with_range) = parse_cpg(
                     child, hostname)
@@ -724,7 +772,8 @@ def parse_xml(filename, hostname, asic_name=None):
             elif child.tag == str(QName(ns, "UngDec")):
                 (u_neighbors, u_devices, _, _, _, _) = parse_png(child, hostname)
             elif child.tag == str(QName(ns, "MetadataDeclaration")):
-                (syslog_servers, ntp_servers, mgmt_routes, deployment_id, resource_type) = parse_meta(child, hostname)
+                (syslog_servers, ntp_servers, mgmt_routes, deployment_id,
+                 resource_type, zebra_nexthop) = parse_meta(child, hostname)
             elif child.tag == str(QName(ns, "LinkMetadataDeclaration")):
                 macsec_enabled_ports, macsec_neighbors = parse_linkmeta(child, hostname)
         else:
@@ -739,6 +788,10 @@ def parse_xml(filename, hostname, asic_name=None):
                 (neighbors, devices, _) = parse_asic_png(child, asic_name, hostname)
             elif child.tag == str(QName(ns, "LinkMetadataDeclaration")):
                 macsec_enabled_ports, macsec_neighbors = parse_linkmeta(child, hostname)
+
+    if config is not None:
+        neighbors = {name: dict(row, namespace="") for name, row in config.get("DEVICE_NEIGHBOR", {}).items()}
+        port_name_to_index_map = {name: index for index, name in enumerate(natsorted(config["PORT"]))}
 
     current_device = [devices[key]
                       for key in devices if key.lower() == hostname.lower()][0]
@@ -807,6 +860,8 @@ def parse_xml(filename, hostname, asic_name=None):
     }
     if resource_type is not None:
         results['minigraph_device_metadata']['resource_type'] = resource_type
+    if zebra_nexthop is not None:
+        results['minigraph_device_metadata']['zebra_nexthop'] = zebra_nexthop
     results['minigraph_interfaces'] = sorted(
         phyport_intfs, key=lambda x: x['attachto'])
     results['minigraph_vlan_interfaces'] = sorted(
@@ -921,7 +976,28 @@ def main():
     namespace = m_args['namespace']
 
     try:
-        results = parse_xml(filename, m_args['host'], namespace)
+        config = None
+        generic_file = next(
+            (p for p in ("/host/port_config_generic.json", "/etc/sonic/port_config_generic.json") if os.path.isfile(p)),
+            None,
+        )
+        if namespace is None and m_args['filename'] is None and generic_file:
+            with open(generic_file) as source:
+                layout = json.load(source)
+            saved_cfg = layout.get("config") if isinstance(layout, dict) else None
+            if isinstance(saved_cfg, dict) and layout.get("profile") == "generic" and layout.get("active"):
+                rc, output, error = module.run_command(["sonic-cfggen", "-d", "--print-data"])
+                if rc:
+                    module.fail_json(msg="Failed to read Generic CONFIG_DB facts: " + error)
+                loaded = json.loads(output)
+                metadata = loaded.get("DEVICE_METADATA", {}).get("localhost", {})
+                if (not metadata.get("bgp_asn")
+                        and metadata.get("hwsku") == layout.get("hwsku")
+                        and set(loaded.get("PORT", {})) == set(saved_cfg.get("PORT", {}))
+                        and loaded.get("INTERFACE", {}) == saved_cfg.get("INTERFACE", {})
+                        and loaded.get("VLAN_INTERFACE", {}) == saved_cfg.get("VLAN_INTERFACE", {})):
+                    config = loaded
+        results = parse_xml(filename, m_args['host'], namespace, config)
         results_clean = json.loads(json.dumps(results, cls=minigraph_encoder))
         module.exit_json(ansible_facts=results_clean)
     except Exception as e:
