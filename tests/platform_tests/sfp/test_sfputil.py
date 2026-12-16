@@ -4,6 +4,7 @@ Check SFP status and configure SFP using sfputil.
 This script covers test case 'Check SFP status and configure SFP' in the SONiC platform test plan:
 https://github.com/sonic-net/SONiC/blob/master/doc/pmon/sonic_platform_test_plan.md
 """
+import ast
 import logging
 import time
 import copy
@@ -205,6 +206,31 @@ def is_cmis_module(duthost, enum_frontend_asic_index, logical_intf):
 
 def is_power_class_1_module(duthost, enum_frontend_asic_index, logical_intf):
     return "Power Class 1" in get_transceiver_info(duthost, enum_frontend_asic_index, logical_intf)
+
+
+def is_passive_copper_module(duthost, enum_frontend_asic_index, logical_intf):
+    namespace_cmd_opt = get_namespace_cmd_option(duthost, enum_frontend_asic_index)
+    cmd = "sonic-db-cli {} STATE_DB HGET 'TRANSCEIVER_INFO|{}' specification_compliance".format(
+        namespace_cmd_opt, logical_intf
+    )
+    spec = duthost.command(cmd)["stdout"].strip()
+    if not spec:
+        return False
+    if spec in ("Passive Copper Cable", "passive_copper_media_interface"):
+        return True
+    try:
+        spec_dict = ast.literal_eval(spec)
+    except (ValueError, SyntaxError):
+        return False
+    if not isinstance(spec_dict, dict):
+        return False
+    if spec_dict.get("SFP+CableTechnology") == "Passive Cable":
+        return True
+    if "CR" in spec_dict.get("10/40G Ethernet Compliance Code", ""):
+        return True
+    if "CR" in spec_dict.get("Extended Specification Compliance", ""):
+        return True
+    return False
 
 
 def set_lpmode(duthost, logical_intf, lpmode):
@@ -632,7 +658,9 @@ def test_check_sfputil_low_power_mode(request, duthosts, enum_rand_one_per_hwsku
             sfp_type = duthost.command(sfp_type_docker_cmd)["stdout"]
 
             if ("QSFP" not in sfp_type and "OSFP" not in sfp_type) or \
-                    (intf in port_list_with_flat_memory[duthost.hostname]):
+                    (intf in port_list_with_flat_memory[duthost.hostname]) or \
+                    is_power_class_1_module(duthost, enum_frontend_asic_index, intf) or \
+                    is_passive_copper_module(duthost, enum_frontend_asic_index, intf):
                 logging.info("skip testing port {} which doesn't support LPM".format(intf))
                 not_supporting_lpm_physical_ports.add(phy_intf)
                 continue
@@ -642,9 +670,9 @@ def test_check_sfputil_low_power_mode(request, duthosts, enum_rand_one_per_hwsku
             restore_lpmode.callback(
                 duthost.command, "{} {} {}".format(cmd_sfp_set_lpmode, original_lpmode[intf].lower(), intf))
             lpmode_set_result = duthost.command("{} {} {}".format(cmd_sfp_set_lpmode, new_lpmode, intf))
-            assert lpmode_set_result["rc"] == 0, (
-                "'{} {} {}' failed"
-            ).format(cmd_sfp_set_lpmode, new_lpmode, intf)
+            assert lpmode_set_result["rc"] == 0 and "Failed" not in lpmode_set_result["stdout"], (
+                "'{} {} {}' failed: {}"
+            ).format(cmd_sfp_set_lpmode, new_lpmode, intf, lpmode_set_result["stdout"])
 
     time.sleep(10)
 
@@ -681,9 +709,9 @@ def test_check_sfputil_low_power_mode(request, duthosts, enum_rand_one_per_hwsku
             logging.info("restoring {} physical interface {}".format(intf, phy_intf))
             new_lpmode = original_lpmode[intf].lower()
             lpmode_set_result = duthost.command("{} {} {}".format(cmd_sfp_set_lpmode, new_lpmode, intf))
-            assert lpmode_set_result["rc"] == 0, (
-                "'{} {} {}' failed."
-            ).format(cmd_sfp_set_lpmode, new_lpmode, intf)
+            assert lpmode_set_result["rc"] == 0 and "Failed" not in lpmode_set_result["stdout"], (
+                "'{} {} {}' failed: {}"
+            ).format(cmd_sfp_set_lpmode, new_lpmode, intf, lpmode_set_result["stdout"])
 
     time.sleep(10)
 
