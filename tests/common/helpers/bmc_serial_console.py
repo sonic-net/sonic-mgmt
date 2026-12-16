@@ -255,11 +255,14 @@ class SharedUart:
             else:
                 disconnect_console_client(self.client)
         except Exception:
+            # Best-effort release: the connection may already be gone after
+            # a reboot. Still attempt to terminate the local client below.
             pass
         try:
             self.client.terminate()
         except Exception:
-            # Best-effort teardown: do not mask the test result with a disconnect failure.
+            # Best-effort cleanup: the client may already have exited. Do not
+            # mask a test failure with an exception from closing the UART.
             pass
 
 
@@ -361,3 +364,4 @@ def reset_host(platform_api_conn, host):
     pytest_assert(result is True, "do_power_cycle() returned {}".format(result))
     pytest_assert(wait_host_rebooted(host, boot_id_before),
                   "SWITCH-HOST did not reboot after reset")
+

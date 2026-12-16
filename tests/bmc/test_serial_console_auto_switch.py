@@ -4,6 +4,7 @@ Cases set or observe console on BMC or CPU. They do not name a vendor mux API.
 """
 
 import random
+from contextlib import contextmanager
 from enum import Enum
 
 import pytest
@@ -43,8 +44,7 @@ class Restart(Enum):
     PANIC = "panic"
 
 
-# Same budget wait_host_rebooted() uses, spent racing the restart command
-# against the boot ID instead of waiting for the command alone.
+# Timeout for each phase of wait_host_rebooted(): boot ID and service recovery.
 _HOST_REBOOT_TIMEOUT = 420
 
 _WATCHDOG_ARM_SEC = 5
@@ -155,22 +155,17 @@ def _arm_watchdog(host, seconds=_WATCHDOG_ARM_SEC):
                       seconds, output))
 
 
-def _boot_id_changed(host, boot_id_before):
-    """True once the host reports a new kernel boot ID. False while SSH is down."""
-    try:
-        boot_id = get_host_boot_id(host)
-    except (AnsibleConnectionFailure, PytestAnsibleConnectionFailure):
-        return False
-    return bool(boot_id) and boot_id != boot_id_before
-
-
 def _read_restart_refusal(restart_type, async_res):
     """Return a skip/fail verdict if the command refused, else None.
 
     Only a nonzero rc is a refusal: a successful restart exits 0 while the host
     is still up.
     """
-    result = async_res.get()
+    try:
+        result = async_res.get()
+    except (AnsibleConnectionFailure, PytestAnsibleConnectionFailure):
+        # Losing SSH is expected when the command reboots its own host.
+        return None
     rc = result.get("rc")
     if not rc:
         return None
@@ -182,25 +177,20 @@ def _read_restart_refusal(restart_type, async_res):
         restart_type.value, rc, detail))
 
 
-def _trigger_self_rebooting(host, restart_type, boot_id_before, reboot_timeout):
-    """Run a command that is meant to take the host down with it.
-
-    Race the reboot against a refusal over the full boot budget. A refusal can
-    take minutes to arrive (fast-reboot checks), so it cannot be given a
-    short head start, and only a refusal may end the race early.
-    """
-    verdict = None
+@contextmanager
+def _trigger_self_rebooting(host, restart_type):
+    """Launch a self-rebooting command and expose a non-blocking refusal check."""
     command_read = False
+    verdict = None
 
-    def _settled():
-        # Boot ID first: if both land in the same poll, the reboot happened.
-        nonlocal verdict, command_read
-        if _boot_id_changed(host, boot_id_before):
-            return True
+    def check_refusal():
+        nonlocal command_read, verdict
         if not command_read and async_res.ready():
             command_read = True
             verdict = _read_restart_refusal(restart_type, async_res)
-        return verdict is not None
+        # Preserve the refusal verdict for subsequent calls.
+        if verdict is not None:
+            verdict()
 
     pool, async_res = host.shell(
         _RESTART_COMMAND[restart_type], module_async=True, module_ignore_errors=True)
@@ -208,23 +198,19 @@ def _trigger_self_rebooting(host, restart_type, boot_id_before, reboot_timeout):
     # worker blocked until Ansible's timeout, and join would delay the UART /
     # boot_id watch (see tests/common/reboot.py).
     try:
-        settled = wait_until(reboot_timeout, 1, 0, _settled)
-        if verdict is not None:
-            verdict()
-        if not settled:
-            pytest.fail("{} neither refused nor rebooted the host in {}s".format(
-                restart_type.value, reboot_timeout))
+        yield check_refusal
     finally:
         pool.terminate()
 
 
-def _trigger_panic(host, restart_type, boot_id_before, reboot_timeout):
+def _trigger_panic(host, restart_type):
     """Same shape as a reboot command, but sysrq has to be armed first."""
     _enable_panic_reboot(host)
-    _trigger_self_rebooting(host, restart_type, boot_id_before, reboot_timeout)
+    return _trigger_self_rebooting(host, restart_type)
 
 
-def _trigger_watchdog(host, restart_type, boot_id_before, reboot_timeout):
+@contextmanager
+def _trigger_watchdog(host, restart_type):
     """Arm the watchdog and return while the host is still up.
 
     Unlike the reboot commands this one is not self-rebooting: `arm` exits
@@ -233,6 +219,7 @@ def _trigger_watchdog(host, restart_type, boot_id_before, reboot_timeout):
     the caller's boot_id wait prove the reset happened.
     """
     _arm_watchdog(host)
+    yield lambda: None
 
 
 # How to set each restart off. The judgment that follows differs per type too,
@@ -247,28 +234,32 @@ _RESTART_TRIGGER = {
 }
 
 
-def _restart(host, restart_type, wait=True, reboot_timeout=_HOST_REBOOT_TIMEOUT):
-    """Restart `host` the chosen way and return the boot ID it had before.
+@contextmanager
+def _restart(host, restart_type, reboot_timeout=_HOST_REBOOT_TIMEOUT):
+    """Yield the old boot ID and refusal check, keeping the worker alive.
 
-    `reboot_timeout` budgets one phase, not the whole call: how long to wait for
-    a new boot ID. With wait=True the service-startup wait that follows gets the
-    same budget again, so the worst case is twice this value.
+    Zero launches without a recovery wait. Positive values give boot-ID and
+    service recovery separate timeouts. Callers observing UART use the refusal
+    check on observation failure and during their own recovery wait inside the block.
     """
+    pytest_assert(reboot_timeout >= 0, "reboot_timeout must not be negative")
     trigger = _RESTART_TRIGGER.get(restart_type)
     pytest_assert(trigger, "Unknown restart type {}".format(restart_type))
     boot_id_before = get_host_boot_id(host)
     pytest_assert(boot_id_before, "Could not read boot_id before {}".format(restart_type.value))
-    trigger(host, restart_type, boot_id_before, reboot_timeout)
-    if wait:
-        pytest_assert(
-            wait_host_rebooted(host, boot_id_before, timeout=reboot_timeout),
-            "Host did not reboot after {}".format(restart_type.value))
-    return boot_id_before
+    with trigger(host, restart_type) as check_refusal:
+        if reboot_timeout:
+            pytest_assert(
+                wait_host_rebooted(host, boot_id_before, timeout=reboot_timeout,
+                                   interval=1, delay=0, check_refusal=check_refusal),
+                "Host did not reboot or services did not recover after {}".format(restart_type.value))
+        yield boot_id_before, check_refusal
 
 
-def _wait_bmc_up(duthost, boot_id_before, mux=None):
+def _wait_bmc_up(duthost, boot_id_before, mux=None, check_refusal=None):
     pytest_assert(
-        wait_host_rebooted(duthost, boot_id_before, timeout=BMC_REBOOT_SSH_TIMEOUT),
+        wait_host_rebooted(duthost, boot_id_before, timeout=BMC_REBOOT_SSH_TIMEOUT,
+                           check_refusal=check_refusal),
         "BMC did not reboot")
     duthost.meta("clear_facts")
     if mux is not None:
@@ -297,23 +288,32 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("switch_host_restart", selected, ids=selected)
 
 
+def _observe_restart_uart(expect_output, check_refusal):
+    """Observe UART; report command refusal instead of a secondary UART failure."""
+    try:
+        expect_output()
+    except pytest.fail.Exception:
+        check_refusal()
+        raise
+
+
 def _assert_host_restart_leaves_console(switch_host, console_mux, uart, restart_type,
                                         side=CONSOLE_CPU, uart_expect=None):
-    wait = uart_expect is None
+    reboot_timeout = _HOST_REBOOT_TIMEOUT if uart_expect is None else 0
     with allure.step("Run {} with console on {} and expect console stays".format(
             restart_type.value, side)):
         console_mux.set_console(side)
         console_mux.assert_console(side)
         uart.drain()
-        boot_id_before = _restart(switch_host, restart_type, wait=wait)
-        if uart_expect == "host_boot":
-            uart.expect_host_boot_log()
-        elif uart_expect == "panic":
-            uart.expect_panic()
-        if uart_expect is not None:
-            pytest_assert(
-                wait_host_rebooted(switch_host, boot_id_before),
-                "SWITCH-HOST did not come back after {}".format(restart_type.value))
+        with _restart(switch_host, restart_type, reboot_timeout=reboot_timeout) as (boot_id_before, check_refusal):
+            if uart_expect == "host_boot":
+                _observe_restart_uart(uart.expect_host_boot_log, check_refusal)
+            elif uart_expect == "panic":
+                _observe_restart_uart(uart.expect_panic, check_refusal)
+            if uart_expect is not None:
+                pytest_assert(
+                    wait_host_rebooted(switch_host, boot_id_before, check_refusal=check_refusal),
+                    "SWITCH-HOST did not come back after {}".format(restart_type.value))
         console_mux.assert_console(side)
 
 
@@ -324,7 +324,7 @@ def test_host_power_off_routes_console_to_bmc(duthost, switch_host, console_mux)
         console_mux.assert_console(CONSOLE_CPU)
 
     with allure.step("Power off SWITCH-HOST and expect console on BMC"):
-        bmc_power_off_host(duthost, switch_host)
+        bmc_power_off_host(duthost, switch_host, delay=0)
         console_mux.assert_console(CONSOLE_BMC)
 
     with allure.step("Power on SWITCH-HOST and expect console still on BMC"):
@@ -378,29 +378,20 @@ def test_bmc_power_cycle_routes_console_to_bmc(duthost, switch_host, console_mux
         pytest.skip("No PDU for board power cycle")
     uart = bmc_shared_uart
 
-    with allure.step("Initialized at CPU, Power cycle and expect BMC boot log, console on BMC"):
-        console_mux.set_console(CONSOLE_CPU)
-        console_mux.assert_console(CONSOLE_CPU)
-        uart.drain()
-        boot_id_before = get_host_boot_id(duthost)
-        pytest_assert(boot_id_before, "Could not read BMC boot_id before PDU cycle")
-        pytest_assert(pdu_reboot(pdu), "Board power cycle failed")
-        uart.expect_bmc_boot_log()
-        _wait_bmc_up(duthost, boot_id_before, console_mux)
-        console_mux.assert_console(CONSOLE_BMC)
-        ensure_host_on(duthost, switch_host)
-
-    with allure.step("Initialized at BMC, Power cycle and expect BMC boot log, console on BMC"):
-        console_mux.set_console(CONSOLE_BMC)
-        console_mux.assert_console(CONSOLE_BMC)
-        uart.drain()
-        boot_id_before = get_host_boot_id(duthost)
-        pytest_assert(boot_id_before, "Could not read BMC boot_id before PDU cycle")
-        pytest_assert(pdu_reboot(pdu), "Board power cycle failed")
-        uart.expect_bmc_boot_log()
-        _wait_bmc_up(duthost, boot_id_before, console_mux)
-        console_mux.assert_console(CONSOLE_BMC)
-        ensure_host_on(duthost, switch_host)
+    for initial_console, name in ((CONSOLE_CPU, "CPU"), (CONSOLE_BMC, "BMC")):
+        with allure.step("Initialized at {}, Power cycle and expect BMC boot log, console on BMC".format(name)):
+            console_mux.set_console(initial_console)
+            console_mux.assert_console(initial_console)
+            uart.drain()
+            boot_id_before = get_host_boot_id(duthost)
+            pytest_assert(boot_id_before, "Could not read BMC boot_id before PDU cycle")
+            pytest_assert(pdu_reboot(pdu), "Board power cycle failed")
+            try:
+                uart.expect_bmc_boot_log()
+            finally:
+                _wait_bmc_up(duthost, boot_id_before, console_mux)
+            console_mux.assert_console(CONSOLE_BMC)
+            ensure_host_on(duthost, switch_host)
 
 
 def test_bmc_reboot_uart_shows_bmc_boot(duthost, switch_host, console_mux, bmc_shared_uart):
@@ -416,12 +407,11 @@ def test_bmc_reboot_uart_shows_bmc_boot(duthost, switch_host, console_mux, bmc_s
         console_mux.set_console(CONSOLE_CPU)
         console_mux.assert_console(CONSOLE_CPU)
         uart.drain()
-        boot_id_before = _restart(duthost, Restart.REBOOT, wait=False,
-                                  reboot_timeout=BMC_REBOOT_SSH_TIMEOUT)
-        try:
-            uart.expect_bmc_boot_log()
-        finally:
-            _wait_bmc_up(duthost, boot_id_before, console_mux)
+        with _restart(duthost, Restart.REBOOT, reboot_timeout=0) as (boot_id_before, check_refusal):
+            try:
+                _observe_restart_uart(uart.expect_bmc_boot_log, check_refusal)
+            finally:
+                _wait_bmc_up(duthost, boot_id_before, console_mux, check_refusal=check_refusal)
         console_mux.assert_console(CONSOLE_BMC)
 
 
@@ -430,19 +420,17 @@ def test_bmc_boot_host_power_and_console_default(duthost, switch_host, console_m
     with allure.step("Set console on BMC and power off SWITCH-HOST"):
         console_mux.set_console(CONSOLE_BMC)
         console_mux.assert_console(CONSOLE_BMC)
-        bmc_power_off_host(duthost, switch_host)
+        bmc_power_off_host(duthost, switch_host, delay=0)
 
     with allure.step("Reboot BMC with host off and expect console on BMC"):
-        boot_id_before = _restart(duthost, Restart.REBOOT, wait=False,
-                                  reboot_timeout=BMC_REBOOT_SSH_TIMEOUT)
-        _wait_bmc_up(duthost, boot_id_before, console_mux)
+        with _restart(duthost, Restart.REBOOT, reboot_timeout=0) as (boot_id_before, _):
+            _wait_bmc_up(duthost, boot_id_before, console_mux)
         console_mux.assert_console(CONSOLE_BMC)
 
     with allure.step("Ensure SWITCH-HOST is on, reboot BMC, and expect console on BMC"):
         ensure_host_on(duthost, switch_host)
-        boot_id_before = _restart(duthost, Restart.REBOOT, wait=False,
-                                  reboot_timeout=BMC_REBOOT_SSH_TIMEOUT)
-        _wait_bmc_up(duthost, boot_id_before, console_mux)
+        with _restart(duthost, Restart.REBOOT, reboot_timeout=0) as (boot_id_before, _):
+            _wait_bmc_up(duthost, boot_id_before, console_mux)
         console_mux.assert_console(CONSOLE_BMC)
 
 
@@ -450,23 +438,21 @@ def test_set_console_same_side_is_noop(duthost, switch_host, console_mux, bmc_sh
     """Setting console to the side it is already on is a no-op."""
     uart = bmc_shared_uart
 
-    with allure.step("Set console to BMC twice and expect no boot log"):
-        console_mux.set_console(CONSOLE_BMC)
-        console_mux.assert_console(CONSOLE_BMC)
-        uart.drain()
-        console_mux.set_console(CONSOLE_BMC)
-        uart.expect_no_boot_log()
-        console_mux.assert_console(CONSOLE_BMC)
-        uart.sendline()
-
-    with allure.step("Set console to CPU twice and expect no boot log"):
-        console_mux.set_console(CONSOLE_CPU)
-        console_mux.assert_console(CONSOLE_CPU)
-        uart.drain()
-        console_mux.set_console(CONSOLE_CPU)
-        uart.expect_no_boot_log()
-        console_mux.assert_console(CONSOLE_CPU)
-        uart.sendline()
+    for side, name in ((CONSOLE_BMC, "BMC"), (CONSOLE_CPU, "CPU")):
+        with allure.step("Set console to {} twice and expect no boot log or reboot".format(name)):
+            console_mux.set_console(side)
+            console_mux.assert_console(side)
+            uart.drain()
+            boot_ids_before = [(host, get_host_boot_id(host)) for host in (duthost, switch_host)]
+            for host, boot_id in boot_ids_before:
+                pytest_assert(boot_id, "Could not read boot_id on {} before setting console".format(host.hostname))
+            console_mux.set_console(side)
+            uart.expect_no_boot_log()
+            for host, boot_id in boot_ids_before:
+                pytest_assert(get_host_boot_id(host) == boot_id,
+                              "{} rebooted while setting console to the same side".format(host.hostname))
+            console_mux.assert_console(side)
+            uart.sendline()
 
 
 def test_power_action_while_console_already_on_bmc(duthost, switch_host, console_mux,
@@ -477,7 +463,7 @@ def test_power_action_while_console_already_on_bmc(duthost, switch_host, console
         console_mux.assert_console(CONSOLE_BMC)
 
     with allure.step("Power off SWITCH-HOST and expect console on BMC"):
-        bmc_power_off_host(duthost, switch_host)
+        bmc_power_off_host(duthost, switch_host, delay=0)
         console_mux.assert_console(CONSOLE_BMC)
 
     with allure.step("Power on SWITCH-HOST and expect console on BMC"):
@@ -500,3 +486,4 @@ def test_host_reset_leaves_console_unchanged(duthost, switch_host, console_mux,
     with allure.step("Reset SWITCH-HOST and expect console stays on CPU"):
         reset_host(platform_api_conn, switch_host)
         console_mux.assert_console(CONSOLE_CPU)
+

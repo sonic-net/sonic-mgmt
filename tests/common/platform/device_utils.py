@@ -1345,34 +1345,27 @@ def remove_platform_api_server_port_rules(duthost):
 
 
 def stop_platform_api_server(duthost):
-    """Undo start_platform_api_server: close port 8000, stop the server and remove its supervisor config."""
-    # Remove the port 8000 rules first. The checks below can raise, for example when
-    # pmon is not running and the supervisorctl status output is empty, and the rules
-    # have to come off regardless or they leak into the rest of the session and trip a
-    # later cacl run. Nothing after this point needs the port: the remaining commands
-    # all go over SSH via "docker exec".
+    """Remove test server firewall rules, process, and supervisor files."""
+    # Remove rules first: subsequent pmon checks can fail, and nothing below
+    # needs the HTTP port. All remaining commands go over SSH.
     remove_platform_api_server_port_rules(duthost)
 
-    # Stop the server and remove our supervisor config changes
     pmon_path_supervisor = os.path.join(os.sep, 'etc', 'supervisor', 'conf.d', 'platform_api_server.conf')
     pmon_path_script = os.path.join(os.sep, 'opt', SERVER_FILE)
-
-    # Check if platform_api_server running in the pmon docker and only then stop it. Else we would fail,
-    # and not stop on other DUT's
     out = duthost.shell('docker exec pmon supervisorctl status platform_api_server',
                         module_ignore_errors=True)
-
-    # ensure pmon is still up
     if out.get('stderr_lines') and "Error response from daemon" in out['stderr_lines']:
         pytest.fail(f"pmon is not running after tests {out['stderr_lines']}")
 
-    platform_api_service_state = [line.strip().split()[1] for line in out['stdout_lines']][0]
-    if platform_api_service_state == 'RUNNING':
+    # Partial startup can leave files without a registered/running process.
+    # Stop only a running server, but always remove the files and reload.
+    if any(len(line.split()) > 1 and line.split()[1] == 'RUNNING'
+           for line in out.get('stdout_lines', [])):
         duthost.command('docker exec -i pmon supervisorctl stop platform_api_server')
-        duthost.command('docker exec -i pmon rm -f {}'.format(pmon_path_supervisor))
-        duthost.command('docker exec -i pmon rm -f {}'.format(pmon_path_script))
-        duthost.command('docker exec -i pmon supervisorctl reread')
-        duthost.command('docker exec -i pmon supervisorctl update')
+    duthost.command('docker exec -i pmon rm -f {}'.format(pmon_path_supervisor))
+    duthost.command('docker exec -i pmon rm -f {}'.format(pmon_path_script))
+    duthost.command('docker exec -i pmon supervisorctl reread')
+    duthost.command('docker exec -i pmon supervisorctl update')
 
 
 @pytest.fixture(scope='module', autouse=True)
