@@ -182,10 +182,6 @@ def test_rocev2_storage_congestion(
                     f"IxNetwork {MAX_QP_PER_PORT} QP/port limit")
         n_qp = qp_cap
     orig_recursion_limit = sys.getrecursionlimit()
-    if n_qp > 100:
-        # snappi_ixnetwork validates the config graph recursively; a large QP count exceeds
-        # Python's default recursion limit (1000). Raise it for the scale scenario.
-        sys.setrecursionlimit(50000)
     at_scale = n_qp > 100
     logger.info(f"[{mode}/{scenario}/{endpoints}] endpoints(QPs) per lossless pair = {n_qp}")
 
@@ -244,7 +240,14 @@ def test_rocev2_storage_congestion(
     # DUT's poll / a raised recursion limit would leak into later tests.
     ecn_poll_saved = {}
     try:
-        ecn_poll_saved = enable_ecn_marked_counterpoll(snappi_dut_port_map)
+        if at_scale:
+            # snappi_ixnetwork validates the config graph recursively; a large QP count exceeds
+            # Python's default recursion limit (1000). Raise it INSIDE the try so an earlier
+            # KeyError (e.g. priority_to_dscp[q] on a SKU that doesn't map a TC) can't skip the
+            # finally that restores the limit.
+            sys.setrecursionlimit(50000)
+        # Pass ecn_poll_saved so a partial failure still leaves the finally something to restore.
+        enable_ecn_marked_counterpoll(snappi_dut_port_map, saved=ecn_poll_saved)
         # wred counters keep their own snapshot; sonic-clear queuecounters (in run_rocev2_step)
         # does NOT clear them, so clear here for a per-run reading.
         clear_ecn_marked_counters(snappi_dut_port_map)
