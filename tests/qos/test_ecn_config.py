@@ -321,6 +321,7 @@ def test_ecn_config_utility(duthosts, enum_rand_one_per_hwsku_frontend_hostname,
         assert result['rc'] == 0, f"Missing ecn configuration : {result['stderr']}"
         if 'queue' in result['stdout_lines'][1]:
             status = result['stdout_lines'][1].split(':')
+            status = [field.strip() for field in status]
             logging.info("{} status is {}".format(status[0], status[1]))
         try:
             # toggle the ecn status on queue
@@ -338,6 +339,7 @@ def test_ecn_config_utility(duthosts, enum_rand_one_per_hwsku_frontend_hostname,
         cmd = 'sudo ecnconfig {} -q {}'.format(asic, queue)
         result = duthost.command(cmd)
         status = result['stdout_lines'][1].split(':')
+        status = [field.strip() for field in status]
         if status[1] == "off":
             cmd = 'sudo ecnconfig {} -q {} on'.format(asic, queue)
         else:
