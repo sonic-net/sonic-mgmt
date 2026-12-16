@@ -1757,6 +1757,8 @@ def validate_active_active_dualtor_setup(
                 "config mux mode active all failed on device {}".format(duthost.hostname)
             )
 
+    # Clear a potentially exhausted systemd start budget before recovery.
+    duthosts.shell("systemctl reset-failed mux.service")
     duthosts.shell("systemctl restart mux.service")
     # verify both ToRs are active
     for duthost in duthosts:
@@ -1841,9 +1843,8 @@ def _create_config_active_active_dualtor_handler(active_active_ports, ports_to_r
                 if port not in active_active_ports:
                     raise ValueError("Port {} is not in the active-active ports".format(port))
 
-        config_active_active_dualtor(active_tor, standby_tor, ports, unconditionally)
-
         ports_to_restore.extend(active_active_ports if ports == "all" else ports)
+        config_active_active_dualtor(active_tor, standby_tor, ports, unconditionally)
 
     return _config_active_active_dualtor_active_standby
 

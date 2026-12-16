@@ -207,9 +207,7 @@ def gre_version(duthosts, enum_rand_one_per_hwsku_hostname):
     asic_type = duthost.facts['asic_type']
     if asic_type in ["mellanox"]:
         SESSION_INFO['gre'] = 0x8949  # Mellanox specific
-    elif asic_type in ["barefoot"]:
-        SESSION_INFO['gre'] = 0x22EB  # barefoot specific
-    elif asic_type in ["cisco-8000", "marvell-teralynx"]:
+    elif asic_type in ["cisco", "cisco-8000", "marvell-teralynx"]:
         SESSION_INFO['gre'] = 0x88BE  # ERSPAN type-2
     else:
         SESSION_INFO['gre'] = 0x6558
@@ -505,6 +503,9 @@ def commands_to_check(duthosts, enum_rand_one_per_hwsku_hostname):
         "misc_show_cmds": add_asic_arg("asic{} ", cmds.misc_show_cmds, num),
         "misc_cmds": cmds.misc_cmds,
     }
+
+    if re.match(r'.*(mlnx|nvidia).*simx.*', duthost.facts["platform"]):
+        cmds_to_check["show_platform_cmds"] = cmds.show_platform_cmds_simx
 
     if '201911' in duthost.os_version:
         docker_cmds = cmds.docker_cmds_201911
