@@ -57,6 +57,10 @@ SERVER_FILE = 'platform_api_server.py'
 SERVER_PORT = 8000
 IPTABLES_PREPEND_RULE_CMD = 'iptables -I INPUT 1 -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
 IP6TABLES_PREPEND_RULE_CMD = 'ip6tables -I INPUT 1 -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
+IPTABLES_DELETE_RULE_CMD = 'iptables -D INPUT -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
+IP6TABLES_DELETE_RULE_CMD = 'ip6tables -D INPUT -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
+# Startup can add another rule if the server becomes unreachable between cases.
+MAX_RULE_DELETE_ATTEMPTS = 10
 test_report = dict()
 
 
@@ -1248,6 +1252,41 @@ def start_platform_api_server(duthost, localhost):
 
         res = localhost.wait_for(host=dut_ip, port=SERVER_PORT, state='started', delay=1, timeout=10)
         assert res['failed'] is False
+
+
+def _remove_server_port_rules(duthost):
+    """Remove all copies of the test server's IPv4 and IPv6 ACCEPT rules."""
+    for delete_cmd in (IPTABLES_DELETE_RULE_CMD, IP6TABLES_DELETE_RULE_CMD):
+        for _ in range(MAX_RULE_DELETE_ATTEMPTS):
+            result = duthost.command(delete_cmd, module_ignore_errors=True)
+            # An absent rule (including after reboot) is expected. Missing rc
+            # also stops the loop, for example when the host is unreachable.
+            if result.get('rc', 1) != 0:
+                break
+
+
+def stop_platform_api_server(duthost):
+    """Remove test server firewall rules, process, and supervisor files."""
+    # Remove rules first: subsequent pmon checks can fail, and nothing below
+    # needs the HTTP port. All remaining commands go over SSH.
+    _remove_server_port_rules(duthost)
+
+    pmon_path_supervisor = os.path.join(os.sep, 'etc', 'supervisor', 'conf.d', 'platform_api_server.conf')
+    pmon_path_script = os.path.join(os.sep, 'opt', SERVER_FILE)
+    out = duthost.shell('docker exec pmon supervisorctl status platform_api_server',
+                        module_ignore_errors=True)
+    if out.get('stderr_lines') and "Error response from daemon" in out['stderr_lines']:
+        pytest.fail(f"pmon is not running after tests {out['stderr_lines']}")
+
+    # Partial startup can leave files without a registered/running process.
+    # Stop only a running server, but always remove the files and reload.
+    if any(len(line.split()) > 1 and line.split()[1] == 'RUNNING'
+           for line in out.get('stdout_lines', [])):
+        duthost.command('docker exec -i pmon supervisorctl stop platform_api_server')
+    duthost.command('docker exec -i pmon rm -f {}'.format(pmon_path_supervisor))
+    duthost.command('docker exec -i pmon rm -f {}'.format(pmon_path_script))
+    duthost.command('docker exec -i pmon supervisorctl reread')
+    duthost.command('docker exec -i pmon supervisorctl update')
 
 
 @pytest.fixture(scope='function')

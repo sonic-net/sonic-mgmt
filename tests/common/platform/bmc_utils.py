@@ -363,11 +363,14 @@ def get_host_uptime(host):
 
 
 def get_host_boot_id(host):
-    """Return the kernel boot ID; and '' on failure."""
-    return host.shell(
-        "cat /proc/sys/kernel/random/boot_id",
-        module_ignore_errors=True
-    ).get('stdout', '').strip()
+    """Return the kernel boot ID, or '' on connection failure or missing output."""
+    try:
+        return host.shell(
+            "cat /proc/sys/kernel/random/boot_id",
+            module_ignore_errors=True
+        ).get('stdout', '').strip()
+    except (AnsibleConnectionFailure, PytestAnsibleConnectionFailure):
+        return ''
 
 
 def wait_host_off(duthost, host, timeout=180, interval=10, delay=30):
@@ -403,14 +406,16 @@ def wait_host_on(host, timeout=420, interval=10, delay=30):
     return wait_until(timeout, interval, delay, lambda: host.critical_services_fully_started())
 
 
-def wait_host_rebooted(host, boot_id_before, timeout=420, interval=10, delay=0):
+def wait_host_rebooted(host, boot_id_before, timeout=420, interval=10, delay=0, check_refusal=None):
     """Wait until the host has a new kernel boot ID, then until services start."""
     def _new_boot():
-        try:
-            boot_id = get_host_boot_id(host)
-        except (AnsibleConnectionFailure, PytestAnsibleConnectionFailure):
-            return False
-        return bool(boot_id) and boot_id != boot_id_before
+        boot_id = get_host_boot_id(host)
+        # Confirmed reboot takes precedence over a late command result.
+        if boot_id and boot_id != boot_id_before:
+            return True
+        if check_refusal is not None:
+            check_refusal()
+        return False
 
     if not wait_until(timeout, interval, delay, _new_boot):
         return False

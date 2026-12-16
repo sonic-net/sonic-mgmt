@@ -271,11 +271,11 @@ Board/PDU cycle returns the console to BMC (hardware default), not a restored CP
 **Test Steps**:
 
 1. If the testbed has no PDU, skip. Set console on CPU; observe console on CPU
-2. Confirm console routing is not persisted in software (no DB restore)
-3. Start physical console capture
-4. Board power cycle via PDU
-5. When BMC is reachable, observe console on BMC (not restored to CPU)
-6. Observe BMC boot on the capture (`U-Boot`; no `GNU GRUB` / `AMI`); console is BMC and usable
+2. Drain stale UART output and record the BMC boot ID
+3. Board power cycle via PDU
+4. Observe BMC boot on the UART (`U-Boot`; no `GNU GRUB` / `AMI`)
+5. Wait for BMC recovery and a new boot ID, even if the UART assertion fails
+6. Assert console is on BMC, then ensure SWITCH-HOST is powered on and fully started
 7. Repeat from console on BMC — observe still BMC after cycle (BMC boot, not host GRUB)
 
 **Expected Result**:
@@ -404,3 +404,4 @@ From console on BMC, `set_admin_state(False)`, `set_admin_state(True)`, and `do_
 
 - Console stays on CPU
 - Operator on host UART is not switched to BMC
+
