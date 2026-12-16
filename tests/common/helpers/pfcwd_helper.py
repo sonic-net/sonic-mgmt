@@ -1042,7 +1042,6 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
                           ignore_loganalyzer=loganalyzer)
             # Only the reload needs the staged file: a later reload or boot gets the saved one.
             duthost.shell(f"mv {LAG_CONFIG_DB_BACKUP} /etc/sonic/config_db.json")
-            backup_made = False
             return vm_host, neigh_port_channel, min_links
 
         # Namespace-aware CLI option: '' on single-asic, '-n asicN' on multi-asic.
