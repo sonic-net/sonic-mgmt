@@ -364,4 +364,3 @@ def reset_host(platform_api_conn, host):
     pytest_assert(result is True, "do_power_cycle() returned {}".format(result))
     pytest_assert(wait_host_rebooted(host, boot_id_before),
                   "SWITCH-HOST did not reboot after reset")
-
