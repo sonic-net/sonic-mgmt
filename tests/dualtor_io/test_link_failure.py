@@ -393,16 +393,17 @@ def config_interface_admin_status(duthost, ports, admin_status="up"):
     duthost.shell_cmds(cmds=cmds)
 
 
-CONFIG_RELOAD_TACACS_TIMEOUT_IGNORE_REGEX = [
+CONFIG_RELOAD_TRANSIENT_IGNORE_REGEX = [
     r".* ERR iptables: tac_author_read: reply timeout after \d+ secs.*",
     r".* ERR journalctl: tac_author_read: reply timeout after \d+ secs.*",
+    r".* ERR monit.* 'chrony' process is not running.*",
 ]
 
 
-def _ignore_config_reload_tacacs_timeouts(loganalyzer, duthost):
-    """Ignore transient TACACS+ reply timeouts emitted while config_reload restarts eth0."""
+def _ignore_config_reload_transient_errors(loganalyzer, duthost):
+    """Ignore transient TACACS+ reply timeouts and chrony restart alerts emitted during config_reload."""
     if loganalyzer and duthost.hostname in loganalyzer:
-        loganalyzer[duthost.hostname].ignore_regex.extend(CONFIG_RELOAD_TACACS_TIMEOUT_IGNORE_REGEX)
+        loganalyzer[duthost.hostname].ignore_regex.extend(CONFIG_RELOAD_TRANSIENT_IGNORE_REGEX)
 
 
 @pytest.mark.enable_active_active
@@ -412,7 +413,7 @@ def test_active_link_admin_down_config_reload_upstream(
     cable_type, active_active_ports, loganalyzer                         # noqa: F811
 ):
     if cable_type == CableType.active_active:
-        _ignore_config_reload_tacacs_timeouts(loganalyzer, upper_tor_host)
+        _ignore_config_reload_transient_errors(loganalyzer, upper_tor_host)
         try:
             config_interface_admin_status(upper_tor_host, active_active_ports, "down")
 
@@ -444,7 +445,7 @@ def test_active_link_admin_down_config_reload_downstream(
     cable_type, active_active_ports, loganalyzer                         # noqa: F811
 ):
     if cable_type == CableType.active_active:
-        _ignore_config_reload_tacacs_timeouts(loganalyzer, upper_tor_host)
+        _ignore_config_reload_transient_errors(loganalyzer, upper_tor_host)
         try:
             config_interface_admin_status(upper_tor_host, active_active_ports, "down")
 
