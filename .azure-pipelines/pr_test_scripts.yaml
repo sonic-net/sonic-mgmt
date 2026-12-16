@@ -689,6 +689,7 @@ t1-lag-vpp:
   - crm/test_crm.py
   - crm/test_crm_available.py
   - decap/test_decap.py
+  - decap/test_subnet_decap.py
   - dns/static_dns/test_static_dns.py
   - dns/test_dns_resolv_conf.py
   - drop_packets/test_configurable_drop_counter_monitor.py
@@ -1098,6 +1099,7 @@ onboarding_t1_multi_asic:
 dualtor-aa-vpp:
   - arp/test_arp_dualtor.py
   - arp/test_arp_extended.py
+  - decap/test_subnet_decap.py
   - dualtor/test_bgp_block_loopback1.py
   - dualtor/test_ipinip.py
   - dualtor/test_mux_port_iptables_entries.py
@@ -1125,6 +1127,7 @@ dualtor-aa-vpp:
 
 dualtor-vpp:
   - arp/test_arp_dualtor.py
+  - decap/test_subnet_decap.py
   - dualtor/test_bgp_block_loopback1.py
   - dualtor/test_ipinip.py
   - dualtor/test_mux_port_iptables_entries.py
