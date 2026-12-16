@@ -57,6 +57,13 @@ SERVER_FILE = 'platform_api_server.py'
 SERVER_PORT = 8000
 IPTABLES_PREPEND_RULE_CMD = 'iptables -I INPUT 1 -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
 IP6TABLES_PREPEND_RULE_CMD = 'ip6tables -I INPUT 1 -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
+IPTABLES_DELETE_RULE_CMD = 'iptables -D INPUT -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
+IP6TABLES_DELETE_RULE_CMD = 'ip6tables -D INPUT -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
+
+# Upper bound on how many copies of the rule we try to remove. start_platform_api_service
+# is function scoped and re-adds the rule every time the server is unreachable, so a server
+# that dies part way through a module can leave more than one copy behind.
+MAX_RULE_DELETE_ATTEMPTS = 10
 test_report = dict()
 
 
@@ -89,7 +96,9 @@ def get_dut_psu_line_pattern(dut):
     elif dut.facts['platform'] == "x86_64-dellemc_z9332f_d1508-r0":
         psu_line_pattern = re.compile(r"PSU\s+(\d+).*?(OK|NOT OK|NOT PRESENT|WARNING)\s+(N/A)")
     elif dut.facts["asic_type"] in ["mellanox"]:
-        psu_line_pattern = re.compile(r"PSU\s+(\d+).*?(OK|NOT OK|NOT PRESENT|WARNING)\s+(green|amber|red|off|N/A)")
+        psu_line_pattern = re.compile(
+            r"(?:PSU|PDB)\s+(\d+).*?(OK|NOT OK|NOT PRESENT|WARNING)\s+(green|amber|red|off|N/A)"
+        )
     else:
         # Changed the pattern to match different PSU name formats and status patterns.
         # Supports various PSU naming conventions:
@@ -102,9 +111,10 @@ def get_dut_psu_line_pattern(dut):
         #     psutray0.psu1  N/A      N/A               12.01           4.12        49.50  OK        green
         # example 3:
         #     PSU 9  PSU6.3KW-20A-HV  DTM273501QU      1.00  55.052         11.359         626.386      OK        green
-        #
+        # Supports PSU and PDB naming conventions:
+        #   PSU 1, PSU 9, PDB 1, PDB 2, psu1, etc.
         psu_line_pattern = re.compile(
-            r"^(PSU\s+\d+|\S+)\s+.*?(OK|NOT OK|NOT PRESENT|WARNING)\s+(green|amber|red|off|N/A)")
+            r"^(PSU\s+\d+|PDB\s+\d+|\S+)\s+.*?(OK|NOT OK|NOT PRESENT|WARNING)\s+(green|amber|red|off|N/A)")
     return psu_line_pattern
 
 
@@ -270,6 +280,72 @@ def toggle_one_link(dut, dut_port, fanout, fanout_port, watch=False, check_statu
             fanout.no_shutdown(fanout_port)
             if check_status:
                 wait_until(sleep_time, 1, 0, __check_if_status, dut, dut_port, 'up', True)
+
+
+def __check_ports_status(dut, ports, expected_state):
+    """
+    Check interface status on the DUT for multiple ports.
+
+    Args:
+        dut: DUT host object
+        ports: List of DUT ports
+        expected_state: State of DUT ports ('up' or 'down')
+
+    Returns:
+        Bool value which confirm all ports state
+    """
+    status = __get_dut_if_status(dut)
+    mismatched = {port: status[port]['oper_state'] for port in ports
+                  if status[port]['oper_state'] != expected_state}
+    if mismatched:
+        logger.info("DUT ports expected %s, actual states: %s", expected_state, mismatched)
+    return not mismatched
+
+
+def toggle_fanout_links(dut, fanout, ports, watch=False):
+    """
+    Toggle multiple links on a fanout.
+
+    Args:
+        dut: DUT host object
+        fanout: Fanout host object
+        ports: List of (DUT port, fanout port) pairs
+        watch: Logging system state
+    """
+
+    sleep_time = 90
+    dut_ports, fanout_ports = map(list, zip(*ports))
+    logger.info("Testing link flap on DUT ports %s via fanout %s", dut_ports, fanout.hostname)
+    pytest_assert(__check_ports_status(dut, dut_ports, 'up'),
+                  "Fail: dut ports {}: link operational down".format(dut_ports))
+
+    logger.info("Shutting down fanout switch %s ports %s connecting to %s", fanout.hostname, fanout_ports, dut_ports)
+
+    need_recovery = True
+    try:
+        fanout.shutdown(fanout_ports)
+        pytest_assert(wait_until(sleep_time, 1, 0, __check_ports_status, dut, dut_ports, 'down'),
+                      "dut ports {} didn't go down as expected".format(dut_ports))
+
+        if watch:
+            time.sleep(1)
+            watch_system_status(dut)
+
+        logger.info("Bring up fanout switch %s ports %s connecting to %s", fanout.hostname, fanout_ports, dut_ports)
+        fanout.no_shutdown(fanout_ports)
+        pytest_assert(wait_until(sleep_time, 1, 0, __check_ports_status, dut, dut_ports, 'up'),
+                      "dut ports {} didn't go up as expected".format(dut_ports))
+        need_recovery = False
+    finally:
+        if need_recovery:
+            # Restore all ports individually in case the multiport operation partially failed.
+            for port in fanout_ports:
+                try:
+                    fanout.no_shutdown(port)
+                except Exception:
+                    logger.exception("Failed to restore fanout %s port %s", fanout.hostname, port)
+            if not wait_until(sleep_time, 1, 0, __check_ports_status, dut, dut_ports, 'up'):
+                logger.error("dut ports %s did not recover", dut_ports)
 
 
 class RebootHealthError(Exception):
@@ -456,14 +532,20 @@ def verify_yang(duthost):
         raise RebootHealthError("Yang validation failed")
 
 
-@pytest.fixture
-def verify_dut_health(request, duthosts, rand_one_dut_hostname, tbinfo):
+def _verify_dut_health_for_host(request, duthost, tbinfo):
     """
-    Performs health check on single DUT defined by rand_one_dut_hostname before and after a test
+    Perform health checks on a DUT before and after a test.
+
+    Args:
+        request: Pytest request object.
+        duthost: DUT host to check.
+        tbinfo: Testbed information.
+
+    Returns:
+        Iterator that performs post-test checks during fixture teardown.
     """
     global test_report
     test_report = {}
-    duthost = duthosts[rand_one_dut_hostname]
     check_services(duthost)
     check_interfaces_and_transceivers(duthost, request)
     check_neighbors(duthost, tbinfo)
@@ -486,6 +568,46 @@ def verify_dut_health(request, duthosts, rand_one_dut_hostname, tbinfo):
     check_all = all([check is True for check in list(test_report.values())])
     pytest_assert(check_all, "Health check failed after reboot: {}"
                   .format(test_report))
+
+
+@pytest.fixture
+def verify_dut_health(request, duthosts, rand_one_dut_hostname, tbinfo):
+    """
+    Perform health checks on the randomly selected DUT.
+
+    Args:
+        request: Pytest request object.
+        duthosts: Available DUT hosts.
+        rand_one_dut_hostname: Randomly selected DUT hostname.
+        tbinfo: Testbed information.
+
+    Returns:
+        Iterator that performs post-test checks during fixture teardown.
+    """
+    duthost = duthosts[rand_one_dut_hostname]
+    yield from _verify_dut_health_for_host(request, duthost, tbinfo)
+
+
+@pytest.fixture
+def verify_dut_health_enum_frontend(
+        request, duthosts, enum_rand_one_per_hwsku_frontend_hostname,
+        tbinfo, setup_dualtor_mux_ports):
+    """
+    Perform health checks on the enumerated frontend DUT.
+
+    Args:
+        request: Pytest request object.
+        duthosts: Available DUT hosts.
+        enum_rand_one_per_hwsku_frontend_hostname: Enumerated frontend DUT hostname.
+        tbinfo: Testbed information.
+        setup_dualtor_mux_ports: Keeps the dual-ToR mux setup active
+            throughout the health checks.
+
+    Returns:
+        Iterator that performs post-test checks during fixture teardown.
+    """
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+    yield from _verify_dut_health_for_host(request, duthost, tbinfo)
 
 
 @pytest.fixture
@@ -1144,7 +1266,11 @@ def advanceboot_neighbor_restore(duthosts, enum_rand_one_per_hwsku_frontend_host
 @pytest.fixture(scope='function')
 def start_platform_api_service(duthosts, enum_rand_one_per_hwsku_hostname,
                                localhost, request):
-    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    start_platform_api_server(duthosts[enum_rand_one_per_hwsku_hostname], localhost)
+
+
+def start_platform_api_server(duthost, localhost):
+    """Start the platform API test server in pmon unless it is already listening."""
     duthost_mgmt_info = duthost.get_mgmt_ip()
     dut_ip = duthost_mgmt_info['mgmt_ip']
     dut_mgmt_ver = duthost_mgmt_info['version']
@@ -1195,6 +1321,71 @@ def start_platform_api_service(duthosts, enum_rand_one_per_hwsku_hostname,
 
         res = localhost.wait_for(host=dut_ip, port=SERVER_PORT, state='started', delay=1, timeout=10)
         assert res['failed'] is False
+
+
+def remove_platform_api_server_port_rules(duthost):
+    """
+    Remove every copy of the port 8000 ACCEPT rule this test run may have added.
+
+    start_platform_api_service adds either the IPv4 or the IPv6 rule depending on the
+    management address family, never both, so one of these deletes is expected to be a
+    no-op. "iptables -D" removes a single matching rule, so keep deleting until there is
+    nothing left to remove.
+
+    Errors are ignored throughout: after a reboot test the DUT has power cycled and the
+    rule is already gone, which is not a failure.
+    """
+    for delete_cmd in (IPTABLES_DELETE_RULE_CMD, IP6TABLES_DELETE_RULE_CMD):
+        for _ in range(MAX_RULE_DELETE_ATTEMPTS):
+            result = duthost.command(delete_cmd, module_ignore_errors=True)
+            # Default to non-zero so anything that does not report an rc, such as an
+            # unreachable host, stops the loop instead of raising KeyError.
+            if result.get('rc', 1) != 0:
+                break
+
+
+def stop_platform_api_server(duthost):
+    """Undo start_platform_api_server: close port 8000, stop the server and remove its supervisor config."""
+    # Remove the port 8000 rules first. The checks below can raise, for example when
+    # pmon is not running and the supervisorctl status output is empty, and the rules
+    # have to come off regardless or they leak into the rest of the session and trip a
+    # later cacl run. Nothing after this point needs the port: the remaining commands
+    # all go over SSH via "docker exec".
+    remove_platform_api_server_port_rules(duthost)
+
+    # Stop the server and remove our supervisor config changes
+    pmon_path_supervisor = os.path.join(os.sep, 'etc', 'supervisor', 'conf.d', 'platform_api_server.conf')
+    pmon_path_script = os.path.join(os.sep, 'opt', SERVER_FILE)
+
+    # Check if platform_api_server running in the pmon docker and only then stop it. Else we would fail,
+    # and not stop on other DUT's
+    out = duthost.shell('docker exec pmon supervisorctl status platform_api_server',
+                        module_ignore_errors=True)
+
+    # ensure pmon is still up
+    if out.get('stderr_lines') and "Error response from daemon" in out['stderr_lines']:
+        pytest.fail(f"pmon is not running after tests {out['stderr_lines']}")
+
+    platform_api_service_state = [line.strip().split()[1] for line in out['stdout_lines']][0]
+    if platform_api_service_state == 'RUNNING':
+        duthost.command('docker exec -i pmon supervisorctl stop platform_api_server')
+        duthost.command('docker exec -i pmon rm -f {}'.format(pmon_path_supervisor))
+        duthost.command('docker exec -i pmon rm -f {}'.format(pmon_path_script))
+        duthost.command('docker exec -i pmon supervisorctl reread')
+        duthost.command('docker exec -i pmon supervisorctl update')
+
+
+@pytest.fixture(scope='module', autouse=True)
+def stop_platform_api_service(duthosts):
+    """Stop the platform API server and close port 8000 once the module is done with them.
+
+    Import this fixture into any test module or conftest that starts the server via platform_api_conn.
+    """
+    try:
+        yield
+    finally:
+        for duthost in duthosts:
+            stop_platform_api_server(duthost)
 
 
 @pytest.fixture(scope='function')
