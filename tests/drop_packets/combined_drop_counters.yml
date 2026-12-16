@@ -40,3 +40,8 @@ acl_l2:
     - "x86_64-cel_seastone.*"
     - "x86_64-nokia.*"
     - "x86_64-kvm_x86_64-r0"  # VPP
+    # Cisco 8000 (GB) counts ACL drops in RX_DRP unless the HwSKU sets sai_adjust_acl_in_rx_drop
+    # in platform_npu_cfg.yaml. No HwSKU of these platforms sets it.
+    - "x86_64-8101_32fh_o-r0"
+    - "x86_64-8102_64h_o-r0"
+    - "x86_64-8102_28fh_dpu_o-r0"
