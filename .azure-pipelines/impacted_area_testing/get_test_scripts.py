@@ -3,9 +3,11 @@
 """
     Scripts for getting test scripts in impacted area
     Example:
-        python impacted_area_testing/get_test_scripts.py vrf,gnmi ../tests
+        python impacted_area_testing/get_test_scripts.py --features vrf,gnmi --location ../tests
+        python impacted_area_testing/get_test_scripts.py --diff-base origin/master --location ../tests
 
-    It will get all test scripts in specific impacted area.
+    It will get all test scripts in specific impacted area, or the scripts impacted by the changes
+    from the diff base to HEAD (see impact_rules.py).
 """
 import os
 import re
@@ -15,7 +17,8 @@ import argparse
 import functools
 from natsort import natsorted
 from constant import (PR_TOPOLOGY_TYPE, EXCLUDE_TEST_SCRIPTS, CONTROL_PLANE_DEDUP_RULES,
-                      PR_CHECKER_JOBS, MULTI_ASIC_T1_CHECKER)
+                      REQUIRED_PR_CHECKER_JOBS, MULTI_ASIC_T1_CHECKER)
+from impact_rules import job_enabled, select_impacted_scripts
 
 VPP_TOPOLOGY_CHECKERS = {
     "t0-vpp": "t0-vpp_checker",
@@ -176,12 +179,6 @@ def collect_scripts_by_topology_type(features: str, location: str) -> dict:
     return {k: v for k, v in test_scripts_per_topology_checker.items() if v}
 
 
-def _job_enabled(job, include_jobs):
-    """Mirror RUN_BY_INCLUDE_JOBS in pr_test_template.yml (ADO eq/contains ignore case)."""
-    include_jobs = include_jobs.lower()
-    return include_jobs == "all" or job.lower() in include_jobs
-
-
 def dedup_control_plane_tests(scripts_per_checker, location, include_jobs="all"):
     """
     Remove control-plane tests from checkers based on CONTROL_PLANE_DEDUP_RULES.
@@ -191,8 +188,8 @@ def dedup_control_plane_tests(scripts_per_checker, location, include_jobs="all")
     are always kept in both because forwarding behavior differs across topologies.
 
     A rule only applies when *include_jobs* (the pipeline's INCLUDE_JOBS) enables
-    a job that runs 'keep_in', so a script is never dropped in favour of a job
-    that will not run.
+    a job of REQUIRED_PR_CHECKER_JOBS for 'keep_in', so a script is never dropped
+    in favour of a job that will not run or whose failures do not fail the build.
 
     The multi-asic-t1 job also reads t1_checker. If the dedup changes t1_checker,
     its original list is kept under MULTI_ASIC_T1_CHECKER for that job, so only
@@ -213,9 +210,9 @@ def dedup_control_plane_tests(scripts_per_checker, location, include_jobs="all")
         if keep_in == remove_from:
             logging.warning("Dedup rule has identical keep_in and remove_from '%s', skipping", keep_in)
             continue
-        if not any(_job_enabled(job, include_jobs) for job in PR_CHECKER_JOBS.get(keep_in, [])):
+        if not any(job_enabled(job, include_jobs) for job in REQUIRED_PR_CHECKER_JOBS.get(keep_in, [])):
             logging.info(
-                "INCLUDE_JOBS '%s' runs no job for %s, skipping dedup of %s",
+                "INCLUDE_JOBS '%s' runs no required job for %s, skipping dedup of %s",
                 include_jobs, keep_in, remove_from
             )
             continue
@@ -505,24 +502,34 @@ def _detect_data_plane_tests(script_names, location):
     return data_plane
 
 
-def main(features, location, dedup_control_plane=False, include_jobs="all"):
-    scripts_list = collect_scripts_by_topology_type(features, location)
+def main(features, location, dedup_control_plane=False, include_jobs="all", diff_base=""):
+    if diff_base:
+        scripts_list = select_impacted_scripts(collect_scripts_by_topology_type("", location), diff_base, location,
+                                               include_jobs)
+    else:
+        scripts_list = collect_scripts_by_topology_type(features, location)
     if dedup_control_plane:
         scripts_list = dedup_control_plane_tests(scripts_list, location, include_jobs)
     print(json.dumps(scripts_list))
 
 
 if __name__ == '__main__':
+    # Logs go to stderr, the pipeline reads the scripts from stdout.
+    logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser()
-    parser.add_argument("--features", help="Impacted area", nargs='?', const="", type=str, default="")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--features", help="Impacted area", nargs='?', const="", type=str, default="")
+    selection.add_argument("--diff-base", type=str, default="",
+                           help="Select the scripts impacted by the changes from this commit to HEAD.")
     parser.add_argument("--location", help="The location of folder `tests`", type=str, default="")
     parser.add_argument("--dedup-control-plane", action="store_true",
                         help="Apply CONTROL_PLANE_DEDUP_RULES. PR builds use this; the baseline keeps every script.")
     parser.add_argument("--include-jobs", type=str, default="all",
-                        help="INCLUDE_JOBS of the pipeline. A dedup rule only applies when this enables a job "
-                             "that runs the rule's keep_in checker.")
+                        help="INCLUDE_JOBS of the pipeline. A changed topology that no enabled job of "
+                             "REQUIRED_PR_CHECKER_JOBS deploys is checked against the testbed file, and a dedup "
+                             "rule only applies when this enables such a job for the rule's keep_in checker.")
     args = parser.parse_args()
 
     features = args.features
     location = args.location
-    main(features, location, args.dedup_control_plane, args.include_jobs)
+    main(features, location, args.dedup_control_plane, args.include_jobs, args.diff_base)
