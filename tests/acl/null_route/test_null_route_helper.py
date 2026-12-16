@@ -85,7 +85,7 @@ def remove_data_everflow_acl_table(rand_selected_dut):
     The tables are removed from CONFIG_DB only, without saving /etc/sonic/config_db.json, and are re-created
     at teardown from the CONFIG_DB entries read at setup.
     """
-    output = rand_selected_dut.shell("sonic-cfggen -d --var-json \"ACL_TABLE\"")['stdout']
+    output = rand_selected_dut.shell(cmd="sonic-cfggen -d --var-json \"ACL_TABLE\"")['stdout']
     acl_tables = json.loads(output.strip() or "{}") or {}
     table_names = [name for name in ('DATAACL', 'EVERFLOW', 'EVERFLOWV6') if name in acl_tables]
 
