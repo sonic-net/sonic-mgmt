@@ -56,19 +56,6 @@ if sys.version_info[0] >= 3:
     unicode = str
 
 
-MUX_SIMULATOR_LOGO = [
-    '',
-    '##     ## ##     ## ##     ##     ######  #### ##     ## ##     ## ##          ###    ########  #######  ########  ',      # noqa E501
-    '###   ### ##     ##  ##   ##     ##    ##  ##  ###   ### ##     ## ##         ## ##      ##    ##     ## ##     ## ',      # noqa E501
-    '#### #### ##     ##   ## ##      ##        ##  #### #### ##     ## ##        ##   ##     ##    ##     ## ##     ## ',      # noqa E501
-    '## ### ## ##     ##    ###        ######   ##  ## ### ## ##     ## ##       ##     ##    ##    ##     ## ########  ',      # noqa E501
-    '##     ## ##     ##   ## ##            ##  ##  ##     ## ##     ## ##       #########    ##    ##     ## ##   ##   ',      # noqa E501
-    '##     ## ##     ##  ##   ##     ##    ##  ##  ##     ## ##     ## ##       ##     ##    ##    ##     ## ##    ##  ',      # noqa E501
-    '##     ##  #######  ##     ##     ######  #### ##     ##  #######  ######## ##     ##    ##     #######  ##     ## ',      # noqa E501
-    '',
-]
-
-
 # ============================================ Error Handlers ============================================ #
 
 @app.errorhandler(Exception)
@@ -265,8 +252,14 @@ class Mux(object):
             self.error('No NIC port, found ports:\n{}'.format(out))
             return False
 
-        # Sort the ToR ports. Assume the upper ToR is assigned with lower VLAN.
-        tor_ports.sort()
+        # Sort ToR ports naturally so VLAN subinterfaces are ordered by their
+        # numeric VLAN ID (for example, .880 before .1000). A plain string
+        # sort reverses upper/lower ToR ports whenever VLAN IDs have different
+        # digit lengths.
+        tor_ports.sort(key=lambda port: tuple(
+            int(part) if part.isdigit() else part
+            for part in re.split(r'(\d+)', port)
+        ))
         self.ports = {
             NIC: nic_port,
             UPPER_TOR: tor_ports[0],
@@ -316,7 +309,7 @@ class Mux(object):
             in_port="enp59s0f1.3216" actions=output:"muxy-vms17-8-0"
 
         Example result of parsing the output using regex:
-        >>> re.findall(r'in_port="(\S+)"\s+actions=(\S+)', out)     # noqa W605
+        >>> re.findall(r'in_port="(\S+)"\s+actions=(\S+)', out)     # noqa: W605
         [('muxy-vms17-8-0', 'output:"enp59s0f1.3216",output:"enp59s0f1.3272"'),
          ('enp59s0f1.3216', 'output:"muxy-vms17-8-0"')]
         """
@@ -589,6 +582,18 @@ class Muxes(object):
             mux = Mux(vm_set, port_index)
             if mux.isvalid:
                 self.muxes[bridge] = mux
+
+        self._recover_unhealthy_muxes()
+
+    def _recover_unhealthy_muxes(self):
+        """Recover unhealthy muxes by resetting their flows."""
+        unhealthy_muxes = [mux for mux in self.muxes.values() if not mux.status['healthy']]
+        if len(unhealthy_muxes) == 0:
+            return
+
+        app.logger.info('Recovering unhealthy muxes: {}'.format(
+            [mux.bridge for mux in unhealthy_muxes]))
+        list(self.thread_pool.map(lambda mux: mux.reset_flows(), unhealthy_muxes))
 
     def _mux_bridges(self):
         """Only collect bridges belong to self.vm_set
@@ -954,21 +959,6 @@ def log_message(vm_set):
     return {"success": True}
 
 
-def setup_mux_simulator(http_port, vm_set, verbose):
-    if verbose == 1:
-        app.logger.setLevel(logging.DEBUG)
-        app.config['VERBOSE'] = True
-    else:
-        app.logger.setLevel(logging.INFO)
-        app.config['VERBOSE'] = False
-
-    config_logging(http_port)
-    app.logger.info('\n'.join(MUX_SIMULATOR_LOGO))
-    app.logger.info('Starting server on port {}'.format(http_port))
-    create_muxes(vm_set)
-    app.logger.info('####################### STARTING HTTP SERVER #######################')
-
-
 if __name__ == '__main__':
     usage = '\n'.join([
         'Start mux simulator server at specified port:',
@@ -981,19 +971,29 @@ if __name__ == '__main__':
 
     http_port = sys.argv[1]
     arg_vm_set = sys.argv[2]
-    verbose = ('-v' in sys.argv)
 
-    setup_mux_simulator(http_port, arg_vm_set, verbose)
+    if '-v' in sys.argv:
+        app.logger.setLevel(logging.DEBUG)
+        app.config['VERBOSE'] = True
+    else:
+        app.logger.setLevel(logging.INFO)
+        app.config['VERBOSE'] = False
 
+    config_logging(http_port)
+    MUX_LOGO = '\n'.join([
+        '',
+        '##     ## ##     ## ##     ##     ######  #### ##     ## ##     ## ##          ###    ########  #######  ########  ',      # noqa: E501
+        '###   ### ##     ##  ##   ##     ##    ##  ##  ###   ### ##     ## ##         ## ##      ##    ##     ## ##     ## ',      # noqa: E501
+        '#### #### ##     ##   ## ##      ##        ##  #### #### ##     ## ##        ##   ##     ##    ##     ## ##     ## ',      # noqa: E501
+        '## ### ## ##     ##    ###        ######   ##  ## ### ## ##     ## ##       ##     ##    ##    ##     ## ########  ',      # noqa: E501
+        '##     ## ##     ##   ## ##            ##  ##  ##     ## ##     ## ##       #########    ##    ##     ## ##   ##   ',      # noqa: E501
+        '##     ## ##     ##  ##   ##     ##    ##  ##  ##     ## ##     ## ##       ##     ##    ##    ##     ## ##    ##  ',      # noqa: E501
+        '##     ##  #######  ##     ##     ######  #### ##     ##  #######  ######## ##     ##    ##     #######  ##     ## ',      # noqa: E501
+        '',
+    ])
+    app.logger.info(MUX_LOGO)
+    app.logger.info('Starting server on port {}'.format(sys.argv[1]))
+    create_muxes(arg_vm_set)
+    app.logger.info('####################### STARTING HTTP SERVER #######################')
     socket.setdefaulttimeout(60)
     app.run(host='0.0.0.0', port=http_port, threaded=True)          # nosemgrep
-else:
-    http_port = os.environ.get("MUX_SIMULATOR_HTTP_PORT")
-    arg_vm_set = os.environ.get("MUX_SIMULATOR_VM_SET")
-    if http_port is None:
-        raise RuntimeError("No http port is provided.")
-    if arg_vm_set is None:
-        raise RuntimeError("No VM set is provided.")
-    verbose = int(os.environ.get("MUX_SIMULATOR_VERBOSITY", "1"))
-
-    setup_mux_simulator(http_port, arg_vm_set, verbose)

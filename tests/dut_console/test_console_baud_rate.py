@@ -1,13 +1,20 @@
 import pytest
 import time
 from tests.common.helpers.assertions import pytest_assert, pytest_require
-from tests.common.helpers.console_helper import assert_expect_text, create_ssh_client, ensure_console_session_up
-from tests.common.reboot import reboot
+from tests.common.helpers.console_helper import (
+    assert_expect_text,
+    create_ssh_client,
+    disconnect_console_client,
+    ensure_console_session_up,
+)
+from tests.common.platform.processes_utils import wait_critical_processes
+from tests.common.utilities import wait_until
 
 
 pytestmark = [
     pytest.mark.disable_loganalyzer,
-    pytest.mark.topology('any')
+    pytest.mark.topology('any'),
+    pytest.mark.disable_memory_utilization
 ]
 
 BOOT_TYPE = {
@@ -15,6 +22,9 @@ BOOT_TYPE = {
     "x86_64-arista_720dt_48s": "ABoot"
 }
 pass_config_test = True
+
+CONSOLE_REBOOT_SETTLE_SECS = 120
+CONSOLE_REBOOT_TIMEOUT_SECS = 300
 
 
 def is_sonic_console(conn_graph_facts, dut_hostname):
@@ -29,7 +39,11 @@ def get_expected_baud_rate(duthost):
 
 def test_console_baud_rate_config(duthost):
     expected_baud_rate = get_expected_baud_rate(duthost)
-    res = duthost.shell("cat /proc/cmdline | grep -Eo 'console=ttyS[0-9]+,[0-9]+' | cut -d ',' -f2")
+    if duthost.facts['platform'] == "arm64-c8220tg_48a_o-r0":
+        res = duthost.shell("cat /proc/cmdline | grep -Eo 'console=tty[A-Z]*[0-9]+,[0-9]+' | cut -d ',' -f2")
+    else:
+        res = duthost.shell("cat /proc/cmdline | grep -Eo 'console=ttyS[0-9]+,[0-9]+' | cut -d ',' -f2")
+
     pytest_require(res["stdout"] != "", "Cannot get baud rate")
     if res["stdout"] != str(expected_baud_rate):
         global pass_config_test
@@ -68,18 +82,27 @@ def console_client_setup_teardown(duthost, conn_graph_facts, creds):
     yield client, console_port
 
     if client is not None:
+        disconnect_console_client(client)
         time.sleep(2)
         client.terminate()
 
 
 @pytest.fixture(scope="module")
-def boot_connect_teardown(console_client_setup_teardown):
+def boot_connect_teardown(duthost, console_client_setup_teardown):
     yield
     client, _ = console_client_setup_teardown
     if client is not None:
         client.sendline("reboot")
-        # Wait DUT to reboot
-        time.sleep(120)
+        pytest_assert(
+            wait_until(
+                CONSOLE_REBOOT_TIMEOUT_SECS,
+                20,
+                CONSOLE_REBOOT_SETTLE_SECS,
+                duthost.critical_services_fully_started,
+            ),
+            "Critical services did not start after restoring SONiC",
+        )
+        wait_critical_processes(duthost, timeout=CONSOLE_REBOOT_TIMEOUT_SECS)
 
 
 def run_aboot_test(client, console_port):
@@ -103,11 +126,11 @@ def test_baud_rate_sonic_connect(console_client_setup_teardown):
     assert_expect_text(client, "login:", console_port, timeout_sec=1)
 
 
-def test_baud_rate_boot_connect(localhost, duthost, console_client_setup_teardown, boot_connect_teardown):
+def test_baud_rate_boot_connect(duthost, console_client_setup_teardown, boot_connect_teardown):
     client, console_port = console_client_setup_teardown
     platform = duthost.facts["platform"]
     pytest_require(platform in BOOT_TYPE, "Unsupported platform: {}".format(platform))
-    reboot(duthost, localhost, wait_for_ssh=False)
+    duthost.shell("sudo reboot", module_async=True)
     if BOOT_TYPE[platform] == "ABoot":
         run_aboot_test(client, console_port)
     elif BOOT_TYPE[platform] == "UBoot-ONIE":

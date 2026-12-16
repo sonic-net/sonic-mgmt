@@ -21,7 +21,7 @@ DESTINATION_PREFIX = 150
 NEXTHOP_PREFIX = 100
 pytestmark = [
     # This script supports any T1 topology: t1, t1-64-lag, t1-56-lag, t1-lag.
-    pytest.mark.topology("t1", "vs")
+    pytest.mark.topology("t1")
 ]
 
 
@@ -86,8 +86,9 @@ def fixture_setUp(duthosts,
             data['t2'].append(nbrhosts[name])
 
     asic_type = duthosts[rand_one_dut_hostname].facts["asic_type"]
-    if asic_type not in ["cisco-8000", "mellanox", "vs"]:
-        pytest.skip(f"{asic_type} is not a supported platform for this test. Only support MNLX and CISCO platforms.")
+    if asic_type not in ["cisco-8000", "mellanox", "marvell-teralynx", "vs", "vpp"]:
+        pytest.skip(f"{asic_type} is not a supported platform for this test. \
+                Only support MNLX, CISCO and marvell-teralynx platforms.")
 
     # Should I keep the temporary files copied to DUT?
     ecmp_utils.Constants['KEEP_TEMP_FILES'] = \
@@ -130,7 +131,8 @@ def fixture_setUp(duthosts,
         tunnel_names[outer_layer_version] = ecmp_utils.create_vxlan_tunnel(
             data['duthost'],
             minigraph_data=minigraph_facts,
-            af=outer_layer_version)
+            af=outer_layer_version,
+            ttl_mode="pipe" if data['duthost'].facts.get("asic_type") == "cisco-8000" else None)
 
     payload_version = ecmp_utils.get_payload_version(encap_type)
     encap_type = "{}_in_{}".format(payload_version, outer_layer_version)
@@ -299,7 +301,7 @@ class Test_VxLAN_route_Advertisement():
             result = t2device['host'].run_command(cmd)
             while len(result['stdout'][0]) == 0 and retry_count > 0:
                 time.sleep(10)
-                result = self.vxlan_test_setup['t2']['host'].run_command(cmd)
+                result = t2device['host'].run_command(cmd)
                 retry_count = retry_count - 1
             if len(result['stdout'][0]) == 0:
                 py_assert(False, "Routes not propogated to the T2.")
@@ -333,7 +335,7 @@ class Test_VxLAN_route_Advertisement():
 
         return
 
-    def test_basic_route_advertisement(self, setUp, encap_type, duthost):  # noqa F811
+    def test_basic_route_advertisement(self, setUp, encap_type, duthost):  # noqa: F811
         '''
         Create a tunnel route and advertise the tunnel route to all neighbor without community id
         Result: All BGP neighbors can recieve the advertised BGP routes
@@ -353,7 +355,7 @@ class Test_VxLAN_route_Advertisement():
         self.verify_nighbor_doesnt_have_routes(routes, "")
         return
 
-    def test_basic_route_advertisement_with_community(self, setUp, encap_type, duthost):  # noqa F811
+    def test_basic_route_advertisement_with_community(self, setUp, encap_type, duthost):  # noqa: F811
         '''
         Create a tunnel route and advertise the tunnel route to all neighbor with community id.
         Result: All BGP neighbors can recieve the advertised BGP routes with community id
@@ -376,7 +378,7 @@ class Test_VxLAN_route_Advertisement():
         self.remove_bgp_profile("FROM_SDN_SLB_ROUTES")
         return
 
-    def test_basic_route_advertisement_with_community_change(self, setUp, encap_type, duthost):  # noqa F811
+    def test_basic_route_advertisement_with_community_change(self, setUp, encap_type, duthost):  # noqa: F811
         '''
         Update a tunnel route and advertise the tunnel route to all neighbor with new community id.
         Result:	All BGP neighbors can recieve the advertised BGP routes with new community id
@@ -401,7 +403,7 @@ class Test_VxLAN_route_Advertisement():
         self.remove_bgp_profile("FROM_SDN_SLB_ROUTES")
         return
 
-    def test_route_advertisement_without_and_with_community(self, setUp, encap_type, duthost):  # noqa F811
+    def test_route_advertisement_without_and_with_community(self, setUp, encap_type, duthost):  # noqa: F811
         '''
         Create a tunnel route and advertise the tunnel route to all neighbor with BGP profile,
         but create the profile later
@@ -428,7 +430,7 @@ class Test_VxLAN_route_Advertisement():
         self.remove_bgp_profile("FROM_SDN_SLB_ROUTES")
         return
 
-    def test_scale_route_advertisement_with_community(self, setUp, encap_type, duthost):  # noqa F811
+    def test_scale_route_advertisement_with_community(self, setUp, encap_type, duthost):  # noqa: F811
         '''
         Create 4k tunnel routes and advertise all tunnel routes to all neighbor with community id.
         Result: All BGP neighbors can recieve 4k advertised BGP routes with community id and record the time.

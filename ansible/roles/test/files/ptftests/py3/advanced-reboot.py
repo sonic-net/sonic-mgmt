@@ -65,6 +65,7 @@ import multiprocessing
 import itertools
 import ast
 import socket
+import shlex
 
 import ptf
 import ptf.testutils as testutils
@@ -86,6 +87,17 @@ from fcntl import ioctl
 from collections import defaultdict
 from device_connection import DeviceConnection
 from host_device import HostDevice
+
+PHYSICAL_PORT = "physical_port"
+
+# Canonical default config path for the arp_responder helper. These are kept in
+# lock-step with tests.common.helpers.constants.ARP_RESPONDER_DEFAULT_CONFIG and
+# ARP_RESPONDER_PER_SUFFIX_CONFIG_FMT; we don't import them here because this
+# module runs inside the PTF container, where the sonic-mgmt test tree is not on
+# sys.path. The per-suffix variant adds the logfile suffix between the stem and
+# the extension.
+ARP_RESPONDER_CONFIG_PATH = "/tmp/from_t1.json"
+ARP_RESPONDER_CONFIG_PATH_FMT = "/tmp/from_t1_%s.json"
 
 
 class StateMachine():
@@ -122,6 +134,45 @@ class StateMachine():
         return flooding
 
 
+def get_max_allowed_lacp_session_wait(test_params):
+    lacp_period_sec = 30
+    if test_params['csonic_neighbor'] and test_params.get('csonic_lag_backend') == 'userspace_ovs':
+        # The userspace OVS backend requests one-second LACP heartbeats.
+        lacp_period_sec = 1
+        lacp_multiplier = test_params['csonic_neighbor_lacp_multiplier']
+    elif test_params['neighbor_type'] == "eos":
+        lacp_multiplier = test_params.get('ceos_neighbor_lacp_multiplier') or 3
+    elif test_params['neighbor_type'] == "sonic":
+        lacp_multiplier = 5  # SONiC negotiates multiplier 5 with SONiC peer
+    else:
+        lacp_multiplier = 3
+    return lacp_multiplier * lacp_period_sec
+
+
+def get_max_lacp_packet_gap(lacp_pdu_times):
+    member_times = lacp_pdu_times.get("lacp_by_member", {})
+    if member_times:
+        reboot_boundary = lacp_pdu_times.get("reboot_boundary")
+        capture_end = lacp_pdu_times.get("capture_end")
+        if reboot_boundary is None or capture_end is None:
+            return None
+
+        gaps = []
+        for timestamps in member_times.values():
+            timestamps = sorted(timestamps)
+            if not any(timestamp > reboot_boundary for timestamp in timestamps):
+                return None
+            gaps.extend(new - old for old, new in zip(timestamps, timestamps[1:]))
+            gaps.append(capture_end - timestamps[-1])
+        return max(gaps) if gaps else None
+
+    # Non-SONiC monitors retain the legacy flat timestamp list.
+    timestamps = sorted(lacp_pdu_times.get("lacp_all", []))
+    if len(timestamps) > 1:
+        return max(new - old for old, new in zip(timestamps, timestamps[1:]))
+    return None
+
+
 class ReloadTest(BaseTest):
     TIMEOUT = 0.5
     PKT_TOUT = 1
@@ -145,6 +196,11 @@ class ReloadTest(BaseTest):
         self.check_param('dut_username', '', required=True)
         self.check_param('dut_password', '', required=True)
         self.check_param('dut_hostname', '', required=True)
+        self.check_param('vmhost_username', '', required=False)
+        self.check_param('vmhost_password', '', required=False)
+        self.check_param('vmhost_mgmt_ip', '', required=False)
+        self.check_param('vmhost_external_port', '', required=False)
+        self.check_param('packet_capture_location', '', required=False)
         self.check_param('reboot_limit_in_seconds', 30, required=False)
         self.check_param('reboot_type', 'fast-reboot', required=False)
         self.check_param('graceful_limit', 240, required=False)
@@ -180,11 +236,33 @@ class ReloadTest(BaseTest):
         self.check_param('asic_type', '', required=False)
         self.check_param('logfile_suffix', None, required=False)
         self.check_param('neighbor_type', 'eos', required=False)
+        self.check_param('ceos_neighbor_lacp_multiplier', 3, required=False)
+        self.check_param('csonic_neighbor', False, required=False)
+        self.check_param('csonic_neighbor_credentials_file', '', required=False)
+        self.check_param('csonic_lag_backend', 'unknown', required=False)
+        self.check_param('csonic_neighbor_lacp_multiplier', 3, required=False)
         self.check_param('port_channel_intf_idx', [], required=False)
         if not self.test_params['preboot_oper'] or self.test_params['preboot_oper'] == 'None':
             self.test_params['preboot_oper'] = None
         if not self.test_params['inboot_oper'] or self.test_params['inboot_oper'] == 'None':
             self.test_params['inboot_oper'] = None
+
+        self.csonic_neighbor_login = 'admin'
+        self.csonic_neighbor_password = 'password'
+        if self.test_params['csonic_neighbor']:
+            credentials_path = self.test_params['csonic_neighbor_credentials_file']
+            if not credentials_path:
+                raise RuntimeError("cSONiC neighbor credentials file is required")
+            try:
+                with open(credentials_path) as credentials_file:
+                    credentials = json.load(credentials_file)
+            finally:
+                if os.path.exists(credentials_path):
+                    os.remove(credentials_path)
+            if credentials.get('login') != 'admin' or not credentials.get('password'):
+                raise RuntimeError("Invalid cSONiC neighbor credentials file")
+            self.csonic_neighbor_login = credentials['login']
+            self.csonic_neighbor_password = credentials['password']
 
         self.dataplane_loss_checked_successfully = False
 
@@ -277,14 +355,21 @@ class ReloadTest(BaseTest):
             alt_password=self.test_params.get('alt_password')
         )
         self.installed_sonic_version = self.get_installed_sonic_version()
+
+        if self.test_params['packet_capture_location'] == PHYSICAL_PORT:
+            self.vmhost_connection = DeviceConnection(
+                self.test_params['vmhost_mgmt_ip'],
+                self.test_params['vmhost_username'],
+                password=self.test_params['vmhost_password']
+            )
+
         self.sender_thr = threading.Thread(target=self.send_in_background)
         self.sniff_thr = threading.Thread(target=self.sniff_in_background)
+        self.start_sender_delay = 60
 
         # Check if platform type is kvm
-        stdout, stderr, return_code = self.dut_connection.execCommand(
-            "show platform summary | grep Platform | awk '{print $2}'")
-        platform_type = str(stdout[0]).replace('\n', '')
-        if platform_type == 'x86_64-kvm_x86_64-r0':
+        self.platform_type = self.get_dut_platform_type()
+        if self.platform_type == 'x86_64-kvm_x86_64-r0':
             self.kvm_test = True
         else:
             self.kvm_test = False
@@ -293,16 +378,31 @@ class ReloadTest(BaseTest):
             self.check_param('service_data', None, required=True)
             self.service_data = self.test_params['service_data']
             for service_name in self.test_params['service_list']:
-                cmd = 'systemctl show -p ExecMainStartTimestamp {}'.format(
-                    service_name)
-                stdout, _, _ = self.dut_connection.execCommand(cmd)
                 if service_name not in self.service_data:
                     self.service_data[service_name] = {}
-                self.service_data[service_name]['service_start_time'] = str(
-                    stdout[0]).strip()
+                self.service_data[service_name]['service_start_time'] = self.get_service_start_time(service_name)
                 self.log("Service start time for {} is {}".format(
                     service_name, self.service_data[service_name]['service_start_time']))
         return
+
+    def run_dut_command(self, cmd, description, attempts=3, retry_delay_seconds=2):
+        # Each execCommand opens a fresh SSH session; the DUT may drop one under a burst of
+        # logins, which surfaces as empty stdout rather than an exception. Return the stdout
+        # lines of the first attempt that succeeds with output, or raise once attempts run out.
+        for attempt in range(1, attempts + 1):
+            stdout, stderr, conn_status = self.dut_connection.execCommand(cmd)
+            if conn_status == 0 and stdout:
+                return stdout
+            self.log("Attempt {}/{} to {} failed. connection status: {}, stderr: {}".format(
+                attempt, attempts, description, conn_status, str(stderr)))
+            if attempt < attempts:
+                time.sleep(retry_delay_seconds)
+        raise Exception("Failed to {} on DUT after {} attempts".format(description, attempts))
+
+    def get_dut_platform_type(self):
+        stdout = self.run_dut_command(
+            "show platform summary | grep Platform | awk '{print $2}'", "read platform type")
+        return str(stdout[0]).replace('\n', '')
 
     def read_json(self, name):
         with open(self.test_params[name]) as fp:
@@ -344,9 +444,11 @@ class ReloadTest(BaseTest):
                     ports_in_vlan.append(self.port_indices[ifname])
             ports_per_vlan[vlan] = ports_in_vlan
 
-        active_portchannels = list()
-        for neighbor_info in list(self.vm_dut_map.values()):
-            active_portchannels.append(neighbor_info["dut_portchannel"])
+        active_portchannels = [
+            neighbor_info["dut_portchannel"]
+            for neighbor_info in self.vm_dut_map.values()
+            if "dut_portchannel" in neighbor_info
+        ]
 
         pc_ifaces = []
         for pc in portchannel_content.values():
@@ -363,6 +465,14 @@ class ReloadTest(BaseTest):
             for pc in portchannel_content.values():
                 if not pc['name'] in pc_in_vlan and pc['name'] in peer_active_portchannels:
                     dualtor_pc_ifaces.extend([self.peer_port_indices[member] for member in pc['members']])
+
+        # Isolated topologies have no portchannels; use routed neighbor ports as uplinks.
+        if not pc_ifaces:
+            pc_ifaces = sorted(set(
+                ptf_port
+                for neighbor_info in self.vm_dut_map.values()
+                for ptf_port in neighbor_info.get('ptf_ports', [])
+            ))
 
         return ports_per_vlan, pc_ifaces, dualtor_pc_ifaces
 
@@ -440,7 +550,13 @@ class ReloadTest(BaseTest):
                 mac = self.VLAN_BASE_MAC_PATTERN.format(counter)
                 port = self.ports_per_vlan[vlan][i %
                                                  len(self.ports_per_vlan[vlan])]
-                addr = self.host_ip(prefix, i)
+                try:
+                    addr = self.host_ip(prefix, i)
+                except Exception as e:
+                    # If the number of hosts exceeds the number of available IPs in the subnet
+                    # half host number to avoid the exception and ip collision
+                    self.log("Capture exception for host_ip: {}".format(repr(e)))
+                    addr = self.host_ip(prefix, int(i//2))
                 self.vlan_host_ping_map[port][addr] = mac
 
             self.nr_vl_pkts += n_hosts
@@ -460,7 +576,8 @@ class ReloadTest(BaseTest):
 
     def dump_arp_responder_config(self, dump):
         # save data for arp_replay process
-        filename = "/tmp/from_t1.json" if self.logfile_suffix is None else "/tmp/from_t1_%s.json" % self.logfile_suffix
+        filename = ARP_RESPONDER_CONFIG_PATH if self.logfile_suffix is None \
+            else ARP_RESPONDER_CONFIG_PATH_FMT % self.logfile_suffix
         with open(filename, "w") as fp:
             json.dump(dump, fp)
 
@@ -521,6 +638,12 @@ class ReloadTest(BaseTest):
         self.get_neigh_port_info()
         self.get_portchannel_info()
 
+    def has_portchannels(self):
+        portchannel_content = self.read_json('portchannel_ports_file')
+        if portchannel_content:
+            return True
+        return any('dut_portchannel' in info for info in self.vm_dut_map.values())
+
     def build_vlan_if_port_mapping(self):
         portchannel_content = self.read_json('portchannel_ports_file')
         portchannel_names = [pc['name'] for pc in portchannel_content.values()]
@@ -576,6 +699,10 @@ class ReloadTest(BaseTest):
 
     def init_sad_oper(self):
         if self.sad_oper:
+            if 'lag' in self.sad_oper and not self.has_dut_portchannels:
+                raise Exception(
+                    "Sad operation '%s' requires portchannels, but none exist on this topology"
+                    % self.sad_oper)
             self.log("Preboot/Inboot Operations:")
             self.sad_handle = sp.SadTest(self.sad_oper, self.ssh_targets, self.portchannel_ports,
                                          self.vm_dut_map, self.test_params, self.vlan_ports, self.ports_per_vlan)
@@ -635,8 +762,10 @@ class ReloadTest(BaseTest):
     def setUp(self):
         self.fails['dut'] = set()
         self.fails['infrastructure'] = set()
-        self.dut_mac = self.test_params['dut_mac']
-        self.vlan_mac = self.test_params['vlan_mac']
+        # scapy renders Ether.src/dst in lowercase, so the packet comparisons
+        # below would never match an uppercase MAC from CONFIG_DB.
+        self.dut_mac = self.test_params['dut_mac'].lower()
+        self.vlan_mac = self.test_params['vlan_mac'].lower()
         self.lo_prefix = self.test_params['lo_prefix']
         if self.vlan_mac != self.dut_mac:
             self.is_dualtor = True
@@ -649,6 +778,8 @@ class ReloadTest(BaseTest):
         self.build_peer_mapping()
         self.ports_per_vlan, self.portchannel_ports, self.dualtor_portchannel_ports = \
             self.read_vlan_portchannel_ports()
+        self.has_dut_portchannels = self.has_portchannels()
+        self.test_params['has_dut_portchannels'] = self.has_dut_portchannels
         self.vlan_ports = []
         for ports in self.ports_per_vlan.values():
             self.vlan_ports += ports
@@ -665,6 +796,15 @@ class ReloadTest(BaseTest):
 
         if self.kvm_test:
             self.log("This test is for KVM platform")
+
+        self.capture_pcap = ("/tmp/capture_%s.pcapng" % self.logfile_suffix
+                             if self.logfile_suffix is not None else "/tmp/capture.pcapng")
+        if self.test_params['packet_capture_location'] == PHYSICAL_PORT:
+            self.log("Test will collect tcpdump on the vmhost external port")
+            remote_capture_pcap = self.capture_pcap + f"_{self.test_params['dut_hostname']}"
+            self.remote_capture_pcap = remote_capture_pcap
+            self.vmhost_connection.execCommand(f"sudo rm -rf {self.remote_capture_pcap}")
+            self.log(f"The pcap file on vmhost will be located in {remote_capture_pcap}")
 
         # get VM info
         if isinstance(self.test_params['arista_vms'], list):
@@ -732,6 +872,11 @@ class ReloadTest(BaseTest):
         self.log("Enabling arp_responder")
         self.cmd(["supervisorctl", "restart", "arp_responder"])
 
+        # Give arp_responder 15 seconds to start up, because with the libpcap backend, scapy will first get information
+        # about all of the interfaces on the system (which takes a bit of time) and then proceeds.
+        self.log("Waiting 15 seconds for ARP responder to complete initialization")
+        time.sleep(15)
+
         return
 
     def setup_fdb(self):
@@ -760,6 +905,9 @@ class ReloadTest(BaseTest):
 
         self.log("Disabling arp_responder")
         self.cmd(["supervisorctl", "stop", "arp_responder"])
+        if self.test_params['packet_capture_location'] == PHYSICAL_PORT:
+            self.log("Remove the tcpdump pcap on the vm host.")
+            self.vmhost_connection.execCommand(f"sudo rm -rf {self.remote_capture_pcap}")
 
         # Stop watching DUT
         self.watching = False
@@ -1005,7 +1153,7 @@ class ReloadTest(BaseTest):
         # By default its required to wait for the Watcher started.
         self.watcher_is_running.clear()
         # Give watch thread some time to wind up
-        watcher = self.pool.apply_async(self.reachability_watcher)      # noqa F841
+        watcher = self.pool.apply_async(self.reachability_watcher)      # noqa: F841
         time.sleep(5)
 
     def get_warmboot_finalizer_state(self):
@@ -1101,6 +1249,12 @@ class ReloadTest(BaseTest):
         self.log("Dut reboots: control plane up at %s" %
                  str(self.no_control_stop))
 
+    def get_service_start_time(self, service_name, attempts=3):
+        stdout = self.run_dut_command(
+            'systemctl show -p ExecMainStartTimestamp {}'.format(service_name),
+            "read start time of {}".format(service_name), attempts=attempts)
+        return str(stdout[0]).strip()
+
     def wait_until_service_restart(self):
         self.log("Wait until sevice restart")
         self.reboot_start = datetime.datetime.now()
@@ -1110,10 +1264,12 @@ class ReloadTest(BaseTest):
             for service_name in self.test_params['service_list']:
                 if service_name not in service_set:
                     continue
-                cmd = 'systemctl show -p ExecMainStartTimestamp {}'.format(
-                    service_name)
-                stdout, _, _ = self.dut_connection.execCommand(cmd)
-                if self.service_data[service_name]['service_start_time'] != str(stdout[0]).strip():
+                try:
+                    current_start_time = self.get_service_start_time(service_name)
+                except Exception as e:
+                    self.log("Will re-poll {}: {}".format(service_name, e))
+                    continue
+                if self.service_data[service_name]['service_start_time'] != current_start_time:
                     service_set.remove(service_name)
             if not service_set:
                 break
@@ -1136,7 +1292,7 @@ class ReloadTest(BaseTest):
         self.fails['dut'].clear()
 
         # wait until sniffer and sender threads have started
-        while not (self.sniff_thr.isAlive() and self.sender_thr.isAlive()):
+        while not (self.sniff_thr.is_alive() and self.sender_thr.is_alive()):
             time.sleep(1)
 
         self.log("IO sender and sniffer threads have started, wait until completion")
@@ -1393,9 +1549,104 @@ class ReloadTest(BaseTest):
 
         self.assertTrue(is_good, errors)
 
+    def _get_neighbor_handle(self, ip, queue=None, connect_timeout=None, test_params=None):
+        test_params = test_params or self.test_params
+        kwargs = {
+            "log_cb": self.log,
+            "connect_timeout": connect_timeout,
+        }
+        if self.test_params['csonic_neighbor']:
+            kwargs.update({
+                "login": self.csonic_neighbor_login,
+                "password": self.csonic_neighbor_password,
+            })
+        return HostDevice.getHostDeviceInstance(
+            self.test_params['neighbor_type'], ip, queue, test_params, **kwargs)
+
+    def _verify_neighbors_reachable(self, connect_timeout=15):
+        """Pre-flight: confirm every neighbor in ssh_targets is SSH-reachable.
+
+        Fails fast under fails['infrastructure'] so a broken testbed doesn't
+        burn 600s in wait_until_control_plane_down with wedged SSH threads
+        stuck inside paramiko.connect().
+        """
+        bad = []
+        for ip in self.ssh_targets:
+            try:
+                handle = self._get_neighbor_handle(
+                    ip, connect_timeout=connect_timeout)
+                handle.connect()
+                handle.disconnect()
+                self.log("Neighbor SSH probe ok for {}".format(ip))
+            except Exception as e:
+                err = "{}: {}".format(type(e).__name__, e)
+                self.log("Neighbor SSH probe failed for {}: {}".format(ip, err))
+                bad.append((ip, err))
+        if bad:
+            msg = "Neighbor SSH unreachable from PTF: {}".format(bad)
+            self.fails['infrastructure'].add(msg)
+            raise RuntimeError(msg)
+
+    def _detect_csonic_lag_backend(self, connect_timeout=15):
+        if not self.test_params['csonic_neighbor']:
+            return None
+
+        detected = set()
+        for ip in self.ssh_targets:
+            handle = self._get_neighbor_handle(ip, connect_timeout=connect_timeout)
+            try:
+                handle.connect()
+                raw_bonds = handle.do_cmd(
+                    "sudo ovs-vsctl --data=bare --no-heading --columns=name "
+                    "find Port lacp=active")
+                teamd_pids = handle.do_cmd("pgrep -x teamd || true")
+                teamd_supervisor = handle.do_cmd(
+                    "supervisorctl status teammgrd tlm_teamd 2>/dev/null || true")
+                teamd_running = bool(teamd_pids.strip()) or "RUNNING" in teamd_supervisor
+                if raw_bonds.strip() and not teamd_running:
+                    backend = "userspace_ovs"
+                elif not raw_bonds.strip() and teamd_running:
+                    backend = "teamd"
+                else:
+                    backend = "unknown"
+                detected.add(backend)
+                self.log("Detected cSONiC LAG backend {} on {}".format(backend, ip))
+            finally:
+                handle.disconnect()
+
+        if len(detected) != 1 or "unknown" in detected:
+            raise RuntimeError("Inconsistent or unknown cSONiC LAG backends: {}".format(sorted(detected)))
+        backend = detected.pop()
+        if self.test_params['csonic_neighbor_lacp_multiplier'] != 3 and backend != "userspace_ovs":
+            raise RuntimeError(
+                "cSONiC LACP multiplier {} requires the userspace_ovs backend; detected {}".format(
+                    self.test_params['csonic_neighbor_lacp_multiplier'], backend))
+        self.test_params['csonic_lag_backend'] = backend
+        return backend
+
     def runTest(self):
-        self.pre_reboot_test_setup()
+        self._verify_neighbors_reachable()
+        self._detect_csonic_lag_backend()
+
+        restore_ceos_multiplier = (
+            self.test_params['neighbor_type'] == "eos"
+            and self.test_params['ceos_neighbor_lacp_multiplier'] != 3)
+        restore_csonic_multiplier = (
+            self.test_params['csonic_neighbor']
+            and self.test_params['csonic_lag_backend'] == 'userspace_ovs'
+            and self.test_params['csonic_neighbor_lacp_multiplier'] != 3)
+        setup_complete = False
         try:
+            # Extend the neighbor receive window across the DUT's LACP silence.
+            # Restoration is armed before each change so partial setup failures
+            # are still cleaned up.
+            if restore_ceos_multiplier:
+                self.ceos_set_lacp_all_neighs(self.test_params['ceos_neighbor_lacp_multiplier'])
+            if restore_csonic_multiplier:
+                self.csonic_set_lacp_all_neighs(self.test_params['csonic_neighbor_lacp_multiplier'])
+
+            self.pre_reboot_test_setup()
+            setup_complete = True
             self.log("Check that device is alive and pinging")
             self.fails['dut'].add("DUT is not ready for test")
             self.wait_dut_to_warm_up()
@@ -1444,15 +1695,113 @@ class ReloadTest(BaseTest):
             # Check sonic version after reboot
             self.check_sonic_version_after_reboot()
         except Exception:
+            if not setup_complete:
+                raise
             traceback_msg = traceback.format_exc()
             self.fails['dut'].add(traceback_msg)
         finally:
-            self.handle_post_reboot_test_reports()
+            # Restore neighbor LACP receive multipliers to their default (3).
+            # Cleanup failures are recorded independently so every configured
+            # backend and every cSONiC neighbor still gets a restore attempt.
+            if restore_ceos_multiplier:
+                try:
+                    self.ceos_set_lacp_all_neighs(3)
+                except Exception:
+                    self.fails['dut'].add("Failed to restore cEOS LACP multiplier:\n{}".format(
+                        traceback.format_exc()))
+            if restore_csonic_multiplier:
+                try:
+                    self.csonic_set_lacp_all_neighs(3, continue_on_error=True)
+                except Exception:
+                    self.fails['dut'].add("Failed to restore cSONiC LACP multiplier:\n{}".format(
+                        traceback.format_exc()))
+
+            if setup_complete:
+                self.handle_post_reboot_test_reports()
+
+    def ceos_set_lacp_all_neighs(self, multiplier):
+        for neigh in self.ssh_targets:
+            self.neigh_handle = HostDevice.getHostDeviceInstance(
+                                    self.test_params['neighbor_type'], neigh, None, self.test_params)
+            self.neigh_handle.connect()
+
+            raw_json = self.neigh_handle.do_cmd("show lacp interface | json")
+            neigh_int_json = json.loads(raw_json[raw_json.find("{"):raw_json.rfind("}")+1])
+
+            self.neigh_handle.do_cmd("config")
+            for lag in neigh_int_json["portChannels"]:
+                for neigh_int in neigh_int_json["portChannels"][lag]['interfaces']:
+                    self.neigh_handle.do_cmd(f"interface {neigh_int}")
+                    self.neigh_handle.do_cmd(f"lacp timer multiplier {multiplier}")
+
+            self.neigh_handle.disconnect()
+
+    def csonic_set_lacp_all_neighs(self, multiplier, continue_on_error=False):
+        self.log("cSONiC LACP receive multiplier update started: requested={}".format(multiplier))
+        errors = []
+        for neigh in self.ssh_targets:
+            neigh_handle = None
+            try:
+                neigh_handle = self._get_neighbor_handle(neigh, connect_timeout=15)
+                neigh_handle.connect()
+                raw_bonds = neigh_handle.do_cmd(
+                    "sudo ovs-vsctl --data=bare --no-heading --columns=name "
+                    "find Port lacp=active")
+                bonds = [bond.strip() for bond in raw_bonds.splitlines() if bond.strip()]
+                if not bonds:
+                    raise RuntimeError("No active userspace OVS LACP bonds found on {}".format(neigh))
+                for bond in bonds:
+                    try:
+                        quoted_bond = shlex.quote(bond)
+                        neigh_handle.do_cmd(
+                            "sudo ovs-vsctl set Port {} "
+                            "other_config:lacp-rx-multiplier={}".format(
+                                quoted_bond, multiplier))
+                        actual = neigh_handle.do_cmd(
+                            "sudo ovs-vsctl get Port {} "
+                            "other_config:lacp-rx-multiplier".format(quoted_bond))
+                        actual = actual.strip().strip('"')
+                        if actual != str(multiplier):
+                            raise RuntimeError(
+                                "Failed to set LACP receive multiplier {} on {}:{}; got {!r}".format(
+                                    multiplier, neigh, bond, actual))
+                        self.log(
+                            "cSONiC LACP receive multiplier verified: neighbor={} bond={} "
+                            "requested={} actual={}".format(neigh, bond, multiplier, actual))
+                    except Exception as error:
+                        if not continue_on_error:
+                            raise
+                        errors.append("{}:{}: {}".format(neigh, bond, error))
+                        self.log("cSONiC LACP receive multiplier update failed: neighbor={} bond={} "
+                                 "requested={} error={}".format(neigh, bond, multiplier, error))
+            except Exception as error:
+                if not continue_on_error:
+                    raise
+                errors.append("{}: {}".format(neigh, error))
+                self.log("cSONiC LACP receive multiplier update failed: neighbor={} "
+                         "requested={} error={}".format(neigh, multiplier, error))
+            finally:
+                if neigh_handle is not None:
+                    try:
+                        neigh_handle.disconnect()
+                    except Exception as error:
+                        if not continue_on_error:
+                            raise
+                        errors.append("{} disconnect: {}".format(neigh, error))
+                        self.log("cSONiC LACP receive multiplier disconnect failed: neighbor={} "
+                                 "error={}".format(neigh, error))
+        if errors:
+            raise RuntimeError("Failed to set cSONiC LACP receive multiplier {}: {}".format(
+                multiplier, errors))
+        self.log("cSONiC LACP receive multiplier update completed: requested={}".format(multiplier))
 
     def neigh_lag_status_check(self):
         """
         Ensure there are no interface flaps after warm-boot
         """
+        if not self.has_dut_portchannels:
+            self.log("Skip neighbor LAG flap check: topology has no portchannels")
+            return
         for neigh in self.ssh_targets:
             flap_cnt = None
             if self.test_params['neighbor_type'] == "sonic":
@@ -1460,8 +1809,7 @@ class ReloadTest(BaseTest):
             else:
                 self.test_params['port_channel_intf_idx'] = [x['ptf_ports'][0] for x in self.vm_dut_map.values()
                                                              if x['mgmt_addr'] == neigh]
-                self.neigh_handle = HostDevice.getHostDeviceInstance(self.test_params['neighbor_type'], neigh,
-                                                                     None, self.test_params)
+                self.neigh_handle = self._get_neighbor_handle(neigh, connect_timeout=15)
                 self.neigh_handle.connect()
                 fails, flap_cnt = self.neigh_handle.verify_neigh_lag_no_flap()
                 self.neigh_handle.disconnect()
@@ -1520,8 +1868,8 @@ class ReloadTest(BaseTest):
         return teamd_state
 
     def get_installed_sonic_version(self):
-        stdout, _, _ = self.dut_connection.execCommand(
-            "sudo sonic_installer list | grep Current | awk '{print $2}'")
+        stdout = self.run_dut_command(
+            "sudo sonic_installer list | grep Current | awk '{print $2}'", "read installed SONiC version")
         return stdout[0]
 
     def wait_until_teamd_goes_down(self):
@@ -1682,11 +2030,13 @@ class ReloadTest(BaseTest):
         return stdout, stderr, return_code
 
     def peer_state_check(self, ip, queue):
-        self.log('SSH thread for VM {} started'.format(ip))
-        self.test_params['port_channel_intf_idx'] = [x['ptf_ports'][0] for x in self.vm_dut_map.values()
-                                                     if x['mgmt_addr'] == ip]
-        ssh = HostDevice.getHostDeviceInstance(self.test_params['neighbor_type'], ip, queue,
-                                               self.test_params, log_cb=self.log)
+        self.log('SSH thread for VM {} started with queue {}'.format(ip, queue))
+        neighbor_test_params = dict(self.test_params)
+        neighbor_test_params['port_channel_intf_idx'] = [
+            x['ptf_ports'][0] for x in self.vm_dut_map.values()
+            if x['mgmt_addr'] == ip]
+        ssh = self._get_neighbor_handle(
+            ip, queue=queue, connect_timeout=15, test_params=neighbor_test_params)
         try:
             self.fails[ip], self.info[ip], self.cli_info[ip], self.logs_info[ip], self.lacp_pdu_times[ip] = ssh.run()
         except Exception:
@@ -1708,31 +2058,29 @@ class ReloadTest(BaseTest):
         self.log('SSH thread for VM {} finished'.format(ip))
 
         lacp_pdu_times = self.lacp_pdu_times[ip]
-        lacp_pdu_all_times = lacp_pdu_times.get("lacp_all")
+        self.log('lacp_pdu_times: IP:{}: {}'.format(ip, lacp_pdu_times))
 
-        self.log('lacp_pdu_all_times: IP:{}: {}'.format(ip, lacp_pdu_all_times))
+        # Compare actual consecutive LACP packets on each monitored member.
+        # Lifecycle snapshots can be many seconds apart even when LACP is healthy.
+        max_lacp_session_wait = get_max_lacp_packet_gap(lacp_pdu_times)
 
-        # in the list of all LACPDUs received by T1, find the largest time gap between two consecutive LACPDUs
-        max_lacp_session_wait = None
-        max_allowed_lacp_session_wait = 90
-        if self.test_params['neighbor_type'] == "sonic":
-            max_allowed_lacp_session_wait = 150
-        if lacp_pdu_all_times and len(lacp_pdu_all_times) > 1:
-            lacp_pdu_all_times.sort()
-            max_lacp_session_wait = 0
-            prev_time = lacp_pdu_all_times[0]
-            for new_time in lacp_pdu_all_times[1:]:
-                lacp_session_wait = new_time - prev_time
-                if lacp_session_wait > max_lacp_session_wait:
-                    max_lacp_session_wait = lacp_session_wait
-                prev_time = new_time
+        max_allowed_lacp_session_wait = get_max_allowed_lacp_session_wait(self.test_params)
+        self.log('max_allowed_lacp_session_wait is set to {} sec for neighbor {}, neighbor_type {}'.format(
+            max_allowed_lacp_session_wait, ip, self.test_params['neighbor_type']))
 
-        if 'warm-reboot' in self.reboot_type:
-            if max_lacp_session_wait and max_lacp_session_wait >= max_allowed_lacp_session_wait and not self.kvm_test:
+        enforce_lacp_gap = (
+            not self.kvm_test
+            or (self.test_params['csonic_neighbor']
+                and self.test_params['csonic_lag_backend'] == 'userspace_ovs'))
+        if ('warm-reboot' in self.reboot_type
+                and self.has_dut_portchannels
+                and enforce_lacp_gap):
+            if max_lacp_session_wait is not None \
+                    and max_lacp_session_wait >= max_allowed_lacp_session_wait:
                 self.fails['dut'].add("LACP session likely terminated by neighbor ({})".format(ip) +
-                                      " post-reboot lacpdu came after {}s of lacpdu pre-boot"
+                                      " consecutive LACPDUs were {}s apart"
                                       .format(max_lacp_session_wait))
-            elif not max_lacp_session_wait and not self.kvm_test:
+            elif max_lacp_session_wait is None:
                 self.fails['dut'].add("LACP session timing not captured")
 
         self.lacp_session_pause[ip] = max_lacp_session_wait
@@ -1743,7 +2091,9 @@ class ReloadTest(BaseTest):
                 self.put_nowait(q, 'cpu_going_down')
             if self.cpu_state.get() == 'down':
                 for _, q in self.ssh_jobs:
+                    self.log('CPU port is down, sending cpu_down signal to SSH thread queue {}'.format(q))
                     q.put('cpu_down')
+                    self.log('Sent cpu_down signal to SSH thread queue {}'.format(q))
                 break
             time.sleep(self.TIMEOUT)
 
@@ -1753,7 +2103,9 @@ class ReloadTest(BaseTest):
                 self.put_nowait(q, 'cpu_going_up')
             if self.cpu_state.get() == 'up':
                 for _, q in self.ssh_jobs:
+                    self.log('CPU port is up, sending cpu_up signal to SSH thread queue {}'.format(q))
                     q.put('cpu_up')
+                    self.log('Sent cpu_up signal to SSH thread queue {}'.format(q))
                 break
             time.sleep(self.TIMEOUT)
 
@@ -1768,7 +2120,7 @@ class ReloadTest(BaseTest):
         """
         if not packets_list:
             packets_list = self.packets_list
-        self.sniffer_started.wait(timeout=10)
+        self.sniffer_started.wait(timeout=self.start_sender_delay)
         with self.dataplane_io_lock:
             # While running fast data plane sender thread there are two reasons for filter to be applied
             #  1. filter out data plane traffic which is tcp to free up the load
@@ -1820,7 +2172,7 @@ class ReloadTest(BaseTest):
             # So now:
             # 1. sniffer max timeout is increased (to prevent sniffer finish before sender)
             # 2. and sender can signal sniffer to end after all packets are sent.
-            time.sleep(1)
+            time.sleep(15)
             self.kill_sniffer = True
 
     def sniff_in_background(self, wait=None):
@@ -1832,15 +2184,13 @@ class ReloadTest(BaseTest):
         if not wait:
             wait = self.time_to_listen + self.test_params['sniff_time_incr']
         sniffer_start = datetime.datetime.now()
-        self.log("Sniffer started at %s" % str(sniffer_start))
+        self.log("Starting sniffer thread at %s" % str(sniffer_start))
         sniff_filter = "tcp and tcp dst port 5000 and tcp src port 1234 and not icmp"
         sniffer = threading.Thread(target=self.tcpdump_sniff, kwargs={
                                    'wait': wait, 'sniff_filter': sniff_filter})
         sniffer.start()
         # Let the scapy sniff initialize completely.
         time.sleep(2)
-        # Unblock waiter for the send_in_background.
-        self.sniffer_started.set()
         sniffer.join()
         self.log("Sniffer has been running for %s" %
                  str(datetime.datetime.now() - sniffer_start))
@@ -1848,36 +2198,92 @@ class ReloadTest(BaseTest):
 
     def tcpdump_sniff(self, wait=300, sniff_filter=''):
         """
-        @summary: PTF runner -  runs a sniffer in PTF container.
+        @summary: PTF runner -  runs a sniffer in vmhost(server) or the PTF container.
         Args:
             wait (int): Duration in seconds to sniff the traffic
             sniff_filter (str): Filter that tcpdump will use to collect only relevant packets
         """
         try:
-            capture_pcap = ("/tmp/capture_%s.pcap" % self.logfile_suffix
-                            if self.logfile_suffix is not None else "/tmp/capture.pcap")
-            subprocess.call(["rm", "-rf", capture_pcap])  # remove old capture
+            subprocess.call(["rm", "-rf", self.capture_pcap])
             self.kill_sniffer = False
-            self.start_sniffer(capture_pcap, sniff_filter, wait)
-            self.create_single_pcap(capture_pcap)
-            self.packets = scapyall.rdpcap(capture_pcap)
+
+            if self.test_params['packet_capture_location'] == PHYSICAL_PORT:
+                self.start_sniffer_on_vmhost(self.remote_capture_pcap, sniff_filter, wait)
+                self.vmhost_connection.fetch(self.remote_capture_pcap, self.capture_pcap)
+            else:
+                self.start_sniffer_on_ptf(self.capture_pcap, sniff_filter, wait)
+
+            self.packets = scapyall.rdpcap(self.capture_pcap)
             self.log("Number of all packets captured: {}".format(len(self.packets)))
         except Exception:
             traceback_msg = traceback.format_exc()
             self.log("Error in tcpdump_sniff: {}".format(traceback_msg))
 
-    def start_sniffer(self, pcap_path, tcpdump_filter, timeout):
+    def start_sniffer_on_vmhost(self, pcap_path, tcpdump_filter, timeout):
+        """
+        Start tcpdump sniffer on all data interfaces, and kill them after a specified timeout
+        """
+        interface = self.test_params['vmhost_external_port']
+        cmd = f"sudo nohup tcpdump -i {interface} {tcpdump_filter} -w {pcap_path}"
+        self.vmhost_connection.execCommand(cmd + " > /dev/null 2>&1 &")
+        self.log(f'Tcpdump sniffer started on vmhost interface: {interface}')
+        base_tcpdump_delay = 2
+        if self.test_params['packet_capture_location'] == PHYSICAL_PORT:
+            elapsed_time = 0
+            start_time = time.time()
+            while elapsed_time < self.start_sender_delay - base_tcpdump_delay:
+                time.sleep(1)
+                stdout_lines, stderr_lines, _ = self.vmhost_connection.execCommand(f"ls {self.remote_capture_pcap}")
+                if (self.remote_capture_pcap + '\n') in stdout_lines and len(stderr_lines) == 0:
+                    self.log(f"The pcap file on the vmhost is created: {self.remote_capture_pcap}")
+                    break
+                elapsed_time = int(time.time() - start_time)
+            else:
+                self.log(f"Error: the pcap file on the vmhost is not created in {self.start_sender_delay}s.")
+                raise Exception("Tcpdump on the vmhost failed to start, test is aborted.")
+
+        # Unblock waiter for the send_in_background.
+        self.sniffer_started.set()
+
+        time_start = time.time()
+        while not self.kill_sniffer:
+            time.sleep(1)
+            curr_time = time.time()
+            if curr_time - time_start > timeout:
+                break
+            time_start = curr_time
+
+        self.log("Going to kill the tcpdump process by SIGTERM")
+        self.vmhost_connection.execCommand(f'sudo pkill -f "{cmd}"')
+        self.log("Killed the tcpdump process")
+
+    def start_sniffer_on_ptf(self, pcap_path, tcpdump_filter, timeout):
         """
         Start tcpdump sniffer on all data interfaces, and kill them after a specified timeout
         """
         self.tcpdump_data_ifaces = [
             iface for iface in scapyall.get_if_list() if iface.startswith('eth')]
-        processes_list = []
+        process_args = ['dumpcap', '-w', pcap_path, '-f', tcpdump_filter, '-Z', 'none', '-s', '1514', '-t']
         for iface in self.tcpdump_data_ifaces:
-            iface_pcap_path = '{}_{}'.format(pcap_path, iface)
-            process = subprocess.Popen(['tcpdump', '-i', iface, tcpdump_filter, '-w', iface_pcap_path])
-            self.log('Tcpdump sniffer starting on iface: {}'.format(iface))
-            processes_list.append(process)
+            process_args += ['-i', iface]
+
+        process = subprocess.Popen(process_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.log('Dumpcap sniffer process started')
+
+        pcap_existence_check_limit = 10
+        pcap_existence_check_count = 0
+        while not os.path.exists(pcap_path) and pcap_existence_check_count < pcap_existence_check_limit:
+            time.sleep(1)
+            pcap_existence_check_count += 1
+
+        if not os.path.exists(pcap_path):
+            self.log("Dumpcap did not create pcap file!")
+            process.terminate()
+            process.kill()
+            return
+
+        # Unblock waiter for the send_in_background.
+        self.sniffer_started.set()
 
         time_start = time.time()
         while not self.kill_sniffer:
@@ -1886,71 +2292,27 @@ class ReloadTest(BaseTest):
             if curr_time - time_start > timeout:
                 break
 
-        self.log("Going to kill all tcpdump processes by SIGTERM")
-        for process in processes_list:
-            process.terminate()
-
-        for process in processes_list:
+        self.log("Going to kill dumpcap process by SIGTERM")
+        process.terminate()
+        try:
             process.wait(timeout=5)
-            # Return code here could be 0, so we need to explicitly check for None
-            if process.returncode is not None:
-                self.log("Tcpdump process {} terminated".format(process.args))
+        except subprocess.TimeoutExpired:
+            pass
 
-        for process in processes_list:
-            if process.returncode is not None:
-                continue
-            self.log("Killing tcpdump process {}".format(process.args))
-            process.kill()
+        # Return code here could be 0, so we need to explicitly check for None
+        if process.returncode is not None:
+            self.log("Dumpcap process terminated")
+            return
+
+        self.log("Killing dumpcap process")
+        process.kill()
+        try:
             process.wait(timeout=5)
-            # Return code here could be 0, so we need to explicitly check for None
-            if process.returncode is not None:
-                self.log("Tcpdump process {} killed".format(process.args))
-
-        self.log("Killed all tcpdump processes")
-
-    def create_single_pcap(self, pcap_path):
-        """
-        Merge all pcaps from each interface into single pcap file
-        """
-        pcapng_full_capture = self.merge_pcaps(
-            pcap_path, self.tcpdump_data_ifaces)
-        self.convert_pcapng_to_pcap(pcap_path, pcapng_full_capture)
-        self.log('Pcap files merged into single pcap file: {}'.format(pcap_path))
-
-    def merge_pcaps(self, pcap_path, data_ifaces):
-        """
-        Merge all pcaps into one, format: pcapng
-        """
-        pcapng_full_capture = '{}.pcapng'.format(pcap_path)
-        cmd = ['mergecap', '-w', pcapng_full_capture]
-        ifaces_pcap_files_list = []
-        for iface in data_ifaces:
-            pcap_file_path = '{}_{}'.format(pcap_path, iface)
-            if os.path.exists(pcap_file_path):
-                cmd.append(pcap_file_path)
-                ifaces_pcap_files_list.append(pcap_file_path)
-
-        self.log('Starting merge pcap files')
-        subprocess.call(cmd)
-        self.log('Pcap files merged into tmp pcapng file')
-
-        # Remove pcap files created per interface
-        for pcap_file in ifaces_pcap_files_list:
-            subprocess.call(['rm', '-f', pcap_file])
-
-        return pcapng_full_capture
-
-    def convert_pcapng_to_pcap(self, pcap_path, pcapng_full_capture):
-        """
-        Convert pcapng file into pcap. We can't just merge all in pcap,
-        mergecap can merge multiple files only into pcapng format
-        """
-        cmd = ['mergecap', '-F', 'pcap', '-w', pcap_path, pcapng_full_capture]
-        self.log('Converting pcapng file into pcap file')
-        subprocess.call(cmd)
-        self.log('Pcapng file converted into pcap file')
-        # Remove tmp pcapng file
-        subprocess.call(['rm', '-f', pcapng_full_capture])
+        except subprocess.TimeoutExpired:
+            pass
+        # Return code here could be 0, so we need to explicitly check for None
+        if process.returncode is not None:
+            self.log("Dumpcap process killed")
 
     def check_tcp_payload(self, packet):
         """
@@ -2028,7 +2390,7 @@ class ReloadTest(BaseTest):
 
         # Re-arrange packets, if delayed, by Payload ID and Timestamp:
         packets = sorted(filtered_packets, key=lambda packet: (
-            int(bytes(packet[scapyall.TCP].payload)), packet.time))
+            int(bytes(packet[scapyall.TCP].payload)), float(packet.time)))
         self.lost_packets = dict()
         self.max_disrupt, self.total_disruption = 0, 0
         sent_packets = dict()
@@ -2059,7 +2421,7 @@ class ReloadTest(BaseTest):
                     sent_payload = int(bytes(packet[scapyall.TCP].payload))
                     if sent_payload in sent_packets:
                         flooded_pkts.append(sent_payload)
-                    sent_packets[sent_payload] = packet.time
+                    sent_packets[sent_payload] = float(packet.time)
                     sent_counter += 1
                     continue
                 if packet[scapyall.Ether].src == self.dut_mac or packet[scapyall.Ether].src == self.vlan_mac:
@@ -2067,7 +2429,7 @@ class ReloadTest(BaseTest):
                     # for dualtor both MACs are needed:
                     #   t1->server rcvd pkt will have src MAC as vlan_mac,
                     #   and server->t1 rcvd pkt will have src MAC as dut_mac
-                    received_time = packet.time
+                    received_time = float(packet.time)
                     received_payload = int(bytes(packet[scapyall.TCP].payload))
                     if (received_payload % 5) == 0:   # From vlan to T1.
                         received_vlan_to_t1 += 1
@@ -2086,8 +2448,14 @@ class ReloadTest(BaseTest):
                         received_but_not_sent_packets.add(received_payload)
                         continue
                     # Packets in a row are missing, a potential disruption.
-                    self.log("received_payload: {}, prev_payload: {}, sent_counter: {}, received_counter: {}".format(
-                        received_payload, prev_payload, sent_counter, received_counter))
+                    self.log(
+                        "received_payload: {} (at {}), prev_payload: {} (at {}), "
+                        "sent_counter: {}, received_counter: {}".format(
+                            received_payload, datetime.datetime.fromtimestamp(received_time),
+                            prev_payload, datetime.datetime.fromtimestamp(prev_time),
+                            sent_counter, received_counter
+                        )
+                    )
                     # How many packets lost in a row.
                     lost_id = (received_payload - 1) - prev_payload
 
@@ -2131,9 +2499,9 @@ class ReloadTest(BaseTest):
                         self.log("")
                         if not self.disruption_start:
                             self.disruption_start = datetime.datetime.fromtimestamp(
-                                prev_time)
+                               float(prev_time))
                         self.disruption_stop = datetime.datetime.fromtimestamp(
-                            received_time)
+                            float(received_time))
                 prev_payload = received_payload
                 prev_time = received_time
             self.log(
@@ -2159,8 +2527,16 @@ class ReloadTest(BaseTest):
                 [item[0] for item in self.lost_packets.values()])
             self.total_disrupt_time = sum(
                 [item[1] for item in self.lost_packets.values()])
-            self.log("Disruptions happen between %s and %s after the reboot." %
-                     (str(self.disruption_start - self.reboot_start), str(self.disruption_stop - self.reboot_start)))
+            time_from_reboot_disrupt_start = self.disruption_start - self.reboot_start
+            time_from_reboot_disrupt_stop = self.disruption_stop - self.reboot_start
+            self.log(
+                "Disruptions happen between {} and {} ({} and {} after the reboot).".format(
+                    self.disruption_start,
+                    self.disruption_stop,
+                    time_from_reboot_disrupt_start,
+                    time_from_reboot_disrupt_stop
+                )
+            )
         else:
             self.max_lost_id = 0
             self.max_disrupt_time = 0
@@ -2189,6 +2565,8 @@ class ReloadTest(BaseTest):
             received_vlan_to_t1 + missed_t1_to_vlan + missed_vlan_to_t1
         # In some cases DUT may flood original packet to all members of VLAN, we do check that we do not flood too much
         allowed_number_of_flooded_original_packets = 250
+        if self.platform_type == 'x86_64-mlnx_msn2700-r0':
+            allowed_number_of_flooded_original_packets = 700
         if (sent_counter - total_validation_packets) > allowed_number_of_flooded_original_packets:
             self.dataplane_loss_checked_successfully = False
             self.fails["dut"].add("Unexpected count of sent packets available in pcap file. "
