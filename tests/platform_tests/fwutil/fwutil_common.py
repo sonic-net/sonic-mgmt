@@ -36,6 +36,8 @@ BMC_COMPONENT = "BMC"
 SWITCH_HOST_POWER_ON_TIMEOUT = 900
 # Warning fwutil prints before a BMC firmware install: the new firmware runs only after a power cycle.
 BMC_ACTIVATION_NOTICE_RE = re.compile(r"BMC power cycle.*required to activate", re.IGNORECASE)
+# Warning fwutil prints before the BMC programs the switch CPLD: the new image loads only after an AC power cycle.
+CPLD_ACTIVATION_NOTICE_RE = re.compile(r"full system power cycle.*required to activate.*CPLD", re.IGNORECASE)
 
 REBOOT_TYPES = {
     COLD_REBOOT: "reboot",
@@ -324,8 +326,9 @@ def call_fwutil(request, duthost, localhost, pdu_ctrl, fw_pkg,
         auto_reboot = paths[component].get("force_reboot", False)
     else:
         command += " update"
-        # The BMC activation needs power cycle
-        if component == BMC_COMPONENT:
+        # Firmware installed from the BMC (its own firmware or the switch CPLD) is activated by a
+        # power cycle, the BMC does not reboot by itself
+        if duthost.is_bmc():
             auto_reboot = False
         else:
             auto_reboot = True
@@ -500,9 +503,11 @@ def count_fwutil_log_entries(duthost, action, firmware, status, component=BMC_CO
     return sum(1 for line in get_syslog_lines(duthost, firmware) if entry.search(line))
 
 
-def install_bmc_fw(request, duthost, localhost, pdu_ctrl, chassis, entry, force=False, from_file=True):
-    """Install a single BMC firmware entry, power-cycle the system to activate it, and check that the
-    BMC powers the paired Switch-Host back on.
+def install_bmc_fw(request, duthost, localhost, pdu_ctrl, chassis, entry, force=False, from_file=True,
+                   component=BMC_COMPONENT):
+    """Install a single firmware entry of a BMC *component* (the BMC firmware itself, or the switch
+    CPLD that the BMC programs), power-cycle the system to activate it, and check that the BMC powers
+    the paired Switch-Host back on.
 
     With *from_file* the package path is passed on the command line (``fwutil install``); otherwise
     fwutil takes it from platform_components.json in the current image (``fwutil update``).
@@ -520,29 +525,32 @@ def install_bmc_fw(request, duthost, localhost, pdu_ctrl, chassis, entry, force=
     # call_fwutil() puts the package here, for "fwutil install" and "fwutil update" alike.
     firmware = os.path.join("/", DEVICES_PATH, duthost.facts["platform"], os.path.basename(entry["firmware"]))
     action = "install" if from_file else "update"
-    logged_before = count_fwutil_log_entries(duthost, action, firmware, "success")
+    logged_before = count_fwutil_log_entries(duthost, action, firmware, "success", component)
     report_error = None
 
     def install_logged():
-        return count_fwutil_log_entries(duthost, action, firmware, "success") > logged_before
+        return count_fwutil_log_entries(duthost, action, firmware, "success", component) > logged_before
 
     def check_install_reported(result):
         # Defer reporting failures until the transferred firmware has been activated.
         nonlocal report_error
-        request.node.bmc_pending_version = entry["version"]
+        if component == BMC_COMPONENT:
+            request.node.bmc_pending_version = entry["version"]
         output = result.get("stdout", "") + result.get("stderr", "")
-        if not BMC_ACTIVATION_NOTICE_RE.search(output):
-            report_error = f"fwutil did not warn that a BMC power cycle activates the firmware: {output}"
+        notice_re = CPLD_ACTIVATION_NOTICE_RE if component.startswith("CPLD") else BMC_ACTIVATION_NOTICE_RE
+        if not notice_re.search(output):
+            report_error = f"fwutil did not warn that a power cycle activates the {component} firmware: {output}"
         elif not wait_until(30, 2, 0, install_logged):
             report_error = f"fwutil did not log the successful {action} of {firmware} in the BMC syslog"
 
     chassis_config = request.getfixturevalue("fw_pkg")["chassis"].get(chassis, {})
-    single = {"chassis": {chassis: dict(chassis_config, component={BMC_COMPONENT: [entry]})}}
+    single = {"chassis": {chassis: dict(chassis_config, component={component: [entry]})}}
     basepath = os.path.join("/", DEVICES_PATH, duthost.facts["platform"]) if from_file else None
-    call_fwutil(request, duthost, localhost, pdu_ctrl, single, component=BMC_COMPONENT,
+    call_fwutil(request, duthost, localhost, pdu_ctrl, single, component=component,
                 basepath=basepath, force=force, post_install=check_install_reported)
     # call_fwutil has verified the active version after the power cycle.
-    request.node.bmc_pending_version = None
+    if component == BMC_COMPONENT:
+        request.node.bmc_pending_version = None
 
     if switch_host and not wait_host_rebooted(switch_host, boot_id_before, timeout=SWITCH_HOST_POWER_ON_TIMEOUT):
         modules = duthost.shell("show chassis modules status", module_ignore_errors=True)["stdout"]
