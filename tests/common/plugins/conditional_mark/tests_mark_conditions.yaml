@@ -3596,6 +3596,12 @@ iface_namingmode/test_iface_namingmode.py::TestShowIP::test_show_ip_route_v4:
     conditions:
       - "'-v6-' in topo_name"
 
+iface_namingmode/test_iface_namingmode.py::TestShowLLDP:
+  skip:
+    reason: "LLDP neighbors are not available on ptf topology"
+    conditions:
+      - "topo_type in ['ptf']"
+
 iface_namingmode/test_iface_namingmode.py::TestShowPriorityGroup:
   xfail:
     reason: "Platform specific issue"
