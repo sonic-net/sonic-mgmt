@@ -946,7 +946,6 @@ def send_tx_egress(traffic_inst, action, verify, async_mode=False, pkt_count=Non
 
 
 LAG_CONFIG_DB_BACKUP = "/tmp/pfcwd_lag_config_db_backup.json"
-LAG_CONFIG_DB_STAGED = "/tmp/pfcwd_lag_config_db_staged.json"
 
 
 def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, loganalyzer=None):
@@ -960,10 +959,12 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
     that don't match the frontend names in test_ports/vm_neighbors).
 
     teammgrd applies min_links only when it creates a LAG, so on single-asic
-    DUTs min_links and the member shutdowns are staged in config_db.json and
-    applied by config_reload, which recreates the LAG. The original file is
-    backed up for restore_original_config. Multi-asic DUTs keep the runtime
-    edits through namespace-aware CLI/sonic-db-cli.
+    DUTs the running CONFIG_DB, with min_links lowered and the member shutdowns
+    added, is staged in config_db.json and applied by config_reload, which
+    recreates the LAG and keeps the runtime settings of earlier fixtures. The
+    saved config_db.json is put back right after that reload, so a later
+    reload or boot gets the original configuration. Multi-asic DUTs keep the
+    runtime edits through namespace-aware CLI/sonic-db-cli.
 
     Passing the `loganalyzer` fixture suppresses syslog analysis for the duration
     of the reload, as in restore_original_config.
@@ -1010,12 +1011,15 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
                         neigh_port_channel, po_config['activePorts'],
                         po_config.get('minLinks'), min_links)
                     break
-        vm_host.eos_config(lines=['port-channel min-links 1'],
-                           parents=[f'int {neigh_port_channel}'])
 
     # A fixture's teardown does not run when its setup fails, so undo the changes on any failure.
-    backup_made = running_changed = False
+    peer_changed = backup_made = running_changed = False
     try:
+        if isinstance(vm_host, EosHost):
+            peer_changed = True
+            vm_host.eos_config(lines=['port-channel min-links 1'],
+                               parents=[f'int {neigh_port_channel}'])
+
         if not duthost.is_multi_asic:
             # A runtime CONFIG_DB update of min_links is not applied to the running LAG, which
             # would then go down when the other members are shut.
@@ -1026,12 +1030,19 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
                 cmd_data += f' | .PORT["{port}"].admin_status = "down"'
             duthost.shell(f"cp -p /etc/sonic/config_db.json {LAG_CONFIG_DB_BACKUP}")
             backup_made = True
-            duthost.shell(f"jq '{cmd_data}' {LAG_CONFIG_DB_BACKUP} > {LAG_CONFIG_DB_STAGED} && "
-                          f"cp {LAG_CONFIG_DB_STAGED} /etc/sonic/config_db.json && rm -f {LAG_CONFIG_DB_STAGED}")
+            # Stage from the running CONFIG_DB (as 'config save' does) in a private directory that
+            # is removed also when a step fails.
+            duthost.shell("d=$(mktemp -d) && trap 'rm -rf $d' EXIT && "
+                          "sonic-cfggen -d --print-data > $d/running.json && "
+                          f"jq '{cmd_data}' $d/running.json > $d/staged.json && "
+                          "cp $d/staged.json /etc/sonic/config_db.json")
             running_changed = True
             config_reload(duthost, config_source='config_db', safe_reload=True,
                           check_intf_up_ports=True, wait_for_bgp=True,
                           ignore_loganalyzer=loganalyzer)
+            # Only the reload needs the staged file: a later reload or boot gets the saved one.
+            duthost.shell(f"mv {LAG_CONFIG_DB_BACKUP} /etc/sonic/config_db.json")
+            backup_made = False
             return vm_host, neigh_port_channel, min_links
 
         # Namespace-aware CLI option: '' on single-asic, '-n asicN' on multi-asic.
@@ -1046,21 +1057,24 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
             duthost.shell(f"sudo config interface {ns} shutdown {port}")
     except BaseException:
         # Best effort, so that the original failure (also pytest's Failed) is the one raised.
-        if isinstance(vm_host, EosHost):
+        if peer_changed:
             try:
                 vm_host.eos_config(lines=[f'port-channel min-links {min_links}'],
                                    parents=[f'int {neigh_port_channel}'])
             except BaseException:
                 logger.exception("Failed to restore min-links of %s on %s", neigh_port_channel, peer_device)
-        try:
-            if backup_made:
+        if backup_made:
+            try:
                 duthost.shell(f"mv {LAG_CONFIG_DB_BACKUP} /etc/sonic/config_db.json")
-            if running_changed:
+            except BaseException:
+                logger.exception("Failed to move %s back to /etc/sonic/config_db.json", LAG_CONFIG_DB_BACKUP)
+        if running_changed:
+            try:
                 config_reload(duthost, config_source='config_db', safe_reload=True,
                               check_intf_up_ports=True, wait_for_bgp=True,
                               ignore_loganalyzer=loganalyzer)
-        except BaseException:
-            logger.exception("Failed to restore the original DUT configuration")
+            except BaseException:
+                logger.exception("Failed to reload the original DUT configuration")
         raise
 
     return vm_host, neigh_port_channel, min_links
@@ -1070,10 +1084,10 @@ def restore_original_config(duthost, selected_port, vm_host, neigh_port_channel,
                             loganalyzer=None):
     """Revert LAG/min-links edits made by shutdown_lag_members.
 
-    The backed-up config_db.json of a single-asic DUT, if there is one, is put
-    back; on multi-asic DUTs the edits were made in running CONFIG_DB only. In
-    both cases config_reload from the on-disk config_db then brings members back
-    up and restores the original min_links.
+    shutdown_lag_members changes the running CONFIG_DB only (it puts the saved
+    config_db.json back right after its own reload), so config_reload from the
+    on-disk config_db brings members back up and restores the original
+    min_links, also when restoring the peer fails.
 
     Passing the `loganalyzer` fixture suppresses syslog analysis for the duration of the
     reload, which bounces containers and makes monit's memory_checker probe log benign
@@ -1087,8 +1101,6 @@ def restore_original_config(duthost, selected_port, vm_host, neigh_port_channel,
             vm_host.eos_config(lines=[f'port-channel min-links {min_links}'],
                                parents=[f'int {neigh_port_channel}'])
     finally:
-        if duthost.stat(path=LAG_CONFIG_DB_BACKUP)['stat']['exists']:
-            duthost.shell(f"mv {LAG_CONFIG_DB_BACKUP} /etc/sonic/config_db.json")
         config_reload(duthost, config_source='config_db', safe_reload=True,
                       check_intf_up_ports=True, wait_for_bgp=True,
                       ignore_loganalyzer=loganalyzer)
