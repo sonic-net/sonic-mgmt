@@ -486,4 +486,3 @@ def test_host_reset_leaves_console_unchanged(duthost, switch_host, console_mux,
     with allure.step("Reset SWITCH-HOST and expect console stays on CPU"):
         reset_host(platform_api_conn, switch_host)
         console_mux.assert_console(CONSOLE_CPU)
-

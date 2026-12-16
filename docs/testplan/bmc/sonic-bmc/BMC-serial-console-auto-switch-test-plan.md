@@ -404,4 +404,3 @@ From console on BMC, `set_admin_state(False)`, `set_admin_state(True)`, and `do_
 
 - Console stays on CPU
 - Operator on host UART is not switched to BMC
-
