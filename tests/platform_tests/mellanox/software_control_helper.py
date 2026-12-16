@@ -4,6 +4,8 @@ import logging
 import functools
 from tests.platform_tests.mellanox.interface_utils import get_module_to_interfaces_map, get_interfaces_physical_path
 from tests.platform_tests.mellanox import software_control_constants as sc_const
+from tests.common.platform.transceiver_utils import parse_sfp_eeprom_infos, is_passive_cable
+from tests.platform_tests.sfp.util import parse_eeprom_hexdump
 
 
 logger = logging.getLogger()
@@ -440,6 +442,44 @@ def get_ports_supporting_sc(duthost, only_ports_index_up=False):
         if int(sc_status) == sc_const.SC_ENABLED:
             ports_with_sc_support.extend(module_to_interfaces_map.get(int(module_number), []))
     return ports_with_sc_support
+
+
+def get_fw_control_expected_ports(duthost, present_ports):
+    """
+    @summary: Ports whose modules the platform deliberately keeps in FW control, per buildimage
+              module_xcvr.py is_supported_for_software_control(): passive cables, SFF-8472 SFPs
+              and paged non-CMIS modules.
+    @param: duthost: duthost fixture
+    @param: present_ports: ports with a physically present module
+    @return: set of ports expected to stay in FW control
+    """
+    eeprom_infos = parse_sfp_eeprom_infos(duthost.command("sudo sfputil show eeprom -d")['stdout'])
+    fw_control_ports = set()
+    for port in present_ports:
+        eeprom_info = eeprom_infos.get(port)
+        if not eeprom_info:
+            continue
+        if is_passive_cable(eeprom_info):
+            fw_control_ports.add(port)
+        elif 'CMIS Revision' in eeprom_info:
+            continue
+        elif 'QSFP' not in eeprom_info.get('Identifier', ''):
+            fw_control_ports.add(port)
+        elif not is_sff8636_flat_memory(duthost, port):
+            fw_control_ports.add(port)
+    return fw_control_ports
+
+
+def is_sff8636_flat_memory(duthost, port):
+    """
+    @summary: True when a QSFP-family module reports flat memory (SFF-8636 lower page 0, byte 2, bit 2)
+    @param: duthost: duthost fixture
+    @param: port: interface name
+    """
+    output = duthost.command(f"sudo sfputil show eeprom-hexdump -p {port}")['stdout']
+    hexdump = parse_eeprom_hexdump(output)
+    lower_page = next(iter(hexdump.get(port, {}).values()), [])
+    return len(lower_page) > 2 and bool(int(lower_page[2], 16) & 0x04)
 
 
 def is_spc1(duthost):

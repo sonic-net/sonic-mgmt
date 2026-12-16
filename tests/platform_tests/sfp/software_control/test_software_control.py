@@ -42,7 +42,11 @@ class TestSoftwareControlFunctional:
     def test_all_modules_in_software_control_mode(self):
         """
         @summary: When CMIS host management is enabled every physically-present
-        module must be in software control (``control == 1``).
+        module that supports software control must be in software control
+        (``control == 1``). The platform deliberately keeps passive cables,
+        SFF-8472 SFPs and paged non-CMIS modules in FW control
+        (module_xcvr.py is_supported_for_software_control), so they are
+        excluded from the expectation.
 
         Uses ``show interface transceiver presence`` (via ``get_xcvr_presence_data``)
         to determine which modules are physically present, and
@@ -54,7 +58,8 @@ class TestSoftwareControlFunctional:
         sw_control_ports = set(helpers.get_ports_supporting_sc(self.duthost))
         present_ports = {port for port, is_present in ports_presence_status.items() if is_present}
         service_ports = set(get_service_ports(self.duthost.facts["platform"]))
-        violations = sorted(present_ports - sw_control_ports - service_ports)
+        fw_control_ports = helpers.get_fw_control_expected_ports(self.duthost, present_ports - service_ports)
+        violations = sorted(present_ports - sw_control_ports - service_ports - fw_control_ports)
 
         assert not violations, (
             f"{len(violations)} present module(s) not in software control "
