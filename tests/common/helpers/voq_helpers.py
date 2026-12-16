@@ -1102,8 +1102,15 @@ def check_neighbors_are_gone(duthosts, all_cfg_facts, per_host, asic, neighbors)
 
     asicdb_neigh_table = asicdb.dump_neighbor_table()
     app_neigh_table = appdb.dump_neighbor_table()
-    voqdb = VoqDbCli(duthosts.supervisor_nodes[0])
-    voq_dump = voqdb.dump_neighbor_table()
+    if len(duthosts.supervisor_nodes) > 0:
+        voqdb = VoqDbCli(duthosts.supervisor_nodes[0])
+        voq_dump = voqdb.dump_neighbor_table()
+    elif per_host.is_multi_asic:
+        # look on linecard for pizzabox multiasic
+        voqdb = VoqDbCli(per_host)
+        voq_dump = voqdb.dump_neighbor_table()
+    else:
+        voq_dump = {}
 
     for neighbor in neighbors:
         logger.info("Checking neighbor entry for %s is deleted from host: %s, asic: %s",
