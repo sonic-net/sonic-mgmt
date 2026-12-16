@@ -79,14 +79,14 @@ def remove_data_everflow_acl_table(rand_selected_dut):
     """
     Remove DATAACL, EVERFLOW and EVERFLOWV6 to free TCAM resources, and restore them at teardown.
     EVERFLOW is removed and restored together with EVERFLOWV6: on platforms where orchagent combines the
-    v4 and v6 mirror tables into one SAI table (e.g. Broadcom XGS, VS), removing EVERFLOWV6 also deletes
+    v4 and v6 mirror tables into one SAI table (e.g. Broadcom XGS, VS, VPP), removing EVERFLOWV6 also deletes
     the SAI table backing EVERFLOW, and restoring only EVERFLOWV6 leaves EVERFLOW unprogrammed.
     The tables are removed in reverse order and restored in order, so EVERFLOW is re-created before EVERFLOWV6.
     The tables are removed from CONFIG_DB only, without saving /etc/sonic/config_db.json, and are re-created
     at teardown from the CONFIG_DB entries read at setup.
     """
     output = rand_selected_dut.shell("sonic-cfggen -d --var-json \"ACL_TABLE\"")['stdout']
-    acl_tables = json.loads(output) if output.strip() else {}
+    acl_tables = json.loads(output.strip() or "{}") or {}
     table_names = [name for name in ('DATAACL', 'EVERFLOW', 'EVERFLOWV6') if name in acl_tables]
 
     for table_name in reversed(table_names):
