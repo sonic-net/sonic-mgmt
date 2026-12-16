@@ -358,8 +358,20 @@ def test_setup_env_invalidates_and_recreates_checkpoint_on_redfish_state_change(
 
 def test_setup_env_invalidates_cache_when_rollback_fails():
     create_cp = Mock()
-    delete_cp = Mock(side_effect=[RuntimeError("checkpoint gone"), None])
-    rollback = Mock(side_effect=[pytest.fail.Exception("config rollback failed"), None])
+    delete_cp = Mock(
+        side_effect=[
+            pytest.fail.Exception("Failed to find the checkpoint file: test"),
+            RuntimeError("checkpoint gone"),
+            None,
+        ]
+    )
+    rollback = Mock(
+        side_effect=[
+            pytest.fail.Exception("config rollback failed 1"),
+            pytest.fail.Exception("config rollback failed 2"),
+            None,
+        ]
+    )
     ns = _load_cacl_harness(
         create_checkpoint=create_cp,
         delete_checkpoint=delete_cp,
@@ -368,20 +380,31 @@ def test_setup_env_invalidates_cache_when_rollback_fails():
     dut = _FakeDut(shell_fn=lambda cmd, **kw: _make_state_output(["-P INPUT ACCEPT"], ["SSH_ONLY"]))
     cache = ns["_CaclBaselineCache"]()
 
-    # First test: rollback fails; original rollback failure must propagate, cache invalidated.
+    # First test: rollback fails AND delete_checkpoint raises pytest.fail.Exception (BaseException);
+    # original rollback failure must still propagate and cache must be invalidated.
     gen1 = _run_setup_env(ns, cache, dut)
-    with pytest.raises(pytest.fail.Exception, match="config rollback failed"):
+    with pytest.raises(pytest.fail.Exception, match="config rollback failed 1"):
         next(gen1)
 
     assert cache.checkpoint_active is False
     assert cache.verified_clean is False
 
-    # Second test: must capture fresh snapshot + checkpoint.
+    # Second test: rollback fails AND delete_checkpoint raises RuntimeError;
+    # original rollback failure must still propagate and cache must be invalidated.
     gen2 = _run_setup_env(ns, cache, dut)
-    with pytest.raises(StopIteration):
+    with pytest.raises(pytest.fail.Exception, match="config rollback failed 2"):
         next(gen2)
 
-    assert create_cp.call_count == 2
+    assert cache.checkpoint_active is False
+    assert cache.verified_clean is False
+
+    # Third test: must capture fresh snapshot + checkpoint and succeed cleanly.
+    gen3 = _run_setup_env(ns, cache, dut)
+    with pytest.raises(StopIteration):
+        next(gen3)
+
+    assert create_cp.call_count == 3
+    assert delete_cp.call_count == 2
     assert rollback.call_count == 2
 
 

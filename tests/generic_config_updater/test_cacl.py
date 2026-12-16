@@ -110,7 +110,7 @@ class _CaclBaselineCache(object):
         if delete_remote and active and duthost is not None:
             try:
                 delete_checkpoint(duthost)
-            except Exception as exc:
+            except (Exception, pytest.fail.Exception) as exc:
                 if not ignore_delete_errors:
                     raise
                 logger.warning("Ignoring checkpoint cleanup error during error path: %s", exc)

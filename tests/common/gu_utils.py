@@ -128,11 +128,13 @@ def _wait_for_async_result(async_result, timeout, log_interval=10):
     deadline = time.monotonic() + timeout
     start = time.monotonic()
     wait_fn = getattr(async_result, "wait", None)
+    next_log = start + log_interval if log_interval > 0 else deadline
 
     while True:
         if async_result.ready():
             return True
-        remaining = deadline - time.monotonic()
+        now = time.monotonic()
+        remaining = deadline - now
         if remaining <= 0:
             return async_result.ready()
 
@@ -145,12 +147,15 @@ def _wait_for_async_result(async_result, timeout, log_interval=10):
         if async_result.ready():
             return True
 
-        elapsed = time.monotonic() - start
-        logger.debug(
-            "apply-patch still running after %.1fs (timeout=%ss)",
-            elapsed,
-            timeout,
-        )
+        now = time.monotonic()
+        if log_interval > 0 and now >= next_log:
+            elapsed = now - start
+            logger.debug(
+                "apply-patch still running after %.1fs (timeout=%ss)",
+                elapsed,
+                timeout,
+            )
+            next_log = now + log_interval
 
 
 def apply_patch(duthost, json_data, dest_file):
