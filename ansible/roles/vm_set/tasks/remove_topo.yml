@@ -14,6 +14,34 @@
 
 - block:
 
+  - name: Recover Generic bindings from the existing PTF container
+    when: topo == 'generic'
+    block:
+      - name: Inspect the PTF container
+        docker_container_info:
+          name: "ptf_{{ vm_set_name }}"
+        register: generic_ptf_container
+        become: true
+
+      - name: Read the actual sparse PTF transport map
+        vlan_port:
+          cmd: list_ptf
+          external_port: "{{ external_port }}"
+          vlan_ids: "{{ device_vlan_map_list[duts_name] }}"
+          ptf_name: "ptf_{{ vm_set_name }}"
+        register: generic_ptf_ports
+        become: true
+        when: generic_ptf_container.exists and generic_ptf_container.container.State.Running
+
+      - name: Unbind the interfaces that were actually prepared
+        set_fact:
+          topology:
+            VMs: {}
+            DUT: {}
+            host_interfaces: "{{ generic_ptf_ports.ptf_vlan_map.keys() | map('int') | sort | list }}"
+          device_vlan_map_list: "{{ device_vlan_map_list | combine({duts_name: generic_ptf_ports.ptf_vlan_map}) }}"
+        when: generic_ptf_ports.ptf_vlan_map is defined
+
   - name: Stop mux simulator
     include_tasks: control_mux_simulator.yml
     vars:
@@ -91,7 +119,7 @@
       multi_vrf: "{{ topo_is_multi_vrf }}"
       multi_vrf_data: "{{ convergence_data|default({}) }}"
     become: yes
-    when: not enable_async and "bmc" not in topo
+    when: (not enable_async or VM_targets | length == 0) and "bmc" not in topo
 
   - name: Unbind topology {{ topo }} to VMs. base vm = {{ VM_base }} (async mode)
     loop: "{{ VM_hosts | flatten(levels=1) }}"
@@ -120,7 +148,7 @@
     poll: 0
     throttle: 50
     register: async_unbind_vm
-    when: enable_async and "bmc" not in topo
+    when: enable_async and VM_targets | length > 0 and "bmc" not in topo
 
   - name: Wait for unbind tasks to complete
     become: yes
@@ -133,7 +161,7 @@
     until: async_unbind_topology_poll_results.finished
     retries: 30
     delay: 60
-    when: enable_async
+    when: enable_async and VM_targets | length > 0 and "bmc" not in topo
 
   - name: Unbind topology {{ topo }} to DPU VMs. base vm = {{ VM_base }}
     vm_topology:
@@ -152,10 +180,10 @@
     when: dpu_targets is defined and dpu_targets | length > 0
 
   - include_tasks: remove_ceos_list.yml
-    when: vm_type is defined and vm_type == "ceos"
+    when: vm_type is defined and vm_type == "ceos" and VM_targets | length > 0
 
   - include_tasks: remove_csonic_list.yml
-    when: vm_type is defined and vm_type == "csonic"
+    when: vm_type is defined and vm_type == "csonic" and VM_targets | length > 0
 
   - name: Remove duts ports
     include_tasks: remove_dut_port.yml
