@@ -192,10 +192,10 @@ def _vrf_scope_eos_reads(commands, vrf):
 _CONVERGED_TEST_LOOPBACK_OFFSET = 1000
 
 _ROUTER_BGP_RE = re.compile(r'^\s*router\s+bgp\s+\d+', re.IGNORECASE)
-# Match only the lowercase ad-hoc idiom (``interface loopback <N>``); the
+# Match the lowercase ad-hoc creation/deletion idiom; the
 # converged prime's real interfaces render as capitalized ``Loopback<N>`` and
 # must not be renumbered.
-_TEST_LOOPBACK_RE = re.compile(r'^(\s*)interface\s+loopback\s+(\d+)\s*$')
+_TEST_LOOPBACK_RE = re.compile(r'^(\s*)(no\s+)?interface\s+loopback\s+(\d+)\s*$')
 
 
 def _vrf_scope_eos_config(commands, vrf, prime_asn):
@@ -213,6 +213,8 @@ def _vrf_scope_eos_config(commands, vrf, prime_asn):
       followed by ``vrf <vrf>``, so the connected host route used to source an
       advertised ``network`` exists in the right VRF instead of clobbering a
       sub-peer's Loopback.
+    * ``no interface loopback <N>`` removes that same temporary interface,
+      without entering a VRF context after the deletion.
 
     Returns ``commands`` unchanged when no VRF is set, the input is not a list,
     or nothing matches -- so stock topologies and ordinary command lists are
@@ -229,10 +231,11 @@ def _vrf_scope_eos_config(commands, vrf, prime_asn):
         if isinstance(cmd, str):
             loopback_match = _TEST_LOOPBACK_RE.match(cmd)
             if loopback_match:
-                indent, num = loopback_match.group(1), int(loopback_match.group(2))
-                rewritten.append('{}interface Loopback{}'.format(
-                    indent, num + _CONVERGED_TEST_LOOPBACK_OFFSET))
-                rewritten.append('vrf {}'.format(vrf))
+                indent, negate, num = loopback_match.groups()
+                rewritten.append('{}{}interface Loopback{}'.format(
+                    indent, negate or '', int(num) + _CONVERGED_TEST_LOOPBACK_OFFSET))
+                if not negate:
+                    rewritten.append('vrf {}'.format(vrf))
                 continue
             if _ROUTER_BGP_RE.match(cmd) and prime_asn:
                 rewritten.append('router bgp {}'.format(prime_asn))
@@ -267,6 +270,7 @@ class EosHost(AnsibleHostBase):
         self.shell_user = shell_user
         self.shell_passwd = shell_passwd
         self.is_multi_asic = False
+        self._is_multiagent = None
         # VRF scoping for converged (multi-VRF) topologies. When set, BGP config
         # parents are transparently rewritten to be VRF-scoped in eos_config().
         # Left as None on stock topologies so behavior is byte-identical.
@@ -560,9 +564,14 @@ class EosHost(AnsibleHostBase):
         return out
 
     def is_multiagent(self):
-        out = self.eos_command(commands=["show ip route summary | json"])
-        model = out["stdout"][0]["protoModelStatus"]["operatingProtoModel"]
-        return model == "multi-agent"
+        # Cache it: the protocol model is fixed per run, so probe once instead of on
+        # every kill_bgpd()/start_bgpd(). Each eos_command() is a fresh SSH login, and
+        # re-probing on every parallel flap floods cEOS mgmt SSH (auth failures).
+        if self._is_multiagent is None:
+            out = self.eos_command(commands=["show ip route summary | json"])
+            model = out["stdout"][0]["protoModelStatus"]["operatingProtoModel"]
+            self._is_multiagent = (model == "multi-agent")
+        return self._is_multiagent
 
     def kill_bgpd(self):
         agent = 'Bgp' if self.is_multiagent() else 'Rib'
@@ -977,6 +986,20 @@ class EosHost(AnsibleHostBase):
             lines=['no lacp timer multiplier'],
             parents=['interface {}'.format(interface_name)])
         logging.info('Reset lacp timer to default for interface [%s]' % interface_name)
+        return out
+
+    def disable_lldp_transmit(self, interface_name):
+        out = self.eos_config(
+            lines=['no lldp transmit'],
+            parents=['interface {}'.format(interface_name)])
+        logging.info('Disable lldp transmit for interface [%s]' % interface_name)
+        return out
+
+    def enable_lldp_transmit(self, interface_name):
+        out = self.eos_config(
+            lines=['lldp transmit'],
+            parents=['interface {}'.format(interface_name)])
+        logging.info('Enable lldp transmit for interface [%s]' % interface_name)
         return out
 
     def config(self, lines=None, parents=None, module_ignore_errors=False):

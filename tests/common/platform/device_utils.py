@@ -59,7 +59,9 @@ IPTABLES_PREPEND_RULE_CMD = 'iptables -I INPUT 1 -p tcp -m tcp --dport {} -j ACC
 IP6TABLES_PREPEND_RULE_CMD = 'ip6tables -I INPUT 1 -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
 IPTABLES_DELETE_RULE_CMD = 'iptables -D INPUT -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
 IP6TABLES_DELETE_RULE_CMD = 'ip6tables -D INPUT -p tcp -m tcp --dport {} -j ACCEPT'.format(SERVER_PORT)
-# Startup can add another rule if the server becomes unreachable between cases.
+# Upper bound on how many copies of the rule we try to remove. start_platform_api_service
+# is function scoped and re-adds the rule every time the server is unreachable, so a server
+# that dies part way through a module can leave more than one copy behind.
 MAX_RULE_DELETE_ATTEMPTS = 10
 test_report = dict()
 
@@ -277,6 +279,72 @@ def toggle_one_link(dut, dut_port, fanout, fanout_port, watch=False, check_statu
             fanout.no_shutdown(fanout_port)
             if check_status:
                 wait_until(sleep_time, 1, 0, __check_if_status, dut, dut_port, 'up', True)
+
+
+def __check_ports_status(dut, ports, expected_state):
+    """
+    Check interface status on the DUT for multiple ports.
+
+    Args:
+        dut: DUT host object
+        ports: List of DUT ports
+        expected_state: State of DUT ports ('up' or 'down')
+
+    Returns:
+        Bool value which confirm all ports state
+    """
+    status = __get_dut_if_status(dut)
+    mismatched = {port: status[port]['oper_state'] for port in ports
+                  if status[port]['oper_state'] != expected_state}
+    if mismatched:
+        logger.info("DUT ports expected %s, actual states: %s", expected_state, mismatched)
+    return not mismatched
+
+
+def toggle_fanout_links(dut, fanout, ports, watch=False):
+    """
+    Toggle multiple links on a fanout.
+
+    Args:
+        dut: DUT host object
+        fanout: Fanout host object
+        ports: List of (DUT port, fanout port) pairs
+        watch: Logging system state
+    """
+
+    sleep_time = 90
+    dut_ports, fanout_ports = map(list, zip(*ports))
+    logger.info("Testing link flap on DUT ports %s via fanout %s", dut_ports, fanout.hostname)
+    pytest_assert(__check_ports_status(dut, dut_ports, 'up'),
+                  "Fail: dut ports {}: link operational down".format(dut_ports))
+
+    logger.info("Shutting down fanout switch %s ports %s connecting to %s", fanout.hostname, fanout_ports, dut_ports)
+
+    need_recovery = True
+    try:
+        fanout.shutdown(fanout_ports)
+        pytest_assert(wait_until(sleep_time, 1, 0, __check_ports_status, dut, dut_ports, 'down'),
+                      "dut ports {} didn't go down as expected".format(dut_ports))
+
+        if watch:
+            time.sleep(1)
+            watch_system_status(dut)
+
+        logger.info("Bring up fanout switch %s ports %s connecting to %s", fanout.hostname, fanout_ports, dut_ports)
+        fanout.no_shutdown(fanout_ports)
+        pytest_assert(wait_until(sleep_time, 1, 0, __check_ports_status, dut, dut_ports, 'up'),
+                      "dut ports {} didn't go up as expected".format(dut_ports))
+        need_recovery = False
+    finally:
+        if need_recovery:
+            # Restore all ports individually in case the multiport operation partially failed.
+            for port in fanout_ports:
+                try:
+                    fanout.no_shutdown(port)
+                except Exception:
+                    logger.exception("Failed to restore fanout %s port %s", fanout.hostname, port)
+            if not wait_until(sleep_time, 1, 0, __check_ports_status, dut, dut_ports, 'up'):
+                logger.error("dut ports %s did not recover", dut_ports)
 
 
 class RebootHealthError(Exception):
@@ -1254,13 +1322,20 @@ def start_platform_api_server(duthost, localhost):
         assert res['failed'] is False
 
 
-def _remove_server_port_rules(duthost):
-    """Remove all copies of the test server's IPv4 and IPv6 ACCEPT rules."""
+def remove_platform_api_server_port_rules(duthost):
+    """Remove every copy of the port 8000 ACCEPT rule this test run may have added.
+
+    start_platform_api_service adds either the IPv4 or the IPv6 rule depending on the
+    management address family, never both, so one of these deletes is expected to be a
+    no-op. "iptables -D" removes a single matching rule, so keep deleting until there is
+    nothing left to remove.
+
+    An absent rule, including after reboot, is expected. A missing rc also stops the
+    loop, for example when the host is unreachable.
+    """
     for delete_cmd in (IPTABLES_DELETE_RULE_CMD, IP6TABLES_DELETE_RULE_CMD):
         for _ in range(MAX_RULE_DELETE_ATTEMPTS):
             result = duthost.command(delete_cmd, module_ignore_errors=True)
-            # An absent rule (including after reboot) is expected. Missing rc
-            # also stops the loop, for example when the host is unreachable.
             if result.get('rc', 1) != 0:
                 break
 
@@ -1269,7 +1344,7 @@ def stop_platform_api_server(duthost):
     """Remove test server firewall rules, process, and supervisor files."""
     # Remove rules first: subsequent pmon checks can fail, and nothing below
     # needs the HTTP port. All remaining commands go over SSH.
-    _remove_server_port_rules(duthost)
+    remove_platform_api_server_port_rules(duthost)
 
     pmon_path_supervisor = os.path.join(os.sep, 'etc', 'supervisor', 'conf.d', 'platform_api_server.conf')
     pmon_path_script = os.path.join(os.sep, 'opt', SERVER_FILE)
@@ -1287,6 +1362,19 @@ def stop_platform_api_server(duthost):
     duthost.command('docker exec -i pmon rm -f {}'.format(pmon_path_script))
     duthost.command('docker exec -i pmon supervisorctl reread')
     duthost.command('docker exec -i pmon supervisorctl update')
+
+
+@pytest.fixture(scope='module', autouse=True)
+def stop_platform_api_service(duthosts):
+    """Stop the platform API server and close port 8000 once the module is done with them.
+
+    Import this fixture into any test module or conftest that starts the server via platform_api_conn.
+    """
+    try:
+        yield
+    finally:
+        for duthost in duthosts:
+            stop_platform_api_server(duthost)
 
 
 @pytest.fixture(scope='function')
