@@ -555,7 +555,8 @@ def test_interface_types(duthosts, enum_rand_one_per_hwsku_frontend_hostname, st
 
 
 @pytest.mark.parametrize('method', ['config_load', 'gcu', 'config_reload'])
-def test_config_methods(duthosts, enum_rand_one_per_hwsku_frontend_hostname, static_neigh_setup, snh, method):
+def test_config_methods(duthosts, enum_rand_one_per_hwsku_frontend_hostname, static_neigh_setup, snh, loganalyzer,
+                        method):
     """TC-1.3: Add static neighbors with config load, GCU, and config_db.json with config reload."""
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     entries = default_entries(static_neigh_setup)
@@ -577,7 +578,10 @@ def test_config_methods(duthosts, enum_rand_one_per_hwsku_frontend_hostname, sta
             config.setdefault('NEIGH', {}).update({e.key: e.fields() for e in entries})
             duthost.copy(content=json.dumps(config, indent=4), dest='/tmp/static_neigh_config_db.json')
             duthost.shell('sudo cp /tmp/static_neigh_config_db.json {}'.format(CONFIG_DB_PATH))
-            config_reload(duthost, config_source='config_db', safe_reload=True, check_intf_up_ports=True)
+            # config reload stops chrony and breaks the rsyslog RELP sessions of the containers, which the log
+            # analyzer reports as errors
+            config_reload(duthost, config_source='config_db', safe_reload=True, check_intf_up_ports=True,
+                          ignore_loganalyzer=loganalyzer)
             for entry in entries:
                 snh.wait_installed(entry, timeout=60)
         finally:
@@ -856,7 +860,7 @@ def test_restart(duthosts, enum_rand_one_per_hwsku_frontend_hostname, static_nei
         snh.wait_installed(entry, timeout=timeout)
 
 
-def test_config_reload(duthosts, enum_rand_one_per_hwsku_frontend_hostname, static_neigh_setup, snh):
+def test_config_reload(duthosts, enum_rand_one_per_hwsku_frontend_hostname, static_neigh_setup, snh, loganalyzer):
     """TC-6.2: Saved static neighbors are installed after config reload."""
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     entries = default_entries(static_neigh_setup)
@@ -865,7 +869,8 @@ def test_config_reload(duthosts, enum_rand_one_per_hwsku_frontend_hostname, stat
         snh.wait_installed(entry)
     try:
         duthost.shell('sudo config save -y')
-        config_reload(duthost, config_source='config_db', safe_reload=True, check_intf_up_ports=True)
+        config_reload(duthost, config_source='config_db', safe_reload=True, check_intf_up_ports=True,
+                      ignore_loganalyzer=loganalyzer)
         for entry in entries:
             snh.wait_installed(entry, timeout=60)
     finally:
