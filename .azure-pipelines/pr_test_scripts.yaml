@@ -896,6 +896,7 @@ t0-vpp:
   - pc/test_lag_member_forwarding.py
   - pc/test_po_cleanup.py
   - pc/test_po_update.py
+  - pc/test_retry_count.py
   - portstat/test_portstat.py
   - radv/test_radv_ipv6_ra.py
   - radv/test_radv_restart.py
