@@ -2,6 +2,7 @@ import datetime
 import logging
 import os
 import pytest
+import sys
 import time
 import six
 
@@ -767,14 +768,43 @@ class SendVerifyTraffic():
 class TestPfcwdFunc(SetupPfcwdFunc):
     """ Test PFC function and supporting methods """
     def cleanup_storm(self, port=None):
-        if getattr(self, "storm_hndle", None):
-            logger.info("--- Stop PFC storm{} ---".format(" on port {}".format(port) if port else ""))
-            self.storm_hndle.stop_storm()
+        cleanup_errors = []
+        real_storms = getattr(self, "active_real_storms", None)
+        if real_storms is not None:
+            for (storm_port, queue_idx), peer_info in list(real_storms.items()):
+                try:
+                    if getattr(self, "storm_hndle", None):
+                        self.storm_hndle.update_queue_index(queue_idx)
+                        if peer_info:
+                            self.storm_hndle.update_peer_info(peer_info)
+                        logger.info("--- Stop PFC storm on port {} queue {} ---".format(storm_port, queue_idx))
+                        self.storm_hndle.stop_storm()
+                    real_storms.pop((storm_port, queue_idx), None)
+                except Exception as err:
+                    logger.error("Failed to stop PFC storm on port {} queue {}: {}".format(
+                        storm_port, queue_idx, err))
+                    cleanup_errors.append(err)
+        elif getattr(self, "storm_hndle", None):
+            try:
+                logger.info("--- Stop PFC storm{} ---".format(" on port {}".format(port) if port else ""))
+                self.storm_hndle.stop_storm()
+            except Exception as err:
+                logger.error("Failed to stop PFC storm{}: {}".format(
+                    " on port {}".format(port) if port else "", err))
+                cleanup_errors.append(err)
+
         active_oids = getattr(self, "active_fake_storm_oids", set())
         for queue_oid in list(active_oids):
-            logger.info("--- Disabling fake storm on queue {} ---".format(queue_oid))
-            PfcCmd.set_storm_status(self.dut, queue_oid, "disabled")
-            active_oids.discard(queue_oid)
+            try:
+                logger.info("--- Disabling fake storm on queue {} ---".format(queue_oid))
+                PfcCmd.set_storm_status(self.dut, queue_oid, "disabled")
+                active_oids.discard(queue_oid)
+            except Exception as err:
+                logger.error("Failed to disable fake storm on queue {}: {}".format(queue_oid, err))
+                cleanup_errors.append(err)
+
+        if cleanup_errors and sys.exc_info()[1] is None:
+            raise cleanup_errors[0]
 
     def storm_detect_path(self, dut, port, action):
         """
@@ -818,6 +848,9 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                 start_wd_on_ports(dut, port, restore_time, detect_time, action)
 
             if not self.pfc_wd['fake_storm']:
+                real_storms = getattr(self, "active_real_storms", None)
+                if real_storms is not None:
+                    real_storms[(port, self.storm_hndle.pfc_queue_idx)] = dict(self.storm_hndle.peer_info)
                 self.storm_hndle.start_storm()
 
             if action == "dontcare":
@@ -827,8 +860,8 @@ class TestPfcwdFunc(SetupPfcwdFunc):
             # placing this here to cover all action types. for 'dontcare' action,
             # wd is started much later after the pfc storm is started
             if self.pfc_wd['fake_storm']:
-                PfcCmd.set_storm_status(dut, self.queue_oid, "enabled")
                 getattr(self, "active_fake_storm_oids", set()).add(self.queue_oid)
+                PfcCmd.set_storm_status(dut, self.queue_oid, "enabled")
 
             if extra_pfc_storm_timeout_needed:
                 # On Mellanox and Cisco platform, more time is required for PFC storm being triggered
@@ -871,6 +904,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
             getattr(self, "active_fake_storm_oids", set()).discard(self.queue_oid)
         else:
             self.storm_hndle.stop_storm()
+            getattr(self, "active_real_storms", {}).pop((port, self.storm_hndle.pfc_queue_idx), None)
         time.sleep(self.timers['pfc_wd_wait_for_restore_time'])
         # storm restore
         logger.info("Verify if PFC storm is restored on port {}".format(port))
@@ -995,6 +1029,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         self.fake_storm = fake_storm
         self.is_hw_recovery = is_pfcwd_hw_recovery_enabled(duthost)
         self.storm_hndle = None
+        self.active_real_storms = dict()
         self.active_fake_storm_oids = set()
         self.rx_action = None
         self.tx_action = None
@@ -1037,9 +1072,11 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                     self.run_test(self.dut, port, action)
 
                 finally:
-                    self.cleanup_storm(port)
-                    logger.info("--- Stop PFC WD ---")
-                    self.dut.command("pfcwd stop")
+                    try:
+                        self.cleanup_storm(port)
+                    finally:
+                        logger.info("--- Stop PFC WD ---")
+                        self.dut.command("pfcwd stop")
 
     def test_pfcwd_multi_port(
             self,
@@ -1098,6 +1135,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         self.fake_storm = fake_storm
         self.is_hw_recovery = is_pfcwd_hw_recovery_enabled(duthost)
         self.storm_hndle = None
+        self.active_real_storms = dict()
         self.active_fake_storm_oids = set()
         self.rx_action = None
         self.tx_action = None
@@ -1134,9 +1172,11 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                     self.run_test(self.dut, port, "drop", detect=False)
 
             finally:
-                self.cleanup_storm()
-                logger.info("--- Stop PFC WD ---")
-                self.dut.command("pfcwd stop")
+                try:
+                    self.cleanup_storm()
+                finally:
+                    logger.info("--- Stop PFC WD ---")
+                    self.dut.command("pfcwd stop")
 
     def test_pfcwd_mmu_change(
             self,
@@ -1195,6 +1235,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         self.fake_storm = fake_storm
         self.is_hw_recovery = is_pfcwd_hw_recovery_enabled(duthost)
         self.storm_hndle = None
+        self.active_real_storms = dict()
         self.active_fake_storm_oids = set()
         self.is_dualtor = setup_dut_info['basicParams']['is_dualtor']
         logger.info("---- Testing on port {} ----".format(port))
@@ -1237,11 +1278,15 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                 self.dut.command("pfcwd stop")
 
         finally:
-            self.cleanup_storm(port)
-            # restore alpha
-            PfcCmd.update_alpha(self.dut, port, self.pg_profile, self.alpha, self.static_th)
-            logger.info("--- Stop PFC WD ---")
-            self.dut.command("pfcwd stop")
+            try:
+                self.cleanup_storm(port)
+            finally:
+                try:
+                    # restore alpha
+                    PfcCmd.update_alpha(self.dut, port, self.pg_profile, self.alpha, self.static_th)
+                finally:
+                    logger.info("--- Stop PFC WD ---")
+                    self.dut.command("pfcwd stop")
 
     def test_pfcwd_port_toggle(
             self, request, fake_storm,
@@ -1293,6 +1338,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         self.fake_storm = fake_storm
         self.is_hw_recovery = is_pfcwd_hw_recovery_enabled(duthost)
         self.storm_hndle = None
+        self.active_real_storms = dict()
         self.active_fake_storm_oids = set()
         self.rx_action = None
         self.tx_action = None
@@ -1348,9 +1394,11 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                     pytest.fail(result)
 
             finally:
-                self.cleanup_storm(port)
-                logger.info("--- Stop PFCWD ---")
-                self.dut.command("pfcwd stop")
+                try:
+                    self.cleanup_storm(port)
+                finally:
+                    logger.info("--- Stop PFCWD ---")
+                    self.dut.command("pfcwd stop")
 
     def run_pfcwd_storm_with_active_traffic(self, dut, port, action):
         restore_time = self.timers['pfc_wd_restore_time_large']
