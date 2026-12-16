@@ -1,8 +1,5 @@
 import pytest
 
-from tests.common.fixtures.duthost_utils import (
-    backup_and_restore_config_db_on_duts,  # noqa: F401
-)
 from tests.common.helpers.bmc_serial_console import (
     get_console_mux,
     open_bmc_shared_uart,
@@ -105,4 +102,3 @@ def console_switch_disabled(duthost, backup_and_restore_config_db_on_duts):
             # Require recovery only if this service was active before setup.
             if proxy_was_active and not wait_until(30, 2, 0, lambda: _console_proxy_state(duthost) == 'active'):
                 pytest.fail("console proxy did not come back after 'config console enable'")
-
