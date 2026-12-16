@@ -163,22 +163,17 @@ def get_pg_dropped_packets(duthost, phys_intf, prio, asic_value=None):
         total number of dropped packets (int)
     """
     if asic_value is None:
-        oid_cmd = "sonic-db-cli COUNTERS_DB HGET COUNTERS_QUEUE_NAME_MAP " + phys_intf + ":" + str(prio)
+        cli = ["sonic-db-cli", "-s"]
     else:
-        oid_cmd = "sudo ip netns exec {} sonic-db-cli COUNTERS_DB HGET COUNTERS_QUEUE_NAME_MAP ".format(asic_value) \
-                  + phys_intf + ":" + str(prio)
-    oid_out = duthost.command(oid_cmd)
+        cli = ["sudo", "sonic-db-cli", "-n", asic_value]
+    counter_read = ["COUNTERS_DB", "HGET"]
+    oid_out = duthost.command(argv=cli + counter_read + ["COUNTERS_QUEUE_NAME_MAP", "{}:{}".format(phys_intf, prio)])
     oid_str = str(oid_out["stdout_lines"][0] or 1)
 
     if oid_str == "1":
         return None
 
-    if asic_value is None:
-        cmd = "sonic-db-cli COUNTERS_DB HGET COUNTERS:" + oid_str + " SAI_QUEUE_STAT_DROPPED_PACKETS"
-    else:
-        cmd = "sudo ip netns exec {} sonic-db-cli COUNTERS_DB HGET COUNTERS:".format(asic_value) \
-              + oid_str + " SAI_QUEUE_STAT_DROPPED_PACKETS"
-    out = duthost.command(cmd)
+    out = duthost.command(argv=cli + counter_read + ["COUNTERS:" + oid_str, "SAI_QUEUE_STAT_DROPPED_PACKETS"])
     dropped_packets = int(out["stdout_lines"][0] or -1)
 
     if dropped_packets == -1:

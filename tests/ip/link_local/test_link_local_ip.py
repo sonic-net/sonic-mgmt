@@ -38,6 +38,8 @@ TCPDUMP_LOG_PATH = "/tmp/link_local_tcpdump.log"
 TCPDUMP_BUFFER_SIZE_KB = 8192
 TCPDUMP_START_TIMEOUT = 15
 TCPDUMP_STOP_TIMEOUT = 10
+RIF_REMOVAL_TIMEOUT = 120
+RIF_REMOVAL_INTERVAL = 2
 
 
 def cleanup(cleanup_list):
@@ -209,6 +211,29 @@ class TestLinkLocalIPacket:
                     duthost.command("sudo config interface ip remove {} {}/{}".format(iface,
                                                                                       addr_dict['addr'],
                                                                                       addr_dict['mask']))
+        # A port can only become a VLAN member once orchagent has removed its router interface, which it
+        # does only after the neighbors on the port are gone. A neighbor learned again after the flush done
+        # by "config interface ip remove" is never removed: either it is re-learned while the routes through
+        # it are still being withdrawn, which drops orchagent's pending removal, or arp_update's MAC mismatch
+        # refresh learns it again. The router interface then stays and the port never joins the VLAN. Flush
+        # such stale neighbors until the router interfaces are removed.
+        asics = {iface: duthost.get_port_asic_instance(iface) for iface in [rx_iface, tx_iface]}
+        pytest_assert(wait_until(RIF_REMOVAL_TIMEOUT, RIF_REMOVAL_INTERVAL, 0,
+                                 TestLinkLocalIPacket.flush_neighbors_until_rifs_removed, duthost, asics),
+                      "Router interfaces on {} were not removed within {}s".format(
+                          list(asics.keys()), RIF_REMOVAL_TIMEOUT))
+
+    @staticmethod
+    def flush_neighbors_until_rifs_removed(duthost, asics):
+        rifs_removed = True
+        for iface, asic in asics.items():
+            rif_oid = asic.run_sonic_db_cli_cmd(
+                "COUNTERS_DB HGET COUNTERS_RIF_NAME_MAP {}".format(iface))["stdout"].strip()
+            if rif_oid:
+                logger.info("Router interface {} still exists on {}, flushing its neighbors".format(rif_oid, iface))
+                duthost.command("{} neigh flush dev {}".format(asic.ip_cmd, iface), module_ignore_errors=True)
+                rifs_removed = False
+        return rifs_removed
 
     @staticmethod
     def get_pc_peer_addr(mg_facts, pc, prefixlen=31):
