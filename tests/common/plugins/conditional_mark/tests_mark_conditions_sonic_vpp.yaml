@@ -56,17 +56,6 @@ copp/test_copp.py:
              (topo_type == 't1' and topo_name == 't1-lag'))
 
 #######################################
-#####           Decap             #####
-#######################################
-decap/test_subnet_decap.py:
-  skip:
-    reason: >
-            Failed/Errored: To be included
-    conditions_logical_operator: or
-    conditions:
-      - "asic_type in ['vpp']"
-
-#######################################
 #####          Dualtor            #####
 #######################################
 dualtor/test_tor_ecn.py::test_dscp_to_queue_during:
