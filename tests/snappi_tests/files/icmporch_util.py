@@ -5,7 +5,7 @@ import time
 
 from sonic_py_common import logger as log
 from swsscommon.swsscommon import DBConnector, FieldValuePairs, ProducerStateTable, Table
-from swsscommon.swsscommon import APPL_DB, STATE_DB
+from swsscommon.swsscommon import STATE_DB
 from tabulate import tabulate
 
 logger = log.Logger('write_standby')
@@ -15,7 +15,7 @@ REDIS_SOCK_PATH = '/var/run/redis/redis.sock'
 
 class ICMPOrchUtil:
     def __init__(self, verbose):
-        self.adb = DBConnector(APPL_DB, REDIS_SOCK_PATH, True)
+        self.adb = DBConnector("APPL_DB", 1, False, "", True)
         self.ptbl = ProducerStateTable(self.adb, "ICMP_ECHO_SESSION_TABLE")
         self.sdb = DBConnector(STATE_DB, REDIS_SOCK_PATH, True)
         self.stbl = Table(self.sdb, "ICMP_ECHO_SESSION_TABLE")

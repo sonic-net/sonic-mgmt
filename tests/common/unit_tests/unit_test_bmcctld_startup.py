@@ -592,7 +592,7 @@ def _cold_reboot_context(namespace, original_delay):
     def shell(command):
         if command == JOURNAL_COMMAND:
             return {"stdout": ""}
-        if command.startswith("sonic-db-cli CONFIG_DB HGET"):
+        if command.startswith("sonic-db-cli -s CONFIG_DB HGET"):
             return {"stdout": original_delay}
         if command == "show reboot-cause":
             return {"stdout": "User issued reboot command"}
@@ -614,12 +614,12 @@ def test_cold_reboot_ignores_explicit_delay_and_restores_config(startup_namespac
         startup_namespace["make_bmc_loganalyzer"].return_value.init.return_value, fail=False)
     commands = [args.args[0] for args in instance.duthost.shell.call_args_list]
     assert commands[:2] == [
-        "sonic-db-cli CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay",
+        "sonic-db-cli -s CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay",
         "config chassis modules power-on-delay SWITCH-HOST 300",
     ]
     expected_restore = (f"config chassis modules power-on-delay SWITCH-HOST {original_delay}"
                         if original_delay else
-                        "sonic-db-cli CONFIG_DB HDEL 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay")
+                        "sonic-db-cli -s --authenticate CONFIG_DB HDEL 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay")
     assert commands[-2:] == [expected_restore, "sudo config save -y"]
     assert commands.count("sudo config save -y") == 2
     assert startup_namespace["redis_hget"].call_count == 2
@@ -683,7 +683,7 @@ def test_cold_reboot_snapshot_failure_aborts_without_changing_config(startup_nam
     with pytest.raises(error):
         startup_namespace["test_bmc_reboot_does_not_affect_switch_host"](instance, Mock())
     instance.duthost.shell.assert_called_once_with(
-        "sonic-db-cli CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay")
+        "sonic-db-cli -s CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay")
     startup_namespace["redis_hget"].assert_not_called()
     startup_namespace["reboot"].assert_not_called()
     startup_namespace["make_bmc_loganalyzer"].assert_not_called()
@@ -761,7 +761,7 @@ def test_power_cycle_restores_original_delay(startup_namespace, original):
     instance.duthost.shell.side_effect = snapshot
     _run_power_cycle(startup_namespace, instance, pdu)
     restore = (f"config chassis modules power-on-delay SWITCH-HOST {original}" if original else
-               "sonic-db-cli CONFIG_DB HDEL 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay")
+               "sonic-db-cli -s --authenticate CONFIG_DB HDEL 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay")
     assert instance.duthost.shell.call_args_list[-2:] == [call(restore), call("sudo config save -y")]
 
 
@@ -1099,10 +1099,10 @@ def test_leak_policy_snapshot_supports_cli_output_formats(startup_namespace, exi
             trigger()
     trigger.assert_called_once_with()
     expected_calls = [
-        call("sonic-db-cli CONFIG_DB HEXISTS 'LEAK_CONTROL_POLICY|policy' system_critical_leak_action")]
+        call("sonic-db-cli -s CONFIG_DB HEXISTS 'LEAK_CONTROL_POLICY|policy' system_critical_leak_action")]
     if present:
         expected_calls.append(
-            call("sonic-db-cli CONFIG_DB HGET 'LEAK_CONTROL_POLICY|policy' system_critical_leak_action"))
+            call("sonic-db-cli -s CONFIG_DB HGET 'LEAK_CONTROL_POLICY|policy' system_critical_leak_action"))
         startup_namespace["redis_hset"].assert_called_once_with(
             instance.duthost, "CONFIG_DB", "LEAK_CONTROL_POLICY|policy", system_critical_leak_action=original)
         startup_namespace["redis_hdel"].assert_not_called()
@@ -1154,7 +1154,7 @@ def test_power_cycle_early_failure_restores_config_and_power(startup_namespace, 
     shell = instance.duthost.shell.side_effect
     commands = {
         "configure": "config chassis modules power-on-delay SWITCH-HOST 30",
-        "readback": "sonic-db-cli CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay",
+        "readback": "sonic-db-cli -s CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay",
         "save": "sudo config save -y",
     }
     count = 0

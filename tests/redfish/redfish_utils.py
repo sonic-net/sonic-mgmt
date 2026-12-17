@@ -349,7 +349,7 @@ def configured_port(duthost):
 
 def db_get(duthost, db, key, field):
     """Read one hash field from a database on the BMC."""
-    res = duthost.shell('sonic-db-cli {db} hget "{key}" {field}'.format(
+    res = duthost.shell('sonic-db-cli -s {db} hget "{key}" {field}'.format(
         db=db, key=key, field=field), module_ignore_errors=True)
     return res["stdout"].strip()
 
@@ -357,13 +357,13 @@ def db_get(duthost, db, key, field):
 def db_set(duthost, db, key, **fields):
     """Write hash fields to a database on the BMC."""
     pairs = " ".join('{} "{}"'.format(f, v) for f, v in fields.items())
-    duthost.shell('sonic-db-cli {db} hset "{key}" {pairs}'.format(
+    duthost.shell('sonic-db-cli -s --authenticate {db} hset "{key}" {pairs}'.format(
         db=db, key=key, pairs=pairs))
 
 
 def db_hdel(duthost, db, key, field):
     """Remove one hash field. Redis drops the key when its last field goes."""
-    best_effort(duthost.shell, 'sonic-db-cli {db} hdel "{key}" {field}'.format(
+    best_effort(duthost.shell, 'sonic-db-cli -s --authenticate {db} hdel "{key}" {field}'.format(
         db=db, key=key, field=field), module_ignore_errors=True)
 
 
@@ -372,8 +372,11 @@ def snapshot_redfish_config(duthost):
     snapshot = {}
     for table, fields in OWNED_FIELDS.items():
         for field in fields:
-            command = 'sonic-db-cli CONFIG_DB {{}} "{}" {}'.format(table, field)
-            exists = duthost.shell(command.format("hexists"))["stdout"].strip() == "1"
+            command = 'sonic-db-cli -s CONFIG_DB {{}} "{}" {}'.format(table, field)
+            reply = duthost.shell(command.format("hexists"))["stdout"].strip().lower()
+            if reply not in ("0", "1", "false", "true"):
+                raise RuntimeError("Unexpected HEXISTS reply for {}.{}: {!r}".format(table, field, reply))
+            exists = reply in ("1", "true")
             snapshot[table, field] = duthost.shell(command.format("hget"))["stdout"].rstrip("\n") if exists else None
     return snapshot
 
@@ -388,10 +391,10 @@ def restore_redfish_config(duthost, snapshot):
     """
     for (table, field), value in sorted(snapshot.items()):
         if value is not None:
-            duthost.shell("sonic-db-cli CONFIG_DB hset {} {} {}".format(
+            duthost.shell("sonic-db-cli -s --authenticate CONFIG_DB hset {} {} {}".format(
                 shlex.quote(table), shlex.quote(field), shlex.quote(value)))
         else:
-            duthost.shell('sonic-db-cli CONFIG_DB hdel "{}" {}'.format(table, field))
+            duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hdel "{}" {}'.format(table, field))
 
 
 def cert_status(duthost, field):
@@ -673,7 +676,7 @@ def set_trusted_cnames(duthost, value):
     that service restarts. Pass None to remove the setting entirely.
     """
     if value is None:
-        duthost.shell('sonic-db-cli CONFIG_DB hdel "{}" client_crt_cname'.format(
+        duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hdel "{}" client_crt_cname'.format(
             REDFISH_CERTS_TABLE), module_ignore_errors=True)
     else:
         db_set(duthost, "CONFIG_DB", REDFISH_CERTS_TABLE, client_crt_cname=value)

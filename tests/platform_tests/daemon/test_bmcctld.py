@@ -91,12 +91,12 @@ def _restore_on_exit(restore, description):
 def _critical_leak_power_off(duthost):
     """Temporarily override only the critical system leak action."""
     key, field = 'LEAK_CONTROL_POLICY|policy', 'system_critical_leak_action'
-    exists = duthost.shell(f"sonic-db-cli CONFIG_DB HEXISTS '{key}' {field}")['stdout'].strip().lower()
+    exists = duthost.shell(f"sonic-db-cli -s CONFIG_DB HEXISTS '{key}' {field}")['stdout'].strip().lower()
     pytest_assert(exists in ('0', '1', 'false', 'true'), f"Invalid leak-policy snapshot: {exists!r}")
     exists = exists in ('1', 'true')
     original = None
     if exists:
-        original = duthost.shell(f"sonic-db-cli CONFIG_DB HGET '{key}' {field}")['stdout']
+        original = duthost.shell(f"sonic-db-cli -s CONFIG_DB HGET '{key}' {field}")['stdout']
 
     def restore():
         if exists:
@@ -749,7 +749,7 @@ class TestBmcctldDaemon:
             handler(self.duthost)
 
         orig_delay = self.duthost.shell(
-            "sonic-db-cli CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay"
+            "sonic-db-cli -s CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay"
         )['stdout'].strip()
         pytest_assert(not orig_delay or orig_delay.isdigit(),
                       f"Invalid original power_on_delay: {orig_delay!r}")
@@ -766,7 +766,7 @@ class TestBmcctldDaemon:
                 self.duthost.shell(f"config chassis modules power-on-delay SWITCH-HOST {orig_delay}")
             else:
                 self.duthost.shell(
-                    "sonic-db-cli CONFIG_DB HDEL 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay")
+                    "sonic-db-cli -s --authenticate CONFIG_DB HDEL 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay")
             self.duthost.shell("sudo config save -y")
 
         with _restore_on_exit(restore_delay, f"original power_on_delay={orig_delay!r}"):
@@ -774,7 +774,7 @@ class TestBmcctldDaemon:
                 f"config chassis modules power-on-delay SWITCH-HOST {test_delay}"
             )
             readback = self.duthost.shell(
-                "sonic-db-cli CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay"
+                "sonic-db-cli -s CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay"
             ).get('stdout', '').strip()
             pytest_assert(readback == str(test_delay),
                           f"CONFIG_DB power_on_delay read-back expected {test_delay}, got {readback!r}")
@@ -843,7 +843,7 @@ class TestBmcctldDaemon:
             pytest_assert(CAUSE_POWER_LOSS in bmc_cause,
                           f"BMC reboot cause must be power loss, got {bmc_cause!r}")
             readback = self.duthost.shell(
-                "sonic-db-cli CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay"
+                "sonic-db-cli -s CONFIG_DB HGET 'CHASSIS_MODULE|SWITCH-HOST' power_on_delay"
             )['stdout'].strip()
             pytest_assert(readback == str(test_delay), "power_on_delay did not persist across chassis power loss")
 
@@ -903,7 +903,7 @@ class TestBmcctldDaemon:
         pytest_assert(sw_boot_id_pre and bmc_boot_id_pre, "Unable to read pre-reboot boot IDs")
         delay_key = 'CHASSIS_MODULE|SWITCH-HOST'
         orig_delay = self.duthost.shell(
-            f"sonic-db-cli CONFIG_DB HGET '{delay_key}' power_on_delay"
+            f"sonic-db-cli -s CONFIG_DB HGET '{delay_key}' power_on_delay"
         )['stdout'].strip()
         pytest_assert(not orig_delay or orig_delay.isdigit(),
                       f"Invalid original power_on_delay: {orig_delay!r}")
@@ -960,7 +960,7 @@ class TestBmcctldDaemon:
             if orig_delay:
                 self.duthost.shell(f"config chassis modules power-on-delay SWITCH-HOST {orig_delay}")
             else:
-                self.duthost.shell(f"sonic-db-cli CONFIG_DB HDEL '{delay_key}' power_on_delay")
+                self.duthost.shell(f"sonic-db-cli -s --authenticate CONFIG_DB HDEL '{delay_key}' power_on_delay")
             self.duthost.shell("sudo config save -y")
 
 
@@ -1002,11 +1002,11 @@ def bmcctld_check_daemon_status(duthosts, enum_rand_one_per_hwsku_hostname):
 
 def _bmcctld_collect_data(duthost):
     keys = duthost.shell(
-        'sonic-db-cli STATE_DB KEYS "{}"'.format(BMCCTLD_DB_KEY_PATTERN)
+        'sonic-db-cli -s STATE_DB KEYS "{}"'.format(BMCCTLD_DB_KEY_PATTERN)
     )['stdout_lines']
     dev_data = {}
     for k in keys:
-        data = duthost.shell('sonic-db-cli STATE_DB HGETALL "{}"'.format(k))['stdout']
+        data = duthost.shell('sonic-db-cli -s STATE_DB HGETALL "{}"'.format(k))['stdout']
         dev_data[k] = data
     return {'keys': sorted(keys), 'data': dev_data}
 

@@ -164,13 +164,13 @@ bfd_cmds = [
 ]
 
 redis_db_cmds = [
-    re.compile(r"{}sonic-db-dump(?: -t 'unix_socket')? -n 'APPL_DB' -y"),
-    re.compile(r"{}sonic-db-dump(?: -t 'unix_socket')? -n 'ASIC_DB' -y"),
-    re.compile(r"{}sonic-db-dump(?: -t 'unix_socket')? -n 'COUNTERS_DB' -y"),
-    re.compile(r"{}sonic-db-dump(?: -t 'unix_socket')? -n 'CONFIG_DB' -y"),
-    re.compile(r"{}sonic-db-dump(?: -t 'unix_socket')? -n 'FLEX_COUNTER_DB' -y"),
-    re.compile(r"{}sonic-db-dump(?: -t 'unix_socket')? -n 'STATE_DB' -y"),
-    re.compile(r"{}sonic-db-dump(?: -t 'unix_socket')? -n 'COUNTERS_DB' -y"),
+    re.compile(r"sonic-db-dump -t 'unix_socket' {}-n 'APPL_DB' -y"),
+    re.compile(r"sonic-db-dump -t 'unix_socket' {}-n 'ASIC_DB' -y"),
+    re.compile(r"sonic-db-dump -t 'unix_socket' {}-n 'COUNTERS_DB' -y"),
+    re.compile(r"sonic-db-dump -t 'unix_socket' {}-n 'CONFIG_DB' -y"),
+    re.compile(r"sonic-db-dump -t 'unix_socket' {}-n 'FLEX_COUNTER_DB' -y"),
+    re.compile(r"sonic-db-dump -t 'unix_socket' {}-n 'STATE_DB' -y"),
+    re.compile(r"sonic-db-dump -t 'unix_socket' {}-n 'COUNTERS_DB' -y"),
 ]
 
 docker_cmds = [
