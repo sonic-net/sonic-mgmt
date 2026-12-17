@@ -466,7 +466,8 @@ def check_wred_counters(duthost, egress_ports, expect_drop, expect_zero=False):
         counter_key = "ecnmarkedpacket"
     for port in egress_ports:
         wred_counters = get_wred_counters(duthost, port, QUEUE)
-        queue_count_str = wred_counters.get(counter_key, "N/A")
+        # After the counters are cleared, the CLI prints them with thousands separators, for example "3,400".
+        queue_count_str = wred_counters.get(counter_key, "N/A").replace(",", "")
         logger.info(f"WRED {action} counter for {port}|{QUEUE} is {queue_count_str}.")
         pytest_assert(queue_count_str.isdigit(),
                       f"Could not get the WRED {action} counter for queue {port}|{QUEUE}.")
