@@ -1029,6 +1029,9 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
                 if port == selected_port:
                     continue
                 cmd_data += f' | .PORT["{port}"].admin_status = "down"'
+            pytest_assert(not duthost.stat(path=LAG_CONFIG_DB_BACKUP)['stat']['exists'],
+                          f"{LAG_CONFIG_DB_BACKUP} is left from an earlier run and may be the only copy of the "
+                          "original config_db.json: restore or remove it before running this test again")
             duthost.shell(f"cp -p /etc/sonic/config_db.json {LAG_CONFIG_DB_BACKUP}")
             backup_made = True
             # Stage from the running CONFIG_DB (as 'config save' does) in a private directory that
