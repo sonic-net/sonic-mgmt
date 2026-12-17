@@ -236,8 +236,8 @@ def select_ingress_port(duthost, minigraph_facts, tbinfo, exclude_ports=None):
         logger.info("Selected '%s' (PTF%s) as ingress port on %s.", intf, ptf_index, duthost.hostname)
         return intf
     if direct_ptf_ports is not None:
-        pytest.skip(f"No up PTF ingress connected only to {duthost.hostname} outside the egress ports.")
-    pytest.skip("No suitable ingress port found on the DUT.")
+        return pytest.skip(f"No up PTF ingress connected only to {duthost.hostname} outside the egress ports.")
+    return pytest.skip("No suitable ingress port found on the DUT.")
 
 
 def find_qos_mapping_table_name(duthost, egress_ports, qos_mapping):
