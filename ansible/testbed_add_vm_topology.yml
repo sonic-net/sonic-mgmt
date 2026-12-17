@@ -202,7 +202,22 @@
     - { role: vm_set, vm_set_action: 'start_8000e_sonic' }
     - { role: vm_set, vm_set_action: 'add_topo' }
 
-- hosts: servers:&eos
+  post_tasks:
+    # Ansible forms serial batches before evaluating the neighbor roles' when conditions.
+    - name: Group active T1-LAG cEOS neighbors before batching
+      add_host:
+        name: "{{ item }}"
+        groups: add_topo_ceos_targets
+      loop: >-
+        {{ VM_targets if (eos_batch_size | default(0) | int > 0
+                          and vm_type == 'ceos'
+                          and topo in ['t1-lag', 't1-lag-vpp']
+                          and not (use_converged_peers | default(false, true) | bool))
+           else [] }}
+      changed_when: false
+
+- hosts: >-
+    {{ 'servers:&eos:&add_topo_ceos_targets' if 'add_topo_ceos_targets' in groups else 'servers:&eos' }}
   gather_facts: no
   serial: "{{ eos_batch_size | default(0) | int }}"
   pre_tasks:
