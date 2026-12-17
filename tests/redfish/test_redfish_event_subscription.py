@@ -619,7 +619,7 @@ def leak_sensor(bmc_duthost, redfish_client, redfish_feature_enabled):
 
     yield _set_state
 
-    redis_del(bmc_duthost, STATE_DB, LEAK_SENSOR_KEY)
+    bmc_duthost.shell("sonic-db-cli STATE_DB DEL {}".format(shlex.quote(LEAK_SENSOR_KEY)), module_ignore_errors=True)
     _restart_bridge(bmc_duthost, module_ignore_errors=True)
 
 
