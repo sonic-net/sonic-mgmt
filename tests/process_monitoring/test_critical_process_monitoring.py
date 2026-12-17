@@ -730,8 +730,8 @@ def get_skip_containers(duthost, tbinfo, skip_vendor_specific_container):
 
 
 @pytest.fixture(scope='function')
-def recover_critical_processes(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo, skip_vendor_specific_container,
-                               get_pdu_controller, localhost):
+def recover_critical_processes(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo,
+                               skip_vendor_specific_container, get_pdu_controller, localhost):
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     up_bgp_neighbors = duthost.get_bgp_neighbors_per_asic("established")
     skip_containers = get_skip_containers(duthost, tbinfo, skip_vendor_specific_container)
@@ -1034,7 +1034,8 @@ def test_monitoring_critical_processes(
                     raise
 
 
-def test_orchagent_heartbeat(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo, skip_vendor_specific_container):
+def test_orchagent_heartbeat(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo,
+                             skip_vendor_specific_container):
     """Tests orchagent heartbeat after warm-restart
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
