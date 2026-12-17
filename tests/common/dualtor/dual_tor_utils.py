@@ -1061,6 +1061,7 @@ def count_matched_packets_all_ports(ptfadapter, exp_packet, exp_tunnel_pkt,
                                     ports=[], device_number=0, timeout=None, count=1):
     """
     Receive all packets on all specified ports and count how many expected packets were received.
+    Pass exp_packet=None to count only tunneled packets.
     """
     if timeout is None:
         timeout = ptf.ptfutils.default_timeout
@@ -1077,7 +1078,7 @@ def count_matched_packets_all_ports(ptfadapter, exp_packet, exp_tunnel_pkt,
         result = testutils.dp_poll(ptfadapter, device_number=device_number, timeout=timeout)
         if isinstance(result, ptfadapter.dataplane.PollSuccess):
             if ((result.port in ports) and
-                (ptf.dataplane.match_exp_pkt(exp_packet, result.packet) or
+                ((exp_packet is not None and ptf.dataplane.match_exp_pkt(exp_packet, result.packet)) or
                  ptf.dataplane.match_exp_pkt(exp_tunnel_pkt, result.packet))):
                 port_packet_count[result.port] = port_packet_count.get(result.port, 0) + 1
                 packet_count += 1
@@ -1176,7 +1177,7 @@ def check_nexthops_tunneled_to_uplinks(portchannel_ports, port_packet_count, exp
         pc: sum(port_packet_count.get(int(member.strip("eth")), 0) for member in intfs)
         for pc, intfs in portchannel_ports.items()
     }
-    logging.info("Packets received on portchannels: {}".format(pc_counts))
+    logging.info("Tunneled packets received on portchannels: {}".format(pc_counts))
     # Underlay ECMP may spread tunnel traffic over several portchannels (e.g. VPP hashes on the inner header)
     total = sum(pc_counts.values())
     pt_assert(expect_packet_num * 0.9 <= total <= expect_packet_num,
@@ -1209,7 +1210,10 @@ def check_nexthops_single_downlink(rand_selected_dut, ptfadapter, dst_server_add
     all_allowed_ports = expected_downlink_ports + uplink_ports
     for send_packet, exp_pkt, exp_tunnel_pkt in packets_to_send:
         testutils.send(ptfadapter, int(ptf_t1_intf.strip("eth")), send_packet, count=1)
-        ptf_port_count = count_matched_packets_all_ports(ptfadapter, exp_packet=exp_pkt, exp_tunnel_pkt=exp_tunnel_pkt,
+        # With all muxes standby, only encapsulated packets prove traffic was tunneled to the peer
+        ptf_port_count = count_matched_packets_all_ports(ptfadapter,
+                                                         exp_packet=exp_pkt if downlink_ints else None,
+                                                         exp_tunnel_pkt=exp_tunnel_pkt,
                                                          ports=all_allowed_ports, timeout=1, count=1)
 
         for ptf_idx, pkt_count in ptf_port_count.items():
