@@ -1,5 +1,6 @@
 import re
 import json
+import os
 import tempfile
 import shlex
 from spytest import st
@@ -43,7 +44,7 @@ db_default_port_map = {
     ERROR_DB: 6379
 }
 
-# Read /var/run/redis/sonic-db/database_config.json on DUT and populate db_port_map
+# Cache TCP ports and each DUT's Unix sockets from its database configuration.
 db_port_map = {}
 db_socket_map = {}
 
@@ -64,25 +65,34 @@ def db_cli_init(dut):
 def db_map_read(dut):
     global db_port_map
 
-    if st.is_dry_run() or st.getenv("SPYTEST_REDIS_DB_USE_DEFAULT_PORTMAP", "0") != "0":
+    default_ports = st.getenv("SPYTEST_REDIS_DB_USE_DEFAULT_PORTMAP", "0") != "0"
+    if st.is_dry_run() or (default_ports and not db_uses_unix_socket()):
         st.warn("Using default port map", dut=dut)
         db_port_map = db_default_port_map
+        db_socket_map.pop(dut, None)
         return
 
-    db_json = st.config(dut, "cat /var/run/redis/sonic-db/database_config.json")
-    db_json = st.remove_prompt(dut, db_json).split("\n")
+    ports, sockets = {}, {}
     try:
+        db_json = st.config(dut, "cat /var/run/redis/sonic-db/database_config.json")
+        db_json = st.remove_prompt(dut, db_json).split("\n")
         db_dict = json.loads("".join(db_json))
         db_instances = db_dict.get("INSTANCES")
         for db_name, db_data in db_dict.get("DATABASES").items():
-            db_port_map[db_name] = db_instances[db_data["instance"]].get("port")
-            db_socket_map[db_name] = db_instances[db_data["instance"]].get("unix_socket_path")
+            instance = db_instances[db_data["instance"]]
+            ports[db_name] = instance.get("port")
+            sockets[db_name] = instance.get("unix_socket_path")
     except Exception as exp:
+        db_socket_map.pop(dut, None)
         msg = ["Failed to read data base config"]
         msg.append("Using default port map")
         msg.append(str(exp))
         st.error(" - ".join(msg), dut=dut)
         db_port_map = db_default_port_map
+        return
+
+    db_port_map = db_default_port_map if default_ports else ports
+    db_socket_map[dut] = sockets
 
 
 def db_uses_unix_socket():
@@ -90,6 +100,13 @@ def db_uses_unix_socket():
     if transport not in ("tcp", "unix"):
         raise ValueError("SPYTEST_REDIS_DB_TRANSPORT must be tcp or unix")
     return transport == "unix"
+
+
+def _socket_path(dut, db):
+    socket = db_socket_map.get(dut, {}).get(db)
+    if not socket:
+        raise ValueError("Missing Unix socket for DB {} on DUT {}".format(db, dut))
+    return socket
 
 
 def _prefix(dut, db, suffix="cli", raw_scan=False):
@@ -110,9 +127,7 @@ def _prefix(dut, db, suffix="cli", raw_scan=False):
 
     cmd = "redis-{}".format(suffix)
     if db and use_unix:
-        socket = db_socket_map.get(db)
-        if not socket:
-            raise ValueError("Missing Unix socket for DB {}".format(db))
+        socket = _socket_path(dut, db)
         if suffix == "dump":
             return "sonic-db-dump -t unix_socket -n {}".format(db)
         cmd += " -s {}".format(shlex.quote(socket))
@@ -189,18 +204,23 @@ def keys(dut, db, search):
 
 def multi(dut, db, cmd_list, skip_error_check=False):
     """Execute a list of Redis commands in one MULTI/EXEC transaction."""
-    tmp_file = tempfile.NamedTemporaryFile(mode='w+t', prefix='multi_')
-    tmp_file.write("multi\n" + "\n".join(cmd_list) + "\nexec")
-    tmp_file.flush()
-    st.upload_file_to_dut(dut, tmp_file.name, tmp_file.name)
-    if db_uses_unix_socket():
-        # Redis parses the existing inline commands on one authenticated connection.
-        # The credential is read on the DUT and never passes through st.config.
-        program = '''import pathlib, sys
+    payload = "multi\n" + "\n".join(cmd_list) + "\nexec"
+    if not db_uses_unix_socket():
+        with tempfile.NamedTemporaryFile(mode="w+t", prefix="multi_") as tmp_file:
+            tmp_file.write(payload)
+            tmp_file.flush()
+            st.upload_file_to_dut(dut, tmp_file.name, tmp_file.name)
+            cmd = 'redis-cli -p {} -n {} -x < {} | tee'.format(port(db), id(db), tmp_file.name)
+            return st.config(dut, cmd, skip_error_check=skip_error_check)
+
+    socket = _socket_path(dut, db)
+    database = id(db)
+    # Upload the Python source so the CLI transport cannot rewrite its indentation.
+    # Redis parses the inline commands on one connection and the DUT reads the credential.
+    program = '''import sys
 from swsscommon.redis import UnixConnection
-socket_path, database, commands = sys.argv[1:]
-payload = pathlib.Path(commands).read_bytes()
-connection = UnixConnection(path=socket_path, db=int(database))
+payload = {payload!r}
+connection = UnixConnection(path={socket!a}, db={database})
 def emit(reply):
     if isinstance(reply, list) and reply:
         for item in reply:
@@ -217,14 +237,13 @@ try:
 finally:
     connection.disconnect()
 '''
-        if not db_socket_map.get(db):
-            raise ValueError("Missing Unix socket for DB {}".format(db))
-        arguments = [db_socket_map[db], str(db_id_map[db]), tmp_file.name]
-        cmd = "sudo python3 - {} <<'SPYTEST_REDIS_TRANSACTION'\n{}SPYTEST_REDIS_TRANSACTION".format(
-            ' '.join(shlex.quote(argument) for argument in arguments), program)
+    with tempfile.NamedTemporaryFile(mode="w+t", prefix="multi_", suffix=".py") as tmp_file:
+        tmp_file.write(program.format(payload=payload.encode(), socket=socket, database=database))
+        tmp_file.flush()
+        remote_script = "/tmp/spytest_{}".format(os.path.basename(tmp_file.name))
+        st.upload_file_to_dut(dut, tmp_file.name, remote_script)
+        cmd = "sudo python3 {}".format(shlex.quote(remote_script))
         return st.config(dut, cmd, skip_error_check=skip_error_check, sudo=False, split_cmds=False)
-    cmd = 'redis-cli -p {} -n {} -x < {} | tee'.format(port(db), id(db), tmp_file.name)
-    return st.config(dut, cmd, skip_error_check=skip_error_check)
 
 
 def id(db):
