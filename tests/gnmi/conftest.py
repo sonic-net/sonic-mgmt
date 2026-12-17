@@ -244,7 +244,7 @@ def gnoi_test_vrf(duthosts, rand_one_dut_hostname, gnmi_tls):
             output = duthost.shell(f"ip -4 addr show dev {GNOI_TEST_LOOPBACK}", module_ignore_errors=True)["stdout"]
             return f"master {GNOI_TEST_VRF}" in output and GNOI_TEST_LOOPBACK_IP in output
 
-        pyrequire(
+        py_assert(
             wait_until(30, 2, 0, loopback_in_vrf),
             f"{GNOI_TEST_LOOPBACK} {GNOI_TEST_LOOPBACK_IP} did not come up in {GNOI_TEST_VRF}",
         )

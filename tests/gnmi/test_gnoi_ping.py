@@ -22,7 +22,7 @@ pytestmark = [
 MS = 1000 * 1000  # gNOI durations are in nanoseconds
 
 # Documentation addresses (RFC 5737, RFC 3849), which never answer
-UNREACHABLE = {4: "192.0.2.1", 6: "2001:db8::1"}
+UNREACHABLE = ("192.0.2.1", "2001:db8::1")
 
 
 def system_ping(gnmi_tls, **kwargs):  # noqa: F811
@@ -69,9 +69,17 @@ def test_gnoi_ping_ptf(duthosts, rand_one_dut_hostname, ptfhost, gnmi_tls):  # n
     )
 
 
-def test_gnoi_ping_unreachable(ptfhost, gnmi_tls):  # noqa: F811
+def test_gnoi_ping_unreachable(duthosts, rand_one_dut_hostname, gnmi_tls):  # noqa: F811
     """A destination that never answers still gets a summary, with nothing received."""
-    target = UNREACHABLE[ipaddress.ip_address(ptfhost.mgmt_ip).version]
+    duthost = duthosts[rand_one_dut_hostname]
+    # Without a route, ping fails at once with "Network is unreachable" and
+    # prints no summary, so use an address the DUT routes in the default VRF.
+    routed = [
+        address for address in UNREACHABLE
+        if duthost.shell(f"ip route get {address}", module_ignore_errors=True)["rc"] == 0
+    ]
+    pytest_require(routed, f"The DUT has no route to {' or '.join(UNREACHABLE)} in the default VRF")
+    target = routed[0]
 
     responses = system_ping(gnmi_tls, destination=target, count=2, interval=200 * MS, wait=1000 * MS)
     logger.info("Ping %s responses: %s", target, responses)
