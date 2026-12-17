@@ -220,8 +220,8 @@ def fetch_wr_arp_logs(test_name, duthost, test_started_at):
                 remote_path = entry['path']
                 try:
                     os.makedirs(log_dir_before_reboot, exist_ok=True)
-                    duthost.fetch(src=remote_path, dest=os.path.join(log_dir_before_reboot, os.path.basename(remote_path)),
-                                  flat=True)
+                    destination = os.path.join(log_dir_before_reboot, os.path.basename(remote_path))
+                    duthost.fetch(src=remote_path, dest=destination, flat=True)
                 except (OSError, RunAnsibleModuleFail) as error:
                     logger.warning('Failed to fetch pre-reboot log %s: %s', remote_path, error)
 
