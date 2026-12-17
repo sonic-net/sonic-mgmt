@@ -6520,9 +6520,7 @@ watermark:
 watermark/test_pg_watermark.py:
   skip:
     reason: "PG watermark size estimates are only validated on Mellanox SN5640; other Mellanox SKUs stay below the estimate."
-    conditions_logical_operator: OR
     conditions:
-      - "asic_type in ['vs', 'cisco-8000']"
       - "asic_type in ['mellanox'] and 'sn5640' not in hwsku.lower()"
 
 #######################################
