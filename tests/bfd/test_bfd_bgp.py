@@ -465,10 +465,12 @@ def test_session_follows_bgp_config(bfd_cacl_allow, ignore_bfd_down_logs):
                           '{}: the DUT still has a BFD session'.format(peer))
             pytest_assert(wait_until(10, 1, 0, lambda: (bfd.nbr_session(peer) or {}).get('status') != 'up'),
                           '{}: the neighbor session is still Up'.format(peer))
-            # The DUT sends a final Down packet, so the neighbor reports "neighbor signaled session down"
-            nbr_session = bfd.nbr_session(peer) or {}
-            pytest_assert(nbr_session.get('status') == 'down' and nbr_session.get('lastDiag') == 'diagNeighDown',
-                          '{}: neighbor session after the DUT removed BFD: {}'.format(peer, nbr_session))
+            # The DUT sends a final Down packet, so a neighbor that keeps the session reports "neighbor signaled
+            # session down". Some neighbor images delete the session instead, which is also accepted.
+            nbr_session = bfd.nbr_session(peer)
+            if nbr_session:
+                pytest_assert(nbr_session.get('status') == 'down' and nbr_session.get('lastDiag') == 'diagNeighDown',
+                              '{}: neighbor session after the DUT removed BFD: {}'.format(peer, nbr_session))
             pytest_assert(wait_until(60, 2, 0, lambda: bfd.bgp(peer).get('bgpState') == 'Established'),
                           '{}: BGP is not Established after BFD is removed'.format(peer))
         finally:
