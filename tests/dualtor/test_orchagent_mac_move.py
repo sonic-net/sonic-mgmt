@@ -109,7 +109,7 @@ def test_mac_move(
     announce_new_neighbor.send(lambda iface: set_dual_tor_state_to_orchagent(tor, "standby", [iface]))
     logging.info("mac move to a standby port %s", test_port)
     pkt, exp_pkt = build_packet_to_server(tor, ptfadapter, NEW_NEIGHBOR_IPV4_ADDR)
-    tunnel_monitor = tunnel_traffic_monitor(tor, existing=True)
+    tunnel_monitor = tunnel_traffic_monitor(tor, existing=True, poll_uplinks_only=True)
     server_traffic_monitor = ServerTrafficMonitor(
         tor, ptfhost, vmhost, tbinfo, test_port, conn_graph_facts, exp_pkt,
         existing=False, is_mocked=is_mocked_dualtor(tbinfo)
