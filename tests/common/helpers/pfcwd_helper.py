@@ -15,6 +15,7 @@ from tests.common.devices.eos import EosHost
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.sonic_db import redis_hgetall
 from tests.common.mellanox_data import is_mellanox_device
+from tests.common.utilities import wait_until
 
 # If the version of the Python interpreter is greater or equal to 3, set the unicode variable to the str class.
 if sys.version_info[0] >= 3:
@@ -947,6 +948,17 @@ def send_tx_egress(traffic_inst, action, verify, async_mode=False, pkt_count=Non
 
 # Beside config_db.json, so that it survives a reboot and its mv back is a rename.
 LAG_CONFIG_DB_BACKUP = "/etc/sonic/pfcwd_lag_config_db_backup.json"
+# mktemp template beside config_db.json: a new file for every setup, which replaces config_db.json by a
+# rename, never by a partial write.
+LAG_CONFIG_DB_STAGED = "/etc/sonic/pfcwd_lag_config_db_staged.XXXXXX"
+
+
+def _lag_up_on_member(duthost, portchannel, member):
+    """True when the PortChannel is up and teamd has the member linked and selected."""
+    if not duthost.is_interface_status_up(portchannel):
+        return False
+    state = duthost.get_port_channel_status(portchannel).get('ports', {}).get(member, {})
+    return state.get('link', {}).get('up') is True and state.get('runner', {}).get('selected') is True
 
 
 def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, loganalyzer=None):
@@ -965,11 +977,13 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
     applied by config_reload, which recreates the LAG and keeps the runtime
     settings of earlier fixtures. The saved config_db.json is put back right
     after that reload, so a later reload or boot gets the original
-    configuration. Multi-asic DUTs and single-member LAGs keep the runtime
+    configuration, and the setup waits until the PortChannel is up on the
+    selected port. Multi-asic DUTs and single-member LAGs keep the runtime
     edits through namespace-aware CLI/sonic-db-cli.
 
     Passing the `loganalyzer` fixture suppresses syslog analysis for the duration
-    of the reload, as in restore_original_config.
+    of the setup's reload, as in restore_original_config. The rollback's reload
+    runs without it, so that it does not depend on syslog.
     """
     if ports[selected_port]['test_port_type'] != 'portchannel':
         return None, None, None
@@ -1037,17 +1051,25 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
             duthost.shell(f"cp -p /etc/sonic/config_db.json {LAG_CONFIG_DB_BACKUP}")
             backup_made = True
             # Stage from the running CONFIG_DB (as 'config save' does) in a private directory that
-            # is removed also when a step fails.
-            duthost.shell("d=$(mktemp -d) && trap 'rm -rf $d' EXIT && "
+            # is removed also when a step fails. The staged file gets the owner and mode of config_db.json
+            # before anything is written to it, then replaces it by a rename.
+            duthost.shell("d=$(mktemp -d) && trap 'rm -rf $d $s' EXIT && "
                           "sonic-cfggen -d --print-data > $d/running.json && "
-                          f"jq '{cmd_data}' $d/running.json > $d/staged.json && "
-                          "cp $d/staged.json /etc/sonic/config_db.json")
+                          f"s=$(mktemp {LAG_CONFIG_DB_STAGED}) && "
+                          "chown --reference=/etc/sonic/config_db.json $s && "
+                          "chmod --reference=/etc/sonic/config_db.json $s && "
+                          f"jq '{cmd_data}' $d/running.json > $s && "
+                          "mv $s /etc/sonic/config_db.json")
             running_changed = True
             config_reload(duthost, config_source='config_db', safe_reload=True,
                           check_intf_up_ports=True, wait_for_bgp=True,
                           ignore_loganalyzer=loganalyzer)
             # Only the reload needs the staged file: a later reload or boot gets the saved one.
             duthost.shell(f"mv {LAG_CONFIG_DB_BACKUP} /etc/sonic/config_db.json")
+            # The reload's BGP wait covers only the sessions that FRR lists when it starts, so wait for the
+            # PortChannel itself.
+            pytest_assert(wait_until(120, 5, 0, _lag_up_on_member, duthost, portChannel, selected_port),
+                          f"{portChannel} is not up on {selected_port} after the reload that isolates it")
             return vm_host, neigh_port_channel, min_links
 
         # Namespace-aware CLI option: '' on single-asic, '-n asicN' on multi-asic.
@@ -1086,9 +1108,9 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
                 logger.exception("Failed to remove %s", LAG_CONFIG_DB_BACKUP)
         if running_changed and saved_restored:
             try:
+                # No syslog ignore marks: placing one waits for syslog, which may be what failed.
                 config_reload(duthost, config_source='config_db', safe_reload=True,
-                              check_intf_up_ports=True, wait_for_bgp=True,
-                              ignore_loganalyzer=loganalyzer)
+                              check_intf_up_ports=True, wait_for_bgp=True)
             except BaseException:
                 logger.exception("Failed to reload the original DUT configuration")
         raise
