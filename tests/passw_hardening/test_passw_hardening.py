@@ -24,6 +24,8 @@ AGE_DICT = {'MAX_DAYS': {'REGEX_DAYS': 'grep \'^PASS_MAX_DAYS[ \\t]*\'', 'DAYS':
             }
 
 SUCCESS_CODE = 0
+# Highest expiration (in days) that the PASSW_HARDENING policy accepts (sonic-passwh.yang)
+PASSW_EXPIRATION_MAX = 365
 
 
 def config_user_and_passw(duthost, username, password):
@@ -89,20 +91,44 @@ def get_passw_expire_time_existing_user(duthost, normal_account):
 
 def check_expiration_value(duthost, expiration_value):
     """
-    Determine whether last password change date will be expired compared
-    to expiration value to be set
+    Determine whether the password of the account that logged in to the DUT will be expired compared
+    to the expiration value to be set, and raise the value so that it is not. Skip the test when no
+    expiration that the policy accepts can keep that password from expiring.
     Args:
         duthost: duthost object
         expiration_value: expiration value to be checked
     Return:
         expiration: Expiration value to be set
     """
-    msg = "Expiration diff is {}; Expected expiration to set {}; expiration used {}"
-    last_passw_change = duthost.shell('chage -l `echo "$USER"` | head -1')['stdout']
-    date = ' '.join(last_passw_change.split()[-3:])
+    msg = "Password of {} was last changed {} days ago; Expected expiration to set {}; expiration used {}"
+    # The policy ages the normal accounts, such as the one that logged in, but not root. The commands run
+    # through sudo (Ansible become), where $USER is root and $SUDO_USER is the account that logged in.
+    chage_cmd = duthost.shell('account="${SUDO_USER:-$USER}"; echo "$account"; chage -l "$account"',
+                              module_ignore_errors=True)
+    account = chage_cmd['stdout_lines'][0]
+    if account == 'root':
+        # a login as root (without sudo): the policy never ages root, so it cannot expire this login
+        logging.info("Logged in as root; expiration used {}".format(expiration_value))
+        return str(expiration_value)
+    if chage_cmd['rc'] != 0:
+        # no local account (a remote AAA login, for example): the policy ages only local accounts
+        pytest_assert('does not exist' in chage_cmd['stderr'],
+                      "Fail: cannot read the password aging of {}: {}".format(account, chage_cmd['stderr']))
+        logging.info("{} has no local account; expiration used {}".format(account, expiration_value))
+        return str(expiration_value)
+    date = chage_cmd['stdout_lines'][1].split(':', 1)[1].strip()
+    if date == 'never':
+        # no last password change: PAM does not age the password
+        logging.info("Password of {} was never changed; expiration used {}".format(account, expiration_value))
+        return str(expiration_value)
     exp_diff = datetime.datetime.today() - datetime.datetime.strptime(date, "%b %d, %Y")
-    expiration = exp_diff.days + 2 if exp_diff.days > expiration_value else expiration_value
-    logging.info(msg.format(exp_diff.days, expiration_value, expiration))
+    # keep that password at least 2 days from expiring while the test runs
+    expiration = max(expiration_value, exp_diff.days + 2)
+    if expiration > PASSW_EXPIRATION_MAX:
+        pytest.skip("The password of {} was last changed {} days ago: an expiration of at most {} days (the "
+                    "policy's maximum) cannot keep it 2 days from expiring while the test runs"
+                    .format(account, exp_diff.days, PASSW_EXPIRATION_MAX))
+    logging.info(msg.format(account, exp_diff.days, expiration_value, expiration))
     return str(expiration)
 
 
@@ -211,11 +237,13 @@ def test_passw_hardening_en_dis_policies(duthosts, enum_rand_one_per_hwsku_hostn
         Test passw 'enabled/disable' by disabled and enable the passw and creating users between with strong/weak passw
     """
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    # hostcfgd applies the stored expiration as soon as the policy is enabled, so store a safe one from the start
+    expiration = check_expiration_value(duthost, 100)
 
     # PW hardening disabled
 
     # create user with weak passw when passw policies are disable.
-    passw_hardening_ob_pre = passw_hardening_utils.PasswHardening(state='disabled')
+    passw_hardening_ob_pre = passw_hardening_utils.PasswHardening(state='disabled', expiration=expiration)
 
     # config one policy, check show CLI, test policy configured in switch
     passw_hardening_utils.config_and_review_policies(duthost, passw_hardening_ob_pre,
@@ -229,7 +257,7 @@ def test_passw_hardening_en_dis_policies(duthosts, enum_rand_one_per_hwsku_hostn
                   .format(passw_hardening_utils.USERNAME_SIMPLE_0, simple_passw_digits))
 
     # PW hardening enabled
-    passw_hardening_ob = passw_hardening_utils.PasswHardening(state='enabled')
+    passw_hardening_ob = passw_hardening_utils.PasswHardening(state='enabled', expiration=expiration)
 
     # config one policy, check show CLI, test policy configured in switch
     passw_hardening_utils.config_and_review_policies(duthost, passw_hardening_ob,
@@ -251,7 +279,7 @@ def test_passw_hardening_en_dis_policies(duthosts, enum_rand_one_per_hwsku_hostn
                   .format(passw_hardening_utils.USERNAME_STRONG, strong_passw))
 
     # PW hardening disabled
-    passw_hardening_dis_ob = passw_hardening_utils.PasswHardening(state='disabled')
+    passw_hardening_dis_ob = passw_hardening_utils.PasswHardening(state='disabled', expiration=expiration)
     passw_hardening_utils.config_and_review_policies(duthost, passw_hardening_dis_ob,
                                                      passw_hardening_utils.PAM_PASSWORD_CONF_DEFAULT_EXPECTED)
 
