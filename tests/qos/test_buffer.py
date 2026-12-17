@@ -2,7 +2,6 @@ import logging
 import re
 import json
 import math
-import time
 from natsort import natsorted
 
 import pytest
@@ -3156,7 +3155,7 @@ def test_buffer_deployment(duthosts, rand_one_dut_hostname, conn_graph_facts, tb
                 logging.info(
                     "Running config qos reload #{} before re-checking service port state".format(reload_idx))
                 duthost.shell("config qos reload")
-                wait_buffer_pg_table_restored(duthost)
+                wait_buffer_pg_table_restored(duthost, configdb_ports)
                 assert_buffermgrd_and_syncd_alive(duthost)
                 dut_db_info.update_db_info()
                 verify_service_port_config_and_metadata(duthost, service_ports_platform)
@@ -3167,7 +3166,7 @@ def test_buffer_deployment(duthosts, rand_one_dut_hostname, conn_graph_facts, tb
                 port for port in service_ports_platform if duthost.is_interface_status_up(port)])[0]
             logging.info("Flapping service port {}".format(sp_to_flap))
             flap_service_port(duthost, sp_to_flap)
-            wait_buffer_pg_table_restored(duthost)
+            wait_buffer_pg_table_restored(duthost, configdb_ports)
             assert_buffermgrd_and_syncd_alive(duthost)
             dut_db_info.update_db_info()
             verify_service_port_config_and_metadata(duthost, service_ports_platform)
@@ -3396,8 +3395,12 @@ def test_service_port_invalid_buffer_config_rejected(duthosts, rand_one_dut_host
         duthost.shell(
             'sonic-db-cli CONFIG_DB hset "{}" profile_list "{}"'.format(
                 key, invalid_profile_list))
-        # Allow buffermgrd/syncd to process the CONFIG_DB update and emit the ERR
-        time.sleep(10)
+        # Wait until orchagent is marked unhealthy, i.e. the rejection path ran
+        pytest_assert(
+            wait_until(60, 2, 0, lambda: duthost.shell(
+                'sonic-db-cli STATE_DB hget "PROCESS_HEALTH|orchagent" unhealthy'
+            )['stdout'].strip() == "true"),
+            "orchagent was not marked unhealthy after invalid service port profile_list")
         check_log_analyzer(loganalyzer, marker)
     finally:
         duthost.shell(

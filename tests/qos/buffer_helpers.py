@@ -275,9 +275,12 @@ def verify_service_port_config_and_metadata(duthost, service_ports):
     return pg_profile, ingress_profile
 
 
-def wait_buffer_pg_table_restored(duthost, timeout=120, interval=10):
+def wait_buffer_pg_table_restored(duthost, ports, timeout=120, interval=10):
+    """Wait until every port in `ports` has BUFFER_PG_TABLE entries back in APPL_DB."""
     def _restored():
-        return bool(duthost.shell('sonic-db-cli APPL_DB keys "BUFFER_PG_TABLE:*"')['stdout'].strip())
+        keys = duthost.shell('sonic-db-cli APPL_DB keys "BUFFER_PG_TABLE:*"')['stdout']
+        return all('BUFFER_PG_TABLE:{}:'.format(port) in keys for port in ports)
+
     pytest_assert(
         wait_until(timeout, interval, 0, _restored),
         "BUFFER_PG_TABLE not restored within {}s".format(timeout))
