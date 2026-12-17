@@ -999,6 +999,12 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
     if portChannel is None:
         return None, None, None
 
+    # A backup left by an earlier run may be the only copy of the original config_db.json, and the saved file
+    # may then be the staged one, which the teardown of any path reloads: stop before anything is changed.
+    pytest_assert(not duthost.stat(path=LAG_CONFIG_DB_BACKUP)['stat']['exists'],
+                  f"{LAG_CONFIG_DB_BACKUP} is left from an earlier run and may be the only copy of the "
+                  "original config_db.json: restore or remove it before running this test again")
+
     vm_neighbors = dst_mgfacts['minigraph_neighbors']
     peer_device = vm_neighbors[portChannelMembers[0]]['name']
     peer_port = vm_neighbors[portChannelMembers[0]]['port']
@@ -1044,9 +1050,6 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
                 if port == selected_port:
                     continue
                 cmd_data += f' | .PORT["{port}"].admin_status = "down"'
-            pytest_assert(not duthost.stat(path=LAG_CONFIG_DB_BACKUP)['stat']['exists'],
-                          f"{LAG_CONFIG_DB_BACKUP} is left from an earlier run and may be the only copy of the "
-                          "original config_db.json: restore or remove it before running this test again")
             backup_started = True
             duthost.shell(f"cp -p /etc/sonic/config_db.json {LAG_CONFIG_DB_BACKUP}")
             backup_made = True
