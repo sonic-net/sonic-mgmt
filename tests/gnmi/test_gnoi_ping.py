@@ -75,7 +75,8 @@ def test_gnoi_ping_unreachable(duthosts, rand_one_dut_hostname, gnmi_tls):  # no
     # Without a route, ping fails at once with "Network is unreachable" and
     # prints no summary, so use an address the DUT routes in the default VRF.
     routed = [
-        address for address in UNREACHABLE
+        address
+        for address in UNREACHABLE
         if duthost.shell(f"ip route get {address}", module_ignore_errors=True)["rc"] == 0
     ]
     pytest_require(routed, f"The DUT has no route to {' or '.join(UNREACHABLE)} in the default VRF")
