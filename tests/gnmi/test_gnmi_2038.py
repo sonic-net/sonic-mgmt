@@ -31,8 +31,7 @@ CLIENT_CERT_DAYS = 4800
 
 
 def test_gnmi_capabilities_2038(
-    duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost, ptfhost, gnmi_tls
-):  # noqa: F811
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost, ptfhost):  # noqa: F811
     """
     Verify certificate after 2038 year problem
     """
