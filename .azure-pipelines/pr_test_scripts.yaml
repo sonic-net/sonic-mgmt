@@ -692,6 +692,7 @@ t1-lag-vpp:
   - dns/static_dns/test_static_dns.py
   - dns/test_dns_resolv_conf.py
   - drop_packets/test_configurable_drop_counter_monitor.py
+  - drop_packets/test_configurable_drop_counters.py
   - drop_packets/test_drop_counters.py
   # ecmp: only test_ecmp_balance.py can run on sonic-vpp today. The others are
   # listed so they are reported as expected skips instead of silently not running:
