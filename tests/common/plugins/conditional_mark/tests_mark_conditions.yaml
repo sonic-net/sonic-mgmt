@@ -5654,9 +5654,9 @@ span:
 
 span/test_erspan_sampling_truncation.py:
   skip:
-    reason: "ERSPAN sampling/truncation tests are supported on Mellanox SPC5 t0/t1 and VPP t0-vpp/t1-lag-vpp."
+    reason: "ERSPAN sampling/truncation tests are supported on Mellanox SPC5 t0/t1 and on VPP."
     conditions:
-      - "not ((asic_gen == 'spc5' and topo_type in ['t0', 't1']) or (asic_type == 'vpp' and topo_name in ['t0-vpp', 't1-lag-vpp']))"
+      - "not ((asic_gen == 'spc5' and topo_type in ['t0', 't1']) or asic_type == 'vpp')"
 
 span/test_port_mirroring.py:
   xfail:
