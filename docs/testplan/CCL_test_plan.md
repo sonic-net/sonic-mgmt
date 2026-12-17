@@ -10,7 +10,7 @@ This test plan validates Collective Communication Library (CCL) performance on d
 |---|---|
 | Transport | RoCEv2 |
 | IB MTU | 4096 B |
-| RDMA Message Size | 128 MB, 256 MB, 512 MB, 1024 MB |
+| RDMA Message Size | 128 MB, 512 MB, 1024 MB |
 | QPs per rank pair | 1, 4, 8 |
 | Congestion control (CC) mode | **PFC** and **PFC + DCQCN** (both tested; see Congestion Control Modes) |
 | DSCP – data traffic | 3 (lossless queue 3) |
@@ -104,23 +104,23 @@ Test Case 8 (Topology B) iterates all 18 combinations below, in each of the 2 CC
 
 | ID | Message Size | LB Mode | QPs per rank pair |
 |---|---|---|---|
-| P01 | 128 KB | ECMP (5-tuple hash) | 1 |
-| P02 | 1 MB | ECMP (5-tuple hash) | 1 |
+| P01 | 128 MB | ECMP (5-tuple hash) | 1 |
+| P02 | 512 MB | ECMP (5-tuple hash) | 1 |
 | P03 | 1024 MB | ECMP (5-tuple hash) | 1 |
-| P04 | 128 KB | ECMP (5-tuple hash) | 4 |
-| P05 | 1 MB | ECMP (5-tuple hash) | 4 |
+| P04 | 128 MB | ECMP (5-tuple hash) | 4 |
+| P05 | 512 MB | ECMP (5-tuple hash) | 4 |
 | P06 | 1024 MB | ECMP (5-tuple hash) | 4 |
-| P07 | 128 KB | ECMP (5-tuple hash) | 8 |
-| P08 | 1 MB | ECMP (5-tuple hash) | 8 |
+| P07 | 128 MB | ECMP (5-tuple hash) | 8 |
+| P08 | 512 MB | ECMP (5-tuple hash) | 8 |
 | P09 | 1024 MB | ECMP (5-tuple hash) | 8 |
-| P10 | 128 KB | Packet Spray | 1 |
-| P11 | 1 MB | Packet Spray | 1 |
+| P10 | 128 MB | Packet Spray | 1 |
+| P11 | 512 MB | Packet Spray | 1 |
 | P12 | 1024 MB | Packet Spray | 1 |
-| P13 | 128 KB | Packet Spray | 4 |
-| P14 | 1 MB | Packet Spray | 4 |
+| P13 | 128 MB | Packet Spray | 4 |
+| P14 | 512 MB | Packet Spray | 4 |
 | P15 | 1024 MB | Packet Spray | 4 |
-| P16 | 128 KB | Packet Spray | 8 |
-| P17 | 1 MB | Packet Spray | 8 |
+| P16 | 128 MB | Packet Spray | 8 |
+| P17 | 512 MB | Packet Spray | 8 |
 | P18 | 1024 MB | Packet Spray | 8 |
 
 ---
@@ -191,7 +191,7 @@ Test Case 8 (Topology B) iterates all 18 combinations below, in each of the 2 CC
    - PFC count, ECN-CE count, and CNP count should be zero (no incast congestion expected; ECN-CE and CNP counts are N/A in PFC mode).
 2. Bus Bandwidth = Algorithm Bandwidth × `2(n−1)/n` (n = 8 → factor = 1.75) recorded per combination.
 3. **Algorithm comparison (vs. Test Case 1):**
-   - For small message sizes (128 KB), HDA should achieve lower JCT than Ring due to fewer synchronization steps (6 rounds vs. 14 steps).
+   - For small message sizes (128 MB), HDA should achieve lower JCT than Ring due to fewer synchronization steps (6 rounds vs. 14 steps).
    - For large message sizes (1024 MB), Ring and HDA converge to similar Bus Bandwidth (pipeline dominates).
 
 
