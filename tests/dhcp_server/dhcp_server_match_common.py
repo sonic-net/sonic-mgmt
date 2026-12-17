@@ -40,6 +40,7 @@ REPLY_TIMEOUT = 6
 NO_REPLY_TIMEOUT = 4
 STRAY_REPLY_TIMEOUT = 0.1
 KEA_CONVERGE_TIMEOUT = 60
+DHCRELAY_SETTLE_SECONDS = 3
 KEA_CTRL_SOCKET = "/run/kea/kea4-ctrl-socket"
 DHCP_SERVER_CONTAINER = "dhcp_server"
 DHCP_RELAY_CONTAINER = "dhcp_relay"
@@ -362,6 +363,7 @@ class MatchConfig(object):
         return tables_gcu_patch(self.config_db_tables(reverse))
 
     def apply(self, duthost, config_tool=DHCP_SERVER_CONFIG_TOOL_CLI, reverse=False, wait=True):
+        started = time.time()
         clean_match_server_config(duthost)
         if config_tool == DHCP_SERVER_CONFIG_TOOL_GCU:
             apply_dhcp_server_config_gcu(duthost, self.gcu_patch(reverse))
@@ -369,6 +371,8 @@ class MatchConfig(object):
             apply_dhcp_server_config_cli(duthost, self.cli_commands(reverse))
         if wait:
             wait_for_kea_pools(duthost, self.env, self.expected_pools())
+            if self.state == "enabled":
+                wait_for_dhcrelay_settled(duthost, started)
 
     def expected_pools(self):
         """Kea pools that this configuration should produce on the VLAN subnet."""
@@ -414,11 +418,14 @@ def apply_match_configs(duthost, cfgs, wait=True):
                 pytest_assert(merged[table].get(key, value) == value,
                               "Conflicting {} entry {} across configurations".format(table, key))
                 merged[table][key] = value
+    started = time.time()
     clean_match_server_config(duthost)
     apply_dhcp_server_config_gcu(duthost, tables_gcu_patch(merged))
     if wait:
         for cfg in cfgs:
             wait_for_kea_pools(duthost, cfg.env, cfg.expected_pools())
+        if any(cfg.state == "enabled" for cfg in cfgs):
+            wait_for_dhcrelay_settled(duthost, started)
 
 
 def _vlan_gcu_patch(vlan, vlan_id, interface, members, from_vlan, adding):
@@ -575,6 +582,26 @@ def get_kea_pools(duthost, env):
     if by_subnet is None:
         return None
     return by_subnet.get(str(env.network), {})
+
+
+def wait_for_dhcrelay_settled(duthost, since, timeout=60):
+    """Wait until the dhcrelay worker started after ``since`` has run for DHCRELAY_SETTLE_SECONDS.
+
+    On a DHCP_SERVER_IPV4 change dhcprelayd kills and restarts the ISC dhcrelay worker, sometimes twice within
+    about a second, and packets arriving during a restart are lost. The SONiC relay agent is not restarted this way.
+    """
+    if duthost.shell("sonic-db-cli CONFIG_DB HGET 'DEVICE_METADATA|localhost' has_sonic_dhcpv4_relay",
+                     module_ignore_errors=True)["stdout"].strip() == "True":
+        return
+
+    def _settled():
+        lines = duthost.shell("docker exec {} ps -C dhcrelay -o etimes=,args=".format(DHCP_RELAY_CONTAINER),
+                              module_ignore_errors=True)["stdout_lines"]
+        # dhcrelay forks short-lived children for circuit-ID lookups, so the oldest process is the worker.
+        ages = [int(line.split()[0]) for line in lines if "-iu docker0" in line]
+        return bool(ages) and DHCRELAY_SETTLE_SECONDS <= max(ages) <= time.time() - since + 1
+    pytest_assert(wait_until(timeout, 1, 0, _settled),
+                  "dhcrelay did not settle after the DHCP server configuration change")
 
 
 def wait_for_kea_pools(duthost, env, expected, timeout=KEA_CONVERGE_TIMEOUT):

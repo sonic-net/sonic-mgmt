@@ -418,6 +418,13 @@ def test_match_persistence(duthost, localhost, ptfadapter, match_env, action, re
     if action == "config_reload":
         # config reload restarts chrony and monit can report it in the gap, as in tests/bgp/test_bgp_suppress_fib.py.
         ignore_expected_errors(r".* ERR monit.*'chrony' process is not running.*")
+        # config reload restarts the host rsyslogd, which breaks the containers' RELP forwarding sessions, as in
+        # tests/syslog/test_syslog.py. The common ignore list does not cover these messages.
+        ignore_expected_errors(
+            r".* ERR .*#rsyslogd: omrelp\[127\.0\.0\.1:2514\]: error 'server closed relp session, session broken'.*",
+            r".* ERR .*#rsyslogd: omrelp\[127\.0\.0\.1:2514\]: error 'error waiting on required session state, "
+            r"session broken'.*",
+            r".* ERR .*#rsyslogd: omrelp: could not connect to remote server, librelp error 10007 .*")
     budget = PERSISTENCE_BUDGET[action] + LEASE_MARGIN
     pytest_assert(PERSISTENCE_LEASE_TIME > budget, "Lease time does not cover the {} budget".format(action))
     cfg = baseline_config(env, lease_time=PERSISTENCE_LEASE_TIME)
@@ -494,6 +501,9 @@ def test_match_critical_process(duthost, ptfadapter, match_env, program, ignore_
     pid = duthost.shell("docker exec {} supervisorctl pid dhcp-server-ipv4:{}".format(
         DHCP_SERVER_CONTAINER, program))["stdout"].strip()
     pytest_assert(pid.isdigit() and int(pid) > 0, "Cannot find the PID of {}: {}".format(program, pid))
+    # dhcp_server.service allows only StartLimitBurst=3 starts per 20 minutes, and earlier restarts, reloads and
+    # reboots count against it. Reset the counter so systemd restarts the service after this kill.
+    duthost.shell("sudo systemctl reset-failed dhcp_server")
     try:
         duthost.shell("docker exec {} kill -9 {}".format(DHCP_SERVER_CONTAINER, pid))
         _wait_container_restarted(duthost, started_at)
