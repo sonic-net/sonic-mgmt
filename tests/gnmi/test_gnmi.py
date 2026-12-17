@@ -176,8 +176,9 @@ def test_gnmi_subscribe_sample(duthosts, enum_rand_one_per_hwsku_frontend_hostna
         validates_subscribe_sample("sonic-db:COUNTERS_DB/localhost/COUNTERS")
 
 
-def test_gnmi_authorize_failed_with_revoked_cert(duthosts, enum_rand_one_per_hwsku_frontend_hostname,
-                                                 pygnmi_client: PygnmiClient, setup_crl_server_on_ptf):
+def test_gnmi_authorize_failed_with_revoked_cert(
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, pygnmi_client: PygnmiClient, setup_crl_server_on_ptf
+):
     """
     Verify the gNMI server rejects a Set from a client whose cert is revoked by the CRL
     """

@@ -53,9 +53,7 @@ def test_file_transfer_to_remote(gnmi_tls, ptfhost, duthosts, rand_one_dut_hostn
             "socketserver.TCPServer(('', {port}), functools.partial("
             "http.server.SimpleHTTPRequestHandler, directory='/tmp')).serve_forever()"
         ).format(port=http_port)
-        ptfhost.shell(
-            f'nohup /root/env-python3/bin/python -c "{server_cmd}" </dev/null >/tmp/http_server.log 2>&1 &'
-        )
+        ptfhost.shell(f'nohup /root/env-python3/bin/python -c "{server_cmd}" </dev/null >/tmp/http_server.log 2>&1 &')
         # 3. Wait for HTTP server to start
         ptf_ip = ptfhost.mgmt_ip
         logger.info("Waiting for HTTP server to start at {}:{}".format(ptf_ip, http_port))

@@ -52,7 +52,7 @@ def test_events(
     gnxi_path,
     test_eventd_healthy,
     toggle_all_simulator_ports_to_enum_rand_one_per_hwsku_frontend_host_m,  # noqa: F811
-    setup_standby_ports_on_non_enum_rand_one_per_hwsku_frontend_host_m
+    setup_standby_ports_on_non_enum_rand_one_per_hwsku_frontend_host_m,
 ):  # noqa: F811
     """Run series of events inside duthost and validate that output is correct
     and conforms to YANG schema"""

@@ -80,11 +80,12 @@ def setup_gnmi_ntp_client_server(duthosts, enum_rand_one_per_hwsku_frontend_host
 
 
 @pytest.fixture(scope="module")
-def setup_gnmi_server(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost, ptfhost,
-                      vrf_config, setup_vrf_configuration):
-    '''
+def setup_gnmi_server(
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost, ptfhost, vrf_config, setup_vrf_configuration
+):
+    """
     Setup GNMI server with client certificates
-    '''
+    """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     # Check if GNMI is enabled on the device
@@ -125,9 +126,9 @@ def rotate_gnmi_certs(duthost, localhost, ptfhost):
 
 @pytest.fixture(scope="module")
 def setup_gnmi_rotated_server(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost, ptfhost):
-    '''
+    """
     Create GNMI client certificates
-    '''
+    """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     # Check if GNMI is enabled on the device
@@ -157,9 +158,9 @@ def pygnmi_client(
 
 @pytest.fixture(scope="module")
 def check_dut_timestamp(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost):
-    '''
+    """
     Check DUT time to detect NTP issue
-    '''
+    """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     # Seconds since 1970-01-01 00:00:00 UTC
     time_cmd = "date +%s"

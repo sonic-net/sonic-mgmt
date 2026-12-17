@@ -46,8 +46,10 @@ def test_gnmi_latency_01(duthosts, enum_rand_one_per_hwsku_frontend_hostname, pt
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     if duthost.is_supervisor_node():
-        pytest.skip("gnmi test relies on port data not present on supervisor card"
-                    " '%s'" % enum_rand_one_per_hwsku_frontend_hostname)
+        pytest.skip(
+            "gnmi test relies on port data not present on supervisor card"
+            " '%s'" % enum_rand_one_per_hwsku_frontend_hostname
+        )
     interface = get_first_interface(duthost)
     if interface is None:
         pytest.skip("No valid interface found on DUT '%s'" % enum_rand_one_per_hwsku_frontend_hostname)

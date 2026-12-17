@@ -5,10 +5,19 @@ import threading
 
 import pytest
 
-from tests.common.helpers.gnmi_utils import GNMIEnvironment, prepare_server_cert, copy_certificate_to_dut
+from tests.common.helpers.gnmi_utils import (
+    GNMIEnvironment,
+    copy_certificate_to_dut,
+    prepare_server_cert,
+)
 from tests.common.utilities import is_ipv6_only_topology, wait_until
 
-from .helper import gnmi_subscribe_polling_py, apply_cert_config, recover_cert_config, wait_for_gnmi_server
+from .helper import (
+    apply_cert_config,
+    gnmi_subscribe_polling_py,
+    recover_cert_config,
+    wait_for_gnmi_server,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +42,7 @@ def _verify_route_table_status(duthost, namespace, expected_status, is_ipv6_only
 
 
 def _gnmi_client_connected(ptfhost, gnmi_port):
-    res = ptfhost.shell('netstat -tn | grep ":{} .*ESTABLISHED"'.format(gnmi_port),
-                        module_ignore_errors=True)
+    res = ptfhost.shell('netstat -tn | grep ":{} .*ESTABLISHED"'.format(gnmi_port), module_ignore_errors=True)
     return res["rc"] == 0
 
 
@@ -50,8 +58,9 @@ def _modify_fake_appdb_table(duthost, namespace, add=True, entries=1):
         assert duthost.shell(cmd)["rc"] == 0, "Unable to modify FAKE_APPL_DB_TABLE_{}".format(entry)
 
 
-def test_poll_mode_no_table_or_key(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost,
-                                   enum_rand_one_asic_index):
+def test_poll_mode_no_table_or_key(
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, enum_rand_one_asic_index
+):
     """
     POLL mode from APPL_DB querying a non-existent table and key returns sync
     responses and no error.
@@ -76,8 +85,9 @@ def test_poll_mode_no_table_or_key(duthosts, enum_rand_one_per_hwsku_frontend_ho
     assert len(sync_responses) == 5, "Expected 5 sync responses, got {}: {}".format(len(sync_responses), out)
 
 
-def test_poll_mode_present_table_delayed_key(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost,
-                                             enum_rand_one_asic_index):
+def test_poll_mode_present_table_delayed_key(
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, enum_rand_one_asic_index
+):
     """
     POLL an existing APPL_DB table returns data with no error; then re-poll while
     inserting a key mid-stream and confirm the new data appears.
@@ -132,10 +142,10 @@ def test_poll_mode_present_table_delayed_key(duthosts, enum_rand_one_per_hwsku_f
 
 
 def test_poll_mode_delete(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, enum_rand_one_asic_index):
-    '''
+    """
     POLL existing APPL_DB tables returns data with no error; then delete both
     mid-stream and confirm delete notifications.
-    '''
+    """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
     namespace = duthost.get_namespace_from_asic_id(enum_rand_one_asic_index)
@@ -221,13 +231,19 @@ def test_poll_mode_default_route_supervisor(duthosts, localhost, ptfhost, vrf_co
         recover_cert_config(duthost, stopped_programs)
 
 
-def test_poll_mode_default_route(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost,
-                                 enum_upstream_dut_hostname, tbinfo, enum_rand_one_asic_index):
-    '''
+def test_poll_mode_default_route(
+    duthosts,
+    enum_rand_one_per_hwsku_frontend_hostname,
+    ptfhost,
+    enum_upstream_dut_hostname,
+    tbinfo,
+    enum_rand_one_asic_index,
+):
+    """
     POLL an APPL_DB table plus the default route: with the default route removed
     (bgp shutdown) data still returns, and after adding it back (bgp startup) the
     route data appears mid-stream.
-    '''
+    """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     if duthost.is_supervisor_node():
         pytest.skip("Skipping for supervisor node since there is no default route")

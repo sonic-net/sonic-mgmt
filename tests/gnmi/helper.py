@@ -201,7 +201,6 @@ def wait_for_gnmi_server(duthost) -> None:
             client.capabilities()
         return True
 
-
     pytest_assert(
         wait_until(GNMI_SERVER_START_WAIT_TIME * 2, 3, 0, server_accepts_certs),
         "gNMI server did not accept the client certs",
