@@ -91,6 +91,8 @@ Any SONiC BMC testbed with:
 - A vendor hook to set console on BMC or CPU, and to observe which side is selected
 - Optional: PDU control for board power cycle tests
 
+SWITCH-HOST must be powered on and reachable over SSH before module setup. Constructing its host object reads configuration over SSH before the per-test power checks run. Recovering an initially powered-off host is outside this module's setup scope; automatic recovery here could hide a previous test's cleanup failure.
+
 ---
 
 ## Test Architecture
@@ -133,6 +135,13 @@ Cases **set** or **observe** console on BMC or CPU through a vendor-overridable 
 ### 4. Feature gate
 
 Skip (or fail clearly) if conn-graph has no console link for the BMC DUT. Do not fall back to c0 console-switch fixtures.
+
+The module-scoped `console_switch_disabled` fixture releases the shared UART from console-monitor control before tests drive the mux directly:
+
+- If the console-switch feature was enabled, disable it, save configuration so it remains disabled across BMC reboots, and wait for the proxy to stop.
+- If it was already disabled, do not disable or save configuration.
+- On teardown, restore the original enabled state and require proxy recovery only if the proxy was initially active.
+- Reuse the saved-config backup/restore fixture to restore the original `/etc/sonic/config_db.json` after console teardown, preserving unrelated differences between running and saved configuration.
 
 ### 5. Host-restart selection
 
