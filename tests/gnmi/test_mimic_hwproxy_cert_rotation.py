@@ -43,7 +43,7 @@ def check_gnmi_status(duthost):
 
 
 def test_mimic_hwproxy_cert_rotation(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost,
-                                     gnmi_tls, ptfhost, loganalyzer):
+                                     ptfhost, loganalyzer):
     """Verify gnmi cert rotation across a feature restart: disable the gnmi feature,
     rotate the server cert and rewrite the GNMI cert config, re-enable the feature,
     and confirm the server comes back and serves (gnmi capabilities succeed).

@@ -150,11 +150,11 @@ def wait_bgp_neighbor(duthost):
     bgp_neighbors = config_facts.get("BGP_NEIGHBOR", {})
     pytest_assert(
         wait_until(BGP_RECOVERY_TIMEOUT, 10, 0, duthost.check_bgp_session_state,
-                   list(bgp_neighbors.keys())),"Not all BGP sessions are established on DUT",
+                   list(bgp_neighbors.keys())), "Not all BGP sessions are established on DUT",
     )
 
 
-def test_gnmi_configdb_incremental_01(duthosts, gnmi_tls, enum_rand_one_per_hwsku_frontend_hostname,
+def test_gnmi_configdb_incremental_01(duthosts, enum_rand_one_per_hwsku_frontend_hostname,
                                       vrf_config):  # noqa: F811
     """
     Verify GNMI native write, incremental config for configDB
@@ -377,7 +377,7 @@ def test_gnmi_configdb_streaming_onchange_02(gnmi_tls, vrf_config):  # noqa: F81
         assert "bgp_asn" in result["localhost"], "Invalid result: " + match
 
 
-def test_gnmi_configdb_full_replace_01(duthosts, gnmi_tls, enum_rand_one_per_hwsku_frontend_hostname,
+def test_gnmi_configdb_full_replace_01(duthosts, enum_rand_one_per_hwsku_frontend_hostname,
                                        vrf_config):  # noqa: F811
     """
     Verify GNMI native write, full config replace for configDB
