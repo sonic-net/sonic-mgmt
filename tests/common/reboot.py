@@ -444,7 +444,8 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
         kwds={"cancel_event": reboot_started_event})
 
     # Block and wait for console to be ready before starting reboot
-    console_wait_max_seconds = 10
+    console_wait_max_seconds = 20
+    console_worker_grace_seconds = 3
     logger.info(f"Waiting up to {console_wait_max_seconds}s for console connection before reboot...")
     try:
         console_obj = console_thread_res.get(timeout=console_wait_max_seconds)
@@ -457,6 +458,13 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
     # writing to the DUT: a late login/wake-up CR must not land in the bootloader
     # autoboot window and trap the DUT -- the exact race this fix guards against.
     reboot_started_event.set()
+
+    # The worker and main share localhost. If the worker started a localhost call
+    # just before the event was set, it could overwrite the module name used by
+    # localhost.wait_for in wait_for_shutdown. That window is tiny; waiting briefly
+    # here (or until the worker finishes) closes it further.
+    if not console_thread_res.ready():
+        console_thread_res.wait(timeout=console_worker_grace_seconds)
 
     # Capture a monotonic timestamp on the test host right before issuing the reboot.
     reboot_start_time = time.monotonic()
@@ -844,12 +852,20 @@ def collect_console_log(duthost, localhost, cancel_event=None):
         localhost: localhost object
         cancel_event: optional threading.Event the caller sets right before it
             reboots the DUT. Once set, the console connection stops writing to the
-            DUT serial line so a late CR cannot interrupt bootloader autoboot.
+            DUT serial line so a late CR cannot interrupt bootloader autoboot, and
+            no new localhost Ansible call is started (see below).
 
     Returns:
         ConsoleHost object if successful, None otherwise
     """
     creds = creds_on_dut(duthost)
+
+    # creds_on_dut can take a while, so the caller may have started the reboot by now.
+    # Don't start a localhost call that could race with the caller's use of localhost.
+    if cancel_event is not None and cancel_event.is_set():
+        logger.warning("Reboot already started, skipping console log collection")
+        return None
+
     conn_graph_facts = get_graph_facts(duthost, localhost, [duthost.hostname])
     dut_console = try_create_dut_console(duthost, localhost, conn_graph_facts, creds,
                                          cancel_event=cancel_event)
