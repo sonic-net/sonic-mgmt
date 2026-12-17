@@ -1,16 +1,12 @@
 import pytest
 import random
+import re
 import tests.common.helpers.voq_lag as voq_lag
 from tests.common.devices.eos import EosHost
 from tests.common.helpers.voq_helpers import verify_no_routes_from_nexthop
 from tests.common.platform.device_utils import fanout_switch_port_lookup
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
-from tests.generic_config_updater.add_cluster.portchannel_helpers import (
-    get_peer_portchannel_min_links,
-    restore_peer_portchannel_min_links,
-    set_peer_portchannel_min_links,
-)
 import logging
 logger = logging.getLogger(__name__)
 
@@ -121,6 +117,45 @@ def setup_teardown(request, duthosts, enum_rand_one_per_hwsku_frontend_hostname)
     asic.config_ip_intf(portchannel, portchannel_ip, "add")
     for portchannel_member in portchannel_members:
         asic.config_portchannel_member(portchannel, portchannel_member, "add")
+
+
+# Keep peer-policy helpers local because cross-feature imports from GCU are forbidden.
+def get_peer_portchannel_min_links(peer, portchannel):
+    """Read the explicit EOS LAG threshold; None preserves an unset default."""
+    result = peer.eos_command(commands=["show running-config interfaces {}".format(portchannel)])
+    pytest_assert(not result.get("failed", False), "Cannot read peer LAG {}".format(portchannel))
+    output = result.get("stdout", [])
+    pytest_assert(output and isinstance(output[0], str), "Missing peer LAG config for {}".format(portchannel))
+    pytest_assert(
+        any(line.strip().lower() == "interface {}".format(portchannel).lower() for line in output[0].splitlines()),
+        "Missing interface stanza in peer LAG config for {}".format(portchannel),
+    )
+    for line in output[0].splitlines():
+        line = line.strip()
+        if line.startswith("port-channel min-links"):
+            match = re.fullmatch(r"port-channel min-links ([1-9][0-9]*)", line)
+            pytest_assert(match is not None, "Unrecognized peer threshold: {}".format(line))
+            return int(match.group(1))
+    return None
+
+
+def set_peer_portchannel_min_links(context, min_links):
+    """Update only the selected peer LAG and verify its running configuration."""
+    command = "no port-channel min-links" if min_links is None else "port-channel min-links {}".format(min_links)
+    result = context["host"].eos_config(lines=[command], parents=["interface {}".format(context["portchannel"])])
+    pytest_assert(not result.get("failed", False), "Cannot configure peer LAG {}".format(context["portchannel"]))
+    pytest_assert(
+        get_peer_portchannel_min_links(context["host"], context["portchannel"]) == min_links,
+        "Peer {} {} min_links read-back does not match {}".format(context["name"], context["portchannel"], min_links),
+    )
+    logger.info("Peer %s %s min_links=%s", context["name"], context["portchannel"], min_links)
+
+
+def restore_peer_portchannel_min_links(context):
+    """Restore the exact original peer setting, including an unset threshold."""
+    if context["changed"]:
+        set_peer_portchannel_min_links(context, context["original_min_links"])
+        context["changed"] = False
 
 
 @pytest.fixture(scope="module")
@@ -255,6 +290,33 @@ def _lag_members_fully_reenabled(duthost, duthosts, remote_duthosts, asic, tmp_l
     return True
 
 
+def _wait_for_initial_lag_ready(duthost, duthosts, remote_duthosts, asic, pc_members):
+    """Wait for the recreated LAG's ID and members before starting a flap."""
+    tmp_lag_id = None
+
+    def _ready():
+        nonlocal tmp_lag_id
+        try:
+            lag_id = voq_lag.get_lag_id_from_chassis_db(duthosts)
+            if not lag_id:
+                return False
+            for host in [duthost] + remote_duthosts:
+                voq_lag.verify_lag_member_in_asic_db(host.asics, lag_id, expected=len(pc_members))
+            if not _lag_members_fully_reenabled(
+                    duthost, duthosts, remote_duthosts, asic, lag_id, pc_members):
+                return False
+        except (AssertionError, pytest.fail.Exception) as error:
+            logger.info("Initial LAG state has not converged: %s", error)
+            return False
+        tmp_lag_id = lag_id
+        return True
+
+    pytest_assert(
+        wait_until(180, 20, 0, _ready),
+        "Initial LAG member state did not sync across all DBs")
+    return tmp_lag_id
+
+
 def _lag_member_down_state_synced(duthost, duthosts, remote_duthosts, asic, tmp_lag_id,
                                   up_pc_members, down_pc_member):
     """Non-raising check that a single LAG member's disabled state (and the other
@@ -346,17 +408,8 @@ def test_voq_po_member_down_update(duthosts, enum_rand_one_per_hwsku_frontend_ho
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     remote_duthosts = [dut_host for dut_host in duthosts.frontend_nodes if dut_host != duthost]
     asic, portchannel_ip, portchannel_members = setup_teardown
-    tmp_lag_id = voq_lag.get_lag_id_from_chassis_db(duthosts)
-
-    # Make sure LAG is up across all DBs (all PC members are up across all DBs)
-    for portchannel_member in portchannel_members:
-        voq_lag.verify_lag_member_status_in_app_db(asic, portchannel_member, enabled=True)
-        voq_lag.verify_lag_member_status_in_chassis_db(duthosts, portchannel_member, enabled=True)
-    # For checking LAG member status in ASIC_DB,
-    # we check how many members are disabled in a LAG since we can't identify individual members
-    voq_lag.verify_lag_member_status_in_asic_db(duthost.asics, tmp_lag_id, exp_disabled=0)
-    for remote_duthost in remote_duthosts:
-        voq_lag.verify_lag_member_status_in_asic_db(remote_duthost.asics, tmp_lag_id, exp_disabled=0)
+    tmp_lag_id = _wait_for_initial_lag_ready(
+        duthost, duthosts, remote_duthosts, asic, portchannel_members)
 
     # Choose a random LAG member to bring down, check that LAG member down is synced across all DBs
     down_pc_member = random.choice(portchannel_members)

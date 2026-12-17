@@ -14,7 +14,6 @@ import pytest
 
 ROOT = Path(__file__).parents[2]
 SCRIPT = ROOT / "pc/test_po_voq.py"
-HELPERS = ROOT / "generic_config_updater/add_cluster/portchannel_helpers.py"
 
 
 def _assert(condition, message):
@@ -41,10 +40,10 @@ def harness():
         "re": re,
         "EosHost": SimpleNamespace,
     }
-    _load_functions(HELPERS, {
+    _load_functions(SCRIPT, {
+        "_get_random_asic_with_pc", "_select_portchannel", "single_member_peer",
         "get_peer_portchannel_min_links", "set_peer_portchannel_min_links", "restore_peer_portchannel_min_links",
     }, namespace)
-    _load_functions(SCRIPT, {"_get_random_asic_with_pc", "_select_portchannel", "single_member_peer"}, namespace)
     return namespace
 
 
@@ -146,6 +145,106 @@ def test_failed_peer_restoration_is_reported(peer_fixture):
     peer.eos_config.side_effect = lambda **kwargs: {}
     with pytest.raises(pytest.fail.Exception, match="read-back does not match 2"):
         next(fixture)
+
+
+@pytest.fixture
+def initial_lag_fixture(harness):
+    _load_functions(SCRIPT, {
+        "_lag_members_fully_reenabled", "_wait_for_initial_lag_ready",
+        "_lag_member_down_state_synced", "test_voq_po_member_down_update",
+    }, harness)
+    state = {"ready": False, "link_up": True, "warming": True}
+    asic = SimpleNamespace(cli_ns_option="-n asic0")
+    dut = SimpleNamespace(hostname="dut", asics=["local"])
+    remote = SimpleNamespace(asics=["remote"])
+
+    class DutHosts(dict):
+        frontend_nodes = [dut, remote]
+
+    duthosts = DutHosts(dut=dut)
+
+    def poll(timeout, interval, delay, condition):
+        return any(condition() for _ in range(6))
+
+    def set_link(up):
+        assert state["ready"], "Flap started before initial DB convergence"
+        state["link_up"] = up
+
+    dut.shell = Mock(side_effect=lambda command: set_link("startup" in command.split()))
+    dut.check_intf_link_state = lambda member: state["link_up"]
+    fanout = SimpleNamespace(
+        hostname="fanout",
+        shutdown=Mock(side_effect=lambda port: set_link(False)),
+        no_shutdown=Mock(side_effect=lambda port: set_link(True)),
+    )
+
+    def verify_members(asics, lag_id, expected):
+        if asics == remote.asics and lag_id == "old":
+            raise AssertionError("Remote ASIC members are not published yet")
+
+    def verify_app_status(*args, **kwargs):
+        if state["warming"]:
+            state["warming"] = False
+            raise AssertionError("Member is not enabled yet")
+
+    def verify_asic_status(asics, lag_id, exp_disabled):
+        assert lag_id == "new", "Flap checks used a stale LAG ID"
+        if asics == remote.asics and state["link_up"]:
+            state["ready"] = True
+
+    voq = Mock(TMP_PC="PortChannel999")
+    voq.get_lag_id_from_chassis_db.side_effect = [
+        pytest.fail.Exception("LAG ID is not published yet"), None, "old", "new", "new",
+    ]
+    voq.verify_lag_member_in_asic_db.side_effect = verify_members
+    voq.verify_lag_member_status_in_app_db.side_effect = verify_app_status
+    voq.verify_lag_member_status_in_asic_db.side_effect = verify_asic_status
+    harness.update(
+        logging=logging, voq_lag=voq, wait_until=poll,
+        fanout_switch_port_lookup=Mock(return_value=(fanout, "Ethernet1")),
+    )
+    return SimpleNamespace(
+        namespace=harness, state=state, dut=dut, remote=remote, duthosts=duthosts,
+        asic=asic, members=["Ethernet0", "Ethernet4"], fanout=fanout, voq=voq,
+    )
+
+
+@pytest.mark.parametrize("flap_method", ["local", "remote"])
+def test_member_flap_waits_for_initial_db_convergence(initial_lag_fixture, flap_method):
+    fixture = initial_lag_fixture
+    fixture.namespace["test_voq_po_member_down_update"](
+        fixture.duthosts, "dut", (fixture.asic, None, fixture.members), None, {}, flap_method,
+    )
+    assert fixture.voq.get_lag_id_from_chassis_db.call_count == 5
+    fixture.voq.verify_lag_member_in_asic_db.assert_any_call(fixture.remote.asics, "new", expected=2)
+    assert fixture.state["ready"]
+    assert fixture.state["link_up"]
+
+
+@pytest.mark.parametrize("blocked_stage", ["lag_id", "members"])
+def test_initial_lag_timeout_does_not_flap_a_member(initial_lag_fixture, blocked_stage):
+    fixture = initial_lag_fixture
+    fixture.voq.get_lag_id_from_chassis_db.side_effect = None
+    fixture.voq.get_lag_id_from_chassis_db.return_value = None if blocked_stage == "lag_id" else "new"
+    if blocked_stage == "members":
+        fixture.voq.verify_lag_member_in_asic_db.side_effect = AssertionError("Members are not ready")
+    with pytest.raises(pytest.fail.Exception, match="Initial LAG member state did not sync"):
+        fixture.namespace["test_voq_po_member_down_update"](
+            fixture.duthosts, "dut", (fixture.asic, None, fixture.members), None, {}, "local",
+        )
+    fixture.dut.shell.assert_not_called()
+    fixture.fanout.shutdown.assert_not_called()
+    fixture.namespace["fanout_switch_port_lookup"].assert_not_called()
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, SystemExit])
+def test_initial_lag_wait_preserves_interruptions(initial_lag_fixture, interruption):
+    fixture = initial_lag_fixture
+    fixture.voq.get_lag_id_from_chassis_db.side_effect = interruption
+    with pytest.raises(interruption):
+        fixture.namespace["_wait_for_initial_lag_ready"](
+            fixture.dut, fixture.duthosts, [fixture.remote], fixture.asic, fixture.members,
+        )
 
 
 @pytest.mark.parametrize("member_count", [1, 2])
