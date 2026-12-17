@@ -945,7 +945,8 @@ def send_tx_egress(traffic_inst, action, verify, async_mode=False, pkt_count=Non
                log_file=log_file, is_python3=True, async_mode=async_mode)
 
 
-LAG_CONFIG_DB_BACKUP = "/tmp/pfcwd_lag_config_db_backup.json"
+# Beside config_db.json, so that it survives a reboot and its mv back is a rename.
+LAG_CONFIG_DB_BACKUP = "/etc/sonic/pfcwd_lag_config_db_backup.json"
 
 
 def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, loganalyzer=None):
