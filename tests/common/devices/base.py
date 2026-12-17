@@ -1,7 +1,8 @@
+import collections
+import copy
 import inspect
 import json
 import logging
-import collections
 import os
 import pathlib
 import signal
@@ -165,7 +166,6 @@ class AnsibleHostBase(object):
                 self.mgmt_ip = ansible_host
                 self.mgmt_ipv6 = ansible_hostv6
         self.hostname = hostname
-        self._host_module_lock = threading.RLock()
 
     def __getattr__(self, module_name):
         with _ansible_module_resolution_lock:
@@ -180,7 +180,16 @@ class AnsibleHostBase(object):
 
     def _get_ansible_module(self, module_name):
         with _ansible_module_resolution_lock:
-            return getattr(self.host, module_name)
+            dispatcher = self.host
+            options = getattr(dispatcher, "options", None)
+            if isinstance(options, dict):
+                # BaseModuleDispatcher.__getattr__ mutates self.options['module_name'] in place
+                # and returns self._run. Shallow-copy the dispatcher and its options dict per
+                # invocation so concurrent sync or module_async calls on the same host cannot
+                # clobber module_name while still allowing overlapping execution.
+                dispatcher = copy.copy(dispatcher)
+                dispatcher.options = options.copy()
+            return getattr(dispatcher, module_name)
 
     def _run(self, module_name, *module_args, **complex_args):
 
@@ -188,6 +197,7 @@ class AnsibleHostBase(object):
         filename, line_number, function_name, lines, index = inspect.getframeinfo(previous_frame)
 
         verbose = complex_args.pop('verbose', True)
+        module = self._get_ansible_module(module_name)
         if verbose:
             logger.debug(
                 "{}::{}#{}: [{}] AnsibleModule::{}, args={}, kwargs={}".format(
@@ -217,18 +227,16 @@ class AnsibleHostBase(object):
         module_args = json.loads(json.dumps(module_args, cls=AnsibleHostBase.CustomEncoder))
         complex_args = json.loads(json.dumps(complex_args, cls=AnsibleHostBase.CustomEncoder))
 
-        def _invoke_module():
-            with self._host_module_lock:
-                module = self._get_ansible_module(module_name)
-                with suppress_signal_registration_for_non_main_thread():
-                    return module(*module_args, **complex_args)
-
         if module_async:
+            def run_module(module_args, complex_args):
+                with suppress_signal_registration_for_non_main_thread():
+                    return module(*module_args, **complex_args)[self.hostname]
             pool = ThreadPool()
-            result = pool.apply_async(lambda: _invoke_module()[self.hostname])
+            result = pool.apply_async(run_module, (module_args, complex_args))
             return pool, result
 
-        adhoc_res: AdHocResult = _invoke_module()
+        with suppress_signal_registration_for_non_main_thread():
+            adhoc_res: AdHocResult = module(*module_args, **complex_args)
 
         if module_name == "meta":
             # The meta module is special in Ansible - it doesn't execute on remote hosts, it controls Ansible's behavior
