@@ -197,11 +197,10 @@ def wait_for_gnmi_server(duthost) -> None:
     client = build_pygnmi_client(duthost, timeout=3)
 
     def server_accepts_certs() -> bool:
-        try:
+        with client:
             client.capabilities()
-            return True
-        finally:
-            client.close()
+        return True
+
 
     pytest_assert(
         wait_until(GNMI_SERVER_START_WAIT_TIME * 2, 3, 0, server_accepts_certs),

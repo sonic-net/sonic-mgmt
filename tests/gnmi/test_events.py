@@ -5,7 +5,7 @@ import sys
 import pytest
 
 from tests.common.dualtor.mux_simulator_control import (  # noqa: F401
-    toggle_all_simulator_ports_to_enum_rand_one_per_hwsku_host_m,
+    toggle_all_simulator_ports_to_enum_rand_one_per_hwsku_frontend_host_m,
 )
 from tests.gnmi.events.event_utils import (
     event_publish_tool,

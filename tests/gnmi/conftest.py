@@ -139,7 +139,7 @@ def setup_gnmi_rotated_server(duthosts, enum_rand_one_per_hwsku_frontend_hostnam
     wait_for_gnmi_server(duthost)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="module")  # type: ignore[misc]
 def pygnmi_client(
     duthosts: DutHosts,
     enum_rand_one_per_hwsku_frontend_hostname: str,

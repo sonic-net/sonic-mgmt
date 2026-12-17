@@ -118,7 +118,6 @@ def setup_crl_server_on_ptf(ptfhost, duthosts, enum_rand_one_per_hwsku_frontend_
     ptfhost.shell("pkill -9 -f '/root/env-python3/bin/python /root/crl_server.py'", module_ignore_errors=True)
 
 
-
 def test_gnmi_subscribe_sample(duthosts, enum_rand_one_per_hwsku_frontend_hostname, pygnmi_client: PygnmiClient):
     """
     Verify GNMI subscribe sample request
@@ -177,9 +176,8 @@ def test_gnmi_subscribe_sample(duthosts, enum_rand_one_per_hwsku_frontend_hostna
         validates_subscribe_sample("sonic-db:COUNTERS_DB/localhost/COUNTERS")
 
 
-def test_gnmi_authorize_failed_with_revoked_cert(duthosts,
-    enum_rand_one_per_hwsku_frontend_hostname, pygnmi_client: PygnmiClient, setup_crl_server_on_ptf
-):
+def test_gnmi_authorize_failed_with_revoked_cert(duthosts, enum_rand_one_per_hwsku_frontend_hostname,
+                                                 pygnmi_client: PygnmiClient, setup_crl_server_on_ptf):
     """
     Verify the gNMI server rejects a Set from a client whose cert is revoked by the CRL
     """
@@ -198,7 +196,7 @@ def test_gnmi_authorize_failed_with_revoked_cert(duthosts,
         except PygnmiClientError as e:
             error = e
         # The server replies with a generic Unauthenticated; only its log has the reason.
-        return error is not None and "desc = Peer certificate revoked" in dump_gnmi_log(rand_selected_dut)
+        return error is not None and "desc = Peer certificate revoked" in dump_gnmi_log(duthost)
 
     # Retry in case the server failed to download the CRL from PTF.
     assert wait_until(

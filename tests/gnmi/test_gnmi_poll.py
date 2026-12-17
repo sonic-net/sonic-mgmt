@@ -8,8 +8,7 @@ import pytest
 from tests.common.helpers.gnmi_utils import GNMIEnvironment, prepare_server_cert, copy_certificate_to_dut
 from tests.common.utilities import is_ipv6_only_topology, wait_until
 
-from .helper import gnmi_subscribe_polling_py
-from tests.gnmi.helper import apply_cert_config, recover_cert_config, wait_for_gnmi_server
+from .helper import gnmi_subscribe_polling_py, apply_cert_config, recover_cert_config, wait_for_gnmi_server
 
 logger = logging.getLogger(__name__)
 
@@ -189,39 +188,41 @@ def test_poll_mode_default_route_supervisor(duthosts, localhost, ptfhost, vrf_co
     On a supervisor node, POLL an APPL_DB table plus the default route path returns
     data with no error.
     """
-    if not duthosts.is_supervisor_node():
+    if not duthosts.is_supervisor_nodes:
         pytest.skip("Testing only for supervisor node")
     duthost = duthosts.supervisor_nodes[0]
     namespace = random.choice(duthost.asics).namespace
-
-    prepare_server_cert(duthost, localhost, dut_ip= duthost.mgmt_ip)
-    copy_certificate_to_dut(duthost)
-    stopped_programs = apply_cert_config(duthost, vrf_config.get("vrf"))
-    wait_for_gnmi_server(duthost)
     path_list = ["FAKE_APPL_DB_TABLE_0", "ROUTE_TABLE/0.0.0.0\\/0"]
-    _modify_fake_appdb_table(duthost, namespace)  # add first table data
+    stopped_programs = None
     try:
-        result = gnmi_subscribe_polling_py(
-            duthost,
-            ptfhost,
-            path_list,
-            target="APPL_DB",
-            polling_interval=2,
-            update_count=5,
-            max_sync_count=-1,
-            timeout=30,
-            namespace=namespace,
-        )
-        assert result["rc"] == 0, "ptf poll command failed: {}".format(result)
-        updates = re.findall("json_ietf_val", str(result["stdout"]))
-        assert len(updates) == 5, "Expected 5 update responses, got {}".format(len(updates))
+        prepare_server_cert(duthost, localhost, dut_ip=duthost.mgmt_ip)
+        copy_certificate_to_dut(duthost)
+        stopped_programs = apply_cert_config(duthost, vrf_config.get("vrf"))
+        wait_for_gnmi_server(duthost)
+        _modify_fake_appdb_table(duthost, namespace)  # add first table data
+        try:
+            result = gnmi_subscribe_polling_py(
+                duthost,
+                ptfhost,
+                path_list,
+                target="APPL_DB",
+                polling_interval=2,
+                update_count=5,
+                max_sync_count=-1,
+                timeout=30,
+                namespace=namespace,
+            )
+            assert result["rc"] == 0, "ptf poll command failed: {}".format(result)
+            updates = re.findall("json_ietf_val", str(result["stdout"]))
+            assert len(updates) == 5, "Expected 5 update responses, got {}".format(len(updates))
+        finally:
+            _modify_fake_appdb_table(duthost, namespace, add=False, entries=1)  # remove added table
     finally:
-        _modify_fake_appdb_table(duthost, namespace, add=False, entries=1)  # remove added table
         recover_cert_config(duthost, stopped_programs)
 
 
-def test_poll_mode_default_route(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, enum_upstream_dut_hostname,
-                                 tbinfo, enum_rand_one_asic_index):
+def test_poll_mode_default_route(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost,
+                                 enum_upstream_dut_hostname, tbinfo, enum_rand_one_asic_index):
     '''
     POLL an APPL_DB table plus the default route: with the default route removed
     (bgp shutdown) data still returns, and after adding it back (bgp startup) the
