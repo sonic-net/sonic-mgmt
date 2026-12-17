@@ -157,7 +157,7 @@ def timed_storm(platform, sender, length_ms, snapshot, closed, label, tries=STOR
         after.update(snapshot(False))
         samples = sampler.read(length_ms / 1000.0 + sample_secs + 2) if sampler is not None else None
         if storm_whole(platform, before, after, report):
-            return before, after, report, samples
+            break
         detected = after["detected"] - before["detected"]
         logger.warning("storm %d of %s ms on %s was not continuous: %s, rx +%d, on2off %s -> %s, declared %d",
                        attempt + 1, length_ms, label, report, after["rx"] - before["rx"], before.get("on2off"),
@@ -165,8 +165,10 @@ def timed_storm(platform, sender, length_ms, snapshot, closed, label, tries=STOR
         pytest_assert(not (never_declared and detected), "a {} ms storm on {} was declared {} times even though it "
                       "lapsed, so it was shorter still: {}".format(length_ms, label, detected, report))
         closed()
-    pytest.fail("the fanout sent no continuous {} ms storm to {} in {} tries; the storm results would be "
-                "meaningless".format(length_ms, label, tries))
+    else:
+        pytest.fail("the fanout sent no continuous {} ms storm to {} in {} tries; the storm results would be "
+                    "meaningless".format(length_ms, label, tries))
+    return before, after, report, samples
 
 
 def chip_pfc_rx_cmd(platform, duthost, port, timeout_s=PFC_RX_READ_TIMEOUT_S):
