@@ -1,18 +1,16 @@
 import allure
 import logging
 import random
-import time
 import pytest
 import json
 
-from tests.common.broadcom_data import is_broadcom_device
-from tests.common.helpers.assertions import pytest_require
 from tests.common.config_reload import config_reload
 from tests.common.constants import CounterpollConstants
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.counterpoll_helper import ConterpollHelper
 from tests.common.helpers.sonic_db import SonicDbCli, SonicDbKeyNotFound
 from tests.common.reboot import reboot
+from tests.common.utilities import wait_until
 
 pytestmark = [
     pytest.mark.disable_loganalyzer,
@@ -24,11 +22,7 @@ DISABLE = CounterpollConstants.COUNTERPOLL_DISABLE.split(' ')[-1]
 
 # PORT_PHY_ATTR specific constants
 PORT_PHY_ATTR = CounterpollConstants.PORT_PHY_ATTR
-PORT_PHY_ATTR_TYPE = CounterpollConstants.PORT_PHY_ATTR_TYPE
-FLEX_COUNTER_PREFIX = 'FLEX_COUNTER_TABLE:'
-CONFIG_DB_TABLE = 'FLEX_COUNTER_TABLE|PORT_PHY_ATTR'
 FLEX_COUNTER_GROUP_TABLE = 'FLEX_COUNTER_GROUP_TABLE:PORT_PHY_SERDES_ATTR'
-FLEX_COUNTER_TABLE_PREFIX = 'FLEX_COUNTER_TABLE:PORT_PHY_SERDES_ATTR:*'
 
 # PORT SERDES attributes to validate
 PORT_PHY_SERDES_ATTRIBUTES = [
@@ -36,34 +30,8 @@ PORT_PHY_SERDES_ATTRIBUTES = [
    'SAI_PORT_SERDES_ATTR_TX_FIR_TAPS_LIST'
 ]
 
-
-@pytest.fixture(scope="module", autouse=True)
-def skip_non_th5_asics(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
-    """
-    Skip the test on non-th5 asics
-
-    Args:
-        duthosts (pytest fixture): list of Duts
-        enum_rand_one_per_hwsku_frontend_hostname (str): hostname of DUT
-
-    Returns:
-        None
-    """
-    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-    asic_type = duthost.get_asic_name()
-    supported_asics = ["th5"]
-    pytest_require((is_broadcom_device(duthost)
-                    and asic_type in supported_asics),
-                   "This test is not supported on {} asic".format(asic_type))
-
-
-def get_phy_counterpoll_state(host):
-    """Return the current PHY counterpoll status and interval."""
-    counterpoll_output = ConterpollHelper.get_counterpoll_show_output(host)
-    parsed_counterpoll = ConterpollHelper.get_parsed_counterpoll_show(counterpoll_output)
-    pytest_assert(PORT_PHY_ATTR_TYPE in parsed_counterpoll,
-                  "PHY counters not found in counterpoll show output")
-    return parsed_counterpoll[PORT_PHY_ATTR_TYPE]
+# COUNTERS_DB fields to clear and wait for after enabling PHY polling.
+port_phy_serdes_attrs_list = ['rx_vga', 'tx_fir_taps_list']
 
 
 def get_effective_counterpoll_interval(interval):
@@ -89,7 +57,7 @@ def configure_phy_counterpoll(asic, status=None, interval=None):
 
 @pytest.fixture(scope="module", autouse=True)
 def backup_and_restore_config_db_and_live_phy_state(
-        duthosts, enum_rand_one_per_hwsku_frontend_hostname, skip_non_th5_asics):
+        duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """Restore all persistent config DB files and original live PHY counterpoll state."""
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     config_db_paths = ['/etc/sonic/config_db.json']
@@ -98,7 +66,8 @@ def backup_and_restore_config_db_and_live_phy_state(
         config_db_paths.extend(
             '/etc/sonic/config_db{}.json'.format(asic.asic_index) for asic in duthost.asics)
 
-    original_phy_states = [(asic, get_phy_counterpoll_state(asic)) for asic in duthost.asics]
+    original_phy_states = [
+        (asic, ConterpollHelper.get_phy_counterpoll_state(asic)) for asic in duthost.asics]
     config_db_backups = []
     for config_db in config_db_paths:
         backup_path = duthost.shell(
@@ -118,7 +87,7 @@ def backup_and_restore_config_db_and_live_phy_state(
             # A saved file and live CONFIG_DB can legitimately differ. Restore
             # the original live PHY state after reloading the persistent file.
             for asic, original_state in original_phy_states:
-                current_state = get_phy_counterpoll_state(asic)
+                current_state = ConterpollHelper.get_phy_counterpoll_state(asic)
                 original_interval = get_effective_counterpoll_interval(
                     original_state[CounterpollConstants.INTERVAL])
                 current_interval = get_effective_counterpoll_interval(
@@ -135,93 +104,35 @@ def backup_and_restore_config_db_and_live_phy_state(
                         asic, status=status_to_restore, interval=interval_to_restore)
 
 
-def verify_phy_attr_in_cli(asic, expected_status):
+def verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=None, expected_status=ENABLE):
     """
-    Verify counterpoll show output for PHY counters on one ASIC.
-
-    Args:
-        asic: ASIC object whose namespace should be checked
-        expected_status: Expected status ('enable' or 'disable')
-    """
-    with allure.step("Verifying 'counterpoll show' output for PHY counters"):
-        phy_state = get_phy_counterpoll_state(asic)
-        actual_status = phy_state[CounterpollConstants.STATUS]
-        pytest_assert(expected_status == actual_status,
-                      "PHY counter status on asic{} is '{}', expected '{}'".format(
-                          asic.asic_index, actual_status, expected_status))
-        logging.info("PHY counter status verified on asic{}: {}".format(asic.asic_index, actual_status))
-
-
-def verify_phy_attr_in_config_db(duthost, expected_status, expected_interval=None):
-    """
-    Verify CONFIG_DB FLEX_COUNTER_TABLE|PORT_PHY_ATTR entry
-
-    Args:
-        duthost: DUT host object
-        expected_status: Expected status ('enable' or 'disable')
-        expected_interval: Expected poll interval in ms (optional)
-    """
-    with allure.step("Verifying CONFIG_DB FLEX_COUNTER_TABLE|PORT_PHY_ATTR"):
-        for asic in duthost.asics:
-            try:
-                config_data = SonicDbCli(asic, 'CONFIG_DB').hget_all(CONFIG_DB_TABLE)
-
-                pytest_assert('FLEX_COUNTER_STATUS' in config_data,
-                              "FLEX_COUNTER_STATUS not found in CONFIG_DB")
-
-                actual_status = config_data['FLEX_COUNTER_STATUS']
-                pytest_assert(expected_status == actual_status,
-                              "CONFIG_DB status is '{}', expected '{}'".format(actual_status, expected_status))
-
-                if expected_interval is not None:
-                    pytest_assert('POLL_INTERVAL' in config_data,
-                                  "POLL_INTERVAL not found in CONFIG_DB")
-                    actual_interval = config_data['POLL_INTERVAL']
-                    pytest_assert(
-                        str(expected_interval) == actual_interval,
-                        "CONFIG_DB interval is '{}', expected '{}'".format(
-                            actual_interval, expected_interval))
-
-                logging.info("CONFIG_DB verified: status={}, interval={}".format(
-                    actual_status, config_data.get('POLL_INTERVAL', 'N/A')))
-
-            except SonicDbKeyNotFound:
-                pytest.fail("FLEX_COUNTER_TABLE|PORT_PHY_ATTR not found in CONFIG_DB")
-
-
-def verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=None):
-    """
-    Verify FLEX_COUNTER_DB PORT_PHY_SERDES_ATTR group table and OID tables
+    Wait for the expected serdes group status and interval in FLEX_COUNTER_DB.
 
     Args:
         duthost: DUT host object
         expected_interval: Expected poll interval in ms (optional)
+        expected_status: Expected status ('ENABLE' (default) or 'DISABLE')
 
     """
+
+    expected_fields = {'FLEX_COUNTER_STATUS': expected_status}
+    if expected_interval is not None:
+        expected_fields['POLL_INTERVAL'] = str(expected_interval)
+
+    def group_matches(asic):
+        try:
+            group_data = SonicDbCli(asic, 'FLEX_COUNTER_DB').hget_all(FLEX_COUNTER_GROUP_TABLE)
+        except SonicDbKeyNotFound:
+            return False
+        return all(group_data.get(field) == value for field, value in expected_fields.items())
 
     with allure.step("Verifying FLEX_COUNTER_DB PORT_PHY_SERDES_ATTR tables"):
         for asic in duthost.asics:
-            # Verify group table
-            try:
-                group_data = SonicDbCli(asic, 'FLEX_COUNTER_DB').hget_all(FLEX_COUNTER_GROUP_TABLE)
-
-                pytest_assert('FLEX_COUNTER_STATUS' in group_data,
-                              "FLEX_COUNTER_STATUS not found in FLEX_COUNTER_DB group table")
-                pytest_assert(group_data['FLEX_COUNTER_STATUS'] == ENABLE,
-                              "FLEX_COUNTER_DB status is not enabled")
-
-                if expected_interval is not None:
-                    pytest_assert('POLL_INTERVAL' in group_data,
-                                  "POLL_INTERVAL not found in FLEX_COUNTER_DB")
-                    actual_interval = group_data['POLL_INTERVAL']
-                    pytest_assert(str(expected_interval) == actual_interval,
-                                  "FLEX_COUNTER_DB interval is '{}', expected '{}'".format(
-                                      actual_interval, expected_interval))
-
-                logging.info("FLEX_COUNTER_DB group table verified on asic{}".format(asic.asic_index))
-
-            except SonicDbKeyNotFound:
-                pytest.fail("FLEX_COUNTER_GROUP_TABLE:PORT_PHY_SERDES_ATTR not found in FLEX_COUNTER_DB")
+            pytest_assert(
+                wait_until(60, 2, 0, group_matches, asic),
+                "PHY serdes group did not reach {} in FLEX_COUNTER_DB on asic{} within 60 seconds".format(
+                    expected_fields, asic.asic_index))
+            logging.info("FLEX_COUNTER_DB group table verified on asic{}".format(asic.asic_index))
 
 
 def get_sample_port_serdes_with_asic_and_port_id(duthost, sample_size=3):
@@ -308,6 +219,18 @@ def verify_port_serdes_attribute_list_in_flex_counter_db(duthost, port_serdes_in
 
             except SonicDbKeyNotFound:
                 pytest.fail("Port SERDES OID {} not found in FLEX_COUNTER_DB".format(port_serdes_oid))
+
+
+def phy_serdes_fields_present(port_serdes_info_map):
+    """Return whether all required PHY serdes fields exist for every sampled port."""
+    for asic, port_id in port_serdes_info_map.values():
+        try:
+            counters_data = SonicDbCli(asic, 'COUNTERS_DB').hget_all('PORT_PHY_ATTR:{}'.format(port_id))
+        except SonicDbKeyNotFound:
+            return False
+        if any(field not in counters_data for field in port_phy_serdes_attrs_list):
+            return False
+    return True
 
 
 def verify_counters_db_port_serdes_data(duthost, port_serdes_info_map):
@@ -466,36 +389,48 @@ def verify_counters_db_port_serdes_data(duthost, port_serdes_info_map):
 # Test Functions
 # ============================================================================
 
-def test_phy_enable_and_validate(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost):
+def test_phy_enable_and_validate(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """
     Test 1: Configure PHY counters and validate show output + all DBs
 
     Steps:
-    1. Enable PHY counters with a 10000ms interval
-    2. Validate CLI, CONFIG_DB, FLEX_COUNTER_DB, and COUNTERS_DB
+    1. Disable PHY counters and clear the required serdes fields for sampled ports
+    2. Enable PHY counters with a 10000ms interval
+    3. Wait for all required fields to be collected again
+    4. Validate CLI, CONFIG_DB, FLEX_COUNTER_DB, and COUNTERS_DB
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+
+    with allure.step("Disabling PHY counters before clearing sampled data"):
+        for asic in duthost.asics:
+            configure_phy_counterpoll(asic, status=DISABLE)
+        verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_status=DISABLE)
+
+    sample_serdes_info_map = get_sample_port_serdes_with_asic_and_port_id(duthost, 3)
+
+    with allure.step("Clearing old PHY serdes fields for sampled ports"):
+        for asic, port_id in sample_serdes_info_map.values():
+            asic.run_sonic_db_cli_cmd(
+                'COUNTERS_DB HDEL PORT_PHY_ATTR:{} {}'.format(port_id, ' '.join(port_phy_serdes_attrs_list)))
 
     with allure.step("Enabling PHY counters with a 10000ms interval"):
         for asic in duthost.asics:
             configure_phy_counterpoll(asic, status=ENABLE, interval=10000)
 
     for asic in duthost.asics:
-        verify_phy_attr_in_cli(asic, ENABLE)
-    # Leave time for modules to react to config change.
-    time.sleep(5)
+        ConterpollHelper.verify_phy_attr_in_cli(asic, ENABLE)
 
-    verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=10000)
+    ConterpollHelper.verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=10000)
 
     verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=10000)
 
-    sample_serdes_info_map = get_sample_port_serdes_with_asic_and_port_id(duthost, 3)
+    with allure.step("Waiting for all required PHY serdes fields to be collected again"):
+        timeout = 180 if duthost.is_multi_asic else 120
+        pytest_assert(wait_until(timeout, 5, 0, phy_serdes_fields_present, sample_serdes_info_map),
+                      "PHY serdes fields were not collected again for all sampled ports within {} seconds".format(
+                          timeout))
 
     verify_port_serdes_attribute_list_in_flex_counter_db(duthost, sample_serdes_info_map)
-
-    with allure.step("Waiting for data collection cycle"):
-        time.sleep(15)
-
     verify_counters_db_port_serdes_data(duthost, sample_serdes_info_map)
 
     logging.info("Test 1 completed: PHY Port Serdes counter enable and validate - PASSED")
@@ -522,24 +457,18 @@ def test_phy_interval_change(duthosts, enum_rand_one_per_hwsku_frontend_hostname
         for asic in duthost.asics:
             configure_phy_counterpoll(asic, interval=5000)
 
-    # Leave time for modules to react to config change.
-    time.sleep(5)
-
     for asic in duthost.asics:
-        verify_phy_attr_in_cli(asic, ENABLE)
-    verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=5000)
+        ConterpollHelper.verify_phy_attr_in_cli(asic, ENABLE)
+    ConterpollHelper.verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=5000)
     verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=5000)
 
     with allure.step("Changing interval to 10000ms"):
         for asic in duthost.asics:
             configure_phy_counterpoll(asic, interval=10000)
 
-    # Leave time for modules to react to config change.
-    time.sleep(5)
-
     for asic in duthost.asics:
-        verify_phy_attr_in_cli(asic, ENABLE)
-    verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=10000)
+        ConterpollHelper.verify_phy_attr_in_cli(asic, ENABLE)
+    ConterpollHelper.verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=10000)
     verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=10000)
 
     logging.info("Test 2 completed: interval change validation - PASSED")
@@ -550,18 +479,18 @@ def test_phy_config_reload_persistence(duthosts, enum_rand_one_per_hwsku_fronten
     Test 3: Verify PHY counters persist after config save + disable + reload
 
     Steps:
-    1. Enable PHY counters with a 10000ms interval
+    1. Enable PHY counters with a non-default 5000ms interval
     2. Save config
     3. Disable PHY counters
     4. Config reload
-    5. Verify PHY counters restored to enabled
+    5. Verify PHY counters restored to enabled with a 5000ms interval
     6. Verify COUNTERS_DB has fresh data
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
-    with allure.step("Preparing enabled PHY counterpoll configuration"):
+    with allure.step("Preparing enabled PHY counterpoll configuration with a 5000ms interval"):
         for asic in duthost.asics:
-            configure_phy_counterpoll(asic, status=ENABLE, interval=10000)
+            configure_phy_counterpoll(asic, status=ENABLE, interval=5000)
 
     with allure.step("Saving config"):
         duthost.command('config save -y')
@@ -570,28 +499,28 @@ def test_phy_config_reload_persistence(duthosts, enum_rand_one_per_hwsku_fronten
         for asic in duthost.asics:
             configure_phy_counterpoll(asic, status=DISABLE)
 
-    # Leave time for modules to react to config change.
-    time.sleep(5)
-
     for asic in duthost.asics:
-        verify_phy_attr_in_cli(asic, DISABLE)
+        ConterpollHelper.verify_phy_attr_in_cli(asic, DISABLE)
+    ConterpollHelper.verify_phy_attr_in_config_db(duthost, DISABLE, expected_interval=5000)
+    verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=5000, expected_status=DISABLE)
 
     with allure.step("Performing config reload"):
         config_reload(duthost, config_source='config_db', safe_reload=True, yang_validate=False)
 
-    time.sleep(60)
-
     for asic in duthost.asics:
-        verify_phy_attr_in_cli(asic, ENABLE)
+        ConterpollHelper.verify_phy_attr_in_cli(asic, ENABLE)
 
-    verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=10000)
+    ConterpollHelper.verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=5000)
 
-    verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=10000)
+    verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=5000)
 
     sample_serdes_info_map = get_sample_port_serdes_with_asic_and_port_id(duthost, 3)
 
     with allure.step("Waiting for data collection cycle"):
-        time.sleep(15)
+        timeout = 180 if duthost.is_multi_asic else 120
+        pytest_assert(wait_until(timeout, 5, 0, phy_serdes_fields_present, sample_serdes_info_map),
+                      "PHY serdes fields did not populate within {} seconds after config reload".format(
+                          timeout))
 
     verify_counters_db_port_serdes_data(duthost, sample_serdes_info_map)
 
@@ -600,49 +529,44 @@ def test_phy_config_reload_persistence(duthosts, enum_rand_one_per_hwsku_fronten
 
 def test_phy_reboot_persistence(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost):
     """
-    Test 4: Verify PHY counters persist after disable + reboot
+    Test 4: Verify disabled PHY counters persist after a reboot
 
     Steps:
-    1. Enable PHY counters and save config
-    2. Disable PHY counters
+    1. Disable PHY counters with a 5000ms interval and save config
+    2. Enable PHY counters with a 10000ms interval without saving
     3. Reboot
-    4. Verify PHY counters restored to enabled
-    5. Verify COUNTERS_DB has fresh data
+    4. Verify PHY counters restored to disabled with a 5000ms interval
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
-    with allure.step("Preparing enabled PHY counterpoll configuration"):
+    with allure.step("Preparing disabled PHY counterpoll configuration with a 5000ms interval"):
         for asic in duthost.asics:
-            configure_phy_counterpoll(asic, status=ENABLE, interval=10000)
+            configure_phy_counterpoll(asic, status=DISABLE, interval=5000)
+
+    for asic in duthost.asics:
+        ConterpollHelper.verify_phy_attr_in_cli(asic, DISABLE)
+    ConterpollHelper.verify_phy_attr_in_config_db(duthost, DISABLE, expected_interval=5000)
+    verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=5000, expected_status=DISABLE)
 
     with allure.step("Saving config"):
         duthost.command('config save -y')
 
-    with allure.step("Disabling PHY counters"):
+    with allure.step("Enabling PHY counters with a different interval without saving"):
         for asic in duthost.asics:
-            configure_phy_counterpoll(asic, status=DISABLE)
-
-    # Leave time for modules to react to config change.
-    time.sleep(5)
+            configure_phy_counterpoll(asic, status=ENABLE, interval=10000)
 
     for asic in duthost.asics:
-        verify_phy_attr_in_cli(asic, DISABLE)
-
-    with allure.step("Performing reboot"):
-        reboot(duthost, localhost)
-
-    for asic in duthost.asics:
-        verify_phy_attr_in_cli(asic, ENABLE)
-
-    verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=10000)
-
+        ConterpollHelper.verify_phy_attr_in_cli(asic, ENABLE)
+    ConterpollHelper.verify_phy_attr_in_config_db(duthost, ENABLE, expected_interval=10000)
     verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=10000)
 
-    sample_serdes_info_map = get_sample_port_serdes_with_asic_and_port_id(duthost, 3)
+    with allure.step("Performing reboot"):
+        reboot(duthost, localhost, safe_reboot=True, check_intf_up_ports=True)
 
-    with allure.step("Waiting for data collection cycle"):
-        time.sleep(15)
+    for asic in duthost.asics:
+        ConterpollHelper.verify_phy_attr_in_cli(asic, DISABLE)
 
-    verify_counters_db_port_serdes_data(duthost, sample_serdes_info_map)
+    ConterpollHelper.verify_phy_attr_in_config_db(duthost, DISABLE, expected_interval=5000)
+    verify_phy_serdes_attr_in_flex_counter_db(duthost, expected_interval=5000, expected_status=DISABLE)
 
     logging.info("Test 4 completed: reboot persistence - PASSED")
