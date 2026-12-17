@@ -41,6 +41,7 @@ import pytest
 from tests.transceiver.attribute_parser.attribute_keys import (
     SYSTEM_ATTRIBUTES_KEY
 )
+from tests.transceiver.common import scenario_ops
 from tests.transceiver.common.health_checks import capture_baseline
 from tests.transceiver.common.prerequisites import (
     check_links_up
@@ -50,19 +51,8 @@ from tests.transceiver.common.verification import (
     standard_port_recovery_and_verification
 )
 from tests.common.helpers.dut_utils import get_program_info
-from tests.common.platform.processes_utils import (
-    check_docker_uptime_minutes
-)
 
 logger = logging.getLogger(__name__)
-
-# Fallback values for settle time to wait after restarting a process
-_DEFAULT_RESTART_SETTLE_SEC = {
-    "xcvrd": 120,
-    "pmon": 120,
-    "swss": 180,
-    "syncd": 240,
-}
 
 
 def _process_restart_tester(
@@ -74,15 +64,14 @@ def _process_restart_tester(
 
     Restarts ``process_name`` and runs Standard Port Recovery and
     Verification across all ports, including peer identity on LLDP-enabled
-    ports. The processes differ in a few ways that are branched on below:
+    ports. The restart is done through ``scenario_ops.perform_daemon_restart``,
+    which waits until the affected processes have restarted and returns the
+    unused settle budget for port recovery:
 
-      * xcvrd is restarted as a pmon-supervised daemon (supervisorctl
-        stop/start); pmon, swss, and syncd are restarted as system
-        services (``duthost.restart_service``).
-      * swss and syncd restarts are also expected to cycle syncd/swss and
-        orchagent, are checked against docker uptime, and optionally
-        checked for a coupled xcvrd restart, and share the longer of the
-        two processes' settle times.
+      * xcvrd and pmon wait for xcvrd and use their own settle time.
+      * swss and syncd wait for syncd, orchagent and, when
+        ``expect_xcvrd_restart_with_swss_or_syncd`` is set, xcvrd. They
+        share the longer of the two processes' settle times.
     """
     ports = sorted(port_attributes_dict.keys())
     assert ports, "port_attributes_dict is empty - nothing to validate"
@@ -90,15 +79,17 @@ def _process_restart_tester(
         SYSTEM_ATTRIBUTES_KEY, {}
     )
 
-    if process_name == "xcvrd" or process_name == "pmon":
-        expected_pid_changes.add("xcvrd")
-    if process_name == "swss" or process_name == "syncd":
-        expected_pid_changes.add("syncd")
-        expected_pid_changes.add("orchagent")
-        if system_attributes.get(
-            "expect_xcvrd_restart_with_swss_or_syncd", False
-        ):
-            expected_pid_changes.add("xcvrd")
+    affected_processes = set(scenario_ops.DAEMON_READY_PROCESSES[process_name])
+    if process_name in ("swss", "syncd"):
+        if system_attributes["expect_xcvrd_restart_with_swss_or_syncd"]:
+            affected_processes.add("xcvrd")
+        settle_wait = max(
+            system_attributes["syncd_restart_settle_sec"],
+            system_attributes["swss_restart_settle_sec"],
+        )
+    else:
+        settle_wait = system_attributes[f"{process_name}_restart_settle_sec"]
+    expected_pid_changes.update(affected_processes)
 
     health_baseline = capture_baseline(duthost)
     failures = []  # collected across every (port, step) tuple
@@ -118,48 +109,15 @@ def _process_restart_tester(
             )
 
     logger.info("Restarting %s...", process_name)
-    if process_name == "xcvrd":
-        duthost.stop_pmon_daemon_service('xcvrd')
-        duthost.start_pmon_daemon('xcvrd')
-    else:
-        duthost.restart_service(process_name)
-
-    if process_name == "swss" or process_name == "syncd":
-        if check_docker_uptime_minutes(
-            duthost, process_name, minimal_runtime=3
-        ):
-            failures.append(f"{process_name} did not restart as expected")
-            logger.warning("%s FAILED to restart", process_name)
-
-        if system_attributes.get(
-            "expect_xcvrd_restart_with_swss_or_syncd", False
-        ):
-            time.sleep(15)
-            baseline_xcvrd_pid = health_baseline["pid_baselines"]["xcvrd"][1]
-            xcvrd_status, xcvrd_pid = get_program_info(duthost, "pmon", "xcvrd")
-            logger.info(
-                "Verifying xcvrd restart after %s restart: %s -> %s",
-                process_name, baseline_xcvrd_pid, xcvrd_pid,
-            )
-            if xcvrd_status != "RUNNING" or xcvrd_pid == baseline_xcvrd_pid:
-                failures.append(
-                    "xcvrd did not restart as expected: status={}, PID {} -> {}"
-                    .format(xcvrd_status, baseline_xcvrd_pid, xcvrd_pid)
-                )
-                logger.warning(
-                    "xcvrd FAILED to restart when"
-                    " expect_xcvrd_restart_with_swss_or_syncd is True"
-                )
-
-    if process_name == "swss" or process_name == "syncd":
-        syncd_wait = system_attributes.get("syncd_restart_settle_sec", 240)
-        swss_wait = system_attributes.get("swss_restart_settle_sec", 180)
-        settle_wait = max(syncd_wait, swss_wait)
-    else:
-        settle_wait = system_attributes.get(
-            f"{process_name}_restart_settle_sec",
-            _DEFAULT_RESTART_SETTLE_SEC[process_name],
+    try:
+        settle_wait = scenario_ops.perform_daemon_restart(
+            duthost, process_name, settle_wait,
+            affected_processes=affected_processes,
         )
+    except pytest.fail.Exception as error:
+        failures.append(f"{process_name} restart did not complete: {error}")
+        logger.warning("%s restart did not complete: %s", process_name, error)
+        settle_wait = 0
 
     logger.info(
         "Running Standard Port Recovery and Verification for %d port(s)",
