@@ -1171,13 +1171,16 @@ def _check_single_destination(destination_counts, expect_packet_num, description
                   expect_packet_num, description, destination_counts))
 
 
-def check_nexthops_single_uplink(portchannel_ports, port_packet_count, expect_packet_num):
+def check_nexthops_tunneled_to_uplinks(portchannel_ports, port_packet_count, expect_packet_num):
     pc_counts = {
         pc: sum(port_packet_count.get(int(member.strip("eth")), 0) for member in intfs)
         for pc, intfs in portchannel_ports.items()
     }
     logging.info("Packets received on portchannels: {}".format(pc_counts))
-    _check_single_destination(pc_counts, expect_packet_num, "standby portchannel")
+    # Underlay ECMP may spread tunnel traffic over several portchannels (e.g. VPP hashes on the inner header)
+    total = sum(pc_counts.values())
+    pt_assert(expect_packet_num * 0.9 <= total <= expect_packet_num,
+              "Expected about {} packets tunneled to portchannels, got {}".format(expect_packet_num, pc_counts))
 
 
 # verify nexthops are only sent to single active or standby mux
@@ -1220,8 +1223,8 @@ def check_nexthops_single_downlink(rand_selected_dut, ptfadapter, dst_server_add
         logging.info("Packets received on downlink ports: {}".format(downlink_counts))
         _check_single_destination(downlink_counts, expect_packet_num, "active downlink")
     else:
-        # All nexthops are now connected to standby mux, and the packets will be sent towards a single portchanel int
-        check_nexthops_single_uplink(portchannel_ports, port_packet_count, expect_packet_num)
+        # All nexthops are now connected to standby mux, and the packets will be tunneled to the peer ToR via uplinks
+        check_nexthops_tunneled_to_uplinks(portchannel_ports, port_packet_count, expect_packet_num)
 
 
 def verify_upstream_traffic(host, ptfadapter, tbinfo, itfs, server_ip,
