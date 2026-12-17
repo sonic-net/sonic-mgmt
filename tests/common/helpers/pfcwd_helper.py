@@ -1015,7 +1015,7 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
                     break
 
     # A fixture's teardown does not run when its setup fails, so undo the changes on any failure.
-    peer_changed = backup_made = running_changed = False
+    peer_changed = backup_started = backup_made = running_changed = False
     try:
         if isinstance(vm_host, EosHost):
             peer_changed = True
@@ -1033,6 +1033,7 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
             pytest_assert(not duthost.stat(path=LAG_CONFIG_DB_BACKUP)['stat']['exists'],
                           f"{LAG_CONFIG_DB_BACKUP} is left from an earlier run and may be the only copy of the "
                           "original config_db.json: restore or remove it before running this test again")
+            backup_started = True
             duthost.shell(f"cp -p /etc/sonic/config_db.json {LAG_CONFIG_DB_BACKUP}")
             backup_made = True
             # Stage from the running CONFIG_DB (as 'config save' does) in a private directory that
@@ -1077,6 +1078,12 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, logana
                 saved_restored = False
                 logger.exception("Failed to move %s back to /etc/sonic/config_db.json; not reloading the staged "
                                  "configuration", LAG_CONFIG_DB_BACKUP)
+        elif backup_started:
+            try:
+                # Only this attempt's copy can be there: config_db.json itself was not changed yet.
+                duthost.shell(f"rm -f {LAG_CONFIG_DB_BACKUP}")
+            except BaseException:
+                logger.exception("Failed to remove %s", LAG_CONFIG_DB_BACKUP)
         if running_changed and saved_restored:
             try:
                 config_reload(duthost, config_source='config_db', safe_reload=True,
