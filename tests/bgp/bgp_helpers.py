@@ -669,22 +669,12 @@ def get_ptf_recv_port(duthost, vm_name, tbinfo, multi_vrf_topo=False):
     """
     Get ptf receive port
     """
+    # Capture/traffic endpoints come from the topology, not transient LLDP advertisements.
+    # Both standard and multi-VRF (converged peer) minigraphs retain logical peer names (vm_name).
     mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
-    if multi_vrf_topo:
-        # In multi-VRF topologies, resolve the converged host container and peer interface from topology data.
-        vrf_data = tbinfo["topo"]["properties"]["convergence_data"]
-        host_map = {vrf: host for host, vrfs in vrf_data["convergence_mapping"].items() for vrf in vrfs}
-        host = host_map[vm_name]
-        peer_config = vrf_data["converged_peers"][host]["vrf"][vm_name]
-        host_if = [k for k in peer_config.keys() if "Ethernet" in k][0]
-        ports = [port for port, neighbor in mg_facts['minigraph_neighbors'].items()
-                 if neighbor['name'] == host and neighbor.get('port') == host_if]
-        pytest_assert(ports, "No minigraph ports connect to neighbor {} {}".format(host, host_if))
-    else:
-        # Capture/traffic endpoints come from the topology, not transient LLDP advertisements.
-        ports = [port for port, neighbor in mg_facts['minigraph_neighbors'].items()
-                 if neighbor['name'] == vm_name]
-        pytest_assert(ports, "No minigraph ports connect to neighbor {}".format(vm_name))
+    ports = [port for port, neighbor in mg_facts['minigraph_neighbors'].items()
+             if neighbor['name'] == vm_name]
+    pytest_assert(ports, "No minigraph ports connect to neighbor {}".format(vm_name))
     return [mg_facts['minigraph_ptf_indices'][port] for port in ports]
 
 
