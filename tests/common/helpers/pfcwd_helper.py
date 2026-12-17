@@ -945,7 +945,10 @@ def send_tx_egress(traffic_inst, action, verify, async_mode=False, pkt_count=Non
                log_file=log_file, is_python3=True, async_mode=async_mode)
 
 
-def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports):
+LAG_CONFIG_DB_BACKUP = "/tmp/pfcwd_lag_config_db_backup.json"
+
+
+def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, loganalyzer=None):
     """Shut down all LAG members except the selected port so that PFC watchdog
     testing runs over a single link while keeping the port-channel up
     (min-links=1).
@@ -953,9 +956,18 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports):
     Multi-asic-aware: uses minigraph_portchannels (frontend port names on both
     single-asic and multi-asic) instead of config_facts['PORTCHANNEL_MEMBER']
     (which on multi-asic is keyed by asic-internal names like Ethernet1/1
-    that don't match the frontend names in test_ports/vm_neighbors). All DUT
-    config edits go through namespace-aware CLI/sonic-db-cli; no on-disk
-    config_db.json edits, so restore can revert via config_reload.
+    that don't match the frontend names in test_ports/vm_neighbors).
+
+    teammgrd applies min_links only when it creates a LAG, so on single-asic
+    DUTs the running CONFIG_DB, with min_links lowered and the member shutdowns
+    added, is staged in config_db.json and applied by config_reload, which
+    recreates the LAG and keeps the runtime settings of earlier fixtures. The
+    saved config_db.json is put back right after that reload, so a later
+    reload or boot gets the original configuration. Multi-asic DUTs keep the
+    runtime edits through namespace-aware CLI/sonic-db-cli.
+
+    Passing the `loganalyzer` fixture suppresses syslog analysis for the duration
+    of the reload, as in restore_original_config.
     """
     if ports[selected_port]['test_port_type'] != 'portchannel':
         return None, None, None
@@ -999,18 +1011,70 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports):
                         neigh_port_channel, po_config['activePorts'],
                         po_config.get('minLinks'), min_links)
                     break
-        vm_host.eos_config(lines=['port-channel min-links 1'],
-                           parents=[f'int {neigh_port_channel}'])
 
-    # Namespace-aware CLI option: '' on single-asic, '-n asicN' on multi-asic.
-    ns = duthost.get_port_asic_instance(selected_port).cli_ns_option
-    # Drop min-links to 1 so the LAG stays up while N-1 members are shut.
-    duthost.shell(
-        f"sonic-db-cli -s --authenticate {ns} CONFIG_DB hset 'PORTCHANNEL|{portChannel}' min_links 1")
-    for port in portChannelMembers:
-        if port == selected_port:
-            continue
-        duthost.shell(f"sudo config interface {ns} shutdown {port}")
+    # A fixture's teardown does not run when its setup fails, so undo the changes on any failure.
+    peer_changed = backup_made = running_changed = False
+    try:
+        if isinstance(vm_host, EosHost):
+            peer_changed = True
+            vm_host.eos_config(lines=['port-channel min-links 1'],
+                               parents=[f'int {neigh_port_channel}'])
+
+        if not duthost.is_multi_asic:
+            # A runtime CONFIG_DB update of min_links is not applied to the running LAG, which
+            # would then go down when the other members are shut.
+            cmd_data = f'.PORTCHANNEL["{portChannel}"].min_links = "1"'
+            for port in portChannelMembers:
+                if port == selected_port:
+                    continue
+                cmd_data += f' | .PORT["{port}"].admin_status = "down"'
+            duthost.shell(f"cp -p /etc/sonic/config_db.json {LAG_CONFIG_DB_BACKUP}")
+            backup_made = True
+            # Stage from the running CONFIG_DB (as 'config save' does) in a private directory that
+            # is removed also when a step fails.
+            duthost.shell("d=$(mktemp -d) && trap 'rm -rf $d' EXIT && "
+                          "sonic-cfggen -d --print-data > $d/running.json && "
+                          f"jq '{cmd_data}' $d/running.json > $d/staged.json && "
+                          "cp $d/staged.json /etc/sonic/config_db.json")
+            running_changed = True
+            config_reload(duthost, config_source='config_db', safe_reload=True,
+                          check_intf_up_ports=True, wait_for_bgp=True,
+                          ignore_loganalyzer=loganalyzer)
+            # Only the reload needs the staged file: a later reload or boot gets the saved one.
+            duthost.shell(f"mv {LAG_CONFIG_DB_BACKUP} /etc/sonic/config_db.json")
+            return vm_host, neigh_port_channel, min_links
+
+        # Namespace-aware CLI option: '' on single-asic, '-n asicN' on multi-asic.
+        ns = duthost.get_port_asic_instance(selected_port).cli_ns_option
+        # Drop min-links to 1 so the LAG stays up while N-1 members are shut.
+        running_changed = True
+        duthost.shell(
+            f"sonic-db-cli -s --authenticate {ns} CONFIG_DB hset 'PORTCHANNEL|{portChannel}' min_links 1")
+        for port in portChannelMembers:
+            if port == selected_port:
+                continue
+            duthost.shell(f"sudo config interface {ns} shutdown {port}")
+    except BaseException:
+        # Best effort, so that the original failure (also pytest's Failed) is the one raised.
+        if peer_changed:
+            try:
+                vm_host.eos_config(lines=[f'port-channel min-links {min_links}'],
+                                   parents=[f'int {neigh_port_channel}'])
+            except BaseException:
+                logger.exception("Failed to restore min-links of %s on %s", neigh_port_channel, peer_device)
+        if backup_made:
+            try:
+                duthost.shell(f"mv {LAG_CONFIG_DB_BACKUP} /etc/sonic/config_db.json")
+            except BaseException:
+                logger.exception("Failed to move %s back to /etc/sonic/config_db.json", LAG_CONFIG_DB_BACKUP)
+        if running_changed:
+            try:
+                config_reload(duthost, config_source='config_db', safe_reload=True,
+                              check_intf_up_ports=True, wait_for_bgp=True,
+                              ignore_loganalyzer=loganalyzer)
+            except BaseException:
+                logger.exception("Failed to reload the original DUT configuration")
+        raise
 
     return vm_host, neigh_port_channel, min_links
 
@@ -1019,9 +1083,10 @@ def restore_original_config(duthost, selected_port, vm_host, neigh_port_channel,
                             loganalyzer=None):
     """Revert LAG/min-links edits made by shutdown_lag_members.
 
-    Since shutdown_lag_members modifies running CONFIG_DB only (no on-disk
-    edits), config_reload from the on-disk config_db is sufficient to bring
-    members back up and restore the original min_links.
+    shutdown_lag_members changes the running CONFIG_DB only (it puts the saved
+    config_db.json back right after its own reload), so config_reload from the
+    on-disk config_db brings members back up and restores the original
+    min_links, also when restoring the peer fails.
 
     Passing the `loganalyzer` fixture suppresses syslog analysis for the duration of the
     reload, which bounces containers and makes monit's memory_checker probe log benign
@@ -1030,13 +1095,14 @@ def restore_original_config(duthost, selected_port, vm_host, neigh_port_channel,
     if ports[selected_port]['test_port_type'] != 'portchannel':
         return
 
-    if isinstance(vm_host, EosHost):
-        vm_host.eos_config(lines=[f'port-channel min-links {min_links}'],
-                           parents=[f'int {neigh_port_channel}'])
-
-    config_reload(duthost, config_source='config_db', safe_reload=True,
-                  check_intf_up_ports=True, wait_for_bgp=True,
-                  ignore_loganalyzer=loganalyzer)
+    try:
+        if isinstance(vm_host, EosHost):
+            vm_host.eos_config(lines=[f'port-channel min-links {min_links}'],
+                               parents=[f'int {neigh_port_channel}'])
+    finally:
+        config_reload(duthost, config_source='config_db', safe_reload=True,
+                      check_intf_up_ports=True, wait_for_bgp=True,
+                      ignore_loganalyzer=loganalyzer)
 
 
 def _is_multi_member_lag(duthost, port, ports):
