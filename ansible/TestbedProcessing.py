@@ -55,6 +55,7 @@ args = parser.parse_args()
 main_file = "group_vars/vm_host/main.yml"
 vmHostCreds_file = "group_vars/vm_host/creds.yml"
 labLinks_file = "files/sonic_lab_links.csv"
+testbed_csv_file = "testbed.csv"
 testbed_file = "testbed.yaml"
 devices_file = "files/sonic_lab_devices.csv"
 console_links_file = "files/sonic_lab_console_links.csv"
@@ -76,6 +77,7 @@ backupList = []
 backupList.append(main_file)
 backupList.append(vmHostCreds_file)
 backupList.append(labLinks_file)
+backupList.append(testbed_csv_file)
 backupList.append(testbed_file)
 backupList.append(devices_file)
 backupList.append(console_links_file)
@@ -301,24 +303,27 @@ def makeTestbed(data, outfile):
     csv_columns = ("# conf-name,group-name,topo,ptf_image_name,ptf,ptf_ip,ptf_ipv6,server,vm_base,dut,comment,"
                    "use_converged_peers")
     topology = data
-    csv_file = outfile
+    yamlResults = []
 
     try:
-        with open(csv_file, "w") as f:
-            f.write(csv_columns + "\n")
+        with open(outfile, "w") as f:
             for group, groupDetails in topology.items():
                 confName = group
                 groupName = groupDetails.get("group-name")
                 topo = groupDetails.get("topo")
                 ptf_image_name = groupDetails.get("ptf_image_name")
                 ptf_ip = groupDetails.get("ptf_ip")
+                ptf_extra_mgmt_ip = groupDetails.get("ptf_extra_mgmt_ip")
+                netns_mgmt_ip = groupDetails.get("netns_mgmt_ip")
                 ptf_ipv6 = groupDetails.get("ptf_ipv6")
                 server = groupDetails.get("server")
                 vm_base = groupDetails.get("vm_base")
                 dut = groupDetails.get("dut")
                 ptf = groupDetails.get("ptf")
+                inv_name = groupDetails.get("inv_name", "lab")
+                auto_recover = groupDetails.get("auto_recover", True)
                 comment = groupDetails.get("comment")
-                use_converged_peers = str(groupDetails.get("use_converged_peers", False)).lower()
+                use_converged_peers = groupDetails.get("use_converged_peers", False)
 
                 # catch empty types
                 if not groupName:
@@ -329,6 +334,10 @@ def makeTestbed(data, outfile):
                     ptf_image_name = ""
                 if not ptf_ip:
                     ptf_ip = ""
+                if not ptf_extra_mgmt_ip:
+                    ptf_extra_mgmt_ip = ""
+                if not netns_mgmt_ip:
+                    netns_mgmt_ip = ""
                 if not ptf_ipv6:
                     ptf_ipv6 = ""
                 if not server:
@@ -341,19 +350,29 @@ def makeTestbed(data, outfile):
                     ptf = ""
                 if not comment:
                     comment = ""
-                # dut is a list for multi-dut testbed, convert it to string
-                if type(dut) is not str:
-                    dut = dut.__str__()
-                dut = dut.replace(",", ";")
-                dut = dut.replace(" ", "")
-
-                row = confName + "," + groupName + "," + topo + "," + ptf_image_name + "," + ptf + \
-                    "," + ptf_ip + "," + ptf_ipv6 + "," + server + \
-                    "," + vm_base + "," + dut + "," + comment + "," + use_converged_peers
-                f.write(row + "\n")
+                result = {
+                    "conf-name": confName,
+                    "group-name": groupName,
+                    "topo": topo,
+                    "ptf_image_name": ptf_image_name,
+                    "ptf": ptf,
+                    "ptf_ip": ptf_ip,
+                    "ptf_extra_mgmt_ip": ptf_extra_mgmt_ip,
+                    "netns_mgmt_ip": netns_mgmt_ip,
+                    "ptf_ipv6": ptf_ipv6,
+                    "server": server,
+                    "vm_base": vm_base,
+                    "dut": dut,
+                    "inv_name": inv_name,
+                    "auto_recover": auto_recover,
+                    "comment": comment,
+                    "use_converged_peers": use_converged_peers,
+                }
+                yamlResults.append(result)
+            f.write("---\n")
+            yaml.dump(yamlResults, stream=f, default_flow_style=False)
     except IOError:
         print("I/O error: issue creating testbed.yaml")
-
 
 """
 makeSonicLabLinks(data, outfile)
@@ -1182,6 +1201,11 @@ def main():
     print("\tCREATING SONIC LAB DEVICES: " + args.basedir + devices_file)
     # Generate sonic_lab_devices.csv (DEVICES)
     makeSonicLabDevices(devices, args.basedir + devices_file)
+    print("\tREMOVING LEGACY TEST BED: " + args.basedir + testbed_csv_file)
+    try:
+        os.remove(args.basedir + testbed_csv_file)
+    except FileNotFoundError:
+        pass
     print("\tCREATING SONIC LAB CONSOLE LINKS: " + args.basedir + console_links_file)
     # Generate sonic_lab_console_links.csv (DEVICES)
     makeSonicLabConsoleLinks(devices, args.basedir + console_links_file)
