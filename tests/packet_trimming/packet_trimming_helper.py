@@ -1735,13 +1735,14 @@ def ensure_block_queue_buffer_profile(duthost, block_queue_profile):
         False if the platform already defined it.
     """
     exists = duthost.shell(
-        f"redis-cli -n 4 exists 'BUFFER_PROFILE|{block_queue_profile}'")["stdout"].strip()
+        f"sonic-db-cli -s CONFIG_DB exists 'BUFFER_PROFILE|{block_queue_profile}'")["stdout"].strip()
     if exists == "1":
         return False
 
     pool = TRIM_QUEUE_PROFILE_CONFIG["pool"]
     fields = f"pool {pool} size {FALLBACK_BLOCK_QUEUE_RESERVED_BYTES} dynamic_th {DYNAMIC_TH}"
-    duthost.shell(f"redis-cli -n 4 hset 'BUFFER_PROFILE|{block_queue_profile}' {fields}")
+    duthost.shell(f"sonic-db-cli -s --authenticate -- CONFIG_DB hset "
+                  f"'BUFFER_PROFILE|{block_queue_profile}' {fields}")
     logger.info(f"Created missing blocking-queue buffer profile '{block_queue_profile}': {fields}")
     return True
 
@@ -1820,7 +1821,7 @@ def delete_buffer_queue_for_block_queue(duthost, interfaces, block_queue_id):
         interfaces = [interfaces]
 
     for interface in interfaces:
-        duthost.shell(f"redis-cli -n 4 del 'BUFFER_QUEUE|{interface}|{block_queue_id}'")
+        duthost.shell(f"sonic-db-cli -s --authenticate CONFIG_DB del 'BUFFER_QUEUE|{interface}|{block_queue_id}'")
         logger.info(f"Removed blocking-queue BUFFER_QUEUE|{interface}|{block_queue_id} during teardown")
 
 
@@ -1838,7 +1839,7 @@ def delete_created_block_queue_buffer_profiles(duthost, profiles):
         profiles (set or list): Buffer profile names created during setup
     """
     for profile in sorted(set(p for p in profiles if p)):
-        duthost.shell(f"redis-cli -n 4 del 'BUFFER_PROFILE|{profile}'")
+        duthost.shell(f"sonic-db-cli -s --authenticate CONFIG_DB del 'BUFFER_PROFILE|{profile}'")
         logger.info(f"Deleted on-demand blocking-queue buffer profile '{profile}' during teardown")
 
 
@@ -1931,7 +1932,7 @@ def delete_buffer_queue_for_trim_queue(duthost, interfaces, trim_queue_id=None):
         interfaces = [interfaces]
 
     for interface in interfaces:
-        duthost.shell(f"redis-cli -n 4 del 'BUFFER_QUEUE|{interface}|{trim_queue_id}'")
+        duthost.shell(f"sonic-db-cli -s --authenticate CONFIG_DB del 'BUFFER_QUEUE|{interface}|{trim_queue_id}'")
         logger.info(f"Removed trimming-queue BUFFER_QUEUE|{interface}|{trim_queue_id} during teardown")
 
 

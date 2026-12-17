@@ -1799,7 +1799,7 @@ class QosSaiBase(QosBase):
 
         def icmp_session_keys(tor_host, db):
             keys = tor_host.shell(
-                "sonic-db-cli {} KEYS 'ICMP_ECHO_SESSION_TABLE:*'".format(db)
+                "sonic-db-cli -s {} KEYS 'ICMP_ECHO_SESSION_TABLE:*'".format(db)
             )['stdout_lines']
             return [key.strip() for key in keys if key.strip()]
 

@@ -406,18 +406,20 @@ def test_buffer_pg(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_fro
     # Check whether the COUNTERS_PG_NAME_MAP exists. Skip ASIC_DB checking if it isn't
     pg_name_map = make_dict_from_output_lines(dut_asic.run_redis_cmd(
         argv=redis_cli_argv(dut_asic, 'COUNTERS_DB', use_tcp=False) + ['hgetall', 'COUNTERS_PG_NAME_MAP']))
+    config_cli = redis_cli_argv(dut_asic, 'CONFIG_DB', use_tcp=False)
     cable_length_map = make_dict_from_output_lines(dut_asic.run_redis_cmd(
-        argv=redis_cli_argv(dut_asic, 'CONFIG_DB', use_tcp=False) + ['hgetall', 'CABLE_LENGTH|AZURE']))
+        argv=config_cli + ['hgetall', 'CABLE_LENGTH|AZURE']))
 
     configdb_ports = [x.split('|')[1] for x in dut_asic.run_redis_cmd(
         argv=["sonic-db-cli", '-s', 'CONFIG_DB', 'keys', 'PORT|*'])]
     profiles_checked = {}
     lossless_pool_oid = None
     buffer_profile_asic_info = None
+    asic_cli = None
     admin_up_ports = set()
     for port in configdb_ports:
         port_config = make_dict_from_output_lines(dut_asic.run_redis_cmd(
-            argv=redis_cli_argv(dut_asic, 'CONFIG_DB', use_tcp=False) + ['hgetall', 'PORT|{}'.format(port)]))
+            argv=config_cli + ['hgetall', 'PORT|{}'.format(port)]))
         is_port_up = port_config.get('admin_status') == 'up'
 
         # Check if we should validate buffer configuration for this port
@@ -466,7 +468,7 @@ def test_buffer_pg(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_fro
                 cable_length = cable_length_map[port]
                 speed = port_config['speed']
                 profile_info = make_dict_from_output_lines(dut_asic.run_redis_cmd(
-                    argv=redis_cli_argv(dut_asic, 'CONFIG_DB', use_tcp=False) + ['hgetall', expected_profile[1:-1]]))
+                    argv=config_cli + ['hgetall', expected_profile[1:-1]]))
 
                 # Compare entire profile info with expected values
                 expected_profile_info = DEFAULT_LOSSLESS_PROFILES[(speed, cable_length)]
@@ -478,8 +480,10 @@ def test_buffer_pg(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_fro
                     # Further check the buffer profile in ASIC_DB
                     buffer_profile_key = dut_asic.run_redis_cmd(
                         argv=["sonic-db-cli", '-s', 'ASIC_DB', 'keys', '*{}*'.format(buffer_profile_oid)])[0]
+                    if asic_cli is None:
+                        asic_cli = redis_cli_argv(dut_asic, 'ASIC_DB', use_tcp=False)
                     buffer_profile_asic_info = make_dict_from_output_lines(dut_asic.run_redis_cmd(
-                        argv=redis_cli_argv(dut_asic, 'ASIC_DB', use_tcp=False) + ['hgetall', buffer_profile_key]))
+                        argv=asic_cli + ['hgetall', buffer_profile_key]))
                     pytest_assert(
                         buffer_profile_asic_info['SAI_BUFFER_PROFILE_ATTR_XON_TH'] == profile_info['xon'] and
                         buffer_profile_asic_info['SAI_BUFFER_PROFILE_ATTR_XOFF_TH'] == profile_info['xoff'] and
