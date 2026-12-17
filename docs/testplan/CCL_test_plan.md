@@ -10,7 +10,7 @@ This test plan validates Collective Communication Library (CCL) performance on d
 |---|---|
 | Transport | RoCEv2 |
 | IB MTU | 4096 B |
-| RDMA Message Size | 128 KB, 1 MB, 1024 MB |
+| RDMA Message Size | 128 MB, 256 MB, 512 MB, 1024 MB |
 | QPs per rank pair | 1, 4, 8 |
 | Congestion control (CC) mode | **PFC** and **PFC + DCQCN** (both tested; see Congestion Control Modes) |
 | DSCP – data traffic | 3 (lossless queue 3) |
