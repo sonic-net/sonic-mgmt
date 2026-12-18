@@ -229,8 +229,8 @@ def test_bgp_max_prefix_behavior(duthosts, rand_one_dut_hostname, af):
     Test BGP max-prefix behavior for IPv4 and IPv6 peers:
     1. Find a neighbor with active routes
     2. Configure strict max-prefix limit below current routes
-    3. Verify session goes down
-    4. Remove strict max-prefix config and clear session
+    3. Verify the session goes Idle and max-prefix overflow is logged
+    4. Remove strict max-prefix config
     5. Apply warning-only configuration
     6. Verify session stays up and continues to receive routes above limit
     """
@@ -276,11 +276,8 @@ def test_bgp_max_prefix_behavior(duthosts, rand_one_dut_hostname, af):
                 f"Failed to configure max-prefix limit for {target_neighbor}"
             )
 
-            restart_bgp_session(duthost, neighbor=target_neighbor)
-
-            # Wait past administrative clear for bgpd to trip MAXPFXEXCEED and hold peer Idle
             pytest_assert(
-                wait_until(60, 2, 5, check_bgp_session_state, duthost, target_neighbor, "idle"),
+                wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor, "idle"),
                 f"BGP session for {target_neighbor} should be down due to max-prefix violation"
             )
 
