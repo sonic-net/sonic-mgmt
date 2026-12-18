@@ -45,29 +45,6 @@
 - fail: msg="sonic version other than 202205 does not support incremental update and dry run"
   when: "'20220531' not in fanout_sonic_version['build_version'] and (incremental is defined or dry_run is defined)"
 
-- name: parse SONiC release YYYYMM from build_version
-  set_fact:
-    fanout_release_ym: >-
-      {{
-        (
-          fanout_sonic_version['build_version']
-          | regex_search('(?<![0-9a-fA-F])20[1-9]\d(?:0[1-9]|1[0-2])')
-          | default('0', true)
-        ) | int
-      }}
-
-- name: fail on unsupported SONiC fanout build_version
-  fail:
-    msg: "Unsupported SONiC fanout build_version: {{ fanout_sonic_version['build_version'] }}"
-  when:
-    - not is_cisco_env
-    - "'20181130' not in fanout_sonic_version['build_version']"
-    - "'20201231' not in fanout_sonic_version['build_version']"
-    - "'20220531' not in fanout_sonic_version['build_version']"
-    - not ('internal' in fanout_sonic_version['build_version'] and (fanout_release_ym | int) == 0)
-    - not ('master' in fanout_sonic_version['build_version'] and (fanout_release_ym | int) == 0)
-    - (fanout_release_ym | int) < 202300
-
 - name: deploy SONiC fanout with image version 201811
   include_tasks:
     sonic/fanout_sonic_201811.yml
@@ -95,30 +72,27 @@
         sonic/fanout_sonic_dry_run_202205.yml
       when: dry_run is defined
   when: >
-    ('20220531' in fanout_sonic_version['build_version'] or
-    ('internal' in fanout_sonic_version['build_version'] and (fanout_release_ym | int) == 0)) and
+    ('20220531' in fanout_sonic_version['build_version'] or 'internal' in fanout_sonic_version['build_version']) and
     not is_cisco_env
 
-- name: deploy SONiC fanout with image version 2023
+- name: deploy SONiC fanout with image version 202311
   block:
     - name: deploy SONiC fanout not incremental and not dry_run
       include_tasks:
         sonic/fanout_sonic_202311.yml
       when: dry_run is not defined and incremental is not defined
   when: >
-    (fanout_release_ym | int) >= 202300 and
-    (fanout_release_ym | int) < 202400 and
+    '2023' in fanout_sonic_version['build_version'] and
     not is_cisco_env
 
-- name: deploy SONiC fanout with image version 2024
+- name: deploy SONiC fanout with image version 202405 or 202411
   block:
     - name: deploy SONiC fanout not incremental and not dry_run with 2024 images
       include_tasks:
         sonic/fanout_sonic_202405.yml
       when: dry_run is not defined and incremental is not defined
   when: >
-    (fanout_release_ym | int) >= 202400 and
-    (fanout_release_ym | int) < 202500 and
+    '2024' in fanout_sonic_version['build_version'] and
     not is_cisco_env
 
 - name: deploy SONiC fanout with image version 202505
@@ -128,8 +102,7 @@
         sonic/fanout_sonic_202505.yml
       when: dry_run is not defined and incremental is not defined
   when: >
-    (fanout_release_ym | int) >= 202500 and
-    (fanout_release_ym | int) < 202511 and
+    '202505' in fanout_sonic_version['build_version'] and
     not is_cisco_env
 
 - name: deploy SONiC fanout CISCO minimal (Multi-SKU)
@@ -140,16 +113,21 @@
       when: "dry_run is not defined"
   when: is_cisco_env
 
-- name: deploy SONiC fanout with image version 202511 and later
+- name: deploy SONiC fanout with latest template (202511 and later)
   block:
     - name: deploy SONiC fanout not incremental and not dry_run with latest template
       include_tasks:
         sonic/fanout_sonic_latest.yml
       when: dry_run is not defined and incremental is not defined
-  when: >
-    ((fanout_release_ym | int) >= 202511 or
-    ('master' in fanout_sonic_version['build_version'] and (fanout_release_ym | int) == 0)) and
-    not is_cisco_env
+  when:
+    - not is_cisco_env
+    - "'20181130' not in fanout_sonic_version['build_version']"
+    - "'20201231' not in fanout_sonic_version['build_version']"
+    - "'20220531' not in fanout_sonic_version['build_version']"
+    - "'internal' not in fanout_sonic_version['build_version']"
+    - "'2023' not in fanout_sonic_version['build_version']"
+    - "'2024' not in fanout_sonic_version['build_version']"
+    - "'202505' not in fanout_sonic_version['build_version']"
 
 - name: provision console switch on SONiC console fanout (from serial links)
   include_tasks:
