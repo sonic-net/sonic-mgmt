@@ -116,12 +116,12 @@ def is_srv6_supported(duthost):
 
     def crm_counters_ready():
         routes = duthost.shell("crm show resources ipv4 route", module_ignore_errors=True)
-        return "CRM counters are not ready" not in routes["stdout"]
+        return routes["rc"] == 0 and "CRM counters are not ready" not in routes["stdout"]
 
     def srv6_row_read():
         nonlocal result
         result = duthost.shell("crm show resources srv6-my-sid-entry", module_ignore_errors=True)
-        return "CRM counters are not ready" not in result["stdout"]
+        return result["rc"] == 0 and "CRM counters are not ready" not in result["stdout"]
 
     # The CRM counters stay empty until orchagent polls them, which takes up to one polling interval (300 seconds by
     # default) after a config reload. Wait for them, otherwise SRv6 would be reported as not supported. Wait for the
