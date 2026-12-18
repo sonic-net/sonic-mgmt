@@ -351,9 +351,12 @@ def _ptf_portmap_file(duthost, ptfhost, tbinfo):
         file.write("# ptf host interface @ switch front port name\n")
         ptf_port_map = []
         for port in portList:
-            if "Ethernet-Rec" not in port or "Ethernet-IB" not in port:
-                index = mg_facts['minigraph_ptf_indices'][port]
-                ptf_port_map.append("{}@{}\n".format(index, port))
+            if "Ethernet-Rec" in port or "Ethernet-IB" in port or "Ethernet-BP" in port:
+                continue
+            if port not in mg_facts['minigraph_ptf_indices']:
+                continue
+            index = mg_facts['minigraph_ptf_indices'][port]
+            ptf_port_map.append("{}@{}\n".format(index, port))
         file.writelines(ptf_port_map)
 
     ptfhost.copy(src=portMapFile, dest="/root/")
