@@ -22,7 +22,7 @@ pytestmark = [
     pytest.mark.topology("any"),
     pytest.mark.disable_loganalyzer,
     pytest.mark.usefixtures(
-        "rand_one_dut_hostname",
+        "enum_rand_one_per_hwsku_frontend_hostname",
         "setup_gnmi_ntp_client_server",
         "check_dut_timestamp",
     ),
@@ -112,10 +112,11 @@ def _check_buffer_queues_cnt(duthost, client, iface):
         return False
 
 
-def test_gnmi_queue_buffer_cnt(rand_one_dut_hostname, gnmi_tls):  # noqa: F811
+def test_gnmi_queue_buffer_cnt(duthosts, enum_rand_one_per_hwsku_frontend_hostname, gnmi_tls):  # noqa: F811
     """
     Check number of queue counters
     """
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     duthost = gnmi_tls.duthost
     client = gnmi_tls.pygnmi_client
     if duthost.is_supervisor_node():

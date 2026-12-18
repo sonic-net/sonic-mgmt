@@ -51,7 +51,7 @@ def vrf_config(request, duthost, ptfhost):
 
 
 @pytest.fixture(scope="module", autouse=True)
-def setup_vrf_configuration(duthosts, rand_one_dut_hostname, vrf_config):
+def setup_vrf_configuration(duthosts, enum_rand_one_per_hwsku_frontend_hostname, vrf_config):
     """
     This fixture runs before gnmi_tls to ensure VRF config is in place.
     Only default and mgmt VRFs are supported.
@@ -61,7 +61,7 @@ def setup_vrf_configuration(duthosts, rand_one_dut_hostname, vrf_config):
     agent address misconfiguration during VRF transition. Hence SNMP services
     are stopped before toggling mgmt VRF and restarted after.
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     vrf_name = vrf_config["vrf"]
     mgmt_vrf_enabled = is_mgmt_vrf_enabled(duthost)
     original_vrf = duthost.shell('sonic-db-cli CONFIG_DB hget "GNMI|gnmi" vrf')["stdout"]
@@ -154,15 +154,19 @@ def wait_bgp_neighbor(duthost):
     )
 
 
-def test_gnmi_configdb_incremental_01(gnmi_tls, rand_one_dut_hostname, vrf_config):  # noqa: F811
+def test_gnmi_configdb_incremental_01(duthosts, enum_rand_one_per_hwsku_frontend_hostname, vrf_config):  # noqa: F811
     """
     Verify GNMI native write, incremental config for configDB
     Toggle interface admin status
     """
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     duthost = gnmi_tls.duthost
     client = gnmi_tls.pygnmi_client
     if duthost.is_supervisor_node():
-        pytest.skip("gnmi test relies on port data not present on supervisor card '%s'" % rand_one_dut_hostname)
+        pytest.skip(
+            "gnmi test relies on port data not present on supervisor card"
+            " '%s'" % enum_rand_one_per_hwsku_frontend_hostname
+        )
     interface = get_first_interface(duthost, [vrf_config["dut_intf"]])
     assert interface is not None, "Invalid interface"
     path_list = ["/sonic-db:CONFIG_DB/localhost/PORT/%s/admin_status" % (interface)]
@@ -374,15 +378,19 @@ def test_gnmi_configdb_streaming_onchange_02(gnmi_tls, vrf_config):  # noqa: F81
         assert "bgp_asn" in result["localhost"], "Invalid result: " + match
 
 
-def test_gnmi_configdb_full_replace_01(gnmi_tls, rand_one_dut_hostname, vrf_config):  # noqa: F811
+def test_gnmi_configdb_full_replace_01(duthosts, enum_rand_one_per_hwsku_frontend_hostname, vrf_config):  # noqa: F811
     """
     Verify GNMI native write, full config replace for configDB
     Toggle interface admin status
     """
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     duthost = gnmi_tls.duthost
     client = gnmi_tls.pygnmi_client
     if duthost.is_supervisor_node():
-        pytest.skip("gnmi test relies on port data not present on supervisor card '%s'" % rand_one_dut_hostname)
+        pytest.skip(
+            "gnmi test relies on port data not present on supervisor card"
+            " '%s'" % enum_rand_one_per_hwsku_frontend_hostname
+        )
     interface = get_first_interface(duthost, [vrf_config["dut_intf"]])
     assert interface is not None, "Invalid interface"
 

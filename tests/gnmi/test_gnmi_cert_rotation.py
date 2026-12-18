@@ -44,9 +44,9 @@ def _gnmi_get_ok(duthost, ptfhost):
         return False
 
 
-def test_gnmi_not_exit(duthosts, rand_one_dut_hostname, localhost):
+def test_gnmi_not_exit(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost):
     """The gnmi server stays up when its certs are missing."""
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
 
     duthost.service(name=env.gnmi_container, state="stopped")
@@ -67,9 +67,9 @@ def test_gnmi_not_exit(duthosts, rand_one_dut_hostname, localhost):
     apply_cert_config(duthost)
 
 
-def test_gnmi_post_cert_del(duthosts, rand_one_dut_hostname, ptfhost, localhost):
+def test_gnmi_post_cert_del(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, localhost):
     """With certs a request succeeds; after deleting certs it fails."""
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
 
     pytest_assert(wait_until(30, 5, 0, _gnmi_get_ok, duthost, ptfhost), "gnmi request should complete with certs")
@@ -82,9 +82,9 @@ def test_gnmi_post_cert_del(duthosts, rand_one_dut_hostname, ptfhost, localhost)
         wait_tcp_connection(localhost, duthost.mgmt_ip, env.gnmi_port, timeout_s=60)
 
 
-def test_gnmi_post_cert_add(duthosts, rand_one_dut_hostname, ptfhost, localhost):
+def test_gnmi_post_cert_add(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, localhost):
     """With no certs a request fails; after rotating certs it succeeds."""
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
 
     archive_gnmi_certs(duthost)
@@ -110,11 +110,11 @@ def test_gnmi_post_cert_add(duthosts, rand_one_dut_hostname, ptfhost, localhost)
         )
 
 
-def test_gnmi_cert_rotate(duthosts, rand_one_dut_hostname, ptfhost, localhost):
+def test_gnmi_cert_rotate(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, localhost):
     """A serving gnmi server keeps serving after its certs are hot-rotated (no
     feature restart). Complements test_mimic_hwproxy_cert_rotation, which rotates
     across a feature disable/enable and checks capabilities rather than a GET."""
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
 
     pytest_assert(wait_until(30, 5, 0, _gnmi_get_ok, duthost, ptfhost), "gnmi request should complete with certs")

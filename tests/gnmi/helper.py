@@ -116,12 +116,13 @@ def recover_cert_config(duthost, stopped_programs=None):
         env.gnmi_process,
     )
     kill_container_processes(duthost, processes)
-    # Restore only the programs that apply_cert_config explicitly stopped
-    if stopped_programs:
-        for program in stopped_programs:
-            logger.info("Restarting supervisord program: %s", program)
-            dut_command = "docker exec %s supervisorctl start %s" % (env.gnmi_container, program)
-            duthost.shell(dut_command, module_ignore_errors=True)
+    programs_to_start = list(stopped_programs or [])
+    if env.gnmi_program not in programs_to_start and not check_gnmi_status(duthost):
+        programs_to_start.append(env.gnmi_program)
+    for program in programs_to_start:
+        logger.info("Restarting supervisord program: %s", program)
+        dut_command = "docker exec %s supervisorctl start %s" % (env.gnmi_container, program)
+        duthost.shell(dut_command, module_ignore_errors=True)
 
     # Remove gnmi client cert common name
     del_gnmi_client_common_name(duthost, "test.client.gnmi.sonic")
@@ -176,7 +177,7 @@ def build_pygnmi_client(duthost, cert_name: str = "gnmiclient", timeout: int = 3
     """
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
     return PygnmiClient(
-        duthost.mgmt_ip,
+        duthost.facts.get("dut_ip_ptfnet_add", duthost.mgmt_ip),
         env.gnmi_port,
         ca_cert=os.path.abspath("gnmiCA.pem"),
         client_cert=os.path.abspath(f"{cert_name}.crt"),
@@ -199,7 +200,8 @@ def wait_for_gnmi_server(duthost) -> None:
     client = build_pygnmi_client(duthost, timeout=3)
 
     def server_accepts_certs() -> bool:
-        client.capabilities()
+        with client:
+            client.capabilities()
         return True
 
     pytest_assert(
