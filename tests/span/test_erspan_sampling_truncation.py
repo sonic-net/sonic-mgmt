@@ -16,24 +16,28 @@ from erspan_helpers import (
     collect_erspan_packets,
     create_erspan_session_config,
     assert_mirror_session_config_db_fields,
-    mirror_session_config_db_exists,
+    config_db_key_exists,
+    remove_mirror_session,
+    sample_bindings,
+    wait_for_sample_binding,
 )
 
 logger = logging.getLogger(__name__)
 
 pytestmark = [
-    pytest.mark.topology('t0'),
+    pytest.mark.topology('any'),
     pytest.mark.disable_memory_utilization,
 ]
 
 DEFAULT_TRUNCATE_SIZE = 128
 DEFAULT_SAMPLE_RATE = 50000
+SAMPLING_TRUNCATION_PACKET_SIZE = 1500
 
-# Number of probe packets for truncation checks
-TRUNCATION_PROBE_COUNT = 1000
 # Batch sends and raise the ptf_nn_agent socket send timeout
 SEND_BATCH_SIZE = 1000
 SEND_SOCKET_TIMEOUT_MS = 30000
+# DUT forwards TX probes once; the peer must not route them back.
+PROBE_TTL = 2
 
 
 def _assert_mirror_len(observed_len, original_len, truncate_size):
@@ -57,29 +61,28 @@ def _relax_nn_send_timeout(ptfadapter, inject_index, timeout_ms=SEND_SOCKET_TIME
     '''
     try:
         import nnpy
-        sock = ptfadapter.dataplane.ports[(0, inject_index)].packet_inject.socket
+        inject_port = ptfadapter.dataplane.port_to_tuple(inject_index)
+        sock = ptfadapter.dataplane.ports[inject_port].packet_inject.socket
         sock.setsockopt(nnpy.SOL_SOCKET, nnpy.SNDTIMEO, timeout_ms)
     except (ImportError, KeyError, AttributeError) as exc:
         logger.debug("Could not raise nn send timeout on port %s: %s", inject_index, exc)
 
 
 def _send_sampled_traffic_and_collect(ptfadapter, erspan_session, inject_index,
-                                      pktlen=100, count=None, timeout=20, eth_dst=None):
+                                      pktlen=100, count=None, timeout=20):
     '''
-    Send copies of a probe frame from PTF port `inject_index` into the DUT, then
-    return the ERSPAN frames the DUT mirrors out, captured on the PTF port wired to
-    the DUT's monitor port.
+    Send probes and collect matching ERSPAN frames on the collector port.
 
-    eth_dst is the probe's destination MAC. Both rx and tx sampling pass a unicast MAC
-    pinned by a static FDB entry to the source port (probe_dst_mac): rx injects on the
-    source port (ingress-sampled, then same-port dropped) and tx injects on the peer
-    tx_ingress port (forwarded out the source port, egress-sampled).
+    RX originals are discarded; TX originals leave the mirrored source port.
     '''
-    gre_ports = [erspan_session['gre_egress_index']]
-    src_mac = ptfadapter.dataplane.get_mac(0, inject_index)
+    gre_ports = erspan_session['gre_egress_indices']
+    inject_port = ptfadapter.dataplane.port_to_tuple(inject_index)
+    src_mac = ptfadapter.dataplane.get_mac(*inject_port)
     total_packets = count if count is not None else NUM_SAMPLES * erspan_session['sample_rate']
+    probe = erspan_session['probes'][inject_index]
     pkt = testutils.simple_tcp_packet(
-        pktlen=pktlen, eth_src=src_mac, eth_dst=eth_dst or 'ff:ff:ff:ff:ff:ff'
+        pktlen=pktlen, eth_src=src_mac, eth_dst=probe['eth_dst'],
+        ip_dst=probe['ip_dst'], ip_ttl=PROBE_TTL
     )
 
     ptfadapter.dataplane.flush()
@@ -87,12 +90,12 @@ def _send_sampled_traffic_and_collect(ptfadapter, erspan_session, inject_index,
     remaining = total_packets
     while remaining > 0:
         batch = min(remaining, SEND_BATCH_SIZE)
-        testutils.send(ptfadapter, inject_index, pkt, count=batch)
+        testutils.send(ptfadapter, inject_port, pkt, count=batch)
         remaining -= batch
     logger.info("Sent %d packets (pktlen=%d) from PTF port %d", total_packets, pktlen, inject_index)
 
     return collect_erspan_packets(
-        ptfadapter, gre_ports, erspan_session['mirror_session_info'], timeout=timeout)
+        ptfadapter, gre_ports, erspan_session['mirror_session_info'], timeout=timeout, expected_probe=pkt)
 
 
 def _assert_sampled_count(mirrored_count, sample_rate, label=None):
@@ -130,7 +133,6 @@ def test_switch_capability_reported_boolean(erspan_capabilities, capability_key)
 
 CREATE_CONFIG_DB_CASES = [
     pytest.param({"sample_rate": DEFAULT_SAMPLE_RATE}, False, id="sample_rate"),
-    pytest.param({"truncate_size": DEFAULT_TRUNCATE_SIZE}, True, id="truncate_size"),
     pytest.param(
         {"sample_rate": DEFAULT_SAMPLE_RATE, "truncate_size": DEFAULT_TRUNCATE_SIZE},
         True,
@@ -139,204 +141,175 @@ CREATE_CONFIG_DB_CASES = [
 ]
 
 
+def _expected_bindings(session, port, direction, sample_rate, truncate_size=None):
+    fields = {'mirror_session': session, 'sample_rate': str(sample_rate), 'admin_state': 'up'}
+    if truncate_size is not None:
+        fields['truncate_size'] = str(truncate_size)
+    directions = ('rx', 'tx') if direction == 'both' else (direction,)
+    return {(port, d): fields for d in directions}
+
+
 @pytest.mark.parametrize('sampling_direction', ['rx', 'tx', 'both'], indirect=True)
 @pytest.mark.parametrize("create_kwargs,requires_truncation", CREATE_CONFIG_DB_CASES)
 def test_create_erspan_session_config_fields(
         request,
         duthosts,
         rand_one_dut_hostname,
-        erspan_ports,
+        erspan_config_source,
         mirror_session_cleanup,
         sampling_direction,
         create_kwargs,
         requires_truncation):
     '''
-    Verify sampling/truncation flags and the direction are written to the CONFIG_DB
-    MIRROR_SESSION entry.
+    Verify sampling/truncation is on the binding, not on the shared export.
     '''
     if requires_truncation:
         request.getfixturevalue("skip_if_truncation_unsupported")
 
     duthost = duthosts[rand_one_dut_hostname]
     session_name = mirror_session_cleanup("test_create_config")
-    expected = dict(create_kwargs, direction=sampling_direction.upper())
-
-    create_erspan_session_config(
-        duthost, session_name,
-        source_port=erspan_ports['source']['name'],
+    create_session = request.getfixturevalue('create_sampled_session')
+    create_session(
+        session_name,
+        source_port=erspan_config_source,
         direction=sampling_direction,
         **create_kwargs)
 
-    assert_mirror_session_config_db_fields(duthost, session_name, expected)
+    assert_mirror_session_config_db_fields(duthost, session_name, {
+        'type': 'ERSPAN', 'src_port': None, 'direction': None, 'sample_rate': None, 'truncate_size': None})
+    assert sample_bindings(duthost) == _expected_bindings(
+        session_name, erspan_config_source, sampling_direction, **create_kwargs)
 
 
 @pytest.mark.parametrize('sampling_direction', ['rx', 'tx', 'both'], indirect=True)
 def test_remove_erspan_session_with_sampling(
+        request,
         duthosts,
         rand_one_dut_hostname,
-        erspan_ports,
+        erspan_config_source,
         mirror_session_cleanup,
         sampling_direction):
     '''
-    Verify removing a sampled session deletes its CONFIG_DB MIRROR_SESSION key.
+    Verify removing the binding leaves the export available for separate removal.
     '''
     duthost = duthosts[rand_one_dut_hostname]
     session_name = mirror_session_cleanup("test_remove_session")
-    create_erspan_session_config(
-        duthost, session_name, sample_rate=256,
-        source_port=erspan_ports['source']['name'],
+    create_session = request.getfixturevalue('create_sampled_session')
+    create_session(
+        session_name, sample_rate=256,
+        source_port=erspan_config_source,
         direction=sampling_direction)
+    assert sample_bindings(duthost) == _expected_bindings(session_name, erspan_config_source, sampling_direction, 256)
+    duthost.command('config mirror_session sample remove {} {} {}'.format(
+        session_name, erspan_config_source, sampling_direction))
+    wait_for_sample_binding(duthost, erspan_config_source, sampling_direction, enabled=False)
+    assert not sample_bindings(duthost)
+    assert config_db_key_exists(duthost, 'MIRROR_SESSION|' + session_name)
     duthost.command('config mirror_session remove {}'.format(session_name))
     pytest_assert(
-        not mirror_session_config_db_exists(duthost, session_name),
+        not config_db_key_exists(duthost, 'MIRROR_SESSION|' + session_name),
         "MIRROR_SESSION|{} should not exist after removal".format(session_name)
     )
 
 
-@pytest.mark.parametrize("invalid_rate", [1])
-def test_invalid_sample_rate_rejected(duthosts, rand_one_dut_hostname, mirror_session_cleanup, invalid_rate):
+@pytest.mark.parametrize("invalid_rate", [None, 0, 1], ids=['missing', 'zero', 'one'])
+def test_invalid_sample_rate_rejected(duthosts, rand_one_dut_hostname, mirror_session_cleanup,
+                                      erspan_config_source, invalid_rate):
     '''
-    Verify the CLI rejects an out-of-range sample_rate (non-zero exit code).
-
-    Steps: attempt to create a session with an invalid sample_rate; assert rc != 0.
+    Truncation does not make the sampling rate optional; 0 and 1 are invalid, too.
     '''
     duthost = duthosts[rand_one_dut_hostname]
     session_name = mirror_session_cleanup("test_invalid_sr")
     result = create_erspan_session_config(
-        duthost, session_name, sample_rate=invalid_rate, module_ignore_errors=True)
+        duthost, session_name, erspan_config_source, 'rx', sample_rate=invalid_rate,
+        truncate_size=DEFAULT_TRUNCATE_SIZE, module_ignore_errors=True)
     pytest_assert(
-        result['rc'] != 0,
-        "CLI should reject invalid sample_rate={} but command succeeded".format(invalid_rate)
+        result['rc'] != 0 and '--sample_rate' in result['stderr'],
+        "Expected a sample_rate error for {}, got {}".format(invalid_rate, result['stderr'])
     )
+    assert not sample_bindings(duthost)
 
 
-@pytest.mark.parametrize("invalid_size", [32, 63, 9217])
-def test_invalid_truncate_size_rejected(duthosts, rand_one_dut_hostname, mirror_session_cleanup, invalid_size):
+@pytest.mark.parametrize("invalid_size", [0, 32, 63, 9217])
+def test_invalid_truncate_size_rejected(duthosts, rand_one_dut_hostname, mirror_session_cleanup,
+                                        erspan_config_source, invalid_size):
     '''
     Verify the CLI rejects an out-of-range truncate_size (non-zero exit code).
 
-    Steps: attempt to create a session with an invalid truncate_size; assert rc != 0.
+    Steps: attempt to add a binding with an invalid truncate_size; assert rc != 0.
     '''
     duthost = duthosts[rand_one_dut_hostname]
     session_name = mirror_session_cleanup("test_invalid_ts")
     result = create_erspan_session_config(
-        duthost, session_name, truncate_size=invalid_size, module_ignore_errors=True)
+        duthost, session_name, erspan_config_source, 'rx', sample_rate=2,
+        truncate_size=invalid_size, module_ignore_errors=True)
     pytest_assert(
-        result['rc'] != 0,
-        "CLI should reject invalid truncate_size={} but command succeeded".format(invalid_size)
+        result['rc'] != 0 and '--truncate_size' in result['stderr'],
+        "Expected a truncate_size error for {}, got {}".format(invalid_size, result['stderr'])
     )
-
-
-def test_sample_rate_zero_disables_sampling(duthosts, rand_one_dut_hostname, mirror_session_cleanup):
-    """
-    Verify sample_rate=0 is accepted and semantically equivalent to omitting the flag:
-    the field MUST NOT be written to CONFIG_DB. orchagent treats absence as "no sampling".
-    """
-    duthost = duthosts[rand_one_dut_hostname]
-    session_name = mirror_session_cleanup("test_sr_zero")
-    result = create_erspan_session_config(
-        duthost, session_name, sample_rate=0, module_ignore_errors=True)
-    pytest_assert(
-        result["rc"] == 0,
-        "CLI should accept sample_rate=0 (disabled), got rc={} stderr={}".format(
-            result["rc"], result.get("stderr", "")
-        )
-    )
-    assert_mirror_session_config_db_fields(duthost, session_name, {"sample_rate": ""})
-
-
-def test_truncate_size_zero_disables_truncation(duthosts, rand_one_dut_hostname, mirror_session_cleanup):
-    """
-    Verify truncate_size=0 is accepted and semantically equivalent to omitting the flag:
-    the field MUST NOT be written to CONFIG_DB, and orchagent treats absence as "no
-    truncation".
-    """
-    duthost = duthosts[rand_one_dut_hostname]
-    session_name = mirror_session_cleanup("test_ts_zero")
-    result = create_erspan_session_config(
-        duthost, session_name, truncate_size=0, module_ignore_errors=True)
-    pytest_assert(
-        result["rc"] == 0,
-        "CLI should accept truncate_size=0 (disabled), got rc={} stderr={}".format(
-            result["rc"], result.get("stderr", "")
-        )
-    )
-    assert_mirror_session_config_db_fields(duthost, session_name, {"truncate_size": ""})
+    assert not sample_bindings(duthost)
 
 
 @pytest.mark.parametrize('sampling_direction', ['rx', 'tx', 'both'], indirect=True)
 def test_show_mirror_session_displays_new_columns(
+        request,
         duthosts,
         rand_one_dut_hostname,
-        erspan_ports,
+        erspan_config_source,
         mirror_session_cleanup,
         skip_if_truncation_unsupported,
         sampling_direction):
     '''
-    Verify 'show mirror_session' lists sample_rate and truncate_size in the
-    session's own row.
-
-    Steps: create a session with sample_rate=512, truncate_size=128 and the parametrized
-    direction; run 'show mirror_session'; locate the session row; assert 512 and 128
-    are in its fields.
+    Verify 'show mirror_session sample' lists the policy once per source and direction.
     '''
     duthost = duthosts[rand_one_dut_hostname]
     session_name = mirror_session_cleanup("test_show_cols")
-    create_erspan_session_config(
-        duthost, session_name, sample_rate=512, truncate_size=128,
-        source_port=erspan_ports['source']['name'],
+    create_session = request.getfixturevalue('create_sampled_session')
+    create_session(
+        session_name, sample_rate=512, truncate_size=128,
+        source_port=erspan_config_source,
         direction=sampling_direction)
-    output = duthost.shell("show mirror_session")['stdout']
-    rows = [ln for ln in output.splitlines()
-            if ln.split() and ln.split()[0] == session_name]
-    pytest_assert(
-        len(rows) == 1,
-        "Expected exactly one '{}' row in show mirror_session, got:\n{}".format(
-            session_name, output)
-    )
-    fields = rows[0].split()
-    pytest_assert(
-        '512' in fields,
-        "Session row should list sample_rate 512, row: {!r}".format(rows[0])
-    )
-    pytest_assert(
-        '128' in fields,
-        "Session row should list truncate_size 128, row: {!r}".format(rows[0])
-    )
+    rows = duthost.show_and_parse('show mirror_session sample')
+    actual = [(r['source port'], r['direction'], r['admin state'], r['sample rate'], r['truncate size'])
+              for r in rows if r['mirror session'] == session_name]
+    directions = ('rx', 'tx') if sampling_direction == 'both' else (sampling_direction,)
+    assert sorted(actual) == [(erspan_config_source, direction, 'up', '512', '128') for direction in directions]
 
 
 @pytest.mark.parametrize('sampling_direction', ['rx', 'tx', 'both'], indirect=True)
 def test_erspan_sampling_config_high_rate(
+        request,
         duthosts,
         rand_one_dut_hostname,
-        erspan_ports,
+        erspan_config_source,
         mirror_session_cleanup,
         sampling_direction):
     '''
     Verify a sample_rate (1:50000) is accepted and stored in CONFIG_DB.
 
-    Steps: create a session with --sample_rate 50000 and the parametrized direction;
+    Steps: add a binding with --sample_rate 50000 and the parametrized direction;
     assert CONFIG_DB sample_rate == 50000.
     '''
     duthost = duthosts[rand_one_dut_hostname]
     session_name = mirror_session_cleanup("test_high_rate")
-    create_erspan_session_config(
-        duthost, session_name, sample_rate=DEFAULT_SAMPLE_RATE,
-        source_port=erspan_ports['source']['name'],
+    create_session = request.getfixturevalue('create_sampled_session')
+    create_session(
+        session_name, sample_rate=DEFAULT_SAMPLE_RATE,
+        source_port=erspan_config_source,
         direction=sampling_direction)
-    assert_mirror_session_config_db_fields(
-        duthost, session_name, {"sample_rate": DEFAULT_SAMPLE_RATE})
+    assert sample_bindings(duthost) == _expected_bindings(
+        session_name, erspan_config_source, sampling_direction, DEFAULT_SAMPLE_RATE)
 
 
 @pytest.mark.parametrize(
     "erspan_session, pktlen",
     [
-        ({'truncate_size': 128}, 1500),
-        ({'truncate_size': 256}, 1500),
-        ({'truncate_size': 128}, 64),
-        ({'truncate_size': 256}, 64),
-        ({'truncate_size': 128}, 128),
-        ({'truncate_size': 256}, 256),
+        ({'sample_rate': 2, 'truncate_size': 128}, 1500),
+        ({'sample_rate': 2, 'truncate_size': 256}, 1500),
+        ({'sample_rate': 2, 'truncate_size': 128}, 64),
+        ({'sample_rate': 2, 'truncate_size': 256}, 64),
+        ({'sample_rate': 2, 'truncate_size': 128}, 128),
+        ({'sample_rate': 2, 'truncate_size': 256}, 256),
     ],
     ids=[
         'truncate128-pktlen1500',
@@ -356,23 +329,16 @@ def test_erspan_truncation_packet_size(
         erspan_session,
         pktlen):
     '''
-    Verify ERSPAN truncation across packet sizes. truncate_size with no sample_rate
-    implies 1:1 sampling, so every probe is mirrored. Each mirrored frame length must
-    be within MIRROR_LEN_TOLERANCE of ENCAP_OVERHEAD + min(pktlen, truncate_size),
-    covering pktlen >, <, and == truncate_size.
+    Verify truncation with 1:2 sampling for frames below, at and above the limit.
 
-    Steps: configure truncate_size only; send TRUNCATION_PROBE_COUNT pktlen-byte frames
-    from the source port; assert every mirrored frame length matches the model.
+    Check the sampled count and validate every mirrored frame's length
+    against the encapsulation model and tolerance.
     '''
     truncate_size = erspan_session['truncate_size']
     packets = _send_sampled_traffic_and_collect(
         ptfadapter, erspan_session, erspan_session['source_index'],
-        pktlen=pktlen, count=TRUNCATION_PROBE_COUNT, timeout=5,
-        eth_dst=erspan_session['probe_dst_mac'])
-    pytest_assert(
-        len(packets) == TRUNCATION_PROBE_COUNT,
-        "Expected {} mirrored frames (truncate_size with no sample_rate implies 1:1 sampling), got {}".format(
-            TRUNCATION_PROBE_COUNT, len(packets)))
+        pktlen=pktlen)
+    _assert_sampled_count(len(packets), erspan_session['sample_rate'])
 
     for pkt_bytes in packets:
         _assert_mirror_len(len(pkt_bytes), pktlen, truncate_size)
@@ -397,8 +363,7 @@ def test_erspan_sampling_rx_direction(
     '''
     sample_rate = erspan_session['sample_rate']
     packets = _send_sampled_traffic_and_collect(
-        ptfadapter, erspan_session, erspan_session['source_index'],
-        eth_dst=erspan_session['probe_dst_mac'])
+        ptfadapter, erspan_session, erspan_session['source_index'])
     mirrored_count = len(packets)
     logger.info("RX sampling test: rate=1:%d, mirrored=%d, expected=[%d, %d]",
                 sample_rate, mirrored_count, MIN_EXPECTED_SAMPLES, MAX_EXPECTED_SAMPLES)
@@ -425,8 +390,7 @@ def test_erspan_sampling_rx_with_truncation(
     sample_rate = erspan_session['sample_rate']
     truncate_size = erspan_session['truncate_size']
     packets = _send_sampled_traffic_and_collect(
-        ptfadapter, erspan_session, erspan_session['source_index'], pktlen=1500,
-        eth_dst=erspan_session['probe_dst_mac'])
+        ptfadapter, erspan_session, erspan_session['source_index'], pktlen=SAMPLING_TRUNCATION_PACKET_SIZE)
     mirrored_count = len(packets)
     logger.info("RX sampling+truncation: rate=1:%d, mirrored=%d", sample_rate, mirrored_count)
 
@@ -435,7 +399,7 @@ def test_erspan_sampling_rx_with_truncation(
 
     # Verify each mirrored frame is truncated to the configured size
     for pkt_bytes in packets:
-        _assert_mirror_len(len(pkt_bytes), 1500, truncate_size)
+        _assert_mirror_len(len(pkt_bytes), SAMPLING_TRUNCATION_PACKET_SIZE, truncate_size)
 
 
 @pytest.mark.parametrize('erspan_session',
@@ -446,25 +410,20 @@ def test_erspan_sampling_rx_with_truncation(
 def test_erspan_sampling_tx_direction(
         skip_if_vs_platform,
         skip_if_egress_sampling_unsupported,
-        skip_if_no_tx_ingress,
         ptfadapter,
         erspan_session):
     '''
     Verify TX (egress) sampling emits ERSPAN at the configured 1:N ratio (mirrored
     count within [9500, 10500]).
 
-    direction=tx binds the egress mirror to the source port, so only traffic *leaving*
-    it is mirrored. We inject unicast on a peer VLAN member, addressed to a MAC pinned by
-    a static FDB entry to the source port, so the DUT forwards each frame out that port
-    (egress) only, triggering the mirror without VLAN-wide broadcast flooding.
+    Inject on the peer; the probe route forwards frames out the mirrored source.
 
     Steps: configure sample_rate=N, direction=tx; inject NUM_SAMPLES x N unicast frames
     on the peer (tx_ingress) port; assert the mirrored count is within [9500, 10500].
     '''
     sample_rate = erspan_session['sample_rate']
     packets = _send_sampled_traffic_and_collect(
-        ptfadapter, erspan_session, erspan_session['tx_ingress_index'],
-        eth_dst=erspan_session['probe_dst_mac'])
+        ptfadapter, erspan_session, erspan_session['tx_ingress_index'])
     mirrored_count = len(packets)
     logger.info("TX sampling test: rate=1:%d, mirrored=%d, expected=[%d, %d]",
                 sample_rate, mirrored_count, MIN_EXPECTED_SAMPLES, MAX_EXPECTED_SAMPLES)
@@ -479,7 +438,6 @@ def test_erspan_sampling_tx_with_truncation(
         skip_if_vs_platform,
         skip_if_egress_sampling_unsupported,
         skip_if_truncation_unsupported,
-        skip_if_no_tx_ingress,
         ptfadapter,
         erspan_session):
     '''
@@ -487,15 +445,14 @@ def test_erspan_sampling_tx_with_truncation(
     [9500, 10500] and each frame truncated to ~ENCAP_OVERHEAD + truncate_size.
 
     Steps: configure sample_rate=256, truncate_size=128, direction=tx; inject
-    NUM_SAMPLES x 256 1500B unicast frames (dst PROBE_UNICAST_DST_MAC) on the
+    NUM_SAMPLES x 256 1500B unicast frames on the
     tx_ingress peer port so the DUT forwards them out the source port (egress);
     assert count and per-frame truncated length.
     '''
     sample_rate = erspan_session['sample_rate']
     truncate_size = erspan_session['truncate_size']
     packets = _send_sampled_traffic_and_collect(
-        ptfadapter, erspan_session, erspan_session['tx_ingress_index'], pktlen=1500,
-        eth_dst=erspan_session['probe_dst_mac'])
+        ptfadapter, erspan_session, erspan_session['tx_ingress_index'], pktlen=SAMPLING_TRUNCATION_PACKET_SIZE)
     mirrored_count = len(packets)
     logger.info("TX sampling+truncation: rate=1:%d, truncate=%d, mirrored=%d",
                 sample_rate, truncate_size, mirrored_count)
@@ -503,7 +460,7 @@ def test_erspan_sampling_tx_with_truncation(
     _assert_sampled_count(mirrored_count, sample_rate)
 
     for pkt_bytes in packets:
-        _assert_mirror_len(len(pkt_bytes), 1500, truncate_size)
+        _assert_mirror_len(len(pkt_bytes), SAMPLING_TRUNCATION_PACKET_SIZE, truncate_size)
 
 
 @pytest.mark.parametrize('erspan_session',
@@ -515,7 +472,6 @@ def test_erspan_sampling_both_direction(
         skip_if_vs_platform,
         skip_if_ingress_sampling_unsupported,
         skip_if_egress_sampling_unsupported,
-        skip_if_no_tx_ingress,
         ptfadapter,
         erspan_session):
     '''
@@ -533,14 +489,12 @@ def test_erspan_sampling_both_direction(
     sample_rate = erspan_session['sample_rate']
 
     rx_packets = _send_sampled_traffic_and_collect(
-        ptfadapter, erspan_session, erspan_session['source_index'],
-        eth_dst=erspan_session['probe_dst_mac'])
+        ptfadapter, erspan_session, erspan_session['source_index'])
     logger.info("BOTH RX leg: rate=1:%d, mirrored=%d", sample_rate, len(rx_packets))
     _assert_sampled_count(len(rx_packets), sample_rate, label="BOTH RX leg")
 
     tx_packets = _send_sampled_traffic_and_collect(
-        ptfadapter, erspan_session, erspan_session['tx_ingress_index'],
-        eth_dst=erspan_session['probe_dst_mac'])
+        ptfadapter, erspan_session, erspan_session['tx_ingress_index'])
     logger.info("BOTH TX leg: rate=1:%d, mirrored=%d", sample_rate, len(tx_packets))
     _assert_sampled_count(len(tx_packets), sample_rate, label="BOTH TX leg")
 
@@ -554,7 +508,6 @@ def test_erspan_sampling_both_with_truncation(
         skip_if_ingress_sampling_unsupported,
         skip_if_egress_sampling_unsupported,
         skip_if_truncation_unsupported,
-        skip_if_no_tx_ingress,
         ptfadapter,
         erspan_session):
     '''
@@ -570,22 +523,20 @@ def test_erspan_sampling_both_with_truncation(
     truncate_size = erspan_session['truncate_size']
 
     rx_packets = _send_sampled_traffic_and_collect(
-        ptfadapter, erspan_session, erspan_session['source_index'], pktlen=1500,
-        eth_dst=erspan_session['probe_dst_mac'])
+        ptfadapter, erspan_session, erspan_session['source_index'], pktlen=SAMPLING_TRUNCATION_PACKET_SIZE)
     logger.info("BOTH+trunc RX leg: rate=1:%d, truncate=%d, mirrored=%d",
                 sample_rate, truncate_size, len(rx_packets))
     _assert_sampled_count(len(rx_packets), sample_rate, label="BOTH RX leg")
     for pkt_bytes in rx_packets:
-        _assert_mirror_len(len(pkt_bytes), 1500, truncate_size)
+        _assert_mirror_len(len(pkt_bytes), SAMPLING_TRUNCATION_PACKET_SIZE, truncate_size)
 
     tx_packets = _send_sampled_traffic_and_collect(
-        ptfadapter, erspan_session, erspan_session['tx_ingress_index'], pktlen=1500,
-        eth_dst=erspan_session['probe_dst_mac'])
+        ptfadapter, erspan_session, erspan_session['tx_ingress_index'], pktlen=SAMPLING_TRUNCATION_PACKET_SIZE)
     logger.info("BOTH+trunc TX leg: rate=1:%d, truncate=%d, mirrored=%d",
                 sample_rate, truncate_size, len(tx_packets))
     _assert_sampled_count(len(tx_packets), sample_rate, label="BOTH TX leg")
     for pkt_bytes in tx_packets:
-        _assert_mirror_len(len(pkt_bytes), 1500, truncate_size)
+        _assert_mirror_len(len(pkt_bytes), SAMPLING_TRUNCATION_PACKET_SIZE, truncate_size)
 
 
 @pytest.mark.parametrize('erspan_session',
@@ -608,19 +559,22 @@ def test_erspan_session_remove_stops_mirroring(
     '''
     duthost = duthosts[rand_one_dut_hostname]
     src_port = erspan_session['source_index']
-    gre_ports = [erspan_session['gre_egress_index']]
-    src_mac = ptfadapter.dataplane.get_mac(0, src_port)
+    gre_ports = erspan_session['gre_egress_indices']
+    inject_port = ptfadapter.dataplane.port_to_tuple(src_port)
+    src_mac = ptfadapter.dataplane.get_mac(*inject_port)
 
-    duthost.command('config mirror_session remove {}'.format(erspan_session['session_name']))
+    remove_mirror_session(duthost, erspan_session['session_name'])
 
+    probe = erspan_session['probes'][src_port]
     inner_pkt = testutils.simple_tcp_packet(
-        pktlen=100, eth_src=src_mac, eth_dst='ff:ff:ff:ff:ff:ff'
+        pktlen=100, eth_src=src_mac, eth_dst=probe['eth_dst'], ip_dst=probe['ip_dst'], ip_ttl=PROBE_TTL
     )
 
     ptfadapter.dataplane.flush()
-    testutils.send(ptfadapter, src_port, inner_pkt, count=1000)
+    testutils.send(ptfadapter, inject_port, inner_pkt, count=1000)
 
-    packets = collect_erspan_packets(ptfadapter, gre_ports, erspan_session['mirror_session_info'], timeout=3)
+    packets = collect_erspan_packets(ptfadapter, gre_ports, erspan_session['mirror_session_info'], timeout=3,
+                                     expected_probe=inner_pkt)
     pytest_assert(
         len(packets) == 0,
         "Should not receive ERSPAN packets after session removal, got {}".format(len(packets))
