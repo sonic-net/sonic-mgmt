@@ -86,7 +86,8 @@ class Device:
         words = shlex.split(command)
         output = ""
         if words[0] == "sonic-db-cli":
-            assert words.pop(1) == "-s"
+            socket_flag = words.pop(1)
+            assert socket_flag == "-s"
             authenticated = words[1] == "--authenticate"
             if authenticated:
                 words.pop(1)
