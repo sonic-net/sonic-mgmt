@@ -54,6 +54,19 @@ GOOD = N * 9 // 10         # a delivered arm of N counts at least this many copi
 KNOWN_HARMLESS_LOG = [
     r".*meta_sai_on_port_state_change_single.*unexpected type: SAI_OBJECT_TYPE_TUNNEL.*",
 ]
+# An image without sonic-net/sonic-swss#4999 treats a refused tunnel map type as a SAI failure: orchagent logs it,
+# marks itself unhealthy and logs it again every second until it restarts, and removes the null map at teardown.
+# log_clean ignores these once vlan_tunnel_maps_refusal has read a refusal on the DUT, so the capability skip stays
+# the verdict.
+VLAN_MAPS_REFUSED_LOG = [
+    r".*ERR swss#orchagent: .*Encountered failure in (create|remove) operation, SAI API: SAI_API_TUNNEL,.*",
+    r".*ERR swss#orchagent: .*Can't (create|remove a) tunnel map object.*",
+    r".*ERR swss#orchagent: .*can't remove null object id.*",
+    r".*ERR syncd#syncd: .*attr: SAI_TUNNEL_MAP_ATTR_TYPE: .*",
+    r".*ERR syncd#syncd: .*Unsupported tunnel map type.*",
+    r".*ERR syncd#syncd: .*Error in executing SAI failure dump.*",
+]
+_vlan_maps_refused = set()     # hostnames whose SAI refused the VLAN tunnel map types in the current module
 # fdbsyncd sends an L2_NEXTHOP_GROUP delete for every kernel nexthop id that goes (a PortChannel RIF flap removes the
 # routed nexthops); orchagent logs ERR for the ids that were never L2 nexthop groups. No state is left behind.
 L2NHG_DEL_NOISE_LOG = [
@@ -1013,6 +1026,7 @@ def vlan_tunnel_maps_refusal(duthost, dut_vtep, timeout=60):
     types = seen[-1] if seen else None
     if types is None or set(types) & set(VLAN_TUNNEL_MAP_TYPES):
         return ""
+    _vlan_maps_refused.add(duthost.hostname)
     return "{}: the ASIC_DB VxLAN tunnel of VTEP {} has tunnel maps {} and none of type {}".format(
         NO_VLAN_TUNNEL_MAPS, dut_vtep, types, " or ".join(VLAN_TUNNEL_MAP_TYPES))
 
@@ -1082,22 +1096,30 @@ def raw_payloads(ptfadapter):
 @contextlib.contextmanager
 def log_clean(request, duthost, phase, ignore=KNOWN_HARMLESS_LOG):
     """LogAnalyzer around a module fixture's setup or teardown phase, which the per-test analyzer does not cover. Off
-    when the run disables log analysis (--disable_loganalyzer)."""
-    if request.config.getoption("--disable_loganalyzer"):
-        yield
-        return
-    prev = getattr(duthost, "loganalyzer", None)
-    la = LogAnalyzer(ansible_host=duthost,
-                     marker_prefix="{}_{}".format(request.module.__name__.rsplit(".", 1)[-1], phase))
-    la.load_common_config()
-    la.ignore_regex.extend(ignore)
-    marker = la.init()
+    when the run disables log analysis (--disable_loganalyzer). After a VLAN tunnel map refusal on the DUT it also
+    ignores VLAN_MAPS_REFUSED_LOG; the module's teardown phase ends that, since the config reload after the module
+    restarts orchagent."""
     try:
-        yield
-        la.analyze(marker)
+        if request.config.getoption("--disable_loganalyzer"):
+            yield
+            return
+        prev = getattr(duthost, "loganalyzer", None)
+        la = LogAnalyzer(ansible_host=duthost,
+                         marker_prefix="{}_{}".format(request.module.__name__.rsplit(".", 1)[-1], phase))
+        la.load_common_config()
+        la.ignore_regex.extend(ignore)
+        marker = la.init()
+        try:
+            yield
+            if duthost.hostname in _vlan_maps_refused:
+                la.ignore_regex.extend(VLAN_MAPS_REFUSED_LOG)
+            la.analyze(marker)
+        finally:
+            # the LogAnalyzer constructor makes itself duthost.loganalyzer
+            duthost.loganalyzer = prev
     finally:
-        # the LogAnalyzer constructor makes itself duthost.loganalyzer
-        duthost.loganalyzer = prev
+        if phase == "teardown":
+            _vlan_maps_refused.discard(duthost.hostname)
 
 
 class Steps(object):

@@ -1307,9 +1307,7 @@ def reachable_not_probed(r, ptfadapter, duthost):
     entry = host_kernel_neigh(duthost)
     if not entry.endswith("REACHABLE"):
         return None
-    swss_apply(duthost, [{RESOLVE_KEY: {"mac": HOST_MAC}, "OP": "SET"}], name="vxlan_evpn_resolve")
-    start = time.time()
-    probes = answer_as_host(r, ptfadapter, lambda: time.time() - start >= UNPROBED_CHECK_S)
+    probes, _start = write_resolve_and_answer(r, ptfadapter, duthost, UNPROBED_CHECK_S)
     logger.info("ARP requests for %s within %s s of a resolve request on REACHABLE (%s): %d",
                 HOST_IP, UNPROBED_CHECK_S, entry, len(probes))
     return None if probes else entry
@@ -1325,11 +1323,13 @@ def arp(op, src_mac, src_ip, dst_mac, dst_ip, eth_dst):
     return Ether(dst=eth_dst, src=src_mac) / ARP(op=op, hwsrc=src_mac, psrc=src_ip, hwdst=dst_mac, pdst=dst_ip)
 
 
-def answer_as_host(r, ptfadapter, stop, check_every=1.0, max_s=600):
-    """Answer, as the host, every ARP request for HOST_IP that the DUT sends out H0 from now on, until stop() (called
-    every check_every seconds) is true. Returns the times (time.time()) of the requests seen."""
+def answer_as_host(r, ptfadapter, stop, check_every=1.0, max_s=600, flush=True):
+    """Answer, as the host, every ARP request for HOST_IP that the DUT sends out H0 from now on (with flush=False,
+    also those already queued), until stop() (called every check_every seconds) is true. Returns the times
+    (time.time()) of the requests seen."""
     dp, seen = ptfadapter.dataplane, []
-    dp.flush()   # requests queued before this call are not this window's
+    if flush:
+        dp.flush()   # requests queued before this call are not this window's
     start = next_check = time.time()
     while time.time() - start < max_s:
         res = dp.poll(device_number=0, port_number=r.p_h0, timeout=0.2)
@@ -1343,6 +1343,17 @@ def answer_as_host(r, ptfadapter, stop, check_every=1.0, max_s=600):
                 return seen
             next_check = time.time() + check_every
     raise AssertionError("answering ARP as {} did not end within {} s".format(HOST_IP, max_s))
+
+
+def write_resolve_and_answer(r, ptfadapter, duthost, window_s):
+    """Write RESOLVE_KEY by hand and answer ARP as the host for window_s seconds after the write returns; returns the
+    request times and the window's start. The PTF queue is flushed before the write, not after: a DUT that probes
+    as soon as nbrmgrd reads the key sends its request before swss_apply returns."""
+    ptfadapter.dataplane.flush()
+    swss_apply(duthost, [{RESOLVE_KEY: {"mac": HOST_MAC}, "OP": "SET"}], name="vxlan_evpn_resolve")
+    start = time.time()
+    probes = answer_as_host(r, ptfadapter, lambda: time.time() - start >= window_s, flush=False)
+    return probes, start
 
 
 def syslog_since(duthost, marker, pattern):
@@ -1467,10 +1478,8 @@ def test_neigh_resolve_after_mac_age_out(evpn_rig, ptfadapter):
             pytest.fail("not exercised: {} not on {} with no {} within 60 s of the aging time going back".format(
                 HOST_MAC, r.h0, RESOLVE_KEY))
         entry = host_kernel_neigh(d)
-        swss_apply(d, [{RESOLVE_KEY: {"mac": HOST_MAC}, "OP": "SET"}], name="vxlan_evpn_resolve")
         hand_key = True
-        start = time.time()
-        probes = answer_as_host(r, ptfadapter, lambda: time.time() - start >= REPROBE_WINDOW_S)
+        probes, start = write_resolve_and_answer(r, ptfadapter, d, REPROBE_WINDOW_S)
         if not probes and entry.endswith("REACHABLE"):
             raise ResolveNotProbed(not_probed_reason(
                 entry, "a resolve request for {} drew no ARP request in {} s".format(HOST_IP, REPROBE_WINDOW_S)))

@@ -415,7 +415,8 @@ def build_rig(r, ptfadapter, added_aav):
         leaves_l3(r)
     if r.vs:
         # the vs SAI ages a learned MAC fdb_aging_time after its first frame, however often the host sends, and the
-        # age-out makes orchagent re-resolve the host's neighbours by ARP/ND, which the PTF never answers
+        # age-out's resolve request clears NUD_PERMANENT from the hosts' static kernel neighbours
+        # (sonic-net/sonic-swss#5318), which then need an ARP/ND answer the PTF never sends
         age = db_hget(d, "APPL_DB", "SWITCH_TABLE:switch", "fdb_aging_time") or "600"
         rb.on_teardown("first", "FDB aging", lambda: swss_apply(
             d, [{"SWITCH_TABLE:switch": {"fdb_aging_time": age}, "OP": "SET"}], name="vxlan_irb_age"))
