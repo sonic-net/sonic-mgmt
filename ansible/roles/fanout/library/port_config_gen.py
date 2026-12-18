@@ -220,7 +220,35 @@ class PortConfigGenerator(object):
                     pass
 
         ini_path = os.path.join(hwsku_dir, self.PORT_CONF_FILENAME)
+        if not os.path.isfile(ini_path):
+            # Multi-ASIC hwskus may only have a port_config.ini per ASIC (<hwsku>/<N>/port_config.ini)
+            asic_ini_paths = [os.path.join(hwsku_dir, d, self.PORT_CONF_FILENAME)
+                              for d in natsorted(os.listdir(hwsku_dir)) if d.isdigit()]
+            asic_ini_paths = [p for p in asic_ini_paths if os.path.isfile(p)]
+            if asic_ini_paths:
+                port_config = {}
+                for asic_ini_path in asic_ini_paths:
+                    asic_port_config = self._read_from_port_config(asic_ini_path)
+                    duplicates = set(port_config) & set(asic_port_config)
+                    if duplicates:
+                        raise ValueError("Duplicate port aliases %s in %s" %
+                                         (sorted(duplicates), asic_ini_path))
+                    self._merge_asic_hwsku_json(os.path.dirname(asic_ini_path), asic_port_config)
+                    port_config.update(asic_port_config)
+                return port_config
         return self._read_from_port_config(ini_path)
+
+    def _merge_asic_hwsku_json(self, asic_dir, asic_port_config):
+        """Add the per-port link settings of <hwsku>/<N>/hwsku.json (e.g. link_training) to the port config."""
+        hwsku_json_path = os.path.join(asic_dir, self.HWSKU_JSON)
+        if not os.path.isfile(hwsku_json_path):
+            return
+        with open(hwsku_json_path) as f:
+            interfaces = json.load(f).get(self.INTF_KEY, {})
+        for cfg in asic_port_config.values():
+            for key in ("fec", "link_training", "autoneg"):
+                if key in interfaces.get(cfg['name'], {}):
+                    cfg[key] = interfaces[cfg['name']][key]
 
     def init_platform(self):
         self.fanout_asic_type = self._get_asic_type()
