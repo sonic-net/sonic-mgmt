@@ -277,7 +277,7 @@ def _parse_routes_on_csonic_host(
     detail_routes = None
     if exp_community:
         detail_command = (
-            'vtysh -c "show bgp vrf {} {} unicast json"'
+            'vtysh -c "show bgp vrf {} {} unicast detail json"'
             .format(host.bgp_vrf, afi)
         )
         detail_result = host.command(detail_command, verbose=False)
@@ -313,8 +313,10 @@ def _parse_routes_on_csonic_host(
                 .format(prefix))
         peer_paths = [
             path for path in paths
-            if isinstance(path, dict) and path.get('peerId')
-            and str(ipaddress.IPAddress(path['peerId'])).lower()
+            if isinstance(path, dict)
+            and isinstance(path.get('peer'), dict)
+            and path['peer'].get('peerId')
+            and str(ipaddress.IPAddress(path['peer']['peerId'])).lower()
             == str(ipaddress.IPAddress(peer_ip)).lower()
         ]
         if not peer_paths:
@@ -322,13 +324,14 @@ def _parse_routes_on_csonic_host(
                 'cSONiC route detail for {} has no path from peer {}'
                 .format(prefix, peer_ip))
         communities = {
-            community
+            re.sub(r'[-_]', '', str(community)).lower()
             for path in peer_paths
             for community in path.get('community', {}).get('list', [])
         }
         matched = next(
             (community for community in exp_community
-             if community in communities), None)
+             if re.sub(r'[-_]', '', str(community)).lower()
+             in communities), None)
         if matched is not None:
             routes[prefix] = matched
     return routes
@@ -710,7 +713,9 @@ def check_and_log_routes_diff(duthost, neigh_hosts, orig_routes_on_all_nbrs,
                 aspaths = routes_dut[route]
                 # Filter out routes announced by this neigh
                 skip = False
-                if isinstance(first_host, (EosHost, CsonicHost)):
+                if (isinstance(first_host, EosHost)
+                        or (isinstance(first_host, CsonicHost)
+                            and first_host.bgp_vrf)):
                     peer_asn = str(
                         neigh_hosts[hostname]['conf']['bgp']['asn'])
                     peer_asn_pattern = re.compile(

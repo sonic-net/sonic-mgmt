@@ -175,18 +175,18 @@ def test_converged_route_snapshot_filters_detailed_peer_communities():
                 'routes': {
                     '172.16.10.0/24': [
                         {
-                            'peerId': '10.0.0.31',
-                            'community': {'list': ['no-export']},
+                            'peer': {'peerId': '10.0.0.31'},
+                            'community': {'list': ['noExport']},
                         },
                         {
-                            'peerId': '10.0.0.32',
+                            'peer': {'peerId': '10.0.0.32'},
                             'community': {
-                                'list': ['1234:5678', 'no-export'],
+                                'list': ['1234:5678', 'noExport'],
                             },
                         },
                     ],
                     '172.16.20.0/24': [{
-                        'peerId': '10.0.0.32',
+                        'peer': {'peerId': '10.0.0.32'},
                         'community': {'list': ['1234:5678']},
                     }],
                 },
@@ -204,7 +204,10 @@ def test_converged_route_snapshot_filters_detailed_peer_communities():
             'vtysh -c "show bgp vrf VrfARISTA01T0 ipv4 unicast ',
             'neighbors 10.0.0.32 routes json"',
         ]),
-        'vtysh -c "show bgp vrf VrfARISTA01T0 ipv4 unicast json"',
+        ''.join([
+            'vtysh -c "show bgp vrf VrfARISTA01T0 ipv4 unicast ',
+            'detail json"',
+        ]),
     ]
 
 
@@ -569,6 +572,24 @@ def test_converged_community_diff_allows_tagged_additional_peer_route(
         }},
         4,
         ['no-export'],
+    )
+
+
+def test_ordinary_csonic_route_diff_preserves_historical_behavior(
+        monkeypatch):
+    host = CsonicHost('ordinary-csonic')
+    neighbors = _logical_peer('ARISTA01T0', host, ['10.0.0.1'])
+    monkeypatch.setattr(
+        route_checker, 'parse_rib', lambda *args: {
+            '172.16.10.0/24': ['65000'],
+        })
+
+    assert route_checker.check_and_log_routes_diff(
+        object(),
+        neighbors,
+        {'ARISTA01T0': {'172.16.10.0/24': ''}},
+        {'ARISTA01T0': {}},
+        4,
     )
 
 
