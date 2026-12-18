@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 pytestmark = [
-    pytest.mark.topology('t0', 'dualtor', 'mgmttor'),
+    pytest.mark.topology('t0', 'dualtor', 'm0', 'mx'),
     pytest.mark.disable_loganalyzer,
     # The memory_utilization plugin teardown shells out to ansible
     # via the docker-sonic-mgmt container; on Python 3.12 + pynng
