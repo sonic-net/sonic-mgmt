@@ -1,4 +1,5 @@
 from enum import Enum
+import ipaddress
 import logging
 import pytest
 import time
@@ -106,24 +107,63 @@ def setup_ntp_context(ptfhost, duthost, ptf_use_ipv6):
     # setup ntp on dut to sync with ntp server
     config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
     ntp_servers = config_facts.get('NTP_SERVER', {})
-    for ntp_server in ntp_servers:
-        duthost.command("config ntp del %s" % ntp_server)
+    ptf_ntp_server = ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip
 
-    duthost.command("config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "",
-                    ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip))
+    # The testbed deployment may already have the PTF configured as an NTP server. Keep that entry
+    # instead of deleting and re-adding it. hostcfgd skips restarting chrony when NTP_SERVER matches
+    # the table it last applied, while chrony renders chrony.conf from CONFIG_DB when it starts. A
+    # restart for an earlier deletion can render the transient table without the PTF; the re-add then
+    # restores the table hostcfgd last applied, so chrony is left without any source. Keeping the
+    # entry also avoids two chrony restarts, which can hit the chrony.service start rate limit.
+    kept_ntp_server = _find_ntp_server(ntp_servers, ptf_ntp_server)
+    if kept_ntp_server is not None and \
+            ntp_servers[kept_ntp_server] != ({"iburst": "on"} if ntp_add_iburst_present else {}):
+        kept_ntp_server = None
+
+    for ntp_server in ntp_servers:
+        if ntp_server != kept_ntp_server:
+            duthost.command("config ntp del %s" % ntp_server)
+
+    if kept_ntp_server is None:
+        duthost.command("config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "", ptf_ntp_server))
+    else:
+        logger.info("Keep the PTF NTP server %s already configured on %s", kept_ntp_server, duthost.hostname)
 
     try:
         yield
     finally:
         restore_ntp_context(
             ptfhost, duthost, ptf_use_ipv6, ntp_conf_path, ntp_service_name,
-            ntp_servers, ntp_add_iburst_present, ntp_conf_backup_path)
+            ntp_servers, ntp_add_iburst_present, ntp_conf_backup_path, kept_ntp_server)
+
+
+def _find_ntp_server(ntp_servers, address):
+    """Return the NTP_SERVER key that refers to address, comparing IP addresses in canonical form."""
+    try:
+        address_ip = ipaddress.ip_address(address)
+    except ValueError:
+        address_ip = None
+    for ntp_server in ntp_servers:
+        if ntp_server == address:
+            return ntp_server
+        if address_ip is None:
+            continue
+        try:
+            if ipaddress.ip_address(ntp_server) == address_ip:
+                return ntp_server
+        except ValueError:
+            continue
+    return None
 
 
 def restore_ntp_context(
         ptfhost, duthost, ptf_use_ipv6, ntp_conf_path, ntp_service_name,
-        ntp_servers, ntp_add_iburst_present, ntp_conf_backup_path):
-    """Restore PTF and DUT NTP configuration after setup_ntp_context."""
+        ntp_servers, ntp_add_iburst_present, ntp_conf_backup_path, kept_ntp_server=None):
+    """Restore PTF and DUT NTP configuration after setup_ntp_context.
+
+    kept_ntp_server is the original NTP_SERVER entry that setup_ntp_context kept as the PTF NTP server;
+    it is left in place and only the other original servers are added back.
+    """
     # stop ntp server
     ptfhost.service(name=ntp_service_name, state="stopped")
 
@@ -134,9 +174,11 @@ def restore_ntp_context(
     ptfhost.command("mv -f {} {}".format(ntp_conf_backup_path, ntp_conf_path))
 
     # reset ntp client configuration
-    duthost.command("config ntp del %s" % (ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip))
+    if kept_ntp_server is None:
+        duthost.command("config ntp del %s" % (ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip))
     for ntp_server in ntp_servers:
-        duthost.command("config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "", ntp_server))
+        if ntp_server != kept_ntp_server:
+            duthost.command("config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "", ntp_server))
     # The time jump leads to exception in lldp_syncd. The exception has been handled by lldp_syncd,
     # but it will leave error messages in syslog, which will cause subsequent test cases to fail.
     # So we need to wait for a while to make sure the error messages are flushed.
