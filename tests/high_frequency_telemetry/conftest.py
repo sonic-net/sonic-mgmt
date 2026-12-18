@@ -42,24 +42,37 @@ def suppress_otel_debug_logging(duthosts, enum_rand_one_per_hwsku_hostname):
         yield
         return
 
-    # Change verbosity from detailed to basic
-    logger.info("Changing OTEL debug exporter verbosity from 'detailed' to 'basic'")
-    duthost.shell(
-        f"sed -i 's/verbosity: detailed/verbosity: basic/' {OTEL_CONFIG_PATH}",
-        module_ignore_errors=False
-    )
-    duthost.shell('sudo systemctl restart otel', module_ignore_errors=False)
-    if not wait_until(60, 2, 10, duthost.is_service_fully_started, "otel"):
-        pytest.fail("OTEL container failed to start after restarting otel.service")
+    def otel_ready():
+        if not duthost.is_container_running("otel"):
+            return False
+        status = duthost.shell('docker exec otel supervisorctl status otel',
+                               module_ignore_errors=True)
+        return status['rc'] == 0 and 'RUNNING' in status.get('stdout', '')
 
-    yield
+    def restart_otel_for_reconfig():
+        # Reset the otel fail count when doing expected config changes
+        duthost.shell('sudo systemctl reset-failed otel', module_ignore_errors=True)
+        result = duthost.shell('sudo systemctl restart otel', module_ignore_errors=True)
+        if result['rc'] != 0:
+            pytest.fail(f"otel.service restart failed: {result['stderr']}")
+        if not wait_until(60, 2, 10, otel_ready):
+            pytest.fail("sonic_otel failed after config change")
 
-    # Restore original config
-    logger.info("Restoring original OTEL collector config")
-    duthost.copy(content=original_config, dest=OTEL_CONFIG_PATH)
-    duthost.shell('sudo systemctl restart otel', module_ignore_errors=False)
-    if not wait_until(60, 2, 10, duthost.is_service_fully_started, "otel"):
-        pytest.fail("OTEL container failed to start after restarting otel.service")
+    if not wait_until(30, 2, 0, otel_ready):
+        pytest.fail("sonic_otel is unhealthy before test setup")
+
+    try:
+        logger.info("Changing OTEL debug exporter verbosity from 'detailed' to 'basic'")
+        duthost.shell(
+            f"sed -i 's/verbosity: detailed/verbosity: basic/' {OTEL_CONFIG_PATH}",
+            module_ignore_errors=False
+        )
+        restart_otel_for_reconfig()
+        yield
+    finally:
+        logger.info("Restoring original OTEL collector config")
+        duthost.copy(content=original_config, dest=OTEL_CONFIG_PATH)
+        restart_otel_for_reconfig()
 
 
 @pytest.fixture(autouse=True)
