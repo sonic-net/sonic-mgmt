@@ -2,7 +2,6 @@ import logging
 import re
 
 import pytest
-from time import sleep
 from tests.common.helpers.platform_api import chassis, module
 from tests.platform_tests.cli.util import get_skip_mod_list
 from .platform_api_test_base import PlatformApiTestBase
@@ -80,6 +79,7 @@ ONIE_TLVINFO_TYPE_CODE_SERVICE_TAG = '0x2F'     # Service Tag
 ONIE_TLVINFO_TYPE_CODE_VENDOR_EXT = '0xFD'      # Vendor Extension
 ONIE_TLVINFO_TYPE_CODE_CRC32 = '0xFE'           # CRC-32
 
+
 def platform_api_server_is_running(duthost, expect_running=True):
     try:
         out = duthost.shell('docker exec pmon supervisorctl status platform_api_server', module_ignore_errors=True)
@@ -94,6 +94,7 @@ def platform_api_server_is_running(duthost, expect_running=True):
     except AnsibleConnectionFailure:
         # If we get a connection error the dut is down so the platform_api_server isn't running
         return False if expect_running else True
+
 
 class TestModuleApi(PlatformApiTestBase):
     """Platform API test cases for the Module class"""
@@ -533,9 +534,10 @@ class TestModuleApi(PlatformApiTestBase):
 
     def test_reboot(self, duthosts, enum_rand_one_per_hwsku_hostname, localhost, platform_api_conn):    # noqa: F811
         reboot_type = 'default'
+        duthost = duthosts[enum_rand_one_per_hwsku_hostname]
 
         # Extend ignore fabric port msgs for T2 chassis with DNX chipset on Linecards
-        ignore_t2_syslog_msgs(duthosts[enum_rand_one_per_hwsku_hostname])
+        ignore_t2_syslog_msgs(duthost)
 
         for mod_idx in range(self.num_modules):
             mod_name = module.get_name(platform_api_conn, mod_idx)
@@ -547,8 +549,8 @@ class TestModuleApi(PlatformApiTestBase):
                 module_reboot = module.reboot(platform_api_conn, mod_idx, reboot_type)
                 pytest_assert(module_reboot == bool(True), "module {} reboot failed".format(mod_idx))
                 # Confirm the platform_api_server goes away during reboot first
-                wait_until(180, 10, 0, platform_api_server_is_running, duthosts[enum_rand_one_per_hwsku_hostname], False)
+                wait_until(180, 10, 0, platform_api_server_is_running, duthost, False)
                 # Wait for platform_api_server to come back after the reboot
-                wait_until(480, 10, 0, platform_api_server_is_running, duthosts[enum_rand_one_per_hwsku_hostname], True)
+                wait_until(480, 10, 0, platform_api_server_is_running, duthost, True)
                 mod_status = module.get_oper_status(platform_api_conn, mod_idx)
                 pytest_assert(mod_status == "Online", "module {} boot up successful".format(mod_idx))
