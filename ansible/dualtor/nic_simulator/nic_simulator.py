@@ -1331,22 +1331,14 @@ def parse_args():
 
 
 def config_logging(vm_set, log_level, log_to_stdout=False):
-    """
-    Configure log to rotating file
-
-    Remove the default handler from app.logger.
-    Add RotatingFileHandler to the app.logger.
-        File size: 10MB
-        File number: 3
-    The Werkzeug handler is untouched.
-    """
+    """Configure rotating logs with 10 MiB per file and up to 15 backups."""
     log_format = "%(asctime)s %(funcName)-20.20s %(levelname)-5.5s #%(lineno)-.4d| %(message)s"
     root = logging.getLogger()
     root.handlers.clear()
     handler = RotatingFileHandler(
         "/tmp/nic_simulator_{}.log".format(vm_set),
         maxBytes=10*1024*1024,  # 10MB
-        backupCount=3)
+        backupCount=15)
     fmt = logging.Formatter(log_format)
     handler.setFormatter(fmt)
     handler.setLevel(log_level)
