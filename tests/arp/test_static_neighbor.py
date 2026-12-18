@@ -881,17 +881,22 @@ def test_config_reload(duthosts, enum_rand_one_per_hwsku_frontend_hostname, stat
 @pytest.mark.disable_loganalyzer
 def test_invalid_ip_key_in_config_db(duthosts, enum_rand_one_per_hwsku_frontend_hostname, static_neigh_setup, snh):
     """
-    TC-1.8: nbrmgrd drops a NEIGH key with an invalid IP address (target behavior, N4).
+    TC-1.8: nbrmgrd drops a NEIGH key with an invalid IP address and still processes the keys after it
+    (target behavior, N4).
 
-    Runs last in the module, because with the current behavior nbrmgrd exits and swss restarts.
+    Runs last in the module. Without the fix, nbrmgrd exits and swss restarts (202511), or nbrmgrd keeps the
+    invalid key queued and does not process the keys that sort after it until it restarts (master).
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     intf1 = static_neigh_setup['intf1']
     valid = Neigh(intf1, *NEIGH_ADDR[4])
+    # The key '<intf1>|10.10.1.6' sorts after '<intf1>|10.10.1.300' in the nbrmgrd queue
+    later = Neigh(intf1, *NEIGH2_ADDR[4])
     snh.config_load([valid])
     snh.wait_installed(valid)
     started_at = swss_started_at(duthost)
     invalid_key = '{}|10.10.1.300'.format(intf1)
+    processed = False
     try:
         # Neigh() would reject the address, so write the key directly
         duthost.shell("sonic-db-cli CONFIG_DB HSET 'NEIGH|{}' neigh 02:11:22:33:44:30 family IPv4".format(invalid_key))
@@ -899,8 +904,19 @@ def test_invalid_ip_key_in_config_db(duthosts, enum_rand_one_per_hwsku_frontend_
         pytest_assert(nbrmgrd_running(duthost), 'nbrmgrd is not running')
         pytest_assert(swss_started_at(duthost) == started_at, 'The swss container restarted')
         pytest_assert(snh.is_installed(valid), '{} changed'.format(valid))
+        # nbrmgrd must drop the invalid key and still process the keys after it
+        snh.db_set(later)
+        snh.wait_installed(later)
+        processed = True
     finally:
         duthost.shell("sonic-db-cli CONFIG_DB DEL 'NEIGH|{}'".format(invalid_key))
         if not nbrmgrd_running(duthost) or swss_started_at(duthost) != started_at:
             duthost.shell('sudo config save -y')
             config_reload(duthost, config_source='config_db', safe_reload=True, check_intf_up_ports=True)
+        elif not processed:
+            # The invalid key may still block the queue, with the later keys and the DEL above behind it.
+            # A restart clears the queue, and nbrmgrd reads the NEIGH table again.
+            duthost.shell('docker exec swss supervisorctl restart nbrmgrd')
+            pytest_assert(wait_until(30, 1, 0, nbrmgrd_running, duthost), 'nbrmgrd is not running after the restart')
+            if later.key in snh.neigh_keys():
+                snh.wait_installed(later, timeout=30)

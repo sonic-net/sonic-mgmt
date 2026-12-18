@@ -290,7 +290,9 @@ arp/test_static_neighbor.py::test_intf_ip_readd_reinstalls_static_neighbor:
 
 arp/test_static_neighbor.py::test_invalid_ip_key_in_config_db:
   xfail:
-    reason: "A NEIGH key with an invalid IP address makes nbrmgrd exit and swss restart.
+    reason: "nbrmgrd does not drop a NEIGH key with an invalid IP address. On master it keeps the key queued and
+             stops processing the keys after it. On 202511 it exits and swss restarts.
+             Fixed by https://github.com/sonic-net/sonic-swss/pull/5247.
              See https://github.com/sonic-net/sonic-swss/issues/5238"
     conditions:
       - "https://github.com/sonic-net/sonic-swss/issues/5238"
