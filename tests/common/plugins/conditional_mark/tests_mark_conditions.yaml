@@ -3695,6 +3695,13 @@ ip/test_mgmt_ipv6_only.py:
     conditions:
       - "topo_type in ['m0', 'mx', 'm1']"
 
+ip/test_mgmt_ipv6_only.py::test_ntp_ipv6_only:
+  xfail:
+    reason: "IPv6 NTP does not synchronize on master multi-ASIC DUTs"
+    strict: false
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/30059 and release == 'master' and is_multi_asic"
+
 #######################################
 #####            ipfwd            #####
 #######################################
