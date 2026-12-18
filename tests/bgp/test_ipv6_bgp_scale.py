@@ -2,7 +2,6 @@
 Test plan PR: https://github.com/sonic-net/sonic-mgmt/pull/15702
 '''
 
-import argparse
 import datetime
 import itertools
 import pytest
@@ -17,6 +16,7 @@ import time
 from copy import deepcopy
 from threading import Thread, Event
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.utilities import wait_until
 import ptf
 import ptf.packet as scapy
 from ptf.testutils import simple_icmpv6_packet
@@ -732,28 +732,34 @@ def flapper(duthost, ptfadapter, bgp_peers_info, transient_setup, flapping_count
     } if action == 'shutdown' else {}
 
 
-def nhg_crm_headroom_percent(value):
-    """Validate the percentage supplied to the BGP scale command-line option."""
-    try:
-        headroom_percent = int(value)
-    except (TypeError, ValueError):
-        raise argparse.ArgumentTypeError("NHG CRM headroom must be an integer from 0 to 100")
-    if not 0 <= headroom_percent <= 100:
-        raise argparse.ArgumentTypeError("NHG CRM headroom must be from 0 to 100")
-    return headroom_percent
-
-
 def get_nexthop_group_crm_budget(duthost, headroom_percent):
-    """Read initial CRM counters on a single-ASIC DUT, reserving headroom."""
+    """Refresh single-ASIC CRM counters and reserve headroom, restoring polling afterwards."""
     asic = duthost.asic_instance()
-    result = asic.run_sonic_db_cli_cmd(
-        "COUNTERS_DB HMGET CRM:STATS crm_stats_nexthop_group_used "
-        "crm_stats_nexthop_group_available crm_stats_nexthop_group_member_used "
-        "crm_stats_nexthop_group_member_available"
-    )
-    values = result['stdout_lines']
-    if len(values) != 4 or any(not value.strip().isdigit() for value in values):
-        pytest.skip("Nexthop group/member CRM counters are unavailable or invalid")
+    summary = duthost.command('crm show summary')['stdout']
+    match = re.search(r'Polling Interval:\s+(\d+)\s+second', summary)
+    pytest_assert(match is not None, "Unable to determine the original CRM polling interval")
+    original_interval = int(match.group(1))
+    values = []
+
+    def read_counters():
+        nonlocal values
+        result = asic.run_sonic_db_cli_cmd(
+            "COUNTERS_DB HMGET CRM:STATS crm_stats_nexthop_group_used "
+            "crm_stats_nexthop_group_available crm_stats_nexthop_group_member_used "
+            "crm_stats_nexthop_group_member_available"
+        )
+        values = result['stdout_lines']
+        return len(values) == 4 and all(value.strip().isdigit() for value in values)
+
+    try:
+        duthost.command('crm config polling interval 1')
+        # Existing numeric counters may be stale after route setup. Allow a new
+        # CRM poll before the first read instead of accepting those immediately.
+        pytest_assert(wait_until(30, 1, 2, read_counters),
+                      "Nexthop group/member CRM counters are unavailable or invalid after refresh: {}".format(values))
+    finally:
+        duthost.command('crm config polling interval {}'.format(original_interval))
+
     stats = tuple(int(value) for value in values)
     group_budget = stats[1] * (100 - headroom_percent) // 100
     member_budget = stats[3] * (100 - headroom_percent) // 100

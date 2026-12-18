@@ -2,13 +2,16 @@
 
 Run from sonic-mgmt with::
 
-    python -m pytest --noconftest --confcutdir=tests/common/unit_tests \
-        tests/common/unit_tests/unit_test_ipv6_bgp_scale.py
+    python -m pytest --noconftest --confcutdir=tests/bgp/unit_tests \
+        tests/bgp/unit_tests/unit_test_ipv6_bgp_scale.py
 """
 
 import argparse
 import ast
 import logging
+import re
+import sys
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -17,31 +20,41 @@ import pytest
 import yaml
 
 
-MODULE_PATH = Path(__file__).resolve().parents[2] / "bgp" / "test_ipv6_bgp_scale.py"
+MODULE_PATH = Path(__file__).resolve().parents[1] / "test_ipv6_bgp_scale.py"
 REPO_ROOT = MODULE_PATH.parents[2]
 
 
 @pytest.fixture
 def scale_module():
-    names = {
-        "nhg_crm_headroom_percent", "get_nexthop_group_crm_budget",
-        "calculate_neighbor_limit", "get_max_flap_neighbor_number", "select_routes_to_withdraw",
+    sources = {
+        MODULE_PATH: {"get_nexthop_group_crm_budget", "calculate_neighbor_limit",
+                      "get_max_flap_neighbor_number", "select_routes_to_withdraw"},
+        MODULE_PATH.with_name("bgp_helpers.py"): {"nhg_crm_headroom_percent"},
+        REPO_ROOT / "tests/common/utilities.py": {"wait_until"},
+        REPO_ROOT / "tests/common/helpers/assertions.py": {"pytest_assert"},
     }
-    tree = ast.parse(MODULE_PATH.read_text())
-    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    namespace = {"pytest": pytest, "argparse": argparse, "logger": logging.getLogger(__name__)}
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(MODULE_PATH), "exec"), namespace)
+    now = [0]
+
+    def advance(seconds):
+        now[0] += seconds
+
+    namespace = {
+        "pytest": pytest, "argparse": argparse, "logger": Mock(spec=logging.Logger),
+        "re": re, "sys": sys, "traceback": traceback,
+        "time": SimpleNamespace(time=lambda: now[0], sleep=Mock(side_effect=advance)),
+    }
+    for path, names in sources.items():
+        tree = ast.parse(path.read_text())
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
     return namespace
 
 
-@pytest.mark.parametrize("asic_type,asic_name", [("broadcom", "th5"), ("broadcom", "th4"), ("mellanox", "spc")])
 @pytest.mark.parametrize("neighbor_count", [479, 480, 481, 510])
 @pytest.mark.parametrize("configured_limit", [None, 0, 1, 480, 500])
-def test_max_flap_neighbor_number(scale_module, monkeypatch, asic_type, asic_name, neighbor_count, configured_limit):
+def test_max_flap_neighbor_number(scale_module, monkeypatch, neighbor_count, configured_limit):
     dut = Mock()
-    dut.facts = {"asic_type": asic_type}
     dut.is_multi_asic = False
-    dut.get_asic_name.return_value = asic_name
     neighbor_ecmp_routes = {peer: ["prefix{}".format(peer)] for peer in range(neighbor_count)}
     startup_routes = {
         prefixes[0]: [{"nexthops": [{"ip": "fc00::1"}, {"ip": "fc00::2"}, {"ip": "fc00::3"}]}]
@@ -56,7 +69,6 @@ def test_max_flap_neighbor_number(scale_module, monkeypatch, asic_type, asic_nam
 
     expected_limit = configured_limit if configured_limit is not None else min(neighbor_count, 480)
     assert result == expected_limit
-    dut.get_asic_name.assert_not_called()
     if configured_limit is None:
         read_budget.assert_called_once_with(dut, 5)
     else:
@@ -84,10 +96,11 @@ def _route_snapshot(group_sizes, shared_prefix=False):
     return _startup_routes(routes), neighbors
 
 
-def _dut(sample=(2, 99, 4, 998), is_multi_asic=False):
+def _dut(sample=(2, 99, 4, 998), is_multi_asic=False, polling_interval=300):
     asic = Mock()
     asic.run_sonic_db_cli_cmd.return_value = {'stdout_lines': [str(value) for value in sample]}
-    return SimpleNamespace(is_multi_asic=is_multi_asic, asic_instance=Mock(return_value=asic))
+    command = Mock(return_value={'stdout': 'Polling Interval: {} second(s)'.format(polling_interval)})
+    return SimpleNamespace(is_multi_asic=is_multi_asic, asic_instance=Mock(return_value=asic), command=command)
 
 
 @pytest.mark.parametrize('group_sizes,budget,expected', [
@@ -181,7 +194,7 @@ def test_zero_estimate_skips_before_selection(scale_module, group_sizes, groups,
 @pytest.mark.parametrize('headroom_percent,expected', [
     (0, (99, 998)), (5, (94, 948)), (25, (74, 748)), (100, (0, 0)),
 ])
-def test_crm_reads_initial_counters_once_and_reserves_headroom(scale_module, headroom_percent, expected):
+def test_crm_refreshes_counters_and_reserves_headroom(scale_module, headroom_percent, expected):
     dut = _dut()
     assert scale_module["get_nexthop_group_crm_budget"](dut, headroom_percent) == expected
     dut.asic_instance.return_value.run_sonic_db_cli_cmd.assert_called_once_with(
@@ -189,6 +202,10 @@ def test_crm_reads_initial_counters_once_and_reserves_headroom(scale_module, hea
         'crm_stats_nexthop_group_available crm_stats_nexthop_group_member_used '
         'crm_stats_nexthop_group_member_available'
     )
+    assert [call.args[0] for call in dut.command.call_args_list] == [
+        'crm show summary', 'crm config polling interval 1', 'crm config polling interval 300',
+    ]
+    scale_module['time'].sleep.assert_called_once_with(2)
 
 
 @pytest.mark.parametrize('value,expected', [('0', 0), ('5', 5), ('25', 25), ('100', 100)])
@@ -248,15 +265,72 @@ def test_original_prefix_order_is_preserved(scale_module):
 
 
 @pytest.mark.parametrize('sample', [[], ['', '', '', ''], [1, 100, 2, '(nil)'], [1, 100, 2, -1]])
-def test_missing_or_invalid_crm_counters_skip(scale_module, sample):
-    dut = _dut(sample)
-    with pytest.raises(pytest.skip.Exception, match='unavailable or invalid'):
+def test_missing_or_invalid_crm_counters_fail_and_restore_interval(scale_module, sample):
+    dut = _dut(sample, polling_interval=17)
+    with pytest.raises(pytest.fail.Exception, match='unavailable or invalid after refresh'):
         scale_module["get_nexthop_group_crm_budget"](dut, 10)
-    dut.asic_instance.return_value.run_sonic_db_cli_cmd.assert_called_once()
+    assert dut.asic_instance.return_value.run_sonic_db_cli_cmd.call_count == 30
+    dut.command.assert_called_with('crm config polling interval 17')
+    assert scale_module['time'].time() == 32
 
 
-def test_crm_read_failure_propagates(scale_module):
+def test_crm_read_failure_times_out_and_restores_interval(scale_module):
     dut = _dut()
     dut.asic_instance.return_value.run_sonic_db_cli_cmd.side_effect = RuntimeError('database unavailable')
-    with pytest.raises(RuntimeError, match='database unavailable'):
+    with pytest.raises(pytest.fail.Exception, match='unavailable or invalid after refresh'):
         scale_module["get_nexthop_group_crm_budget"](dut, 10)
+    dut.command.assert_called_with('crm config polling interval 300')
+
+
+def test_missing_counters_are_retried_until_valid(scale_module):
+    dut = _dut(polling_interval=17)
+    read = dut.asic_instance.return_value.run_sonic_db_cli_cmd
+    read.side_effect = [
+        {'stdout_lines': []},
+        {'stdout_lines': ['1', '100', '2', '(nil)']},
+        {'stdout_lines': ['2', '99', '4', '998']},
+    ]
+    assert scale_module['get_nexthop_group_crm_budget'](dut, 5) == (94, 948)
+    assert read.call_count == 3
+    dut.command.assert_called_with('crm config polling interval 17')
+
+
+def test_first_read_waits_for_refresh_even_when_stale_counters_are_numeric(scale_module):
+    dut = _dut()
+
+    def read(command):
+        # The previous poll overstates capacity; the next poll updates it.
+        available = 1000 if scale_module['time'].time() < 2 else 10
+        return {'stdout_lines': ['2', str(available), '4', str(available)]}
+
+    dut.asic_instance.return_value.run_sonic_db_cli_cmd.side_effect = read
+    assert scale_module['get_nexthop_group_crm_budget'](dut, 0) == (10, 10)
+
+
+def test_crm_read_exception_is_retried(scale_module):
+    dut = _dut()
+    read = dut.asic_instance.return_value.run_sonic_db_cli_cmd
+    read.side_effect = [RuntimeError('database unavailable'), {'stdout_lines': ['2', '99', '4', '998']}]
+    assert scale_module['get_nexthop_group_crm_budget'](dut, 0) == (99, 998)
+    assert read.call_count == 2
+    dut.command.assert_called_with('crm config polling interval 300')
+
+
+def test_failure_to_change_interval_still_restores_original(scale_module):
+    dut = _dut(polling_interval=17)
+    dut.command.side_effect = [
+        {'stdout': 'Polling Interval: 17 second(s)'}, RuntimeError('configuration failed'), {},
+    ]
+    with pytest.raises(RuntimeError, match='configuration failed'):
+        scale_module['get_nexthop_group_crm_budget'](dut, 0)
+    dut.command.assert_called_with('crm config polling interval 17')
+    dut.asic_instance.return_value.run_sonic_db_cli_cmd.assert_not_called()
+
+
+def test_unparseable_polling_interval_fails_without_changing_configuration(scale_module):
+    dut = _dut()
+    dut.command.return_value = {'stdout': 'Unexpected summary'}
+    with pytest.raises(pytest.fail.Exception, match='Unable to determine the original CRM polling interval'):
+        scale_module['get_nexthop_group_crm_budget'](dut, 0)
+    dut.command.assert_called_once_with('crm show summary')
+    dut.asic_instance.return_value.run_sonic_db_cli_cmd.assert_not_called()
