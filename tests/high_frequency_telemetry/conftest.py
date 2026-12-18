@@ -51,11 +51,11 @@ def suppress_otel_debug_logging(duthosts, enum_rand_one_per_hwsku_hostname):
 
     def restart_otel_for_reconfig():
         # Reset the otel fail count when doing expected config changes
-        result = duthost.shell(
-            'sudo systemctl reset-failed otel && sudo systemctl restart otel',
-            module_ignore_errors=True)
-        ready = result['rc'] == 0 and wait_until(60, 2, 10, otel_ready)
-        if not ready:
+        duthost.shell('sudo systemctl reset-failed otel', module_ignore_errors=True)
+        result = duthost.shell('sudo systemctl restart otel', module_ignore_errors=True)
+        if result['rc'] != 0:
+            pytest.fail(f"otel.service restart failed: {result['stderr']}")
+        if not wait_until(60, 2, 10, otel_ready):
             pytest.fail("sonic_otel failed after config change")
 
     if not wait_until(30, 2, 0, otel_ready):

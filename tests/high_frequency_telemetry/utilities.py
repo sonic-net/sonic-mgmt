@@ -8,8 +8,10 @@ high frequency telemetry test cases.
 import itertools
 import logging
 import re
+import shlex
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from collections.abc import Iterable
 
@@ -387,7 +389,7 @@ def run_countersyncd_and_capture_output(duthost, timeout=120, stats_interval=60)
         dict: Command result with stdout, stderr, rc
     """
     countersyncd_cmd = (
-        f'timeout {timeout} docker exec swss countersyncd -e '
+        f'docker exec swss timeout -k 5 {timeout} countersyncd -e '
         f'--max-stats-per-report 0 '
         f'--stats-interval {stats_interval} '
     )
@@ -413,7 +415,8 @@ class CountersyncdMonitor:
     def __init__(self, duthost):
         self.duthost = duthost
         self.is_running = False
-        self.output_file = "/tmp/countersyncd_continuous_output.log"
+        self.capture_name = f"hft-countersyncd-{uuid.uuid4().hex}"
+        self.output_file = f"/tmp/{self.capture_name}.log"
         self.process_started = False
 
     def start_monitoring(self):
@@ -422,13 +425,10 @@ class CountersyncdMonitor:
             logger.warning("Monitoring is already running")
             return
 
-        # Clean up any previous output file
-        cleanup_cmd = f"rm -f {self.output_file}"
-        self.duthost.shell(cleanup_cmd, module_ignore_errors=True)
-
         # Start countersyncd in background and redirect output to file
         countersyncd_cmd = (
-            f'nohup docker exec swss countersyncd -e --max-stats-per-report 0 --stats-interval 60 '
+            f"nohup docker exec swss bash -c 'exec -a {self.capture_name} "
+            "countersyncd -e --max-stats-per-report 0 --stats-interval 60'"
             f' > {self.output_file} 2>&1 &'
         )
         logger.info(
@@ -456,12 +456,18 @@ class CountersyncdMonitor:
 
         logger.info("Stopping countersyncd monitoring...")
 
-        # Kill countersyncd process
-        kill_cmd = "docker exec swss pkill -f countersyncd || true"
-        self.duthost.shell(kill_cmd, module_ignore_errors=True)
-
-        # Wait a bit for process to terminate
-        time.sleep(2)
+        # SIGTERM the countersyncd capture process
+        stop_capture = (
+            'pkill -TERM -f -- "$1" || [ "$?" -eq 1 ] || exit 1\n'
+            'while pgrep -f -- "$1" >/dev/null; do sleep 1; done\n'
+            'pgrep -f -- "$1" >/dev/null; [ "$?" -eq 1 ]'
+        )
+        pattern = f"^{self.capture_name} "
+        self.duthost.shell(
+            f"docker exec swss timeout 10 sh -c {shlex.quote(stop_capture)} sh {shlex.quote(pattern)}",
+            module_ignore_errors=False,
+        )
+        self.duthost.shell(f"rm -f {self.output_file}", module_ignore_errors=False)
 
         self.is_running = False
         logger.info("Countersyncd monitoring stopped")
