@@ -98,51 +98,46 @@ management, and DB certificates authorize boot components.
 
 ### Secure Boot VS Artifact
 
-The Secure Boot VS build uses an ephemeral PK, KEK, and DB hierarchy for each
-build. The DB private key signs the image, `DB.auth` is embedded in the image,
-and a companion OVMF variable store is provisioned with the matching public
-PK, KEK, and DB certificates. The companion store is derived from the UEFI
-image build's variable store so it retains the `SONiC-OS` boot entry that
-loads the signed `EFI/SONiC-OS/shimx64.efi`.
+The regular sonic-buildimage VS build provides the Secure Boot image
+([sonic-buildimage#30756](https://github.com/sonic-net/sonic-buildimage/pull/30756)).
+Each build generates an ephemeral PK, KEK, and DB hierarchy. The DB private
+key signs the image, and the KEK-signed `DB.auth` is embedded in the image.
+The UEFI image build's OVMF variable store is then provisioned with the
+matching public PK, KEK, and DB certificates and Secure Boot enabled, so it
+retains the `SONiC-OS` boot entry that loads the signed
+`EFI/SONiC-OS/shimx64.efi`.
 
-The build publishes both files in the `sonic-buildimage.vs` artifact:
+The build publishes the following files in the `sonic-buildimage.vs`
+artifact, next to the BIOS image `target/sonic-vs.img.gz`:
 
 ```text
-target/sonic-vs.img.gz
-target/sonic-vs_vars.fd
+target/sonic-vs-uefi.img.gz
+target/sonic-vs-uefi_sb-vars.fd
 ```
 
-Elastictest must download both files from the same build. The image is expanded
-to `~/sonic-vm/images/sonic-vs.img`, while the variable store is copied to
-`~/sonic-vm/images/sonic-vs_vars.fd`. Each DUT receives its own writable copy
-of the variable store. Private PK, KEK, and DB keys must not be published.
+`target/sonic-vs-uefi_vars.fd` is also published, but it is in Setup Mode
+with Secure Boot disabled and must not be used for these tests.
+
+Elastictest must download both Secure Boot files from the same build. The
+image is expanded to `~/sonic-vm/images/sonic-vs.img`, while the variable
+store is copied to `~/sonic-vm/images/sonic-vs_vars.fd`. Each DUT receives
+its own writable copy of the variable store.
+
+Because every build uses new keys, a second image from another build is not
+trusted by the enrolled KEK and DB. Tests that need a second image signed by
+the same KEK, or a KEK-signed `remove-all-db.auth`, must supply them
+explicitly and are skipped otherwise.
 
 ### PR Checker Image Build
 
 When impacted-area selection includes `secureboot_checker` and `INCLUDE_JOBS`
-allows `secureboot_t0_job`, the PR pipeline queues image pipeline **3442** and
-waits for success before creating the ElasticTest plan. Only the Secure Boot
-checker depends on this build; BIOS checkers keep their existing image source.
-
-The queueing job uses `System.AccessToken`. Its build-service identity needs
-permission to view, queue, and stop builds of pipeline 3442 in `mssonic/build`;
-cross-project callers also need access to that project. Fork PR token policies
-must permit this approved validation job. Do not expose a personal token to PRs.
-
-`SECURE_BOOT_BUILD_BRANCH` selects the dedicated pipeline's infrastructure
-branch (initially `refs/heads/feature/secure-boot-vs-pipeline-clean`). Deploy
-the source-selection parameters in that branch before enabling the caller.
-Buildimage PRs pass their repository URL, source ref, and exact build commit;
-the dedicated pipeline fetches that ref and rejects a commit mismatch.
-Management-only PRs build the dedicated branch without replacing its image
-source. Other source repositories are rejected rather than silently testing
-an unrelated image.
-
-ElasticTest receives the successful child build ID, pipeline ID `3442`,
-`image.secure_boot=true`, an empty image branch, and
-`add_topo_params="-e use_uefi=true"`. Build failure, timeout, or cancellation
-prevents test submission; interruption or timeout also requests child-build
-cancellation. Each image build has a six-hour wait limit.
+allows `secureboot_t0_job`, the PR pipeline runs the Secure Boot checker on
+the same image build as the regular t0 checker; no separate image build is
+queued. ElasticTest receives `image.secure_boot=true` and
+`add_topo_params="-e use_uefi=true"`, and downloads the UEFI image and
+Secure Boot variable store described above instead of the BIOS image.
+Buildimage PRs test their own build, so the build must include the Secure
+Boot artifacts.
 
 ## Automation Strategy
 

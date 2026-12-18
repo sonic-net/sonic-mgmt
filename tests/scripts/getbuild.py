@@ -18,6 +18,13 @@ NOT_FOUND_BUILD_ID = -999
 MAX_DOWNLOAD_TIMES = 3
 BACKOFF_BASE_SECONDS = 30
 
+# The regular VS build publishes the Secure Boot UEFI disk and its matching
+# enrolled OVMF variable store next to the BIOS image. Both are saved under the
+# standard local names used by the VM setup.
+SECURE_BOOT_IMAGE_FILENAME = 'sonic-vs-uefi.img.gz'
+SECURE_BOOT_VARS_FILENAME = 'sonic-vs-uefi_sb-vars.fd'
+SECURE_BOOT_LOCAL_VARS_FILENAME = 'sonic-vs_vars.fd'
+
 
 def reporthook(count, block_size, total_size):
     global _start_time, _last_time, artifact_size
@@ -125,8 +132,9 @@ def download_artifacts(url, content_type, platform, buildid, num_asic, access_to
         else:
             filename = "sonic-{}.bin".format(platform)
 
+        remote_filename = SECURE_BOOT_IMAGE_FILENAME if secure_boot else filename
         url = url.replace('zip', 'file')
-        url += "&subPath=%2Ftarget%2F{}".format(filename)
+        url += "&subPath=%2Ftarget%2F{}".format(remote_filename)
     else:
         filename = "{}.zip".format(platform)
 
@@ -179,7 +187,7 @@ def download_secure_boot_firmware(url, filename, output_path, buildid, access_to
     file_url += "&subPath=%2Ftarget%2F{}".format(filename)
     opener = build_opener()
     if token:
-        opener.addheaders = [("Authorization", "******")]
+        opener.addheaders = [("Authorization", "Bearer {}".format(token))]
     elif access_token:
         opener.addheaders = [
             (
@@ -291,16 +299,15 @@ def main():
                        buildid, args.num_asic, access_token=args.access_token, token=args.token,
                        secure_boot=args.secure_boot)
     if args.secure_boot:
-        companion_filename = 'sonic-vs_vars.fd'
         companion_directory = os.path.join('sonic-vm', 'images')
         companion_path = (
-            os.path.join(companion_directory, companion_filename)
+            os.path.join(companion_directory, SECURE_BOOT_LOCAL_VARS_FILENAME)
             if os.path.isdir(companion_directory)
-            else companion_filename
+            else SECURE_BOOT_LOCAL_VARS_FILENAME
         )
         download_secure_boot_firmware(
             dl_url,
-            companion_filename,
+            SECURE_BOOT_VARS_FILENAME,
             companion_path,
             buildid,
             access_token=args.access_token,

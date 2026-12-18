@@ -10,11 +10,11 @@ ARTIFACT_URL = 'https://dev.azure.com/example/artifacts?format=zip'
 
 
 class GetBuildSecureBootTest(unittest.TestCase):
-    def test_image_selection_uses_standard_artifact_name(self):
-        """Use the published VS image name for regular and Secure Boot builds."""
+    def test_secure_boot_selects_uefi_image_under_standard_local_name(self):
+        """Fetch the UEFI disk for Secure Boot and the BIOS disk otherwise, saved under one local name."""
         for secure_boot, remote_filename in (
             (False, 'sonic-vs.img.gz'),
-            (True, 'sonic-vs.img.gz'),
+            (True, 'sonic-vs-uefi.img.gz'),
         ):
             with self.subTest(secure_boot=secure_boot), \
                     mock.patch.object(getbuild, 'validate_url_or_abort'), \
@@ -43,7 +43,7 @@ class GetBuildSecureBootTest(unittest.TestCase):
                 ARTIFACT_URL, 'image', 'vs', 123, 1, access_token='', token='', secure_boot=True,
             )
             firmware.assert_called_once_with(
-                ARTIFACT_URL, 'sonic-vs_vars.fd', 'sonic-vm/images/sonic-vs_vars.fd', 123,
+                ARTIFACT_URL, 'sonic-vs-uefi_sb-vars.fd', 'sonic-vm/images/sonic-vs_vars.fd', 123,
                 access_token='', token='',
             )
 
@@ -85,9 +85,23 @@ class GetBuildSecureBootTest(unittest.TestCase):
                 mock.patch('builtins.open') as output, \
                 self.assertRaisesRegex(RuntimeError, 'not present in build 123'):
             getbuild.download_secure_boot_firmware(
-                ARTIFACT_URL, 'sonic-vs_vars.fd', 'sonic-vs_vars.fd', 123, '', '',
+                ARTIFACT_URL, 'sonic-vs-uefi_sb-vars.fd', 'sonic-vs_vars.fd', 123, '', '',
             )
         output.assert_not_called()
+
+    def test_firmware_download_sends_bearer_token(self):
+        """Authenticate the firmware download with the same bearer token as the image."""
+        opener = mock.MagicMock()
+        with mock.patch.object(getbuild, 'build_opener', return_value=opener), \
+                mock.patch('builtins.open', mock.mock_open()), \
+                mock.patch.object(getbuild.shutil, 'copyfileobj'):
+            getbuild.download_secure_boot_firmware(
+                ARTIFACT_URL, 'sonic-vs-uefi_sb-vars.fd', 'sonic-vs_vars.fd', 123, '', 'secret',
+            )
+        self.assertEqual(opener.addheaders, [('Authorization', 'Bearer secret')])
+        opener.open.assert_called_once_with(
+            ARTIFACT_URL.replace('zip', 'file') + '&subPath=%2Ftarget%2Fsonic-vs-uefi_sb-vars.fd'
+        )
 
 
 if __name__ == '__main__':
