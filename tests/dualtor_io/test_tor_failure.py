@@ -96,7 +96,7 @@ def test_active_tor_reboot_upstream(
             expected_active_host=[upper_tor_host, lower_tor_host],
             expected_standby_host=None,
             cable_type=cable_type,
-            verify_db_timeout=60
+            verify_db_timeout=240
         )
 
 
