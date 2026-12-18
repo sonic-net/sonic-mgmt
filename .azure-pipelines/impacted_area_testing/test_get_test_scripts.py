@@ -132,15 +132,19 @@ def topology_collection():
 
 @pytest.mark.parametrize("script,topologies", [
     ("drop_packets/test_configurable_drop_counters.py", ("t0", "dualtor", "mgmttor")),
-    ("fdb/test_fdb_churn.py", (
-        "t0", "dualtor", "mgmttor", "m0", "mc0", "mx", "ciscovs", "force10-7nodes", "tgen",
-    )),
+    ("fdb/test_fdb_churn.py", ("t0", "dualtor", "mgmttor")),
     ("decap/test_subnet_decap.py", ("t0", "dualtor")),
 ])
 def test_vlan_modules_preserve_supported_topology_collection(topology_collection, script, topologies):
-    """Keep literal VLAN-bearing topology filters eligible after narrowing any."""
+    """Keep literal T0-family topology filters eligible after narrowing any."""
     for topology in topologies:
         assert topology_collection(script, topology), (script, topology)
+
+
+@pytest.mark.parametrize("topology", ["m0", "mc0", "mx", "ciscovs", "force10-7nodes", "tgen"])
+def test_fdb_churn_excludes_unqualified_topology_collection(topology_collection, topology):
+    """Do not advertise additional FDB topology families without runtime validation."""
+    assert not topology_collection("fdb/test_fdb_churn.py", topology)
 
 
 @pytest.mark.parametrize("script", [
