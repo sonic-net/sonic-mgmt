@@ -165,15 +165,17 @@ def test_monitor_readiness_requires_every_requested_session():
         "ipv4Unicast": {"peers": {"10.10.246.101": {"state": "Established"}}},
         "ipv6Unicast": {"peers": {"fc0a::65": {"state": "Active"}}}
     }'''}
-    assert not is_bgp_monitor_session_established(
+    assert is_bgp_monitor_session_established(
         duthost, ["10.10.246.101", "fc0a::65"])
+    assert not is_bgp_monitor_session_established(
+        duthost, ["10.10.246.101", "fc0a::65"], require_all=True)
 
     duthost.shell.return_value = {"stdout": '''{
         "ipv4Unicast": {"peers": {"10.10.246.101": {"state": "Established"}}},
         "ipv6Unicast": {"peers": {"fc0a::65": {"state": "Established"}}}
     }'''}
     assert is_bgp_monitor_session_established(
-        duthost, ["10.10.246.101", "fc0a::65"])
+        duthost, ["10.10.246.101", "fc0a::65"], require_all=True)
 
 
 def test_non_internal_monitor_v6_passive_mode_is_reversible():

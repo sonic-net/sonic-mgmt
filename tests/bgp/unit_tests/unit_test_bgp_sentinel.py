@@ -30,8 +30,33 @@ def test_converged_routes_are_owned_by_next_hop_and_metric():
         ) == ("10.10.247.32", "fc0a::120")
 
     commands = [call.args[0] for call in ptfhost.shell.call_args_list]
-    assert "ip route add 10.1.0.32 via 10.10.247.32 src 10.10.247.33 metric 50" in commands
-    assert "ip -6 route add fc00:1::32/128 via fc0a::120 src fc0a::121 metric 50" in commands
+    assert "ip route replace 10.1.0.32 via 10.10.247.32 src 10.10.247.33 metric 50" in commands
+    assert "ip -6 route replace fc00:1::32/128 via fc0a::120 src fc0a::121 metric 50" in commands
+
+
+def test_converged_route_probe_retries_until_backplane_is_ready():
+    ptfhost = Mock()
+    responses = iter([
+        {"rc": 0},
+        {"rc": 1}, {"rc": 0},
+        {"rc": 0},
+        {"rc": 1}, {"rc": 0},
+    ])
+    ptfhost.shell.side_effect = lambda *args, **kwargs: next(responses)
+
+    def retry(_timeout, _interval, _delay, probe, *args):
+        return probe(*args) or probe(*args)
+
+    with patch.object(sentinel, "wait_until", side_effect=retry):
+        assert sentinel.add_route_to_dut_lo(
+            ptfhost,
+            {"upstream": {"ipv4": "10.10.247.32", "ipv6": "fc0a::120"}},
+            "10.1.0.32",
+            "fc00:1::32",
+            ptf_bp_v6="fc0a::121",
+            ptf_bp_v4="10.10.247.33",
+            use_converged_backplane=True,
+        ) == ("10.10.247.32", "fc0a::120")
 
 
 def test_failed_route_install_is_not_reported_as_ready():
@@ -50,7 +75,7 @@ def test_failed_route_install_is_not_reported_as_ready():
         ) == (None, None)
 
     ptfhost.shell.assert_called_once_with(
-        "ip -6 route add fc00:1::32/128 via fc0a::120 src fc0a::121 metric 50",
+        "ip -6 route replace fc00:1::32/128 via fc0a::120 src fc0a::121 metric 50",
         module_ignore_errors=True,
     )
 
@@ -63,7 +88,10 @@ def test_failed_converged_probe_removes_only_the_test_route():
         {"rc": 0},
     ]
 
-    with patch.object(sentinel.time, "sleep"):
+    with patch.object(
+        sentinel, "wait_until",
+        side_effect=lambda *args: args[3](*args[4:]),
+    ):
         assert sentinel.add_route_to_dut_lo(
             ptfhost,
             {"upstream": {"ipv6": "fc0a::120"}},

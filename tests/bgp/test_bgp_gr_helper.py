@@ -47,6 +47,22 @@ def get_csonic_t1_lag_prime_peer_names(nbrhosts, selected_neighbor, tbinfo):
     )
 
 
+def get_csonic_t1_lag_prime_peer_ports(peer_names, nbrhosts, dev_nbrs):
+    """Return every logical host/port pair on the selected shared prime."""
+    ports = []
+    found_peer_names = set()
+    for details in dev_nbrs.values():
+        peer_name = details.get('name')
+        if peer_name in peer_names and peer_name in nbrhosts:
+            ports.append((nbrhosts[peer_name]['host'], details['port']))
+            found_peer_names.add(peer_name)
+    missing = sorted(set(peer_names) - found_peer_names)
+    if missing:
+        raise ValueError(
+            'Missing connected ports for logical peers: {}'.format(missing))
+    return ports
+
+
 def get_complete_csonic_t1_lag_session_map(peer_names, bgp_neighbors):
     """Map every logical peer to at least one DUT BGP session."""
     session_map = {
@@ -357,6 +373,8 @@ def test_bgp_gr_helper_routes_perserved(duthosts, rand_one_dut_hostname, nbrhost
         nbrhosts, test_neighbor_name, tbinfo)
     prime_session_map = {}
     if len(prime_peer_names) > 1:
+        prime_peer_ports = get_csonic_t1_lag_prime_peer_ports(
+            prime_peer_names, nbrhosts, dev_nbrs)
         prime_session_map = get_complete_csonic_t1_lag_session_map(
             prime_peer_names, bgp_neighbors)
         prime_bgp_neighbors = sorted({
@@ -417,10 +435,11 @@ def test_bgp_gr_helper_routes_perserved(duthosts, rand_one_dut_hostname, nbrhost
 
         try:
             logging.info(
-                'shutdown the ports connected to neighbor %s: %s',
-                test_neighbor_name, nbr_ports)
-            for nbr_port in nbr_ports:
-                test_neighbor_host.shutdown(nbr_port)
+                'shutdown all DUT-facing ports on shared prime %s: %s',
+                test_neighbor_host.container_name,
+                [port for _, port in prime_peer_ports])
+            for peer_host, peer_port in prime_peer_ports:
+                peer_host.shutdown(peer_port)
 
             logger.info(
                 'startup shared BGP process on cSONiC T1-LAG prime %s',
@@ -436,10 +455,11 @@ def test_bgp_gr_helper_routes_perserved(duthosts, rand_one_dut_hostname, nbrhost
             )
         finally:
             logging.info(
-                'unshut the ports connected to neighbor %s: %s',
-                test_neighbor_name, nbr_ports)
-            for nbr_port in nbr_ports:
-                test_neighbor_host.no_shutdown(nbr_port)
+                'unshut all DUT-facing ports on shared prime %s: %s',
+                test_neighbor_host.container_name,
+                [port for _, port in prime_peer_ports])
+            for peer_host, peer_port in prime_peer_ports:
+                peer_host.no_shutdown(peer_port)
 
         pytest_assert(
             wait_until(

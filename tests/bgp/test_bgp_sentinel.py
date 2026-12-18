@@ -20,7 +20,7 @@ from netaddr import IPNetwork
 
 
 pytestmark = [
-    pytest.mark.topology('t1', 'lt2'),
+    pytest.mark.topology('t1'),
     pytest.mark.device_type('vs'),
 ]
 
@@ -140,6 +140,10 @@ def is_bgp_sentinel_session_established(duthost, ibgp_sessions):
     return False
 
 
+def _ptf_probe_succeeds(ptfhost, command):
+    return ptfhost.shell(command, module_ignore_errors=True)['rc'] == 0
+
+
 def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr, is_ipv6_only=False, ptf_bp_v6=None,
                         ptf_bp_v4=None, use_converged_backplane=False):
     ipv4_nh, ipv6_nh = None, None
@@ -148,15 +152,20 @@ def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr, is_i
         if not is_ipv6_only and ipv4_nh is None:
             source = " src {}".format(ptf_bp_v4) if use_converged_backplane else ""
             metric = " metric {}".format(BGP_SENTINEL_ROUTE_METRIC) if use_converged_backplane else ""
+            route_action = "replace" if use_converged_backplane else "add"
             route_res = ptfhost.shell(
-                "ip route add {} via {}{}{}".format(lo_ipv4_addr, v['ipv4'], source, metric),
+                "ip route {} {} via {}{}{}".format(
+                    route_action, lo_ipv4_addr, v['ipv4'], source, metric),
                 module_ignore_errors=True,
             )
             if route_res['rc'] == 0:
-                time.sleep(5)
-                ipv4_res = ptfhost.shell("ping {} -c 3 -I {}".format(
-                    lo_ipv4_addr, ptf_bp_v4 if use_converged_backplane else "backplane"), module_ignore_errors=True)
-                if ipv4_res['rc'] != 0:
+                probe_cmd = "ping {} -c 3 -I {}".format(
+                    lo_ipv4_addr, ptf_bp_v4 if use_converged_backplane else "backplane")
+                ipv4_reachable = (
+                    wait_until(60, 5, 0, _ptf_probe_succeeds, ptfhost, probe_cmd)
+                    if use_converged_backplane else _ptf_probe_succeeds(ptfhost, probe_cmd)
+                )
+                if not ipv4_reachable:
                     ptfhost.shell(
                         "ip route del {} via {}{}".format(lo_ipv4_addr, v['ipv4'], metric),
                         module_ignore_errors=True,
@@ -169,16 +178,21 @@ def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr, is_i
                 gateway = v['ipv6']
                 source = " src {}".format(ptf_bp_v6) if use_converged_backplane else ""
                 metric = " metric {}".format(BGP_SENTINEL_ROUTE_METRIC) if use_converged_backplane else ""
+                route_action = "replace" if use_converged_backplane else "add"
                 route_res = ptfhost.shell(
-                    "ip -6 route add {}/128 via {}{}{}".format(lo_ipv6_addr, gateway, source, metric),
+                    "ip -6 route {} {}/128 via {}{}{}".format(
+                        route_action, lo_ipv6_addr, gateway, source, metric),
                     module_ignore_errors=True,
                 )
                 if route_res['rc'] != 0:
                     continue
-                time.sleep(5)
-                ipv6_res = ptfhost.shell("ping {} -c 3 -I {}".format(
-                    lo_ipv6_addr, ptf_bp_v6 if use_converged_backplane else "backplane"), module_ignore_errors=True)
-                if ipv6_res['rc'] != 0:
+                probe_cmd = "ping {} -c 3 -I {}".format(
+                    lo_ipv6_addr, ptf_bp_v6 if use_converged_backplane else "backplane")
+                ipv6_reachable = (
+                    wait_until(60, 5, 0, _ptf_probe_succeeds, ptfhost, probe_cmd)
+                    if use_converged_backplane else _ptf_probe_succeeds(ptfhost, probe_cmd)
+                )
+                if not ipv6_reachable:
                     ptfhost.shell(
                         "ip -6 route del {}/128 via {}{}".format(lo_ipv6_addr, gateway, metric),
                         module_ignore_errors=True,

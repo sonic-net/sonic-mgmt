@@ -3,6 +3,7 @@
 import pytest
 
 from tests.bgp.test_bgp_gr_helper import get_complete_csonic_t1_lag_session_map
+from tests.bgp.test_bgp_gr_helper import get_csonic_t1_lag_prime_peer_ports
 from tests.bgp.test_bgp_gr_helper import get_csonic_t1_lag_prime_peer_names
 from tests.bgp.test_bgp_gr_helper import get_shared_prime_preserved_prefix_counters
 from tests.bgp.test_bgp_gr_helper import shared_prime_prefix_counter_snapshots_match
@@ -55,6 +56,31 @@ def test_reports_every_logical_peer_only_for_converged_csonic_t1_lag():
         nbrhosts, 'ARISTA01T2', T0) == ['ARISTA01T2']
     assert get_csonic_t1_lag_prime_peer_names(
         nbrhosts, 'ORDINARY', T1_LAG) == ['ORDINARY']
+
+
+def test_reports_every_dut_facing_port_on_the_shared_prime():
+    first = CsonicHost('csonic-prime', bgp_vrf='VrfARISTA01T2')
+    second = CsonicHost('csonic-prime', bgp_vrf='VrfARISTA03T2')
+    nbrhosts = {
+        'ARISTA01T2': _neighbor(first),
+        'ARISTA03T2': _neighbor(second),
+    }
+    dev_nbrs = {
+        'Ethernet0': {'name': 'ARISTA01T2', 'port': 'Ethernet1'},
+        'Ethernet4': {'name': 'ARISTA03T2', 'port': 'Ethernet9'},
+        'Ethernet8': {'name': 'ARISTA03T2', 'port': 'Ethernet10'},
+        'Ethernet12': {'name': 'OTHER', 'port': 'Ethernet1'},
+    }
+
+    assert get_csonic_t1_lag_prime_peer_ports(
+        ['ARISTA01T2', 'ARISTA03T2'], nbrhosts, dev_nbrs) == [
+            (first, 'Ethernet1'),
+            (second, 'Ethernet9'),
+            (second, 'Ethernet10'),
+        ]
+    with pytest.raises(ValueError, match='ARISTA05T2'):
+        get_csonic_t1_lag_prime_peer_ports(
+            ['ARISTA01T2', 'ARISTA05T2'], nbrhosts, dev_nbrs)
 
 
 def test_requires_a_complete_nonempty_logical_peer_session_map():
