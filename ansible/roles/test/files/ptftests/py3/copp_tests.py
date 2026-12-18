@@ -396,7 +396,7 @@ class DHCPTest(PolicyTest):
         # Marvell based platforms have cir/cbs in steps of 125
         if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215"} or self.hw_sku.startswith("Nokia-7215-A1"):
             self.PPS_LIMIT = 250
-        elif self.asic_type == "cisco-8000":
+        elif self.asic_type in ("cisco", "cisco-8000"):
             self.PPS_LIMIT = 600
         # M0 devices have CIR of 300 for DHCP
         elif self.topo_type in {"m0", "mx", "m1"}:
@@ -442,7 +442,7 @@ class DHCP6Test(PolicyTest):
         # Marvell based platforms have cir/cbs in steps of 125
         if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215"} or self.hw_sku.startswith("Nokia-7215-A1"):
             self.PPS_LIMIT = 250
-        elif self.asic_type == "cisco-8000":
+        elif self.asic_type in ("cisco", "cisco-8000"):
             self.PPS_LIMIT = 600
         # M0 devices have CIR of 300 for DHCP
         elif self.topo_type in {"m0", "mx", "m1"}:
@@ -541,7 +541,7 @@ class LLDPTest(PolicyTest):
         # Marvell based platforms have cir/cbs in steps of 125
         if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215"} or self.hw_sku.startswith("Nokia-7215-A1"):
             self.PPS_LIMIT = 250
-        elif self.asic_type == "cisco-8000":
+        elif self.asic_type in ("cisco", "cisco-8000"):
             self.PPS_LIMIT = 600
         # M0 devices have CIR of 300 for DHCP
         elif self.topo_type in {"m0", "mx", "m1"}:
@@ -574,7 +574,7 @@ class UDLDTest(PolicyTest):
         # Marvell based platforms have cir/cbs in steps of 125
         if self.hw_sku in {"Nokia-M0-7215", "Nokia-7215"} or self.hw_sku.startswith("Nokia-7215-A1"):
             self.PPS_LIMIT = 250
-        elif self.asic_type == "cisco-8000":
+        elif self.asic_type in ("cisco", "cisco-8000"):
             self.PPS_LIMIT = 600
         # M0 devices have CIR of 300 for DHCP
         elif self.topo_type in {"m0", "mx", "m1"}:
@@ -837,7 +837,7 @@ class VlanSubnetTest(PolicyTest):
 
         # Verify with different PPS if neighbor miss trap is supported by the platform
         if self.neighbor_miss_trap_supported:
-            if self.asic_type == "cisco-8000":
+            if self.asic_type in ("cisco", "cisco-8000"):
                 self.PPS_LIMIT = 600
             else:
                 self.PPS_LIMIT = 200
@@ -882,7 +882,7 @@ class VlanSubnetIPinIPTest(PolicyTest):
 
         # Verify with different PPS if neighbor miss trap is supported by the platform
         if self.neighbor_miss_trap_supported:
-            if self.asic_type == "cisco-8000":
+            if self.asic_type in ("cisco", "cisco-8000"):
                 self.PPS_LIMIT = 600
             else:
                 self.PPS_LIMIT = 200
