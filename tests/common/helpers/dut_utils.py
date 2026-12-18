@@ -14,11 +14,13 @@ from tests.common.utilities import wait_until
 from tests.common.errors import RunAnsibleModuleFail
 from collections import defaultdict
 from tests.common.connections.console_host import ConsoleHost, CONSOLE_LINECARD
+from tests.common.connections.line_watch import PortInUseException
 from tests.common.connections.linecard_console_conn import UnsupportedPlatformError
 from tests.common.utilities import get_dut_current_passwd, update_console_creds
 from tests.common.connections.base_console_conn import (
     CONSOLE_SSH_CISCO_CONFIG,
     CONSOLE_SSH_DIGI_CONFIG,
+    CONSOLE_SSH_RARITAN_CONFIG,
     CONSOLE_SSH_SONIC_CONFIG
 )
 import time
@@ -39,6 +41,20 @@ BASI_PATH = os.path.dirname(os.path.abspath(__file__))
 
 
 logger = logging.getLogger(__name__)
+
+
+def select_proxy_env(creds, ipv6_only_mgmt):
+    """Select the proxy configuration matching the management network mode."""
+    if not ipv6_only_mgmt or "proxy_env_ipv6" not in creds:
+        return creds
+
+    proxy_env_ipv6 = creds["proxy_env_ipv6"]
+    if not isinstance(proxy_env_ipv6, dict):
+        raise ValueError("proxy_env_ipv6 must be a dictionary")
+
+    selected_creds = dict(creds)
+    selected_creds["proxy_env"] = dict(proxy_env_ipv6)
+    return selected_creds
 
 
 def is_supervisor_node(inv_files, hostname):
@@ -572,6 +588,62 @@ def is_mellanox_fanout(duthost, localhost):
     return True
 
 
+def get_dut_ports_with_checksum_modifying_fanouts(duthost, localhost):
+    """
+    Identifies and returns the set of DUT interface ports connected to fanout devices
+    that modify packet checksums. Some platforms, when used as a fanout, recalculate
+    and correct the checksum of transit packets, causing the DUT to receive packets
+    with a valid checksum instead of the intended invalid one.
+    """
+    checksum_modifying_fanout_skus = {"DellEMC-Z9332f-O32", "NH-5010-F-O64", "Arista-7280R4K-32QF-32DF-64O"}
+    unsupported_dut_ports = set()
+
+    # Virtual testbeds (VS and VPP/KVM) have no physical fanout to inspect; short-circuit
+    # to avoid unnecessary/failing connection-graph lookups (consistent with is_mellanox_fanout).
+    if is_virtual_platform(duthost):
+        return unsupported_dut_ports
+
+    try:
+        dut_facts = localhost.conn_graph_facts(host=duthost.hostname,
+                                               filepath=LAB_CONNECTION_GRAPH_PATH)["ansible_facts"]
+    except RunAnsibleModuleFail as e:
+        logger.info("Get dut_facts failed, reason: %s", e.results.get('msg', e))
+        return unsupported_dut_ports
+
+    try:
+        dev_conn = dut_facts["device_conn"][duthost.hostname]
+    except KeyError:
+        logger.info("device_conn missing for %s in connection graph", duthost.hostname)
+        return unsupported_dut_ports
+
+    device_info = dut_facts.get("device_info", {})
+    fanout_sku_cache = {}
+
+    for dut_port, conn_metadata in dev_conn.items():
+        fanout_host = conn_metadata.get("peerdevice")
+        if not fanout_host:
+            continue
+
+        if fanout_host in fanout_sku_cache:
+            fanout_sku = fanout_sku_cache[fanout_host]
+        else:
+            fanout_sku = device_info.get(fanout_host, {}).get("HwSku")
+            if fanout_sku is None:
+                try:
+                    fanout_facts = localhost.conn_graph_facts(
+                        host=fanout_host, filepath=LAB_CONNECTION_GRAPH_PATH)["ansible_facts"]
+                    fanout_sku = fanout_facts["device_info"][fanout_host]["HwSku"]
+                except (RunAnsibleModuleFail, KeyError):
+                    fanout_sku_cache[fanout_host] = None
+                    continue
+            fanout_sku_cache[fanout_host] = fanout_sku
+
+        if fanout_sku in checksum_modifying_fanout_skus:
+            unsupported_dut_ports.add(dut_port)
+
+    return unsupported_dut_ports
+
+
 def get_supervisor_for_linecard(duthost, duthosts, inv_files):
     """
     Returns the supervisor duthost for a given linecard duthost.
@@ -640,7 +712,8 @@ def create_linecard_console(supervisor, linecard_duthost, inv_files, creds):
         pytest.skip(f"Linecard console not supported: {str(e)}")
 
 
-def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_event=None):  # noqa: F811
+def get_duthost_console_params(duthost, localhost, conn_graph_facts, creds):
+    """ConsoleHost() keyword arguments for the DUT's console line, from the inventory and creds."""
     dut_hostname = duthost.hostname
     console_host = conn_graph_facts['device_console_info'][dut_hostname]['ManagementIp']
     if "/" in console_host:
@@ -648,17 +721,12 @@ def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_e
     console_port = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['peerport']
     console_type = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['type']
     console_auth_type = conn_graph_facts['device_console_info'][dut_hostname].get('AuthType', "")
-    console_menu_type = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['menu_type']
     console_username = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['proxy']
     console_device = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['peerdevice']
+    console_direct_ssh_port = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['direct_ssh_port']
 
     console_type = f"console_{console_type}"
     update_console_creds(creds, console_auth_type)
-
-    if console_menu_type and console_menu_type.lower() != "n/a":
-        console_menu_type = f"{console_type}_{console_menu_type}"
-    else:
-        console_menu_type = console_type
 
     # console password and sonic_password are lists, which may contain more than one password
     # ansible-core >= 2.21: variable_manager._hostvars is None outside of a play run (it stays
@@ -693,40 +761,69 @@ def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_e
             f"Could not resolve current DUT console password, using default "
             f"order: {e}")
 
-    # Attempt to clear the console port
-    try:
-        duthost_clear_console_port(
-            menu_type=console_menu_type,
-            console_host=console_host,
-            console_port=console_port,
-            console_username=console_username,
-            console_password=creds['console_password'][console_type]
-        )
-    except Exception as e:
-        logger.warning(f"Issue trying to clear console port: {e}")
+    return dict(
+        console_type=console_type,
+        console_host=console_host,
+        console_port=console_port,
+        sonic_username=creds["sonicadmin_user"],
+        sonic_password=sonic_password,
+        console_username=console_username,
+        console_password=creds["console_password"][console_type],
+        console_device=console_device,
+        console_direct_ssh_port=console_direct_ssh_port,
+    )
+
+
+def get_duthost_console_clear_params(duthost, conn_graph_facts, creds, console_params):
+    """duthost_clear_console_port() keyword arguments for the DUT's console line. console_params is
+    what get_duthost_console_params() returns."""
+    console_type = console_params["console_type"]
+    menu_type = conn_graph_facts['device_console_link'][duthost.hostname]['ConsolePort']['menu_type']
+    if menu_type and menu_type.lower() != "n/a":
+        menu_type = f"{console_type}_{menu_type}"
+    else:
+        menu_type = console_type
+    return dict(
+        menu_type=menu_type,
+        console_host=console_params["console_host"],
+        console_port=console_params["console_port"],
+        console_username=console_params["console_username"],
+        console_password=console_params["console_password"],
+        enable_password=creds["console_enable_passwd"].get(console_type),
+    )
+
+
+def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_event=None,  # noqa: F811
+                           attempts=3, clear_port=True, console_params=None):
+    """
+    Log in to the DUT console, up to attempts tries. console_params is what
+    get_duthost_console_params() returns; pass it to skip working it out again.
+    """
+    if console_params is None:
+        console_params = get_duthost_console_params(duthost, localhost, conn_graph_facts, creds)
 
     # Set up console host
-    for attempt in range(1, 4):
+    for attempt in range(1, attempts + 1):
         try:
-            return ConsoleHost(
-                console_type=console_type,
-                console_host=console_host,
-                console_port=console_port,
-                sonic_username=creds["sonicadmin_user"],
-                sonic_password=sonic_password,
-                console_username=console_username,
-                console_password=creds["console_password"][console_type],
-                console_device=console_device,
-                cancel_event=cancel_event,
-            )
+            return ConsoleHost(cancel_event=cancel_event, **console_params)
         except Exception as e:
-            logger.warning(f"Attempt {attempt}/3 failed: {e}")
+            # A busy line: clear the console port, then redo this try and the ones left, without clearing again
+            if clear_port and isinstance(e, PortInUseException):
+                logger.warning(f"Console port {console_params['console_port']} is busy, clearing it: {e}")
+                clear_params = get_duthost_console_clear_params(duthost, conn_graph_facts, creds, console_params)
+                try:
+                    duthost_clear_console_port(**clear_params)
+                except Exception as clear_error:
+                    logger.warning(f"Issue trying to clear console port: {clear_error}")
+                return create_duthost_console(duthost, localhost, conn_graph_facts, creds,
+                                              cancel_event=cancel_event, attempts=attempts - attempt + 1,
+                                              clear_port=False, console_params=console_params)
+            logger.warning(f"Attempt {attempt}/{attempts} failed: {e}")
             # Back off so rapid retries do not trip the DUT serial-getty start limit.
-            if attempt < 3:
+            if attempt < attempts:
                 time.sleep(CONSOLE_RECONNECT_BACKOFF_SECS)
             continue
-    else:
-        raise Exception("Failed to set up connection to console port. See warning logs for details.")
+    raise Exception("Failed to set up connection to console port. See warning logs for details.")
 
 
 def creds_on_dut(duthost):
@@ -763,6 +860,7 @@ def creds_on_dut(duthost):
     cred_vars = [
         "sonicadmin_user",
         "sonicadmin_password",
+        "sonic_password",
         "docker_registry_host",
         "docker_registry_username",
         "docker_registry_password",
@@ -790,6 +888,7 @@ def creds_on_dut(duthost):
         console_login_creds = hostvars["console_login"]
     creds["console_user"] = {}
     creds["console_password"] = {}
+    creds["console_enable_passwd"] = {}
 
     creds["ansible_altpasswords"] = []
 
@@ -808,6 +907,8 @@ def creds_on_dut(duthost):
     for k, v in list(console_login_creds.items()):
         creds["console_user"][k] = v["user"]
         creds["console_password"][k] = v["passwd"]
+        if "enable_passwd" in v:
+            creds["console_enable_passwd"][k] = v["enable_passwd"]
 
     return creds
 
@@ -817,7 +918,8 @@ def duthost_clear_console_port(
         console_host: str,
         console_port: str,
         console_username: str,
-        console_password: str
+        console_password: str,
+        enable_password=None
 ):
     """
     Helper function to clear the console port for a given DUT.
@@ -829,6 +931,12 @@ def duthost_clear_console_port(
         console_port: DUT host's console port, to be cleared
         console_username: Username for the console account (overridden for Digi console)
         console_password: Password for the console account
+        enable_password: Optional enable secret(s) for Cisco IOS console/terminal servers that
+            require privileged EXEC ('#') to run 'clear line'. Sourced from inventory
+            (console_login.<type>.enable_passwd in secrets.json). May be a single string or a
+            list of candidates, tried in order and capped at 3 attempts (Cisco IOS's own limit
+            on password tries per 'enable' invocation). If not configured, the 'enable' elevation
+            step is skipped and a warning is logged instead.
     """
     if menu_type == "console_ssh":
         raise Exception("Device does not have a defined Console_menu_type.")
@@ -850,30 +958,109 @@ def duthost_clear_console_port(
         sonic_password=None
     )
 
-    # Command lists for each config menu type
-    # List of tuples, containing a command to execute, and an optional pattern to wait for
-    command_list = {
-        CONSOLE_SSH_DIGI_CONFIG: [
-            ('2', None),                                                    # Enter serial port config
-            (console_port, None),                                           # Choose DUT console port
-            ('a', None),                                                    # Enter port management
-            ('1', f'Port #{console_port} has been reset successfully.')     # Reset chosen port
-        ],
-        CONSOLE_SSH_SONIC_CONFIG: [
-            (f'sudo sonic-clear line {console_port}', None)     # Clear DUT console port (requires sudo)
-        ],
-        CONSOLE_SSH_CISCO_CONFIG: [
-            (f'clear line tty {console_port}', '[confirm]'),    # Clear DUT console port
-            ('', '[OK]')                                        # Confirm selection
-        ],
-    }
+    # Wrap the clear-port sequence so duthost_config_menu always gets
+    # disconnected. A leftover open session here holds the physical console
+    # line and was found to make the subsequent real console connection
+    # fail with "Socket is closed" on every retry.
+    try:
+        # Cisco IOS rejects 'clear line' from user EXEC ('>'); it requires
+        # privileged EXEC ('#'). Elevate via 'enable' first, but only if not
+        # already at '#' (e.g. leftover privileged session) - sending the
+        # password blindly while already privileged would feed it to IOS as
+        # a bogus command.
+        if menu_type == CONSOLE_SSH_CISCO_CONFIG:
+            current_prompt = duthost_config_menu.find_prompt(pattern=r"(?:>|\#|\$)")
+            if not current_prompt.endswith('#'):
+                if not enable_password:
+                    logger.warning(
+                        "No enable_passwd configured for this console type (set "
+                        "console_login.<type>.enable_passwd in secrets.json to enable this); "
+                        "skipping 'enable' elevation. 'clear line' will likely fail from user EXEC."
+                    )
+                else:
+                    # Cisco IOS allows at most 3 password attempts per 'enable' invocation
+                    # before dropping back to user EXEC - cap candidates accordingly.
+                    candidate_passwords = (
+                        enable_password if isinstance(enable_password, list) else [enable_password]
+                    )[:3]
 
-    for command, wait_for_pattern in command_list[menu_type]:
-        duthost_config_menu.write_channel(command + duthost_config_menu.RETURN)
-        duthost_config_menu.read_until_prompt_or_pattern(wait_for_pattern)
+                    # Read until either a password re-prompt or a prompt terminator after each
+                    # write, and branch on what came back. netmiko's read_until_pattern() drops
+                    # whatever it read if it times out waiting for a fixed pattern like r'#' -
+                    # reading a combined pattern instead avoids losing the "Password:" re-prompt
+                    # IOS sends on a wrong guess.
+                    pw_or_prompt = r"[Pp]assword:\s*$|[>#]\s*$"
 
-    duthost_config_menu.disconnect()
-    logger.info(f"Successfully cleared console port {console_port}, sleeping for 5 seconds")
+                    duthost_config_menu.write_channel('enable' + duthost_config_menu.RETURN)
+                    try:
+                        out = duthost_config_menu.read_until_pattern(pw_or_prompt)
+                    except Exception as e:
+                        logger.warning(f"No response detected after 'enable': {e}")
+                        out = ""
+
+                    for attempt_num, candidate in enumerate(candidate_passwords, start=1):
+                        if not re.search(r"[Pp]assword:\s*$", out):
+                            break
+                        duthost_config_menu.write_channel(candidate + duthost_config_menu.RETURN)
+                        try:
+                            out = duthost_config_menu.read_until_pattern(pw_or_prompt)
+                        except Exception as e:
+                            logger.warning(
+                                f"Enable password attempt {attempt_num}/{len(candidate_passwords)} "
+                                f"timed out waiting for a response: {e}"
+                            )
+                            out = ""
+                        logger.info(
+                            f"Enable elevation attempt {attempt_num}/{len(candidate_passwords)}: "
+                            + ("re-prompted for password" if re.search(r"[Pp]assword:\s*$", out)
+                               else "reached a prompt terminator")
+                        )
+
+                current_prompt = duthost_config_menu.find_prompt(pattern=r"(?:>|\#|\$)")
+                if not current_prompt.endswith('#'):
+                    raise Exception(
+                        "Failed to elevate to privileged EXEC ('#') via 'enable' "
+                        f"(still at prompt '{current_prompt}'); aborting console port clear "
+                        "to avoid sending further commands into a confused session state."
+                    )
+
+        # Command lists for each config menu type
+        # List of tuples, containing a command to execute, and an optional pattern to wait for
+        command_list = {
+            CONSOLE_SSH_DIGI_CONFIG: [
+                ('2', None),                                                    # Enter serial port config
+                (console_port, None),                                           # Choose DUT console port
+                ('a', None),                                                    # Enter port management
+                ('1', f'Port #{console_port} has been reset successfully.')     # Reset chosen port
+            ],
+            CONSOLE_SSH_SONIC_CONFIG: [
+                (f'sudo sonic-clear line {console_port}', None)     # Clear DUT console port (requires sudo)
+            ],
+            CONSOLE_SSH_CISCO_CONFIG: [
+                # Note: no 'tty' keyword - confirmed working syntax on this terminal
+                # server is 'clear line <n>', not 'clear line tty <n>'.
+                # Patterns are regexes - '[confirm]'/'[OK]' would match any single bracketed
+                # character (e.g. the echoed command's own 'c'), not the literal text, and
+                # read_until_prompt_or_pattern() also returns on base_prompt regardless - so a
+                # failed 'clear line' (e.g. invalid port) could otherwise still look like success.
+                (f'clear line {console_port}', r'\[confirm\]'),    # Clear DUT console port
+                ('', r'\[OK\]')                                     # Confirm selection
+            ],
+            CONSOLE_SSH_RARITAN_CONFIG: [
+                ('maintenance', "Maintenance"),
+                (f'logoff port {console_port}', 'Force log off successful.')
+            ],
+        }
+
+        for command, wait_for_pattern in command_list[menu_type]:
+            duthost_config_menu.write_channel(command + duthost_config_menu.RETURN)
+            output = duthost_config_menu.read_until_prompt_or_pattern(wait_for_pattern)
+            if menu_type == CONSOLE_SSH_CISCO_CONFIG and wait_for_pattern and not re.search(wait_for_pattern, output):
+                raise Exception(f"Unexpected response to '{command}': {output!r}")
+
+        logger.info(f"Successfully cleared console port {console_port}, sleeping for 5 seconds")
+    finally:
+        duthost_config_menu.disconnect()
     time.sleep(5)
 
 

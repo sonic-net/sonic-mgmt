@@ -3,7 +3,6 @@ import ipaddress
 import pytest
 import random
 import time
-from tests.common.helpers.assertions import pytest_assert
 from dhcp_server_test_common import DHCP_SERVER_CONFIG_TOOL_GCU, DHCP_SERVER_CONFIG_TOOL_CLI, \
     create_common_config_patch, generate_common_config_cli_commands, dhcp_server_config, \
     validate_dhcp_server_pkts_custom_option, verify_lease, send_release_packet, \
@@ -17,44 +16,6 @@ pytestmark = [
     pytest.mark.topology('mx'),
     pytest.mark.parametrize("relay_agent", ["isc-relay-agent", "sonic-relay-agent"]),
 ]
-
-
-@pytest.fixture(scope="module")
-def parse_vlan_setting_from_running_config(duthost, tbinfo):
-    vlan_brief = duthost.get_vlan_brief()
-    first_vlan_name = list(vlan_brief.keys())[0]
-    first_vlan_info = list(vlan_brief.values())[0]
-    first_vlan_prefix = first_vlan_info['interface_ipv4'][0]
-    disabled_host_interfaces = tbinfo['topo']['properties']['topology'].get('disabled_host_interfaces', [])
-    connected_ptf_ports_idx = [interface for interface in
-                               tbinfo['topo']['properties']['topology'].get('host_interfaces', [])
-                               if interface not in disabled_host_interfaces]
-    dut_intf_to_ptf_index = duthost.get_extended_minigraph_facts(tbinfo)['minigraph_ptf_indices']
-    connected_dut_intf_to_ptf_index = {k: v for k, v in dut_intf_to_ptf_index.items() if v in connected_ptf_ports_idx}
-    vlan_members = first_vlan_info['members']
-    vlan_member_with_ptf_idx = [(member, connected_dut_intf_to_ptf_index[member])
-                                for member in vlan_members if member in connected_dut_intf_to_ptf_index]
-    pytest_assert(len(vlan_member_with_ptf_idx) >= 2, 'Vlan members is too little for testing')
-    vlan_net = ipaddress.ip_network(address=first_vlan_prefix, strict=False)
-    vlan_gateway = first_vlan_prefix.split('/')[0]
-    vlan_hosts = [str(host) for host in vlan_net.hosts()]
-    # to avoid configurate an range contains gateway ip, simply ignore all ip before gateway and gateway itself
-    vlan_hosts_after_gateway = vlan_hosts[vlan_hosts.index(vlan_gateway) + 1:]
-    pytest_assert(len(vlan_hosts_after_gateway) >= 2, 'Vlan size is too small for testing')
-    vlan_setting = {
-        'vlan_name': first_vlan_name,
-        'vlan_gateway': vlan_gateway,
-        'vlan_subnet_mask': str(vlan_net.netmask),
-        'vlan_hosts': vlan_hosts_after_gateway,
-        'vlan_member_with_ptf_idx': vlan_member_with_ptf_idx,
-    }
-
-    logging.info("The vlan_setting before test is %s" % vlan_setting)
-    return vlan_setting['vlan_name'], \
-        vlan_setting['vlan_gateway'], \
-        vlan_setting['vlan_subnet_mask'], \
-        vlan_setting['vlan_hosts'], \
-        vlan_setting['vlan_member_with_ptf_idx']
 
 
 @pytest.mark.parametrize("config_tool", [DHCP_SERVER_CONFIG_TOOL_GCU, DHCP_SERVER_CONFIG_TOOL_CLI])

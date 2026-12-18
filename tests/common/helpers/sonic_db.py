@@ -9,6 +9,22 @@ from tests.common.devices.sonic_asic import SonicAsic
 logger = logging.getLogger(__name__)
 
 
+def get_chassis_db_address_from_dut(host):
+    """Return chassis DB / supervisor midplane IP configured on the DUT."""
+    paths = [
+        "/etc/sonic/chassisdb_address",
+        "/usr/share/sonic/device/{}/chassisdb.conf".format(host.facts["platform"]),
+    ]
+    for path in paths:
+        result = host.command("grep -m1 '^chassis_db_address=' {}".format(path),
+                              module_ignore_errors=True)
+        stdout = result.get("stdout", "").strip()
+        if stdout and "=" in stdout:
+            return stdout.split("=", 1)[1].strip()
+
+    raise RuntimeError("chassis_db_address not found on {}".format(host.hostname))
+
+
 class SonicDbCli(object):
     """Base class for interface to SonicDb using sonic-db-cli command.
 
@@ -16,6 +32,8 @@ class SonicDbCli(object):
             host: a SonicHost or SonicAsic.  Commands will be run on this shell.
             database: database number.
         """
+
+    USE_TCP = False
 
     def __init__(self, host, database='APPL_DB'):
         """Initializes base class with defaults"""
@@ -25,6 +43,11 @@ class SonicDbCli(object):
     def _cli_prefix(self):
         """Builds opening of sonic-db-cli command for other methods."""
         return " {db} ".format(db=self.database)
+
+    def _run_cli(self, cmd):
+        if self.USE_TCP:
+            return self.host.run_sonic_db_cli_cmd(cmd, use_tcp=True)
+        return self.host.run_sonic_db_cli_cmd(cmd)
 
     def _run_and_check(self, cmd):
         """
@@ -39,7 +62,7 @@ class SonicDbCli(object):
 
         """
         logger.debug("SONIC-DB-CLI: %s", cmd)
-        result = self.host.run_sonic_db_cli_cmd(cmd)
+        result = self._run_cli(cmd)
 
         if len(result["stdout_lines"]) == 0:
             logger.error("No command response: %s" % cmd)
@@ -62,7 +85,7 @@ class SonicDbCli(object):
 
         """
         logger.debug("SONIC-DB-CLI: %s", cmd)
-        result = self.host.run_sonic_db_cli_cmd(cmd)
+        result = self._run_cli(cmd)
 
         if len(result["stdout_lines"]) == 0:
             logger.warning("No command response: %s" % cmd)
@@ -188,7 +211,8 @@ class SonicDbCli(object):
         cli = "sonic-db-dump"
         cmd_str = ""
 
-        cmd_str += "-n {db} -y -k *{t}*".format(db=self.database, t=table)
+        transport = 'tcp' if self.USE_TCP else 'unix_socket'
+        cmd_str += "-t {transport} -n {db} -y -k *{t}*".format(transport=transport, db=self.database, t=table)
 
         # We are on an asic, it could be single asic card, or multiasic and need a namespace.
         if isinstance(self.host, SonicAsic):
@@ -222,9 +246,15 @@ CONFIG_DB = 'CONFIG_DB'
 STATE_DB = 'STATE_DB'
 
 
-def _run_sonic_db_cli(duthost, command):
-    """Run sonic-db-cli in the host's ASIC namespace without raising on failure"""
-    cli = duthost.sonic_db_cli if isinstance(duthost, SonicAsic) else 'sonic-db-cli'
+def _run_sonic_db_cli(duthost, command, authenticate=False):
+    """Run local DBs on their ASIC socket and chassis DBs over TCP"""
+    database = command.split(None, 1)[0]
+    if database in ('CHASSIS_APP_DB', 'CHASSIS_STATE_DB'):
+        cli = 'sonic-db-cli'
+    else:
+        cli = duthost.sonic_db_cli if isinstance(duthost, SonicAsic) else 'sonic-db-cli -s'
+        if authenticate:
+            cli += ' --authenticate'
     return duthost.shell(
         "{} {}".format(cli, command),
         module_ignore_errors=True
@@ -282,6 +312,7 @@ def redis_hset(duthost, db, key, **fields):
             key=shlex.quote(str(key)),
             parts=parts,
         ),
+        authenticate=True,
     )
 
 
@@ -296,6 +327,7 @@ def redis_hdel(duthost, db, key, *fields):
             key=shlex.quote(str(key)),
             fields=' '.join(shlex.quote(str(field)) for field in fields),
         ),
+        authenticate=True,
     )
 
 
@@ -310,6 +342,7 @@ def redis_del(duthost, db, *keys):
                     db=db,
                     key=shlex.quote(str(k)),
                 ),
+                authenticate=True,
             )
         )
     return results
@@ -611,6 +644,8 @@ class VoqDbCli(SonicDbCli):
         host: a SonicHost instance for a supervisor card.  Commands will be run on this shell.
 
     """
+    USE_TCP = True
+
     SYSTEM_LAG_TABLE = "SYSTEM_LAG_TABLE"
     SYSTEM_LAG_MEMBER_TABLE = "SYSTEM_LAG_MEMBER_TABLE"
     SYSTEM_NEIGHBOR_TABLE = "SYSTEM_NEIGH"
@@ -618,8 +653,7 @@ class VoqDbCli(SonicDbCli):
     def __init__(self, host):
         """Initializes the class with the database parameters and finds the IP address of the database"""
         super(VoqDbCli, self).__init__(host, 'CHASSIS_APP_DB')
-        output = host.command("grep chassis_db_address /etc/sonic/chassisdb.conf")
-        self.ip = output['stdout'].split("=")[1]
+        self.ip = get_chassis_db_address_from_dut(host)
 
     def get_neighbor_key_by_ip(self, ipaddr):
         """Returns the key in the neighbor table that is for a specific IP neighbor
@@ -702,7 +736,7 @@ def redis_get_keys(duthost, db_id, pattern):
     :param pattern: Redis key pattern
     :return: A list of key name in string
     """
-    cmd = 'sonic-db-cli {} KEYS \"{}\"'.format(db_id, pattern)
+    cmd = 'sonic-db-cli -s {} KEYS \"{}\"'.format(db_id, pattern)
     logger.debug('Getting keys from redis by command: {}'.format(cmd))
     output = duthost.shell(cmd)
     content = output['stdout'].strip()

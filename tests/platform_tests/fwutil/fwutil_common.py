@@ -9,7 +9,9 @@ from copy import deepcopy
 
 from tests.common.utilities import wait_until
 from tests.common.reboot import SONIC_SSH_REGEX
+from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.firmware_helper import show_firmware, resolve_bmc_flavor, load_bmc_creds, get_bmc_ip
+from tests.common.helpers.platform_api.bmc import is_sonic_bmc_os
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,19 @@ def find_pattern(lines, pattern):
         if pattern.match(line):
             return True
     return False
+
+
+def _dpu_admin_oper_aligned(duthost):
+    """True when each DPU's oper-status matches admin-status (down/offline or up/online)."""
+    for module_status in duthost.show_and_parse("show chassis module status"):
+        if "DPU" not in module_status.get("name", "").upper():
+            continue
+        admin = module_status.get("admin-status", "").lower()
+        oper = module_status.get("oper-status", "").lower()
+        if (admin == "down" and oper != "offline") or (admin != "down" and oper != "online"):
+            logger.info("DPU %s not aligned: admin=%s oper=%s", module_status.get("name"), admin, oper)
+            return False
+    return True
 
 
 def get_hw_revision(duthost):
@@ -179,6 +194,10 @@ def _resolve_flavor_components(component, defined_fw, chassis, duthost):
     """Resolve any flavor-dict entries (e.g. BMC) into revision lists."""
     for comp, revs in list(component.items()):
         if comp == "BMC" and isinstance(revs, dict):
+            if is_sonic_bmc_os(duthost):
+                # A SONiC BMC is updated from the BMC itself, so the switch host has no BMC firmware to install.
+                del component[comp]
+                continue
             bmc_ip = bmc_user = bmc_password = None
             if len(revs) > 1:
                 bmc_ip = get_bmc_ip(duthost)
@@ -255,6 +274,11 @@ def validate_versions(final, config, chassis, boot):
 
 def call_fwutil(request, duthost, localhost, pdu_ctrl, fw_pkg,
                 component=None, next_image=None, boot=None, basepath=None):
+    # Wait for DPU admin/oper states to be aligned before FPGA update
+    if component and "FPGA" in component:
+        pytest_assert(wait_until(360, 10, 0, _dpu_admin_oper_aligned, duthost),
+                      "DPU admin/oper states not aligned before FPGA update")
+
     allure.step("Collect firmware versions")
     logger.info("Calling fwutil with component: {} | next_image: {} | boot: {} | basepath: {}".format(component,
                                                                                                       next_image,

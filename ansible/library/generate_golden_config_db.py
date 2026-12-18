@@ -45,7 +45,7 @@ LOSSY_HWSKU = frozenset({'Arista-7060X6-64PE-C256S2', 'Arista-7060X6-64PE-C224O8
                          'Arista-7060X6-64PE-B-C512S2', 'Arista-7060X6-64PE-B-C448O16',
                          'Mellanox-SN5640-C512S2', 'Mellanox-SN5640-C448O16',
                          'Mellanox-SN5640-C508O1X2', 'Mellanox-SN5640-O128X2', 'Mellanox-SN5640-C512X2',
-                         "Mellanox-SN6600_LD-P64O128C2", "Mellanox-SN6600_LD-P128C2"})
+                         "Mellanox-SN6600_LD-P64O128C2", "Mellanox-SN6600_LD-P128C2", "Mellanox-SN4280-O4X96"})
 
 
 def is_full_lossy_hwsku(hwsku):
@@ -177,6 +177,8 @@ class GenerateGoldenConfigDBModule(object):
     def __init__(self):
         self.module = AnsibleModule(argument_spec=dict(topo_name=dict(required=True, type='str'),
                                     port_index_map=dict(required=False, type='dict', default=None),
+                                    port_config=dict(type='dict', default={}),
+                                    finalize_generic_buffers=dict(type='bool', default=False),
                                     port_speeds=dict(required=False, type='dict', default=None),
                                     port_override_from_links=dict(required=False, type='bool', default=False),
                                     macsec_profile=dict(required=False, type='str', default=None),
@@ -222,6 +224,17 @@ class GenerateGoldenConfigDBModule(object):
         self.enabled_dpu_indices = self.module.params['enabled_dpu_indices']
         self.lacp_fast_rate = self.module.params['lacp_fast_rate']
         self.device_conn = self.module.params['device_conn'] or {}
+        self.generic = None
+        self.finalize_generic_buffers = self.module.params['finalize_generic_buffers']
+        layout = self.module.params['port_config']
+        if self.topo_name == "generic":
+            from ansible.module_utils.generic_config_db import GenericConfigDB
+
+            if self.port_override_from_links:
+                self.module.fail_json(msg="Generic port_config cannot be combined with port_override_from_links")
+            self.generic = GenericConfigDB(self.module, layout, dut_hwsku)
+        elif layout or self.finalize_generic_buffers:
+            self.module.fail_json(msg="port_config and finalize_generic_buffers are only supported on Generic")
 
     def _update_config_db_in_ns(self, config, table, value, namespaces_to_update='asic'):
         """Update a table entry across all ASIC namespaces for multi-ASIC platforms.
@@ -980,6 +993,25 @@ class GenerateGoldenConfigDBModule(object):
 
         return ha_config
 
+    def _set_bgp_confed_config(self, config):
+        """Write BGP confederation config for both FRR config daemons.
+
+        bgpcfgd reads BGP_DEVICE_GLOBAL.CONFED; frrcfgd only reads
+        BGP_GLOBALS.<vrf>.confed_id / confed_peers. Emit both so the DUT gets
+        confederation regardless of which daemon the image runs.
+        """
+        peers = str(self.bgp_confd_peers).split()
+
+        bgp_device_global = config.setdefault("BGP_DEVICE_GLOBAL", {})
+        bgp_device_global["CONFED"] = {
+            "asn": str(self.bgp_confd_asn),
+            "peers": ";".join(peers)
+        }
+
+        bgp_globals_default = config.setdefault("BGP_GLOBALS", {}).setdefault("default", {})
+        bgp_globals_default["confed_id"] = str(self.bgp_confd_asn)
+        bgp_globals_default["confed_peers"] = peers
+
     def generate_ut2_golden_config_db(self):
         full_config = {}
         if self.num_asics > 1:
@@ -996,19 +1028,11 @@ class GenerateGoldenConfigDBModule(object):
                     full_config[asic_name].update(macsec_config[asic_name])
 
                 if self.bgp_confd_asn and self.bgp_confd_peers:
-                    bgp_device_global = full_config[asic_name].setdefault("BGP_DEVICE_GLOBAL", {})
-                    bgp_device_global["CONFED"] = {
-                        "asn": str(self.bgp_confd_asn),
-                        "peers": str(self.bgp_confd_peers).replace(' ', ';')
-                    }
+                    self._set_bgp_confed_config(full_config[asic_name])
         else:
             full_config.update(macsec_config)
             if self.bgp_confd_asn and self.bgp_confd_peers:
-                bgp_device_global = full_config.setdefault("BGP_DEVICE_GLOBAL", {})
-                bgp_device_global["CONFED"] = {
-                    "asn": str(self.bgp_confd_asn),
-                    "peers": str(self.bgp_confd_peers).replace(' ', ';')
-                }
+                self._set_bgp_confed_config(full_config)
 
         return json.dumps(full_config, indent=4)
 
@@ -1142,7 +1166,7 @@ class GenerateGoldenConfigDBModule(object):
         return json.dumps(ori_config_db, indent=4)
 
     def update_swss_zmq_config(self, config):
-        """Enable SWSS ZMQ on T2 and DRH topologies via SYSTEM_DEFAULTS|swss_zmq.
+        """Enable SWSS ZMQ on T1, T2 and DRH topologies via SYSTEM_DEFAULTS|swss_zmq.
 
         The knob drives both the northbound (fpmsyncd<->orchagent) and southbound
         (orchagent<->syncd) route ZMQ channels, which run per ASIC. On multi-ASIC
@@ -1151,18 +1175,25 @@ class GenerateGoldenConfigDBModule(object):
         config. The ASIC count is autodetected because the golden config module is
         not always invoked with a reliable ``num_asics`` value.
 
-        Applies to the T2 family (``t2``, ``ft2``, ``lt2``, ``t2_single_node``)
-        and the disaggregated Regional Hub family (``lrh``, ``urh``, ``drh``),
-        which are the route-scaling roles that rely on the ZMQ route datapath.
+        Applies to the T1 family (``t1``), the T2 family (``t2``, ``ft2``,
+        ``lt2``, ``t2_single_node``) and the disaggregated Regional Hub family
+        (``lrh``, ``urh``, ``drh``), which are the route-scaling roles that rely
+        on the ZMQ route datapath.
         Chassis supervisors are excluded: they hold no BGP sessions and run no
         per-ASIC route programming, so the ZMQ knob does not apply to them.
+        SmartSwitch NPUs (DEVICE_METADATA subtype ``SmartSwitch``) are excluded:
+        their orchagent binds the northbound ZMQ endpoint on the midplane
+        interface, while fpmsyncd connects on localhost.
         """
         topo = self.topo_name
-        if not any(t in topo for t in ("t2", "lrh", "urh", "drh")):
+        if not any(t in topo for t in ("t1", "t2", "lrh", "urh", "drh")):
             return config
         if device_info.is_supervisor():
             return config
         ori_config_db = json.loads(config)
+        subtype = ori_config_db.get("DEVICE_METADATA", {}).get("localhost", {}).get("subtype")
+        if subtype == "SmartSwitch":
+            return config
         zmq_value = {"swss_zmq": {"status": "enabled"}}
         if multi_asic.is_multi_asic():
             for asic in range(multi_asic.get_num_asics()):
@@ -1171,6 +1202,66 @@ class GenerateGoldenConfigDBModule(object):
                     "SYSTEM_DEFAULTS", {}).update(zmq_value)
         else:
             ori_config_db.setdefault("SYSTEM_DEFAULTS", {}).update(zmq_value)
+        return json.dumps(ori_config_db, indent=4)
+
+    def update_ip_decap_config(self, config):
+        """Set SYSTEM_DEFAULTS|ip_decap to mirror the IP-in-IP decap default that
+        sonic-buildimage PR #28693 generates in minigraph.py.
+
+        IP-in-IP decap is disabled for DPU switches, the lossy
+        Arista-7060X6-64PE-B-C512S2 / -C448O16 hwskus, and NVIDIA/Mellanox
+        non-storage backend devices; it is enabled everywhere else. The knob is
+        consumed by ipinip.json.j2 in swss, which runs per ASIC, so on multi-ASIC
+        platforms the entry is injected into each ASIC namespace's CONFIG_DB.
+
+        config load_minigraph --override_config replaces each golden table as a
+        whole (delete-then-write), so the minigraph SYSTEM_DEFAULTS entries are
+        seeded into the golden table to avoid dropping existing entries such as
+        tunnel_qos_remap and mux_tunnel_egress_acl.
+        """
+        minigraph_config = json.loads(self.get_config_from_minigraph())
+        metadata = minigraph_config.get("DEVICE_METADATA", {}).get("localhost", {})
+        switch_type = metadata.get("switch_type")
+        device_type = metadata.get("type")
+        is_storage_device = metadata.get("storage_device") == "true"
+        hwsku = self.hwsku or metadata.get("hwsku")
+        platform = self.platform or metadata.get("platform")
+
+        enable_ip_decap = True
+        if switch_type == "dpu":
+            enable_ip_decap = False
+        elif hwsku in ("Arista-7060X6-64PE-B-C512S2", "Arista-7060X6-64PE-B-C448O16"):
+            enable_ip_decap = False
+        elif (platform and platform.startswith(("x86_64-nvidia", "x86_64-mlnx"))
+                and device_type in ("BackEndToRRouter", "BackEndLeafRouter", "BackEndSpineRouter")
+                and not is_storage_device):
+            enable_ip_decap = False
+
+        ip_decap_value = {"ip_decap": {"status": "enabled" if enable_ip_decap else "disabled"}}
+
+        def _seed_and_set(system_defaults, seed):
+            # Carry minigraph entries that aren't already in the golden table, then
+            # apply the computed ip_decap policy (which overrides any existing one).
+            for key, value in seed.items():
+                system_defaults.setdefault(key, copy.deepcopy(value))
+            system_defaults.update(ip_decap_value)
+
+        ori_config_db = json.loads(config)
+        if multi_asic.is_multi_asic():
+            for asic in range(multi_asic.get_num_asics()):
+                ns = "asic{}".format(asic)
+                # Same command load_minigraph uses (no -p): works for fabric ASICs
+                # on chassis supervisors, which have no per-ASIC port_config.ini.
+                rc, out, err = self.module.run_command(
+                    "sonic-cfggen -H -m -j /etc/sonic/init_cfg.json -n {} --print-data".format(ns))
+                if rc != 0:
+                    self.module.fail_json(
+                        msg="Failed to get config from minigraph for namespace {}: {}".format(ns, err))
+                seed = json.loads(out).get("SYSTEM_DEFAULTS", {})
+                _seed_and_set(ori_config_db.setdefault(ns, {}).setdefault("SYSTEM_DEFAULTS", {}), seed)
+        else:
+            _seed_and_set(ori_config_db.setdefault("SYSTEM_DEFAULTS", {}),
+                          minigraph_config.get("SYSTEM_DEFAULTS", {}))
         return json.dumps(ori_config_db, indent=4)
 
     def generate_drh_golden_config_db(self):
@@ -1216,10 +1307,7 @@ class GenerateGoldenConfigDBModule(object):
 
         # Add BGP confederation config
         if self.bgp_confd_asn and self.bgp_confd_peers:
-            golden_config["BGP_DEVICE_GLOBAL"] = ori_config.get("BGP_DEVICE_GLOBAL", {})
-            # Replace space in confg_peers with ; to align with NDM
-            golden_config["BGP_DEVICE_GLOBAL"]["CONFED"] = \
-                {"asn": str(self.bgp_confd_asn), "peers": str(self.bgp_confd_peers).replace(' ', ';')}
+            self._set_bgp_confed_config(golden_config)
 
         return json.dumps(golden_config, indent=4)
 
@@ -1415,9 +1503,14 @@ class GenerateGoldenConfigDBModule(object):
         return json.dumps(config, indent=4)
 
     def generate(self):
+        if self.finalize_generic_buffers:
+            self.generic.finalize_generic_lossless(GOLDEN_CONFIG_DB_PATH, GOLDEN_CONFIG_DB_PATH_ORI)
+            return
         module_msg = "Success to generate golden_config_db.json"
         # topo check
-        if self.topo_name == "mx" or "m0" in self.topo_name:
+        if self.generic:
+            config = self.generic.build(is_full_lossy_hwsku(self.generic.hwsku))
+        elif self.topo_name == "mx" or "m0" in self.topo_name:
             config = self.generate_mgfx_golden_config_db()
             module_msg = module_msg + " for mgfx"
             self.module.run_command("sudo rm -f {}".format(TEMP_DHCP_SERVER_CONFIG_PATH))
@@ -1470,6 +1563,7 @@ class GenerateGoldenConfigDBModule(object):
         # update zebra_nexthop config from minigraph
         config = self.update_zebra_nexthop_config(config)
         config = self.update_swss_zmq_config(config)
+        config = self.update_ip_decap_config(config)
 
         # Rebuild PORT table from port_speeds + platform.json when port override is active
         if self.port_override_from_links:
@@ -1503,10 +1597,12 @@ class GenerateGoldenConfigDBModule(object):
             })
 
         # BMC runs only these services. Disable any other feature present in the image.
-        if self.is_bmc_device():
+        # DEVICE_METADATA may still be "not-provisioned" before the first
+        # minigraph load, so also identify BMC from the requested topology.
+        if self.is_bmc_device() or "bmc" in self.topo_name.lower():
             bmc_enabled_features = [
                 "database", "gnmi", "lldp", "pmon", "redfish", "sysmgr",
-                "telemetry", "acms"
+                "acms"
             ]
             config = self.apply_bmc_feature_allowlist(config, bmc_enabled_features)
 
@@ -1525,6 +1621,9 @@ class GenerateGoldenConfigDBModule(object):
             if not dm.get("platform") and self.platform:
                 dm["platform"] = self.platform
             config = json.dumps(config_dict, indent=4)
+
+        if self.generic:
+            config = self.generic.generate_generic_qos_config(config)
 
         with open(GOLDEN_CONFIG_DB_PATH, "w") as temp_file:
             temp_file.write(config)
