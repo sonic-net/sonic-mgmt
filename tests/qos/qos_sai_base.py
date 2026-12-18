@@ -1770,7 +1770,7 @@ class QosSaiBase(QosBase):
 
     @pytest.fixture(scope='module')
     def freeze_mux_for_qos(
-        self, duthosts, get_mux_status, tbinfo, upper_tor_host, lower_tor_host,  # noqa: F811
+        self, duthosts, ptfhost, get_mux_status, tbinfo, upper_tor_host, lower_tor_host,  # noqa: F811
         swapSyncd_on_selected_duts, toggle_all_simulator_ports, active_active_ports,  # noqa: F811
         active_standby_ports, mux_status_from_nic_simulator, nic_simulator_info  # noqa: F811
     ):
@@ -1797,6 +1797,25 @@ class QosSaiBase(QosBase):
                 'docker exec mux supervisorctl status linkmgrd',
                 module_ignore_errors=True)['stdout']
             return 'RUNNING' in status
+
+        def icmp_responder_running():
+            if not ptfhost:
+                return False
+            status = ptfhost.shell(
+                'supervisorctl status icmp_responder',
+                module_ignore_errors=True)['stdout']
+            return 'RUNNING' in status
+
+        def all_mux_ports_healthy():
+            for tor_host in tor_hosts:
+                status = json.loads(tor_host.shell('show muxcable status --json')['stdout'])['MUX_CABLE']
+                if not mux_ports.issubset(status) or any(
+                        status[port]['HEALTH'] != 'healthy'
+                        for port in mux_ports):
+                    return False
+            return True
+
+        expect_healthy_mux = bool(active_active_ports) or icmp_responder_running()
 
         def start_linkmgrd(tor_host):
             if not linkmgrd_running(tor_host):
@@ -1856,7 +1875,7 @@ class QosSaiBase(QosBase):
                 for port_status in mux_status.values())
 
         def mux_status_recovered():
-            if active_standby_ports and not check_mux_status(duthosts, LOWER_TOR):
+            if active_standby_ports and expect_healthy_mux and not check_mux_status(duthosts, LOWER_TOR):
                 return False
             if active_active_ports:
                 if has_nic_simulator:
@@ -1869,17 +1888,29 @@ class QosSaiBase(QosBase):
                 elif not (active_active_tor_status(lower_tor_host, 'active')
                           and active_active_tor_status(upper_tor_host, 'active')):
                     return False
+            tor_statuses = {}
             for tor_host in tor_hosts:
                 status = json.loads(tor_host.shell('show muxcable status --json')['stdout'])['MUX_CABLE']
+                tor_statuses[tor_host.hostname] = status
                 if not mux_ports.issubset(status) or any(
-                        status[port]['HEALTH'] != 'healthy'
-                        or status[port]['HWSTATUS'] != 'consistent'
+                        status[port]['HWSTATUS'] != 'consistent'
+                        or (expect_healthy_mux and status[port]['HEALTH'] != 'healthy')
                         for port in mux_ports):
                     return False
                 recovered_session_ports = {
                     key.split(':')[2] for key in mux_icmp_session_keys(tor_host, 'APPL_DB')}
                 if not removed_session_ports[tor_host.hostname].issubset(recovered_session_ports):
                     return False
+            if active_standby_ports and not expect_healthy_mux:
+                lower_status = tor_statuses[lower_tor_host.hostname]
+                upper_status = tor_statuses[upper_tor_host.hostname]
+                for port in active_standby_ports:
+                    lower_state = lower_status[port].get('STATUS')
+                    upper_state = upper_status[port].get('STATUS')
+                    if (lower_state not in ('active', 'standby')
+                            or upper_state not in ('active', 'standby')
+                            or lower_state == upper_state):
+                        return False
             return True
 
         try:
@@ -1895,6 +1926,13 @@ class QosSaiBase(QosBase):
                 check_result = wait_until(
                     120, 10, 10, check_mux_status, duthosts, LOWER_TOR)
                 validate_check_result(check_result, duthosts, get_mux_status)
+                if not expect_healthy_mux:
+                    expect_healthy_mux = all_mux_ports_healthy()
+                    if not expect_healthy_mux:
+                        logger.info(
+                            'icmp_responder is not running and mux ports are not healthy on %s; '
+                            'teardown will verify complementary active/standby status and HWSTATUS consistency',
+                            tbinfo['topo']['name'])
 
             if active_active_ports:
                 active_commands = [

@@ -408,7 +408,7 @@ def test_ecn_during_decap_on_active(
 
     with stop_garp(ptfhost):
         tor.shell("portstat -c")
-        tor.shell("show arp")
+        tor.shell("show arp", module_ignore_errors=True)
         ptfadapter.dataplane.flush()
         testutils.send(ptfadapter, int(ptf_t1_intf.strip("eth")), encapsulated_packet, count=PACKET_NUM)
         tor.shell("portstat -j")

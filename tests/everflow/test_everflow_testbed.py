@@ -1242,10 +1242,6 @@ class EverflowIPv4Tests(BaseEverflowTest):
         for duthost in duthost_set:
             BaseEverflowTest.remove_acl_rule_config(duthost, table_name, everflow_utils.CONFIG_MODE_CLI)
 
-        for duthost in duthost_set:
-            update_acl_rule_config(duthost, table_name, setup_mirror_session["session_name"],
-                                   everflow_utils.CONFIG_MODE_CLI)
-
         def configure_mirror_session_with_queue(mirror_session, queue_num, erspan_ip_ver):
             if mirror_session["session_name"]:
                 remove_command = "config mirror_session remove {}".format(mirror_session["session_name"])
@@ -1260,6 +1256,10 @@ class EverflowIPv4Tests(BaseEverflowTest):
         queue = str(random.randint(1, 7))
         # Apply mirror session config with a different queue value other than default '0'
         configure_mirror_session_with_queue(setup_mirror_session, queue, erspan_ip_ver)
+
+        for duthost in duthost_set:
+            update_acl_rule_config(duthost, table_name, setup_mirror_session["session_name"],
+                                   everflow_utils.CONFIG_MODE_CLI)
 
         # Add a route to the mirror session destination IP
         tx_port = setup_info[dest_port_type]["dest_port"][0]
