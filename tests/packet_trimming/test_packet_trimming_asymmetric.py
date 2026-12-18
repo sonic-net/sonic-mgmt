@@ -122,7 +122,8 @@ class TestPacketTrimmingAsymmetric(BasePacketTrimming):
 
         for i in range(MODE_TOGGLE_COUNT):
             with allure.step(f"Round {i+1}: Configure trimming in Symmetric DSCP mode"):
-                configure_trimming_global(duthost, size=trim_size, queue=trim_queue, dscp=trim_dscp)
+                pytest_assert(configure_trimming_global(duthost, size=trim_size, queue=trim_queue, dscp=trim_dscp),
+                              "Failed to configure global trimming in symmetric mode")
                 for egress_port in test_params['egress_ports']:
                     verify_packet_trimming(
                         duthost=duthost,
@@ -138,7 +139,10 @@ class TestPacketTrimmingAsymmetric(BasePacketTrimming):
                     )
 
             with allure.step(f"Round {i+1}: Configure trimming in Asymmetric DSCP mode"):
-                configure_trimming_global(duthost, size=trim_size, queue=trim_queue, dscp='from-tc', tc=asym_tc)
+                pytest_assert(
+                    configure_trimming_global(duthost, size=trim_size, queue=trim_queue, dscp='from-tc', tc=asym_tc),
+                    "Failed to configure global trimming in asymmetric mode"
+                )
                 verify_trimmed_packet(
                     duthost=duthost,
                     ptfadapter=ptfadapter,
@@ -165,7 +169,10 @@ class TestPacketTrimmingAsymmetric(BasePacketTrimming):
         asym_tc = PacketTrimmingConfig.get_asym_tc(duthost)
 
         with allure.step("Configure trimming in Asymmetric DSCP mode"):
-            configure_trimming_global(duthost, size=trim_size, queue=trim_queue, dscp='from-tc', tc=asym_tc)
+            pytest_assert(
+                configure_trimming_global(duthost, size=trim_size, queue=trim_queue, dscp='from-tc', tc=asym_tc),
+                "Failed to configure global trimming in asymmetric mode"
+            )
 
         with allure.step("Verify trimming in Asymmetric DSCP mode"):
             verify_trimmed_packet(

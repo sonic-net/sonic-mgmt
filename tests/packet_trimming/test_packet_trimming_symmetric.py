@@ -24,7 +24,8 @@ class TestPacketTrimmingSymmetric(BasePacketTrimming):
             size = PacketTrimmingConfig.get_trim_size(duthost)
         queue = PacketTrimmingConfig.get_trim_queue(duthost)
         dscp = PacketTrimmingConfig.DSCP
-        configure_trimming_global(duthost, size=size, queue=queue, dscp=dscp)
+        pytest_assert(configure_trimming_global(duthost, size=size, queue=queue, dscp=dscp),
+                      "Failed to configure global trimming in symmetric mode")
 
     def get_extra_trimmed_packet_kwargs(self):
         return dict(
