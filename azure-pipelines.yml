@@ -136,6 +136,11 @@ stages:
         python3 -m pytest -q -p no:cacheprovider .azure-pipelines/impacted_area_testing
       displayName: "Run impacted area unit tests"
 
+    - script: |
+        python3 -m pytest -q -p no:cacheprovider --noconftest --confcutdir=tests/common/unit_tests \
+          tests/common/unit_tests/unit_test_critical_services_tracking_list.py
+      displayName: "Run critical service tracking unit tests"
+
   - job: static_analysis
     displayName: "Static Analysis"
     timeoutInMinutes: 10
