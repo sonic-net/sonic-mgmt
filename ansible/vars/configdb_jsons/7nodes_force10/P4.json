@@ -18,6 +18,10 @@
             "set_ipv6_next_hop_prefer_global": "true"
         }
     },
+    "ROUTE_MAP_SET": {
+        "pass_all": {},
+        "pass_all_in": {}
+    },
     "BGP_GLOBALS_AF": {
         "default|ipv6_unicast": {
             "max_ebgp_paths": 64,
