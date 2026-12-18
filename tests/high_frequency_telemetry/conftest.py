@@ -88,6 +88,10 @@ def ignore_expected_loganalyzer_exceptions(duthosts, enum_rand_one_per_hwsku_hos
             " IPFIX templates.*",
             ".*ERR syncd#SDK.*SAI_TAM.*mlnx_tam_tel_type_attrib_get.*Failed to get attribute.*",
             ".*ERR syncd#SDK.*SAI_UTILS.*get_dispatch_attribs_handler.*Failed Get.*IPFIX_TEMPLATES.*",
+            # Broadcom logs SAI_STATUS_BUFFER_OVERFLOW (-8) during IPFIX template sizing
+            r".*ERR syncd#syncd.*SAI_API_TAM.*brcm_sai_st_pd_ipfix_template_get.*error -8\..*",
+            r".*ERR syncd#syncd.*SAI_API_TAM.*brcm_sai_st_template_get.*IPFIX template.*error -8\..*",
+            r".*ERR syncd#syncd.*SAI_API_TAM.*_brcm_sai_get_tam_tel_type_attribute.*IPFIX template.*error -8\..*",
         ]
         loganalyzer[duthost.hostname].ignore_regex.extend(ignoreRegex)
 
