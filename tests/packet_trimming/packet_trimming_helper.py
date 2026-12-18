@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import pytest
@@ -820,9 +821,9 @@ def fill_egress_buffer(duthost, ptfadapter, port_id, buffer_size, target_queue, 
                         pkt=fill_packet,
                         count=BATCH_PACKET_COUNT
                     )
+                    total_sent_packets += BATCH_PACKET_COUNT
                     logger.info(f"Sent {BATCH_PACKET_COUNT} packets for {interface}")
 
-                total_sent_packets += BATCH_PACKET_COUNT * len(interfaces)
                 batch_success = True
 
             except Exception as e:
@@ -852,8 +853,8 @@ def fill_egress_buffer(duthost, ptfadapter, port_id, buffer_size, target_queue, 
                         pkt=fill_packet,
                         count=remaining_packets
                     )
+                    total_sent_packets += remaining_packets
                     logger.info(f"Sent {remaining_packets} remaining packets for {interface}")
-                total_sent_packets += remaining_packets * len(interfaces)
                 remaining_success = True
             except Exception as e:
                 retries += 1
@@ -1023,7 +1024,8 @@ def verify_packet_trimming(duthost, ptfadapter, ingress_port, egress_port, block
 def verify_srv6_packet_with_trimming(duthost, ptfadapter, config_setup, ingress_port, egress_port, block_queue,
                                      send_pkt_size, send_pkt_dscp, recv_pkt_size, recv_pkt_dscp, fill_buffer=True):
     """
-    Verify packet trimming for all packet types with given parameters.
+    Verify trimmed SRv6 packets of every type in SRV6_PACKETS, and the trim counter deltas
+    (verify_trim_counter_deltas) over the buffer fill and SRv6 bursts.
 
     Args:
         duthost: DUT host object
@@ -1038,14 +1040,12 @@ def verify_srv6_packet_with_trimming(duthost, ptfadapter, config_setup, ingress_
         recv_pkt_dscp (int): Expected DSCP value in trimmed packets
         fill_buffer (bool): Whether to fill buffer before testing trimming (default: True)
 
-    Returns:
-        bool: True if all packet tests pass, False otherwise
-
     Raises:
-        Exception: If packet verification fails
+        AssertionError: If packet or counter verification fails
     """
     try:
         trimmed_ports = egress_port['dut_members']
+        ingress_ports = ingress_port['dut_members']
         port_compute_buffer = egress_port['dut_members'][0]
 
         trimming_context = ConfigTrimming(
@@ -1055,7 +1055,10 @@ def verify_srv6_packet_with_trimming(duthost, ptfadapter, config_setup, ingress_
         )
 
         with trimming_context:
+            counters_before = read_settled_trim_counters(duthost, trimmed_ports, ingress_ports)
+
             # Fill the buffer first if requested
+            fill_sent = 0
             if fill_buffer:
                 # Get buffer configuration and size to calculate how many packets to send
                 buffer_size = compute_buffer_threshold(
@@ -1068,7 +1071,7 @@ def verify_srv6_packet_with_trimming(duthost, ptfadapter, config_setup, ingress_
                 dst_addr = egress_port['ipv4'] or egress_port['ipv6']
                 if not dst_addr:
                     raise ValueError(f"Both IPv4 and IPv6 addresses are None for egress port {egress_port['name']}")
-                fill_egress_buffer(
+                fill_sent = fill_egress_buffer(
                     duthost,
                     ptfadapter,
                     ingress_port['ptf_id'],
@@ -1079,8 +1082,23 @@ def verify_srv6_packet_with_trimming(duthost, ptfadapter, config_setup, ingress_
                     trimmed_ports
                 )
 
-            validate_srv6_function(duthost, ptfadapter, config_setup, ingress_port, egress_port, send_pkt_size,
-                                   send_pkt_dscp, recv_pkt_size, recv_pkt_dscp)
+            check_burst_trims = (fill_buffer and len(trimmed_ports) == 1 and
+                                 not PacketTrimmingConfig.has_leaky_block_scheduler(duthost))
+            packet_count = PacketTrimmingConfig.get_verify_packet_count(duthost)
+            burst_sent = 0
+            for srv6_packet in SRV6_PACKETS:
+                if check_burst_trims and srv6_packet['exp_process_result'] == 'forward':
+                    burst_check = verify_burst_trimmed(duthost, trimmed_ports, packet_count,
+                                                       srv6_packet['packet_type'])
+                else:
+                    burst_check = contextlib.nullcontext()
+                with burst_check:
+                    burst_sent += validate_srv6_function(duthost, ptfadapter, config_setup, ingress_port,
+                                                         egress_port, send_pkt_size, send_pkt_dscp, recv_pkt_size,
+                                                         recv_pkt_dscp, srv6_packets=[srv6_packet])
+
+            verify_trim_counter_deltas(duthost, counters_before, trimmed_ports, ingress_ports,
+                                       packets_sent=fill_sent + burst_sent, block_queue=block_queue)
 
     except Exception as e:
         logger.error(f"Packet trimming verification failed: {str(e)}")
@@ -2350,8 +2368,18 @@ def get_interface_peer_addresses(mg_facts, interface_name):
     return ipv4_peer_addr, ipv6_peer_addr
 
 
+def verify_srv6_tables(duthost):
+    logger.info('Validate SRv6 table in APPL DB')
+    pytest_assert(wait_until(60, 5, 0, validate_srv6_in_appl_db, duthost, SRV6_MY_SID_LIST),
+                  "SRv6 table in APPL DB is not as expected")
+
+    logger.info('Validate SRv6 table in ASIC DB')
+    pytest_assert(wait_until(60, 5, 0, validate_srv6_in_asic_db, duthost, SRV6_MY_SID_LIST),
+                  "SRv6 table in ASIC DB is not as expected")
+
+
 def validate_srv6_function(duthost, ptfadapter, dscp_mode, ingress_port, egress_port, send_pkt_size, send_pkt_dscp,
-                           recv_pkt_size, recv_pkt_dscp):
+                           recv_pkt_size, recv_pkt_dscp, srv6_packets=SRV6_PACKETS):
     """
     Validate SRv6 functionality
 
@@ -2365,20 +2393,17 @@ def validate_srv6_function(duthost, ptfadapter, dscp_mode, ingress_port, egress_
         send_pkt_dscp (int): DSCP value of the packet to send
         recv_pkt_size (int): Expected size of the received packet after trimming
         recv_pkt_dscp (int): Expected DSCP value in the received packet
+        srv6_packets (list): SRv6 packet types to send, from SRV6_PACKETS
+
+    Returns:
+        int: number of packets sent
     """
-    logger.info('Validate SRv6 table in APPL DB')
-    pytest_assert(wait_until(60, 5, 0, validate_srv6_in_appl_db, duthost, SRV6_MY_SID_LIST),
-                  "SRv6 table in APPL DB is not as expected")
-
-    logger.info('Validate SRv6 table in ASIC DB')
-    pytest_assert(wait_until(60, 5, 0, validate_srv6_in_asic_db, duthost, SRV6_MY_SID_LIST),
-                  "SRv6 table in ASIC DB is not as expected")
-
     router_mac = duthost.facts["router_mac"]
 
     packet_count = PacketTrimmingConfig.get_verify_packet_count(duthost)
+    packets_sent = 0
 
-    for srv6_packet in SRV6_PACKETS:
+    for srv6_packet in srv6_packets:
         logger.info('-------------------------------------------------------------------------')
         logger.info(f'SRv6 tunnel decapsulation mode: {dscp_mode}')
         logger.info(f'Send {packet_count} SRv6 packets with action: {srv6_packet["action"]}')
@@ -2452,6 +2477,7 @@ def validate_srv6_function(duthost, ptfadapter, dscp_mode, ingress_port, egress_
 
         logger.info(f"Send SRv6 packet(s) from PTF port {ingress_port['ptf_id']} to upstream")
         testutils.send(ptfadapter, ingress_port['ptf_id'], srv6_pkt, count=packet_count)
+        packets_sent += packet_count
 
         logger.info('SRv6 packet format:\n ---------------------------')
         logger.info(f'{dump_packet_detail(srv6_pkt)}\n---------------------------')
@@ -2467,6 +2493,8 @@ def validate_srv6_function(duthost, ptfadapter, dscp_mode, ingress_port, egress_
             logger.info(f'No packet received on {verify_ports}')
         else:
             logger.error(f"Wrong expected process result: {srv6_packet['exp_process_result']}")
+
+    return packets_sent
 
 
 def create_srv6_packet_for_trimming(
@@ -3191,6 +3219,16 @@ def get_port_trim_counters_json(duthost, port):
     Return:
         {'TRIM_DRP_PKTS': '0', 'TRIM_PKTS': '100', 'TRIM_TX_PKTS': '100'}
     """
+    port_data = get_raw_port_trim_counters(duthost, port)
+
+    # Convert all counter values, handle 'N/A' and comma-separated numbers
+    convert_all_counter_values(port_data)
+
+    logger.info(f"Trim counters for port {port}: {port_data}")
+    return port_data
+
+
+def get_raw_port_trim_counters(duthost, port):
     result = duthost.shell(f"show interfaces counters trim {port} --json")
 
     # Extract JSON part from output (skip timestamp line if present)
@@ -3211,11 +3249,6 @@ def get_port_trim_counters_json(duthost, port):
     # Remove the STATE field from the returned data
     if "STATE" in port_data:
         del port_data["STATE"]
-
-    # Convert all counter values, handle 'N/A' and comma-separated numbers
-    convert_all_counter_values(port_data)
-
-    logger.info(f"Trim counters for port {port}: {port_data}")
     return port_data
 
 
@@ -3358,14 +3391,7 @@ def verify_queue_and_port_trim_counter_consistency(duthost, port):
     # Get the trim counter information on the queue level
     queue_counters = get_queue_trim_counters_json(duthost, port)
 
-    # Calculate the total trimpacket on all queues
-    queue_trim_details = {}
-    for queue_id, queue_data in queue_counters.items():
-        trim_packets = queue_data['trimpacket']
-        queue_trim_details[queue_id] = trim_packets
-        logger.debug(f"Queue {queue_id} trim packets: {trim_packets}")
-    total_queue_trim_packets = sum(queue_trim_details.values())
-    logger.info(f"Queue trim details: {queue_trim_details}")
+    total_queue_trim_packets = sum_queue_counter(queue_counters, 'trimpacket')
     logger.info(f"Total trim packets on all queues for port {port}: {total_queue_trim_packets}")
 
     # Get the trim counter information on the port level
@@ -3386,6 +3412,187 @@ def is_queue_level_trim_sent_drop_supported(duthost):
         if supported_platform.lower() in platform:
             return True
     return False
+
+
+def sum_queue_counter(queue_counters, field):
+    return sum(queue_data[field] for queue_data in queue_counters.values())
+
+
+def read_settled(read, description, key=lambda counters: counters, is_complete=lambda counters: True, timeout=60):
+    reads = []
+
+    def settled():
+        reads.append(read())
+        return len(reads) > 1 and key(reads[-1]) == key(reads[-2]) and is_complete(reads[-1])
+
+    if not wait_until(timeout, TRIMMING_COUNTER_INTERVAL / 1000 + 1, 0, settled):
+        pytest_assert(len(reads) > 1, f"Could not read {description}")
+        pytest_assert(key(reads[-1]) == key(reads[-2]), f"{description} did not settle within {timeout} seconds")
+    return reads[-1]
+
+
+def sum_settled_port_trims(duthost, ports):
+    return sum(read_settled(lambda: [get_port_trim_counters_json(duthost, port)['TRIM_PKTS'] for port in ports],
+                            f"Trim counters on {ports}"))
+
+
+@contextlib.contextmanager
+def verify_burst_trimmed(duthost, ports, packet_count, description):
+    trims_before = sum_settled_port_trims(duthost, ports)
+    yield
+    burst_trims = sum_settled_port_trims(duthost, ports) - trims_before
+    logger.info(f"{description}: {burst_trims} packets trimmed by the {packet_count} packet burst")
+    pytest_assert(burst_trims == packet_count,
+                  f"{description}: {burst_trims} packets trimmed by the {packet_count} packet burst "
+                  f"into the full egress queue")
+
+
+def read_egress_trim_counters(duthost, port):
+    port_counters = get_raw_port_trim_counters(duthost, port)
+    trim_tx_reported = port_counters.get('TRIM_TX_PKTS', 'N/A') != 'N/A'
+    convert_all_counter_values(port_counters)
+    logger.info(f"Trim counters for port {port}: {port_counters}")
+    return {
+        'port': port_counters,
+        'queues': get_queue_trim_counters_json(duthost, port),
+        'trim_tx_reported': trim_tx_reported,
+    }
+
+
+def read_settled_trim_counters(duthost, egress_ports, ingress_ports, is_complete=lambda counters: True):
+    def read():
+        return {
+            'egress': {port: read_egress_trim_counters(duthost, port) for port in egress_ports},
+            'ingress': {port: get_port_trim_counters_json(duthost, port) for port in ingress_ports},
+        }
+
+    def key(counters):
+        egress = {port: (egress_counters['port'],
+                         {queue: [queue_data[field] for field in
+                                  ('trimpacket', 'trimsentpacket', 'trimdroppacket', 'droppacket')]
+                          for queue, queue_data in egress_counters['queues'].items()})
+                  for port, egress_counters in counters['egress'].items()}
+        return egress, counters['ingress']
+
+    return read_settled(read, f"Trim counters on {egress_ports + ingress_ports}", key=key, is_complete=is_complete)
+
+
+def verify_queue_trim_counter_deltas(duthost, port, queues_before, queues_after, port_trim_sent, trim_queue,
+                                     block_queue):
+    """
+    Cross-check a port's queue-scope trim counter deltas against its port-scope TRIM_TX_PKTS delta:
+      block queue trimpacket == sum(queue trimpacket)   (the congested queue is the one that trimmed)
+    Where queue-level TrimSent/TrimDrop are supported (is_queue_level_trim_sent_drop_supported):
+      sum(queue trimsentpacket) == port TRIM_TX_PKTS   (the port's trims are the queues' trims; if reported)
+      trim queue totalpacket >= sum(queue trimsentpacket)   (the trims left on the trim queue)
+      sum(queue trimpacket) == trimsentpacket + trimdroppacket   (every trim is sent or dropped)
+    Where PacketTrimmingConfig.counts_trims_as_queue_drops:
+      block queue droppacket >= block queue trimpacket   (each trimmed original counts as a queue drop)
+    Where PacketTrimmingConfig.counts_only_trims_as_queue_drops:
+      block queue droppacket == block queue trimpacket   (and every drop on the congested queue is a trim)
+
+    Args:
+        duthost: DUT host object
+        port (str): port name, e.g. "Ethernet96"
+        queues_before (dict): the port's {queue: counters} before the traffic
+        queues_after (dict): the port's {queue: counters} after the traffic
+        port_trim_sent (int): the port's TRIM_TX_PKTS delta over the same window, None if not reported
+        trim_queue (int): the configured trimming queue index
+        block_queue (int): the queue held by the blocking scheduler
+    """
+    trim_queue_key = f"UC{trim_queue}"
+    block_queue_key = f"UC{block_queue}"
+
+    def total(field):
+        return sum_queue_counter(queues_after, field) - sum_queue_counter(queues_before, field)
+
+    def queue_delta(queue, field):
+        return queues_after[queue][field] - queues_before[queue][field]
+
+    queue_trim = total('trimpacket')
+    queue_trim_sent = total('trimsentpacket')
+    queue_trim_drop = total('trimdroppacket')
+    trim_queue_tx = queue_delta(trim_queue_key, 'totalpacket')
+    logger.info(f"{port} queue scope: trim={queue_trim} trim_sent={queue_trim_sent} trim_drop={queue_trim_drop}, "
+                f"{trim_queue_key} tx={trim_queue_tx}, port trim_sent={port_trim_sent}")
+    block_queue_trim = queue_delta(block_queue_key, 'trimpacket')
+    block_queue_drop = queue_delta(block_queue_key, 'droppacket')
+    logger.info(f"{port} {block_queue_key}: drop={block_queue_drop} trim={block_queue_trim}")
+
+    pytest_assert(block_queue_trim == queue_trim,
+                  f"{port}: {block_queue_key} trimmed {block_queue_trim} packets but the port's queues "
+                  f"trimmed {queue_trim}; the congested queue must account for every trim")
+
+    if is_queue_level_trim_sent_drop_supported(duthost):
+        if port_trim_sent is not None:
+            pytest_assert(queue_trim_sent == port_trim_sent,
+                          f"{port}: queue trim sent {queue_trim_sent} != port trim sent {port_trim_sent}")
+        pytest_assert(trim_queue_tx >= queue_trim_sent,
+                      f"{port}: {trim_queue_key} transmitted {trim_queue_tx} packets, fewer than the "
+                      f"{queue_trim_sent} trimmed packets sent")
+        pytest_assert(queue_trim == queue_trim_sent + queue_trim_drop,
+                      f"{port}: queue trimmed {queue_trim} != trim sent {queue_trim_sent} plus "
+                      f"trim dropped {queue_trim_drop}")
+    else:
+        logger.info(f"{port}: queue-level TrimSent/TrimDrop not supported, skipping their cross-check")
+
+    if PacketTrimmingConfig.counts_trims_as_queue_drops(duthost):
+        pytest_assert(block_queue_drop >= block_queue_trim,
+                      f"{port}: {block_queue_key} dropped {block_queue_drop} packets but trimmed "
+                      f"{block_queue_trim}; every trimmed original must count as a queue drop")
+    if PacketTrimmingConfig.counts_only_trims_as_queue_drops(duthost):
+        pytest_assert(block_queue_drop == block_queue_trim,
+                      f"{port}: {block_queue_key} dropped {block_queue_drop} packets but trimmed "
+                      f"{block_queue_trim}; on a trim-enabled queue every drop must be a trim")
+
+
+def verify_trim_counter_deltas(duthost, before, egress_ports, ingress_ports, packets_sent, block_queue):
+    """
+    Assert the port trim counter identities over `packets_sent` packets sent into the blocked queue
+    since the `before` snapshot (read_settled_trim_counters):
+      0 < sum(TRIM_PKTS over egress ports) <= packets_sent  (trimmed, and nothing counted twice)
+      TRIM_PKTS == TRIM_TX_PKTS + TRIM_DRP_PKTS, where TRIM_TX_PKTS is reported (every trim is sent or dropped)
+      ingress port TRIM_PKTS == 0                           (trimming is egress-only)
+
+    Each egress port is also cross-checked against its queue-scope counters (verify_queue_trim_counter_deltas).
+    """
+    def delta(counters, port, field):
+        return counters['egress'][port]['port'][field] - before['egress'][port]['port'][field]
+
+    def trim_tx_reported(port):
+        return before['egress'][port]['trim_tx_reported']
+
+    def all_trims_sent_or_dropped(counters):
+        return all(delta(counters, port, 'TRIM_PKTS') ==
+                   delta(counters, port, 'TRIM_TX_PKTS') + delta(counters, port, 'TRIM_DRP_PKTS')
+                   for port in egress_ports if trim_tx_reported(port))
+
+    after = read_settled_trim_counters(duthost, egress_ports, ingress_ports, is_complete=all_trims_sent_or_dropped)
+    trim_queue = PacketTrimmingConfig.get_trim_queue(duthost)
+    total_trimmed = 0
+    for port in egress_ports:
+        trimmed = delta(after, port, 'TRIM_PKTS')
+        trim_sent = delta(after, port, 'TRIM_TX_PKTS') if trim_tx_reported(port) else None
+        trim_drop = delta(after, port, 'TRIM_DRP_PKTS')
+        logger.info(f"{port}: trimmed={trimmed} trim_sent={trim_sent} trim_drop={trim_drop}; sent={packets_sent}")
+        total_trimmed += trimmed
+        if trim_sent is not None:
+            pytest_assert(trimmed == trim_sent + trim_drop,
+                          f"{port}: trimmed {trimmed} != trim sent {trim_sent} plus trim dropped {trim_drop}")
+        else:
+            logger.info(f"{port}: TRIM_TX_PKTS not reported, skipping the trimmed == sent + dropped check")
+        verify_queue_trim_counter_deltas(duthost, port, before['egress'][port]['queues'],
+                                         after['egress'][port]['queues'], trim_sent, trim_queue, block_queue)
+
+    logger.info(f"Trimmed {total_trimmed} of {packets_sent} packets sent on {egress_ports}")
+    pytest_assert(total_trimmed > 0, f"No packets trimmed on {egress_ports} during the burst")
+    pytest_assert(total_trimmed <= packets_sent,
+                  f"Trimmed {total_trimmed} packets on {egress_ports} but only {packets_sent} were sent")
+
+    for port in ingress_ports:
+        ingress_trimmed = after['ingress'][port]['TRIM_PKTS'] - before['ingress'][port]['TRIM_PKTS']
+        pytest_assert(ingress_trimmed == 0,
+                      f"Ingress port {port} trimmed {ingress_trimmed} packets; trimming is egress-only")
 
 
 def verify_queue_and_port_trim_sent_counter_consistency(duthost, port, port_trim_sent_packets=None, supported=None):
@@ -3424,22 +3631,15 @@ def verify_queue_and_port_trim_sent_counter_consistency(duthost, port, port_trim
     # The counter DB can lag behind the data plane; retry a few times if the queue-level counters
     # are still all zero to avoid a false negative caused purely by counter polling delay.
     max_retries = 5
-    queue_trim_sent_details = {}
     total_queue_trim_sent_packets = 0
     for attempt in range(1, max_retries + 1):
         queue_counters = get_queue_trim_counters_json(duthost, port)
-        queue_trim_sent_details = {}
-        for queue_id, queue_data in queue_counters.items():
-            trim_sent_packets = queue_data['trimsentpacket']
-            queue_trim_sent_details[queue_id] = trim_sent_packets
-            logger.debug(f"Queue {queue_id} trim sent packets: {trim_sent_packets}")
-        total_queue_trim_sent_packets = sum(queue_trim_sent_details.values())
+        total_queue_trim_sent_packets = sum_queue_counter(queue_counters, 'trimsentpacket')
         if total_queue_trim_sent_packets > 0:
             break
         logger.info(f"Queue trim sent counters still zero on port {port}, "
                     f"retry {attempt}/{max_retries} after waiting {sleep_time} seconds")
         time.sleep(sleep_time)
-    logger.info(f"Queue trim sent details: {queue_trim_sent_details}")
     logger.info(f"Total trim sent packets on all queues for port {port}: {total_queue_trim_sent_packets}")
 
     if port_trim_sent_packets is None:
@@ -3485,22 +3685,15 @@ def verify_queue_and_port_trim_drop_counter_consistency(duthost, port, port_trim
     # The counter DB can lag behind the data plane; retry a few times if the queue-level counters
     # are still all zero to avoid a false negative caused purely by counter polling delay.
     max_retries = 5
-    queue_trim_drop_details = {}
     total_queue_trim_drop_packets = 0
     for attempt in range(1, max_retries + 1):
         queue_counters = get_queue_trim_counters_json(duthost, port)
-        queue_trim_drop_details = {}
-        for queue_id, queue_data in queue_counters.items():
-            trim_drop_packets = queue_data['trimdroppacket']
-            queue_trim_drop_details[queue_id] = trim_drop_packets
-            logger.debug(f"Queue {queue_id} trim drop packets: {trim_drop_packets}")
-        total_queue_trim_drop_packets = sum(queue_trim_drop_details.values())
+        total_queue_trim_drop_packets = sum_queue_counter(queue_counters, 'trimdroppacket')
         if total_queue_trim_drop_packets > 0:
             break
         logger.info(f"Queue trim drop counters still zero on port {port}, "
                     f"retry {attempt}/{max_retries} after waiting {sleep_time} seconds")
         time.sleep(sleep_time)
-    logger.info(f"Queue trim drop details: {queue_trim_drop_details}")
     logger.info(f"Total trim drop packets on all queues for port {port}: {total_queue_trim_drop_packets}")
 
     if port_trim_drop_packets is None:
