@@ -1,5 +1,6 @@
 import pytest
 import re
+from tests.common.platform.processes_utils import wait_critical_processes
 from tests.common.reboot import reboot
 from tests.common.utilities import wait_until
 from tests.common.helpers.assertions import pytest_assert
@@ -79,17 +80,24 @@ def restore_systemctl_reboot_and_reboot(duthost, localhost, initially_online_dpu
                 duthost.restart_service("dhcp_server")
         for svc in ("swss", "pmon"):
             duthost.start_service(svc)
-        if initially_online_dpus:
-            # chassisd supplies DPU status; unrelated processes such as syncd may stay down until the reboot.
-            pytest_assert(
-                wait_until(300, 20, 0, lambda: duthost.get_pmon_daemon_status("chassisd")[0] == "RUNNING"),
-                "chassisd in pmon did not start before the recovery reboot",
+        readiness_failure = None
+        # The SONiC reboot queries DPU status even when all DPUs started offline.
+        if not wait_until(300, 20, 0, lambda: duthost.get_pmon_daemon_status("chassisd")[0] == "RUNNING"):
+            readiness_failure = "chassisd in pmon did not start before the recovery reboot"
+        elif initially_online_dpus and not wait_until(
+            360, 10, 0, lambda: initially_online_dpus.issubset(get_online_dpus(duthost))
+        ):
+            readiness_failure = (
+                "Initially online DPUs did not return to Online before the recovery reboot: "
+                f"{sorted(initially_online_dpus)}"
             )
-            pytest_assert(
-                wait_until(360, 10, 0, lambda: initially_online_dpus.issubset(get_online_dpus(duthost))),
-                f"Initially online DPUs did not return to Online before the recovery reboot: "
-                f"{sorted(initially_online_dpus)}",
-            )
+        if readiness_failure:
+            try:
+                # The SONiC wrapper depends on DPU readiness. The restored OS reboot does not.
+                duthost.reboot(reboot_command="/sbin/reboot", reboot_timeout=300)
+                wait_critical_processes(duthost)
+            finally:
+                pytest_assert(False, readiness_failure)
     reboot(duthost, localhost, safe_reboot=True)
 
 
