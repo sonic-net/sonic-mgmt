@@ -192,10 +192,10 @@ def _vrf_scope_eos_reads(commands, vrf):
 _CONVERGED_TEST_LOOPBACK_OFFSET = 1000
 
 _ROUTER_BGP_RE = re.compile(r'^\s*router\s+bgp\s+\d+', re.IGNORECASE)
-# Match only the lowercase ad-hoc idiom (``interface loopback <N>``); the
+# Match the lowercase ad-hoc creation/deletion idiom; the
 # converged prime's real interfaces render as capitalized ``Loopback<N>`` and
 # must not be renumbered.
-_TEST_LOOPBACK_RE = re.compile(r'^(\s*)interface\s+loopback\s+(\d+)\s*$')
+_TEST_LOOPBACK_RE = re.compile(r'^(\s*)(no\s+)?interface\s+loopback\s+(\d+)\s*$')
 
 
 def _vrf_scope_eos_config(commands, vrf, prime_asn):
@@ -213,6 +213,8 @@ def _vrf_scope_eos_config(commands, vrf, prime_asn):
       followed by ``vrf <vrf>``, so the connected host route used to source an
       advertised ``network`` exists in the right VRF instead of clobbering a
       sub-peer's Loopback.
+    * ``no interface loopback <N>`` removes that same temporary interface,
+      without entering a VRF context after the deletion.
 
     Returns ``commands`` unchanged when no VRF is set, the input is not a list,
     or nothing matches -- so stock topologies and ordinary command lists are
@@ -229,10 +231,11 @@ def _vrf_scope_eos_config(commands, vrf, prime_asn):
         if isinstance(cmd, str):
             loopback_match = _TEST_LOOPBACK_RE.match(cmd)
             if loopback_match:
-                indent, num = loopback_match.group(1), int(loopback_match.group(2))
-                rewritten.append('{}interface Loopback{}'.format(
-                    indent, num + _CONVERGED_TEST_LOOPBACK_OFFSET))
-                rewritten.append('vrf {}'.format(vrf))
+                indent, negate, num = loopback_match.groups()
+                rewritten.append('{}{}interface Loopback{}'.format(
+                    indent, negate or '', int(num) + _CONVERGED_TEST_LOOPBACK_OFFSET))
+                if not negate:
+                    rewritten.append('vrf {}'.format(vrf))
                 continue
             if _ROUTER_BGP_RE.match(cmd) and prime_asn:
                 rewritten.append('router bgp {}'.format(prime_asn))
@@ -267,6 +270,7 @@ class EosHost(AnsibleHostBase):
         self.shell_user = shell_user
         self.shell_passwd = shell_passwd
         self.is_multi_asic = False
+        self._is_multiagent = None
         # VRF scoping for converged (multi-VRF) topologies. When set, BGP config
         # parents are transparently rewritten to be VRF-scoped in eos_config().
         # Left as None on stock topologies so behavior is byte-identical.
@@ -526,14 +530,25 @@ class EosHost(AnsibleHostBase):
                     return False
         return True
 
+    def get_interface_lacp_rate_mode(self, interface_name):
+        """Returns the current LACP timer mode ('fast' or 'normal') from running config."""
+        out = self.eos_command(commands=["show running-config interfaces %s" % interface_name])
+        if out.get("failed", False):
+            raise Exception("Failed to get LACP rate mode for interface [%s]" % interface_name)
+        config = (out.get("stdout") or [""])[0]
+        return "fast" if ("lacp timer fast" in config or "lacp rate fast" in config) else "normal"
+
     def set_interface_lacp_rate_mode(self, interface_name, mode):
+        # Pre-check: no-op/skip if already in the desired mode
+        if self.get_interface_lacp_rate_mode(interface_name) == mode:
+            logging.info("Interface [%s] lacp timer already set to [%s], skipping" % (interface_name, mode))
+            return None
+
         out = self.eos_config(
             lines=['lacp rate %s' % mode],
             parents='interface %s' % interface_name)
 
-        # FIXME: out['failed'] will be False even when a command is deprecated, so we have to check out['changed']
-        # However, if the lacp rate is already in expected state, out['changed'] will be False and treated as
-        # error.
+        # out['failed'] will be False even when a command is deprecated, so we have to check out['changed']
         if out.get('failed', False) is True or out['changed'] is False:
             # new eos deprecate lacp rate and use lacp timer command
             out = self.eos_config(
@@ -549,9 +564,14 @@ class EosHost(AnsibleHostBase):
         return out
 
     def is_multiagent(self):
-        out = self.eos_command(commands=["show ip route summary | json"])
-        model = out["stdout"][0]["protoModelStatus"]["operatingProtoModel"]
-        return model == "multi-agent"
+        # Cache it: the protocol model is fixed per run, so probe once instead of on
+        # every kill_bgpd()/start_bgpd(). Each eos_command() is a fresh SSH login, and
+        # re-probing on every parallel flap floods cEOS mgmt SSH (auth failures).
+        if self._is_multiagent is None:
+            out = self.eos_command(commands=["show ip route summary | json"])
+            model = out["stdout"][0]["protoModelStatus"]["operatingProtoModel"]
+            self._is_multiagent = (model == "multi-agent")
+        return self._is_multiagent
 
     def kill_bgpd(self):
         agent = 'Bgp' if self.is_multiagent() else 'Rib'
@@ -811,9 +831,10 @@ class EosHost(AnsibleHostBase):
             return re.match(r'\d+', v.strip()).group() + '000'
         return list(map(extract_speed_only, speed_list))
 
-    def get_dut_iface_mac(self, interface_name):
+    def get_dut_iface_mac(self, interface_name, use_bridge_mac=False):
         """
         Gets the MAC address of specified interface.
+        If use_bridge_mac is true, get the bridge MAC instead of the routed MAC
 
         Returns:
             str: The MAC address of the specified interface, or None if it is not found.
@@ -822,7 +843,7 @@ class EosHost(AnsibleHostBase):
             command = 'show interfaces {} | json'.format(interface_name)
             output = self.eos_command(commands=[command])['stdout'][0]
             forwardingModel = output["interfaces"][interface_name]["forwardingModel"]
-            if forwardingModel == "routed":
+            if use_bridge_mac and forwardingModel == "routed":
                 self.eos_config(
                     lines=['switchport'],
                     parents=['interface {}'.format(interface_name)])
@@ -965,6 +986,20 @@ class EosHost(AnsibleHostBase):
             lines=['no lacp timer multiplier'],
             parents=['interface {}'.format(interface_name)])
         logging.info('Reset lacp timer to default for interface [%s]' % interface_name)
+        return out
+
+    def disable_lldp_transmit(self, interface_name):
+        out = self.eos_config(
+            lines=['no lldp transmit'],
+            parents=['interface {}'.format(interface_name)])
+        logging.info('Disable lldp transmit for interface [%s]' % interface_name)
+        return out
+
+    def enable_lldp_transmit(self, interface_name):
+        out = self.eos_config(
+            lines=['lldp transmit'],
+            parents=['interface {}'.format(interface_name)])
+        logging.info('Enable lldp transmit for interface [%s]' % interface_name)
         return out
 
     def config(self, lines=None, parents=None, module_ignore_errors=False):

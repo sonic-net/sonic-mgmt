@@ -5,17 +5,45 @@ import logging
 from tests.common.utilities import wait_until
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.fixtures.ptfhost_utils import copy_ptftests_directory                             # noqa: F401
+from tests.common.vs_data import is_vs_device
 from tests.vxlan.test_vxlan_ecmp import Test_VxLAN, fixture_encap_type, _ignore_route_sync_errlogs  # noqa: F401
 from tests.vxlan.test_vxlan_ecmp import fixture_setUp, _reset_test_routes, ecmp_utils               # noqa: F401
 from tests.vxlan.test_vxlan_ecmp import default_routes, routes_for_cleanup                          # noqa: F401
+from tests.vxlan.test_vxlan_ecmp import get_all_endpoints, get_egress_interfaces
 
 
 Logger = logging.getLogger(__name__)
+
+# On VS/KVM (PR tests), reduce test scope to speed up execution.
+# Full scope is preserved on physical hardware (nightly tests).
+VS_PACKET_COUNT = 4000
+VS_MAX_ENDPOINTS = 2
+DEFAULT_PACKET_COUNT = 10000
+# Note: check_underlay_ecmp uses ratio-based tolerance (underlay_tolerance=0.25, i.e. 25%
+# deviation per path). Reducing packet_count is safe as the threshold scales with total packets.
 
 pytestmark = [
     # This script supports any T1 topology: t1, t1-64-lag, t1-56-lag, t1-lag.
     pytest.mark.topology("t1", "t1-64-lag", "t1-56-lag", "t1-lag")
 ]
+
+
+@pytest.fixture(autouse=True)
+def _ignore_vpp_hostif_link_churn(duthosts, rand_one_dut_hostname, loganalyzer):
+    """Ignore expected VPP hostif messages caused by underlay link churn."""
+    duthost = duthosts[rand_one_dut_hostname]
+    if loganalyzer and duthost.facts["asic_type"] == "vpp":
+        loganalyzer[rand_one_dut_hostname].ignore_regex.append(
+            r".*syncOnLinkMsg: skipping newlink for Ethernet[0-9]+, name not found in map.*"
+        )
+
+
+def is_egress_interface_of_all_endpoints(duthost, interface, endpoints, outer_layer_version):
+    """
+    Return True if "interface" is an active egress interface of the underlay route to every endpoint.
+    """
+    return all(interface in get_egress_interfaces(duthost, endpoint, outer_layer_version)
+               for endpoint in endpoints)
 
 
 class Test_VxLAN_underlay_ecmp(Test_VxLAN):
@@ -52,6 +80,12 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
             raise RuntimeError(
                 "No interface found connected to t2 neighbors. "
                 "pls check the testbed, aborting.")
+
+        duthost = self.vxlan_test_setup['duthost']
+        # Only the packet count is reduced on VS. all_t2_intfs must stay complete: the second
+        # half of this test brings down every T2 interface except the selected ones and then
+        # verifies that traffic is received on the selected interfaces only.
+        packet_count = VS_PACKET_COUNT if is_vs_device(duthost) else DEFAULT_PACKET_COUNT
 
         # Keep a copy of the internal housekeeping list of t2 ports.
         # This is the full list of DUT ports connected to T2 neighbors.
@@ -95,7 +129,7 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
                 "tc12",
                 encap_type,
                 True,
-                packet_count=10000,
+                packet_count=packet_count,
                 check_underlay_ecmp=True)
 
             Logger.info(
@@ -143,7 +177,7 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
                 "tc12",
                 encap_type,
                 True,
-                packet_count=10000,
+                packet_count=packet_count,
                 check_underlay_ecmp=True)
 
             Logger.info("Recovery. Bring all up, and verify traffic works.")
@@ -172,7 +206,7 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
                 "tc12",
                 encap_type,
                 True,
-                packet_count=10000,
+                packet_count=packet_count,
                 check_underlay_ecmp=True)
 
         except Exception:
@@ -223,6 +257,13 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
             raise RuntimeError(
                 "No interface found connected to t2 neighbors."
                 "Pls check the testbed, aborting.")
+
+        duthost = self.vxlan_test_setup['duthost']
+        # Only the packet count is reduced on VS. tc13 shuts down *all* T2 interfaces to remove
+        # the underlay default route and then verifies that nothing is encapsulated, so trimming
+        # all_t2_intfs would leave the default route in place and invalidate the check.
+        packet_count = VS_PACKET_COUNT if is_vs_device(duthost) else DEFAULT_PACKET_COUNT
+
         try:
             Logger.info("Bring down the T2 interfaces.")
             for intf in all_t2_intfs:
@@ -264,7 +305,7 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
                 "tc14",
                 encap_type,
                 True,
-                packet_count=10000,
+                packet_count=packet_count,
                 check_underlay_ecmp=True)
         except Exception:
             Logger.info(
@@ -292,6 +333,18 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
         self.vxlan_test_setup = setUp
         vnet = list(self.vxlan_test_setup[encap_type]['vnet_vni_map'].keys())[0]
         endpoint_nhmap = self.vxlan_test_setup[encap_type]['dest_to_nh_map'][vnet]
+
+        duthost = self.vxlan_test_setup['duthost']
+        # Save original dest_to_nh_map for this vnet; dump_self_info_and_run_ptf reads it
+        # directly from self.vxlan_test_setup, so we must narrow it to match the routes
+        # actually installed, keeping route-add and PTF verification in sync.
+        original_nhmap = endpoint_nhmap
+        if is_vs_device(duthost) and len(endpoint_nhmap) > VS_MAX_ENDPOINTS:
+            Logger.info("VS device: limiting endpoint_nhmap from %d to %d entries",
+                        len(endpoint_nhmap), VS_MAX_ENDPOINTS)
+            endpoint_nhmap = dict(list(endpoint_nhmap.items())[:VS_MAX_ENDPOINTS])
+            self.vxlan_test_setup[encap_type]['dest_to_nh_map'][vnet] = endpoint_nhmap
+
         backup_t2_ports = self.vxlan_test_setup[encap_type]['t2_ports']
         # Gathering all T2 Neighbors
         all_t2_neighbors = ecmp_utils.get_all_bgp_neighbors(
@@ -407,6 +460,9 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
             True,
             check_underlay_ecmp=True)
 
+        # Restore original dest_to_nh_map so other tests are not affected.
+        self.vxlan_test_setup[encap_type]['dest_to_nh_map'][vnet] = original_nhmap
+
     def test_underlay_portchannel_shutdown(self,
                                            setUp,
                                            minigraph_facts,
@@ -465,6 +521,22 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
                 self.vxlan_test_setup[encap_type]['t2_ports'],
                 list(self.vxlan_test_setup['list_of_bfd_monitors']))
             time.sleep(10)
+            # dump_self_info_and_run_ptf() records the egress interfaces of each endpoint before it sends
+            # traffic, and the PTF test fails if traffic leaves through an interface that is not recorded.
+            # The member links can take longer than 10 seconds to come back up (for example, links that go
+            # through an optical switch), so wait until the PortChannel is an active next hop again.
+            pytest_assert(
+                wait_until(
+                    300,
+                    5,
+                    0,
+                    is_egress_interface_of_all_endpoints,
+                    self.vxlan_test_setup['duthost'],
+                    selected_portchannel,
+                    get_all_endpoints(self.vxlan_test_setup[encap_type]['dest_to_nh_map']),
+                    ecmp_utils.get_outer_layer_version(encap_type)),
+                "{} is not an active next hop to every VNET endpoint after its members "
+                "were brought up.".format(selected_portchannel))
             self.dump_self_info_and_run_ptf("tc12", encap_type, True, check_underlay_ecmp=True)
         except BaseException:
             for intf in all_t2_portchannel_members[selected_portchannel]:
