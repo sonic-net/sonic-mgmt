@@ -1,4 +1,4 @@
-"""Isolated MACsec setup, ownership, and health-check marker regressions."""
+"""Isolated regression tests for Snappi fixtures."""
 
 import ast
 import json
@@ -336,3 +336,59 @@ def test_running_config_baseline_marker_is_macsec_only(macsec):
     marker_names = [marker.name for marker in namespace["pytestmark"]]
     assert ("use_running_config_baseline" in marker_names) is macsec
     assert "topology" in marker_names
+
+
+PORT_A = ("dut0", "Ethernet0")
+PORT_B = ("dut0", "Ethernet4")
+PORT_C = ("dut1", "Ethernet0")
+PORT_D = ("dut1", "Ethernet4")
+
+
+@pytest.fixture
+def select_rdma_ports():
+    def require(condition, message):
+        if not condition:
+            pytest.skip(message)
+
+    def sample_first(ports, count):
+        # Taking the first candidates reproduces collisions from independent TX/RX sampling.
+        assert 0 <= count <= len(ports)
+        return ports[:count]
+
+    namespace = _load("get_snappi_ports_for_rdma", pytest_require=require,
+                      random=SimpleNamespace(sample=sample_first))
+
+    def select(tx_pool, rx_pool, tx_count, rx_count):
+        snappi_ports = [{"peer_device": host, "peer_port": port}
+                        for host, port in sorted(set(tx_pool) | set(rx_pool))]
+        rdma_ports = {
+            "tx_ports": [{"hostname": host, "port_name": port} for host, port in tx_pool],
+            "rx_ports": [{"hostname": host, "port_name": port} for host, port in rx_pool],
+        }
+        return namespace["get_snappi_ports_for_rdma"](snappi_ports, rdma_ports, tx_count, rx_count, "testbed")
+
+    return select
+
+
+@pytest.mark.parametrize("tx_pool, rx_pool, tx_count, rx_count", [
+    pytest.param((PORT_A, PORT_B), (PORT_A, PORT_B), 1, 1, id="identical"),
+    pytest.param((PORT_B, PORT_C, PORT_A), (PORT_B, PORT_C, PORT_D), 1, 2, id="partially-overlapping"),
+    pytest.param((PORT_A, PORT_B, PORT_C, PORT_D), (PORT_A, PORT_B), 2, 2, id="tx-only-required"),
+    pytest.param((PORT_A, PORT_B), (PORT_C, PORT_D), 1, 2, id="disjoint"),
+])
+def test_get_snappi_ports_for_rdma_returns_disjoint_ports(select_rdma_ports, tx_pool, rx_pool, tx_count, rx_count):
+    """Return the requested distinct RX ports first, followed by distinct TX ports from their own pool."""
+    selected = select_rdma_ports(tx_pool, rx_pool, tx_count, rx_count)
+
+    assert len(selected) == rx_count + tx_count
+    rx_keys = {(port["peer_device"], port["peer_port"]) for port in selected[:rx_count]}
+    tx_keys = {(port["peer_device"], port["peer_port"]) for port in selected[rx_count:]}
+    assert rx_keys.isdisjoint(tx_keys)
+    assert len(rx_keys) == rx_count and rx_keys <= set(rx_pool)
+    assert len(tx_keys) == tx_count and tx_keys <= set(tx_pool)
+
+
+def test_get_snappi_ports_for_rdma_skips_infeasible_pools(select_rdma_ports):
+    """Skip when each role has enough candidates but they cannot be assigned disjointly."""
+    with pytest.raises(pytest.skip.Exception, match="Insufficient distinct Tx/Rx ports"):
+        select_rdma_ports((PORT_A, PORT_B), (PORT_A, PORT_B), 2, 1)
