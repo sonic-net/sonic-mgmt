@@ -29,6 +29,8 @@ def macsec_loganalyzer_ignore(loganalyzer, macsec_duthost):
       deletes a stale SA; the DNX platform logs this transiently.
     - 'KaY: The key server is not in my live peers list': wpa_supplicant logs
       this while MKA re-negotiates after the macsec container is killed.
+    - 'KaY: Reject distributed SAK since I'm a key server': the forced DUT key
+      server rejects a peer's transient SAK distribution during re-election.
     - 'e1000 ... Reset adapter': KVM virtual NIC resets when the macsec
       container is SIGKILL'd; this is a VTB environment artifact.
     """
@@ -36,6 +38,8 @@ def macsec_loganalyzer_ignore(loganalyzer, macsec_duthost):
         loganalyzer[macsec_duthost.hostname].ignore_regex.extend([
             r".*SAI_API_MACSEC:brcm_sai_dnx_get_macsec_sa_attribute.*Invalid object ID.*",
             r".*macsec\d*#wpa_supplicant.*KaY: The key server is not in my live peers list.*",
+            r".*macsec\d*#wpa_supplicant.*KaY: "
+            r"Reject distributed SAK since I'm a key server.*",
             r".*kernel:.*e1000.*Reset adapter.*",
         ])
 
@@ -123,8 +127,8 @@ def test_dirty_container_kill_preserves_sak_consistency(
 
     force_dut_key_server is required so the DUT's freshly-restarted
     wpa_supplicant acts as MKA key server and generates a new SAK after
-    restart.  Without this, a peer KS may redistribute the same SAK (no
-    change detected), making step 6b vacuous.
+    restart.  Without this, a peer KS may redistribute the same SAK,
+    making step 6b vacuous.
     """
     duthost = macsec_duthost
 
@@ -154,25 +158,32 @@ def test_dirty_container_kill_preserves_sak_consistency(
 
     logger.info("Step 6a: confirming MKA actually re-keyed (silent-pass guard)")
     post_recovery_saks = snapshot_appl_db_saks(duthost, ctrl_links)
-    changed = [
+    unchanged = [
         k for k, v in pre_kill_saks.items()
-        if k in post_recovery_saks and post_recovery_saks[k] != v
+        if k in post_recovery_saks and post_recovery_saks[k] == v
     ]
-    assert changed, (
+    assert not unchanged, (
         "MKA did not re-key after dirty restart: pre-kill and post-recovery "
-        "SAKs identical on all {} entry/entries.  The SAK consistency check "
-        "below would be vacuous — failing now to catch this silent-pass mode."
-    ).format(len(pre_kill_saks))
-    logger.info("MKA re-keyed on %d/%d SA entries",
-                len(changed), len(pre_kill_saks))
+        "SAKs identical on {} entry/entries.  The SAK consistency check "
+        "below could silently pass for these stale entries."
+    ).format(len(unchanged))
+    # An AN change can replace every entry key, leaving no common keys to compare.
+    logger.info("No unchanged pre-kill SAK entries remain after recovery")
 
     logger.info("Step 6b: verifying APPL_DB SAKs are programmed into ASIC_DB")
     assert_appl_db_sak_programmed_in_asic(duthost, ctrl_links)
     logger.info("APPL_DB SAKs confirmed in ASIC_DB on all %d ctrl_link ports",
                 len(ctrl_links))
 
+    # New SAKs can be programmed while stale SAs at old ANs remain installed.
+    logger.info("Step 6c: verifying exactly one egress SA per SC in ASIC_DB")
+    assert_one_egress_sa_per_sc(duthost, ctrl_links)
+    logger.info("One-SA-per-SC invariant holds on all %d ctrl_link ports",
+                len(ctrl_links))
+
 
 @pytest.mark.backstop
+@pytest.mark.macsec_profiles("128_XPN", "256_XPN")
 def test_dirty_container_kill_recovers_encoding_an(
         macsec_duthost, profile_name, ctrl_links, policy, cipher_suite,
         send_sci, force_dut_key_server):
@@ -203,11 +214,6 @@ def test_dirty_container_kill_recovers_encoding_an(
     cipher-suite-independent; running every profile only multiplied runtime
     and exposed cumulative testbed degradation across the long sweep.
     """
-    if profile_name not in ("128_XPN", "256_XPN"):
-        pytest.skip(
-            "stale-AN test runs only on 128_XPN/256_XPN (most common in "
-            "production); the bug is cipher-suite-independent")
-
     duthost = macsec_duthost
 
     logger.info("Step 1: verifying initial MKA convergence on %s",

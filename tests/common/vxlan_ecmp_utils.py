@@ -74,6 +74,11 @@ class Ecmp_Utils(object):
         if src_ip is None:
             src_ip = self.get_dut_loopback_address(duthost, minigraph_data, af)
 
+        # On cisco-8000, base topology IP-in-IP decap tunnels use pipe TTL mode.
+        # Auto-default to "pipe" so orchagent passes DECAP_TTL_MODE consistently.
+        if ttl_mode is None and duthost.facts.get("asic_type") == "cisco-8000":
+            ttl_mode = "pipe"
+
         ttl_entry = ""
         if ttl_mode:
             ttl_entry = f',\n"ttl_mode": "{ttl_mode}"\n'
@@ -985,5 +990,5 @@ numprocs=1
         return config
 
     def set_vnet_monitor_state(self, duthost, dest, mask, nh, state):
-        duthost.shell("sonic-db-cli STATE_DB HSET 'VNET_MONITOR_TABLE|{}|{}/{}' 'state' '{}'"
+        duthost.shell("sonic-db-cli -s --authenticate STATE_DB HSET 'VNET_MONITOR_TABLE|{}|{}/{}' 'state' '{}'"
                       .format(nh, dest, mask, state))
