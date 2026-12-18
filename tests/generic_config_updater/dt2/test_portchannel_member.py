@@ -189,8 +189,6 @@ def test_portchannel_member_remove_and_readd(
     rows_without_cycled = {key: value for key, value in member_rows.items() if key != cycled_key}
 
     src_asic_on_upstream = pick_upstream_src_asic(duthost_up, duthost, dst_asic)
-    target = pick_prefix_for_neighbor(duthost, dst_asic, neighbor_ctx, ip_version=4)
-    pytest_assert(target, f"No IPv4 BGP prefix learned via neighbor {neighbor_ctx['neighbor_name']}")
     probe_dst = next(ip for ip in neighbor_ctx["neighbor_ips"] if ipaddress.ip_address(ip).version == 4)
     ptf_all, _ = compute_egress_ptf_ports(mg_facts, neighbor_ctx)
     ptf_remaining, _ = compute_egress_ptf_ports(mg_facts, dict(neighbor_ctx, member_ports=remaining))
@@ -209,6 +207,19 @@ def test_portchannel_member_remove_and_readd(
             wait_until(120, 10, 0, duthost.check_bgp_session_state, neighbor_ctx["neighbor_ips"]),
             f"BGP sessions with {neighbor_ctx['neighbor_ips']} not established before the test",
         )
+        # Route installation lags session establishment, so poll for a usable IPv4 prefix.
+        picked = {}
+
+        def ipv4_prefix_available():
+            picked["v4"] = pick_prefix_for_neighbor(duthost, dst_asic, neighbor_ctx, ip_version=4)
+            return picked["v4"] is not None
+
+        pytest_assert(
+            wait_until(120, 10, 0, ipv4_prefix_available),
+            f"No IPv4 BGP prefix learned via neighbor {neighbor_ctx['neighbor_name']} "
+            "within 120s of its BGP session establishing",
+        )
+        target = picked["v4"]
         pytest_assert(
             verify_prefix_present(duthost, dst_asic, target, neighbor_ctx, should_exist=True),
             f"Expected prefix {target['prefix']} via {neighbor_ctx['neighbor_name']} before the test",
@@ -288,9 +299,11 @@ def test_portchannel_member_remove_and_readd(
                 wait_until(120, 10, 0, duthost.check_bgp_session_state, neighbor_ctx["neighbor_ips"]),
                 f"BGP sessions with {neighbor_ctx['neighbor_ips']} not established after re-adding {cycled}",
             )
+            # Route installation lags session establishment, so poll the prefix as the baseline did.
             pytest_assert(
-                verify_prefix_present(duthost, dst_asic, target, neighbor_ctx, should_exist=True),
-                f"Prefix {target['prefix']} via {neighbor_ctx['neighbor_name']} missing after re-adding {cycled}",
+                wait_until(120, 10, 0, verify_prefix_present, duthost, dst_asic, target, neighbor_ctx, True),
+                f"Prefix {target['prefix']} via {neighbor_ctx['neighbor_name']} missing within 120s of "
+                f"re-adding {cycled}",
             )
             send_traffic(ptf_all, expect_traffic=True)
 
