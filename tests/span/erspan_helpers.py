@@ -218,10 +218,22 @@ def remove_mirror_session(duthost, session_name, *, on_binding=None, pending_cle
     remove_config('read sampled bindings', remove_bindings)
     for port, direction in sorted(to_detach):
         with collect_cleanup_error(errors, f'wait for {port}|{direction} to detach'):
-            wait_for_sample_binding(duthost, port, direction, enabled=False)
+            if port.startswith('PortChannel'):
+                # The binding is on the LAG object or on each member, by SAI capability.
+                wait_for_lag_sample_detach(duthost, port, direction)
+                for member in portchannel_members(duthost, port):
+                    wait_for_sample_binding(duthost, member, direction, enabled=False)
+            else:
+                wait_for_sample_binding(duthost, port, direction, enabled=False)
     remove_config('remove export', remove_export)
     if errors:
         pytest.fail('Cleanup of {} failed:\n{}'.format(session_name, '\n'.join(errors)))
+
+
+def portchannel_members(duthost, portchannel):
+    keys = SonicDbCli(duthost, 'CONFIG_DB').get_keys('PORTCHANNEL_MEMBER|{}|*'.format(portchannel),
+                                                     raise_error_when_not_found=False)
+    return [key.split('|')[2] for key in keys if key]
 
 
 def sample_bindings(duthost):
@@ -250,6 +262,21 @@ def wait_for_sample_binding(duthost, port, direction, enabled=True):
 
     pytest_assert(wait_until(30, 1, 0, ready), 'Sample binding {} {} did not converge (enabled={})'.format(
         port, direction, enabled))
+
+
+def wait_for_lag_sample_detach(duthost, portchannel, direction):
+    asic = AsicDbCli(duthost)
+    oid = SonicDbCli(duthost, 'COUNTERS_DB').hget_key_value('COUNTERS_LAG_NAME_MAP', portchannel)
+    stages = {'rx': ['INGRESS'], 'tx': ['EGRESS'], 'both': ['INGRESS', 'EGRESS']}[direction]
+
+    def detached():
+        fields = asic.hget_all('ASIC_STATE:SAI_OBJECT_TYPE_LAG:{}'.format(oid))
+        return all(fields.get('SAI_LAG_ATTR_{}_SAMPLEPACKET_ENABLE'.format(stage), 'oid:0x0') == 'oid:0x0' and
+                   fields.get('SAI_LAG_ATTR_{}_SAMPLE_MIRROR_SESSION_LIST'.format(stage), '0:null') in ('0:', '0:null')
+                   for stage in stages)
+
+    pytest_assert(wait_until(30, 1, 0, detached), 'Sample binding {} {} did not detach from the LAG object'.format(
+        portchannel, direction))
 
 
 def config_db_key_exists(duthost, key):
