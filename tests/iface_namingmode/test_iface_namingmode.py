@@ -47,7 +47,8 @@ def ignore_host_lane_count_loganalyzer(enum_rand_one_per_hwsku_frontend_hostname
         # when loganalyzer is disabled, the object could be None
         if loganalyzer:
             ignoreRegex = [
-                (".*ERR pmon#xcvrd.*: no suitable app for the port appl .* host_lane_count [0-9] host_speed.*"),
+                (".*ERR pmon#(?:xcvrd|CmisManagerTask).*: no suitable app for the port appl .* "
+                 "host_lane_count [0-9] host_speed.*"),
             ]
             loganalyzer[enum_rand_one_per_hwsku_frontend_hostname].ignore_regex.extend(ignoreRegex)
 
@@ -83,13 +84,22 @@ def setup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo):
     up_ports = list(minigraph_facts['minigraph_ports'].keys())
     default_interfaces = list(port_alias_facts['port_name_map'].keys())
     minigraph_portchannels = minigraph_facts['minigraph_portchannels']
-    port_speed_facts = port_alias_facts['port_speed']
-    if not port_speed_facts:
-        all_vars = duthost.host.options['variable_manager'].get_vars()
-        iface_speed = all_vars['hostvars'][duthost.hostname]['iface_speed']
-        iface_speed = str(iface_speed)
-        port_speed_facts = {_: iface_speed for _ in
-                            list(port_alias_facts['port_alias_map'].keys())}
+    # Read the configured speed from CONFIG_DB rather than port_config.ini.
+    # port_alias_facts['port_speed'] reflects the hardware default in
+    # port_config.ini which the minigraph routinely overrides to match
+    # the connected fanout (e.g. 400G). Using the hardware default as
+    # `native_speed` causes test_config_interface_speed to
+    # "restore" the port to a speed the fanout does not support, leaving the
+    # link oper-down for every subsequent test on that port.
+    port_speed_by_intf = {}
+    for intf in default_interfaces:
+        asic = duthost.asic_instance(duthost.get_port_asic_instance(intf).asic_index)
+        speed = duthost.command(
+            'sudo {} CONFIG_DB HGET "PORT|{}" speed'.format(asic.sonic_db_cli, intf)
+        )['stdout'].strip()
+        if speed:
+            port_speed_by_intf[intf] = speed
+    port_speed_fallback = port_alias_facts['port_speed'] or {}
 
     port_alias = list()
     port_name_map = dict()
@@ -105,7 +115,8 @@ def setup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo):
         port_alias.append(port_alias_new)
         port_name_map[item] = port_alias_new
         port_alias_map[port_alias_new] = item
-        port_speed[port_alias_new] = port_speed_facts[port_alias_old]
+        port_speed[port_alias_new] = (port_speed_by_intf.get(item)
+                                      or port_speed_fallback.get(port_alias_old))
 
         # sonic-db-cli command
         db_cmd = 'sudo {} CONFIG_DB HSET "PORT|{}" alias {}'\
@@ -799,6 +810,10 @@ class TestShowQueue():
 
             configDbCli = SonicDbCli(asic, "CONFIG_DB")
             buffer_queue_keys = configDbCli.get_keys("BUFFER_QUEUE|*", raise_error_when_not_found=False)
+            if not buffer_queue_keys:
+                if tbinfo["topo"]["type"] in ("uma", "lma"):
+                    pytest.skip("Buffer queues are not configured on DMA topologies")
+                pytest.fail("No BUFFER_QUEUE entries found in CONFIG_DB")
             interfaces = set()
 
             for key in buffer_queue_keys:
@@ -819,13 +834,11 @@ class TestShowQueue():
                     # so fields[-3] is the namespace. Filter by it to match per-ASIC query scope.
                     # On non-T2 multi-ASIC, SonicDbCli(asic) already queries per-ASIC CONFIG_DB,
                     # keys are just BUFFER_QUEUE|Ethernet0|0-2, so fields[-3] is "BUFFER_QUEUE"
-                    # and must NOT be filtered.
-                    if len(fields) == 5:
-                        if fields[-3] == asic.namespace:
-                            interfaces.add(fields[-2])
-                    else:
-                        # The output simply looks like: BUFFER_QUEUE|<interface>|<queue>
-                        interfaces.add(fields[-2])
+                    # and must NOT be filtered. Single-ASIC VOQ keys also carry an ASIC field
+                    # (e.g. 'Asic0') while asic.namespace is None, so match on asic_index instead.
+                    if len(fields) == 5 and fields[-3].lower() != "asic{}".format(asic.asic_index):
+                        continue
+                    interfaces.add(fields[-2])
                 except IndexError:
                     pass
 
@@ -1288,7 +1301,8 @@ class TestConfigInterface():
                       "LLDP neighbor should exist for interface {}".format(test_intf))
 
     def test_config_interface_speed(self, setup_config_mode, sample_intf,
-                                    duthosts, enum_rand_one_per_hwsku_frontend_hostname,
+                                    duthosts, fanouthosts,
+                                    enum_rand_one_per_hwsku_frontend_hostname,
                                     ignore_host_lane_count_loganalyzer):
         """
         Checks whether 'config interface speed <intf> <speed>' sets
@@ -1310,8 +1324,23 @@ class TestConfigInterface():
         # testbed is configured at a non-platform-default speed.
         if supported_speeds is not None and native_speed in supported_speeds:
             supported_speeds.remove(native_speed)
+            # Skip speeds the connected fanout will not negotiate. A mismatch
+            # leaves the link oper-down past the test, breaking every
+            # subsequent test on this port.
+            fanout, fanout_port = fanout_switch_port_lookup(
+                fanouthosts, duthost.hostname, interface)
+            if fanout is not None:
+                fanout_speeds = fanout.get_supported_speeds(fanout_port) or []
+                supported_speeds = [s for s in supported_speeds if s in fanout_speeds]
         # Set speed to configure
         configure_speed = supported_speeds[0] if supported_speeds else native_speed
+        # Arista-7060XE7: an in-place change to a speed far from the native one (e.g. 800G to 100G)
+        # also changes the other port of the same cage, and the native speed cannot be restored in
+        # place; the ports must be removed and re-added (config interface breakout, or config reload).
+        # Use the closest lower speed, which can be changed and restored in place.
+        if 'Arista-7060XE7' in duthost.facts['hwsku'] and supported_speeds:
+            lower = [s for s in supported_speeds if int(s) < int(native_speed)]
+            configure_speed = max(lower, key=int) if lower else min(supported_speeds, key=int)
 
         ignore_host_lane_count_loganalyzer(ignore_condition=duthost.facts['hwsku'] in ["Arista-7060X6-64PE-P32O64",
                                                                                        "Arista-7060X6-64PE-P64"])
