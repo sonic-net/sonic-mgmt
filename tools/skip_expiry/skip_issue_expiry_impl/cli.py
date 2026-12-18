@@ -4,14 +4,15 @@ from datetime import datetime, timezone
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from .reporting import TestReportData, create_reporter_from_env
 
 from .conditional_marks import collect_report_entries_from_conditional_marks
 from .config import load_skip_expiry_config
-from .expiry import IssueEvaluation, SkipExpiryManager
+from .expiry import EXPIRED_LABEL, IssueEvaluation, SkipExpiryManager
 from .github_api import GitHubApiClient
+from .issue_close_guard import collect_tracked_issues, export_branch_mark_dir
 from .models import IssueRef
 
 DEFAULT_TARGET_REPO = "sonic-net/sonic-mgmt"
@@ -154,6 +155,7 @@ def _build_report_row(
     maintainer_map: Dict[str, str],
     repo_root: Path,
     now: datetime,
+    branch: str = "master",
 ) -> TestReportData:
     test_id = str(entry.get("test_id") or "").strip()
     test_category = str(entry.get("test_category") or "unknown").strip().lower()
@@ -223,6 +225,7 @@ def _build_report_row(
 
     return TestReportData(
         test_id=test_id,
+        branch=branch,
         title=_derive_title_from_test_id(test_id),
         expiry_date=expiry_date,
         current_status=current_status,
@@ -254,6 +257,50 @@ def _build_report_row(
             "no_issue_linked": no_issue_linked,
         },
     )
+
+
+def _collect_branch_report_entries(
+    repo_root: Path, conditional_mark_dir: str, branch: str
+) -> List[Dict[str, Any]]:
+    with export_branch_mark_dir(repo_root, branch, conditional_mark_dir) as branch_dir:
+        entries = collect_report_entries_from_conditional_marks(branch_dir, strict=True)
+    if not entries:
+        raise ValueError(f"No report entries found on {branch}; leaving its project rows unchanged")
+    for entry in entries:
+        entry["condition_file"] = str(Path(conditional_mark_dir) / Path(entry["condition_file"]).name)
+    return entries
+
+
+def _release_unreferenced_issues(
+    api_client: Any,
+    manager: SkipExpiryManager,
+    target_repo: str,
+    tracked_issues: Set[IssueRef],
+) -> bool:
+    """Drop the expired label from open issues no branch references any more. Returns True on any error."""
+    logger = logging.getLogger(__name__)
+    if not tracked_issues:
+        # An empty set almost certainly means the scan went wrong; stripping every label would unprotect them all.
+        logger.error("No tracked issues found on any branch; not removing %s from any issue", EXPIRED_LABEL)
+        return True
+
+    owner, repo = _normalize_repo_name(target_repo)
+    try:
+        labelled_issues = api_client.list_open_issues_with_label(owner, repo, EXPIRED_LABEL)
+    except Exception:
+        logger.exception("Failed to list open issues labelled %s; not removing it from any issue", EXPIRED_LABEL)
+        return True
+
+    had_errors = False
+    for issue_ref in labelled_issues:
+        if issue_ref in tracked_issues:
+            continue
+        try:
+            manager.release_unreferenced_issue(issue_ref)
+        except Exception:  # pragma: no cover - runtime protection
+            had_errors = True
+            logger.exception("Failed to release unreferenced issue %s", issue_ref.html_url)
+    return had_errors
 
 
 def _resolve_reporting_token() -> str:
@@ -329,10 +376,37 @@ def run() -> int:
     report_entries = collect_report_entries_from_conditional_marks(conditional_mark_dir)
     all_issues = sorted({entry["issue_ref"] for entry in report_entries if entry.get("issue_ref") is not None})
     issues, skipped_issues = _filter_same_repo_issues(all_issues, args.target_repo)
+
+    api_client = GitHubApiClient(token=token)
+    had_errors = False
+
+    # Release branches can reference issues master no longer does; those need the same expiry handling, and
+    # the expired label must stay on any issue still referenced anywhere (the stale bot exempts it).
+    tracked_issues: Optional[Set[IssueRef]] = None
+    try:
+        tracked_issues = collect_tracked_issues(
+            api_client=api_client,
+            config=config,
+            repo_root=repo_root,
+            conditional_mark_dir=args.conditional_mark_dir,
+            target_repo=args.target_repo,
+        )
+    except Exception:
+        had_errors = True
+        logging.getLogger(__name__).exception(
+            "Failed to scan release branches; evaluating the current checkout only and keeping every expired label"
+        )
+    if tracked_issues is not None:
+        release_only_issues = sorted(tracked_issues.difference(issues))
+        logging.getLogger(__name__).info(
+            "Found %d same-repo issue(s) referenced only on release branches", len(release_only_issues)
+        )
+        issues = sorted(set(issues).union(release_only_issues))
+    total_references = set(all_issues).union(tracked_issues or set())
     logging.getLogger(__name__).info(
         "Evaluating %d same-repo issue(s) from %d total reference(s) for target %s",
         len(issues),
-        len(all_issues),
+        len(total_references),
         args.target_repo,
     )
     if skipped_issues:
@@ -344,7 +418,6 @@ def run() -> int:
     if args.no_op:
         logging.getLogger(__name__).info("NO-OP mode enabled: no labels/comments will be changed")
 
-    api_client = GitHubApiClient(token=token)
     manager = SkipExpiryManager(
         api_client=api_client,
         config=config,
@@ -357,8 +430,22 @@ def run() -> int:
         logging.getLogger(__name__).info("Project V2 reporting is enabled")
     else:
         logging.getLogger(__name__).info("Project V2 reporting is disabled")
+        if reporting_requested:
+            had_errors = True
 
-    had_errors = False
+    branch_report_entries: Dict[str, List[Dict[str, Any]]] = {}
+    if reporter:
+        for branch in config.report_branches:
+            try:
+                branch_report_entries[branch] = _collect_branch_report_entries(
+                    repo_root, args.conditional_mark_dir, branch
+                )
+            except Exception:
+                had_errors = True
+                logging.getLogger(__name__).exception(
+                    "Failed to scan report branch %s; leaving its project rows unchanged", branch
+                )
+
     issue_evaluations: Dict[IssueRef, Optional[IssueEvaluation]] = {}
     source_repo = f"{_normalize_repo_name(args.target_repo)[0]}/{_normalize_repo_name(args.target_repo)[1]}"
     now = datetime.now(timezone.utc)
@@ -373,36 +460,54 @@ def run() -> int:
             issue_evaluations[issue_ref] = None
             logging.getLogger(__name__).exception("Failed to process %s", issue_ref.html_url)
 
+    if tracked_issues is not None:
+        # The branch scan alone, not unioned with the current checkout, so an empty scan keeps every label.
+        if _release_unreferenced_issues(api_client, manager, args.target_repo, tracked_issues):
+            had_errors = True
+
     if reporter:
-        for issue_ref in skipped_issues:
+        report_issues = {
+            entry["issue_ref"]
+            for entries in branch_report_entries.values()
+            for entry in entries
+            if entry.get("issue_ref") is not None
+        }
+        for issue_ref in sorted(report_issues.difference(issue_evaluations)):
             try:
                 issue_evaluations[issue_ref] = manager.evaluate_issue(issue_ref)
             except Exception:  # pragma: no cover - runtime protection
                 issue_evaluations[issue_ref] = None
                 had_errors = True
-                logging.getLogger(__name__).exception("Failed to evaluate cross-repo issue %s", issue_ref.html_url)
+                logging.getLogger(__name__).exception("Failed to evaluate report issue %s", issue_ref.html_url)
 
-        for entry in report_entries:
-            test_id = str(entry.get("test_id") or "").strip()
-            if not test_id:
-                logging.getLogger(__name__).info("Skipping project upsert for row with missing test_id")
-                continue
+        for branch, entries in branch_report_entries.items():
+            try:
+                active_test_ids: Set[str] = set()
+                for entry in entries:
+                    test_id = str(entry.get("test_id") or "").strip()
+                    if not test_id:
+                        raise ValueError(f"Missing test_id in report entry on {branch}")
+                    active_test_ids.add(test_id)
+                    issue_ref = entry.get("issue_ref")
+                    evaluation = issue_evaluations.get(issue_ref) if isinstance(issue_ref, IssueRef) else None
+                    row = _build_report_row(
+                        entry=entry,
+                        issue_ref=issue_ref if isinstance(issue_ref, IssueRef) else None,
+                        evaluation=evaluation,
+                        source_repo=source_repo,
+                        warning_days=config.warning_days,
+                        default_maintainer=default_maintainer,
+                        maintainer_map=config.maintainer_map,
+                        repo_root=repo_root,
+                        now=now,
+                        branch=branch,
+                    )
+                    reporter.upsert_project_item(row)
 
-            issue_ref = entry.get("issue_ref")
-            evaluation = issue_evaluations.get(issue_ref) if isinstance(issue_ref, IssueRef) else None
-            row = _build_report_row(
-                entry=entry,
-                issue_ref=issue_ref if isinstance(issue_ref, IssueRef) else None,
-                evaluation=evaluation,
-                source_repo=source_repo,
-                warning_days=config.warning_days,
-                default_maintainer=default_maintainer,
-                maintainer_map=config.maintainer_map,
-                repo_root=repo_root,
-                now=now,
-            )
-
-            reporter.upsert_project_item(row)
+                reporter.archive_stale_items(branch, active_test_ids)
+            except Exception:
+                had_errors = True
+                logging.getLogger(__name__).exception("Failed to update project report for branch %s", branch)
 
     if reporter:
         summary = reporter.summary()
