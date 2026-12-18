@@ -2,7 +2,7 @@ import logging
 import json
 import pytest
 
-from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.utilities import wait_until
 from tests.common.helpers.dut_utils import verify_orchagent_running_or_assert
 from tests.common.gu_utils import apply_patch, expect_op_success, \
@@ -15,7 +15,6 @@ from tests.common.mellanox_data import is_mellanox_device
 
 pytestmark = [
     pytest.mark.topology('t0'),
-    pytest.mark.asic('mellanox', 'marvell-teralynx')
 ]
 
 logger = logging.getLogger(__name__)
@@ -214,6 +213,7 @@ def ensure_application_of_updated_config(duthost, configdb_field, value):
     )
 
 
+@pytest.mark.asic('mellanox', 'marvell-teralynx')
 @pytest.mark.parametrize("configdb_field", ["ingress_lossless_pool/xoff",
                                             "ingress_lossless_pool/size", "egress_lossy_pool/size"])
 @pytest.mark.parametrize("op", ["add", "replace", "remove"])
@@ -260,6 +260,7 @@ def test_incremental_qos_config_updates(duthost, tbinfo, ensure_dut_readiness, c
         delete_tmpfile(duthost, tmpfile)
 
 
+@pytest.mark.asic('mellanox', 'marvell-teralynx', 'broadcom')
 def test_buffer_profile_create_remove_rollback(duthost, ensure_dut_readiness, cli_namespace_prefix):
     """
     Test creating and removing a buffer profile via jsonpatch and rollback to checkpoint.
@@ -287,6 +288,7 @@ def test_buffer_profile_create_remove_rollback(duthost, ensure_dut_readiness, cl
     }
     config_facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
     buffer_pools = config_facts.get("BUFFER_POOL", {})
+    pytest_require(buffer_pools, "No configured buffer pools available for this test")
     if profile_data["pool"] not in buffer_pools:
         template = config_facts.get("BUFFER_PROFILE", {}).get("egress_lossy_profile")
         pytest_assert(template and template.get("pool") in buffer_pools,
