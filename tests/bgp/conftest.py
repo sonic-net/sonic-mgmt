@@ -23,7 +23,7 @@ from tests.common.utilities import is_ipv6_only_topology
 from tests.common import config_reload
 from bgp_helpers import define_config, apply_default_bgp_config, DUT_TMP_DIR, TEMPLATE_DIR, BGP_PLAIN_TEMPLATE, \
     BGP_NO_EXPORT_TEMPLATE, DUMP_FILE, CUSTOM_DUMP_SCRIPT, CUSTOM_DUMP_SCRIPT_DEST, \
-    BGPMON_TEMPLATE_FILE, BGPMON_CONFIG_FILE, BGP_MONITOR_NAME, BGP_MONITOR_PORT
+    BGPMON_TEMPLATE_FILE, BGPMON_CONFIG_FILE, BGP_MONITOR_NAME, BGP_MONITOR_PORT, nhg_crm_headroom_percent
 from tests.common.helpers.constants import ARP_RESPONDER_DEFAULT_CONFIG, DEFAULT_NAMESPACE
 from tests.common.dualtor.dual_tor_utils import mux_cable_server_ip
 from tests.common import constants
@@ -879,7 +879,16 @@ def pytest_addoption(parser):
         dest="max_flap_neighbor_number",
         type=int,
         default=None,
-        help="Max flap neighbor number, default is None"
+        help="Override the peer withdrawal limit without checking CRM; "
+             "default derives a conservative CRM limit on single-ASIC DUTs and uses all peers on multi-ASIC DUTs"
+    )
+    parser.addoption(
+        "--nhg_crm_headroom_percent",
+        action="store",
+        type=nhg_crm_headroom_percent,
+        default=5,
+        help="Percentage of available nexthop group/member resources to reserve for the scale test "
+             "(0-100; default: 5)"
     )
     parser.addoption(
         "--vnet_count",
