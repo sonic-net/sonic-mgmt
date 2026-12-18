@@ -112,7 +112,7 @@ SINGLE_TOR_MODE = 'single'
 CLIENT_VRF_NAME = "Vrf01"   # Global macro for Client VRF
 MAX_HOP_COUNT = 16
 CONFIG_HOP_COUNT = 2
-DOWNSTREAM_RELAY_GIADDR = '192.0.2.1'  # RFC 5737 TEST-NET-1; not a DUT address
+DOWNSTREAM_RELAY_GIADDR = '192.0.2.1'  # RFC 5737 TEST-NET-1; a downstream relay never has a DUT address
 
 logger = logging.getLogger(__name__)
 
@@ -464,6 +464,7 @@ def test_dhcp_relay_agent_mode(
                     "kvm_support": True,
                     "relay_agent": relay_agent,
                     "agent_relay_mode": test_mode,
+                    "downstream_relay_giaddr": DOWNSTREAM_RELAY_GIADDR,
                     "downlink_vlan_iface_name": str(dhcp_relay['downlink_vlan_iface']['name']),
                 },
                 log_file=("/tmp/test_dhcp_relay_agent_mode.DHCPTest.{}.{}.log"
@@ -1079,6 +1080,7 @@ def test_dhcp_max_hop_count(ptfhost, dut_dhcp_relay_data, validate_dut_routes_ex
                     "relay_agent": relay_agent,
                     "agent_relay_mode": "append",
                     "max_hop_count": max_hop_count,
+                    "downstream_relay_giaddr": DOWNSTREAM_RELAY_GIADDR,
                     "downlink_vlan_iface_name": str(dhcp_relay['downlink_vlan_iface']['name']),
                 },
                 log_file=("/tmp/test_dhcp_max_hop_count.DHCPTest.{}.{}.log"
