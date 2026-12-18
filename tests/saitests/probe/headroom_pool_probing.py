@@ -93,6 +93,7 @@ class HeadroomPoolProbing(ProbingBase):
     #
     PROBE_TARGET = "headroom_pool"
     PRECISION_TARGET_RATIO = 0.005  # 0.5% (tighter than default 5%)
+    BINARY_SEARCH_PRECISION_RATIO = 0.004988  # Precision for binary search that guarantees a range of 0.5%
     ENABLE_PRECISE_DETECTION = True  # HdrmPool needs precise points to calculate headroom
     POINT_PROBING_STEP_SIZE = 2  # Optimal balance: excellent accuracy (0.39% error) with good time efficiency
     # Analysis: Step 2 provides best accuracy-time trade-off - 61.8 min, +37 cells error for 21 PGs
@@ -278,6 +279,7 @@ class HeadroomPoolProbing(ProbingBase):
             f"  pool_size_cells={pool_size_cells}, cells_per_packet={self.probe_cells_per_packet}, "
             f"pool_size_pkts={pool_size}")
         ProbingObserver.console(f"  precision_target_ratio={self.PRECISION_TARGET_RATIO}")
+        ProbingObserver.console(f"  binary_search_precision_ratio={self.BINARY_SEARCH_PRECISION_RATIO}")
         ProbingObserver.console(f"  enable_precise_detection={self.ENABLE_PRECISE_DETECTION}")
         ProbingObserver.console(f"  executor_env={self.EXECUTOR_ENV}")
         ProbingObserver.console("=" * 80)
@@ -350,7 +352,7 @@ class HeadroomPoolProbing(ProbingBase):
                     'range': ThresholdRangeProbingAlgorithm(
                         executor=self.create_executor('pfc_xoff', pfc_range_obs, f"pg{i}_pfc_range"),
                         observer=pfc_range_obs,
-                        precision_target_ratio=self.PRECISION_TARGET_RATIO,
+                        precision_target_ratio=self.BINARY_SEARCH_PRECISION_RATIO,
                         verification_attempts=2,
                         enable_precise_detection=self.ENABLE_PRECISE_DETECTION,
                         precise_detection_range_limit=self.PRECISE_DETECTION_RANGE_LIMIT
@@ -455,7 +457,7 @@ class HeadroomPoolProbing(ProbingBase):
                             counter_mode=self.ingress_drop_counter_mode
                         ),
                         observer=drop_range_obs,
-                        precision_target_ratio=self.PRECISION_TARGET_RATIO,
+                        precision_target_ratio=self.BINARY_SEARCH_PRECISION_RATIO,
                         verification_attempts=2,
                         enable_precise_detection=self.ENABLE_PRECISE_DETECTION,
                         precise_detection_range_limit=self.PRECISE_DETECTION_RANGE_LIMIT
