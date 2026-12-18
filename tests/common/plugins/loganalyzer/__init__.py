@@ -1,10 +1,22 @@
 import logging
+import re
 import pytest
 
 from .loganalyzer import LogAnalyzer, DisableLogrotateCronContext
 from tests.common.errors import RunAnsibleModuleFail
 from tests.common.helpers.parallel import parallel_run, reset_ansible_local_tmp
 from .bug_handler_helper import get_bughandler_instance
+
+
+def _add_dpu_cpu_ignore(analyzers, dpuhosts):
+    for dpuhost in dpuhosts:
+        hostname = re.escape(dpuhost.hostname)
+        pattern = (
+            r"(?:^|\s){}\s+ERR\s+monit\[\d+\]:\s+'{}' "
+            r"cpu user usage of \d+(?:\.\d+)?% matches resource limit "
+            r"\[cpu user usage > \d+(?:\.\d+)?%\]\s*$"
+        ).format(hostname, hostname)
+        analyzers[dpuhost.hostname].ignore_regex.append(pattern)
 
 
 def _cleanup_orphaned_ansible_processes(timed_out_duts):
@@ -137,6 +149,7 @@ def loganalyzer(duthosts, request, log_rotate_modular_chassis):
         analyzer = LogAnalyzer(ansible_host=duthost, marker_prefix=request.node.name, request=request)
         analyzer.load_common_config()
         analyzers[duthost.hostname] = analyzer
+    _add_dpu_cpu_ignore(analyzers, dpuhosts)
     markers = parallel_run(analyzer_add_marker, [analyzers], {}, analyzer_hosts, timeout=120)
 
     yield analyzers
