@@ -26,7 +26,13 @@ SCALE_CONVERGE_SECONDS = 30
 FLOOD_PORTS = 4
 # In ISC mode dhcprelayd spawns the dhcrelay worker itself, outside supervisord.
 DHCRELAY_WORKER = "/usr/sbin/dhcrelay"
-FLOOD_RATE = 100
+# DISCOVERs per second, per relay agent. The ISC rate is lower because of an ISC relay limitation that is not
+# related to the MATCH mode product code (Kea, dhcpservd, the MATCH config schema). For the %p circuit-ID, the
+# ISC dhcrelay patch (sonic-buildimage src/isc-dhcp/patch/0003-*) runs "bridge fdb show" through popen() once per
+# packet. On the VS platform syncd also floods every broadcast to all VLAN members, which slows each lookup further,
+# so the relay forwards only about 40-80 pps and less on CI VMs. It drops or delays the excess before any packet
+# reaches Kea, and older images without MATCH support behave the same. The SONiC relay agent sustains 100 pps.
+FLOOD_RATE = {"isc-relay-agent": 25, "sonic-relay-agent": 100}
 FLOOD_SECONDS = 60
 FLOOD_DEADLINE = 5
 FLOOD_DRAIN = 5
@@ -123,7 +129,7 @@ def _flood_clients(env, ports):
 
 
 def test_dhcp_server_match_flood(duthost, ptfhost, ptfadapter, match_env, relay_agent):  # noqa: F811
-    """S02: under a 100 pps DISCOVER flood every matching client is offered from its pool and no other is."""
+    """S02: under a DISCOVER flood every matching client is offered from its pool and no other is."""
     env = match_env
     ports = env.members[:FLOOD_PORTS]
     cfg, clients = _flood_clients(env, ports)
@@ -134,7 +140,8 @@ def test_dhcp_server_match_flood(duthost, ptfhost, ptfadapter, match_env, relay_
     pids = get_dhcp_server_pids(duthost)
     relay = get_container_process_identity(duthost, DHCP_RELAY_CONTAINER, DHCRELAY_WORKER)
 
-    flood_config = {"clients": clients, "rate": FLOOD_RATE, "duration": FLOOD_SECONDS,
+    rate = FLOOD_RATE[relay_agent]
+    flood_config = {"clients": clients, "rate": rate, "duration": FLOOD_SECONDS,
                     "deadline": FLOOD_DEADLINE, "drain": FLOOD_DRAIN}
     ptfhost.file(path=PTF_FLOOD_DIR, state="directory")
     ptfhost.copy(src=os.path.join(os.path.dirname(__file__), FLOOD_SCRIPT), dest=PTF_FLOOD_DIR)
@@ -155,10 +162,10 @@ def test_dhcp_server_match_flood(duthost, ptfhost, ptfadapter, match_env, relay_
                        latency_p99=latencies[int(len(latencies) * 0.99) - 1], latency_max=latencies[-1])
     logger.info("Flood result: %s", summary)
 
-    pytest_assert(result["sent"] == FLOOD_RATE * FLOOD_SECONDS, "Sent {} DISCOVERs".format(result["sent"]))
+    pytest_assert(result["sent"] == rate * FLOOD_SECONDS, "Sent {} DISCOVERs".format(result["sent"]))
     pytest_assert(result["send_seconds"] <= FLOOD_SECONDS * (1 + FLOOD_SCHEDULE_TOLERANCE),
                   "Sending took {}s, the {} pps flood allows {}s: {}".format(
-                      result["send_seconds"], FLOOD_RATE, FLOOD_SECONDS, summary))
+                      result["send_seconds"], rate, FLOOD_SECONDS, summary))
     pytest_assert(result["offers"] > 0, "No OFFER was received during the flood")
     pytest_assert(result["missing"] == 0 and result["late"] == 0,
                   "Matching DISCOVERs without a timely OFFER: {}".format(summary))
