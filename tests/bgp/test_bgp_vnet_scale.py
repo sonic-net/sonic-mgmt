@@ -521,6 +521,7 @@ def apply_single_exabgp(ptfhost, vnet_count, subifs_per_vnet, dut_asn, ptf_asn, 
     tmp, cfg_path = generate_single_exabgp_config(vnet_count, subifs_per_vnet, dut_asn, ptf_asn)
     ptfhost.copy(src=tmp, dest=cfg_path)
     ptfhost.shell("nohup exabgp {} > /var/log/exabgp_all_vnets.log 2>&1 &".format(cfg_path))
+    logger.info("Waiting %s seconds for ExaBGP startup", wait_time)
     time.sleep(wait_time)
     exabgp_batch_announce_routes(ptfhost, vnet_count, subifs_per_vnet)
 
