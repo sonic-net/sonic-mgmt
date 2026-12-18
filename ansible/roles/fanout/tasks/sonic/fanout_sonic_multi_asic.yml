@@ -133,6 +133,12 @@
   shell: "docker exec -i swss{{ item }} supervisorctl stop arp_update"
   become: yes
   loop: "{{ range(fanout_num_asic | int) | list }}"
+  register: fanout_arp_update_stop
+  # arp_update only exists in swss when the ASIC has VLANs
+  failed_when: >
+    fanout_arp_update_stop.rc != 0 and
+    'no such process' not in fanout_arp_update_stop.stdout | lower and
+    'not running' not in fanout_arp_update_stop.stdout | lower
 
 - name: Setup broadcom based fanouts
   shell: "bcmcmd -n {{ item }} 'fp detach' && bcmcmd -n {{ item }} 'fp init'"

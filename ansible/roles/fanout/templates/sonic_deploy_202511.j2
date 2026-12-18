@@ -30,6 +30,10 @@
     {% if fanout_config_scope | default('') == 'asic' and fanout_port_config[port_name]['link_training'] is defined %}
             "link_training" : "{{ fanout_port_config[port_name]['link_training'] }}",
     {% endif %}
+    {% if fanout_config_scope | default('') == 'asic' and fanout_port_config[port_name]['autoneg'] is defined and
+          not (port_name in device_conn[inventory_hostname] and 'autoneg' in device_conn[inventory_hostname][port_name]) %}
+            "autoneg" : "{{ fanout_port_config[port_name]['autoneg'] }}",
+    {% endif %}
     {% if port_name in device_conn[inventory_hostname] %}
         {% if 'autoneg' in device_conn[inventory_hostname][port_name] %}
                 {% if 'on' in device_conn[inventory_hostname][port_name]['autoneg'] %}
