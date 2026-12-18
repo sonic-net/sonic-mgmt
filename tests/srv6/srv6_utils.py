@@ -701,9 +701,28 @@ def verify_srv6_crm_status(duthost, expected_used_count, expected_available_coun
 #
 # Get the mac address of a neighbor
 #
-def get_neighbor_mac(dut, neighbor_ip):
-    """Get the MAC address of the neighbor via the ip neighbor table"""
-    return dut.command("ip neigh show {}".format(neighbor_ip))['stdout'].split()[4]
+def _ns_cmd(namespace, cmd):
+    """Run cmd in an ASIC netns when namespace is set. Single-ASIC stays unchanged."""
+    if namespace:
+        return "sudo ip netns exec {} {}".format(namespace, cmd)
+    return cmd
+
+
+def get_neighbor_mac(dut, neighbor_ip, namespace=None):
+    """Get the MAC address of the neighbor via the ip neighbor table.
+
+    namespace is the ASIC netns on multi-ASIC. Existing callers omit it and
+    keep looking in the host namespace.
+    """
+    cmd = _ns_cmd(namespace, "ip neigh show {}".format(neighbor_ip))
+    return dut.command(cmd)['stdout'].split()[4]
+
+
+def replace_ipv6_neighbor(duthost, neighbor_ip, mac, intf, namespace=None):
+    """Install an IPv6 neighbor, inside namespace on multi-ASIC."""
+    duthost.shell(_ns_cmd(
+        namespace,
+        "ip -6 neigh replace {} lladdr {} dev {}".format(neighbor_ip, mac, intf)))
 
 
 def verify_asic_db_sid_entry_exist(duthost, sonic_db_cli):
@@ -764,8 +783,8 @@ def get_regular_ethernet_ports(dut, tbinfo, count=2):
         return int(''.join(ch for ch in name if ch.isdigit()) or 0)
 
     candidates.sort(key=lambda item: _eth_num(item["intf"]))
-    pytest_assert(len(candidates) >= count,
-                  "Need {} regular Ethernet interfaces, found {}".format(count, len(candidates)))
+    if len(candidates) < count:
+        pytest.skip("Need {} regular Ethernet interfaces, found {}".format(count, len(candidates)))
     selected = candidates[:count]
     for item in selected:
         logger.info("Selected regular outgoing interface {} ptf {} vlan {}".format(
@@ -773,17 +792,23 @@ def get_regular_ethernet_ports(dut, tbinfo, count=2):
     return selected
 
 
-def _ipv6_neighbor_ready(duthost, neighbor_ip):
+def _ipv6_neighbor_ready(duthost, neighbor_ip, namespace=None):
     try:
-        return bool(get_neighbor_mac(duthost, neighbor_ip))
+        return bool(get_neighbor_mac(duthost, neighbor_ip, namespace))
     except Exception:
         return False
 
 
-def prepare_l3_ethernet_ports(duthost, ptfhost, tbinfo, count=2):
-    """Convert regular VLAN Ethernets to routed ports with PTF IPv6 adj."""
+def prepare_l3_ethernet_ports(duthost, ptfhost, tbinfo, count=2, namespace=None, port_host=None):
+    """Convert regular VLAN Ethernets to routed ports with PTF IPv6 adj.
+
+    Port selection uses port_host (the ASIC instance on multi-ASIC). Every
+    config, ip, and ping command runs on duthost, inside namespace when set,
+    because SonicAsic.command() does not accept module_ignore_errors and
+    SonicAsic.shell() does not enter the ASIC netns.
+    """
     from tests.common.utilities import wait_until
-    selected = get_regular_ethernet_ports(duthost, tbinfo, count)
+    selected = get_regular_ethernet_ports(port_host or duthost, tbinfo, count)
     prepared = []
     try:
         for idx, item in enumerate(selected, start=1):
@@ -803,38 +828,39 @@ def prepare_l3_ethernet_ports(duthost, ptfhost, tbinfo, count=2):
             # Track the port before mutating so a later failure can roll it back
             prepared.append(rec)
             if item["vlanid"]:
-                duthost.command("config vlan member del {} {}".format(item["vlanid"], intf))
-            duthost.command("config interface ip add {} {}/64".format(intf, dut_ip))
+                duthost.shell(_ns_cmd(namespace, "config vlan member del {} {}".format(item["vlanid"], intf)))
+            duthost.shell(_ns_cmd(namespace, "config interface ip add {} {}/64".format(intf, dut_ip)))
             ptfhost.shell("ip -6 addr add {}/64 dev eth{}".format(nhip, ptf_id), module_ignore_errors=True)
             rec["ptf_mac"] = ptfhost.shell("cat /sys/class/net/eth{}/address".format(ptf_id))["stdout"].strip()
 
             def _addr_ready(intf=rec["intf"], dut_ip=rec["dut_ip"]):
-                return dut_ip in duthost.command("ip -6 addr show {}".format(intf))["stdout"]
+                show_cmd = _ns_cmd(namespace, "ip -6 addr show {}".format(intf))
+                return dut_ip in duthost.command(show_cmd)["stdout"]
 
             pytest_assert(wait_until(30, 2, 0, _addr_ready),
                           "DUT IPv6 {} did not appear on {}".format(rec["dut_ip"], rec["intf"]))
-            duthost.shell("ip -6 neigh replace {} lladdr {} dev {}".format(
-                rec["nhip"], rec["ptf_mac"], rec["intf"]))
+            replace_ipv6_neighbor(duthost, rec["nhip"], rec["ptf_mac"], rec["intf"], namespace)
 
             def _ready(neighbor_ip=rec["nhip"]):
-                duthost.shell("ping6 -c 1 -W 2 {}".format(neighbor_ip), module_ignore_errors=True)
-                return _ipv6_neighbor_ready(duthost, neighbor_ip)
+                duthost.shell(_ns_cmd(namespace, "ping6 -c 1 -W 2 {}".format(neighbor_ip)),
+                              module_ignore_errors=True)
+                return _ipv6_neighbor_ready(duthost, neighbor_ip, namespace)
 
             pytest_assert(wait_until(60, 2, 1, _ready),
                           "No IPv6 neighbor {} on {}".format(rec["nhip"], rec["intf"]))
         return prepared
     except Exception:
-        cleanup_l3_ethernet_ports(duthost, ptfhost, prepared)
+        cleanup_l3_ethernet_ports(duthost, ptfhost, prepared, namespace)
         raise
 
 
-def cleanup_l3_ethernet_ports(duthost, ptfhost, prepared):
+def cleanup_l3_ethernet_ports(duthost, ptfhost, prepared, namespace=None):
     for rec in prepared:
-        duthost.command("config interface ip remove {} {}/64".format(rec["intf"], rec["dut_ip"]),
-                        module_ignore_errors=True)
+        duthost.shell(_ns_cmd(namespace, "config interface ip remove {} {}/64".format(rec["intf"], rec["dut_ip"])),
+                      module_ignore_errors=True)
         if rec.get("vlanid"):
-            duthost.command("config vlan member add -u {} {}".format(rec["vlanid"], rec["intf"]),
-                            module_ignore_errors=True)
+            vlan_cmd = "config vlan member add -u {} {}".format(rec["vlanid"], rec["intf"])
+            duthost.shell(_ns_cmd(namespace, vlan_cmd), module_ignore_errors=True)
         ptfhost.shell("ip -6 addr del {}/64 dev eth{}".format(rec["nhip"], rec["ptf_id"]),
                       module_ignore_errors=True)
 
@@ -918,7 +944,7 @@ def run_srv6_traffic_test(duthost, dut_mac, ptf_src_ports, neighbor_ip, ptfadapt
 
 
 def run_srv6_traffic_test_ua(duthost, dut_mac, ptf_tx_port, ptf_rx_ports, neighbor_ip,
-                             srv6_sid, ptfadapter, ptfhost, with_srh):
+                             srv6_sid, ptfadapter, ptfhost, with_srh, namespace=None):
     """Send uA traffic from one PTF port and expect it on the programmed egress ports."""
     if with_srh and duthost.facts["asic_type"] == "cisco-8000":
         pytest.skip("skip, cisco-8000 does not support srh")
@@ -947,7 +973,7 @@ def run_srv6_traffic_test_ua(duthost, dut_mac, ptf_tx_port, ptf_rx_ports, neighb
                            / IPv6() / UDP(dport=4791) / Raw(load=payload)
 
         expected_pkt = injected_pkt.copy()
-        expected_pkt['Ether'].dst = get_neighbor_mac(duthost, neighbor_ip)
+        expected_pkt['Ether'].dst = get_neighbor_mac(duthost, neighbor_ip, namespace)
         expected_pkt['Ether'].src = dut_mac
         expected_pkt['IPv6'].dst = "fcbb:bbbb:2::"
         expected_pkt['IPv6'].hlim -= 1
