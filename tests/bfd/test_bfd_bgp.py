@@ -5,7 +5,7 @@ Test plan: docs/testplan/BFD/BFD-BGP-test-plan.md
 
 This module covers TC-1.1, TC-2.1, TC-2.2, TC-2.3, TC-2.7, TC-2.8, TC-3.1, TC-3.2, TC-6.1 and TC-6.2 of the plan,
 in the default FRR configuration mode, with EOS (eos or ceos) neighbors. Multi-hop, LAG, frrcfgd mode, reboots,
-scale and PTF-emulated peers are not covered yet.
+scale, PTF-emulated peers and the PTF traffic checks of TC-2.3 are not covered yet.
 """
 import contextlib
 import ipaddress
@@ -34,6 +34,8 @@ CACL_PORTS = '3784,4784'
 DROP_SCRIPT_PATH = '/tmp/bfd_bgp_drop.py'
 # The DUT-side poll runs vtysh twice per loop (about 0.3 s), so the measured times can be late by up to this value
 POLL_SLACK = 1.0
+# Extra tolerance for the detection time on KVM testbeds (plan: "a wider tolerance on KVM testbeds")
+KVM_SLACK = 2.0
 
 # Runs on the DUT. Applies F1 (drop BFD from one peer) and measures, from the DUT clock, when the BFD session
 # leaves Up and when BGP leaves Established. Prints the result as JSON. The rule is removed by the caller.
@@ -238,7 +240,9 @@ class BgpBfd(object):
         """The neighbor view of the session: {'status': ..., 'lastDiag': ...}, or None."""
         out = peer.host.run_command_json('show bfd peers')
         family = 'ipv{}Neighbors'.format(peer.version)
-        for intfs in out.get('vrfs', {}).get('default', {}).get(family, {}).get(peer.local_addr, {}).get(
+        # A converged cEOS host (KVM testbeds) has each logical neighbor in a VRF with its name
+        vrf = getattr(peer.host, 'bgp_vrf', None) or 'default'
+        for intfs in out.get('vrfs', {}).get(vrf, {}).get(family, {}).get(peer.local_addr, {}).get(
                 'peers', {}).values():
             for types in intfs.get('types', {}).values():
                 stats = types.get('peerStats', {}).get(peer.ip)
@@ -336,13 +340,16 @@ def bgp_bfd(duthosts, enum_rand_one_per_hwsku_frontend_hostname, nbrhosts, tbinf
     nbr_intfs = {}
     for name in names:
         host = nbrhosts[name]['host']
+        # A converged cEOS host reports its own interface names. EosHost.config() translates the logical names
+        # of the neighbor (intf_map, {logical: converged}), so keep the logical name.
+        logical_intfs = {v: k for k, v in (getattr(host, 'intf_map', None) or {}).items()}
         addrs = host.run_command_json('show ip interface')['interfaces']
         peer_ip = next(p.ip for p in peers if p.name == name and p.version == 4)
         for intf, data in addrs.items():
             address = data.get('interfaceAddress', {})
             address = address[0] if isinstance(address, list) and address else address
             if address.get('primaryIp', {}).get('address') == peer_ip:
-                nbr_intfs[name] = intf
+                nbr_intfs[name] = logical_intfs.get(intf, intf)
         pytest_assert(name in nbr_intfs, '{}: no interface with {}'.format(name, peer_ip))
 
     bfd = BgpBfd(duthost, dut_asn, peers, nbr_intfs)
@@ -463,14 +470,12 @@ def test_session_follows_bgp_config(bfd_cacl_allow, ignore_bfd_down_logs):
         try:
             pytest_assert(wait_until(10, 1, 0, lambda: peer.ip not in bfd.sessions()),
                           '{}: the DUT still has a BFD session'.format(peer))
-            pytest_assert(wait_until(10, 1, 0, lambda: (bfd.nbr_session(peer) or {}).get('status') != 'up'),
-                          '{}: the neighbor session is still Up'.format(peer))
-            # The DUT sends a final Down packet, so a neighbor that keeps the session reports "neighbor signaled
-            # session down". Some neighbor images delete the session instead, which is also accepted.
-            nbr_session = bfd.nbr_session(peer)
-            if nbr_session:
-                pytest_assert(nbr_session.get('status') == 'down' and nbr_session.get('lastDiag') == 'diagNeighDown',
-                              '{}: neighbor session after the DUT removed BFD: {}'.format(peer, nbr_session))
+            pytest_assert(wait_until(10, 1, 0, lambda: (bfd.nbr_session(peer) or {}).get('status') == 'down'),
+                          '{}: the neighbor session is not Down'.format(peer))
+            # The DUT sends a final Down packet, so the neighbor reports "neighbor signaled session down"
+            nbr_session = bfd.nbr_session(peer) or {}
+            pytest_assert(nbr_session.get('status') == 'down' and nbr_session.get('lastDiag') == 'diagNeighDown',
+                          '{}: neighbor session after the DUT removed BFD: {}'.format(peer, nbr_session))
             pytest_assert(wait_until(60, 2, 0, lambda: bfd.bgp(peer).get('bgpState') == 'Established'),
                           '{}: BGP is not Established after BFD is removed'.format(peer))
         finally:
@@ -518,6 +523,7 @@ def test_fast_failure_detection(bfd_cacl_allow, ignore_bfd_down_logs, version):
     session = bfd.session(peer)
     detect = session['remote-detect-multiplier'] * max(session['receive-interval'],
                                                        session['remote-transmit-interval']) / 1000.0
+    slack = POLL_SLACK + (KVM_SLACK if duthost.facts.get('asic_type') == 'vs' else 0)
     bfd.configure('router bgp {}'.format(bfd.dut_asn), 'neighbor {} bfd strict'.format(peer.ip))
     duthost.copy(content=DROP_SCRIPT, dest=DROP_SCRIPT_PATH)
     iptables = 'ip6tables' if version == 6 else 'iptables'
@@ -525,9 +531,9 @@ def test_fast_failure_detection(bfd_cacl_allow, ignore_bfd_down_logs, version):
         result = json.loads(duthost.shell('sudo python3 {} {} {} {}'.format(
             DROP_SCRIPT_PATH, peer.ip, version, detect + 10))['stdout'])
         logger.info('{}: DetectTime {} s, {}'.format(peer, detect, result))
-        pytest_assert(result['bfd_down'] is not None and result['bfd_down'] <= detect + 0.5 + POLL_SLACK,
+        pytest_assert(result['bfd_down'] is not None and result['bfd_down'] <= detect + 0.5 + slack,
                       '{}: BFD Down after {} s, DetectTime {} s'.format(peer, result['bfd_down'], detect))
-        pytest_assert(result['bgp_down'] is not None and result['bgp_down'] <= detect + 2 + POLL_SLACK,
+        pytest_assert(result['bgp_down'] is not None and result['bgp_down'] <= detect + 2 + slack,
                       '{}: BGP down after {} s, DetectTime {} s'.format(peer, result['bgp_down'], detect))
         session = bfd.session(peer)
         pytest_assert(session['status'] == 'down' and session['diagnostic'] == 'control detection time expired',
@@ -675,7 +681,8 @@ def test_profile_on_peer_group(bfd_cacl_allow):
 def test_cacl_without_rule(bfd_cacl_allow):
     """
     TC-3.1 step 3 (target behavior): without the BFD ACCEPT rule, the sessions come Up, because caclmgrd allows
-    BFD when bfdd runs. On master the DUT addresses that match an ip2me DROP rule drop BFD (host-services#538).
+    BFD when bfdd runs. In the default FRR mode the DUT addresses that match an ip2me DROP rule drop BFD
+    (host-services#538).
     """
     bfd = bfd_cacl_allow
     duthost = bfd.duthost
@@ -762,7 +769,7 @@ def test_bfdd_process_failure(bfd_cacl_allow, ignore_bfd_down_logs):
     bfd.configure('router bgp {}'.format(bfd.dut_asn), 'neighbor {} bfd strict'.format(peer.ip))
     try:
         bfd.kill_bfdd()
-        pytest_assert(wait_until(30, 2, 0, lambda: (bfd.nbr_session(peer) or {}).get('status') != 'up'),
+        pytest_assert(wait_until(30, 2, 0, lambda: (bfd.nbr_session(peer) or {}).get('status') == 'down'),
                       '{}: the neighbor does not detect BFD Down'.format(peer))
         pytest_assert(wait_until(90, 2, 0, lambda: all(bfd.bgp(p).get('bgpState') == 'Established'
                                                        for p in bfd.peers)),
