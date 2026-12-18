@@ -7,7 +7,7 @@ from tests.srv6.srv6_utils import MySIDs, verify_appl_db_sid_entry_exist, SRv6, 
     validate_techsupport_generation, validate_srv6_counters, clear_srv6_counters, \
     get_neighbor_mac, verify_asic_db_sid_entry_exist, ROUTE_BASE, run_srv6_traffic_test, \
     run_srv6_no_sid_blackhole_test, run_srv6_traffic_test_ua, \
-    prepare_l3_ethernet_ports, cleanup_l3_ethernet_ports
+    prepare_l3_ethernet_ports, cleanup_l3_ethernet_ports, replace_ipv6_neighbor
 from tests.common.reboot import reboot
 from tests.common.config_reload import config_reload
 from tests.common.helpers.assertions import pytest_assert
@@ -146,13 +146,14 @@ class TestSRv6DataPlaneBase(SRv6Base):
         with allure.step('Validate SRv6 packet process'):
             srv6_pkt_list = self._validate_srv6_function(rand_selected_dut, ptfadapter, config_setup, weak_server)
 
-        if rand_selected_dut.facts["asic_type"] == "cisco-8000":
-            return
-
-        with allure.step('Validate SRv6 counters'):
-            pytest_assert(wait_until(60, 5, 0, validate_srv6_counters, rand_selected_dut, srv6_pkt_list,
-                                     MySIDs.MY_SID_LIST, self.params['packet_num']),
-                          "SRv6 counters are not as expected")
+        # cisco-8000 does not expose these SRv6 counters. Keep the packet path and
+        # the reboot/reload/BGP phase below.
+        skip_counters = rand_selected_dut.facts["asic_type"] == "cisco-8000"
+        if not skip_counters:
+            with allure.step('Validate SRv6 counters'):
+                pytest_assert(wait_until(60, 5, 0, validate_srv6_counters, rand_selected_dut, srv6_pkt_list,
+                                         MySIDs.MY_SID_LIST, self.params['packet_num']),
+                              "SRv6 counters are not as expected")
 
         if random.random() < 0.5:
 
@@ -189,10 +190,11 @@ class TestSRv6DataPlaneBase(SRv6Base):
                 with allure.step('Validate SRv6 packet process'):
                     self._validate_srv6_function(rand_selected_dut, ptfadapter, config_setup, weak_server)
 
-                with allure.step('Validate SRv6 counters'):
-                    pytest_assert(wait_until(60, 5, 0, validate_srv6_counters, rand_selected_dut, srv6_pkt_list,
-                                             MySIDs.MY_SID_LIST, self.params['packet_num']),
-                                  "SRv6 counters are not as expected")
+                if not skip_counters:
+                    with allure.step('Validate SRv6 counters'):
+                        pytest_assert(wait_until(60, 5, 0, validate_srv6_counters, rand_selected_dut, srv6_pkt_list,
+                                                 MySIDs.MY_SID_LIST, self.params['packet_num']),
+                                      "SRv6 counters are not as expected")
 
             if is_mellanox_device(rand_selected_dut) and config_setup == SRv6.pipe_mode:
                 with allure.step('Validate SAI SDK dump contains SRv6 information'):
@@ -239,19 +241,22 @@ def setup_uA(duthosts, enum_frontend_dut_hostname, enum_frontend_asic_index, tbi
     asic_index = enum_frontend_asic_index
 
     if duthost.is_multi_asic:
-        cli_options = " -n " + duthost.get_namespace_from_asic_id(asic_index)
+        namespace = duthost.get_namespace_from_asic_id(asic_index)
+        cli_options = " -n " + namespace
         dut_asic = duthost.asic_instance(asic_index)
         dut_mac = dut_asic.get_router_mac()
-        host_for_ports = dut_asic
+        port_host = dut_asic
     else:
+        namespace = ""
         cli_options = ''
         dut_mac = duthost.facts["router_mac"]
-        host_for_ports = duthost
+        port_host = duthost
 
     sonic_db_cli = "sonic-db-cli" + cli_options
     prepared = []
     try:
-        prepared = prepare_l3_ethernet_ports(host_for_ports, ptfhost, tbinfo, count=2)
+        prepared = prepare_l3_ethernet_ports(
+            duthost, ptfhost, tbinfo, count=2, namespace=namespace or None, port_host=port_host)
         # /64 uA SIDs need 16 function bits; func_len 0 programs FRR only and never reaches ASIC_DB
         duthost.command(sonic_db_cli + " CONFIG_DB HSET SRV6_MY_LOCATORS\\|loc1 prefix fcbb:bbbb:1:: func_len 16")
         ua_sid_cmd_1 = (" CONFIG_DB HSET SRV6_MY_SIDS\\|loc1\\|fcbb:bbbb:1:fe01::/64 action uA "
@@ -280,7 +285,8 @@ def setup_uA(duthosts, enum_frontend_dut_hostname, enum_frontend_asic_index, tbi
             "neighbor_ip_2": prepared[1]["nhip"],
             "ptf_mac_2": prepared[1]["ptf_mac"],
             "srv6_sid_2": "1:fe02",
-            "cli_options": cli_options
+            "cli_options": cli_options,
+            "namespace": namespace
         }
     finally:
         duthost.command(sonic_db_cli + " CONFIG_DB DEL SRV6_MY_LOCATORS\\|loc1", module_ignore_errors=True)
@@ -290,10 +296,11 @@ def setup_uA(duthosts, enum_frontend_dut_hostname, enum_frontend_asic_index, tbi
                         module_ignore_errors=True)
         duthost.command(sonic_db_cli + " CONFIG_DB DEL STATIC_ROUTE\\|default\\|fcbb:bbbb::/32",
                         module_ignore_errors=True)
-        cleanup_l3_ethernet_ports(host_for_ports, ptfhost, prepared)
+        cleanup_l3_ethernet_ports(duthost, ptfhost, prepared, namespace or None)
         duthost.command("config save -y", module_ignore_errors=True)
 
 
+@pytest.mark.topology("t0")
 @pytest.mark.parametrize("with_srh", [True, False])
 def test_srv6_uA_dataplane_after_config_reload(setup_uA, ptfadapter, ptfhost, with_srh):
     duthost = setup_uA['duthost']
@@ -308,15 +315,16 @@ def test_srv6_uA_dataplane_after_config_reload(setup_uA, ptfadapter, ptfhost, wi
     if with_srh and duthost.facts["asic_type"] == "cisco-8000":
         pytest.skip("skip, cisco-8000 does not support srh")
 
+    namespace = setup_uA["namespace"] or None
+
     # Ingress on one regular Ethernet, uA egress on the other (avoid hairpin)
     run_srv6_traffic_test_ua(duthost, dut_mac, ptf_port_ids_2[0], ptf_port_ids_1,
-                             neighbor_ip_1, srv6_sid_1, ptfadapter, ptfhost, with_srh)
+                             neighbor_ip_1, srv6_sid_1, ptfadapter, ptfhost, with_srh, namespace)
     run_srv6_traffic_test_ua(duthost, dut_mac, ptf_port_ids_1[0], ptf_port_ids_2,
-                             neighbor_ip_2, srv6_sid_2, ptfadapter, ptfhost, with_srh)
+                             neighbor_ip_2, srv6_sid_2, ptfadapter, ptfhost, with_srh, namespace)
 
-    # reload the config
-    duthost.command("config reload -y -f")
-    time.sleep(180)
+    # reload the config and wait for interfaces and critical services
+    config_reload(duthost, safe_reload=True, check_intf_up_ports=True)
 
     sonic_db_cli = "sonic-db-cli" + setup_uA['cli_options']
 
@@ -326,13 +334,11 @@ def test_srv6_uA_dataplane_after_config_reload(setup_uA, ptfadapter, ptfhost, wi
     pytest_assert(wait_until(60, 5, 0, is_bgp_route_synced, duthost), "BGP route is not synced")
 
     # Kernel neighbors do not survive config reload; orchagent holds uA pending until adj exists
-    duthost.shell("ip -6 neigh replace {} lladdr {} dev {}".format(
-        neighbor_ip_1, setup_uA["ptf_mac_1"], setup_uA["dut_port_1"]))
-    duthost.shell("ip -6 neigh replace {} lladdr {} dev {}".format(
-        neighbor_ip_2, setup_uA["ptf_mac_2"], setup_uA["dut_port_2"]))
-    pytest_assert(wait_until(60, 5, 0, get_neighbor_mac, duthost, neighbor_ip_1),
+    replace_ipv6_neighbor(duthost, neighbor_ip_1, setup_uA["ptf_mac_1"], setup_uA["dut_port_1"], namespace)
+    replace_ipv6_neighbor(duthost, neighbor_ip_2, setup_uA["ptf_mac_2"], setup_uA["dut_port_2"], namespace)
+    pytest_assert(wait_until(60, 5, 0, get_neighbor_mac, duthost, neighbor_ip_1, namespace),
                   "IP table not updating MAC for neighbour")
-    pytest_assert(wait_until(60, 5, 0, get_neighbor_mac, duthost, neighbor_ip_2),
+    pytest_assert(wait_until(60, 5, 0, get_neighbor_mac, duthost, neighbor_ip_2, namespace),
                   "IP table not updating MAC for neighbour")
 
     assert wait_until(60, 5, 0, verify_asic_db_sid_entry_exist, duthost, sonic_db_cli), \
@@ -340,9 +346,9 @@ def test_srv6_uA_dataplane_after_config_reload(setup_uA, ptfadapter, ptfhost, wi
 
     # verify the forwarding works after config reload
     run_srv6_traffic_test_ua(duthost, dut_mac, ptf_port_ids_2[0], ptf_port_ids_1,
-                             neighbor_ip_1, srv6_sid_1, ptfadapter, ptfhost, with_srh)
+                             neighbor_ip_1, srv6_sid_1, ptfadapter, ptfhost, with_srh, namespace)
     run_srv6_traffic_test_ua(duthost, dut_mac, ptf_port_ids_1[0], ptf_port_ids_2,
-                             neighbor_ip_2, srv6_sid_2, ptfadapter, ptfhost, with_srh)
+                             neighbor_ip_2, srv6_sid_2, ptfadapter, ptfhost, with_srh, namespace)
 
 
 @pytest.mark.parametrize("with_srh", [True, False])
@@ -401,7 +407,7 @@ def test_srv6_dataplane_after_reboot(setup_uN, ptfadapter, ptfhost, localhost, w
     run_srv6_traffic_test(duthost, dut_mac, ptf_src_ports, neighbor_ip, ptfadapter, ptfhost, with_srh)
 
     # reboot DUT
-    reboot(duthost, localhost, safe_reboot=True, check_intf_up_ports=True, wait_for_bgp=True)
+    reboot(duthost, localhost, wait=300, safe_reboot=True, check_intf_up_ports=True, wait_for_bgp=True)
 
     sonic_db_cli = "sonic-db-cli" + setup_uN['cli_options']
     # wait for the config to be reprogrammed
