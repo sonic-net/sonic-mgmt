@@ -4,6 +4,7 @@ import ipaddress
 import binascii
 import os
 import logging
+import time
 
 # Packet Test Framework imports
 import ptf
@@ -13,6 +14,7 @@ from ptf import config
 from ptf.base_tests import BaseTest
 from ptf.mask import Mask
 import scapy.all as scapy2
+import threading
 from threading import Thread
 
 logger = logging.getLogger(__name__)
@@ -81,8 +83,12 @@ class DataplaneBaseTest(BaseTest):
    (ptf --test-dir ptftests dhcp_relay_test.DHCPTest --platform remote -t "hostname=\"str-s6000-acs-12\";
     client_port_index=\"1\"; client_iface_alias=\"fortyGigE0/4\"; leaf_port_indices=\"[29, 31, 28, 30]\";
     num_dhcp_servers=\"48\"; server_ip=\"192.0.0.1\"; relay_iface_ip=\"192.168.0.1\";
-    relay_iface_mac=\"ec:f4:bb:fe:88:0a\"; relay_iface_netmask=\"255.255.255.224\""
+    relay_iface_mac=\"ec:f4:bb:fe:88:0a\"; relay_iface_netmask=\"255.255.255.224\";
+    host_mac=\"<DUT-router-MAC>\""
     --disable-vxlan --disable-geneve --disable-erspan --disable-mpls --disable-nvgre)
+
+ For sonic-relay-agent, host_mac is required. Replace <DUT-router-MAC> with the
+ DUT's DEVICE_METADATA|localhost mac value, not its VLAN-interface or uplink MAC.
 
  The above command is configured to test with the following configuration:
   - VLAN IP of DuT is 192.168.0.1, MAC address is ec:f4:bb:fe:88:0a
@@ -139,6 +145,7 @@ class DHCPTest(DataplaneBaseTest):
 
         self.hostname = self.test_params['hostname']
         self.verified_option82 = False
+        self.sniffer_threads = []
 
         if 'other_client_port' in self.test_params:
             self.other_client_port = ast.literal_eval(
@@ -154,6 +161,7 @@ class DHCPTest(DataplaneBaseTest):
 
         # We will simulate a responding DHCP server on the first interface in the provided set
         self.server_ip = self.test_params['server_ip']
+        self.server_id = self.server_ip[0]  # DHCP Option 54 unless relay suboption 11 overrides it.
         self.server_iface_mac = self.dataplane.get_mac(
             0, self.server_port_indices[0])
 
@@ -165,9 +173,11 @@ class DHCPTest(DataplaneBaseTest):
         self.client_mac = self.dataplane.get_mac(0, self.client_port_index)
 
         self.switch_loopback_ip = self.test_params['switch_loopback_ip']
+        self.downstream_relay_giaddr = self.test_params.get('downstream_relay_giaddr', self.switch_loopback_ip)
         self.relay_agent = self.test_params['relay_agent']
         self.link_selection = self.test_params.get('link_selection', None)
         self.source_interface = self.test_params.get('source_interface', None)
+        self.source_interface_ip = self.test_params.get('source_interface_ip', None)
         self.server_id_override = self.test_params.get('server_id_override', None)
         self.server_vrf = self.test_params.get('server_vrf', None)
         self.vrf_selection = self.test_params.get('vrf_selection', None)
@@ -178,6 +188,9 @@ class DHCPTest(DataplaneBaseTest):
         self.dhcpv4_disable_flag = self.test_params.get('dhcpv4_disable_flag', None)
 
         self.uplink_mac = self.test_params['uplink_mac']
+        self.host_mac = self.test_params.get('host_mac')
+        if self.relay_agent == "sonic-relay-agent" and not self.host_mac:
+            raise ValueError("host_mac is required for sonic-relay-agent")
 
         # 'dual' for dual tor testing
         # 'single' for regular single tor testing
@@ -190,10 +203,16 @@ class DHCPTest(DataplaneBaseTest):
         #  Byte 0: Suboption number, always set to 1
         #  Byte 1: Length of suboption data in bytes
         #  Bytes 2+: Suboption data
-        # Our circuit_id string is of the form "hostname:portname"
-        circuit_id_string = self.hostname + ":" + self.client_iface_alias
-        if self.relay_agent == "sonic-relay-agent":
-            circuit_id_string = circuit_id_string + ":" + self.vlan_iface_name
+        if self.relay_agent == "isc-relay-agent":
+            # ISC identifies the client circuit by hostname and physical port alias.
+            circuit_id_string = self.hostname + ":" + self.client_iface_alias
+        elif self.relay_agent == "sonic-relay-agent":
+            # SONiC also encodes the VLAN used by its reply path to recover the client circuit.
+            circuit_id_string = (
+                self.hostname + ":" + self.client_iface_alias + ":" + self.vlan_iface_name
+            )
+        else:
+            raise ValueError("Unsupported DHCP relay agent: {}".format(self.relay_agent))
         self.option82 = struct.pack('BB', self.CIRCUIT_ID_SUBOPTION, len(circuit_id_string))
         self.option82 += circuit_id_string.encode('utf-8')
 
@@ -202,12 +221,11 @@ class DHCPTest(DataplaneBaseTest):
         #  Byte 0: Suboption number, always set to 2
         #  Byte 1: Length of suboption data in bytes
         #  Bytes 2+: Suboption data
-        # SONiC dual-ToR uses the switch base MAC; other paths use the receiving VLAN interface MAC.
-        remote_id_string = (
-            self.uplink_mac
-            if self.dual_tor and self.relay_agent == "sonic-relay-agent"
-            else self.relay_iface_mac
-        )
+        # ISC uses the receiving VLAN-interface MAC; SONiC uses the configured
+        # host/base MAC in both single- and dual-ToR modes.
+        remote_id_string = self.relay_iface_mac
+        if self.relay_agent == "sonic-relay-agent":
+            remote_id_string = self.host_mac
         self.option82 += struct.pack('BB', self.REMOTE_ID_SUBOPTION, len(remote_id_string))
         self.option82 += remote_id_string.encode('utf-8')
 
@@ -220,7 +238,7 @@ class DHCPTest(DataplaneBaseTest):
             #  Bytes 2–5: The link selection IP address (in byte format)
             # ISC encodes the receiving VLAN address in Link Selection. Keep SONiC aligned
             # and emit SubOption 5 before SubOption 11 (server-override).
-            if self.dual_tor or (self.link_selection and self.source_interface) or self.server_vrf:
+            if self.dual_tor or self.link_selection or self.source_interface:
                 link_selection_ip = bytes(list(map(int, self.relay_iface_ip.split('.'))))
                 self.option82 += struct.pack('BB', self.LINK_SELECTION_SUBOPTION, 4)
                 self.option82 += link_selection_ip
@@ -231,9 +249,9 @@ class DHCPTest(DataplaneBaseTest):
             #  Byte 1: Length of suboption data (4 bytes for an IPv4 address)
             #  Bytes 2–5: The IPv4 address of the relay interface (in byte format)
             if self.server_id_override or self.server_vrf:
-                server_id_override = bytes(list(map(int, self.relay_iface_ip.split('.'))))
+                self.server_id = self.relay_iface_ip
                 self.option82 += struct.pack('BB', self.SERVER_ID_OVERRIDE_SUBOPTION, 4)
-                self.option82 += server_id_override
+                self.option82 += ipaddress.IPv4Address(self.server_id).packed
 
             # Sub-option 151 (VRF Name) is included if any VRF type is specified.
             # It conveys the client VRF name to the DHCP server.
@@ -269,9 +287,40 @@ class DHCPTest(DataplaneBaseTest):
         self.dest_mac_address = self.test_params['dest_mac_address']
         self.client_udp_src_port = self.test_params['client_udp_src_port']
         self.enable_source_port_ip_in_relay = self.test_params.get('enable_source_port_ip_in_relay', False)
+        self.relay_giaddr = self.expected_relay_giaddr()
+
+    def expected_relay_giaddr(self):
+        """Return the giaddr in DUT-relayed requests; DHCP servers reply to and echo it."""
+        if self.agent_relay_mode:
+            # A relay must preserve a nonzero giaddr supplied by a downstream relay.
+            return self.downstream_relay_giaddr
+        if self.dual_tor:
+            return self.switch_loopback_ip
+        if self.source_interface:
+            self.assertTrue(self.source_interface_ip, "Missing configured source-interface IP")
+            return self.source_interface_ip
+        return self.relay_iface_ip
+
+    def add_option82_to_server_reply(self, packet):
+        """Model an Option 82-aware server echoing the relay option verbatim."""
+        options = packet[scapy.DHCP].options
+        options.insert(options.index("end"), (82, self.option82))
+        return packet
+
+    def pad_relayed_reply_after_option82_removal(self, packet):
+        """Model relay padding after it removes Option 82 before client delivery."""
+        bootp_len = len(packet[scapy.BOOTP])
+        pad_bytes = self.DHCP_PKT_BOOTP_MIN_LEN - bootp_len
+        if pad_bytes > 0:
+            packet /= scapy.PADDING(b"\x00" * pad_bytes)
+        return packet
 
     def tearDown(self):
-        DataplaneBaseTest.tearDown(self)
+        try:
+            for thread in self.sniffer_threads:
+                thread.join()
+        finally:
+            DataplaneBaseTest.tearDown(self)
 
     """
      Packet generation functions/wrappers
@@ -299,11 +348,14 @@ class DHCPTest(DataplaneBaseTest):
             # Combine the new sub-options for relay
             relay_option82 = circuit_id + remote_id
 
-            discover_packet[scapy.Ether].dst = self.uplink_mac
+            # The packet ingresses on a VLAN member port and is routed to Loopback0, so it must carry the
+            # router MAC of the receiving interface. On dual-ToR the VLAN MAC is shared by both ToRs and
+            # differs from the switch base MAC used on the uplinks.
+            discover_packet[scapy.Ether].dst = self.relay_iface_mac if self.dual_tor else self.uplink_mac
             discover_packet[scapy.IP].src = self.client_ip
             discover_packet[scapy.IP].dst = self.switch_loopback_ip
             discover_packet[scapy.BOOTP].hops = self.max_hop_count if self.max_hop_count == self.MAX_HOP_COUNT else 1
-            discover_packet[scapy.BOOTP].giaddr = self.switch_loopback_ip
+            discover_packet[scapy.BOOTP].giaddr = self.downstream_relay_giaddr
             discover_packet[scapy.DHCP].options.insert(
                 discover_packet[scapy.DHCP].options.index("end"),
                 (82, relay_option82)
@@ -339,12 +391,6 @@ class DHCPTest(DataplaneBaseTest):
                 source_ip = self.relay_iface_ip
         else:
             source_ip = self.portchannels_ip_list[0]
-
-        if ((self.link_selection and self.source_interface) or
-           self.server_vrf or self.dual_tor or self.agent_relay_mode):
-            giaddr = self.switch_loopback_ip
-        elif self.server_id_override or not self.dual_tor:
-            giaddr = self.relay_iface_ip
 
         ip = scapy.IP(src=source_ip,
                       dst=self.BROADCAST_IP, len=328, ttl=64)
@@ -400,7 +446,7 @@ class DHCPTest(DataplaneBaseTest):
                             ciaddr=self.DEFAULT_ROUTE_IP,
                             yiaddr=self.DEFAULT_ROUTE_IP,
                             siaddr=self.DEFAULT_ROUTE_IP,
-                            giaddr=giaddr,
+                            giaddr=self.relay_giaddr,
                             chaddr=my_chaddr)
 
         bootp /= scapy.DHCP(options=dhcp_options)
@@ -421,12 +467,6 @@ class DHCPTest(DataplaneBaseTest):
         else:
             source_ip = self.portchannels_ip_list[0]
 
-        if ((self.link_selection and self.source_interface) or
-           self.server_vrf or self.dual_tor or self.agent_relay_mode):
-            giaddr = self.switch_loopback_ip
-        elif self.server_id_override or not self.dual_tor:
-            giaddr = self.relay_iface_ip
-
         ip = scapy.IP(src=source_ip,
                       dst=self.BROADCAST_IP, len=328, ttl=64)
         udp = scapy.UDP(sport=self.DHCP_SERVER_PORT,
@@ -441,7 +481,7 @@ class DHCPTest(DataplaneBaseTest):
                             ciaddr=self.DEFAULT_ROUTE_IP,
                             yiaddr=self.DEFAULT_ROUTE_IP,
                             siaddr=self.DEFAULT_ROUTE_IP,
-                            giaddr=giaddr,
+                            giaddr=self.relay_giaddr,
                             chaddr=my_chaddr)
         bootp /= scapy.DHCP(options=[('message-type', 11),
                                      (82, self.option82),
@@ -463,12 +503,6 @@ class DHCPTest(DataplaneBaseTest):
         else:
             source_ip = self.portchannels_ip_list[0]
 
-        if ((self.link_selection and self.source_interface) or
-           self.server_vrf or self.dual_tor or self.agent_relay_mode):
-            giaddr = self.switch_loopback_ip
-        elif self.server_id_override or not self.dual_tor:
-            giaddr = self.relay_iface_ip
-
         ip = scapy.IP(src=source_ip,
                       dst=self.BROADCAST_IP, len=328, ttl=64)
         udp = scapy.UDP(sport=self.DHCP_SERVER_PORT,
@@ -483,7 +517,7 @@ class DHCPTest(DataplaneBaseTest):
                             ciaddr=self.DEFAULT_ROUTE_IP,
                             yiaddr=self.DEFAULT_ROUTE_IP,
                             siaddr=self.DEFAULT_ROUTE_IP,
-                            giaddr=giaddr,
+                            giaddr=self.relay_giaddr,
                             chaddr=my_chaddr)
         bootp /= scapy.DHCP(options=[('message-type', "decline"),
                                      (82, self.option82),
@@ -565,27 +599,19 @@ class DHCPTest(DataplaneBaseTest):
             pkt /= scapy.PADDING("\x00" * padding_bytes)
         return pkt
 
-    def create_dhcp_offer_packet(self):
-        if (self.link_selection and self.source_interface) or self.dual_tor:
-            ip_dst = self.switch_loopback_ip
-            ip_gateway = self.switch_loopback_ip
-        elif self.server_id_override or not self.dual_tor:
-            ip_dst = self.relay_iface_ip
-            ip_gateway = self.relay_iface_ip
+    def create_server_reply_packet(self, build_packet):
+        """Build a server reply to the relay giaddr that advertises self.server_id."""
+        packet = build_packet(
+            eth_server=self.server_iface_mac, eth_dst=self.uplink_mac, eth_client=self.client_mac,
+            ip_server=self.server_ip[0], ip_dst=self.relay_giaddr, ip_gateway=self.relay_giaddr,
+            ip_offered=self.client_ip, port_dst=self.DHCP_SERVER_PORT, netmask_client=self.client_subnet,
+            dhcp_lease=self.LEASE_TIME, padding_bytes=0, set_broadcast_bit=True)
+        options = packet[scapy.DHCP].options
+        options[options.index(('server_id', self.server_ip[0]))] = ('server_id', self.server_id)
+        return packet
 
-        return self.dhcp_offer_packet(
-            eth_server=self.server_iface_mac,
-            eth_dst=self.uplink_mac,
-            eth_client=self.client_mac,
-            ip_server=self.server_ip[0],
-            ip_dst=ip_dst,
-            ip_offered=self.client_ip,
-            port_dst=self.DHCP_SERVER_PORT,
-            ip_gateway=ip_gateway,
-            netmask_client=self.client_subnet,
-            dhcp_lease=self.LEASE_TIME,
-            padding_bytes=0,
-            set_broadcast_bit=True)
+    def create_dhcp_offer_packet(self):
+        return self.create_server_reply_packet(self.dhcp_offer_packet)
 
     def create_dhcp_offer_relayed_packet(self):
         my_chaddr = binascii.unhexlify(self.client_mac.replace(':', ''))
@@ -604,13 +630,7 @@ class DHCPTest(DataplaneBaseTest):
         udp = scapy.UDP(sport=self.DHCP_SERVER_PORT,
                         dport=self.DHCP_CLIENT_PORT)
 
-        giaddr = self.relay_iface_ip if not self.dual_tor else self.switch_loopback_ip
         siaddr = self.server_ip[0]
-        if self.relay_agent == "sonic-relay-agent":
-            if self.server_id_override:
-                giaddr = self.relay_iface_ip
-            elif (self.link_selection and self.source_interface):
-                giaddr = self.switch_loopback_ip
 
         bootp = scapy.BOOTP(op=2,
                             htype=1,
@@ -622,10 +642,10 @@ class DHCPTest(DataplaneBaseTest):
                             ciaddr=self.DEFAULT_ROUTE_IP,
                             yiaddr=self.client_ip,
                             siaddr=siaddr,
-                            giaddr=giaddr,
+                            giaddr=self.relay_giaddr,
                             chaddr=my_chaddr)
         bootp /= scapy.DHCP(options=[('message-type', 'offer'),
-                                     ('server_id', siaddr),
+                                     ('server_id', self.server_id),
                                      ('lease_time', self.LEASE_TIME),
                                      ('subnet_mask', self.client_subnet),
                                      ("vendor_class_id",
@@ -637,7 +657,7 @@ class DHCPTest(DataplaneBaseTest):
     def create_dhcp_request_packet(self, dst_mac=BROADCAST_MAC, src_port=DHCP_CLIENT_PORT):
         request_packet = testutils.dhcp_request_packet(
             eth_client=self.client_mac,
-            ip_server=self.server_ip[0],
+            ip_server=self.server_id,
             ip_requested=self.client_ip,
             set_broadcast_bit=True
         )
@@ -677,12 +697,6 @@ class DHCPTest(DataplaneBaseTest):
                       dst=self.BROADCAST_IP, len=336, ttl=64)
         udp = scapy.UDP(sport=self.DHCP_SERVER_PORT,
                         dport=self.DHCP_SERVER_PORT, len=316)
-        # Choose giaddr and siaddr based on test mode
-        if ((self.link_selection and self.source_interface) or self.server_vrf or self.dual_tor):
-            giaddr = self.switch_loopback_ip
-        elif self.server_id_override or not self.dual_tor:
-            giaddr = self.relay_iface_ip
-
         bootp = scapy.BOOTP(op=1,
                             htype=1,
                             hlen=6,
@@ -693,11 +707,11 @@ class DHCPTest(DataplaneBaseTest):
                             ciaddr=self.DEFAULT_ROUTE_IP,
                             yiaddr=self.DEFAULT_ROUTE_IP,
                             siaddr=self.DEFAULT_ROUTE_IP,
-                            giaddr=giaddr,
+                            giaddr=self.relay_giaddr,
                             chaddr=my_chaddr)
         bootp /= scapy.DHCP(options=[('message-type', 'request'),
                                      ('requested_addr', self.client_ip),
-                                     ('server_id', self.server_ip[0]),
+                                     ('server_id', self.server_id),
                                      (82, self.option82),
                                      ('end')])
 
@@ -725,12 +739,6 @@ class DHCPTest(DataplaneBaseTest):
         else:
             source_ip = self.portchannels_ip_list[0]
 
-        if ((self.link_selection and self.source_interface) or
-           self.server_vrf or self.dual_tor or self.agent_relay_mode):
-            giaddr = self.switch_loopback_ip
-        elif self.server_id_override or not self.dual_tor:
-            giaddr = self.relay_iface_ip
-
         ip = scapy.IP(src=source_ip,
                       dst=self.BROADCAST_IP, len=336, ttl=64)
         udp = scapy.UDP(sport=self.DHCP_SERVER_PORT,
@@ -745,7 +753,7 @@ class DHCPTest(DataplaneBaseTest):
                             ciaddr=self.DEFAULT_ROUTE_IP,
                             yiaddr=self.DEFAULT_ROUTE_IP,
                             siaddr=self.DEFAULT_ROUTE_IP,
-                            giaddr=giaddr,
+                            giaddr=self.relay_giaddr,
                             chaddr=my_chaddr)
         bootp /= scapy.DHCP(options=[('message-type', 'inform'),
                                      (82, self.option82),
@@ -767,12 +775,6 @@ class DHCPTest(DataplaneBaseTest):
         else:
             source_ip = self.portchannels_ip_list[0]
 
-        if ((self.link_selection and self.source_interface) or
-           self.server_vrf or self.dual_tor or self.agent_relay_mode):
-            giaddr = self.switch_loopback_ip
-        elif self.server_id_override or not self.dual_tor:
-            giaddr = self.relay_iface_ip
-
         ip = scapy.IP(src=source_ip,
                       dst=self.server_ip[0], len=328, ttl=64)
         udp = scapy.UDP(sport=self.DHCP_SERVER_PORT,
@@ -787,46 +789,17 @@ class DHCPTest(DataplaneBaseTest):
                             ciaddr=self.client_ip,
                             yiaddr=self.DEFAULT_ROUTE_IP,
                             siaddr=self.DEFAULT_ROUTE_IP,
-                            giaddr=giaddr,
+                            giaddr=self.relay_giaddr,
                             chaddr=my_chaddr)
         bootp /= scapy.DHCP(options=[('message-type', 'release'),
-                                     ('server_id', self.server_ip[0]),
+                                     ('server_id', self.server_id),
                                      (82, self.option82),
                                      ('end')])
 
         return self.merge_layers_to_packet(ether, ip, udp, bootp)
 
     def create_dhcp_ack_packet(self):
-        if self.server_id_override:
-            ip_dst = self.relay_iface_ip
-            ip_gateway = self.relay_iface_ip
-        elif (self.link_selection and self.source_interface):
-            ip_dst = self.switch_loopback_ip
-            ip_gateway = self.switch_loopback_ip
-        else:
-            ip_dst = self.relay_iface_ip if not self.dual_tor else self.switch_loopback_ip
-            ip_gateway = ip_dst
-
-        dhcp_ack_packet = testutils.dhcp_ack_packet(
-                          eth_server=self.server_iface_mac,
-                          eth_dst=self.uplink_mac,
-                          eth_client=self.client_mac,
-                          ip_server=self.server_ip[0],
-                          ip_dst=ip_dst,
-                          ip_offered=self.client_ip,
-                          port_dst=self.DHCP_SERVER_PORT,
-                          ip_gateway=ip_gateway,
-                          netmask_client=self.client_subnet,
-                          dhcp_lease=self.LEASE_TIME,
-                          padding_bytes=0,
-                          set_broadcast_bit=True)
-        if (self.link_selection and self.source_interface) or self.dual_tor:
-            dhcp_ack_packet[scapy.DHCP].options.insert(
-                dhcp_ack_packet[scapy.DHCP].options.index("end"),
-                (82, self.option82)
-            )
-
-        return dhcp_ack_packet
+        return self.add_option82_to_server_reply(self.create_server_reply_packet(testutils.dhcp_ack_packet))
 
     def create_dhcp_ack_relayed_packet(self):
         my_chaddr = binascii.unhexlify(self.client_mac.replace(':', ''))
@@ -845,11 +818,6 @@ class DHCPTest(DataplaneBaseTest):
                       dst=self.BROADCAST_IP, len=290, ttl=64)
         udp = scapy.UDP(sport=self.DHCP_SERVER_PORT,
                         dport=self.DHCP_CLIENT_PORT, len=262)
-        # Choose giaddr based on test mode
-        if (self.link_selection and self.source_interface) or self.dual_tor:
-            giaddr = self.switch_loopback_ip
-        elif self.server_id_override or not self.dual_tor:
-            giaddr = self.relay_iface_ip
 
         bootp = scapy.BOOTP(op=2,
                             htype=1,
@@ -861,10 +829,10 @@ class DHCPTest(DataplaneBaseTest):
                             ciaddr=self.DEFAULT_ROUTE_IP,
                             yiaddr=self.client_ip,
                             siaddr=self.server_ip[0],
-                            giaddr=giaddr,
+                            giaddr=self.relay_giaddr,
                             chaddr=my_chaddr)
         bootp /= scapy.DHCP(options=[('message-type', 'ack'),
-                                     ('server_id', self.server_ip[0]),
+                                     ('server_id', self.server_id),
                                      ('lease_time', self.LEASE_TIME),
                                      ('subnet_mask', self.client_subnet),
                                      ('end')])
@@ -874,11 +842,7 @@ class DHCPTest(DataplaneBaseTest):
         # if pad_bytes > 0:
         #    bootp /= scapy.PADDING('\x00' * pad_bytes)
 
-        if self.relay_agent == "sonic-relay-agent" and (self.link_selection and self.source_interface):
-            pad_bytes = self.DHCP_PKT_BOOTP_MIN_LEN - len(bootp)
-            if pad_bytes > 0:
-                bootp /= scapy.PADDING('\x00' * pad_bytes)
-
+        bootp = self.pad_relayed_reply_after_option82_removal(bootp)
         pkt = ether / ip / udp / bootp
         return pkt
 
@@ -891,6 +855,10 @@ class DHCPTest(DataplaneBaseTest):
     def client_send_discover(self, dst_mac=BROADCAST_MAC, src_port=DHCP_CLIENT_PORT):
         # Form and send DHCPDISCOVER packet
         dhcp_discover = self.create_dhcp_discover_packet(dst_mac, src_port)
+        if self.agent_relay_mode:
+            self.assertNotEqual(dhcp_discover[scapy.BOOTP].giaddr, self.DEFAULT_ROUTE_IP)
+        else:
+            self.assertEqual(dhcp_discover[scapy.BOOTP].giaddr, self.DEFAULT_ROUTE_IP)
         logger.info("Client send discover packet via interface: {}".format(self.client_port_index))
         log_dhcp_packet_info(dhcp_discover)
         sent = testutils.send_packet(self, self.client_port_index, dhcp_discover)
@@ -912,9 +880,38 @@ class DHCPTest(DataplaneBaseTest):
                 if self.option82 in pkt_options:
                     self.verified_option82 = True
 
-    def Sniffer(self, iface):
+    def Sniffer(self, iface, ready_event=None):
+        # Scapy calls this only after capture socket setup, not merely when this
+        # worker thread has started.
         scapy2.sniff(iface=iface, filter="udp and (port 67 or 68)",
-                     prn=self.pkt_callback, store=0, timeout=5)
+                     prn=self.pkt_callback, store=0, timeout=5,
+                     started_callback=ready_event.set if ready_event is not None else None)
+
+    def start_sniffers_and_wait(self):
+        """Start sniffer threads on all server ports and wait for them to be ready.
+
+        This avoids a race condition where packets could be sent before the
+        sniffer BPF socket is bound, causing missed packets and flaky failures.
+        """
+        events = []
+        threads = []
+        deadline = time.monotonic() + 2
+        for interface_index in self.server_port_indices:
+            ready = threading.Event()
+            events.append(ready)
+            t1 = Thread(target=self.Sniffer, args=(
+                "eth"+str(interface_index), ready))
+            t1.start()
+            threads.append(t1)
+            self.sniffer_threads.append(t1)
+        # Use one startup budget so earlier captures do not expire while waiting
+        # up to two seconds separately for each remaining interface.
+        for interface_index, ready in zip(self.server_port_indices, events):
+            self.assertTrue(ready.wait(timeout=max(0, deadline - time.monotonic())),
+                            "DHCP capture did not become ready on eth{}".format(interface_index))
+        self.assertTrue(time.monotonic() <= deadline and all(thread.is_alive() for thread in threads),
+                        "DHCP capture stopped or startup deadline expired before sending packets")
+        return threads
 
     # Verify that the DHCP relay actually received and relayed the DHCPDISCOVER message to all of
     # its known DHCP servers. We also verify that the relay inserted Option 82 information in the
@@ -954,6 +951,7 @@ class DHCPTest(DataplaneBaseTest):
     # Simulate our client sending a DHCPREQUEST message
     def client_send_request(self, dst_mac=BROADCAST_MAC, src_port=DHCP_CLIENT_PORT):
         dhcp_request = self.create_dhcp_request_packet(dst_mac, src_port)
+        self.assertEqual(dhcp_request[scapy.BOOTP].giaddr, self.DEFAULT_ROUTE_IP)
         logger.info("Client send request packet")
         log_dhcp_packet_info(dhcp_request)
         testutils.send_packet(self, self.client_port_index, dhcp_request)
@@ -1062,7 +1060,7 @@ class DHCPTest(DataplaneBaseTest):
 
         # BOOTP has no Option 82 Link Selection, so giaddr must identify the receiving
         # client VLAN in every topology.
-        # ISC already does this; sonic-relay-agent requires the corresponding product fix.
+        # Both ISC and sonic-relay-agent use the client VLAN address for BOOTP.
         giaddr = self.relay_iface_ip
 
         bootp_packet = self.create_bootp_packet(src_mac=self.uplink_mac, src_ip=source_ip, giaddr=giaddr,
@@ -1099,22 +1097,14 @@ class DHCPTest(DataplaneBaseTest):
         dhcp_unknown = self.create_dhcp_offer_packet()
         logger.info("Server send unknown packet")
         dhcp_unknown[scapy.DHCP] = scapy.DHCP(options=[('message-type', 11), ('end')])
-        if self.relay_agent == "sonic-relay-agent" and (self.link_selection and self.source_interface):
-            dhcp_unknown[scapy.DHCP].options.insert(
-                    dhcp_unknown[scapy.DHCP].options.index("end"),
-                    (82, self.option82)
-            )
+        dhcp_unknown = self.add_option82_to_server_reply(dhcp_unknown)
         log_dhcp_packet_info(dhcp_unknown)
         testutils.send_packet(self, self.server_port_indices[0], dhcp_unknown)
 
     def verify_relayed_unknown_on_client_side(self):
         dhcp_offer = self.create_dhcp_offer_relayed_packet()
         dhcp_offer[scapy.DHCP] = scapy.DHCP(options=[('message-type', 11), ('end')])
-        if self.relay_agent == "sonic-relay-agent" and (self.link_selection and self.source_interface):
-            bootp_len = len(dhcp_offer[scapy.BOOTP])
-            pad_bytes = self.DHCP_PKT_BOOTP_MIN_LEN - bootp_len
-            if pad_bytes > 0:
-                dhcp_offer = dhcp_offer / scapy.PADDING(b"\x00" * pad_bytes)
+        dhcp_offer = self.pad_relayed_reply_after_option82_removal(dhcp_offer)
         masked_offer = Mask(dhcp_offer)
         self.set_common_ignored_mask_fields(masked_offer)
 
@@ -1142,29 +1132,21 @@ class DHCPTest(DataplaneBaseTest):
     def server_send_nak(self):
         # Build the DHCP NAK packet
         packet = self.create_dhcp_ack_packet()
-        packet[scapy.DHCP] = scapy.DHCP(options=[('message-type', 'nak'), ('server_id', self.server_ip[0]), ('end')])
-        if self.relay_agent == "sonic-relay-agent" and (self.link_selection and self.source_interface):
-            packet[scapy.DHCP].options.insert(
-                    packet[scapy.DHCP].options.index("end"),
-                    (82, self.option82)
-            )
+        packet[scapy.DHCP] = scapy.DHCP(options=[('message-type', 'nak'), ('server_id', self.server_id), ('end')])
+        packet = self.add_option82_to_server_reply(packet)
         log_dhcp_packet_info(packet)
         testutils.send_packet(self, self.server_port_indices[0], packet)
 
     def verify_relayed_nak(self):
         dhcp_nak = self.create_dhcp_ack_relayed_packet()
-        dhcp_nak[scapy.DHCP] = scapy.DHCP(options=[('message-type', 'nak'), ('server_id', self.server_ip[0]), ('end')])
-        if self.relay_agent == "sonic-relay-agent" and (self.link_selection and self.source_interface):
-            bootp_len = len(dhcp_nak[scapy.BOOTP])
-            pad_bytes = self.DHCP_PKT_BOOTP_MIN_LEN - bootp_len
-            if pad_bytes > 0:
-                dhcp_nak = dhcp_nak / scapy.PADDING(b"\x00" * pad_bytes)
+        dhcp_nak[scapy.DHCP] = scapy.DHCP(options=[('message-type', 'nak'), ('server_id', self.server_id), ('end')])
+        dhcp_nak = self.pad_relayed_reply_after_option82_removal(dhcp_nak)
         masked_ack = Mask(dhcp_nak)
         self.set_common_ignored_mask_fields(masked_ack)
         self.check_pkt_on_client_side(masked_ack, dhcp_nak, "Nak")
 
     def client_send_release(self, dst_mac=BROADCAST_MAC, src_port=DHCP_CLIENT_PORT):
-        dhcp_release = testutils.dhcp_release_packet(self.client_mac, self.client_ip, self.server_ip[0])
+        dhcp_release = testutils.dhcp_release_packet(self.client_mac, self.client_ip, self.server_id)
         dhcp_release[scapy.Ether].dst = dst_mac
         dhcp_release[scapy.IP].sport = src_port
 
@@ -1257,10 +1239,7 @@ class DHCPTest(DataplaneBaseTest):
         else:
             # Start sniffer process for each server port to capture DHCP packet
             # and then verify option 82
-            for interface_index in self.server_port_indices:
-                t1 = Thread(target=self.Sniffer, args=(
-                    "eth"+str(interface_index),))
-                t1.start()
+            self.start_sniffers_and_wait()
 
             self.client_send_discover(
                 self.dest_mac_address, self.client_udp_src_port)
@@ -1331,10 +1310,7 @@ class DHCPInvalidChecksumTest(DHCPTest):
     def runTest(self):
         # Start sniffer process for each server port to capture DHCP packet
         # and then verify option 82
-        for interface_index in self.server_port_indices:
-            t1 = Thread(target=self.Sniffer, args=(
-                "eth"+str(interface_index),))
-            t1.start()
+        self.start_sniffers_and_wait()
 
         self.client_send_discover(
             self.dest_mac_address, self.client_udp_src_port)

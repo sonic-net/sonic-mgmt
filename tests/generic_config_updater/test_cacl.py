@@ -8,8 +8,12 @@ from tests.common.gu_utils import apply_patch, expect_op_success, expect_res_suc
 from tests.common.gu_utils import generate_tmpfile, delete_tmpfile
 from tests.common.gu_utils import format_json_patch_for_multiasic
 from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
-from tests.common.utilities import wait_until
-from tests.common.config_reload import config_reload_minigraph_with_rendered_golden_config_override
+from tests.common.utilities import file_exists_on_dut, wait_until
+from tests.common.config_reload import (
+    DEFAULT_GOLDEN_CONFIG_PATH,
+    config_reload,
+    config_reload_minigraph_with_rendered_golden_config_override,
+)
 
 # Test on t0 topo to verify functionality and to choose predefined variable
 # admin@vlab-01:~$ show acl table
@@ -21,7 +25,9 @@ from tests.common.config_reload import config_reload_minigraph_with_rendered_gol
 # SSH_ONLY    CTRLPLANE  SSH              SSH_ONLY       ingress
 
 pytestmark = [
-    pytest.mark.topology('t0', 'm0', 'mx', 'm1', 't1', 't2', 'lrh', 'urh', 'lt2', 'ft2', 'bmc'),
+    pytest.mark.topology('t0', 'm0', 'mx', 'm1', 'uma', 'lma', 't1', 't2', 'lrh', 'urh', 'lt2', 'ft2', 'bmc'),
+    # disable_port_toggle sets mux mode to manual at module scope, so skip per-test mux setup toggles.
+    pytest.mark.dualtor_skip_setup_mux_ports,
 ]
 
 logger = logging.getLogger(__name__)
@@ -49,9 +55,30 @@ def get_iptable_rules(duthost, ip_netns_namespace_prefix):
 @pytest.fixture(scope="module", autouse=True)
 def restore_test_env(duthosts, rand_one_dut_front_end_hostname):
     duthost = duthosts[rand_one_dut_front_end_hostname]
-    config_reload_minigraph_with_rendered_golden_config_override(
-        duthost, safe_reload=True, check_intf_up_ports=True, wait_for_bgp=True)
-    yield
+    golden_config_exists = file_exists_on_dut(duthost, DEFAULT_GOLDEN_CONFIG_PATH)
+    try:
+        if golden_config_exists:
+            config_reload(
+                duthost,
+                config_source="minigraph",
+                safe_reload=True,
+                check_intf_up_ports=True,
+                wait_for_bgp=True,
+                override_config=True,
+            )
+        else:
+            config_reload_minigraph_with_rendered_golden_config_override(
+                duthost,
+                safe_reload=True,
+                check_intf_up_ports=True,
+                wait_for_bgp=True,
+            )
+        yield
+    finally:
+        if not golden_config_exists and file_exists_on_dut(duthost, DEFAULT_GOLDEN_CONFIG_PATH):
+            duthost.command(
+                "mv {} {}_backup".format(DEFAULT_GOLDEN_CONFIG_PATH, DEFAULT_GOLDEN_CONFIG_PATH)
+            )
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -67,7 +94,8 @@ def disable_port_toggle(duthosts, tbinfo, restore_test_env):
 
 
 @pytest.fixture(autouse=True)
-def setup_env(duthosts, rand_one_dut_front_end_hostname, enum_rand_one_frontend_asic_index, ip_netns_namespace_prefix):
+def setup_env(request, duthosts, rand_one_dut_front_end_hostname,
+              enum_rand_one_frontend_asic_index, ip_netns_namespace_prefix):
     """
     Setup/teardown fixture for acl config
     Args:
@@ -76,6 +104,11 @@ def setup_env(duthosts, rand_one_dut_front_end_hostname, enum_rand_one_frontend_
         enum_rand_one_frontend_asic_index: The fixture returns a randomly selected asic index.
     """
     duthost = duthosts[rand_one_dut_front_end_hostname]
+
+    # Skip before checkpoint setup. Otherwise this fixture runs before the
+    # BMC-only test body can skip non-BMC DUTs.
+    if request.node.originalname == "test_cacl_redfish_feature_gating" and not duthost.is_bmc():
+        pytest.skip("REDFISH CACL gating test requires a BMC DUT")
 
     original_iptable_rules = get_iptable_rules(duthost, ip_netns_namespace_prefix)
     original_cacl_tables = get_cacl_tables(duthost, ip_netns_namespace_prefix)
@@ -908,6 +941,12 @@ def test_cacl_tc1_acl_table_suite(cacl_protocol, rand_selected_front_end_dut, en
 # ACL_RULE tests are related. So group them into one test.
 def test_cacl_tc2_acl_rule_test(cacl_protocol, rand_selected_front_end_dut, enum_rand_one_frontend_asic_index,
                                 ip_netns_namespace_prefix):
+    if rand_selected_front_end_dut.is_multi_asic:
+        pytest.skip(
+            "On multi-ASIC, caclmgrd applies SSH/SNMP rules to the FORWARD chain instead of INPUT. "
+            "Test expectations need updating once sonic-host-services PR #398 "
+            "(https://github.com/sonic-net/sonic-host-services/pull/398) is merged."
+        )
     namespace = rand_selected_front_end_dut.get_namespace_from_asic_id(enum_rand_one_frontend_asic_index)
 
     logger.info("Test acl table for protocol {}".format(cacl_protocol))

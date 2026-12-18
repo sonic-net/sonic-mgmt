@@ -6,6 +6,8 @@ declare -r SCRIPT_DIR="$(dirname "${SCRIPT_PATH}")"
 
 declare -r DOCKER_REGISTRY="sonicdev-microsoft.azurecr.io:443"
 declare -r DOCKER_SONIC_MGMT="docker-sonic-mgmt:latest"
+declare -r DOCKER_PULL_MAX_ATTEMPTS="3"
+declare -r DOCKER_PULL_RETRY_DELAY_SECONDS="10"
 
 declare -r ROOT_PASS="root"
 declare -r USER_PASS="12345"
@@ -47,6 +49,7 @@ FORCE_REMOVAL="${NO_PARAM}"
 VERBOSE_LEVEL="${VERBOSE_MIN}"
 SILENT_HOOK="&> /dev/null"
 ENABLE_DEBUG=0
+CHECK_KVM_HOST=0
 
 # Sonic-mgmt remote debug feature
 DEBUG_PORT_START_RANGE=50000
@@ -115,6 +118,7 @@ function show_help_and_exit() {
     echo "  -x                   show execution details"
     echo "  -h                   display this help and exit"
     echo "  --enable-debug       enable debug mode"
+    echo "  --check-kvm-host     check local KVM host services before container creation or reuse"
     echo
     echo "Examples:"
     echo "  ./${SCRIPT_NAME} -n sonic-mgmt-${USER}_master"
@@ -149,11 +153,31 @@ function show_local_container_login() {
     fi
 }
 
+function pull_docker_image_with_retry() {
+    local image="$1"
+    local attempt
+
+    for ((attempt = 1; attempt <= DOCKER_PULL_MAX_ATTEMPTS; attempt++)); do
+        log_info "pulling docker image ${image} (attempt ${attempt}/${DOCKER_PULL_MAX_ATTEMPTS}) ..."
+        if docker pull "${image}"; then
+            return "${EXIT_SUCCESS}"
+        fi
+
+        if [[ "${attempt}" -lt "${DOCKER_PULL_MAX_ATTEMPTS}" ]]; then
+            log_notice "docker pull attempt ${attempt}/${DOCKER_PULL_MAX_ATTEMPTS} failed;" \
+                "retrying in ${DOCKER_PULL_RETRY_DELAY_SECONDS} seconds ..."
+            sleep "${DOCKER_PULL_RETRY_DELAY_SECONDS}"
+        fi
+    done
+
+    return "${EXIT_FAILURE}"
+}
+
 function pull_sonic_mgmt_docker_image() {
     if [[ -z "${IMAGE_ID}" ]]; then
         if docker image inspect "${DOCKER_SONIC_MGMT}" &> /dev/null; then
             IMAGE_ID="${DOCKER_SONIC_MGMT}"
-        elif log_info "pulling docker image from a registry ..." && docker pull "${DOCKER_REGISTRY}/${DOCKER_SONIC_MGMT}"; then
+        elif pull_docker_image_with_retry "${DOCKER_REGISTRY}/${DOCKER_SONIC_MGMT}"; then
             IMAGE_ID="${DOCKER_REGISTRY}/${DOCKER_SONIC_MGMT}"
         else
             exit_failure "unable to find a usable default docker image, please specify one manually"
@@ -392,6 +416,8 @@ ARGS=()
 for arg in "$@"; do
     if [[ "$arg" == "--enable-debug" ]]; then
         ENABLE_DEBUG=1
+    elif [[ "$arg" == "--check-kvm-host" ]]; then
+        CHECK_KVM_HOST=1
     else
         ARGS+=("$arg")
     fi
@@ -464,6 +490,14 @@ fi
 
 if ! docker info &> /dev/null; then
     exit_failure "unable to access Docker daemon: make sure ${USER} is a member of the docker group"
+fi
+
+if [[ "${CHECK_KVM_HOST}" -eq 1 ]]; then
+    sudo bash "${SCRIPT_DIR}/ansible/roles/vm_set/files/check_kvm_host.sh" || {
+        kvm_host_check_status=$?
+        log_error "KVM host service health check failed"
+        exit "${kvm_host_check_status}"
+    }
 fi
 
 if docker ps -a --format "{{.Names}}" | grep -q "^${CONTAINER_NAME}$"; then

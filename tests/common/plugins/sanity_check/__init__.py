@@ -123,6 +123,12 @@ def print_logs(duthosts, ptfhost, print_dual_tor_logs=False, check_ptf_mgmt=True
 def filter_check_items(tbinfo, duthosts, check_items):
     filtered_check_items = copy.deepcopy(check_items)
 
+    # ignore interface, BGP, and orchagent checks for BMC topology
+    if tbinfo["topo"]["type"] == "bmc":
+        for item in ["check_interfaces", "check_bgp", "check_orchagent_usage"]:
+            if item in filtered_check_items:
+                filtered_check_items.remove(item)
+
     # ignore BGP check for particular topology type
     if tbinfo['topo']['type'] == 'ptf' and 'check_bgp' in filtered_check_items:
         filtered_check_items.remove('check_bgp')
@@ -139,6 +145,7 @@ def filter_check_items(tbinfo, duthosts, check_items):
     if 'ft2' in tbinfo['topo']['name'] or \
         'lt2' in tbinfo['topo']['name'] or \
             't2' not in tbinfo['topo']['name'] or \
+            not duthosts.supervisor_nodes or \
             _is_voq_chassis(duthosts):
         if 'check_bfd_up_count' in filtered_check_items:
             filtered_check_items.remove('check_bfd_up_count')
