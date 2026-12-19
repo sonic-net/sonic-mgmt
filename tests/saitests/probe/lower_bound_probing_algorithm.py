@@ -33,6 +33,13 @@ from probing_executor_protocol import ProbingExecutorProtocol
 from probing_observer import ProbingObserver
 from iteration_outcome import IterationOutcome
 
+try:
+    from ptf.ptfutils import Timeout
+except ImportError:
+    # Mock for testing environments
+    class Timeout:
+        TimeoutError = TimeoutError
+
 
 class LowerBoundProbingAlgorithm:
     """
@@ -138,6 +145,8 @@ class LowerBoundProbingAlgorithm:
                 "Lower bound detection exceeded maximum iterations")
             return (None, phase_time)
 
+        except Timeout.TimeoutError:
+            raise
         except Exception as e:
             self.observer.on_error(f"Lower bound detection algorithm execution failed: {e}")
             return (None, 0.0)

@@ -20,6 +20,7 @@ sys.path.insert(0, r'c:\ws\repo\sonic-mgmt-int\sonic-mgmt-int\tests\saitests\pro
 
 from observer_config import ObserverConfig  # noqa: E402
 from probing_observer import ProbingObserver  # noqa: E402
+from ptf_timeout_assertions import assert_executor_propagates_ptf_timeout  # noqa: E402
 
 
 class TestIngressDropProbingExecutor:
@@ -437,6 +438,20 @@ class TestIngressDropProbingExecutor:
 
         assert success is False
         assert detected is False
+
+    @pytest.mark.order(8834)
+    def test_check_propagates_ptf_timeout(self):
+        """Test the PTF test-case timeout ends the run instead of being reported as a failure"""
+        import ingress_drop_probing_executor
+
+        executor = ingress_drop_probing_executor.IngressDropProbingExecutor(
+            ptftest=self.mock_ptftest,
+            observer=self.observer,
+            verbose=True
+        )
+
+        assert_executor_propagates_ptf_timeout(
+            ingress_drop_probing_executor, executor, 24, 28, 1000)
 
     @pytest.mark.order(8817)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
