@@ -5,6 +5,7 @@
 | Rev | Date       | Author         | Change Description           |
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/18/2026 | Khozema Miyaji | Initial version of test plan |
+| 0.2 | 12/19/2026 | Khozema Miyaji | Address review comments: P2P/P2MP mode read before the remote push and a missing row or tunnel fails on `vs`; TC-8.2 step 1 and the last row of TC-8.7 only recorded; TC-2.3 step 4 without an NVO; N13 `xfail` only on images with the CONFIG_DB check; relation to [sonic-mgmt #28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) corrected; Q5 and Q9 answered; multi-ASIC cases added (section 10) |
 
 ## Table of Contents
 
@@ -58,7 +59,7 @@ This test plan validates that:
 5. the tunnel counter path works end to end: `counterpoll tunnel` writes `FLEX_COUNTER_TABLE|TUNNEL`, vxlanorch fills the name and type maps for every tunnel created in the ASIC (static and EVPN), `tunnelstat -T vxlan`, `show vxlan counters`, and `sonic-clear tunnelcounters` print and snapshot the COUNTERS_DB values, and the counters count VXLAN traffic **[HW]**;
 6. the CLI output stays consistent with the databases across `config save` and `config reload`, and the DUT goes back to the baseline after cleanup.
 
-The plan is written for a single DUT on the `t0` topology and for the KVM `vs` testbed. It does not need an EVPN peer. Remote VNIs and remote MACs are pushed into APPL_DB through `ProducerStateTable` (`swssconfig`), so vxlanorch and FdbOrch program them and vxlanorch writes the remote VTEP rows itself. Two row shapes that one DUT cannot create (an IPv6 remote VTEP and an EVPN multihoming MAC) use display-only rows. Only the counter traffic cases need VXLAN hardware.
+The plan is written for a single DUT on the `t0` topology and for the KVM `vs` testbed. It does not need an EVPN peer. Remote VNIs and remote MACs are pushed into APPL_DB through `ProducerStateTable` (`swssconfig`), so vxlanorch and FdbOrch program them and vxlanorch writes the remote VTEP rows itself. Two row shapes that one DUT cannot create (an IPv6 remote VTEP and an EVPN multihoming MAC) use display-only rows. Only the counter traffic cases need VXLAN hardware. Only section 10 needs a multi-ASIC DUT.
 
 ### Relation to other VXLAN plans and tests
 
@@ -67,7 +68,7 @@ This plan is about the CLI and the counter path. It complements the following wo
 | Work | Scope | Overlap with this plan |
 | ---- | ----- | ---------------------- |
 | sonic-mgmt [#27214](https://github.com/sonic-net/sonic-mgmt/pull/27214) (open, test plan) and [#29645](https://github.com/sonic-net/sonic-mgmt/pull/29645) (its SpyTest suite) | EVPN VXLAN single-homing, multi-DUT with BGP EVPN peers and traffic generator | It uses some `show vxlan` commands as checks of EVPN state. It does not test the CLI itself (arguments, filters, counts, IPv6 keys, DB consistency) or the counter path |
-| sonic-mgmt [#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) (open, tests) | L2 VXLAN, L2 EVPN with an FRR leaf, warm reboot, churn, IRB | It checks DB and kernel state directly and does not run `show vxlan` or `tunnelstat`. A run of [#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) can reuse the checks of this plan as CLI assertions |
+| sonic-mgmt [#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) (open, tests) | L2 VXLAN, L2 EVPN with an FRR leaf, warm reboot, churn, IRB | It checks most state in the DBs and the kernel directly. Its helper `oper_up_vteps()` (`tests/vxlan/vxlan_l2_helpers.py`) runs `show vxlan remotevtep` to wait for `oper_up`, and it writes remote VNIs and remote MACs with `swssconfig`, as this plan does. It does not test the CLI itself (arguments, filters, counts, IPv6 keys, DB consistency), and it does not run `tunnelstat` or the counter path. A run of [#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) can reuse the checks of this plan as CLI assertions |
 | sonic-mgmt [#19020](https://github.com/sonic-net/sonic-mgmt/pull/19020) (open, test plan) | VXLAN tunnel names longer than 15 characters | None. Name length is out of scope here |
 | `tests/vxlan/*` on master | VNET and static VXLAN data path on `t1` | See [Existing Coverage and Gap Analysis](#existing-coverage-and-gap-analysis) |
 
@@ -134,7 +135,7 @@ Behaviors from the source that the test cases depend on (sonic-swss master `1b47
 | `map_range add` maps `vlan_start..vlan_end` inclusive. A missing VLAN prints `VlanX not configured` and is skipped. An already mapped VLAN or VNI prints a message and is skipped. | [config/vxlan.py L274-315](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/vxlan.py#L274-L315) |
 | The tunnel is created in the ASIC only when a VLAN-VNI map, a VRF-VNI map, a VNET, or an EVPN remote VNI uses it. A `VXLAN_TUNNEL` row alone creates no SAI object. | [vxlanorch.cpp L1797-1850, L2235-2300, L2431-2530](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.cpp#L1797-L1850) |
 | A tunnel is added to the flex counter after `create_tunnel` succeeds and removed before `remove_tunnel`. | [vxlanorch.cpp L926-933, L985-1010](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.cpp#L985-L1010) |
-| The name and type maps are written by a 1 s timer, which starts at the first `enable` of `FLEX_COUNTER_TABLE\|TUNNEL` and is not stopped by `disable`. `disable` does not clear the maps. A tunnel removed before the timer ran is only dropped from the pending list. | [vxlanorch.cpp L1393-1461, L1463-1512](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.cpp#L1430-L1512); [flexcounterorch.cpp L59, L90, L301-303](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/flexcounterorch.cpp#L301-L303) |
+| The name and type maps are written by a 1 s timer, which starts at the first `enable` of `FLEX_COUNTER_TABLE\|TUNNEL` and runs until orchagent stops (`disable` does not stop it). While it runs, it writes each new tunnel to the maps within 1 s, also while counters are disabled. `disable` does not clear the maps. A tunnel removed before the timer ran is only dropped from the pending list. | [vxlanorch.cpp L1393-1461, L1463-1512](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.cpp#L1430-L1512); [flexcounterorch.cpp L59, L90, L301-303](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/flexcounterorch.cpp#L301-L303) |
 | The counter ids are `SAI_TUNNEL_STAT_IN_OCTETS`, `IN_PACKETS`, `OUT_OCTETS`, `OUT_PACKETS`. | [vxlanorch.cpp L70-76](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.cpp#L70-L76) |
 | The default `init_cfg.json` has no `FLEX_COUNTER_TABLE\|TUNNEL` row, so tunnel counters are off until `counterpoll tunnel enable`, and `counterpoll show` has no `TUNNEL_STAT` row. | [init_cfg.json.j2 L24-72](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/files/build_templates/init_cfg.json.j2#L24-L72); counterpoll/main.py L911 |
 | STATE_DB `VXLAN_TUNNEL_TABLE` (the source of `remotevtep`) is written only for tunnels created by EVPN (`tnl_src` `EVPN`), with `operstatus` `down` first. A static tunnel with `dst_ip` is not written. | [vxlanorch.cpp L564-580, L2136-2170](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.cpp#L564-L580) |
@@ -187,7 +188,7 @@ Gaps that this plan fills:
 - EVPN control plane (BGP EVPN routes, fdbsyncd, FRR). Remote VNIs and remote MACs are pushed into APPL_DB in the format that fdbsyncd writes, so orchagent is exercised, but fdbsyncd and FRR are not. [#27214](https://github.com/sonic-net/sonic-mgmt/pull/27214) and [#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) cover EVPN.
 - VXLAN data path correctness (encapsulation, decapsulation, ECMP, BFD). `tests/vxlan/*` covers it. Traffic is used here only to move the counters.
 - VNET CLI (`show vnet ...`) and VXLAN tunnel name length ([#19020](https://github.com/sonic-net/sonic-mgmt/pull/19020)).
-- Multi-ASIC `-n <namespace>` behavior. The commands support it since [sonic-utilities #4299](https://github.com/sonic-net/sonic-utilities/pull/4299), but this plan has no multi-ASIC case in the first version (see [Open Questions](#open-questions-for-reviewers)).
+- Multi-ASIC behavior other than the `-n` cases of [section 10](#10-multi-asic). Sections 1 to 9 run on single-ASIC DUTs.
 - Scale. The plan uses at most a few rows per table.
 
 ## Current Implementation Notes
@@ -206,11 +207,11 @@ These notes come from reading the source at the pinned commits and from read-onl
 | N6 | Tunnel counters are off by default. `FLEX_COUNTER_TABLE\|TUNNEL` does not exist, and `counterpoll show` has no `TUNNEL_STAT` row. | **[PV]** (`counterpoll show` lists 10 groups, no `TUNNEL_STAT`; `HGETALL FLEX_COUNTER_TABLE\|TUNNEL` is empty) | TC-1.2, TC-8.1 |
 | N7 | The remote VTEP IP argument is checked with `netaddr.IPAddress`, which accepts legacy IPv4 forms (`netaddr.IPAddress('1.2.3')` is `1.2.0.3` **[PV]**), but the command then uses the raw string. `show vxlan remotevni 1.2.3` and `show vxlan remotemac 1.2.3` are accepted (empty table, exit 0). With N1, `remotevni 1.2.3` matches every key that contains `1.2.3`, for example `11.2.3.4`. `remotemac` compares strings, so `2001:DB8::2` does not match a row with `2001:db8::2`. | **[PV]** on 202511 for `1.2.3`; [utilities_common/cli.py L215-224](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/utilities_common/cli.py#L215-L224) | TC-6.5, TC-7.3 |
 | N8 | Argument handling is not the same in all subcommands. `remotevtep` accepts only the word `count` and prints `Unacceptable argument <arg>` for others, with exit code 0 **[PV]**. `vlanvnimap`, `remotevni`, and `remotemac` treat any second argument as `count`. The `invalid format` messages of `remotevni` and `remotemac` also exit with 0. | **[PV]** for `remotevtep foo`; [show/vxlan.py L160-201, L241-243, L291-293](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/show/vxlan.py#L241-L243) | TC-3.1, TC-5.2, TC-6.5 |
-| N9 | `show vxlan counters <unknown>` depends on the image. On 202511 it prints `Interface nosuch missing from COUNTERS_TUNNEL_NAME_MAP! Make sure it exists` and exits with 2 **[PV]**. On master it prints `VXLAN tunnel nosuch not configured` and exits with 0, because [sonic-utilities #4299](https://github.com/sonic-net/sonic-utilities/pull/4299) added a CONFIG_DB check. The installed 202511 `show/vxlan.py` has no such check **[PV]**. | **[PV]**; [show/vxlan.py L397-412](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/show/vxlan.py#L397-L412) | TC-8.7 |
+| N9 | `show vxlan counters <unknown>` depends on the image. On 202511 it prints `Interface nosuch missing from COUNTERS_TUNNEL_NAME_MAP! Make sure it exists` and exits with 2 **[PV]**. On master it prints `VXLAN tunnel nosuch not configured` and exits with 0, because [sonic-utilities #4299](https://github.com/sonic-net/sonic-utilities/pull/4299) added a CONFIG_DB check. The `202605` and `202611` branches have the same check. The installed 202511 `show/vxlan.py` has no such check **[PV]**. | **[PV]**; [show/vxlan.py L397-412](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/show/vxlan.py#L397-L412) | TC-8.7 |
 | N10 | `show vxlan remotemac` skips `VXLAN_FDB_TABLE` rows without `remote_vtep` (EVPN multihoming rows with `nexthop_group`), also for `all` and `count`. This is a design question, not a defect claim. | Code reading: [show/vxlan.py L370-374](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/show/vxlan.py#L370-L374) | TC-7.2 |
 | N11 | The HLD and the code differ in details: the HLD poll interval is 1 s, the code uses 10 s ([vxlanorch.h L40](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.h#L40)); the HLD names are `remote_mac` and `remote_vni`, the CLI names are `remotemac` and `remotevni`; the HLD counter header starts with `Tunnel`, `tunnelstat` prints `IFACE` **[PV]**; the HLD shows `50 -> 5` in `show vxlan tunnel`, the code prints the `vlan` field, for example `50 -> Vlan5`; the HLD says the VTEP source IP is IPv4, the CLI accepts IPv6. The test cases follow the code. | HLD [L1045-1218](https://github.com/sonic-net/SONiC/blob/e7a41e216d32faf2cfaf437af3795c39e0a8b826/doc/vxlan/EVPN/EVPN_VXLAN_HLD.md#L1045-L1218), [L987](https://github.com/sonic-net/SONiC/blob/e7a41e216d32faf2cfaf437af3795c39e0a8b826/doc/vxlan/EVPN/EVPN_VXLAN_HLD.md#L987) | All |
 | N12 | Some ASICs do not support L2 VXLAN (VLAN-VNI maps). sonic-mgmt skips `vxlan/test_vxlan_decap.py` with the reason "L2 VxLAN is not supported on Broadcom TH4/TH5". On such a DUT, a VLAN-VNI map makes the SAI tunnel creation fail. The DUT used for the read-only runs is a TH5. | `tests/common/plugins/conditional_mark/tests_mark_conditions.yaml` L6351-6356 | TC-3.x, TC-8.x |
-| N13 | **`show vxlan counters <EVPN tunnel>` is refused on master.** The CONFIG_DB check of N9 looks only in `VXLAN_TUNNEL`. The per-remote-VTEP tunnels `EVPN_<ip>` are created by vxlanorch, are in `COUNTERS_TUNNEL_NAME_MAP`, and are not in CONFIG_DB. So `show vxlan counters EVPN_10.0.0.1` prints `VXLAN tunnel EVPN_10.0.0.1 not configured`, although `tunnelstat -T vxlan -i EVPN_10.0.0.1` works. The EVPN HLD shows this command for an EVPN tunnel (section 5.1.2 item 10). The 202511 image passes the name to `tunnelstat` and is not affected. | Code reading: [show/vxlan.py L399-412](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/show/vxlan.py#L399-L412); [HLD L1208-1217](https://github.com/sonic-net/SONiC/blob/e7a41e216d32faf2cfaf437af3795c39e0a8b826/doc/vxlan/EVPN/EVPN_VXLAN_HLD.md#L1208-L1217). Reported in [sonic-utilities #5215](https://github.com/sonic-net/sonic-utilities/issues/5215). | TC-8.10 |
+| N13 | **`show vxlan counters <EVPN tunnel>` is refused on master, `202605`, and `202611`.** The CONFIG_DB check of N9 looks only in `VXLAN_TUNNEL`. The per-remote-VTEP tunnels `EVPN_<ip>` are created by vxlanorch, are in `COUNTERS_TUNNEL_NAME_MAP`, and are not in CONFIG_DB. So `show vxlan counters EVPN_10.0.0.1` prints `VXLAN tunnel EVPN_10.0.0.1 not configured`, although `tunnelstat -T vxlan -i EVPN_10.0.0.1` works. The EVPN HLD shows this command for an EVPN tunnel (section 5.1.2 item 10). The 202511 image passes the name to `tunnelstat` and is not affected. | Code reading: [show/vxlan.py L399-412](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/show/vxlan.py#L399-L412); [HLD L1208-1217](https://github.com/sonic-net/SONiC/blob/e7a41e216d32faf2cfaf437af3795c39e0a8b826/doc/vxlan/EVPN/EVPN_VXLAN_HLD.md#L1208-L1217). Reported in [sonic-utilities #5215](https://github.com/sonic-net/sonic-utilities/issues/5215). | TC-8.10 |
 | N14 | The `tunnelstat` snapshot is per user ID and tag. `sudo sonic-clear tunnelcounters` saves the snapshot of root, and `show vxlan counters` run without `sudo` does not see it. The clear and the show command must run as the same user. | [utilities_common/cli.py L929-950](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/utilities_common/cli.py#L929-L950); same code on 202511 **[PV]** | TC-8.4, TC-8.6 |
 | N15 | The rate columns depend on `RATES:TUNNEL`, which `enable_counters.py` writes 60 s to 180 s after swss starts. Until then `RX_PPS` and `TX_PPS` show `N/A`. The smoothing (alpha `0.18`) makes the PPS value follow the traffic slowly, so tests check only that it is a number greater than 0 while traffic runs. | [enable_counters.py](https://github.com/sonic-net/sonic-buildimage/blob/ece472e4d25947c7c0e084f7909d65ec0a6e60a7/dockers/docker-orchagent/enable_counters.py); [tunnel_rates.lua L20-25](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/tunnel_rates.lua#L20-L25) | TC-8.4, TC-9.1 |
 
@@ -219,6 +220,7 @@ These notes come from reading the source at the pinned commits and from read-onl
 - Topology: `t0` (physical) or `t0` on the KVM `vs` testbed (`vms-kvm-t0`). Single DUT.
 - PTF container: needed only for the **[HW]** traffic steps of TC-8.4, TC-8.5, and TC-8.8.
 - Image: master or a release branch with the `show vxlan counters` command. N9 is version dependent.
+- Multi-ASIC: only [section 10](#10-multi-asic), on a multi-ASIC DUT such as `vms-kvm-four-asic-t1-lag`.
 - Platform: steps that create a VLAN-VNI map need an ASIC with L2 VXLAN support (N12) or the `vs` platform. All other steps run on any platform.
 
 ## Setup Configuration
@@ -266,7 +268,14 @@ If the DUT already has VXLAN configuration (for example VNET tests left it), the
 ]
 ```
 
-vxlanorch then creates one DIP tunnel per remote IP (`EVPN_10.0.0.1` and so on), writes its STATE_DB `VXLAN_TUNNEL_TABLE` row, and adds it to the tunnel flex counter. FdbOrch programs the two MACs. To remove the state, the test pushes the same keys with `"OP": "DEL"` in reverse order (MACs first) and waits until the STATE_DB rows and the ASIC_DB tunnels are gone. On a P2MP platform no `EVPN_<ip>` tunnel and no STATE_DB row are created (the test detects this when no `VXLAN_TUNNEL_TABLE|EVPN_10.0.0.1` appears within 10 s); the `remotevni` and `remotemac` checks still apply, and the remote VTEP and per-remote counter checks are skipped with the reason "P2MP mode: no per-remote-VTEP tunnel".
+vxlanorch then creates one DIP tunnel per remote IP (`EVPN_10.0.0.1` and so on), writes its STATE_DB `VXLAN_TUNNEL_TABLE` row, and adds it to the tunnel flex counter. FdbOrch programs the two MACs. To remove the state, the test pushes the same keys with `"OP": "DEL"` in reverse order (MACs first) and waits until the STATE_DB rows and the ASIC_DB tunnels are gone.
+
+**Peer mode (P2P or P2MP).** On a P2MP platform no `EVPN_<ip>` tunnel and no STATE_DB row are created. A missing row is not a safe sign of P2MP mode, because a vxlanorch regression also gives no row. So the test reads the mode before the push, and a missing row in P2P mode fails the case:
+
+- orchagent takes the mode from the SAI capability of `SAI_TUNNEL_ATTR_PEER_MODE`. It uses P2P (DIP tunnels) when the list has `SAI_TUNNEL_PEER_MODE_P2P`, or when the query fails ([vxlanorch.cpp L1371-1389](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.cpp#L1371-L1389); the file is the same at sonic-swss master `7bccf36`).
+- The `vs` SAI reports P2MP and P2P ([vslib/SwitchStateBase.cpp L4155-4169](https://github.com/sonic-net/sonic-sairedis/blob/72a1b69deb871b7cedbd4c450cf5a7c457787904/vslib/SwitchStateBase.cpp#L4155-L4169), sonic-sairedis master `72a1b69`), so `vs` is always P2P.
+- On hardware the test reads the mode from ASIC_DB after the first VLAN-VNI map (`Vlan3001` -> `13001`) is in the ASIC. Only in P2MP mode does orchagent add a bridge port of type `SAI_BRIDGE_PORT_TYPE_TUNNEL` for the source VTEP at this point ([vxlanorch.cpp L2301-2310](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.cpp#L2301-L2310)). In P2P mode the first tunnel bridge port appears only after a remote VNI.
+- P2MP mode: the `remotevni` and `remotemac` checks still apply, and the remote VTEP and per-remote counter checks are skipped with the reason "P2MP mode: no per-remote-VTEP tunnel". P2P mode (always on `vs`): a missing `VXLAN_TUNNEL_TABLE|EVPN_10.0.0.1` after 10 s fails the case.
 
 **Display-only rows.** These shapes cannot be created through orchagent on one DUT with an IPv4 VTEP: an IPv6 remote VTEP (see Q10) and an EVPN multihoming MAC (needs an L2 nexthop group). On a platform without L2 VXLAN (N12), the four IPv4 remote VNI rows and the two IPv4 MAC rows above are also written as display-only rows, with the same keys and fields.
 
@@ -385,7 +394,7 @@ Common rules for every test case:
 | 1 | `config vxlan add vtep_x 10.0.0.300` | `10.0.0.300 invalid src ip address` (or a YANG error when ad hoc validation is off) |
 | 2 | `config vxlan add vtep_x <lo0_ip>` while `vtep_cli` exists | `VTEP already configured.` |
 | 3 | `config vxlan del nosuch` | `Vxlan tunnel nosuch does not exist` |
-| 4 | `config vxlan evpn_nvo add nvo_x nosuch` | `VTEP nosuch not configured` |
+| 4 | `config vxlan evpn_nvo add nvo_x nosuch` with no NVO configured (before TC-2.2, or after `nvo_cli` is deleted) | `VTEP nosuch not configured`. `evpn_nvo add` checks for an existing NVO first ([config/vxlan.py L115-125](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/vxlan.py#L115-L125)), so with `nvo_cli` present the message is `EVPN NVO already configured` |
 | 5 | `config vxlan evpn_nvo add nvo_x vtep_cli` while `nvo_cli` exists | `EVPN NVO already configured` |
 | 6 | `config vxlan del vtep_cli` while `nvo_cli` exists | `Please delete the EVPN NVO configuration.` |
 | 7 | `config vxlan del vtep_cli` while a VLAN-VNI map exists (run in TC-3.1) | `Please delete all VLAN VNI mappings.` |
@@ -571,7 +580,7 @@ Each step leaves CONFIG_DB unchanged.
 - Step 1: four keys `EVPN_10.0.0.1`, `EVPN_10.0.0.10`, `EVPN_10.0.0.100`, and `EVPN_110.0.0.1`, each with `src_ip` `<lo0_ip>`, `dst_ip` the remote IP, `tnl_src` `EVPN`, and `operstatus` `up` or `down`. ASIC_DB has four more `SAI_OBJECT_TYPE_TUNNEL` objects.
 - Step 2: the table has the four rows in `natsorted` key order, each `<lo0_ip> <remote_ip> EVPN oper_<operstatus>` with the STATE_DB values, and `Total count : 4`. `count` prints only `Total count : 4`. The test does not require `up` or `down`: the status follows the tunnel port oper status that the SAI reports ([vxlanorch.cpp L2116-2134](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.cpp#L2116-L2134)).
 - Step 3: the four STATE_DB keys, the four ASIC_DB tunnels, and the four `EVPN_*` entries of `COUNTERS_TUNNEL_NAME_MAP` are removed. Both commands print `Total count : 0`.
-- P2MP platform: no key appears in step 1, and the test case is skipped with the reason "P2MP mode: no per-remote-VTEP tunnel".
+- P2MP platform (mode read before the push, see [Peer mode](#remote-state-producer-push-and-display-only-rows)): the test case is skipped with the reason "P2MP mode: no per-remote-VTEP tunnel". In P2P mode (always on `vs`), a missing key in step 1 fails the case.
 
 #### TC-5.2: Argument check of remotevtep
 
@@ -683,18 +692,18 @@ Each step leaves CONFIG_DB unchanged.
 
 **Steps:**
 
-**Order:** Run this test case before TC-8.1. The timer that writes the maps starts at the first `enable` and is not stopped by `disable` ([vxlanorch.cpp L1503-1513](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.cpp#L1503-L1513); [flexcounterorch.cpp L301-303](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/flexcounterorch.cpp#L301-L303)). If tunnel counters were enabled at any time since orchagent started (for example `FLEX_COUNTER_TABLE|TUNNEL` existed at boot), step 1 is skipped with that reason.
+**Step 1 is recorded only.** The timer that writes the maps starts at the first `enable` and runs until orchagent stops; it then writes each new tunnel to the maps within 1 s, also while counters are disabled ([vxlanorch.cpp L1430-1461, L1503-1513](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/vxlanorch.cpp#L1430-L1513); [flexcounterorch.cpp L301-303](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/flexcounterorch.cpp#L301-L303)). The test cannot see an earlier `enable`: the counter fixture deletes `FLEX_COUNTER_TABLE|TUNNEL` after each use, and TC-5.1 and TC-9.1 enable tunnel counters, so when `test_vxlan_cli.py` runs first the name map already has `vtep_cli` at step 1. Steps 2 to 4 and the reversed order check the maps.
 
-1. With tunnel counters never enabled since orchagent started and the tunnel created (map present), read `COUNTERS_TUNNEL_NAME_MAP`.
+1. With the tunnel created (map present), read `COUNTERS_TUNNEL_NAME_MAP` and log it.
 2. `counterpoll tunnel enable`. Wait up to 15 s.
 3. Read `COUNTERS_TUNNEL_NAME_MAP`, `COUNTERS_TUNNEL_TYPE_MAP`, and the `SAI_OBJECT_TYPE_TUNNEL` keys of ASIC_DB.
 4. Wait for one poll interval plus 5 s. Read `COUNTERS:<oid>`.
 
 **Expected results:**
 
-- Step 1: the name map does not have `vtep_cli` (the tunnel is only in the pending list of vxlanorch).
+- Step 1: recorded, not checked. On a DUT where tunnel counters were never enabled since orchagent started, the name map does not have `vtep_cli` (the tunnel is only in the pending list of vxlanorch). Otherwise it already has it.
 - Step 3: `COUNTERS_TUNNEL_NAME_MAP` has `vtep_cli` -> `<oid>`. `<oid>` is the OID of the VXLAN tunnel in ASIC_DB. `COUNTERS_TUNNEL_TYPE_MAP` has `<oid>` -> `SAI_TUNNEL_TYPE_VXLAN`.
-- Step 4: `COUNTERS:<oid>` has the four fields `SAI_TUNNEL_STAT_IN_OCTETS`, `SAI_TUNNEL_STAT_IN_PACKETS`, `SAI_TUNNEL_STAT_OUT_OCTETS`, `SAI_TUNNEL_STAT_OUT_PACKETS`, with integer values. On `vs` the values are expected to be 0. See [Q5](#open-questions-for-reviewers).
+- Step 4: `COUNTERS:<oid>` has the four fields `SAI_TUNNEL_STAT_IN_OCTETS`, `SAI_TUNNEL_STAT_IN_PACKETS`, `SAI_TUNNEL_STAT_OUT_OCTETS`, `SAI_TUNNEL_STAT_OUT_PACKETS`, with integer values. On `vs` the four fields are present with value `0`, and traffic does not change them: syncd checks the tunnel counters with `get_stats`, not with the capability query ([syncd/FlexCounter.cpp L2237-2241, L2299-2322, L4650-4654](https://github.com/sonic-net/sonic-sairedis/blob/72a1b69deb871b7cedbd4c450cf5a7c457787904/syncd/FlexCounter.cpp#L4650-L4654)), and the `vs` SAI returns success and 0 for each counter of an object that is not a port ([vslib/SwitchState.cpp L315-363](https://github.com/sonic-net/sonic-sairedis/blob/72a1b69deb871b7cedbd4c450cf5a7c457787904/vslib/SwitchState.cpp#L315-L363)) (Q5).
 - The same result is expected when the order is reversed (enable first, then create the tunnel).
 
 #### TC-8.3: CLI output is consistent with COUNTERS_DB
@@ -764,7 +773,7 @@ Each step leaves CONFIG_DB unchanged.
 | `tunnelstat -T foo` | `Unknown tunnel type foo`, exit code 1 **[PV]** |
 | `tunnelstat -T vxlan -i nosuch` | `Interface nosuch missing from COUNTERS_TUNNEL_NAME_MAP! Make sure it exists`, exit code 2 |
 | `show vxlan counters nosuch` | master: `VXLAN tunnel nosuch not configured`, exit code 0. 202511: the `tunnelstat` message above, exit code 2 **[PV]** (N9). The test accepts the form that matches the image |
-| `show vxlan counters vtep_cli` with counters disabled since boot | `Interface vtep_cli missing from COUNTERS_TUNNEL_NAME_MAP! Make sure it exists` (the tunnel is configured but not in the map). Recorded. See [Q6](#open-questions-for-reviewers) |
+| `show vxlan counters vtep_cli` while `vtep_cli` is not in the name map | `Interface vtep_cli missing from COUNTERS_TUNNEL_NAME_MAP! Make sure it exists` (the tunnel is configured but not in the map). Recorded only: like TC-8.2 step 1, the test cannot see whether an earlier `enable` already put `vtep_cli` in the map, so it logs either output. See [Q6](#open-questions-for-reviewers) |
 
 #### TC-8.8: Disable stops the counters [HW]
 
@@ -780,7 +789,7 @@ Each step leaves CONFIG_DB unchanged.
 
 #### TC-8.10: Counters of EVPN per-remote-VTEP tunnels
 
-**Setup:** `counterpoll tunnel enable`. Producer push of the remote VNI rows of `10.0.0.1` and `10.0.0.10` ([Remote state](#remote-state-producer-push-and-display-only-rows)). P2P platforms and `vs` only.
+**Setup:** `counterpoll tunnel enable`. Producer push of the remote VNI rows of `10.0.0.1` and `10.0.0.10` ([Remote state](#remote-state-producer-push-and-display-only-rows)). P2P mode only (always on `vs`; on hardware the mode is read before the push, and in P2P mode a missing `EVPN_*` tunnel fails the case).
 
 **Steps:**
 
@@ -793,7 +802,7 @@ Each step leaves CONFIG_DB unchanged.
 
 - Step 1: the name map has `vtep_cli`, `EVPN_10.0.0.1`, and `EVPN_10.0.0.10`, each with a different OID that is a tunnel in ASIC_DB. The type map has the three OIDs with `SAI_TUNNEL_TYPE_VXLAN`.
 - Step 2: three rows in `natsorted` order (`EVPN_10.0.0.1`, `EVPN_10.0.0.10`, `vtep_cli`), each with the COUNTERS_DB values of its OID. The JSON has the same three keys.
-- Step 3: both commands print the `EVPN_10.0.0.1` block with the COUNTERS_DB values (EVPN HLD section 5.1.2 item 10). **Expected to fail on the current master code (N13):** `show vxlan counters EVPN_10.0.0.1` prints `VXLAN tunnel EVPN_10.0.0.1 not configured` and exits with 0. On 202511 the step passes.
+- Step 3: both commands print the `EVPN_10.0.0.1` block with the COUNTERS_DB values (EVPN HLD section 5.1.2 item 10). **Expected to fail on images with the CONFIG_DB check of N9 (master, `202605`, `202611`) (N13):** `show vxlan counters EVPN_10.0.0.1` prints `VXLAN tunnel EVPN_10.0.0.1 not configured` and exits with 0. On `202511` the step passes.
 - Step 4: `EVPN_10.0.0.10` and its OID are removed from both maps, and the table has two rows.
 
 ### 9. Persistence and cleanup
@@ -826,9 +835,52 @@ Each step leaves CONFIG_DB unchanged.
 - ASIC_DB has no VXLAN `SAI_OBJECT_TYPE_TUNNEL` that the test created. `ip -d link show type vxlan` lists no device that the test created.
 - loganalyzer finds no new error, apart from the ones that a test case ignores on purpose.
 
+### 10. Multi-ASIC
+
+**Applies to:** multi-ASIC DUTs (for example the KVM `vms-kvm-four-asic-t1-lag` testbed) with an image that has [sonic-utilities #4299](https://github.com/sonic-net/sonic-utilities/pull/4299) (master, `202605`, `202611`). That PR added `-n` to every `show vxlan` command. The `202511` `show/vxlan.py` has no namespace option, so the section is skipped there. Behavior from the code (sonic-utilities master `02bbb60`, not run on a multi-ASIC DUT):
+
+- `config vxlan` requires `-n` on multi-ASIC ([config/vxlan.py L14-17](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/vxlan.py#L14-L17); `required` is forced to false on single-ASIC, [utilities_common/multi_asic.py L148-178](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/utilities_common/multi_asic.py#L148-L178)).
+- `show vxlan -n <ns> <cmd>` reads only that namespace. Without `-n`, each command runs for every namespace and prints `Namespace: <ns>` before each block ([show/vxlan.py L13-30](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/show/vxlan.py#L13-L30); [utilities_common/multi_asic.py L244-253](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/utilities_common/multi_asic.py#L244-L253)).
+- `tunnelstat` has no namespace option, so `show vxlan counters` runs it with `sudo ip netns exec <ns>`. With a tunnel name and no `-n`, it runs only in the namespaces whose CONFIG_DB has the tunnel, and prints `VXLAN tunnel <t> not configured` when none has it. With `-n` there is no CONFIG_DB check ([show/vxlan.py L399-426](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/show/vxlan.py#L399-L426)).
+- `counterpoll tunnel -n <ns>` writes `FLEX_COUNTER_TABLE|TUNNEL` in the CONFIG_DB of that namespace ([counterpoll/main.py L409-418](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/counterpoll/main.py#L409-L418)).
+
+`<ns>` is the first namespace of `multi_asic.get_namespace_list()` on the DUT, and `<ns2>` the second.
+
+#### TC-10.1: VTEP per namespace
+
+**Steps:**
+
+1. `config vxlan add vtep_cli 192.0.2.1` (no `-n`).
+2. `config vxlan -n <ns> add vtep_cli 192.0.2.1`.
+3. `sonic-db-cli -n <ns> CONFIG_DB hgetall 'VXLAN_TUNNEL|vtep_cli'`, and the same for `<ns2>`.
+4. `show vxlan -n <ns> tunnel`, `show vxlan -n <ns2> tunnel`, `show vxlan tunnel`, `show vxlan -n <ns> interface`.
+5. `config vxlan -n <ns> del vtep_cli`.
+
+**Expected results:**
+
+- Step 1 fails with the click error `Missing option` for `-n`, exit code 2. CONFIG_DB of every namespace is unchanged.
+- Step 3: `<ns>` has `{'src_ip': '192.0.2.1'}`, `<ns2>` has `{}`.
+- Step 4: `-n <ns>` has the `vtep_cli` row, `-n <ns2>` has the header only. Without `-n`, the output has one `Namespace: <name>` block per namespace, and only the `<ns>` block has `vtep_cli`. `interface` prints `VTEP Name : vtep_cli, SIP  : 192.0.2.1`.
+- Step 5 removes the row. Every `show vxlan tunnel` form prints the header only.
+
+#### TC-10.2: Tunnel counters per namespace
+
+**Steps:**
+
+1. `counterpoll tunnel -n <ns> enable`. Read `FLEX_COUNTER_TABLE|TUNNEL` in `<ns>` and `<ns2>`.
+2. `show vxlan counters`, `show vxlan -n <ns> counters`.
+3. `show vxlan counters nosuch` and `show vxlan -n <ns> counters nosuch`.
+4. Restore `FLEX_COUNTER_TABLE|TUNNEL` of `<ns>` as in the counter fixture.
+
+**Expected results:**
+
+- Step 1: `<ns>` has `FLEX_COUNTER_STATUS` `enable`, `<ns2>` has no row.
+- Step 2: without `-n`, one `Namespace: <name>` line and one `tunnelstat` header per namespace; with `-n <ns>`, one header and no `Namespace:` line. Exit code 0.
+- Step 3: without `-n`, `VXLAN tunnel nosuch not configured`, exit code 0. With `-n <ns>`, the `tunnelstat` message `Interface nosuch missing from COUNTERS_TUNNEL_NAME_MAP! Make sure it exists`, exit code 2.
+
 ## Requirements Traceability
 
-R1 to R11 come from the EVPN VXLAN HLD (sections 4.2.4, 4.3.11.1, 5.1.1, 5.1.2) and the VXLAN HLD (section 2.5). R12 and R13 come from the implementation and from the need to keep a shared DUT clean.
+R1 to R11 come from the EVPN VXLAN HLD (sections 4.2.4, 4.3.11.1, 5.1.1, 5.1.2) and the VXLAN HLD (section 2.5). R12 and R13 come from the implementation and from the need to keep a shared DUT clean. R14 comes from [sonic-utilities #4299](https://github.com/sonic-net/sonic-utilities/pull/4299).
 
 | ID | Requirement | Test cases |
 | -- | ----------- | ---------- |
@@ -845,36 +897,39 @@ R1 to R11 come from the EVPN VXLAN HLD (sections 4.2.4, 4.3.11.1, 5.1.1, 5.1.2) 
 | R11 | `config vxlan add\|del`, `evpn_nvo add\|del`, `map add\|del`, `map_range add\|del`, and `config vrf add_vrf_vni_map\|del_vrf_vni_map` (5.1.1). | TC-2.1 to TC-2.3, TC-3.1 to TC-3.3, TC-4.1 to TC-4.3 |
 | R12 | The commands work without configuration and print an empty result. | TC-1.1, TC-1.2 |
 | R13 | The configuration persists across `config save` and `config reload`, and the test leaves the DUT as it found it. | TC-9.1, TC-9.2 |
+| R14 | On multi-ASIC, the commands work per namespace with `-n` ([sonic-utilities #4299](https://github.com/sonic-net/sonic-utilities/pull/4299)). | TC-10.1, TC-10.2 |
 
 ## Topology Applicability Matrix
 
 | Test cases | `t0` with L2 VXLAN | `t0` without L2 VXLAN (for example TH4/TH5, N12) | KVM `vs` `t0` | `t1` | Multi-ASIC |
 | ---------- | ------------------ | ------------------------------------------------ | ------------- | ---- | ---------- |
-| TC-1.x baseline | Yes | Yes **[PV]** | Yes | Yes | Later revision (Q9) |
-| TC-2.x VTEP, NVO, interface | Yes | Yes (no SAI object is created) | Yes | Yes | Later revision |
-| TC-3.x VLAN-VNI map | Yes | Skip | Yes | Yes | Later revision |
-| TC-4.x VRF-VNI map | Yes | Skip (needs a VLAN-VNI map) | Yes | Yes | Later revision |
-| TC-5.1 remote VTEPs (producer push) | Yes (P2P platforms) | Skip (needs a VLAN-VNI map) | Yes | Yes | Later revision |
-| TC-5.2, TC-6.x, TC-7.x remote commands | Yes (producer push) | Yes (display-only rows) | Yes (producer push) | Yes | Later revision |
-| TC-8.1 counterpoll | Yes | Yes | Yes | Yes | Later revision |
-| TC-8.2, TC-8.3, TC-8.6, TC-8.7, TC-8.9 maps and CLI | Yes | Yes, with the VNET tunnel | Yes, values 0 (Q5) | Yes | Later revision |
-| TC-8.10 EVPN tunnel counters | Yes (P2P platforms) | Skip | Yes, values 0 (Q5) | Yes | Later revision |
-| TC-8.4, TC-8.5 (traffic part), TC-8.8 **[HW]** | Yes | Yes, with the VNET tunnel | No | Yes | Later revision |
-| TC-9.x persistence and cleanup | Yes | Yes | Yes | Yes | Later revision |
+| TC-1.x baseline | Yes | Yes **[PV]** | Yes | Yes | No (section 10 covers `-n`) |
+| TC-2.x VTEP, NVO, interface | Yes | Yes (no SAI object is created) | Yes | Yes | No |
+| TC-3.x VLAN-VNI map | Yes | Skip | Yes | Yes | No |
+| TC-4.x VRF-VNI map | Yes | Skip (needs a VLAN-VNI map) | Yes | Yes | No |
+| TC-5.1 remote VTEPs (producer push) | Yes (P2P mode; skip in P2MP mode) | Skip (needs a VLAN-VNI map) | Yes | Yes | No |
+| TC-5.2, TC-6.x, TC-7.x remote commands | Yes (producer push) | Yes (display-only rows) | Yes (producer push) | Yes | No |
+| TC-8.1 counterpoll | Yes | Yes | Yes | Yes | No |
+| TC-8.2, TC-8.3, TC-8.6, TC-8.7, TC-8.9 maps and CLI | Yes | Yes, with the VNET tunnel | Yes, values 0 | Yes | No |
+| TC-8.10 EVPN tunnel counters | Yes (P2P mode; skip in P2MP mode) | Skip | Yes, values 0 | Yes | No |
+| TC-8.4, TC-8.5 (traffic part), TC-8.8 **[HW]** | Yes | Yes, with the VNET tunnel | No | Yes | No |
+| TC-9.x persistence and cleanup | Yes | Yes | Yes | Yes | No |
+| TC-10.x multi-ASIC `-n` | No | No | No | No | Yes (images with [sonic-utilities #4299](https://github.com/sonic-net/sonic-utilities/pull/4299)) |
 
 ## Automation Notes
 
-- **Location:** `tests/vxlan/test_vxlan_cli.py` for sections 1 to 7 and 9, and `tests/vxlan/test_vxlan_tunnel_counters.py` for section 8. Both use `pytest.mark.topology('t0')` and `pytest.mark.device_type('vs')` where the matrix allows it. Section 8 can later add `t1`.
+- **Location:** `tests/vxlan/test_vxlan_cli.py` for sections 1 to 7 and 9, and `tests/vxlan/test_vxlan_tunnel_counters.py` for section 8. Both use `pytest.mark.topology('t0')` and `pytest.mark.device_type('vs')` where the matrix allows it. Section 8 can later add `t1`. Section 10 is `tests/vxlan/test_vxlan_cli_multi_asic.py` with `pytest.mark.topology('t1')`; it skips on a single-ASIC DUT and when `show vxlan --help` has no `-n` option.
 - **Baseline fixture:** A module fixture saves the outputs and keys of [Setup Configuration](#setup-configuration), skips the module when the DUT already has VXLAN configuration, and compares the final state with the baseline in its teardown (TC-9.2).
 - **Configuration fixture:** Builds the configuration with the CLI (so the CLI is tested), and deletes it in reverse order in a `finally` block. It never deletes configuration that it did not create.
 - **Remote state:** A function fixture pushes the remote VNI and remote MAC rows with `swssconfig` in the swss container (SET, then DEL in reverse order in `finally`) and waits for the STATE_DB and ASIC_DB effects in both directions. A second fixture writes the display-only rows with `sudo sonic-db-cli` and deletes them in `finally`. No fixture writes STATE_DB. Every helper that runs `config reload`, restarts a container, reboots, or changes `mac_sync_mode` first asserts that no display-only row is left.
 - **Snapshots:** `sonic-clear tunnelcounters`, `tunnelstat -c`, and the show commands that read the snapshot run with the same `sudo` setting (N14).
 - **Counter fixture:** Saves `FLEX_COUNTER_TABLE|TUNNEL` and puts it back as it was. When the baseline had no row, it sets `disable` and then deletes the row.
 - **Parsers:** `duthost.show_and_parse` handles `show vxlan tunnel`, `show vxlan name`, and `tunnelstat` (simple format). The grid tables (`+---+`) of `vlanvnimap`, `vrfvnimap`, `remotevtep`, `remotevni`, and `remotemac` need a small grid parser in the test helper. `show vxlan interface` is parsed with regular expressions per line. Every parsed table is compared with rows built from the DB, and `Total count` is checked against the number of rows.
-- **Known defects:** The steps of N1, N2, N3, N4, and N13 are separate parametrized cases marked `pytest.mark.xfail(strict=True, reason="<note>: <file>#L<lines>")`. Do not add them to `tests_mark_conditions.yaml` as skips; a skip would hide a fix. The behaviors of N7, N8, and N10 are recorded with `logger.info` until reviewers answer Q2 to Q4.
-- **L2 VXLAN gate:** Section 3 and the map-based setup of section 8 use a conditional mark in `tests_mark_conditions.yaml` with the same platform conditions as `vxlan/test_vxlan_decap.py`. A runtime guard also skips when no VXLAN `SAI_OBJECT_TYPE_TUNNEL` appears in ASIC_DB within 10 s after the map is added.
+- **Known defects:** The steps of N1, N2, N3, N4, and N13 are separate parametrized cases marked `pytest.mark.xfail(strict=True, reason="<note>: <file>#L<lines>")`. N13 is marked only when the N9 helper finds the CONFIG_DB check in the installed `show/vxlan.py` (master, `202605`, `202611`); on `202511` TC-8.10 step 3 passes, so the case has no mark there, and a strict mark would fail. Do not add them to `tests_mark_conditions.yaml` as skips; a skip would hide a fix. The behaviors of N7, N8, and N10 are recorded with `logger.info` until reviewers answer Q2 to Q4.
+- **L2 VXLAN gate:** Section 3 and the map-based setup of section 8 use a conditional mark in `tests_mark_conditions.yaml` with the same platform conditions as `vxlan/test_vxlan_decap.py`. On `vs` and on every platform that the mark allows, the test waits up to 10 s for the VXLAN `SAI_OBJECT_TYPE_TUNNEL` in ASIC_DB after the map is added, and a missing tunnel fails the case. There is no runtime skip, because a missing tunnel can also be a vxlanorch or SAI regression.
+- **Peer mode:** One helper returns P2P or P2MP: P2P on `vs`; on hardware, P2MP when ASIC_DB has a `SAI_BRIDGE_PORT_TYPE_TUNNEL` bridge port after the first VLAN-VNI map ([Peer mode](#remote-state-producer-push-and-display-only-rows)). Only P2MP skips the remote VTEP and per-remote counter checks.
 - **Traffic [HW]:** TC-8.4 reuses `tests/common/vxlan_ecmp_utils.py` (`Ecmp_Utils`) for the VNET setup and `ptfadapter` for the packets. The packet tolerance is a module constant with a platform override.
-- **Image differences:** One helper returns the expected message for `show vxlan counters <unknown>` (N9) from the presence of the CONFIG_DB check in the installed `show/vxlan.py`, not from the image version string.
+- **Image differences:** One helper reads the installed `show/vxlan.py` (not the image version string) to find the CONFIG_DB check. It gives the expected message for `show vxlan counters <unknown>` (N9) and decides the N13 mark.
 - **Loganalyzer:** TC-2.6 ignores the vxlanorch message for the tunnel row without `src_ip` (the exact text is taken from the first run). No other test case needs an ignore.
 - **Run time (estimate, not measured):** About 6 minutes for `test_vxlan_cli.py` without TC-9.1, plus one `config reload` for TC-9.1. `test_vxlan_tunnel_counters.py` takes about 3 minutes on `vs` and about 6 minutes with traffic.
 
@@ -884,11 +939,11 @@ R1 to R11 come from the EVPN VXLAN HLD (sections 4.2.4, 4.3.11.1, 5.1.1, 5.1.2) 
 2. **Q2 IP argument:** Should `remotevni` and `remotemac` reject legacy IPv4 forms such as `1.2.3`, and compare IPv6 addresses as addresses (so `2001:DB8::2` equals `2001:db8::2`)? (N7)
 3. **Q3 Arguments and exit codes:** Should `vlanvnimap`, `remotevni`, and `remotemac` reject a second argument other than `count`, as `remotevtep` does? Should `Unacceptable argument` and `invalid format` exit with a non-zero code? (N8)
 4. **Q4 EVPN multihoming MACs:** Should `remotemac` show the `VXLAN_FDB_TABLE` rows that have `nexthop_group` and no `remote_vtep`, and count them in `all`? (N10)
-5. **Q5 `vs` counters:** Does the `vs` SAI return tunnel statistics, so that `COUNTERS:<oid>` has the four fields on KVM? If not, TC-8.2 step 4 and TC-8.3 are hardware only. sonic-swss `tests/test_flex_counters.py` checks only the counter id list on `vs`, not the values.
+5. **Q5 `vs` counters (resolved):** Yes, with value 0. syncd checks tunnel counters with `get_stats`, and the `vs` SAI returns 0 for objects that are not ports, so on KVM `COUNTERS:<oid>` has the four fields with value `0` and traffic does not change them. TC-8.2 step 4, TC-8.3, and TC-8.10 run on KVM (see TC-8.2).
 6. **Q6 Counters disabled:** When a configured tunnel is not in the name map because tunnel counters are disabled, should `show vxlan counters <tunnel>` say that counters are disabled (`counterpoll tunnel enable`) instead of `missing from COUNTERS_TUNNEL_NAME_MAP`?
 7. **Q7 Default:** Should `init_cfg.json` enable `TUNNEL` like the other flex counter groups (N6)? The test does not depend on the answer.
 8. **Q8 EVPN variant:** Is an optional variant of sections 5 to 7 wanted that uses the FRR leaf rig of [#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) (when it merges), so that FRR and fdbsyncd write the rows? The producer push already exercises vxlanorch and FdbOrch.
-9. **Q9 Multi-ASIC:** Should the next revision add `show vxlan -n <asic>` and `counterpoll tunnel -n <asic>` cases?
+9. **Q9 Multi-ASIC (resolved):** Yes. Added as [section 10](#10-multi-asic) (`show vxlan -n`, `config vxlan -n`, `show vxlan counters` through `ip netns exec`, and `counterpoll tunnel -n`).
 10. **Q10 IPv6 VTEP:** Is an IPv6 VTEP supported end to end (vxlanorch, fdbsyncd) on master? TC-2.5 and TC-6.4 test only how the CLI shows it.
 11. **Q11 Counters of EVPN tunnels:** Should the CONFIG_DB check of `show vxlan counters <tunnel>` also accept a tunnel that is in `COUNTERS_TUNNEL_NAME_MAP`, such as `EVPN_10.0.0.1` (N13)? TC-8.10 expects it, as the EVPN HLD does.
 
