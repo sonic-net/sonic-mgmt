@@ -176,6 +176,31 @@ def get_info_for_a_port(cfg_facts, iface_list, version, dut, asic_index, nbrhost
     return rtn_dict
 
 
+def _exclude_regional_hub_intfs(cfg_facts, eths, pos):
+    """
+    Removes Ethernet interfaces and PortChannels connected to RegionalHub BGP neighbors.
+    """
+    cfgd_dev_neighbor = cfg_facts.get('DEVICE_NEIGHBOR', {})
+    cfgd_dev_neigh_md = cfg_facts.get('DEVICE_NEIGHBOR_METADATA', {})
+    cfgd_pc_members = cfg_facts.get('PORTCHANNEL_MEMBER', {})
+
+    dev_rh_neigh = {
+        neigh for neigh, md in cfgd_dev_neigh_md.items()
+        if md.get("type") == "RegionalHub"
+    }
+    if not dev_rh_neigh:
+        return eths, pos
+
+    intfs_exclude = {
+        intf for intf, nbr in cfgd_dev_neighbor.items()
+        if nbr.get("name") in dev_rh_neigh
+    }
+    filtered_eths = [eth for eth in eths if eth not in intfs_exclude]
+    pos_exclude = {pc for pc, members in cfgd_pc_members.items() if any(intf in intfs_exclude for intf in members)}
+    filtered_pos = [po for po in pos if po not in pos_exclude]
+    return filtered_eths, filtered_pos
+
+
 def pick_ports(duthosts, all_cfg_facts, nbrhosts, tbinfo, port_type_a="ethernet", version=4):
     """
     Selects ports to test by sampling the interface and port channel lists.
@@ -233,6 +258,7 @@ def pick_ports(duthosts, all_cfg_facts, nbrhosts, tbinfo, port_type_a="ethernet"
         cfgd_pos = cfg_facts['PORTCHANNEL_INTERFACE'] if 'PORTCHANNEL_INTERFACE' in cfg_facts else {}
         eths = [intf for intf in cfgd_intfs if "ethernet" in intf.lower() and cfgd_intfs[intf] != {}]
         pos = [intf for intf in cfgd_pos if "portchannel" in intf.lower()]
+        eths, pos = _exclude_regional_hub_intfs(cfg_facts, eths, pos)
         if port_type_a == "ethernet":
             if len(eths) != 0:
                 intfs_to_test['portA'] = get_info_for_a_port(cfg_facts, eths, version, dutA, asic_index, nbrhosts)
@@ -293,27 +319,10 @@ def pick_ports(duthosts, all_cfg_facts, nbrhosts, tbinfo, port_type_a="ethernet"
                 continue
             cfg_facts = asic_cfg['ansible_facts']
             cfgd_intfs = cfg_facts['INTERFACE'] if 'INTERFACE' in cfg_facts else {}
-            cfgd_dev_neighbor = cfg_facts['DEVICE_NEIGHBOR'] if 'DEVICE_NEIGHBOR' in cfg_facts else {}
-            cfgd_dev_neigh_md = cfg_facts['DEVICE_NEIGHBOR_METADATA'] if 'DEVICE_NEIGHBOR_METADATA' in cfg_facts else {}
             cfgd_pos = cfg_facts['PORTCHANNEL_INTERFACE'] if 'PORTCHANNEL_INTERFACE' in cfg_facts else {}
-            cfgd_pc_members = cfg_facts['PORTCHANNEL_MEMBER'] if 'PORTCHANNEL_MEMBER' in cfg_facts else {}
-            eths_orig = [intf for intf in cfgd_intfs if "ethernet" in intf.lower() and cfgd_intfs[intf] != {}]
+            eths = [intf for intf in cfgd_intfs if "ethernet" in intf.lower() and cfgd_intfs[intf] != {}]
             pos = [intf for intf in cfgd_pos if "portchannel" in intf.lower()]
-
-            # Remove the interface from eths and pos if the BGP neighbor is of type RegionalHub
-            dev_rh_neigh = [neigh for neigh in cfgd_dev_neigh_md
-                            if cfgd_dev_neigh_md[neigh]["type"] == "RegionalHub"]
-
-            # Interfaces to be excluded
-            intfs_exclude = [intf for intf in cfgd_dev_neighbor if cfgd_dev_neighbor[intf]["name"] in dev_rh_neigh]
-            eths = [eth for eth in eths_orig if eth not in intfs_exclude]
-
-            # portchannels to be excluded
-            for k, v in cfgd_pc_members.items():
-                keys = v.keys()
-                for intf in keys:
-                    if intf in intfs_exclude and k in pos:
-                        pos.remove(k)
+            eths, pos = _exclude_regional_hub_intfs(cfg_facts, eths, pos)
 
             if len(eths) != 0:
                 if port_type_a == "ethernet":
