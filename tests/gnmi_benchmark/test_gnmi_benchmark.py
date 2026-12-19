@@ -14,7 +14,7 @@ from tests.common.helpers.custom_msg_utils import add_custom_msg
 from tests.gnmi_benchmark.benchmark_report import BenchmarkReport
 from tests.gnmi_benchmark.benchmark_runner import BenchmarkRunner
 from tests.gnmi_benchmark.blaster import RouteTableBlaster
-from tests.gnmi_benchmark.helpers import _restore_config
+from tests.gnmi_benchmark.helpers import BenchmarkCleanupError, _restore_config
 
 logger = logging.getLogger(__name__)
 pytestmark = [
@@ -65,6 +65,11 @@ for name, benchmark in BENCHMARK_CONFIG["benchmarks"].items():
 
 
 @pytest.fixture(scope="module")
+def benchmark_cleanup_failures():
+    return []
+
+
+@pytest.fixture(scope="module")
 def benchmark_recovery(duthosts, enum_rand_one_per_hwsku_frontend_hostname, sanity_check):
     """Reload once after all cases/TLS finalizers, before module post-sanity."""
     host = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
@@ -74,7 +79,7 @@ def benchmark_recovery(duthosts, enum_rand_one_per_hwsku_frontend_hostname, sani
     yield
     try:
         logger.info("gNMI benchmark pre-reload Redis memory host=%s: %s", host.hostname,
-                    host.shell("redis-cli info memory", module_ignore_errors=True))
+                    host.shell("sonic-db-cli -s APPL_DB info memory", module_ignore_errors=True))
     finally:
         _restore_config(host, backup)
         logger.info("gNMI benchmark recovery reload starting host=%s; reports precede recovery", host.hostname)
@@ -98,7 +103,11 @@ def test_gnmi_benchmark(
     duthosts,
     enum_rand_one_per_hwsku_frontend_hostname,
     request,
+    benchmark_cleanup_failures,
 ):
+    if benchmark_cleanup_failures:
+        pytest.skip("Previous benchmark case could not ensure cleanup. {}".format(benchmark_cleanup_failures[0]))
+
     try:
         host = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
         blaster = blaster_factory()
@@ -124,6 +133,9 @@ def test_gnmi_benchmark(
         if result.failed:
             logger.info("gNMI benchmark report-only marker=%s cid=%s has RPC failures, "
                         "requests over 1000ms, or dropped arrivals", result.marker, result.cid)
+    except BenchmarkCleanupError as error:
+        benchmark_cleanup_failures.append(str(error))
+        raise
     except (Exception, pytest.fail.Exception):
         # Runner context managers unwind before logging; skips/interrupts propagate.
         logger.info("gNMI benchmark report-only exception node=%s", request.node.nodeid, exc_info=True)
