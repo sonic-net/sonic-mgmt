@@ -5,6 +5,7 @@
 | Rev | Date       | Author         | Change Description           |
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/18/2026 | Khozema Miyaji | Initial version of test plan |
+| 0.2 | 12/19/2026 | Khozema Miyaji | Address review: branch differences for 202511, 202605, 202611, and master (TC-3.4, TC-2.6, N5); STORAGE_INFO kept on fast and warm reboot (N7, TC-6.3, TC-6.4); N6 reset for a disk without a class; KVM and Rust file writes (TC-7.4, TC-8.3); Python to Rust switch (TC-7.3); eMMC temperature; full links; answers to Q2, Q3, Q5 to Q8, Q11 |
 
 ## Table of Contents
 
@@ -30,7 +31,7 @@
 | -------- | ----------- |
 | stormond | The Storage Monitoring Daemon in the `pmon` container. The HLD calls it `storagemond`. The program, the syslog tag, and the supervisord program name are `stormond` |
 | Python stormond | `/usr/local/bin/stormond` from `sonic-stormond` in sonic-platform-daemons. It is the default |
-| Rust stormond | `/usr/bin/stormond` from the `sonic-stormond-rs` package (crate `crates/stormond`), merged with sonic-platform-daemons#919. It runs only when the image selects it |
+| Rust stormond | `/usr/bin/stormond` from the `sonic-stormond-rs` package (crate `crates/stormond`), merged with [sonic-platform-daemons#919](https://github.com/sonic-net/sonic-platform-daemons/pull/919). It runs only when the image selects it |
 | Disk | A block device in `/sys/block` that stormond tracks. Its name is the key of a `STORAGE_INFO` row, for example `sda`, `nvme0n1`, or `mmcblk0` |
 | `STORAGE_INFO` | STATE_DB table. One row `STORAGE_INFO\|<disk>` per disk, and one row `STORAGE_INFO\|FSSTATS_SYNC` |
 | `STORMOND_CONFIG` | CONFIG_DB table with one row `STORMOND_CONFIG\|INTERVALS` and the fields `daemon_polling_interval` and `fsstats_sync_interval` |
@@ -139,18 +140,30 @@ The source references are pinned: sonic-platform-daemons `01c973a2`, sonic-platf
 | `last_sync_time` and `successful_sync_time` use `datetime.fromtimestamp()`, which is local time. The HLD says UTC (N2). | `get_formatted_time`, `stormond` L120-121 |
 | supervisord: `command=/usr/local/bin/stormond`, `autorestart=unexpected`, `startsecs=10`, default `startretries` (3), no `delay` dependency. The program exists only when `skip_stormond` is not set. | `docker-pmon.supervisord.conf.j2` L301-314 |
 | YANG: both intervals are `uint32` with range `1..4294967295`. | `sonic-stormond-config.yang` |
-| Rust: same STATE_DB fields and log messages. It refuses a polling interval of 0 (`daemon_polling_interval must be greater than zero`) and negative values, logs the intervals now in use after a partial failure, adds `boot_id` to `FSSTATS_SYNC` and to the fsstats file, uses the file instead of STATE_DB when the STATE_DB baseline is from another boot, does not write the file when there is no disk, and exits with 127 when the storage utility cannot load. | `crates/stormond/src/main.rs` L71, L124-176, L367, L394; `fsio.rs` L43, L149 |
+| Rust: same STATE_DB fields and log messages. It refuses a polling interval of 0 (`daemon_polling_interval must be greater than zero`) and negative values, logs the intervals now in use after a partial failure, adds `boot_id` to `FSSTATS_SYNC` and to the fsstats file, uses the file instead of STATE_DB when the STATE_DB baseline is from another boot or has no `boot_id`, and exits with 127 when the storage utility cannot load. It writes the file only when `/sys/block` has an entry after the filter. An entry without a class (for example KVM `vda`) is reported with `available=False` and is still added to the disks to sync, so the periodic and the exit syncs write it with `null` counters. | `crates/stormond/src/main.rs` L71, L124-176, L341-346, L367, L394; `fsio.rs` L43, L149, L332; `sonic_platform_api/_escape_hatch.py` L714; crate `README.md` L6-8, L33-37 |
+
+### Branch differences
+
+The behaviors above are from master. The release branches build older sonic-platform-daemons commits (the submodule pointer of each sonic-buildimage branch on 12/19/2026). The test cases expect the result of the branch of the image under test.
+
+| Behavior | `202511` (`9456e469`) | `202605` (`80cc6c3d`) | `202611` (`6224bc86`) | master (`01c973a2`) |
+| -------- | --------------------- | --------------------- | --------------------- | ------------------- |
+| Interval that `int()` cannot parse (`abc`, `60.5`, empty) | No `try`: `int()` raises `ValueError` out of `run()` ([`stormond` L112-118](https://github.com/sonic-net/sonic-platform-daemons/blob/9456e469bb16a1bb1101c8f3eaaa414b25dd859c/sonic-stormond/scripts/stormond#L112-L118), called from [`run` L369-394](https://github.com/sonic-net/sonic-platform-daemons/blob/9456e469bb16a1bb1101c8f3eaaa414b25dd859c/sonic-stormond/scripts/stormond#L369-L394)), and stormond exits with 1 at the next loop and then at each start. No `Failed to retrieve` or `Intervals in use` line, so N5 does not apply | `Failed to retrieve CONFIG_DB intervals` (ERR), previous intervals kept ([sonic-platform-daemons#730](https://github.com/sonic-net/sonic-platform-daemons/pull/730)) | as `202605` | as `202605` |
+| Both latest counters of a disk are 0 | No WARNING; the latest counters are published as 0 and the totals are computed from the baseline with them. For an idle disk this keeps the totals; after a counter read failure (FSRO) the totals go down | as `202511` | `FSIO counters unavailable ...` (WARNING), last values kept ([sonic-platform-daemons#886](https://github.com/sonic-net/sonic-platform-daemons/pull/886)) | as `202611` |
+| Polling interval `0` or negative (N4) | Accepted, loop without a pause | as `202511` | as `202511` | as `202511` |
+
+On `202511`, after the `ValueError` supervisord starts stormond again (`autorestart=unexpected`). When the time from the spawn to the first loop is less than `startsecs=10` seconds, each start counts as a failed start, and after 3 retries the program is `FATAL` and stays stopped until `supervisorctl start stormond`. The reviewer ran the `9456e469` script offline with `abc`: it ended after 0.5 seconds with `ValueError: invalid literal for int() with base 10: 'abc'` and exit code 1.
 
 ## Existing Coverage and Gap Analysis
 
 | Item | State | What it covers | Gap that this plan fills |
 | ---- | ----- | -------------- | ------------------------ |
-| sonic-mgmt `master` (`d656d3d7`) | - | No stormond test and no stormond plan. `tests/common/db_comparison.py` L152-159 ignores the volatile `STORAGE_INFO` fields. `loganalyzer_common_ignore.txt` L190 ignores `Exec format error: 'iSmart'` (sonic-mgmt#16301). `docs/testplan/PMON-Services-Daemons-test-plan.md` does not list stormond. | Everything below |
+| sonic-mgmt `master` (`d656d3d7`) | - | No stormond test and no stormond plan. `tests/common/db_comparison.py` L152-159 ignores the volatile `STORAGE_INFO` fields. `loganalyzer_common_ignore.txt` L190 ignores `Exec format error: 'iSmart'` ([sonic-mgmt#16301](https://github.com/sonic-net/sonic-mgmt/pull/16301)). `docs/testplan/PMON-Services-Daemons-test-plan.md` does not list stormond. | Everything below |
 | [sonic-mgmt#14191](https://github.com/sonic-net/sonic-mgmt/pull/14191) | Open, not merged. Last change by the author 2024-08-23. One approval, dismissed | Plan by the HLD author: start with default and custom intervals, bind mount, cold, soft, and warm reboot, crash before and after a reboot | No check of the field values or of the counter arithmetic (only "values are logged"), no invalid configuration, no YANG or GCU, no SIGTERM, SIGHUP, or `pmon` restart without a reboot, no skip flag or platform applicability, no disk types, no Rust. It says that a restart is needed for an interval change, but the code reads the intervals every loop (N3) |
-| [sonic-mgmt#15681](https://github.com/sonic-net/sonic-mgmt/pull/15681) | Open, not merged. Last commit 2024-11-22. The pre-commit check failed, and there is no review | `tests/platform_tests/daemon/test_stormond.py` for #14191: 9 tests (`test_init_state_default_intervals`, `test_init_state_custom_intervals`, `test_running_state`, `test_fsstats_sync`, `test_crash_before_planned_reboot`, and after cold, soft, fast, and warm reboot). It passed on SN3800 and 7260CX3 | Deletes the fsstats file without a backup (L83-84), so a DUT that reboots before the next sync loses its lifetime totals. Calls `test_reboot.test_*_reboot` test functions directly. Checks only `is not None` and `>=`, so it does not find a double count (N6) or a wrong delta. `pkill -f /usr/local/bin/stormond` does not match Rust stormond. Uses `redis-cli -n 4` and `-n 6`. No check of the skip flag (`check_pmon_daemon_enable_status`), no negative test |
+| [sonic-mgmt#15681](https://github.com/sonic-net/sonic-mgmt/pull/15681) | Open, not merged. Last commit 2024-11-22. The pre-commit check failed, and there is no review | `tests/platform_tests/daemon/test_stormond.py` for [sonic-mgmt#14191](https://github.com/sonic-net/sonic-mgmt/pull/14191): 9 tests (`test_init_state_default_intervals`, `test_init_state_custom_intervals`, `test_running_state`, `test_fsstats_sync`, `test_crash_before_planned_reboot`, and after cold, soft, fast, and warm reboot). It passed on SN3800 and 7260CX3 | Deletes the fsstats file without a backup (L83-84), so a DUT that reboots before the next sync loses its lifetime totals. Calls `test_reboot.test_*_reboot` test functions directly. Checks only `is not None` and `>=`, so it does not find a double count (N6) or a wrong delta. `pkill -f /usr/local/bin/stormond` does not match Rust stormond. Uses `redis-cli -n 4` and `-n 6`. No check of the skip flag (`check_pmon_daemon_enable_status`), no negative test |
 | [sonic-mgmt#29607](https://github.com/sonic-net/sonic-mgmt/pull/29607) | Open, active (2026-12) | `PMON_DAEMON` choice of the Python or Rust implementation for several daemons, stormond among them | Does not check what stormond publishes. This plan reuses its selection helpers for section 7 and does not repeat its checks |
 
-This plan is meant to replace #14191 as the reviewed plan. The tests of #15681 are the starting point for the automation: section 4 of [Automation Notes](#automation-notes) lists the changes they need. Credit for the first plan and tests goes to their author.
+This plan is meant to replace [sonic-mgmt#14191](https://github.com/sonic-net/sonic-mgmt/pull/14191) as the reviewed plan. The tests of [sonic-mgmt#15681](https://github.com/sonic-net/sonic-mgmt/pull/15681) are the starting point for the automation: section 4 of [Automation Notes](#automation-notes) lists the changes they need. Credit for the first plan and tests goes to their author.
 
 ## Scope
 
@@ -166,7 +179,7 @@ This plan is meant to replace #14191 as the reviewed plan. The tests of #15681 a
 
 ### Out of scope
 
-- The selection mechanics of `PMON_DAEMON` and `show pmon-daemon` (covered by sonic-mgmt#29607).
+- The selection mechanics of `PMON_DAEMON` and `show pmon-daemon` (covered by [sonic-mgmt#29607](https://github.com/sonic-net/sonic-mgmt/pull/29607)).
 - The `ssdutil` and `show platform ssdhealth` CLI, except as a reference value in TC-2.3.
 - Correctness of the vendor S.M.A.R.T. values (health and temperature are compared with `ssdutil`, not with the disk datasheet).
 - Disk failure injection (read-only file system, removed disk). TC-2.6 covers only the code path that a test can reach without breaking the disk.
@@ -179,16 +192,24 @@ Notes found by reading the source and by read-only probes on a DUT (see [Automat
 - **N1 HLD and code differ.** The HLD schema has `temperature_celsius`, the code writes `temperature`. The HLD says that USB disks are not supported, but `StorageDevices` creates a `UsbUtil` for them and the DUT has a USB row. The HLD log examples are INFO, the code logs at NOTICE.
 - **N2 Time zone.** `last_sync_time` and `successful_sync_time` are local time (`datetime.fromtimestamp`). The HLD says UTC. They are the same only when the DUT time zone is UTC (as on the DUT).
 - **N3 Live interval change.** The intervals are read at the start of each loop, after the wait of the previous polling interval. A change from 3600 to 60 seconds applies after up to 3600 seconds, unless the daemon is restarted. The HLD says this ("applied in the subsequent cycle").
-- **N4 No range check in Python.** `daemon_polling_interval` `0` or a negative number is accepted, and `stop_event.wait()` returns at once, so stormond reads every disk in a loop without a pause. YANG refuses these values, but `sonic-db-cli` and a `config_db.json` load do not use YANG. Rust refuses them. Not run on the shared DUT.
-- **N5 Log after a partial failure.** With a valid polling interval and an invalid sync interval, Python applies the new polling interval but logs `Intervals in use: polling=<previous value>`. Rust logs the value in use.
-- **N6 Possible double count in Python.** When the STATE_DB baseline is not valid and the fsstats file was written in the current boot, `total = file_total + latest` counts the latest value of the file a second time. The STATE_DB baseline is not valid when the `FSSTATS_SYNC` row is missing, a field is missing, or `/sys/block` has an entry that no class handles (for example `sr0`, `dm-0`, `md0`, `zram0`, or `vda`): such an entry counts as a disk but has no row, so the key count never matches. On such a platform every restart within a boot (SIGTERM writes the file) adds the old latest value again. Rust stores `boot_id` and uses a same-boot file correctly. TC-5.6 reproduces it. Not run on the shared DUT.
-- **N7 Warm reboot.** The HLD table says that STATE_DB is kept on warm reboot. If the `STORAGE_INFO` rows are kept, Python takes them as the baseline, and `latest - saved_latest` is negative because the kernel counters restarted, so the totals go down. Rust detects the other `boot_id` and uses the file. #15681 passed its warm reboot test on two platforms, so either the rows are not kept or the check (`>=` against the value before the reboot) did not catch it (Q3).
+- **N4 No range check in Python.** `daemon_polling_interval` `0` or a negative number is accepted, and `stop_event.wait()` returns at once, so stormond reads every disk in a loop without a pause. YANG refuses these values, but `sonic-db-cli` and a `config_db.json` load do not use YANG. Rust refuses them. This is the same on `202511`, `202605`, `202611`, and master. Not run on the shared DUT; the reviewer ran the master script offline with `0` (fake disks, without `smartctl`), and it polled 1734 times in 2 seconds. Python should refuse a value lower than 1 (Q2); an issue in sonic-platform-daemons is to be filed and linked from TC-3.4.
+- **N5 Log after a partial failure.** With a valid polling interval and an invalid sync interval, Python applies the new polling interval but logs `Intervals in use: polling=<previous value>`. Rust logs the value in use. This applies from `202605` on; on `202511` stormond exits instead (see [Branch differences](#branch-differences)).
+- **N6 Double count or reset in Python.** Two cases:
+  - **Same-boot double count.** When the STATE_DB baseline is not valid because the `FSSTATS_SYNC` row or a FSIO field is missing, and the fsstats file was written in the current boot, `total = file_total + latest` counts the latest value of the file a second time. Rust stores `boot_id` and uses a same-boot file correctly. TC-5.6 reproduces it.
+  - **Reset with an entry without a class.** When `/sys/block` has an entry that no class handles (for example `sr0`, `dm-0`, `md0`, `zram0`, or `vda`), `sync_fsio_rw_json()` writes that entry with four `null` counters, because it writes every entry of `self.storage.devices` ([`stormond` L180-184](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/sonic-stormond/scripts/stormond#L180-L184)). At the next start, `_load_fsio_rw_json()` refuses the whole file ([L160-165](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/sonic-stormond/scripts/stormond#L160-L165), WARNING `<entry>:latest_fsio_reads value = None in JSON file`), and the key count refuses STATE_DB, because the entry counts as a disk but has no row ([L214](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/sonic-stormond/scripts/stormond#L214)). So Python uses no baseline, and `total = latest` at each start, after a daemon restart and after a reboot: the lifetime totals are lost. The reviewer ran the master script offline with `sda` and an entry `sdb` without a class: a file with `sda` total 100000 and `sdb` `null` gave `sda` total 1000 after a cold boot. Rust selects the baseline per disk (crate `README.md` L1-3).
+
+  Not run on the shared DUT.
+- **N7 Fast, warm, and express reboot keep `STORAGE_INFO`.** `scripts/fast-reboot` keeps the `STORAGE_INFO|*` keys in the STATE_DB dump for warm, express, and fast reboot ([sonic-utilities master L579](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/scripts/fast-reboot#L579), [`202511` L289](https://github.com/sonic-net/sonic-utilities/blob/61e324d0fd6f8dfdfbe4729e51a5e4f5a4bf8eaa/scripts/fast-reboot#L289), since [sonic-utilities#3171](https://github.com/sonic-net/sonic-utilities/pull/3171)), and the `database` service loads the dump for these boot types ([`docker_image_ctl.j2` L145-147](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/files/build_templates/docker_image_ctl.j2#L145-L147)). The dump has `FSSTATS_SYNC` when a file write happened in the boot before the dump:
+  - on Mellanox, warm and express reboot stop `pmon` before `swss` ([`docker-platform-monitor.mk` L43-45](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/rules/docker-platform-monitor.mk#L43-L45)), so the SIGTERM write of stormond is always before the dump;
+  - on other platforms, and on fast reboot, `pmon` is not in the shutdown order file (a service without a shutdown dependency is not listed, [sonic-utilities `creator.py` L478-484](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/sonic_package_manager/service_creator/creator.py#L478-L484)), so it stops with `docker.service` after the dump ([`fast-reboot` L1372-1393](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/scripts/fast-reboot#L1372-L1393)). `FSSTATS_SYNC` is then in the dump only after a periodic write (82800 seconds of uptime with the defaults) or an earlier restart of stormond or `pmon` in the boot.
+
+  With `FSSTATS_SYNC` in the dump, the STATE_DB check of Python passes after the boot, and `total = saved_total + (latest - saved_latest)` lowers the totals by the latest counters of the previous boot, on each such reboot. Without it, Python uses the file, and the totals are correct. Rust uses the STATE_DB baseline only with the `boot_id` of the current boot, so it uses the file in both cases (crate `README.md` L33-37). The reviewer ran the master script offline: 101000/202000 before, 100050/200070 after with `FSSTATS_SYNC` in the dump, and 101050/202070 without it. This answers Q3. TC-6.3 and TC-6.4 write `FSSTATS_SYNC` before the reboot, so that the result does not depend on the uptime.
 - **N8 Formats of the S.M.A.R.T. fields.** The HLD says that `disk_io_reads` and `disk_io_writes` are LBA counts. On NVMe they are the `smartctl` text, for example `9,800,060 [5.01 TB]` (data units). `reserved_blocks` on NVMe is `100.0` (available spare, percent). USB and some eMMC fields are `N/A`. A consumer cannot parse them as numbers (Q4).
-- **N9 Extra field.** The 202511 image on the DUT also writes `disk_usage` (for example `{'size_bytes': 480103981056, 'used_bytes': 7881621504, 'used_percent': 1.64}`), which master `01c973a2` does not have. The tests check the required fields as a subset.
+- **N9 Extra field.** The image on the DUT (`SONiC.202511I20261217004920`) also writes `disk_usage` (for example `{'size_bytes': 480103981056, 'used_bytes': 7881621504, 'used_percent': 1.64}`). No upstream stormond writes it: the field is not in sonic-platform-daemons on master, `202511`, `202605`, or `202611`, nor in sonic-platform-common (Q11). It comes from the build of the DUT image, not from `202511`. The tests check the required fields as a subset.
 - **N10 USB disk.** `serial` is the empty string, and `firmware`, `health`, `temperature`, `disk_io_*`, and `reserved_blocks` are `N/A`. The log prints `health: N/A%, Temp: N/AC`.
 - **N11 Default disk of `ssdhealth`.** On the DUT, `show platform ssdhealth` without `-d` reports 43.0C, the temperature of `nvme1n1`, while the root file system is on `nvme0n1` (40.0C). TC-2.3 uses `ssdutil -d /dev/<disk>` for each disk.
-- **N12 KVM.** `platform_tests/daemon` is skipped on `vs` (`tests_mark_conditions_platform_tests.yaml` L1172-1176). The KVM disk `vda` does not match a class, so stormond runs without a disk row (sonic-mgmt#29607 reports stormond running on KVM).
-- **N13 Rust selection.** The master supervisord template still starts `/usr/local/bin/stormond`. Rust stormond needs the image changes tracked in sonic-buildimage#29860 and #31194. The 202511 DUT has no `/usr/bin/stormond`.
+- **N12 KVM.** `platform_tests/daemon` is skipped on `vs` (`tests_mark_conditions_platform_tests.yaml` L1172-1176). The KVM disk is `vda` (virtio, [`sonic.xml.j2` L91](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/ansible/roles/vm_set/templates/sonic.xml.j2#L91)). It does not match a class, so stormond runs without a disk row ([sonic-mgmt#29607](https://github.com/sonic-net/sonic-mgmt/pull/29607) reports stormond running on KVM). Python and Rust both write the fsstats file with `vda` and four `null` counters (N6, and the Rust row of [Behaviors from the source](#behaviors-from-the-source)).
+- **N13 Rust selection.** The master supervisord template still starts `/usr/local/bin/stormond`. Rust stormond needs the image changes tracked in [sonic-buildimage#29860](https://github.com/sonic-net/sonic-buildimage/pull/29860) and [sonic-buildimage#31194](https://github.com/sonic-net/sonic-buildimage/pull/31194). The 202511 DUT has no `/usr/bin/stormond`.
 
 ## Testbed
 
@@ -289,7 +310,7 @@ Unless stated, every test case runs for the implementation that the image runs, 
 - **Expected:**
   - One `STORAGE_INFO|<disk>` key for each SSD, NVMe, USB, and eMMC disk, and none for an unsupported entry.
   - `STORAGE_INFO|FSSTATS_SYNC` exists after the first write of the fsstats file in this boot (periodic, or SIGTERM) and not before.
-  - If there is an unsupported entry, the syslog has `<name> does not have an instantiated object. Static Information cannot be gathered.` and note N6 applies to the platform (the test logs a warning).
+  - If there is an unsupported entry, the syslog has `<name> does not have an instantiated object. Static Information cannot be gathered.` and the reset of N6 applies to the platform: Python restarts the totals from the latest counters at each start, so the restart and reboot test cases fail on Python there (see [Topology and Platform Applicability](#topology-and-platform-applicability)). The test logs a warning.
 - **Observed:** `/sys/block` has `loop0`-`loop7`, `nvme0n1`, `nvme1n1` (path `.../nvme/nvme0`, `.../nvme/nvme1`), and `sda` (path `.../usb2/2-1/...`). Keys: `STORAGE_INFO|nvme0n1`, `STORAGE_INFO|nvme1n1`, `STORAGE_INFO|sda`, `STORAGE_INFO|FSSTATS_SYNC` (4 keys).
 
 #### TC-2.2 Fields and value formats
@@ -300,7 +321,7 @@ Unless stated, every test case runs for the implementation that the image runs, 
 - **Expected:**
   - The 13 fields of [Data model](#data-model) are present. Other fields are allowed (N9).
   - `device_model` is not empty. `serial` is not empty for SSD, NVMe, and eMMC (USB may be empty, N10).
-  - `health` is a number from 0 to 100, or `N/A` for USB. `temperature` is a number from 0 to 100, or `N/A` for USB.
+  - `health` is a number from 0 to 100, or `N/A` for USB. `temperature` is a number from 0 to 100, or `N/A` for USB and eMMC (`EmmcUtil.get_temperature()` always returns `N/A`, sonic-platform-common `emmc.py` L39-40).
   - The four FSIO fields are integers >= 0, never `N/A`, and `total_fsio_reads >= latest_fsio_reads`, `total_fsio_writes >= latest_fsio_writes`.
   - `disk_io_reads`, `disk_io_writes`, and `reserved_blocks` are an integer, a decimal, `N/A`, or the `smartctl` text `<n,nnn> [<size>]` (N8).
   - `last_sync_time` matches `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$` and is not older than one polling interval plus 30 seconds, in the DUT local time (N2).
@@ -314,8 +335,8 @@ Unless stated, every test case runs for the implementation that the image runs, 
   1. For each SSD, NVMe, and eMMC disk, run `sudo ssdutil -d /dev/<disk>`.
   2. Read `/proc/diskstats` and the row of the disk at the same time.
 - **Expected:**
-  - `Device Model` is `device_model`. `Health` is `health` with `%`. `Temperature` is within 3 C of `temperature` (they are read at different times).
-  - `latest_fsio_reads` and `latest_fsio_writes` are not higher than the counters that `sonic_storage` reads from `/proc/diskstats` for the disk now, and not lower than them minus the I/O of one polling interval (Q6).
+  - `Device Model` is `device_model`. `Health` is `health` with `%`. `Temperature` is within 3 C of `temperature` (they are read at different times); for eMMC both are `N/A`.
+  - `latest_fsio_reads` and `latest_fsio_writes` are the reads completed and writes completed of the disk (columns 4 and 8 of `/proc/diskstats`, request counts, not sectors), read through `psutil.disk_io_counters(perdisk=True, nowrap=True)` (sonic-platform-common `storage_common.py` L43, L63). They are not higher than these columns now, and not lower than them minus the I/O of one polling interval.
 - **Observed:** `ssdutil -d /dev/nvme0n1`: `EPM3750-M8480GB5ACT-E184C`, `100.0%`, `40.0C`, the same as the row. `show platform ssdhealth` without `-d` showed another disk (N11).
 
 #### TC-2.4 Update period with the default interval
@@ -339,7 +360,8 @@ Unless stated, every test case runs for the implementation that the image runs, 
 **Not pre-validated** (no such disk on the DUT; opportunistic).
 
 - **Steps:** if a disk row has `latest_fsio_reads` and `latest_fsio_writes` both 0 in `/proc/diskstats` (an idle second disk), read the row and the syslog after a poll. Otherwise skip.
-- **Expected:** the syslog has `FSIO counters unavailable for <disk>. Retaining last known-good FSIO values.` (WARNING), and the four FSIO fields keep their values from before the poll. Loganalyzer ignores this WARNING for the test.
+- **Expected (`202611` and master):** the syslog has `FSIO counters unavailable for <disk>. Retaining last known-good FSIO values.` (WARNING), and the four FSIO fields keep their values from before the poll. Loganalyzer ignores this WARNING for the test.
+- **Expected (`202511` and `202605`, without [sonic-platform-daemons#886](https://github.com/sonic-net/sonic-platform-daemons/pull/886)):** no WARNING. The latest fields are 0, and the total fields are unchanged (for an idle disk the baseline formula adds 0). The decrease of the totals that this pull request fixes needs a counter read failure on a used disk, which is out of scope.
 
 ### 3. Polling and Sync Intervals
 
@@ -382,12 +404,13 @@ Unless stated, every test case runs for the implementation that the image runs, 
 **Not pre-validated.**
 
 - **Parametrize:** the value of one field: `abc`, `60.5`, empty, `-1`, and `0` (polling), with the other field valid. Start from 60 and 300.
-- **Steps:** write the value with `sonic-db-cli` (no YANG), wait one poll, read the syslog and the status. For `0` and `-1` on Python, watch for at most 10 seconds and then restore.
+- **Steps:** write the value with `sonic-db-cli` (no YANG), wait one poll, read the syslog and the status. For `0` and `-1` on Python, watch for at most 10 seconds and then restore. On `202511`, for `abc`, `60.5`, and empty, also read `supervisorctl status stormond` and the supervisord lines for 60 seconds.
 - **Expected:**
-  - `abc`, `60.5`, and empty: `Failed to retrieve CONFIG_DB intervals: invalid literal for int() with base 10: '<value>'` (ERR) and `Intervals in use: polling=60, fsstats_sync=300`. stormond keeps running with the previous intervals.
-  - Invalid sync interval with a valid new polling interval: the new polling interval applies. Python logs the old polling value in `Intervals in use` (N5); Rust logs the new one.
-  - `0` or `-1` for the polling interval: refused like an invalid literal, and no more than one poll per 60 seconds. Rust logs `daemon_polling_interval must be greater than zero` for `0`. **Current Python behavior (N4):** the value is accepted and the loop runs without a pause (many `Polling Interval set to 0 seconds` lines per second). The test marks this as a known issue for Python.
+  - `abc`, `60.5`, and empty, from `202605` on ([sonic-platform-daemons#730](https://github.com/sonic-net/sonic-platform-daemons/pull/730)): `Failed to retrieve CONFIG_DB intervals: invalid literal for int() with base 10: '<value>'` (ERR) and `Intervals in use: polling=60, fsstats_sync=300`. stormond keeps running with the previous intervals.
+  - Invalid sync interval with a valid new polling interval, from `202605` on: the new polling interval applies. Python logs the old polling value in `Intervals in use` (N5); Rust logs the new one.
+  - `0` or `-1` for the polling interval: refused like an invalid literal, and no more than one poll per 60 seconds. Rust logs `daemon_polling_interval must be greater than zero` for `0`. **Current Python behavior (N4), on every branch:** the value is accepted and the loop runs without a pause (many `Polling Interval set to 0 seconds` lines per second). The test marks this as a known issue for Python, tied to the issue for Q2 once it is filed.
   - Loganalyzer ignores the expected ERR line for the test.
+- **Branch `202511` (no `try`, see [Branch differences](#branch-differences)):** for `abc`, `60.5`, and empty, the test expects the `202511` result: supervisord logs `exited: stormond (exit status 1; not expected)` at each start, and stormond ends `FATAL` after 3 retries, or keeps restarting with a new pid when a start takes 10 seconds or more. stormond is not `RUNNING` with a stable pid while the value is in CONFIG_DB. An invalid sync interval with a valid polling interval ends the same way, so N5 does not apply. These parameters are selected with a `release in ['202511']` condition, not an xfail: the gap is fixed on master by a merged pull request, so there is no open issue to tie a mark to. After the case, the fixture restores the row and runs `supervisorctl start stormond`, because supervisord does not start a `FATAL` program again. Loganalyzer ignores the supervisord exit lines and, if it reaches the syslog, the `ValueError` traceback for these parameters.
 
 #### TC-3.5 YANG validation through GCU
 
@@ -401,7 +424,7 @@ Unless stated, every test case runs for the implementation that the image runs, 
   - Step 1 succeeds, the row is written, and stormond uses it from the next poll.
   - Each patch of step 2 fails, and the row does not change.
   - Step 3 succeeds, and the next poll uses the defaults.
-  - On an image without the `sonic-stormond-config` model, GCU refuses the table, and the test skips (Q7).
+  - The `sonic-stormond-config` model came with [sonic-buildimage#18657](https://github.com/sonic-net/sonic-buildimage/pull/18657) and is installed on `202511` (`src/sonic-yang-models/setup.py` L190) and later, so the test does not skip on these branches (Q7).
 
 #### TC-3.6 `config save` and `config reload`
 
@@ -534,17 +557,21 @@ All reboot test cases record the rows and the file right before the reboot comma
 
 #### TC-6.3 Fast reboot
 
-**Not pre-validated.** Same as TC-6.1, on platforms that support `fast-reboot`.
+**Not pre-validated.** Checks N7, on platforms that support `fast-reboot`.
+
+- **Steps:**
+  1. Without a `STORMOND_CONFIG` row (default polling interval, so that no poll runs between step 2 and the dump), restart stormond (`supervisorctl restart stormond`, a SIGTERM write), so that `FSSTATS_SYNC` is in STATE_DB whatever the uptime, and wait for its first poll.
+  2. Record the rows (S) and the file right before the reboot command.
+  3. Reboot. Read the `STORAGE_INFO` keys as soon as STATE_DB is available after the reboot, before the first poll of stormond. Then wait for `pmon` and one poll.
+- **Expected:**
+  - The `STORAGE_INFO|<disk>` rows and `STORAGE_INFO|FSSTATS_SYNC` are in STATE_DB after the reboot, restored from the dump (N7).
+  - Rust: for every disk, `total_after == file_total + latest_after`, and `total_after >= total_S`.
+  - **Current behavior (N7), on Python, a known issue:** the STATE_DB baseline of the previous boot is used, so `total_after == total_S + (latest_after - latest_S)`, which is lower than the correct value by `latest_S`. The test marks this as a known issue for Python and reports both values.
+  - Without step 1, the Python result depends on the uptime (N7): the test does not rely on that.
 
 #### TC-6.4 Warm reboot
 
-**Not pre-validated.** Checks N7.
-
-- **Steps:** as TC-6.1, plus: read the `STORAGE_INFO` keys as soon as STATE_DB is available after the reboot, before stormond starts.
-- **Expected:**
-  - Record whether the rows survived (Q3).
-  - For every disk: `total_after == file_total + latest_after`, and `total_after >= total_before`.
-  - **Possible current behavior (N7), on Python:** if the rows survived, `total_after = total_before + (latest_after - latest_before)`, which is lower than `total_before`. The test reports this with both values.
+**Not pre-validated.** Checks N7. Same steps and expected results as TC-6.3, with `warm-reboot`. On Mellanox, `pmon` stops before the dump, so `FSSTATS_SYNC` is in the dump even without step 1.
 
 #### TC-6.5 Power cycle
 
@@ -558,7 +585,7 @@ All reboot test cases record the rows and the file right before the reboot comma
 **Not pre-validated.**
 
 - **Steps:** `config reload -y`. Wait for `pmon` and one poll.
-- **Expected:** TC-4.3 lines before the stop. The accounting check holds against the rows before the reload, whether the baseline is STATE_DB or the file (if `config reload` clears STATE_DB, N6 applies on Python).
+- **Expected:** TC-4.3 lines before the stop. The accounting check holds against the rows before the reload, whether the baseline is STATE_DB or the file (if `config reload` clears STATE_DB, the same-boot double count of N6 applies on Python).
 
 ### 7. Rust Implementation
 
@@ -566,7 +593,7 @@ All reboot test cases record the rows and the file right before the reboot comma
 
 **Pre-validated on 202511** (Rust is not installed, so the section skips).
 
-- **Steps:** read the stormond command line, `ls -l /usr/bin/stormond /usr/local/bin/stormond` in `pmon`, and the `PMON_DAEMON_TABLE` row of stormond in STATE_DB if it exists (sonic-mgmt#29607).
+- **Steps:** read the stormond command line, `ls -l /usr/bin/stormond /usr/local/bin/stormond` in `pmon`, and the `PMON_DAEMON_TABLE` row of stormond in STATE_DB if it exists ([sonic-mgmt#29607](https://github.com/sonic-net/sonic-mgmt/pull/29607)).
 - **Expected:** the command line, the installed binaries, and the STATE_DB row agree. If `/usr/bin/stormond` does not exist, the rest of section 7 skips.
 - **Observed:** `/usr/local/bin/stormond` exists, `/usr/bin/stormond` does not. No `PMON_DAEMON` key in CONFIG_DB or STATE_DB.
 
@@ -574,25 +601,31 @@ All reboot test cases record the rows and the file right before the reboot comma
 
 **Not pre-validated.**
 
-- **Steps:** select Rust (with the helpers of sonic-mgmt#29607 or the platform file), then run sections 1 to 6.
+- **Steps:** select Rust (with the helpers of [sonic-mgmt#29607](https://github.com/sonic-net/sonic-mgmt/pull/29607) or the platform file), then run sections 1 to 6.
 - **Expected:** the same keys, fields, formats, log lines, and counter values as Python, except:
   - `FSSTATS_SYNC` and the file have `boot_id`, equal to `/proc/sys/kernel/random/boot_id` of the boot that wrote them;
   - TC-3.4 `0` and `-1` are refused, and TC-3.4 partial failure logs the new polling value;
-  - TC-5.6 and TC-6.4 pass;
+  - TC-5.6, TC-6.3, and TC-6.4 pass;
   - the four FSIO fields are never `N/A`.
 
 #### TC-7.3 Switch between Python and Rust
 
-**Not pre-validated.**
+**Not pre-validated.** Rust takes a `FSSTATS_SYNC` row without `boot_id` as not usable, and a file without `boot_id` as a file of an earlier boot ("Legacy files retain their reboot interpretation", `fsio.rs` L332, L352; crate `README.md` L11-17, L33-37). This answers Q5.
 
-- **Steps:** with Python running and a file written by Python (no `boot_id`), select Rust and restart `pmon`. Wait one poll. Select Python again and restart `pmon`. Wait one poll.
-- **Expected:** the accounting check holds across each switch. Rust accepts a file and a `FSSTATS_SYNC` row without `boot_id` (Q5). Python accepts a file with `boot_id`.
+- **Steps:**
+  1. Python to Rust with a cold reboot: with Python running, select Rust and cold reboot. Wait one poll.
+  2. Rust to Python in the same boot: select Python and restart `pmon`. Wait one poll.
+  3. Python to Rust in the same boot, after a cold boot with Python (so that no Rust ran in this boot and `FSSTATS_SYNC` has no `boot_id`): restart stormond once (a SIGTERM write of the file), record the rows and the file (F), select Rust, and restart `pmon`. Wait one poll.
+- **Expected:**
+  - Step 1: for every disk, `total_after == file_total + latest_after` (file baseline of the previous boot).
+  - Step 2: Python ignores `boot_id`, and the STATE_DB check passes, so the accounting check holds. On a platform with an entry without a class, the N6 reset applies instead.
+  - Step 3, documented in the crate README: Rust adds the latest counters of the file a second time, so `total_after == total_F + latest_after`, higher than the correct value by `latest_F`. The test expects this result and reports the difference. A provider switch that must keep the totals uses a cold reboot (step 1).
 
-#### TC-7.4 Rust without a disk
+#### TC-7.4 Rust with a disk without a class
 
 **Not pre-validated.** Runs on KVM (TC-8.3).
 
-- **Expected:** Rust stormond runs, writes no disk row and no file (the file keeps its old content or does not exist), and does not log ERR.
+- **Expected:** Rust stormond runs and writes no disk row. The facade reports `vda` with `available=False` (sonic-platform-common `sonic_platform_api/_escape_hatch.py` L714), and `run()` adds it to the disks to sync (`main.rs` L341-346). So the periodic and the exit syncs write the file with `vda` and four `null` counters (`main.rs` L367, L394; crate `README.md` L6-8), and `FSSTATS_SYNC` with `successful_sync_time` and `boot_id`. No ERR. Rust writes no file only when `/sys/block` has no entry after the filter.
 
 ### 8. Platforms and Disk Types
 
@@ -607,7 +640,7 @@ All reboot test cases record the rows and the file right before the reboot comma
   | ---- | ----- | -------- | ----------------------- | ------------------------------ |
   | SATA SSD | `SsdUtil` | not empty | numbers | numbers (vendor dependent, may be `N/A`) |
   | NVMe | `SsdUtil` | not empty | numbers | `smartctl` text and percent (N8) |
-  | eMMC | `EmmcUtil` | not empty | numbers or `N/A` | `N/A` (HLD: not supported for eMMC) |
+  | eMMC | `EmmcUtil` | not empty | `health` a number; `temperature` always `N/A` (`emmc.py` L39-40) | `N/A` (HLD: not supported for eMMC) |
   | USB | `UsbUtil` | may be empty | `N/A` | `N/A` |
 
 - **Observed:** NVMe and USB as in TC-2.2.
@@ -623,7 +656,7 @@ All reboot test cases record the rows and the file right before the reboot comma
 **Not pre-validated.**
 
 - **Steps:** run TC-1.1, TC-3.1, TC-5.2, and TC-5.3 on a KVM DUT, with the conditional mark lifted for these test cases only.
-- **Expected:** stormond runs. No disk row (`vda` has no class, N12). The syslog has the `does not have an instantiated object` NOTICE, and no ERR. Python: a SIGTERM writes a file with only `successful_sync_time`. Rust: TC-7.4.
+- **Expected:** stormond runs. No disk row (`vda` has no class, N12). The syslog has the `does not have an instantiated object` NOTICE, and no ERR. Python: a SIGTERM writes the file with `vda` and four `null` counters (`stormond` L180-184) and `successful_sync_time`, and updates `FSSTATS_SYNC`; the next start logs `vda:latest_fsio_reads value = None in JSON file` (WARNING) and uses no baseline (N6), which has no effect without a disk row. Rust: TC-7.4.
 
 ### 9. Logs
 
@@ -658,7 +691,7 @@ All reboot test cases record the rows and the file right before the reboot comma
 | Accepted loss on an unplanned power loss | HLD 2.4.4.1 "Unplanned system crash" | TC-6.5 |
 | Zero counters keep the last values | `stormond` L370-375 | TC-2.6 |
 | Signals | `signal_handler` | TC-4.3, TC-5.2, TC-5.3, TC-5.4 |
-| Rust port with the same contract | sonic-platform-daemons#919 | TC-7.1, TC-7.2, TC-7.3, TC-7.4 |
+| Rust port with the same contract | [sonic-platform-daemons#919](https://github.com/sonic-net/sonic-platform-daemons/pull/919) | TC-7.1, TC-7.2, TC-7.3, TC-7.4 |
 
 ## Topology and Platform Applicability
 
@@ -670,15 +703,15 @@ As of sonic-buildimage `5ac5cce5`, no platform file sets `skip_stormond` (the on
 | Physical, multi-ASIC | All, and TC-8.2 | One stormond in the host `pmon` |
 | Chassis (supervisor, line card) | All, and TC-8.2 | Each card runs its own stormond |
 | Platform with `skip_stormond: true` | TC-1.2 only | The module skips the other test cases |
-| KVM (`vs`) | TC-8.3, TC-7.4 | No disk row. The rest of the module stays skipped on `vs` |
+| KVM (`vs`) | TC-8.3, TC-7.4 | No disk row; Python and Rust write the file with `vda` and `null` counters (N12). The rest of the module stays skipped on `vs` |
 | Image without Rust stormond | Section 7 skips | Detected by TC-7.1 |
-| Platform with an unsupported `/sys/block` entry | All; TC-2.1 warns | N6 applies to every restart on Python |
+| Platform with an unsupported `/sys/block` entry | All; TC-2.1 warns | Python resets the totals to the latest counters at each start (N6 reset), so the restart and reboot test cases (TC-2.5 across a restart, TC-4.4, TC-4.5, TC-5.1 to TC-5.6, TC-6.1 to TC-6.6) fail on Python. Rust selects the baseline per disk |
 
 ## Automation Notes
 
-- **Location:** `tests/platform_tests/daemon/test_stormond.py` for sections 1 to 5 and 7 to 10, and `tests/platform_tests/daemon/test_stormond_reboot.py` for section 6, so that the daemon module does not reboot. The first module starts from the tests of sonic-mgmt#15681.
+- **Location:** `tests/platform_tests/daemon/test_stormond.py` for sections 1 to 5 and 7 to 10, and `tests/platform_tests/daemon/test_stormond_reboot.py` for section 6, so that the daemon module does not reboot. The first module starts from the tests of [sonic-mgmt#15681](https://github.com/sonic-net/sonic-mgmt/pull/15681).
 - **Pattern:** the module follows `test_pcied.py`: `pytestmark` with `topology('any')`, a setup fixture that skips with `check_pmon_daemon_enable_status(duthost, "stormond")`, `duthost.get_pmon_daemon_status`, `stop_pmon_daemon`, and `start_pmon_daemon` with `SIG_TERM` and `SIG_KILL`, and a teardown that starts the daemon if needed and runs `check_critical_processes`.
-- **Changes needed in the tests of #15681:**
+- **Changes needed in the tests of [sonic-mgmt#15681](https://github.com/sonic-net/sonic-mgmt/pull/15681):**
   1. Do not delete the fsstats file (L83-84). Use the `stormond_snapshot` fixture of [Setup Configuration](#setup-configuration).
   2. Do not leave a `STORMOND_CONFIG` row with the defaults; restore the row as it was.
   3. Call `tests.common.reboot.reboot()` and wait for the critical processes, instead of calling the `test_reboot.test_*_reboot` test functions.
@@ -687,8 +720,9 @@ As of sonic-buildimage `5ac5cce5`, no platform file sets `skip_stormond` (the on
   6. Send signals by process name (`pkill -x stormond`) or by the supervisord pid, so that they reach Rust stormond.
   7. Fix the pre-commit findings (trailing white space, end of file, flake8).
 - **Time:** with the TC-3.2 intervals (60 and 300 seconds), the daemon module needs about 30 minutes. It must not wait for the default 3600 seconds. Section 6 needs one reboot per test case.
-- **Implementation parameter:** a module fixture reads the implementation (TC-7.1). Section 7 runs the module again with the other implementation only when `/usr/bin/stormond` is installed, using the selection helpers of sonic-mgmt#29607 when that pull request merges.
-- **Known issues:** TC-3.4 (`0`, `-1`), TC-5.6, and TC-6.4 are marked as known issues for Python with a condition on the implementation, and a link to an issue once one is filed (N4, N6, N7). They must pass on Rust.
+- **Implementation parameter:** a module fixture reads the implementation (TC-7.1). Section 7 runs the module again with the other implementation only when `/usr/bin/stormond` is installed, using the selection helpers of [sonic-mgmt#29607](https://github.com/sonic-net/sonic-mgmt/pull/29607) when that pull request merges.
+- **Known issues:** TC-3.4 (`0`, `-1`), TC-5.6, TC-6.3, and TC-6.4 are marked as known issues for Python with a condition on the implementation, and a link to an issue once one is filed (N4, N6, N7; the TC-3.4 issue is the one for Q2). They must pass on Rust. Only issue URLs are used as conditions, because a mark tied to a pull request URL never clears.
+- **Branch conditions:** TC-3.4 `abc`, `60.5`, empty, and the partial failure expect the `202511` result with a `release in ['202511']` condition, and TC-2.6 expects no WARNING with `release in ['202511', '202605']` (see [Branch differences](#branch-differences)). These are fixed by merged pull requests, so there is no open issue to tie an xfail to.
 - **Loganalyzer:** TC-3.4 and TC-4.4 add their expected ERR and WARNING lines to the ignore list for the test only.
 - **Conditional marks:** `platform_tests/daemon` stays skipped on `vs`. A new entry runs TC-8.3 and TC-7.4 on `vs` (Q10).
 - **DB comparison:** the fields in `tests/common/db_comparison.py` L152-159 already cover the changing `STORAGE_INFO` fields. Rust adds `boot_id` to `FSSTATS_SYNC`, which does not change during a boot and needs no entry.
@@ -707,29 +741,32 @@ On a Broadcom-based single-ASIC DUT with two NVMe disks and one USB disk, runnin
 | TC-4.3, TC-5.5 | From syslog history of two `pmon` restarts on the DUT, not run |
 | All other test cases (25) | Not pre-validated: they need a write, a restart, a reboot, another platform, or Rust stormond |
 
-N4, N6, and N7 come from reading the source and were not reproduced, because they need writes to STATE_DB or CONFIG_DB, a restart, or a warm reboot on a shared DUT.
+N4, N6, and N7 come from reading the source and were not reproduced on the DUT, because they need writes to STATE_DB or CONFIG_DB, a restart, or a warm reboot on a shared DUT. The reviewer ran the stormond scripts offline for N4, the N6 reset, N7, and the `202511` TC-3.4 result (review of [sonic-mgmt#30061](https://github.com/sonic-net/sonic-mgmt/pull/30061)).
 
 ## Open Questions for Reviewers
 
-- **Q1** sonic-mgmt#14191 and #15681 have had no activity from the author since 2024. Should this plan replace #14191, with the tests of #15681 updated as in [Automation Notes](#automation-notes)? The author is credited in both.
-- **Q2** Should Python stormond refuse a polling interval lower than 1, as YANG and Rust do (N4)?
-- **Q3** Are the `STORAGE_INFO` rows kept on warm reboot? If they are, Python lowers the totals (N7).
+- **Q1** [sonic-mgmt#14191](https://github.com/sonic-net/sonic-mgmt/pull/14191) and [sonic-mgmt#15681](https://github.com/sonic-net/sonic-mgmt/pull/15681) have had no activity from the author since 2024. Should this plan replace the first one, with the tests of the second one updated as in [Automation Notes](#automation-notes)? The author is credited in both.
+- **Q2** Resolved: yes, Python should refuse a polling interval lower than 1, as YANG and Rust do. An issue is to be filed and linked from the TC-3.4 known issue (N4).
+- **Q3** Resolved: yes, the `STORAGE_INFO` rows are kept on fast, warm, and express reboot, and Python lowers the totals when `FSSTATS_SYNC` is in the dump (N7, TC-6.3, TC-6.4).
 - **Q4** `disk_io_reads`, `disk_io_writes`, and `reserved_blocks` have a different meaning and format per disk type (N8). Should STATE_DB have plain numbers with a documented unit, as the HLD says?
-- **Q5** Which baseline does Rust stormond use for a `FSSTATS_SYNC` row and a file written by Python, which have no `boot_id` (TC-7.3)?
-- **Q6** Which `/proc/diskstats` columns does `sonic_storage` use for the FSIO counters? TC-2.3 checks bounds only until this is documented.
-- **Q7** Is the `sonic-stormond-config` model in the 202511 image, so that GCU accepts `STORMOND_CONFIG` (TC-3.5)?
-- **Q8** For N6, should Python compare `boot_id` as Rust does, or count only the disks that have a class in its STATE_DB check?
+- **Q5** Resolved: Rust does not use a `FSSTATS_SYNC` row without `boot_id`, and it takes a file without `boot_id` as a file of an earlier boot. A Python to Rust switch in the same boot counts the latest counters of the file twice; a cold reboot keeps the totals (TC-7.3).
+- **Q6** Resolved: columns 4 and 8 of `/proc/diskstats` (reads completed and writes completed, request counts) through `psutil.disk_io_counters(perdisk=True, nowrap=True)` (TC-2.3).
+- **Q7** Resolved: yes, the model came with [sonic-buildimage#18657](https://github.com/sonic-net/sonic-buildimage/pull/18657), and `202511` installs it, so TC-3.5 does not skip on `202511` and later.
+- **Q8** Resolved: both are needed. If the STATE_DB check and the file use only the disks with a class, the N6 reset stops; only a boot identity fixes the same-boot double count of TC-5.6.
 - **Q9** Should `last_sync_time` and `successful_sync_time` be UTC, as the HLD says, or local time, as the code does (N2)?
 - **Q10** Should the KVM test cases (TC-8.3, TC-7.4) run in PR testing on `vs`?
-- **Q11** Is the `disk_usage` field of the 202511 image (N9) planned for master? If so, TC-2.2 adds it to the required fields.
+- **Q11** Resolved: no upstream branch writes `disk_usage`; it comes from the DUT image (N9). TC-2.2 keeps it optional.
 
 ## References
 
 - HLD: [doc/storagemond/storagemond-hld.md](https://github.com/sonic-net/SONiC/blob/e7a41e216d32faf2cfaf437af3795c39e0a8b826/doc/storagemond/storagemond-hld.md) (SONiC `e7a41e21`): [2.3 Daemon flow](https://github.com/sonic-net/SONiC/blob/e7a41e216d32faf2cfaf437af3795c39e0a8b826/doc/storagemond/storagemond-hld.md#L61-L75), [2.4.4.1 Restart and reboot behavior](https://github.com/sonic-net/SONiC/blob/e7a41e216d32faf2cfaf437af3795c39e0a8b826/doc/storagemond/storagemond-hld.md#L296-L358), [3.1 Schema](https://github.com/sonic-net/SONiC/blob/e7a41e216d32faf2cfaf437af3795c39e0a8b826/doc/storagemond/storagemond-hld.md#L366-L388), [3.3 CONFIG_DB and YANG](https://github.com/sonic-net/SONiC/blob/e7a41e216d32faf2cfaf437af3795c39e0a8b826/doc/storagemond/storagemond-hld.md#L443-L501), [4 Test plan table](https://github.com/sonic-net/SONiC/blob/e7a41e216d32faf2cfaf437af3795c39e0a8b826/doc/storagemond/storagemond-hld.md#L503-L515)
 - Python stormond: [sonic-stormond/scripts/stormond](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/sonic-stormond/scripts/stormond) (sonic-platform-daemons `01c973a2`): [intervals L126-147](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/sonic-stormond/scripts/stormond#L126-L147), [STATE_DB check L205-231](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/sonic-stormond/scripts/stormond#L205-L231), [baseline L234-298](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/sonic-stormond/scripts/stormond#L234-L298), [signals L397-418](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/sonic-stormond/scripts/stormond#L397-L418), [loop L422-447](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/sonic-stormond/scripts/stormond#L422-L447)
 - Rust stormond: [crates/stormond/src/main.rs](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/crates/stormond/src/main.rs) ([intervals L124-176](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/crates/stormond/src/main.rs#L124-L176)), [fsio.rs](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/crates/stormond/src/fsio.rs), [publish.rs](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/crates/stormond/src/publish.rs)
-- Disk classes: [sonic_platform_base/sonic_storage/storage_devices.py](https://github.com/sonic-net/sonic-platform-common/blob/e314079dc0d8d5d572cd9bc5646088b00af450f7/sonic_platform_base/sonic_storage/storage_devices.py) (sonic-platform-common `e314079d`)
+- Python stormond on the release branches: [`202511` (`9456e469`)](https://github.com/sonic-net/sonic-platform-daemons/blob/9456e469bb16a1bb1101c8f3eaaa414b25dd859c/sonic-stormond/scripts/stormond), [`202605` (`80cc6c3d`)](https://github.com/sonic-net/sonic-platform-daemons/blob/80cc6c3d45f92741a8343512fe57c43ff3797cbe/sonic-stormond/scripts/stormond), [`202611` (`6224bc86`)](https://github.com/sonic-net/sonic-platform-daemons/blob/6224bc863064557d55db7a82e28ac0e47d71813d/sonic-stormond/scripts/stormond)
+- Rust stormond notes: [crates/stormond/README.md](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/crates/stormond/README.md), [`main.rs` L341-346](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/crates/stormond/src/main.rs#L341-L346), [`main.rs` L367-395](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/crates/stormond/src/main.rs#L367-L395), [`fsio.rs` L326-352](https://github.com/sonic-net/sonic-platform-daemons/blob/01c973a24a9f604a5e914638bbfa5f8b43c174c0/crates/stormond/src/fsio.rs#L326-L352)
+- Disk classes: [sonic_platform_base/sonic_storage/storage_devices.py](https://github.com/sonic-net/sonic-platform-common/blob/e314079dc0d8d5d572cd9bc5646088b00af450f7/sonic_platform_base/sonic_storage/storage_devices.py) (sonic-platform-common `e314079d`), [`emmc.py` L39-40](https://github.com/sonic-net/sonic-platform-common/blob/e314079dc0d8d5d572cd9bc5646088b00af450f7/sonic_platform_base/sonic_storage/emmc.py#L39-L40), [`storage_common.py` L43, L63](https://github.com/sonic-net/sonic-platform-common/blob/e314079dc0d8d5d572cd9bc5646088b00af450f7/sonic_platform_base/sonic_storage/storage_common.py#L30-L66), [`_escape_hatch.py` L714](https://github.com/sonic-net/sonic-platform-common/blob/e314079dc0d8d5d572cd9bc5646088b00af450f7/sonic_platform_api/_escape_hatch.py#L714)
+- Fast, warm, and express reboot: sonic-utilities `02bbb60e` [`scripts/fast-reboot` L579](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/scripts/fast-reboot#L579) and [L1372-1393](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/scripts/fast-reboot#L1372-L1393), [`creator.py` L478-484](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/sonic_package_manager/service_creator/creator.py#L478-L484); sonic-buildimage [`docker_image_ctl.j2` L145-147](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/files/build_templates/docker_image_ctl.j2#L145-L147), [`docker-platform-monitor.mk` L43-45](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/rules/docker-platform-monitor.mk#L43-L45)
 - supervisord: [docker-pmon.supervisord.conf.j2 L301-314](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/dockers/docker-platform-monitor/docker-pmon.supervisord.conf.j2#L301-L314) (sonic-buildimage `5ac5cce5`)
 - YANG: [sonic-stormond-config.yang](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/src/sonic-yang-models/yang-models/sonic-stormond-config.yang)
 - sonic-mgmt (`d656d3d7`): [test_pcied.py](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/tests/platform_tests/daemon/test_pcied.py), [daemon_utils.py](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/tests/common/platform/daemon_utils.py), [db_comparison.py L152-159](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/tests/common/db_comparison.py#L152-L159), [conditional mark L1172-1176](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/tests/common/plugins/conditional_mark/tests_mark_conditions_platform_tests.yaml#L1172-L1176)
-- Pull requests: [sonic-platform-daemons#433](https://github.com/sonic-net/sonic-platform-daemons/pull/433) (stormond), [sonic-platform-daemons#919](https://github.com/sonic-net/sonic-platform-daemons/pull/919) (Rust port), [sonic-mgmt#14191](https://github.com/sonic-net/sonic-mgmt/pull/14191) (first plan), [sonic-mgmt#15681](https://github.com/sonic-net/sonic-mgmt/pull/15681) (first tests), [sonic-mgmt#29607](https://github.com/sonic-net/sonic-mgmt/pull/29607) (`PMON_DAEMON` tests), [sonic-mgmt#16301](https://github.com/sonic-net/sonic-mgmt/pull/16301) (iSmart log ignore), [sonic-buildimage#29860](https://github.com/sonic-net/sonic-buildimage/pull/29860) and [#31194](https://github.com/sonic-net/sonic-buildimage/pull/31194) (Rust daemons in the image)
+- Pull requests: [sonic-platform-daemons#433](https://github.com/sonic-net/sonic-platform-daemons/pull/433) (stormond), [sonic-platform-daemons#919](https://github.com/sonic-net/sonic-platform-daemons/pull/919) (Rust port), [sonic-mgmt#14191](https://github.com/sonic-net/sonic-mgmt/pull/14191) (first plan), [sonic-mgmt#15681](https://github.com/sonic-net/sonic-mgmt/pull/15681) (first tests), [sonic-mgmt#29607](https://github.com/sonic-net/sonic-mgmt/pull/29607) (`PMON_DAEMON` tests), [sonic-mgmt#16301](https://github.com/sonic-net/sonic-mgmt/pull/16301) (iSmart log ignore), [sonic-buildimage#29860](https://github.com/sonic-net/sonic-buildimage/pull/29860) and [sonic-buildimage#31194](https://github.com/sonic-net/sonic-buildimage/pull/31194) (Rust daemons in the image), [sonic-platform-daemons#730](https://github.com/sonic-net/sonic-platform-daemons/pull/730) (interval `try`, `202605` and later), [sonic-platform-daemons#886](https://github.com/sonic-net/sonic-platform-daemons/pull/886) (zero counters, `202611` and later), [sonic-utilities#3171](https://github.com/sonic-net/sonic-utilities/pull/3171) (`STORAGE_INFO` in the fast-reboot dump), [sonic-buildimage#18657](https://github.com/sonic-net/sonic-buildimage/pull/18657) (YANG model)
