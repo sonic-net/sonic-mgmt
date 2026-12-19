@@ -33,6 +33,7 @@ transceiver test aggregates per-port failures into a single
 ``pytest.fail`` at the end, and an exception inside the loop would
 short-circuit that pattern.
 """
+import json
 import time
 
 from tests.transceiver.common.cli_parser_helper import (
@@ -417,6 +418,187 @@ def config_interface_startup(duthost, port, namespace=None):
     if result.get("rc", RC_FAILURE) != 0:
         return f"{cmd} failed with rc={result.get('rc')} ({_error_detail(result)})"
     return None
+
+
+def config_interface_transceiver_frequency(duthost, port, frequency, namespace=None):
+    """Run ``sudo config interface [-n <ns>] transceiver frequency <port> <frequency>``.
+
+    See :func:`config_interface_shutdown` for the namespace-placement note.
+    Returns ``None`` on success, or a short error string.
+    """
+    cmd = f"sudo config interface{_ns_flag(namespace)} transceiver frequency {port} {frequency}"
+    result = duthost.shell(cmd, module_ignore_errors=True)
+    if result.get("rc", RC_FAILURE) != 0:
+        return f"{cmd} failed with rc={result.get('rc')} ({_error_detail(result)})"
+    return None
+
+
+def config_interface_transceiver_tx_power(duthost, port, tx_power, namespace=None):
+    """Run ``sudo config interface [-n <ns>] transceiver tx_power <port> [--] <tx_power>``.
+
+    A negative ``tx_power`` is preceded by ``--`` so Click doesn't parse it as an option.
+
+    Returns:
+        str or None: error string, or ``None`` on success.
+    """
+    value = f"-- {tx_power}" if tx_power < 0 else str(tx_power)
+    cmd = f"sudo config interface{_ns_flag(namespace)} transceiver tx_power {port} {value}"
+    result = duthost.shell(cmd, module_ignore_errors=True)
+    if result.get("rc", RC_FAILURE) != 0:
+        return f"{cmd} failed with rc={result.get('rc')} ({_error_detail(result)})"
+    return None
+
+
+# Timed on the DUT so host round trips don't count. No sleep between polls:
+# each EEPROM read paces the loop, and a sleep would widen the bounds.
+# No double quotes: the code is wrapped in python3 -c "...".
+# A read that is empty or lacks a checked lane (get_datapath_state() returns None
+# when the EEPROM read fails) is "no data": it is counted and polling continues.
+# The transition is only seen once every checked lane has left DataPathActivated.
+_TX_DISABLE_TIMED_PYCODE = (
+    "import json, time\n"
+    "import sonic_platform.platform as P\n"
+    "api = P.Platform().get_chassis().get_sfp({idx}).get_xcvr_api()\n"
+    "keys = ['DP%dState' % lane for lane in {lanes}]\n"
+    "def read_activated():\n"
+    "    states = api.get_datapath_state()\n"
+    "    if not states or any(k not in states for k in keys):\n"
+    "        return None, states\n"
+    "    return [k for k in keys if states[k] == 'DataPathActivated'], states\n"
+    "out = {{'min_ms': None, 'max_ms': None, 'reads': 0, 'failed_reads': 0}}\n"
+    "activated, states = read_activated()\n"
+    "if activated is None:\n"
+    "    out['error'] = 'DataPath state unreadable before Tx disable: %r' % (states,)\n"
+    "elif len(activated) != len(keys):\n"
+    "    out['error'] = 'DataPath not activated before Tx disable: %s' % states\n"
+    "else:\n"
+    "    t_start = time.monotonic()\n"
+    "    ok = api.tx_disable(True)\n"
+    "    t_done = time.monotonic()\n"
+    "    out['disable_call_ms'] = (t_done - t_start) * 1000\n"
+    "    if not ok:\n"
+    "        out['error'] = 'tx_disable(True) returned %r' % (ok,)\n"
+    "    else:\n"
+    "        last_activated_start = None\n"
+    "        while True:\n"
+    "            t_read = time.monotonic()\n"
+    "            activated, states = read_activated()\n"
+    "            t_read_end = time.monotonic()\n"
+    "            out['reads'] += 1\n"
+    "            out['read_ms'] = (t_read_end - t_read) * 1000\n"
+    "            if activated is None:\n"
+    "                out['failed_reads'] += 1\n"
+    "            elif not activated:\n"
+    "                if last_activated_start is not None:\n"
+    "                    out['min_ms'] = (last_activated_start - t_done) * 1000\n"
+    "                else:\n"
+    "                    out['min_ms'] = 0.0\n"
+    "                out['max_ms'] = (t_read_end - t_start) * 1000\n"
+    "                break\n"
+    "            else:\n"
+    "                last_activated_start = t_read\n"
+    "            if t_read_end - t_done >= {poll_limit_sec}:\n"
+    "                if last_activated_start is not None:\n"
+    "                    out['min_ms'] = (last_activated_start - t_done) * 1000\n"
+    "                break\n"
+    "out['states'] = states\n"
+    "print(json.dumps(out))\n"
+)
+
+
+def time_tx_disable_dp_transition(duthost, physical_index, lanes, poll_limit_sec):
+    """Disable Tx on one module and bound, on the DUT, how long its DataPath takes to
+    leave DataPathActivated.
+
+    Checks every lane in ``lanes`` is activated, calls ``api.tx_disable(True)``, then
+    polls ``api.get_datapath_state()`` until every one of those lanes has left
+    DataPathActivated or ``poll_limit_sec`` passes. Tx is left disabled.
+
+    A poll only shows the state at some instant during its read, so the transition
+    time is reported as bounds, not a single value. ``min_ms`` runs from the end of
+    the ``tx_disable`` call to the start of the last read that still saw an
+    activated lane. ``max_ms`` runs from the start of the ``tx_disable`` call to the
+    end of the read that saw none.
+
+    Args:
+        duthost: DUT host object.
+        physical_index: 1-based physical SFP index.
+        lanes: 1-based host lane numbers to check (the module's OR-ed host lane mask).
+        poll_limit_sec: how long to poll after ``tx_disable`` returns.
+
+    Returns:
+        tuple: ``(timing, err)``.
+            timing: dict, or ``None`` on error:
+                min_ms: earliest the transition can have taken; when no transition
+                    was seen, the time polled with lanes still activated, or
+                    ``None`` if no read after ``tx_disable`` succeeded.
+                max_ms: latest it can have taken; ``None`` if no transition was seen.
+                read_ms: duration of the last poll's read (the measurement resolution).
+                reads: number of polls after ``tx_disable``.
+                failed_reads: polls whose read was empty or lacked a checked lane;
+                    they are ignored and polling continues.
+                disable_call_ms: duration of the ``tx_disable`` call.
+                states: last ``{DP<n>State: state}`` read.
+            err: error string, or ``None`` on success. An unreadable DataPath state
+                before ``tx_disable`` is an error.
+    """
+    pycode = _TX_DISABLE_TIMED_PYCODE.format(
+        idx=int(physical_index), lanes=sorted(int(lane) for lane in lanes),
+        poll_limit_sec=float(poll_limit_sec),
+    )
+    result = duthost.shell('python3 -c "{}"'.format(pycode), module_ignore_errors=True)
+    if result.get("rc", RC_FAILURE) != 0:
+        return None, f"timed tx_disable failed with rc={result.get('rc')} ({_error_detail(result)})"
+    stdout_lines = result.get("stdout_lines") or []
+    try:
+        timing = json.loads(stdout_lines[-1])
+    except (IndexError, ValueError):
+        return None, f"timed tx_disable produced no parsable result ({_error_detail(result)})"
+    if timing.get("error"):
+        return None, timing["error"]
+    return timing, None
+
+
+_TX_DISABLE_BATCH_PYCODE = (
+    "import sonic_platform.platform as P\n"
+    "chassis = P.Platform().get_chassis()\n"
+    "for idx in {indices}:\n"
+    "    try:\n"
+    "        ok = chassis.get_sfp(idx).get_xcvr_api().tx_disable({disable})\n"
+    "        print('%d %s' % (idx, 'OK' if ok else 'FAILED'))\n"
+    "    except Exception as exc:\n"
+    "        print('%d ERROR %s' % (idx, ' '.join(str(exc).split())))\n"
+)
+
+
+def set_modules_tx_disable(duthost, physical_indices, disable):
+    """Call ``api.tx_disable(disable)`` on every module in one ``python3 -c``.
+
+    Args:
+        duthost: DUT host object.
+        physical_indices: 1-based physical SFP indices.
+        disable: ``True`` disables Tx, ``False`` re-enables it.
+
+    Returns:
+        dict: ``{physical_index: err}`` for each module that failed; empty if all succeeded.
+    """
+    indices = sorted({int(idx) for idx in physical_indices})
+    if not indices:
+        return {}
+    pycode = _TX_DISABLE_BATCH_PYCODE.format(indices=indices, disable=bool(disable))
+    result = duthost.shell('python3 -c "{}"'.format(pycode), module_ignore_errors=True)
+    if result.get("rc", RC_FAILURE) != 0:
+        err = f"tx_disable({disable}) failed with rc={result.get('rc')} ({_error_detail(result)})"
+        return {idx: err for idx in indices}
+    status = {}
+    for line in result.get("stdout_lines") or []:
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            status[int(parts[0])] = parts[1]
+    return {
+        idx: f"tx_disable({disable}) on module {idx}: {status.get(idx, 'no result')}"
+        for idx in indices if status.get(idx) != "OK"
+    }
 
 
 def show_interfaces_transceiver_info(duthost, port=None, namespace=None):
