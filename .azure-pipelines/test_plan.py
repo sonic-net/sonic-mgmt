@@ -200,7 +200,7 @@ def get_trigger_type(tp_type: str, build_reason: str):
 
 class TestPlanManager(object):
 
-    def __init__(self, scheduler_url, frontend_url, client_id, managed_identity_id):
+    def __init__(self, scheduler_url, frontend_url, client_id, managed_identity_id=None):
         self.scheduler_url = scheduler_url
         self.frontend_url = frontend_url
         self.client_id = client_id
@@ -208,25 +208,26 @@ class TestPlanManager(object):
 
     def get_token(self):
 
-        # 1. Run az login with re-try
-        print("az login --identity --client-id")
-        az_login_cmd = f"az login --identity --client-id {self.managed_identity_id}"
-        az_login_attempts = 0
-        while az_login_attempts < MAX_GET_TOKEN_RETRY_TIMES:
-            try:
-                stdout, _, _ = run_cmd(az_login_cmd)
-                print(f"Az login successfully. Login time: {datetime.now(timezone.utc)}")
-                break
-            except Exception as exception:
-                az_login_attempts += 1
-                print(
-                    f"Failed to az login with exception: {repr(exception)}. "
-                    f"Retry {MAX_GET_TOKEN_RETRY_TIMES - az_login_attempts} times to login."
-                )
+        if self.managed_identity_id:
+            print("az login --identity --client-id")
+            az_login_cmd = f"az login --identity --client-id {self.managed_identity_id}"
+            az_login_attempts = 0
+            while az_login_attempts < MAX_GET_TOKEN_RETRY_TIMES:
+                try:
+                    stdout, _, _ = run_cmd(az_login_cmd)
+                    print(f"Az login successfully. Login time: {datetime.now(timezone.utc)}")
+                    break
+                except Exception as exception:
+                    az_login_attempts += 1
+                    print(
+                        f"Failed to az login with exception: {repr(exception)}. "
+                        f"Retry {MAX_GET_TOKEN_RETRY_TIMES - az_login_attempts} times to login."
+                    )
 
-        # If az login failed, return with exception
-        if az_login_attempts >= MAX_GET_TOKEN_RETRY_TIMES:
-            raise Exception(f"Failed to az login after {MAX_GET_TOKEN_RETRY_TIMES} attempts.")
+            if az_login_attempts >= MAX_GET_TOKEN_RETRY_TIMES:
+                raise Exception(f"Failed to az login after {MAX_GET_TOKEN_RETRY_TIMES} attempts.")
+        else:
+            print("SONIC_AUTOMATION_UMI not set; using existing Azure CLI login context")
 
         # 2. Get access token with re-try
         get_token_cmd = f"az account get-access-token --resource {self.client_id}"
@@ -1150,7 +1151,7 @@ if __name__ == "__main__":
 
     print(f"Test plan utils parameters: {args}")
 
-    required_env = ["ELASTICTEST_SCHEDULER_BACKEND_URL", "CLIENT_ID", "SONIC_AUTOMATION_UMI"]
+    required_env = ["ELASTICTEST_SCHEDULER_BACKEND_URL", "CLIENT_ID"]
 
     env = {
         "ELASTICTEST_SCHEDULER_BACKEND_URL": os.environ.get("ELASTICTEST_SCHEDULER_BACKEND_URL"),

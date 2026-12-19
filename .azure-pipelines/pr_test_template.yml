@@ -2,12 +2,12 @@ parameters:
 - name: RUN_TEST_AGENT_POOL
   type: object
   default:
-    name: sonic-ubuntu-1c-2
+    name: sonicso1ES-ubuntu-1
 
 - name: PRE_TEST_AGENT_POOL
   type: object
   default:
-    name: sonic-ubuntu-1c
+    name: sonicso1ES-ubuntu-1
 
 - name: BUILD_REASON
   type: string
