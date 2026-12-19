@@ -31,6 +31,11 @@
             "set_ipv6_next_hop_prefer_global": "true"
         }
     },
+    "ROUTE_MAP_SET": {
+        "pass_all": {},
+        "s1": {},
+        "pass_all_in": {}
+    },
     "BGP_GLOBALS_AF": {
         "default|ipv6_unicast": {
             "max_ebgp_paths": 64,
@@ -43,7 +48,7 @@
         "Vrf1|ipv4_unicast": {
             "max_ebgp_paths": 64,
             "rd_vpn_export": "2:2",
-            "rt_vpn_both": "1:1",
+            "rt_vpn_both": ["1:1"],
             "rmap_vpn_export": "s1",
             "export_vpn": "true",
             "import_vpn": "true"
