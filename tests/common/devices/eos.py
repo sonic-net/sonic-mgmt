@@ -1,8 +1,10 @@
 import ipaddress
 import json
 import logging
+import posixpath
 import re
 import os
+import stat
 
 from tests.common.devices.base import AnsibleHostBase
 from tests.common.errors import RunAnsibleModuleFail
@@ -269,6 +271,7 @@ class EosHost(AnsibleHostBase):
         self.eos_passwd = eos_passwd
         self.shell_user = shell_user
         self.shell_passwd = shell_passwd
+        self._ansible_python_compatible = None
         self.is_multi_asic = False
         self._is_multiagent = None
         # VRF scoping for converged (multi-VRF) topologies. When set, BGP config
@@ -719,8 +722,71 @@ class EosHost(AnsibleHostBase):
     def run_command(self, cmd):
         return self.eos_command(commands=[cmd])
 
-    def run_command_list(self, cmd):
-        return self.eos_command(commands=cmd)
+    def run_command_list(self, cmd, module_ignore_errors=False):
+        return self.eos_command(commands=cmd, module_ignore_errors=module_ignore_errors)
+
+    def run_bash_command(self, cmd):
+        result = self.eos_command(commands=['bash', cmd, 'echo $?'])
+        # (return code, stdout)
+        return_codes = re.findall(r'\d+', str(result['stdout'][-1]))
+        if not return_codes:
+            raise RuntimeError(
+                "Unable to parse EOS bash return code: {}".format(
+                    result['stdout'][-1]))
+        return int(return_codes[-1]), result['stdout'][1]
+
+    def has_compatible_ansible_python(self, minimum_version=(3, 8)):
+        cached = self._ansible_python_compatible
+        if cached is not None:
+            return cached
+
+        command = (
+            "python3 -c 'import sys; "
+            "print(\"%d.%d\" % sys.version_info[:2])'"
+        )
+        rc, output = self.run_bash_command(command)
+        compatible = False
+        if rc == 0:
+            try:
+                version = tuple(
+                    int(part)
+                    for part in output.strip().splitlines()[-1].split('.')
+                )
+                compatible = version >= minimum_version
+            except (IndexError, ValueError):
+                compatible = False
+
+        self._ansible_python_compatible = compatible
+        return compatible
+
+    def _open_ssh_client(self):
+        from tests.common.utilities import paramiko_ssh
+        return paramiko_ssh(
+            str(self.mgmt_ip), self.eos_user, self.eos_passwd)
+
+    def copy_file(self, src, dest):
+        """Copy a local file over SFTP without remote Python."""
+        if not os.path.isfile(src):
+            raise RuntimeError("Local file does not exist: {}".format(src))
+
+        client = self._open_ssh_client()
+        try:
+            sftp = client.open_sftp()
+            try:
+                remote_path = dest
+                try:
+                    if stat.S_ISDIR(sftp.stat(dest).st_mode):
+                        remote_path = posixpath.join(
+                            dest, os.path.basename(src))
+                except IOError:
+                    remote_path = dest
+                sftp.put(src, remote_path)
+            finally:
+                sftp.close()
+        finally:
+            client.close()
+
+        return remote_path
 
     def get_auto_negotiation_mode(self, interface_name):
         output = self.eos_command(commands=[{
