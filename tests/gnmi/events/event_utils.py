@@ -165,38 +165,35 @@ def verify_counter_increase(duthost, current_value, increase, stat):
     return current_stat_counter >= current_value + increase
 
 
-def find_test_vlan(duthost):
-    """Returns vlan information for dhcp_relay tests
-    Returns dictionary of vlan port name, dhcrelay process name, ipv4 address,
-    dhc6relay process name, ipv6 address, and member interfaces
-    """
+def find_test_vlan(duthost, ipv6=False):
+    """Find a configured VLAN and its relay process for the requested address family."""
     vlan_brief = duthost.get_vlan_brief()
-    for vlan in vlan_brief:
-        # Find dhcrelay process
-        dhcrelay_process = duthost.shell(
-            "docker exec dhcp_relay supervisorctl status \
-                                         | grep isc-dhcpv4-relay-%s | awk '{print $1}'"
-            % vlan
-        )["stdout"]
-        dhcp6relay_process = duthost.shell(
-            "docker exec dhcp_relay supervisorctl status \
-                                           | grep dhcp6relay | awk '{print $1}'"
-        )["stdout"]
-        interface_ipv4 = vlan_brief[vlan]["interface_ipv4"]
-        interface_ipv6 = vlan_brief[vlan]["interface_ipv6"]
-        members = vlan_brief[vlan]["members"]
+    status = duthost.shell("docker exec dhcp_relay supervisorctl status", module_ignore_errors=True)
+    programs = {}
+    for line in status["stdout_lines"]:
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == "RUNNING":
+            programs[fields[0].split(":")[-1]] = fields[0]
 
-        # Check all returning fields are non empty
-        results = [dhcrelay_process, interface_ipv4, dhcp6relay_process, interface_ipv6, members]
-        if all(result for result in results):
-            return {
-                "vlan": vlan,
-                "dhcrelay_process": dhcrelay_process,
-                "ipv4_address": interface_ipv4[0],
-                "dhcp6relay_process": dhcp6relay_process,
-                "ipv6_address": interface_ipv6[0],
-                "member_interface": members,
-            }
+    if ipv6:
+        relay_config = duthost.get_running_config_facts().get("DHCP_RELAY", {})
+        for vlan, info in vlan_brief.items():
+            if info["interface_ipv6"] and relay_config.get(vlan, {}).get("dhcpv6_servers") and "dhcp6relay" in programs:
+                return {
+                    "vlan": vlan,
+                    "dhcp6relay_process": programs["dhcp6relay"],
+                    "ipv6_address": info["interface_ipv6"][0],
+                }
+    else:
+        for vlan, info in vlan_brief.items():
+            process = programs.get(f"isc-dhcpv4-relay-{vlan}")
+            if process and info["interface_ipv4"] and info["members"]:
+                return {
+                    "vlan": vlan,
+                    "dhcrelay_process": process,
+                    "ipv4_address": info["interface_ipv4"][0],
+                    "member_interface": info["members"],
+                }
     return {}
 
 
