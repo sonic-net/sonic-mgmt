@@ -28,7 +28,6 @@ class TestUpperBoundProbingAlgorithm:
         self.mock_observer = MagicMock(spec=ProbingObserver)
         self.mock_observer.on_iteration_complete.return_value = (0.1, 0.5)  # iteration_time, phase_time
 
-    @pytest.mark.order(8000)
     def test_initialization_default_parameters(self):
         """Test algorithm initialization with default parameters"""
         self.setUp()
@@ -38,7 +37,6 @@ class TestUpperBoundProbingAlgorithm:
         assert algo.observer == self.mock_observer
         assert algo.verification_attempts == 1
 
-    @pytest.mark.order(8010)
     def test_initialization_custom_verification_attempts(self):
         """Test algorithm initialization with custom verification attempts"""
         self.setUp()
@@ -48,7 +46,6 @@ class TestUpperBoundProbingAlgorithm:
 
         assert algo.verification_attempts == 3
 
-    @pytest.mark.order(8020)
     def test_run_immediate_threshold_trigger(self):
         """Test when threshold triggers on first iteration"""
         self.setUp()
@@ -71,7 +68,6 @@ class TestUpperBoundProbingAlgorithm:
         self.mock_observer.on_iteration_start.assert_called_once()
         self.mock_observer.on_iteration_complete.assert_called_once()
 
-    @pytest.mark.order(8030)
     def test_run_exponential_growth_until_trigger(self):
         """Test exponential growth (x2) until threshold triggers"""
         self.setUp()
@@ -97,7 +93,6 @@ class TestUpperBoundProbingAlgorithm:
         assert calls[2][0][2] == 400   # current * 2
         assert calls[3][0][2] == 800   # current * 2
 
-    @pytest.mark.order(8040)
     def test_run_verification_failure(self):
         """Test when verification fails during search"""
         self.setUp()
@@ -117,7 +112,6 @@ class TestUpperBoundProbingAlgorithm:
         self.mock_observer.on_error.assert_called_once()
         assert "verification failed" in self.mock_observer.on_error.call_args[0][0].lower()
 
-    @pytest.mark.order(8050)
     def test_run_maximum_iterations_exceeded(self):
         """Test safety limit when max iterations exceeded"""
         self.setUp()
@@ -134,7 +128,6 @@ class TestUpperBoundProbingAlgorithm:
         self.mock_observer.on_error.assert_called_once()
         assert "exceeded maximum iterations" in self.mock_observer.on_error.call_args[0][0].lower()
 
-    @pytest.mark.order(8060)
     def test_run_with_traffic_keys(self):
         """Test that traffic keys are passed through correctly"""
         self.setUp()
@@ -150,7 +143,6 @@ class TestUpperBoundProbingAlgorithm:
             24, 28, 500, attempts=1, iteration=1, pg=3, queue=5
         )
 
-    @pytest.mark.order(8070)
     def test_run_observer_iteration_tracking(self):
         """Test that observer correctly tracks iterations"""
         self.setUp()
@@ -175,7 +167,6 @@ class TestUpperBoundProbingAlgorithm:
         # Verify observer iteration complete calls
         assert self.mock_observer.on_iteration_complete.call_count == 3
 
-    @pytest.mark.order(8080)
     def test_run_exception_handling(self):
         """Test exception handling during algorithm execution"""
         self.setUp()
@@ -192,7 +183,6 @@ class TestUpperBoundProbingAlgorithm:
         self.mock_observer.on_error.assert_called_once()
         assert "algorithm execution failed" in self.mock_observer.on_error.call_args[0][0].lower()
 
-    @pytest.mark.order(8090)
     def test_run_phase_time_accumulation(self):
         """Test that phase time accumulates correctly"""
         self.setUp()
@@ -214,7 +204,6 @@ class TestUpperBoundProbingAlgorithm:
         # Verify final phase time matches last cumulative value
         assert phase_time == 0.45
 
-    @pytest.mark.order(8100)
     def test_run_custom_verification_attempts(self):
         """Test that custom verification attempts are used"""
         self.setUp()
@@ -230,7 +219,6 @@ class TestUpperBoundProbingAlgorithm:
             24, 28, 100, attempts=5, iteration=1
         )
 
-    @pytest.mark.order(8110)
     def test_run_iteration_outcome_reporting(self):
         """Test that correct iteration outcomes are reported"""
         self.setUp()
@@ -249,7 +237,6 @@ class TestUpperBoundProbingAlgorithm:
         assert complete_calls[0][0][2].value == IterationOutcome.UNREACHED.value
         assert complete_calls[1][0][2].value == IterationOutcome.REACHED.value
 
-    @pytest.mark.order(8120)
     def test_run_pool_size_cap_triggers_abort(self):
         """Test that algorithm aborts when current exceeds 3x pool_size"""
         self.setUp()
@@ -270,7 +257,6 @@ class TestUpperBoundProbingAlgorithm:
         assert "3x pool_size" in error_msg
         assert "100 pkt" in error_msg
 
-    @pytest.mark.order(8121)
     def test_run_pool_size_cap_does_not_trigger_when_threshold_found(self):
         """Test that pool_size cap does not interfere when threshold is found within range"""
         self.setUp()
@@ -287,7 +273,6 @@ class TestUpperBoundProbingAlgorithm:
         assert result == 200  # Found threshold
         self.mock_observer.on_error.assert_not_called()
 
-    @pytest.mark.order(8122)
     def test_run_pool_size_none_no_cap(self):
         """Test that pool_size=None (default) disables the cap — backward compatible"""
         self.setUp()
@@ -307,7 +292,6 @@ class TestUpperBoundProbingAlgorithm:
         error_msg = self.mock_observer.on_error.call_args[0][0]
         assert "maximum iterations" in error_msg
 
-    @pytest.mark.order(8123)
     def test_run_pool_size_cap_boundary(self):
         """Test pool_size cap boundary: current exactly at 3x should NOT abort"""
         self.setUp()

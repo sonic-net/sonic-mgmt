@@ -43,7 +43,6 @@ class TestPfcXonProbingExecutorInit:
         self.observer = _make_observer()
         self.ptf = _make_ptftest()
 
-    @pytest.mark.order(8800)
     def test_init_with_required_params(self):
         from pfc_xon_probing_executor import PfcXonProbingExecutor
 
@@ -59,7 +58,6 @@ class TestPfcXonProbingExecutorInit:
         assert ex.fill_retry_margin == 2
         assert ex.drain_settle_delay == 2  # default = PFC_TRIGGER_DELAY (per code review I3)
 
-    @pytest.mark.order(8801)
     def test_init_rejects_zero_pfcxoff_point(self):
         from pfc_xon_probing_executor import PfcXonProbingExecutor
 
@@ -68,7 +66,6 @@ class TestPfcXonProbingExecutorInit:
                 ptftest=self.ptf, observer=self.observer, pfcxoff_point=0
             )
 
-    @pytest.mark.order(8802)
     def test_init_rejects_none_pfcxoff_point(self):
         from pfc_xon_probing_executor import PfcXonProbingExecutor
 
@@ -77,7 +74,6 @@ class TestPfcXonProbingExecutorInit:
                 ptftest=self.ptf, observer=self.observer
             )
 
-    @pytest.mark.order(8803)
     def test_init_rejects_negative_pfcxoff_point(self):
         from pfc_xon_probing_executor import PfcXonProbingExecutor
 
@@ -86,7 +82,6 @@ class TestPfcXonProbingExecutorInit:
                 ptftest=self.ptf, observer=self.observer, pfcxoff_point=-5
             )
 
-    @pytest.mark.order(8804)
     def test_init_rejects_none_holder_port(self):
         from pfc_xon_probing_executor import PfcXonProbingExecutor
 
@@ -95,7 +90,6 @@ class TestPfcXonProbingExecutorInit:
                 ptftest=self.ptf, observer=self.observer, pfcxoff_point=1000
             )
 
-    @pytest.mark.order(8805)
     def test_init_with_custom_tunables(self):
         from pfc_xon_probing_executor import PfcXonProbingExecutor
 
@@ -119,7 +113,6 @@ class TestPfcXonProbingExecutorInit:
         assert ex.pause_observation_window == 0.25
         assert ex.pause_stop_tolerance == 10
 
-    @pytest.mark.order(8806)
     def test_init_default_pause_window_and_tolerance(self):
         """Defaults: pause_observation_window=0.1s, pause_stop_tolerance=5."""
         from pfc_xon_probing_executor import PfcXonProbingExecutor
@@ -137,7 +130,6 @@ class TestPfcXonExecutorPrepare:
         self.observer = _make_observer()
         self.ptf = _make_ptftest()
 
-    @pytest.mark.order(8810)
     @patch('pfc_xon_probing_executor.time.sleep')
     def test_prepare_drains_and_holds_both_dsts(self, mock_sleep):
         from pfc_xon_probing_executor import PfcXonProbingExecutor
@@ -160,7 +152,6 @@ class TestPfcXonExecutorCheckRangeValidation:
         self.observer = _make_observer()
         self.ptf = _make_ptftest()
 
-    @pytest.mark.order(8820)
     def test_check_value_zero_returns_no_xon(self):
         from pfc_xon_probing_executor import PfcXonProbingExecutor
 
@@ -172,7 +163,6 @@ class TestPfcXonExecutorCheckRangeValidation:
         # No traffic should be sent
         self.ptf.buffer_ctrl.send_traffic.assert_not_called()
 
-    @pytest.mark.order(8821)
     def test_check_value_above_pfcxoff_point_returns_no_xon(self):
         from pfc_xon_probing_executor import PfcXonProbingExecutor
 
@@ -191,7 +181,6 @@ class TestPfcXonExecutorCheckFlow:
         self.observer = _make_observer()
         self.ptf = _make_ptftest()
 
-    @pytest.mark.order(8830)
     @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xon_probing_executor.time.sleep')
@@ -235,7 +224,6 @@ class TestPfcXonExecutorCheckFlow:
         assert sends[1][0] == (24, 29, 995)       # to B (1000 - 5)
         assert sends[0][1] == {"pg": 3}
 
-    @pytest.mark.order(8831)
     @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xon_probing_executor.time.sleep')
@@ -262,7 +250,6 @@ class TestPfcXonExecutorCheckFlow:
         assert success is True
         assert xon_fired is False
 
-    @pytest.mark.order(8832)
     @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xon_probing_executor.time.sleep')
@@ -308,7 +295,6 @@ class TestPfcXonExecutorCheckFlow:
         assert sends[2][0] == (24, 28, 10)
         assert sends[3][0] == (24, 29, 992)
 
-    @pytest.mark.order(8833)
     @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xon_probing_executor.time.sleep')
@@ -330,7 +316,6 @@ class TestPfcXonExecutorCheckFlow:
         assert success is False
         assert xon_fired is False
 
-    @pytest.mark.order(8834)
     @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xon_probing_executor.time.sleep')
@@ -354,7 +339,6 @@ class TestPfcXonExecutorMultipleAttempts:
         self.observer = _make_observer()
         self.ptf = _make_ptftest()
 
-    @pytest.mark.order(8840)
     @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xon_probing_executor.time.sleep')
@@ -383,7 +367,6 @@ class TestPfcXonExecutorMultipleAttempts:
         assert success is True
         assert xon_fired is True
 
-    @pytest.mark.order(8841)
     @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xon_probing_executor.time.sleep')
@@ -425,7 +408,6 @@ class TestPfcXonExecutorDrainStopDetection:
         self.observer = _make_observer()
         self.ptf = _make_ptftest()
 
-    @pytest.mark.order(8850)
     @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xon_probing_executor.time.sleep')
@@ -452,7 +434,6 @@ class TestPfcXonExecutorDrainStopDetection:
         assert success is True
         assert xon_fired is True
 
-    @pytest.mark.order(8851)
     @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xon_probing_executor.time.sleep')
@@ -479,7 +460,6 @@ class TestPfcXonExecutorDrainStopDetection:
         assert success is True
         assert xon_fired is False
 
-    @pytest.mark.order(8852)
     @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xon_probing_executor.time.sleep')
@@ -512,7 +492,6 @@ class TestPfcXonExecutorDrainStopDetection:
         assert success is True
         assert xon_fired is False
 
-    @pytest.mark.order(8853)
     @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xon_probing_executor.time.sleep')

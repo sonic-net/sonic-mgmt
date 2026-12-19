@@ -27,11 +27,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../probe"))
 from buffer_occupancy_controller import BufferOccupancyController, log_message  # noqa: E402
 
 
-@pytest.mark.order(5995)
 class TestLogMessage(unittest.TestCase):
     """Test log_message utility function."""
 
-    @pytest.mark.order(5995)
     @patch('sys.stderr.write')
     def test_log_message_to_stderr(self, mock_stderr):
         """Test log_message with to_stderr=True."""
@@ -41,11 +39,9 @@ class TestLogMessage(unittest.TestCase):
         mock_stderr.assert_called_once_with("Test error message\n")
 
 
-@pytest.mark.order(6000)
 class TestBufferOccupancyControllerInitialization(unittest.TestCase):
     """Test BufferOccupancyController initialization."""
 
-    @pytest.mark.order(6000)
     def test_initialization(self):
         """Test controller initializes with all required dependencies."""
         hold_buf_fn = MagicMock()
@@ -81,11 +77,9 @@ class TestBufferOccupancyControllerInitialization(unittest.TestCase):
         assert len(ctrl._actual_cached_packets) == 0
 
 
-@pytest.mark.order(6010)
 class TestBufferOccupancyControllerHoldBuffer(unittest.TestCase):
     """Test hold_buffer functionality."""
 
-    @pytest.mark.order(6010)
     def test_hold_buffer_single_port(self):
         """Test holding buffer on single port."""
         hold_buf_fn = MagicMock()
@@ -108,7 +102,6 @@ class TestBufferOccupancyControllerHoldBuffer(unittest.TestCase):
         assert ctrl.is_buffer_held(24)
         assert 24 in ctrl._tx_disabled_ports
 
-    @pytest.mark.order(6020)
     def test_hold_buffer_multiple_ports(self):
         """Test holding buffer on multiple ports."""
         hold_buf_fn = MagicMock()
@@ -131,7 +124,6 @@ class TestBufferOccupancyControllerHoldBuffer(unittest.TestCase):
         assert len(ctrl._tx_disabled_ports) == 3
 
 
-@pytest.mark.order(6030)
 class TestBufferOccupancyControllerCleanup:
     @pytest.mark.parametrize("port_ids", [[], [5], [5, 1], [5, 1, 5]])
     def test_drain_all_buffers_restores_actual_members(self, port_ids):
@@ -200,11 +192,9 @@ class TestBufferOccupancyControllerCleanup:
         drain_buf_fn.assert_called_once_with(ctrl._thrift_client, "broadcom", [1, 5], last_port=True)
 
 
-@pytest.mark.order(6030)
 class TestBufferOccupancyControllerDrainBuffer(unittest.TestCase):
     """Test drain_buffer functionality."""
 
-    @pytest.mark.order(6030)
     def test_drain_buffer_single_port(self):
         """Test draining buffer on single port."""
         drain_buf_fn = MagicMock()
@@ -231,7 +221,6 @@ class TestBufferOccupancyControllerDrainBuffer(unittest.TestCase):
         assert not ctrl.is_buffer_held(24)
         assert 24 not in ctrl._tx_disabled_ports
 
-    @pytest.mark.order(6035)
     def test_drain_buffer_when_no_cached_packets(self):
         """Test drain_buffer handles empty _actual_cached_packets correctly."""
         drain_buf_fn = MagicMock()
@@ -255,7 +244,6 @@ class TestBufferOccupancyControllerDrainBuffer(unittest.TestCase):
         drain_buf_fn.assert_called_once()
         assert not ctrl.is_buffer_held(24)
 
-    @pytest.mark.order(6040)
     def test_drain_buffer_clears_actual_cached_packets(self):
         """Test drain buffer clears actual cached packet counts."""
         ctrl = BufferOccupancyController(
@@ -279,7 +267,6 @@ class TestBufferOccupancyControllerDrainBuffer(unittest.TestCase):
         # Verify actual cached count cleared
         assert ctrl._actual_cached_packets.get(key, 0) == 0
 
-    @pytest.mark.order(6041)
     def test_drain_buffer_preserves_other_ports_cached_packets(self):
         """Test drain_buffer only clears cached packets for specified ports, not others."""
         ctrl = BufferOccupancyController(
@@ -312,7 +299,6 @@ class TestBufferOccupancyControllerDrainBuffer(unittest.TestCase):
         # Verify port 28's cached count is PRESERVED (covers branch 123->122)
         assert ctrl._actual_cached_packets[key_28_pg4] == 200
 
-    @pytest.mark.order(6050)
     def test_drain_buffer_with_last_port_flag(self):
         """Test drain buffer passes last_port flag correctly."""
         drain_buf_fn = MagicMock()
@@ -335,11 +321,9 @@ class TestBufferOccupancyControllerDrainBuffer(unittest.TestCase):
         assert kwargs['last_port'] is True
 
 
-@pytest.mark.order(6060)
 class TestBufferOccupancyControllerSendTraffic(unittest.TestCase):
     """Test send_traffic functionality."""
 
-    @pytest.mark.order(6060)
     def test_send_traffic_basic(self):
         """Test basic traffic sending."""
         stream_mgr = MagicMock()
@@ -367,7 +351,6 @@ class TestBufferOccupancyControllerSendTraffic(unittest.TestCase):
         # Verify packet sent
         send_packet_fn.assert_called_once_with(ptftest_ref, 11, mock_packet, 10)
 
-    @pytest.mark.order(6070)
     def test_send_traffic_updates_actual_cached_when_buffer_held(self):
         """Test send_traffic updates actual cached packet count when buffer is held."""
         stream_mgr = MagicMock()
@@ -393,7 +376,6 @@ class TestBufferOccupancyControllerSendTraffic(unittest.TestCase):
         key = (11, 24, frozenset([('pg', 3)]))
         assert ctrl._actual_cached_packets[key] == 100
 
-    @pytest.mark.order(6080)
     def test_send_traffic_accumulates_actual_cached(self):
         """Test send_traffic accumulates actual cached packets across multiple sends."""
         stream_mgr = MagicMock()
@@ -420,7 +402,6 @@ class TestBufferOccupancyControllerSendTraffic(unittest.TestCase):
         key = (11, 24, frozenset([('pg', 3)]))
         assert ctrl._actual_cached_packets[key] == 80  # 50 + 30
 
-    @pytest.mark.order(6090)
     def test_send_traffic_not_cached_when_buffer_not_held(self):
         """Test send_traffic doesn't update cached count when buffer not held."""
         stream_mgr = MagicMock()
@@ -443,7 +424,6 @@ class TestBufferOccupancyControllerSendTraffic(unittest.TestCase):
         key = (11, 24, frozenset([('pg', 3)]))
         assert key not in ctrl._actual_cached_packets
 
-    @pytest.mark.order(6100)
     def test_send_traffic_raises_error_when_packet_not_found(self):
         """Test send_traffic raises error when packet not found."""
         stream_mgr = MagicMock()
@@ -464,11 +444,9 @@ class TestBufferOccupancyControllerSendTraffic(unittest.TestCase):
             ctrl.send_traffic(11, 24, count=10, auto_restore=False, pg=3)
 
 
-@pytest.mark.order(6110)
 class TestBufferOccupancyControllerPersist(unittest.TestCase):
     """Test persist_buffer_occupancy functionality."""
 
-    @pytest.mark.order(6110)
     def test_persist_sets_expected_count(self):
         """Test persist_buffer_occupancy sets expected cached packet count."""
         ctrl = BufferOccupancyController(
@@ -487,7 +465,6 @@ class TestBufferOccupancyControllerPersist(unittest.TestCase):
         key = (11, 24, frozenset([('pg', 3)]))
         assert ctrl._expected_cached_packets[key] == 500
 
-    @pytest.mark.order(6120)
     def test_persist_does_not_modify_actual_count(self):
         """Test persist_buffer_occupancy does NOT modify actual cached count."""
         ctrl = BufferOccupancyController(
@@ -510,7 +487,6 @@ class TestBufferOccupancyControllerPersist(unittest.TestCase):
         # Verify actual count unchanged
         assert ctrl._actual_cached_packets[key] == 100
 
-    @pytest.mark.order(6130)
     def test_persist_with_different_traffic_keys(self):
         """Test persist_buffer_occupancy with different traffic keys."""
         ctrl = BufferOccupancyController(
@@ -536,11 +512,9 @@ class TestBufferOccupancyControllerPersist(unittest.TestCase):
         assert ctrl._expected_cached_packets[key2] == 400
 
 
-@pytest.mark.order(6140)
 class TestBufferOccupancyControllerAutoRestore(unittest.TestCase):
     """Test auto-restore functionality."""
 
-    @pytest.mark.order(6140)
     def test_auto_restore_when_actual_less_than_expected(self):
         """Test auto-restore sends packets when actual < expected."""
         stream_mgr = MagicMock()
@@ -583,7 +557,6 @@ class TestBufferOccupancyControllerAutoRestore(unittest.TestCase):
         traffic_call = send_packet_fn.call_args_list[1]
         assert traffic_call[0][3] == 10  # 4th arg is count
 
-    @pytest.mark.order(6150)
     def test_auto_restore_skipped_when_auto_restore_false(self):
         """Test auto-restore is skipped when auto_restore=False."""
         stream_mgr = MagicMock()
@@ -613,7 +586,6 @@ class TestBufferOccupancyControllerAutoRestore(unittest.TestCase):
         assert send_packet_fn.call_count == 1
         assert send_packet_fn.call_args[0][3] == 10  # 4th arg is count
 
-    @pytest.mark.order(6160)
     def test_auto_restore_updates_actual_to_match_expected(self):
         """Test auto-restore updates actual count to match expected."""
         stream_mgr = MagicMock()
@@ -644,7 +616,6 @@ class TestBufferOccupancyControllerAutoRestore(unittest.TestCase):
         # After restore: actual = 500, after new traffic: actual = 510
         assert ctrl._actual_cached_packets[key] == 510
 
-    @pytest.mark.order(6170)
     def test_auto_restore_no_action_when_actual_equals_expected(self):
         """Test auto-restore does nothing when actual == expected."""
         stream_mgr = MagicMock()
@@ -673,7 +644,6 @@ class TestBufferOccupancyControllerAutoRestore(unittest.TestCase):
         # Only new traffic sent (no restoration needed)
         assert send_packet_fn.call_count == 1
 
-    @pytest.mark.order(6175)
     def test_auto_restore_handles_missing_packet(self):
         """Test auto-restore handles case when packet cannot be found."""
         stream_mgr = MagicMock()
@@ -707,7 +677,6 @@ class TestBufferOccupancyControllerAutoRestore(unittest.TestCase):
         assert send_packet_fn.call_count == 1
         assert send_packet_fn.call_args[0][3] == 10
 
-    @pytest.mark.order(6176)
     def test_auto_restore_warns_when_buffer_not_held(self):
         """Test auto-restore warns when destination buffer is not held during restoration."""
         stream_mgr = MagicMock()
@@ -742,11 +711,9 @@ class TestBufferOccupancyControllerAutoRestore(unittest.TestCase):
         assert ctrl._actual_cached_packets[key] == 200  # Still original value
 
 
-@pytest.mark.order(6180)
 class TestBufferOccupancyControllerIntegration(unittest.TestCase):
     """Test integration scenarios."""
 
-    @pytest.mark.order(6180)
     def test_multi_pg_workflow(self):
         """Test workflow with multiple PGs."""
         stream_mgr = MagicMock()
@@ -782,7 +749,6 @@ class TestBufferOccupancyControllerIntegration(unittest.TestCase):
         assert ctrl._actual_cached_packets[key_pg3] == 1000
         assert ctrl._actual_cached_packets[key_pg4] == 800
 
-    @pytest.mark.order(6190)
     def test_drain_and_restore_workflow(self):
         """Test drain followed by restore in next probing phase."""
         stream_mgr = MagicMock()
@@ -822,7 +788,6 @@ class TestBufferOccupancyControllerIntegration(unittest.TestCase):
         assert send_packet_fn.call_count == 2  # Restore call + traffic call
 
 
-@pytest.mark.order(6090)
 class TestDrainBufferIdempotency(unittest.TestCase):
     """
     Test drain_buffer idempotency — the fix for Mellanox KeyError.
@@ -845,7 +810,6 @@ class TestDrainBufferIdempotency(unittest.TestCase):
             asic_type="mellanox"
         )
 
-    @pytest.mark.order(6091)
     def test_drain_unheld_ports_is_noop(self):
         """Drain on ports never held → drain_buf_fn NOT called."""
         ctrl = self._make_ctrl()
@@ -854,7 +818,6 @@ class TestDrainBufferIdempotency(unittest.TestCase):
 
         self.drain_buf_fn.assert_not_called()
 
-    @pytest.mark.order(6092)
     def test_drain_mix_held_and_unheld(self):
         """Drain with mix of held/unheld → only held ports passed."""
         ctrl = self._make_ctrl()
@@ -867,7 +830,6 @@ class TestDrainBufferIdempotency(unittest.TestCase):
         called_ports = self.drain_buf_fn.call_args[0][2]  # 3rd positional arg
         assert called_ports == [10]
 
-    @pytest.mark.order(6093)
     def test_double_drain_is_noop(self):
         """Drain same port twice → second call is no-op."""
         ctrl = self._make_ctrl()
@@ -879,7 +841,6 @@ class TestDrainBufferIdempotency(unittest.TestCase):
         ctrl.drain_buffer([10])  # second drain — should be no-op
         assert self.drain_buf_fn.call_count == 1  # still 1
 
-    @pytest.mark.order(6094)
     def test_drain_empty_list_is_noop(self):
         """Drain with empty port list → drain_buf_fn NOT called."""
         ctrl = self._make_ctrl()
@@ -888,7 +849,6 @@ class TestDrainBufferIdempotency(unittest.TestCase):
 
         self.drain_buf_fn.assert_not_called()
 
-    @pytest.mark.order(6095)
     def test_drain_passes_last_port_flag(self):
         """Drain passes last_port kwarg to drain_buf_fn."""
         ctrl = self._make_ctrl()
@@ -899,7 +859,6 @@ class TestDrainBufferIdempotency(unittest.TestCase):
         self.drain_buf_fn.assert_called_once()
         assert self.drain_buf_fn.call_args[1]['last_port'] is True
 
-    @pytest.mark.order(6096)
     def test_state_tracking_after_idempotent_drain(self):
         """State is correct after various idempotent drain sequences."""
         ctrl = self._make_ctrl()

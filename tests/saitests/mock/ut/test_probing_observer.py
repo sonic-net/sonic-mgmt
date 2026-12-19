@@ -37,7 +37,6 @@ from probing_observer import ProbingObserver  # noqa: E402
 class TestProbingObserverStaticMethods:
     """Test suite for ProbingObserver static methods (console, trace)"""
 
-    @pytest.mark.order(8800)
     def test_console_with_log_message_available(self):
         """Test console() when sai_qos_tests.log_message is available"""
         mock_log_message = MagicMock()
@@ -47,7 +46,6 @@ class TestProbingObserverStaticMethods:
 
         mock_log_message.assert_called_once_with("test message", to_stderr=True)
 
-    @pytest.mark.order(8801)
     def test_console_fallback_to_stderr(self):
         """Test console() fallback to stderr when sai_qos_tests not available"""
         with patch('sys.stderr.write') as mock_write, \
@@ -60,7 +58,6 @@ class TestProbingObserverStaticMethods:
             mock_write.assert_called_once_with("fallback message\n")
             mock_flush.assert_called_once()
 
-    @pytest.mark.order(8802)
     def test_trace_with_log_message_available(self):
         """Test trace() when sai_qos_tests.log_message is available"""
         mock_log_message = MagicMock()
@@ -70,7 +67,6 @@ class TestProbingObserverStaticMethods:
 
         mock_log_message.assert_called_once_with("trace message", to_stderr=False)
 
-    @pytest.mark.order(8803)
     def test_trace_fallback_to_logging(self):
         """Test trace() fallback to logging when sai_qos_tests not available"""
         with patch('logging.info') as mock_logging_info:
@@ -99,7 +95,6 @@ class TestProbingObserverInit:
             }
         )
 
-    @pytest.mark.order(8804)
     def test_init_with_valid_config(self):
         """Test initialization with valid ObserverConfig"""
         self.setUp()
@@ -123,7 +118,6 @@ class TestProbingObserverInit:
         assert observer.current_window_upper is None
         assert observer.current_step_description == "NA"
 
-    @pytest.mark.order(8805)
     def test_init_converts_iteration_prefix_to_string(self):
         """Test that iteration_prefix is converted to string"""
         self.setUp()
@@ -140,13 +134,11 @@ class TestProbingObserverInit:
         observer3 = ProbingObserver("test", "1.2.3", observer_config=self.config)
         assert observer3.iteration_prefix == "1.2.3"
 
-    @pytest.mark.order(8806)
     def test_init_without_observer_config_raises_error(self):
         """Test initialization without observer_config raises ValueError"""
         with pytest.raises(ValueError, match="observer_config is required"):
             ProbingObserver(name="test", iteration_prefix=1, observer_config=None)
 
-    @pytest.mark.order(8807)
     def test_init_with_verbose_false(self):
         """Test initialization with verbose=False"""
         self.setUp()
@@ -179,7 +171,6 @@ class TestProbingObserverConfigAccess:
             observer_config=self.config
         )
 
-    @pytest.mark.order(8808)
     def test_get_config_field_existing_field(self):
         """Test _get_config_field returns existing field value"""
         self.setUp()
@@ -188,7 +179,6 @@ class TestProbingObserverConfigAccess:
         assert self.observer._get_config_field("strategy") == "binary search"
         assert self.observer._get_config_field("probe_target") == "ingress_drop"
 
-    @pytest.mark.order(8809)
     def test_get_config_field_missing_field_with_default(self):
         """Test _get_config_field returns default for missing field"""
         self.setUp()
@@ -197,7 +187,6 @@ class TestProbingObserverConfigAccess:
         assert self.observer._get_config_field("missing", None) is None
         assert self.observer._get_config_field("another", 42) == 42
 
-    @pytest.mark.order(8810)
     def test_get_config_field_missing_field_no_default(self):
         """Test _get_config_field returns None when no default provided"""
         self.setUp()
@@ -229,7 +218,6 @@ class TestProbingObserverIterationLifecycle:
             observer_config=self.config
         )
 
-    @pytest.mark.order(8811)
     def test_on_iteration_start_sets_timing_and_context(self):
         """Test on_iteration_start sets timing and context correctly"""
         self.setUp()
@@ -261,7 +249,6 @@ class TestProbingObserverIterationLifecycle:
             assert "exponential growth" in trace_msg
             assert "[window: 0-2000]" in trace_msg
 
-    @pytest.mark.order(8812)
     def test_on_iteration_start_with_verbose_false(self):
         """Test on_iteration_start with verbose=False doesn't trace"""
         self.setUp()
@@ -272,7 +259,6 @@ class TestProbingObserverIterationLifecycle:
 
             mock_trace.assert_not_called()
 
-    @pytest.mark.order(8813)
     def test_on_iteration_start_without_window_bounds(self):
         """Test on_iteration_start with None window bounds"""
         self.setUp()
@@ -294,7 +280,6 @@ class TestProbingObserverIterationLifecycle:
             assert "pfc_xoff iteration 2" in trace_msg
             assert "Testing 500 packets" in trace_msg
 
-    @pytest.mark.order(8814)
     def test_build_context_info_with_valid_template(self):
         """Test _build_context_info formats template correctly"""
         self.setUp()
@@ -302,7 +287,6 @@ class TestProbingObserverIterationLifecycle:
         context = self.observer._build_context_info(100, 200)
         assert context == " [window: 100-200]"
 
-    @pytest.mark.order(8815)
     def test_build_context_info_with_no_template(self):
         """Test _build_context_info returns empty string when no template"""
         self.setUp()
@@ -320,7 +304,6 @@ class TestProbingObserverIterationLifecycle:
         context = observer._build_context_info(100, 200)
         assert context == ""
 
-    @pytest.mark.order(8816)
     def test_build_context_info_with_invalid_template(self):
         """Test _build_context_info handles invalid template gracefully"""
         self.setUp()
@@ -339,7 +322,6 @@ class TestProbingObserverIterationLifecycle:
         context = observer._build_context_info(100, 200)
         assert context == ""  # Should return empty on error
 
-    @pytest.mark.order(8817)
     def test_on_iteration_complete_first_iteration(self):
         """Test on_iteration_complete for first iteration (prints header)"""
         self.setUp()
@@ -380,7 +362,6 @@ class TestProbingObserverIterationLifecycle:
             trace_msg = mock_trace.call_args[0][0]
             assert "pfc_xoff result: unreached" in trace_msg
 
-    @pytest.mark.order(8818)
     def test_on_iteration_complete_subsequent_iterations(self):
         """Test on_iteration_complete for iterations after first (no header)"""
         self.setUp()
@@ -412,7 +393,6 @@ class TestProbingObserverIterationLifecycle:
             assert len(self.observer.iteration_times) == 2
             assert total_time == sum(self.observer.iteration_times)
 
-    @pytest.mark.order(8819)
     def test_on_iteration_complete_without_start_time(self):
         """Test on_iteration_complete when iteration_start_time is None"""
         self.setUp()
@@ -436,7 +416,6 @@ class TestProbingObserverIterationLifecycle:
                 None, None, 0.0
             )
 
-    @pytest.mark.order(8820)
     def test_on_iteration_complete_with_verbose_false(self):
         """Test on_iteration_complete with verbose=False doesn't trace"""
         self.setUp()
@@ -471,7 +450,6 @@ class TestProbingObserverErrorHandling:
             observer_config=self.config
         )
 
-    @pytest.mark.order(8821)
     def test_on_error_appends_to_errors_list(self):
         """Test on_error appends error message to errors list"""
         self.setUp()
@@ -484,7 +462,6 @@ class TestProbingObserverErrorHandling:
             assert self.observer.errors[0] == "First error"
             assert self.observer.errors[1] == "Second error"
 
-    @pytest.mark.order(8822)
     def test_on_error_traces_message(self):
         """Test on_error traces error message when verbose=True"""
         self.setUp()
@@ -494,7 +471,6 @@ class TestProbingObserverErrorHandling:
 
             mock_trace.assert_called_once_with("ERROR: Test error message")
 
-    @pytest.mark.order(8823)
     def test_on_error_with_verbose_false(self):
         """Test on_error still appends errors when verbose=False"""
         self.setUp()
@@ -533,7 +509,6 @@ class TestProbingObserverMarkdownTableGeneration:
             observer_config=self.config
         )
 
-    @pytest.mark.order(8824)
     def test_print_markdown_table_header(self):
         """Test _print_markdown_table_header outputs correct format"""
         self.setUp()
@@ -563,7 +538,6 @@ class TestProbingObserverMarkdownTableGeneration:
             separator_call = mock_console.call_args_list[2][0][0]
             assert "---" in separator_call
 
-    @pytest.mark.order(8825)
     def test_print_markdown_table_header_with_custom_check_column(self):
         """Test header uses custom check_column_title from config"""
         self.setUp()
@@ -584,7 +558,6 @@ class TestProbingObserverMarkdownTableGeneration:
             header_call = mock_console.call_args_list[1][0][0]
             assert "Dropped" in header_call  # Custom title used
 
-    @pytest.mark.order(8826)
     def test_print_markdown_table_header_with_default_check_column(self):
         """Test header uses default 'Check' when check_column_title not in config"""
         self.setUp()
@@ -605,7 +578,6 @@ class TestProbingObserverMarkdownTableGeneration:
             header_call = mock_console.call_args_list[1][0][0]
             assert "Check" in header_call
 
-    @pytest.mark.order(8827)
     def test_print_markdown_table_row_with_all_values(self):
         """Test _print_markdown_table_row with all values present"""
         self.setUp()
@@ -639,7 +611,6 @@ class TestProbingObserverMarkdownTableGeneration:
             assert "reached" in row  # outcome (lowercase)
             assert "0.12" in row  # execution time (formatted to 2 decimals)
 
-    @pytest.mark.order(8828)
     def test_print_markdown_table_row_with_none_values(self):
         """Test _print_markdown_table_row handles None values correctly"""
         self.setUp()
@@ -665,7 +636,6 @@ class TestProbingObserverMarkdownTableGeneration:
             assert "failed" in row  # outcome (lowercase)
             assert "1.50" in row  # total time
 
-    @pytest.mark.order(8829)
     def test_print_markdown_table_row_iteration_prefix_formatting(self):
         """Test iteration prefix formatting (hierarchical iteration numbers)"""
         self.setUp()
@@ -691,7 +661,6 @@ class TestProbingObserverMarkdownTableGeneration:
                 row = mock_console.call_args[0][0]
                 assert expected in row
 
-    @pytest.mark.order(8830)
     def test_print_markdown_table_row_without_table_column_mapping_raises_error(self):
         """Test _print_markdown_table_row raises error when table_column_mapping missing"""
         self.setUp()
@@ -711,7 +680,6 @@ class TestProbingObserverMarkdownTableGeneration:
                 1, 100, IterationOutcome.REACHED, 0.1, 0, 100, 0.1
             )
 
-    @pytest.mark.order(8831)
     def test_print_markdown_table_row_with_constant_mapping(self):
         """Test _print_markdown_table_row with constant value in mapping"""
         self.setUp()
@@ -748,7 +716,6 @@ class TestProbingObserverMarkdownTableGeneration:
 class TestProbingObserverStaticReportMethods:
     """Test suite for static reporting methods"""
 
-    @pytest.mark.order(8832)
     def test_report_probing_result_success_point(self):
         """Test report_probing_result with successful point result"""
         mock_result = MagicMock()
@@ -766,7 +733,6 @@ class TestProbingObserverStaticReportMethods:
             assert "[995, 1005]" in msg
             assert "pkt" in msg
 
-    @pytest.mark.order(8833)
     def test_report_probing_result_success_range(self):
         """Test report_probing_result with successful range result"""
         mock_result = MagicMock()
@@ -784,7 +750,6 @@ class TestProbingObserverStaticReportMethods:
             assert "[1000, 2000]" in msg
             assert "pkt" in msg
 
-    @pytest.mark.order(8834)
     def test_report_probing_result_failure(self):
         """Test report_probing_result with failed result"""
         mock_result = MagicMock()
@@ -797,7 +762,6 @@ class TestProbingObserverStaticReportMethods:
             assert "Test probing result" in msg
             assert "failed" in msg
 
-    @pytest.mark.order(8835)
     def test_report_probing_result_custom_unit(self):
         """Test report_probing_result with custom unit"""
         mock_result = MagicMock()
@@ -813,7 +777,6 @@ class TestProbingObserverStaticReportMethods:
             assert "cells" in msg
             assert "pkt" not in msg
 
-    @pytest.mark.order(8836)
     def test_report_validation_result_point_probing(self):
         """Test report_validation_result for point probing"""
         mock_result = MagicMock()
@@ -842,7 +805,6 @@ class TestProbingObserverStaticReportMethods:
             assert "Delta          :" in msg
             assert "2 pkt" in msg  # |1000 - 998|
 
-    @pytest.mark.order(8837)
     def test_report_validation_result_range_probing(self):
         """Test report_validation_result for range probing"""
         mock_result = MagicMock()
@@ -873,7 +835,6 @@ class TestProbingObserverStaticReportMethods:
             assert "100 pkt" in msg  # 1050 - 950
             assert "50 pkt" in msg   # round(1000 * 0.05)
 
-    @pytest.mark.order(8838)
     def test_report_validation_result_with_custom_unit(self):
         """Test report_validation_result with custom unit"""
         mock_result = MagicMock()
@@ -896,7 +857,6 @@ class TestProbingObserverStaticReportMethods:
             assert "pkt" not in msg
             assert "Expected       : 105 cells" in msg
 
-    @pytest.mark.order(8839)
     def test_report_validation_result_point_without_precision_range(self):
         """Test report_validation_result point probing without precision_range"""
         mock_result = MagicMock()
@@ -916,7 +876,6 @@ class TestProbingObserverStaticReportMethods:
             msg = mock_console.call_args[0][0]
             assert "Precision range: N/A" in msg
 
-    @pytest.mark.order(8840)
     def test_report_validation_result_range_without_precision_ratio(self):
         """Test report_validation_result range probing without precision_ratio"""
         mock_result = MagicMock()

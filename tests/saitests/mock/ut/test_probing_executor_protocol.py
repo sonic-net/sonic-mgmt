@@ -24,11 +24,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../probe"))
 from probing_executor_protocol import ProbingExecutorProtocol  # noqa: E402
 
 
-@pytest.mark.order(7500)
 class TestProbingExecutorProtocol(unittest.TestCase):
     """Test ProbingExecutorProtocol structure and usage."""
 
-    @pytest.mark.order(7500)
     def test_protocol_is_runtime_checkable(self):
         """Test that ProbingExecutorProtocol is runtime checkable."""
         # Verify protocol can do isinstance checks (runtime_checkable feature)
@@ -45,7 +43,6 @@ class TestProbingExecutorProtocol(unittest.TestCase):
         # This will only work if @runtime_checkable was applied
         assert isinstance(TestImpl(), ProbingExecutorProtocol)
 
-    @pytest.mark.order(7510)
     def test_protocol_has_required_methods(self):
         """Test that Protocol defines required methods."""
         # Check prepare method exists
@@ -54,7 +51,6 @@ class TestProbingExecutorProtocol(unittest.TestCase):
         # Check check method exists
         assert hasattr(ProbingExecutorProtocol, 'check')
 
-    @pytest.mark.order(7520)
     def test_valid_implementation_satisfies_protocol(self):
         """Test that a valid implementation satisfies the protocol."""
 
@@ -76,7 +72,6 @@ class TestProbingExecutorProtocol(unittest.TestCase):
         # Verify instance satisfies protocol
         assert isinstance(executor, ProbingExecutorProtocol)
 
-    @pytest.mark.order(7530)
     def test_invalid_implementation_fails_protocol(self):
         """Test that implementation without required methods fails protocol check."""
 
@@ -93,7 +88,6 @@ class TestProbingExecutorProtocol(unittest.TestCase):
         # Verify instance does NOT satisfy protocol
         assert not isinstance(executor, ProbingExecutorProtocol)
 
-    @pytest.mark.order(7540)
     def test_prepare_method_signature(self):
         """Test prepare method has correct signature."""
 
@@ -103,7 +97,6 @@ class TestProbingExecutorProtocol(unittest.TestCase):
         # Verify it exists and is callable
         assert callable(prepare_method)
 
-    @pytest.mark.order(7550)
     def test_check_method_signature(self):
         """Test check method has correct signature."""
 
@@ -113,7 +106,6 @@ class TestProbingExecutorProtocol(unittest.TestCase):
         # Verify it exists and is callable
         assert callable(check_method)
 
-    @pytest.mark.order(7560)
     def test_protocol_can_be_used_as_type_hint(self):
         """Test that protocol can be used in type hints."""
 
@@ -135,19 +127,16 @@ class TestProbingExecutorProtocol(unittest.TestCase):
         # Verify function accepts valid executor
         assert process_executor(executor) is True
 
-    @pytest.mark.order(7570)
     def test_prepare_method_has_documentation(self):
         """Test that prepare method has proper documentation."""
         assert ProbingExecutorProtocol.prepare.__doc__ is not None
         assert "Ensures clean buffer state" in ProbingExecutorProtocol.prepare.__doc__
 
-    @pytest.mark.order(7580)
     def test_check_method_has_documentation(self):
         """Test that check method has proper documentation."""
         assert ProbingExecutorProtocol.check.__doc__ is not None
         assert "5-step verification process" in ProbingExecutorProtocol.check.__doc__
 
-    @pytest.mark.order(7590)
     def test_protocol_method_ellipsis_prepare(self):
         """Test that protocol methods use ellipsis as implementation."""
         # Access the prepare method's code to cover the ellipsis line
@@ -155,7 +144,6 @@ class TestProbingExecutorProtocol(unittest.TestCase):
         source = inspect.getsource(ProbingExecutorProtocol.prepare)
         assert "..." in source
 
-    @pytest.mark.order(7600)
     def test_protocol_method_ellipsis_check(self):
         """Test that protocol methods use ellipsis as implementation."""
         # Access the check method's code to cover the ellipsis line

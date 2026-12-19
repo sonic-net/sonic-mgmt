@@ -43,7 +43,6 @@ class TestIngressDropProbingExecutor:
         self.mock_ptftest.asic_type = "broadcom"
         self.mock_ptftest.cnt_pg_idx = 5  # PG 3 + 2
 
-    @pytest.mark.order(8800)
     def test_init_with_default_parameters(self):
         """Test initialization with default parameters"""
         from ingress_drop_probing_executor import IngressDropProbingExecutor
@@ -59,7 +58,6 @@ class TestIngressDropProbingExecutor:
         assert executor.name == ""
         assert executor.counter_mode == 'port_drop'  # Default counter mode
 
-    @pytest.mark.order(8801)
     def test_init_with_pg_counter_enabled(self):
         """Test initialization with PG counter strategy via counter_mode param"""
         from ingress_drop_probing_executor import IngressDropProbingExecutor
@@ -74,7 +72,6 @@ class TestIngressDropProbingExecutor:
         assert executor.counter_mode == 'pg_drop'
         assert executor.verbose is True
 
-    @pytest.mark.order(8802)
     def test_init_with_custom_name(self):
         """Test initialization with custom executor name"""
         from ingress_drop_probing_executor import IngressDropProbingExecutor
@@ -87,7 +84,6 @@ class TestIngressDropProbingExecutor:
 
         assert executor.name == "upper_bound"
 
-    @pytest.mark.order(8803)
     @patch('ingress_drop_probing_executor.time.sleep')
     def test_prepare_calls_buffer_ctrl(self, mock_sleep):
         """Test prepare() calls buffer_ctrl.drain_buffer and hold_buffer"""
@@ -106,7 +102,6 @@ class TestIngressDropProbingExecutor:
         # Verify sleep was called (PORT_TX_CTRL_DELAY)
         assert mock_sleep.call_count == 2
 
-    @pytest.mark.order(8804)
     @patch('ingress_drop_probing_executor.time.sleep')
     def test_prepare_verbose_logging(self, mock_sleep):
         """Test prepare() with verbose logging"""
@@ -122,7 +117,6 @@ class TestIngressDropProbingExecutor:
         # Should not raise any exceptions
         assert True
 
-    @pytest.mark.order(8805)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -149,7 +143,6 @@ class TestIngressDropProbingExecutor:
         # Verify traffic was sent
         self.mock_ptftest.buffer_ctrl.send_traffic.assert_called_once_with(24, 28, 500)
 
-    @pytest.mark.order(8806)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -179,7 +172,6 @@ class TestIngressDropProbingExecutor:
         assert success is True
         assert detected is True
 
-    @pytest.mark.order(8807)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -216,7 +208,6 @@ class TestIngressDropProbingExecutor:
         assert success is True, f"Expected success=True, got {success}"
         assert detected is True, f"Expected detected=True, got {detected}"
 
-    @pytest.mark.order(8808)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_pg_drop_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -244,7 +235,6 @@ class TestIngressDropProbingExecutor:
         # Verify PG counter was read
         assert mock_read_pg.call_count == 2
 
-    @pytest.mark.order(8809)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -272,7 +262,6 @@ class TestIngressDropProbingExecutor:
         assert success is True  # Consistent results
         assert detected is False  # All attempts show no drop
 
-    @pytest.mark.order(8810)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -303,7 +292,6 @@ class TestIngressDropProbingExecutor:
         assert success is False  # Inconsistent = failure
         assert detected is False
 
-    @pytest.mark.order(8811)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -329,7 +317,6 @@ class TestIngressDropProbingExecutor:
         # But send_traffic should still be called
         self.mock_ptftest.buffer_ctrl.send_traffic.assert_called_once()
 
-    @pytest.mark.order(8812)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -353,7 +340,6 @@ class TestIngressDropProbingExecutor:
         self.mock_ptftest.buffer_ctrl.send_traffic.assert_not_called()
         assert detected is False
 
-    @pytest.mark.order(8813)
     def test_check_without_observer_raises_error(self):
         """Test check() requires observer (Step3.3.6)"""
         from ingress_drop_probing_executor import IngressDropProbingExecutor
@@ -366,7 +352,6 @@ class TestIngressDropProbingExecutor:
         with pytest.raises(AssertionError, match="Observer is required"):
             executor.check(24, 28, 1000)
 
-    @pytest.mark.order(8814)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -391,7 +376,6 @@ class TestIngressDropProbingExecutor:
             24, 28, 1000, pg=3, queue=5, vlan=100
         )
 
-    @pytest.mark.order(8815)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -416,7 +400,6 @@ class TestIngressDropProbingExecutor:
         assert success is True
         assert detected is True
 
-    @pytest.mark.order(8816)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -438,7 +421,6 @@ class TestIngressDropProbingExecutor:
         assert success is False
         assert detected is False
 
-    @pytest.mark.order(8817)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -477,7 +459,6 @@ class TestIngressDropProbingExecutor:
         assert success is True
         assert detected is False
 
-    @pytest.mark.order(8818)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -511,7 +492,6 @@ class TestIngressDropProbingExecutor:
         assert success is False
         assert detected is False
 
-    @pytest.mark.order(8819)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -529,7 +509,6 @@ class TestIngressDropProbingExecutor:
         success, detected = executor.check(24, 28, 1000)
         assert (success, detected) == (True, True)
 
-    @pytest.mark.order(8820)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -547,7 +526,6 @@ class TestIngressDropProbingExecutor:
         success, detected = executor.check(24, 28, 1000)
         assert (success, detected) == (True, False)
 
-    @pytest.mark.order(8821)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -565,7 +543,6 @@ class TestIngressDropProbingExecutor:
         success, detected = executor.check(24, 28, 1000, attempts=2)
         assert (success, detected) == (True, True)
 
-    @pytest.mark.order(8822)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -583,7 +560,6 @@ class TestIngressDropProbingExecutor:
         success, detected = executor.check(24, 28, 1000, attempts=2)
         assert (success, detected) == (True, False)
 
-    @pytest.mark.order(8823)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -601,7 +577,6 @@ class TestIngressDropProbingExecutor:
         success, detected = executor.check(24, 28, 1000, attempts=2)
         assert (success, detected) == (False, False)
 
-    @pytest.mark.order(8824)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -619,7 +594,6 @@ class TestIngressDropProbingExecutor:
         success, detected = executor.check(24, 28, 1000, attempts=2)
         assert (success, detected) == (False, False)
 
-    @pytest.mark.order(8825)
     def test_init_with_port_buffer_drop_mode(self):
         """Test init with counter_mode='port_buffer_drop'"""
         print("\n=== Testing init with counter_mode='port_buffer_drop' ===")
@@ -636,7 +610,6 @@ class TestIngressDropProbingExecutor:
         assert executor.counter_mode == 'port_buffer_drop'
         print("[OK] port_buffer_drop mode set correctly")
 
-    @pytest.mark.order(8826)
     def test_init_with_pg_drop_mode(self):
         """Test init with counter_mode='pg_drop'"""
         print("\n=== Testing init with counter_mode='pg_drop' ===")
@@ -653,7 +626,6 @@ class TestIngressDropProbingExecutor:
         assert executor.counter_mode == 'pg_drop'
         print("[OK] pg_drop mode set correctly")
 
-    @pytest.mark.order(8829)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -692,7 +664,6 @@ class TestIngressDropProbingExecutor:
         assert detected is True, f"Expected detected=True, got {detected}"
         print("[OK] port_buffer_drop mode detected drop via INGRESS_PORT_BUFFER_DROP only")
 
-    @pytest.mark.order(8830)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -736,7 +707,6 @@ class TestIngressDropProbingExecutor:
         assert detected is False, f"Expected detected=False, got {detected}"
         print("[OK] port_buffer_drop mode ignores INGRESS_DROP, no drop detected")
 
-    @pytest.mark.order(8831)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
     @patch('ingress_drop_probing_executor.time.sleep')
@@ -778,7 +748,6 @@ class TestIngressDropProbingExecutor:
         assert detected is True, "Expected detected=True via INGRESS_DROP"
         print("[OK] port_drop mode detects drop via INGRESS_DROP")
 
-    @pytest.mark.order(8832)
     def test_init_no_counter_mode_attr_defaults_port_drop(self):
         """Test init when ptftest has no ingress_drop_counter_mode attr → port_drop"""
         print("\n=== Testing init with no ingress_drop_counter_mode attr ===")
@@ -805,7 +774,6 @@ class TestIngressDropProbingExecutor:
         assert executor.counter_mode == 'port_drop'
         print("[OK] Missing attr defaults to port_drop")
 
-    @pytest.mark.order(8833)
     def test_init_with_invalid_counter_mode_raises(self):
         """Test init with invalid counter_mode raises ValueError"""
         from ingress_drop_probing_executor import IngressDropProbingExecutor

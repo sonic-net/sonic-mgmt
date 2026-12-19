@@ -45,7 +45,6 @@ def get_clean_classes():
     )
 
 
-@pytest.mark.order(3500)
 class TestPortInfo(unittest.TestCase):
     """Test PortInfo class."""
 
@@ -57,7 +56,6 @@ class TestPortInfo(unittest.TestCase):
         self.StreamManager = StreamManager
         self.determine_traffic_dmac = determine_traffic_dmac
 
-    @pytest.mark.order(3500)
     def test_port_info_initialization(self):
         """Test PortInfo initializes with all required attributes."""
         port = self.PortInfo(port_id=11, mac="00:11:22:33:44:55", ip="10.0.0.1", vlan=100)
@@ -68,7 +66,6 @@ class TestPortInfo(unittest.TestCase):
         assert port.vlan == 100
         assert port.actual_port_id is None  # Not set initially
 
-    @pytest.mark.order(3510)
     def test_port_info_without_vlan(self):
         """Test PortInfo works without VLAN."""
         port = self.PortInfo(port_id=24, mac="aa:bb:cc:dd:ee:ff", ip="192.168.1.1")
@@ -76,7 +73,6 @@ class TestPortInfo(unittest.TestCase):
         assert port.original_port_id == 24
         assert port.vlan is None
 
-    @pytest.mark.order(3520)
     def test_port_id_property_returns_original_when_actual_not_set(self):
         """Test port_id property returns original_port_id when actual not set."""
         port = self.PortInfo(port_id=11, mac="00:11:22:33:44:55", ip="10.0.0.1")
@@ -84,7 +80,6 @@ class TestPortInfo(unittest.TestCase):
         assert port.port_id == 11
         assert port.actual_port_id is None
 
-    @pytest.mark.order(3530)
     def test_port_id_property_returns_actual_when_set(self):
         """Test port_id property returns actual_port_id when set (e.g., LAG scenario)."""
         port = self.PortInfo(port_id=11, mac="00:11:22:33:44:55", ip="10.0.0.1")
@@ -96,7 +91,6 @@ class TestPortInfo(unittest.TestCase):
         assert port.original_port_id == 11  # Original unchanged
 
 
-@pytest.mark.order(3540)
 class TestFlowConfig(unittest.TestCase):
     """Test FlowConfig class."""
 
@@ -108,7 +102,6 @@ class TestFlowConfig(unittest.TestCase):
         self.StreamManager = StreamManager
         self.determine_traffic_dmac = determine_traffic_dmac
 
-    @pytest.mark.order(3540)
     def test_flow_config_initialization(self):
         """Test FlowConfig initializes with all attributes."""
         src = self.PortInfo(port_id=11, mac="00:11:22:33:44:55", ip="10.0.0.1")
@@ -125,7 +118,6 @@ class TestFlowConfig(unittest.TestCase):
         assert flow.length == 1024
         assert flow.pkt is None  # Not generated yet
 
-    @pytest.mark.order(3550)
     def test_flow_config_defaults(self):
         """Test FlowConfig uses default values for optional parameters."""
         src = self.PortInfo(port_id=11, mac="00:11:22:33:44:55", ip="10.0.0.1")
@@ -140,7 +132,6 @@ class TestFlowConfig(unittest.TestCase):
         assert flow.length == 64
 
 
-@pytest.mark.order(3560)
 class TestStreamManagerInitialization(unittest.TestCase):
     """Test StreamManager initialization."""
 
@@ -152,7 +143,6 @@ class TestStreamManagerInitialization(unittest.TestCase):
         self.StreamManager = StreamManager
         self.determine_traffic_dmac = determine_traffic_dmac
 
-    @pytest.mark.order(3560)
     def test_initialization_with_provided_functions(self):
         """Test StreamManager initializes with provided functions."""
         pkt_constructor = MagicMock()
@@ -164,7 +154,6 @@ class TestStreamManagerInitialization(unittest.TestCase):
         assert mgr.rx_port_resolver == rx_resolver
         assert len(mgr.flows) == 0
 
-    @pytest.mark.order(3570)
     def test_initialization_without_functions(self):
         """Test StreamManager initializes without functions (uses defaults)."""
         mgr = self.StreamManager()
@@ -173,7 +162,6 @@ class TestStreamManagerInitialization(unittest.TestCase):
         assert mgr.packet_constructor is not None
         assert mgr.rx_port_resolver is not None
 
-    @pytest.mark.order(3580)
     def test_default_packet_constructor_raises_not_implemented(self):
         """Test default packet constructor raises NotImplementedError."""
         mgr = self.StreamManager()
@@ -181,7 +169,6 @@ class TestStreamManagerInitialization(unittest.TestCase):
         with pytest.raises(NotImplementedError):
             mgr.packet_constructor()
 
-    @pytest.mark.order(3590)
     def test_default_rx_port_resolver_raises_not_implemented(self):
         """Test default RX port resolver raises NotImplementedError."""
         mgr = self.StreamManager()
@@ -190,7 +177,6 @@ class TestStreamManagerInitialization(unittest.TestCase):
             mgr.rx_port_resolver()
 
 
-@pytest.mark.order(3600)
 class TestStreamManagerAddFlow(unittest.TestCase):
     """Test StreamManager add_flow functionality."""
 
@@ -202,7 +188,6 @@ class TestStreamManagerAddFlow(unittest.TestCase):
         self.StreamManager = StreamManager
         self.determine_traffic_dmac = determine_traffic_dmac
 
-    @pytest.mark.order(3600)
     def test_add_flow_without_traffic_keys(self):
         """Test adding flow without traffic keys (port-based flow)."""
         mgr = self.StreamManager(packet_constructor=MagicMock(), rx_port_resolver=MagicMock())
@@ -219,7 +204,6 @@ class TestStreamManagerAddFlow(unittest.TestCase):
         assert key in mgr.flows
         assert mgr.flows[key] == flow
 
-    @pytest.mark.order(3610)
     def test_add_flow_with_pg_key(self):
         """Test adding flow with PG traffic key."""
         mgr = self.StreamManager(packet_constructor=MagicMock(), rx_port_resolver=MagicMock())
@@ -235,7 +219,6 @@ class TestStreamManagerAddFlow(unittest.TestCase):
         assert key in mgr.flows
         assert mgr.flows[key] == flow
 
-    @pytest.mark.order(3620)
     def test_add_multiple_flows_with_different_keys(self):
         """Test adding multiple flows with different traffic keys."""
         mgr = self.StreamManager(packet_constructor=MagicMock(), rx_port_resolver=MagicMock())
@@ -255,7 +238,6 @@ class TestStreamManagerAddFlow(unittest.TestCase):
         assert (11, 24, frozenset([('pg', 3)])) in mgr.flows
         assert (11, 24, frozenset([('pg', 4)])) in mgr.flows
 
-    @pytest.mark.order(3630)
     def test_add_flow_multiple_traffic_keys(self):
         """Test adding flow with multiple traffic keys."""
         mgr = self.StreamManager(packet_constructor=MagicMock(), rx_port_resolver=MagicMock())
@@ -271,7 +253,6 @@ class TestStreamManagerAddFlow(unittest.TestCase):
         assert key in mgr.flows
 
 
-@pytest.mark.order(3640)
 class TestStreamManagerGeneratePackets(unittest.TestCase):
     """Test StreamManager generate_packets functionality."""
 
@@ -283,7 +264,6 @@ class TestStreamManagerGeneratePackets(unittest.TestCase):
         self.StreamManager = StreamManager
         self.determine_traffic_dmac = determine_traffic_dmac
 
-    @pytest.mark.order(3640)
     def test_generate_packets_calls_constructor(self):
         """Test generate_packets calls packet constructor for each flow."""
         pkt_constructor = MagicMock(return_value=b"test_packet")
@@ -314,7 +294,6 @@ class TestStreamManagerGeneratePackets(unittest.TestCase):
         # Verify packet assigned to flow
         assert flow.pkt == b"test_packet"
 
-    @pytest.mark.order(3650)
     def test_generate_packets_calls_rx_resolver(self):
         """Test generate_packets calls RX port resolver for each flow."""
         pkt_constructor = MagicMock(return_value=b"packet")
@@ -342,7 +321,6 @@ class TestStreamManagerGeneratePackets(unittest.TestCase):
         # Verify actual port ID updated
         assert dst.actual_port_id == 26
 
-    @pytest.mark.order(3660)
     def test_generate_packets_multiple_flows(self):
         """Test generate_packets handles multiple flows correctly."""
         pkt_constructor = MagicMock(side_effect=[b"pkt1", b"pkt2"])
@@ -370,7 +348,6 @@ class TestStreamManagerGeneratePackets(unittest.TestCase):
         assert rx_resolver.call_count == 2
 
 
-@pytest.mark.order(3670)
 class TestStreamManagerGetPortIds(unittest.TestCase):
     """Test StreamManager get_port_ids functionality."""
 
@@ -382,7 +359,6 @@ class TestStreamManagerGetPortIds(unittest.TestCase):
         self.StreamManager = StreamManager
         self.determine_traffic_dmac = determine_traffic_dmac
 
-    @pytest.mark.order(3670)
     def test_get_port_ids_all(self):
         """Test get_port_ids returns all port IDs."""
         mgr = self.StreamManager(packet_constructor=MagicMock(), rx_port_resolver=MagicMock())
@@ -400,7 +376,6 @@ class TestStreamManagerGetPortIds(unittest.TestCase):
         # Should have all 4 unique ports
         assert set(port_ids) == {11, 12, 24, 28}
 
-    @pytest.mark.order(3680)
     def test_get_port_ids_src_only(self):
         """Test get_port_ids returns only source port IDs."""
         mgr = self.StreamManager(packet_constructor=MagicMock(), rx_port_resolver=MagicMock())
@@ -417,7 +392,6 @@ class TestStreamManagerGetPortIds(unittest.TestCase):
         # Should have only source ports
         assert set(port_ids) == {11, 12}
 
-    @pytest.mark.order(3690)
     def test_get_port_ids_dst_only(self):
         """Test get_port_ids returns only destination port IDs."""
         mgr = self.StreamManager(packet_constructor=MagicMock(), rx_port_resolver=MagicMock())
@@ -434,7 +408,6 @@ class TestStreamManagerGetPortIds(unittest.TestCase):
         # Should have only destination ports
         assert set(port_ids) == {24, 28}
 
-    @pytest.mark.order(3700)
     def test_get_port_ids_invalid_type_raises_error(self):
         """Test get_port_ids raises error for invalid type."""
         mgr = self.StreamManager(packet_constructor=MagicMock(), rx_port_resolver=MagicMock())
@@ -445,7 +418,6 @@ class TestStreamManagerGetPortIds(unittest.TestCase):
         assert "Invalid type" in str(exc_info.value)
 
 
-@pytest.mark.order(3710)
 class TestStreamManagerGetPacket(unittest.TestCase):
     """Test StreamManager get_packet functionality."""
 
@@ -457,7 +429,6 @@ class TestStreamManagerGetPacket(unittest.TestCase):
         self.StreamManager = StreamManager
         self.determine_traffic_dmac = determine_traffic_dmac
 
-    @pytest.mark.order(3710)
     def test_get_packet_without_traffic_keys(self):
         """Test get_packet retrieves packet for port-based flow."""
         pkt_constructor = MagicMock(return_value=b"test_packet")
@@ -474,7 +445,6 @@ class TestStreamManagerGetPacket(unittest.TestCase):
 
         assert pkt == b"test_packet"
 
-    @pytest.mark.order(3720)
     def test_get_packet_with_pg_key(self):
         """Test get_packet retrieves packet for PG-based flow."""
         pkt_constructor = MagicMock(return_value=b"pg3_packet")
@@ -491,7 +461,6 @@ class TestStreamManagerGetPacket(unittest.TestCase):
 
         assert pkt == b"pg3_packet"
 
-    @pytest.mark.order(3730)
     def test_get_packet_returns_none_when_not_found(self):
         """Test get_packet returns None when flow not found."""
         mgr = self.StreamManager(packet_constructor=MagicMock(), rx_port_resolver=MagicMock())
@@ -507,7 +476,6 @@ class TestStreamManagerGetPacket(unittest.TestCase):
 
         assert pkt is None
 
-    @pytest.mark.order(3740)
     def test_get_packet_differentiates_traffic_keys(self):
         """Test get_packet correctly differentiates flows with different traffic keys."""
         mgr = self.StreamManager(
@@ -529,7 +497,6 @@ class TestStreamManagerGetPacket(unittest.TestCase):
         assert mgr.get_packet(11, 24, pg=3) == b"pkt_pg3"
         assert mgr.get_packet(11, 24, pg=4) == b"pkt_pg4"
 
-    @pytest.mark.order(3745)
     def test_get_packet_with_lag_resolved_port(self):
         """Test get_packet works with both original and LAG-resolved dst port.
 
@@ -561,7 +528,6 @@ class TestStreamManagerGetPacket(unittest.TestCase):
         assert mgr.get_packet(11, 24) == b"lag_packet", \
             "get_packet must still find flow via original dst port"
 
-    @pytest.mark.order(3746)
     def test_get_packet_with_lag_resolved_port_and_traffic_keys(self):
         """Test LAG dual-key lookup works with PG-based traffic keys."""
         pkt_constructor = MagicMock(return_value=b"lag_pg3_pkt")
@@ -587,7 +553,6 @@ class TestStreamManagerGetPacket(unittest.TestCase):
         # Wrong traffic key should still miss
         assert mgr.get_packet(11, 17, pg=4) is None
 
-    @pytest.mark.order(3747)
     def test_get_packet_no_alias_when_ports_match(self):
         """Test no extra alias created when resolved port == original port."""
         pkt_constructor = MagicMock(return_value=b"same_port_pkt")
@@ -610,7 +575,6 @@ class TestStreamManagerGetPacket(unittest.TestCase):
         assert mgr.get_packet(11, 24) == b"same_port_pkt"
 
 
-@pytest.mark.order(3750)
 class TestDetermineTrafficDmac(unittest.TestCase):
     """Test determine_traffic_dmac helper function."""
 
@@ -622,7 +586,6 @@ class TestDetermineTrafficDmac(unittest.TestCase):
         self.StreamManager = StreamManager
         self.determine_traffic_dmac = determine_traffic_dmac
 
-    @pytest.mark.order(3750)
     def test_determine_dmac_dualtor_with_def_vlan_mac(self):
         """Test determine_traffic_dmac returns def_vlan_mac for dual-ToR."""
         dmac = self.determine_traffic_dmac(
@@ -634,7 +597,6 @@ class TestDetermineTrafficDmac(unittest.TestCase):
 
         assert dmac == "ff:ee:dd:cc:bb:aa"
 
-    @pytest.mark.order(3760)
     def test_determine_dmac_dualtor_without_def_vlan_mac(self):
         """Test determine_traffic_dmac returns router_mac when def_vlan_mac is None."""
         dmac = self.determine_traffic_dmac(
@@ -646,7 +608,6 @@ class TestDetermineTrafficDmac(unittest.TestCase):
 
         assert dmac == "aa:bb:cc:dd:ee:ff"
 
-    @pytest.mark.order(3770)
     def test_determine_dmac_not_dualtor_with_router_mac(self):
         """Test determine_traffic_dmac returns router_mac for non-dual-ToR."""
         dmac = self.determine_traffic_dmac(
@@ -658,7 +619,6 @@ class TestDetermineTrafficDmac(unittest.TestCase):
 
         assert dmac == "aa:bb:cc:dd:ee:ff"
 
-    @pytest.mark.order(3780)
     def test_determine_dmac_returns_dstport_mac_when_router_mac_empty(self):
         """Test determine_traffic_dmac returns dstport_mac when router_mac is empty."""
         dmac = self.determine_traffic_dmac(
@@ -671,7 +631,6 @@ class TestDetermineTrafficDmac(unittest.TestCase):
         assert dmac == "00:11:22:33:44:55"
 
 
-@pytest.mark.order(3790)
 class TestStreamManagerUniformPackets(unittest.TestCase):
     """
     Test StreamManager enforces uniform probe packet length.

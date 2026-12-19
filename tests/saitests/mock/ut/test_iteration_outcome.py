@@ -25,7 +25,6 @@ from iteration_outcome import IterationOutcome  # noqa: E402
 class TestIterationOutcomeEnumValues:
     """Test IterationOutcome enum value definitions."""
 
-    @pytest.mark.order(2000)
     def test_enum_has_four_values(self):
         """Test that IterationOutcome has exactly 4 values."""
         print("\n=== Test: IterationOutcome has 4 values ===")
@@ -35,7 +34,6 @@ class TestIterationOutcomeEnumValues:
         assert len(values) == 4, f"Expected 4 values, got {len(values)}"
         print(f"[OK] IterationOutcome has 4 values: {[v.name for v in values]}")
 
-    @pytest.mark.order(2010)
     def test_reached_value(self):
         """Test REACHED enum value."""
         print("\n=== Test: REACHED enum value ===")
@@ -46,7 +44,6 @@ class TestIterationOutcomeEnumValues:
             f"Expected 'REACHED', got '{IterationOutcome.REACHED.name}'"
         print("[OK] REACHED value is 'reached'")
 
-    @pytest.mark.order(2020)
     def test_unreached_value(self):
         """Test UNREACHED enum value."""
         print("\n=== Test: UNREACHED enum value ===")
@@ -57,7 +54,6 @@ class TestIterationOutcomeEnumValues:
             f"Expected 'UNREACHED', got '{IterationOutcome.UNREACHED.name}'"
         print("[OK] UNREACHED value is 'unreached'")
 
-    @pytest.mark.order(2030)
     def test_failed_value(self):
         """Test FAILED enum value."""
         print("\n=== Test: FAILED enum value ===")
@@ -68,7 +64,6 @@ class TestIterationOutcomeEnumValues:
             f"Expected 'FAILED', got '{IterationOutcome.FAILED.name}'"
         print("[OK] FAILED value is 'failed'")
 
-    @pytest.mark.order(2040)
     def test_skipped_value(self):
         """Test SKIPPED enum value."""
         print("\n=== Test: SKIPPED enum value ===")
@@ -87,7 +82,6 @@ class TestIterationOutcomeEnumValues:
 class TestIterationOutcomeFromCheckResult:
     """Test IterationOutcome.from_check_result() conversion method."""
 
-    @pytest.mark.order(2050)
     def test_from_check_result_detected_true_success_true(self):
         """Test conversion: detected=True, success=True -> REACHED."""
         print("\n=== Test: from_check_result(True, True) -> REACHED ===")
@@ -100,7 +94,6 @@ class TestIterationOutcomeFromCheckResult:
             f"Expected 'reached', got '{result.value}'"
         print("[OK] (detected=True, success=True) -> REACHED")
 
-    @pytest.mark.order(2060)
     def test_from_check_result_detected_false_success_true(self):
         """Test conversion: detected=False, success=True -> UNREACHED."""
         print("\n=== Test: from_check_result(False, True) -> UNREACHED ===")
@@ -113,7 +106,6 @@ class TestIterationOutcomeFromCheckResult:
             f"Expected 'unreached', got '{result.value}'"
         print("[OK] (detected=False, success=True) -> UNREACHED")
 
-    @pytest.mark.order(2070)
     def test_from_check_result_detected_true_success_false(self):
         """Test conversion: detected=True, success=False -> FAILED."""
         print("\n=== Test: from_check_result(True, False) -> FAILED ===")
@@ -126,7 +118,6 @@ class TestIterationOutcomeFromCheckResult:
             f"Expected 'failed', got '{result.value}'"
         print("[OK] (detected=True, success=False) -> FAILED")
 
-    @pytest.mark.order(2080)
     def test_from_check_result_detected_false_success_false(self):
         """Test conversion: detected=False, success=False -> FAILED."""
         print("\n=== Test: from_check_result(False, False) -> FAILED ===")
@@ -137,7 +128,6 @@ class TestIterationOutcomeFromCheckResult:
             f"Expected FAILED, got {result}"
         print("[OK] (detected=False, success=False) -> FAILED")
 
-    @pytest.mark.order(2090)
     def test_from_check_result_preserves_enum_semantics(self):
         """Test that from_check_result returns actual enum members."""
         print("\n=== Test: from_check_result returns enum members ===")
@@ -158,7 +148,6 @@ class TestIterationOutcomeFromCheckResult:
 class TestIterationOutcomeEnumBehavior:
     """Test IterationOutcome enum behavior and operations."""
 
-    @pytest.mark.order(2100)
     def test_enum_members_are_iterable(self):
         """Test that IterationOutcome members can be iterated."""
         print("\n=== Test: IterationOutcome is iterable ===")
@@ -172,7 +161,6 @@ class TestIterationOutcomeEnumBehavior:
         assert IterationOutcome.SKIPPED in members
         print(f"[OK] All 4 members present: {[m.name for m in members]}")
 
-    @pytest.mark.order(2110)
     def test_enum_members_are_unique(self):
         """Test that all enum members are unique instances."""
         print("\n=== Test: Enum members are unique ===")
@@ -185,7 +173,6 @@ class TestIterationOutcomeEnumBehavior:
         assert IterationOutcome.FAILED is not IterationOutcome.SKIPPED
         print("[OK] All enum members are unique instances")
 
-    @pytest.mark.order(2120)
     def test_enum_equality_comparison(self):
         """Test IterationOutcome equality comparisons."""
         print("\n=== Test: Enum equality comparisons ===")
@@ -200,7 +187,6 @@ class TestIterationOutcomeEnumBehavior:
 
         print("[OK] Enum equality works correctly")
 
-    @pytest.mark.order(2130)
     def test_enum_string_representation(self):
         """Test IterationOutcome string representation."""
         print("\n=== Test: Enum string representation ===")
@@ -216,7 +202,6 @@ class TestIterationOutcomeEnumBehavior:
 
         print("[OK] String representation works correctly")
 
-    @pytest.mark.order(2140)
     def test_enum_access_by_name(self):
         """Test accessing enum members by name."""
         print("\n=== Test: Access enum by name ===")
@@ -228,7 +213,6 @@ class TestIterationOutcomeEnumBehavior:
 
         print("[OK] Can access enum members by name")
 
-    @pytest.mark.order(2150)
     def test_enum_access_by_value(self):
         """Test accessing enum members by value."""
         print("\n=== Test: Access enum by value ===")
@@ -248,7 +232,6 @@ class TestIterationOutcomeEnumBehavior:
 class TestIterationOutcomeEdgeCases:
     """Test IterationOutcome edge cases and error handling."""
 
-    @pytest.mark.order(2160)
     def test_invalid_value_raises_error(self):
         """Test that invalid value raises ValueError."""
         print("\n=== Test: Invalid value raises error ===")
@@ -258,7 +241,6 @@ class TestIterationOutcomeEdgeCases:
 
         print("[OK] Invalid value raises ValueError")
 
-    @pytest.mark.order(2170)
     def test_invalid_name_raises_error(self):
         """Test that invalid name raises KeyError."""
         print("\n=== Test: Invalid name raises error ===")
@@ -268,7 +250,6 @@ class TestIterationOutcomeEdgeCases:
 
         print("[OK] Invalid name raises KeyError")
 
-    @pytest.mark.order(2180)
     def test_from_check_result_with_various_truthy_values(self):
         """Test from_check_result with various truthy/falsy values."""
         print("\n=== Test: from_check_result with truthy/falsy values ===")
@@ -290,7 +271,6 @@ class TestIterationOutcomeEdgeCases:
 class TestIterationOutcomeUseCases:
     """Test realistic use case scenarios for IterationOutcome."""
 
-    @pytest.mark.order(2190)
     def test_threshold_reached_scenario(self):
         """Test scenario: threshold was reached in probing."""
         print("\n=== Test: Threshold reached scenario ===")
@@ -303,7 +283,6 @@ class TestIterationOutcomeUseCases:
 
         print("[OK] Threshold reached scenario works")
 
-    @pytest.mark.order(2200)
     def test_threshold_not_reached_scenario(self):
         """Test scenario: threshold was not reached in probing."""
         print("\n=== Test: Threshold not reached scenario ===")
@@ -316,7 +295,6 @@ class TestIterationOutcomeUseCases:
 
         print("[OK] Threshold not reached scenario works")
 
-    @pytest.mark.order(2210)
     def test_verification_failed_scenario(self):
         """Test scenario: verification failed (inconsistent results)."""
         print("\n=== Test: Verification failed scenario ===")
@@ -329,7 +307,6 @@ class TestIterationOutcomeUseCases:
 
         print("[OK] Verification failed scenario works")
 
-    @pytest.mark.order(2220)
     def test_skipped_iteration_scenario(self):
         """Test scenario: iteration skipped (precision already met)."""
         print("\n=== Test: Skipped iteration scenario ===")
@@ -343,7 +320,6 @@ class TestIterationOutcomeUseCases:
 
         print("[OK] Skipped iteration scenario works")
 
-    @pytest.mark.order(2230)
     def test_outcome_can_be_used_in_conditionals(self):
         """Test that outcomes can be used in conditional logic."""
         print("\n=== Test: Outcomes in conditional logic ===")
