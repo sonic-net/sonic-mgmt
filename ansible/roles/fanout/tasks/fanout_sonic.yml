@@ -113,15 +113,21 @@
       when: "dry_run is not defined"
   when: is_cisco_env
 
-- name: deploy SONiC fanout with image version 202511
+- name: deploy SONiC fanout with latest template (202511 and later)
   block:
-    - name: deploy SONiC fanout not incremental and not dry_run with 202511 images
+    - name: deploy SONiC fanout not incremental and not dry_run with latest template
       include_tasks:
-        sonic/fanout_sonic_202511.yml
+        sonic/fanout_sonic_latest.yml
       when: dry_run is not defined and incremental is not defined
-  when: >
-    '202511' in fanout_sonic_version['build_version']  and
-    not is_cisco_env
+  when:
+    - not is_cisco_env
+    - "'20181130' not in fanout_sonic_version['build_version']"
+    - "'20201231' not in fanout_sonic_version['build_version']"
+    - "'20220531' not in fanout_sonic_version['build_version']"
+    - "'internal' not in fanout_sonic_version['build_version']"
+    - "'2023' not in fanout_sonic_version['build_version']"
+    - "'2024' not in fanout_sonic_version['build_version']"
+    - "'202505' not in fanout_sonic_version['build_version']"
 
 - name: provision console switch on SONiC console fanout (from serial links)
   include_tasks:
