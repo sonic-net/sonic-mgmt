@@ -4074,7 +4074,7 @@ class HdrmPoolSizeTest(sai_base_test.ThriftInterfaceDataPlane):
             self.sai_thrift_port_tx_disable(self.dst_client, self.asic_type, [self.dst_port_id])
 
         def get_hdrm_pool_wm():
-            if 'Arista-7060X6' in hwsku or 'M2-W6940' in hwsku:
+            if 'Arista-' in hwsku or 'M2-W6940' in hwsku:
                 return sai_thrift_read_headroom_pool_watermark(
                     self.src_client, self.buf_pool_roid) * self.cell_size
             else:
