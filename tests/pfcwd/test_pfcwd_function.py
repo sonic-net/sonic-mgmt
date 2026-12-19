@@ -555,6 +555,9 @@ class SetupPfcwdFunc(object):
 
             self.storm_hndle.update_queue_index(self.pfc_wd['queue_index'])
             self.storm_hndle.update_peer_info(peer_info)
+            # On a revisit the handle may still hold the previous fanout's generator, and
+            # storm_detect_path() reads it before start_storm() would redeploy.
+            self.storm_hndle.ensure_pfc_gen_deployed()
 
 
 class SendVerifyTraffic():
@@ -795,10 +798,15 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         test_ports_info = {self.pfc_wd['rx_port'][0]: self.pfc_wd}
         queues = [self.storm_hndle.pfc_queue_idx]
 
+        # The XGS generator on a SONiC fanout can wait up to 30 s for PFC transmit before asserting,
+        # so its storm needs that on top of the detection window.
+        xgs_sonic_fanout = not self.pfc_wd['fake_storm'] and \
+            self.storm_hndle.pfc_gen_file == "pfc_gen_brcm_xgs.py" and \
+            self.storm_hndle.peer_device.os == 'sonic'
         extra_pfc_storm_timeout_needed = dut.facts['asic_type'] in ["mellanox", "cisco-8000"] or \
-            "7060X6" in dut.facts['hwsku'].upper()
+            "7060X6" in dut.facts['hwsku'].upper() or xgs_sonic_fanout
         if extra_pfc_storm_timeout_needed:
-            PFC_STORM_TIMEOUT = 30
+            PFC_STORM_TIMEOUT = 60 if xgs_sonic_fanout else 30
             pfcwd_stats_before_test = check_pfc_storm_state(dut, port, self.storm_hndle.pfc_queue_idx)
 
         with send_background_traffic(dut, self.ptf, queues, selected_test_ports, test_ports_info):
