@@ -3,7 +3,7 @@ import logging
 import pytest
 import re
 
-from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.gu_utils import apply_patch
 from tests.common.gu_utils import generate_tmpfile, delete_tmpfile
 from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
@@ -29,14 +29,13 @@ def extract_up_interface(output):
     102  PortChannel102  LACP(A)(Up)  Ethernet40(S) Ethernet32(S)
 
     Then we will use the regex to extract PortChannel102 and Ethernet40.
+    Any selected member is used, since member order is not guaranteed.
     """
-    pattern = re.compile(
-        r"^\s*(\d+)\s+(PortChannel\d+)\s+LACP\(\w+\)\(Up\)\s+(Ethernet\d+)\([US]\)",
-        re.MULTILINE
-    )
-    match = pattern.search(output)
-    if match:
-        return match.group(2), match.group(3)
+    pattern = re.compile(r"^\s*\d+\s+(PortChannel\d+)\s+LACP\(\w+\)\(Up\)\s+(.*)$", re.MULTILINE)
+    for match in pattern.finditer(output):
+        member = re.search(r"(Ethernet\d+)\(S\*?\)", match.group(2))
+        if member:
+            return match.group(1), member.group(1)
     return None, None
 
 
@@ -102,8 +101,14 @@ def test_check_link_crc_mitigation_remove_and_add_apply_patch(duthost):
     try:
         show_current_config(duthost)
 
+        configured = duthost.shell('sonic-db-cli -n asic0 CONFIG_DB keys "PORTCHANNEL|*"')['stdout'].strip()
+        # Multi-ASIC topologies with routed uplinks have no PortChannel on asic0
+        pytest_require(configured, "No PortChannel configured on asic0")
+
         result = duthost.shell("show interfaces portchannel -n asic0", module_ignore_errors=False)['stdout']
         portchannel, port = extract_up_interface(result)
+        pytest_assert(portchannel is not None,
+                      f"No Up PortChannel with a selected member found on asic0:\n{result}")
 
         # Verify initial state
         verify_portchannel_member(duthost, portchannel, port, True)
