@@ -6,6 +6,7 @@
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/18/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/19/2026 | Khozema Miyaji | Address review: TC-6.2 step 4 moved to the new TC-6.4, tag fallback check moved to the new TC-7.7, KVM `vs` and VPP applicability, VOQ and multi-ASIC (`-n`, per-ASIC backup), non-default interval in TC-8.2, TC-8.3 checks only defaults, `sudo -u admin` in TC-7.2, short sub-port name in TC-2.2, N3 `-- -1`, answers to Q1, Q2, Q3, Q9, Q11, full links |
+| 0.3 | 12/19/2026 | Khozema Miyaji | Link the filed issues of N3, N4 and Q9 (TC-5.3, TC-6.4, TC-7.7) |
 
 ## Table of Contents
 
@@ -575,7 +576,7 @@ All cases in this section use the `restore_rif_flex_counter` fixture.
 
 - **Steps:** Record the PID of `syncd` (`docker exec syncd pgrep -x syncd`). For each value of `99` and `30001`: run `counterpoll rif interval <value>`, record the exit code and the output, read `FLEX_COUNTER_TABLE|RIF`, and restore it at once with the fixture. The values `abc`, `0`, and `-1` are not sent on a DUT (N3); the same check for them belongs in the sonic-utilities unit tests of `counterpoll` with the fix.
 - **Expected (target):** the same as `counterpoll port interval`: exit code 2, a click usage error that names `POLL_INTERVAL` (the wording depends on the click version), and CONFIG_DB not changed.
-- **Expected (current code):** exit code 0 and `POLL_INTERVAL` set to the value (N3). The case is marked `xfail` with a reference to the issue. After each restore: the group table has the old `POLL_INTERVAL` again, the `syncd` PID is the one recorded at the start (syncd did not restart), and on supported platforms `COUNTERS:<oid>` of `PortChannel101` changes again within 3 polls. syncd parses the value with `stoi` (sonic-sairedis `syncd/FlexCounter.cpp` [L4424-L4427](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L4424-L4427)); `99` and `30001` are valid integers for it.
+- **Expected (current code):** exit code 0 and `POLL_INTERVAL` set to the value (N3). The case is marked `xfail` with a reference to [sonic-utilities#5227](https://github.com/sonic-net/sonic-utilities/issues/5227). After each restore: the group table has the old `POLL_INTERVAL` again, the `syncd` PID is the one recorded at the start (syncd did not restart), and on supported platforms `COUNTERS:<oid>` of `PortChannel101` changes again within 3 polls. syncd parses the value with `stoi` (sonic-sairedis `syncd/FlexCounter.cpp` [L4424-L4427](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L4424-L4427)); `99` and `30001` are valid integers for it.
 
 #### TC-5.4 RIF created while the group is disabled
 
@@ -642,7 +643,7 @@ All cases in this section use the `rif_counters_supported` gate, and the traffic
 
 #### TC-6.4 Plugin early return
 
-**Not run on a DUT** (N1). The case is marked `xfail` until the plugin is fixed (N4, Q11). It is a separate case so that the `xfail` does not hide a failure of TC-6.2, and it runs after TC-6.2 and TC-6.3 so that its rate changes do not affect them.
+**Not run on a DUT** (N1). The case is marked `xfail` until the plugin is fixed (N4, Q11, [sonic-swss#5326](https://github.com/sonic-net/sonic-swss/issues/5326)). It is a separate case so that the `xfail` does not hide a failure of TC-6.2, and it runs after TC-6.2 and TC-6.3 so that its rate changes do not affect them.
 
 - **Steps:**
   1. PTF sends R packets per second from `PortChannel101` to `Vlan1000` (t0) or between two routed ports (t1) during the whole case. Wait until `RX_PPS` of the ingress RIF and `TX_PPS` of the egress RIF are R +/- 10 % (up to 30 polls).
@@ -740,7 +741,7 @@ All cases in this section use the `intfstat_cache` fixture. Steps that check cou
 
 #### TC-7.7 A tag without a snapshot does not use the untagged snapshot
 
-**Not run on a DUT.** The case is marked `xfail` until `intfstat` is fixed (Q9). It is a separate case so that the `xfail` does not hide a failure of TC-7.3.
+**Not run on a DUT.** The case is marked `xfail` until `intfstat` is fixed (Q9, [sonic-utilities#5226](https://github.com/sonic-net/sonic-utilities/issues/5226)). It is a separate case so that the `xfail` does not hide a failure of TC-7.3.
 
 - **Steps:**
   1. With an empty cache: `intfstat -c` (untagged).
@@ -880,7 +881,7 @@ The source behaviors in the [table above](#behaviors-from-the-source) were read 
 - **CLI cache:** Every CLI command is run with `SONIC_CLI_CACHE_DIR=<private dir>` (with `sudo env` for root, and `sudo -u admin env` for the `admin` steps of TC-7.2, because `duthost` runs every command as root), so the snapshots of other users and other suites are not touched.
 - **Scratch RIFs:** Created and removed with `config` commands in a fixture with a `finally` block; the teardown waits until the RIF is gone from ASIC_DB and the maps.
 - **Persistence cases:** TC-8.1 and TC-8.2 back up the saved configuration with `save_backup_test_config()` and restore it with `restore_backup_test_config()` (`tests/common/gu_utils.py`), which also handle the per-ASIC `config_db<N>.json` files on multi-ASIC. TC-8.3 is added as a check to the existing reboot tests instead of rebooting in the new module.
-- **Known issues:** TC-5.3 (N3), TC-6.4 (N4), and TC-7.7 (Q9) use an `xfail` mark through `conditional_mark`, each tied to the issue of its gap. Each of them is a separate case, so that the `xfail` does not hide the other checks. N2 is recorded in the log and does not fail the test until Q7 is answered.
+- **Known issues:** TC-5.3 (N3, [sonic-utilities#5227](https://github.com/sonic-net/sonic-utilities/issues/5227)), TC-6.4 (N4, [sonic-swss#5326](https://github.com/sonic-net/sonic-swss/issues/5326)), and TC-7.7 (Q9, [sonic-utilities#5226](https://github.com/sonic-net/sonic-utilities/issues/5226)) use an `xfail` mark through `conditional_mark`, each tied to the issue of its gap. Each of them is a separate case, so that the `xfail` does not hide the other checks. N2 is recorded in the log and does not fail the test until Q7 is answered.
 - **Loganalyzer:** Enabled for every case. The NOTICE of N1 is not an error and needs no ignore rule. TC-8.x add the usual reload and restart ignore rules.
 
 ## Open Questions for Reviewers
