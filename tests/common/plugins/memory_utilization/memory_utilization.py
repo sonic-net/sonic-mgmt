@@ -2,6 +2,7 @@ import logging
 import re
 import time
 import json
+from datetime import datetime
 from os.path import join, split
 
 logger = logging.getLogger(__name__)
@@ -10,9 +11,12 @@ logger.setLevel(logging.INFO)
 MEMORY_UTILIZATION_COMMON_JSON_FILE = join(split(__file__)[0], "memory_utilization_common.json")
 MEMORY_UTILIZATION_DEPENDENCE_JSON_FILE = join(split(__file__)[0], "memory_utilization_dependence.json")
 
-# [MemoryUtilization] tunables: how long to sleep and how many times to retry the `sudo monit status` read.
-MONIT_STATUS_FRESHNESS_WAIT_SECONDS = 60
-MONIT_STATUS_FRESHNESS_MAX_RETRIES = 3
+# [MemoryUtilization] enable_monit_refresh: Monit reads system memory once at the start of each check round (about
+# every 60s) and stamps the System 'data collected' time only after checking the services before it. The
+# `sudo monit status` read waits this long before each attempt, until a sample from a round that began after the
+# refresh appears.
+MONIT_STATUS_POLL_INTERVAL_SECONDS = 10
+MONIT_STATUS_FRESHNESS_TIMEOUT_SECONDS = 180
 
 
 class MemoryMonitor:
@@ -22,8 +26,8 @@ class MemoryMonitor:
         self.commands = []
         self.memory_values = {}
         self.memory_errors = []
-        # [MemoryUtilization] System-block 'data collected' timestamp captured from last `sudo monit validate`.
-        self._monit_memory_baseline_timestamp = ""
+        # [MemoryUtilization] Switch clock time of the last Monit refresh request; samples must be measured after it.
+        self._monit_refresh_time = None
 
     def register_command(self, name, cmd, memory_params, memory_check_fn):
         """Register a command with its associated memory parameters and check function."""
@@ -79,73 +83,65 @@ class MemoryMonitor:
 
         return ""
 
-    def record_monit_baseline_from_validate_output(self, validate_output):
+    @staticmethod
+    def _parse_monit_time(text):
+        """Parse a Monit 'data collected' style time, for example 'Thu, 10 Dec 2026 15:43:40'."""
+        try:
+            return datetime.strptime(text.strip(), "%a, %d %b %Y %H:%M:%S")
+        except (AttributeError, ValueError):
+            return None
+
+    def request_monit_refresh(self):
         """
-        Store the System-block 'data collected' timestamp from a `sudo monit validate`
-        output as the baseline for the freshness check. Does NOT issue any monit command.
+        Record the switch clock time, then wake Monit with `sudo monit validate`.
+
+        Waking Monit does not make it re-measure System memory immediately; that sample is
+        updated on Monit's own cycle. The recorded time is the cutoff: only a System sample
+        from a Monit round that began after it is fresh.
         """
-        self._monit_memory_baseline_timestamp = self._parse_monit_memory_data_collected_timestamp(validate_output)
-        logger.info(
-            "[MemoryUtilization] recorded validate baseline System-block 'data collected': {}".format(
-                self._monit_memory_baseline_timestamp or "<none>"))
+        self._monit_refresh_time = self._parse_monit_time(self.execute_command("date '+%a, %d %b %Y %H:%M:%S'"))
+        self.execute_command("sudo monit validate")
+        logger.info("[MemoryUtilization] requested monit refresh at switch time {}".format(self._monit_refresh_time))
 
     def read_monit_status_with_freshness_retry(self, cmd, enable_retry=False):
         """
-        Execute `sudo monit status` and verify its System-block 'data collected' timestamp
-        differs from the validate-output baseline. If it still matches, sleep
-        MONIT_STATUS_FRESHNESS_WAIT_SECONDS and retry the status read, up to
-        MONIT_STATUS_FRESHNESS_MAX_RETRIES times. Never re-issues `monit validate`.
-        Returns the final output even when freshness cannot be confirmed.
+        Execute `sudo monit status`.
 
-        When `enable_retry` is False (the default), the freshness-check retry
-        loop is bypassed entirely: the first `sudo monit status` output is returned
-        as-is regardless of whether its System-block timestamp matches the validate
-        baseline. This is the cheaper path for tests that tolerate potentially
-        stale monit cache data. When `enable_retry` is True, the retry loop runs
-        and may sleep up to MONIT_STATUS_FRESHNESS_WAIT_SECONDS *
-        MONIT_STATUS_FRESHNESS_MAX_RETRIES seconds per call.
+        When `enable_retry` is False (the default), the first output is returned as-is and may
+        hold a stale sample. When True, wait MONIT_STATUS_POLL_INTERVAL_SECONDS before each read
+        and return the first output whose System sample comes from a Monit round that began after
+        the last request_monit_refresh(). Monit reads memory at the start of a round but stamps the
+        System 'data collected' time later in that round, so the first sample stamped after the
+        refresh may still hold memory read before it; the second one stamped after it cannot.
+        If none appears within MONIT_STATUS_FRESHNESS_TIMEOUT_SECONDS, return "" so the Monit
+        comparison is skipped instead of using a stale sample.
         """
-        output = self.execute_command(cmd)
-
         if not enable_retry:
+            output = self.execute_command(cmd)
             logger.info(
                 "[MemoryUtilization] enable_retry=False; returning monit status output "
                 "without freshness retry for '{}'".format(cmd))
             return output
 
-        if not self._monit_memory_baseline_timestamp:
-            logger.warning(
-                "[MemoryUtilization] no validate baseline recorded; skipping freshness check for '{}'".format(cmd))
-            return output
-
-        current_ts = self._parse_monit_memory_data_collected_timestamp(output)
-        if current_ts and current_ts != self._monit_memory_baseline_timestamp:
-            logger.info(
-                "[MemoryUtilization] status data is fresh on first read (System block ts: {})".format(current_ts))
-            return output
-
-        # Stale: same timestamp as validate output. Sleep and retry, bounded.
-        for attempt in range(1, MONIT_STATUS_FRESHNESS_MAX_RETRIES + 1):
-            logger.warning(
-                "[MemoryUtilization] status System-block ts still matches validate baseline ({}); "
-                "sleeping {}s before retry {}/{} of status read".format(
-                    self._monit_memory_baseline_timestamp,
-                    MONIT_STATUS_FRESHNESS_WAIT_SECONDS,
-                    attempt, MONIT_STATUS_FRESHNESS_MAX_RETRIES))
-            time.sleep(MONIT_STATUS_FRESHNESS_WAIT_SECONDS)
-
+        first_after_refresh = None
+        deadline = time.time() + MONIT_STATUS_FRESHNESS_TIMEOUT_SECONDS
+        while time.time() < deadline:
+            time.sleep(MONIT_STATUS_POLL_INTERVAL_SECONDS)
             output = self.execute_command(cmd)
-            current_ts = self._parse_monit_memory_data_collected_timestamp(output)
-            if current_ts and current_ts != self._monit_memory_baseline_timestamp:
-                logger.info(
-                    "[MemoryUtilization] status data refreshed on retry {}/{} (System block ts: {})".format(
-                        attempt, MONIT_STATUS_FRESHNESS_MAX_RETRIES, current_ts))
-                return output
+            measured = self._parse_monit_time(self._parse_monit_memory_data_collected_timestamp(output))
+            if measured and self._monit_refresh_time and measured > self._monit_refresh_time:
+                if first_after_refresh and measured > first_after_refresh:
+                    logger.info("[MemoryUtilization] System sample measured at {} is from a round after the refresh "
+                                "at {}".format(measured, self._monit_refresh_time))
+                    return output
+                first_after_refresh = first_after_refresh or measured
+            logger.info("[MemoryUtilization] no System sample from a round after the refresh at {} yet "
+                        "(latest: {})".format(self._monit_refresh_time, measured))
 
         logger.error(
-            "[MemoryUtilization] status data still stale after {} retries; "
-            "proceeding with possibly stale output".format(MONIT_STATUS_FRESHNESS_MAX_RETRIES))
-        return output
+            "[MemoryUtilization] no System sample from a round after the refresh at {} within {}s; "
+            "leaving the monit value empty".format(self._monit_refresh_time, MONIT_STATUS_FRESHNESS_TIMEOUT_SECONDS))
+        return ""
 
     def check_memory_thresholds(self, current_values, previous_values):
         """Check memory usage against thresholds. """
