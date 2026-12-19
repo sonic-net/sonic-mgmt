@@ -1,6 +1,7 @@
 from tests.common.snappi_tests.snappi_fixtures import (                           # noqa: F401
     snappi_api, snappi_api_serv_ip, snappi_api_serv_port, tgen_ports,
     get_snappi_ports_single_dut, get_snappi_ports, setup_bgp_testbed)
+from tests.common.mellanox_data import is_fast_reboot_supported
 from tests.snappi_tests.reboot.files.reboot_helper import run_reboot_test
 from tests.common.fixtures.conn_graph_facts import (        # noqa: F401
     conn_graph_facts, fanout_graph_facts)
@@ -8,6 +9,12 @@ import pytest
 
 
 pytestmark = [pytest.mark.topology('tgen')]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def skip_if_fast_reboot_unsupported(duthost):
+    if not is_fast_reboot_supported(duthost):
+        pytest.skip("Fast reboot is not supported on this platform")
 
 
 @pytest.mark.disable_loganalyzer
