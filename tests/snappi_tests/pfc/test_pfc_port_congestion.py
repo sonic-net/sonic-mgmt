@@ -1,5 +1,6 @@
+import logging
 import pytest
-import random
+import sys
 from tests.common.fixtures.conn_graph_facts import conn_graph_facts, fanout_graph_facts_multidut, \
     fanout_graph_facts                                                                              # noqa: F401
 from tests.common.snappi_tests.snappi_fixtures import snappi_api_serv_ip, snappi_api_serv_port, \
@@ -9,14 +10,16 @@ from tests.common.snappi_tests.snappi_fixtures import snappi_api_serv_ip, snappi
     clear_fabric_counters, check_fabric_counters, snappi_multi_base_config                          # noqa: F401
 from tests.common.snappi_tests.qos_fixtures import prio_dscp_map, lossless_prio_list, \
     lossy_prio_list, all_prio_list, disable_pfcwd                                                   # noqa: F401
-from tests.snappi_tests.pfc.files.pfc_congestion_helper import run_pfc_test, get_test_subtype_from_ports
+from tests.snappi_tests.pfc.files.pfc_congestion_helper import run_pfc_test, get_test_subtype_from_ports, \
+    select_lossy_prios
 from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
 from tests.snappi_tests.cisco.helper import disable_voq_watchdog                                    # noqa: F401
 
-import logging
 logger = logging.getLogger(__name__)
 
 pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
+if "--snappi_macsec" in sys.argv:
+    pytestmark.append(pytest.mark.use_running_config_baseline)
 
 
 @pytest.fixture(autouse=True, scope='module')
@@ -111,7 +114,7 @@ def test_multiple_prio_diff_dist(snappi_api,                   # noqa: F811
 
     test_prio_list = lossless_prio_list
     pause_prio_list = test_prio_list
-    bg_prio_list = random.sample(lossy_prio_list, 3)
+    bg_prio_list = select_lossy_prios(lossy_prio_list, 3)
     logger.info('Selected lossless :{} and lossy priorities:{} for the test'.format(test_prio_list, bg_prio_list))
 
     snappi_extra_params = SnappiTestParams()
@@ -223,7 +226,7 @@ def test_multiple_prio_uni_dist(snappi_api,                   # noqa: F811
 
     test_prio_list = lossless_prio_list
     pause_prio_list = test_prio_list
-    bg_prio_list = random.sample(lossy_prio_list, 3)
+    bg_prio_list = select_lossy_prios(lossy_prio_list, 3)
     logger.info('Selected lossless :{} and lossy priorities:{} for the test'.format(test_prio_list, bg_prio_list))
 
     snappi_extra_params = SnappiTestParams()
@@ -232,10 +235,7 @@ def test_multiple_prio_uni_dist(snappi_api,                   # noqa: F811
 
     snappi_extra_params.multi_dut_params.multi_dut_ports = snappi_ports
 
-    if (snappi_ports[0]['peer_device'] == snappi_ports[-1]['peer_device']):
-        dut_list = [snappi_ports[0]['duthost']]
-    else:
-        dut_list = [snappi_ports[0]['duthost'], snappi_ports[-1]['duthost']]
+    dut_list = list(dict.fromkeys(p['duthost'] for p in snappi_ports))
 
     for dut in duthosts:
         clear_fabric_counters(dut)
@@ -337,7 +337,7 @@ def test_multiple_prio_equal_dist(snappi_api,                   # noqa: F811
 
     test_prio_list = lossless_prio_list
     pause_prio_list = test_prio_list
-    bg_prio_list = random.sample(lossy_prio_list, 2)
+    bg_prio_list = select_lossy_prios(lossy_prio_list, 2)
     logger.info('Selected lossless :{} and lossy priorities:{} for the test'.format(test_prio_list, bg_prio_list))
 
     snappi_extra_params = SnappiTestParams()
@@ -346,10 +346,7 @@ def test_multiple_prio_equal_dist(snappi_api,                   # noqa: F811
 
     snappi_extra_params.multi_dut_params.multi_dut_ports = snappi_ports
 
-    if (snappi_ports[0]['peer_device'] == snappi_ports[-1]['peer_device']):
-        dut_list = [snappi_ports[0]['duthost']]
-    else:
-        dut_list = [snappi_ports[0]['duthost'], snappi_ports[-1]['duthost']]
+    dut_list = list(dict.fromkeys(p['duthost'] for p in snappi_ports))
 
     for dut in duthosts:
         clear_fabric_counters(dut)
@@ -453,7 +450,7 @@ def test_multiple_prio_non_cngtn(snappi_api,                   # noqa: F811
 
     test_prio_list = lossless_prio_list
     pause_prio_list = test_prio_list
-    bg_prio_list = random.sample(lossy_prio_list, 3)
+    bg_prio_list = select_lossy_prios(lossy_prio_list, 3)
     logger.info('Selected lossless :{} and lossy priorities:{} for the test'.format(test_prio_list, bg_prio_list))
 
     snappi_extra_params = SnappiTestParams()
@@ -462,10 +459,7 @@ def test_multiple_prio_non_cngtn(snappi_api,                   # noqa: F811
 
     snappi_extra_params.multi_dut_params.multi_dut_ports = snappi_ports
 
-    if (snappi_ports[0]['peer_device'] == snappi_ports[-1]['peer_device']):
-        dut_list = [snappi_ports[0]['duthost']]
-    else:
-        dut_list = [snappi_ports[0]['duthost'], snappi_ports[-1]['duthost']]
+    dut_list = list(dict.fromkeys(p['duthost'] for p in snappi_ports))
 
     for dut in duthosts:
         clear_fabric_counters(dut)
