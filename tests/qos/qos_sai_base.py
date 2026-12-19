@@ -711,6 +711,7 @@ class QosSaiBase(QosBase):
         dst_asic_index = get_src_dst_asic_and_duts['dst_asic_index']
         src_testPortIds = dutConfig["testPortIds"][src_dut_index][src_asic_index]
         dst_testPortIds = dutConfig["testPortIds"][dst_dut_index][dst_asic_index]
+        qos_src_testPortIds = list(src_testPortIds)
         # Keep src and dest ports separate so we can pick a valid replacement from the correct asic
         src_portIdNames = []
         src_portIds = []
@@ -816,12 +817,12 @@ class QosSaiBase(QosBase):
                     if not isinstance(port_list, list):
                         port_list = [port_list]
                         isList = False
-                    pytest_assert(self.replaceNonExistentPortId(src_testPortIds, port_list),
+                    pytest_assert(self.replaceNonExistentPortId(qos_src_testPortIds, port_list),
                                   f"Not enough src test ports in qosParams for {idName}")
 
                     # update qosParams for this param and remove from available src ports
                     qosParams[idName] = port_list if isList else port_list[0]
-                    src_testPortIds = list(set(src_testPortIds) - set(port_list))
+                    qos_src_testPortIds = list(set(qos_src_testPortIds) - set(port_list))
                     # if same dut and same asic, then also remove from the dest ports
                     if sameSrcDestDutAndAsic:
                         dst_testPortIds = list(set(dst_testPortIds) - set(port_list))
@@ -839,7 +840,7 @@ class QosSaiBase(QosBase):
                     dst_testPortIds = list(set(dst_testPortIds) - set(port_list))
                     # if same dut and same asic, then also remove from the src ports
                     if sameSrcDestDutAndAsic:
-                        src_testPortIds = list(set(src_testPortIds) - set(port_list))
+                        qos_src_testPortIds = list(set(qos_src_testPortIds) - set(port_list))
 
             logger.debug(f'updateTestPortIdIp qosParams: {qosParams}')
 
