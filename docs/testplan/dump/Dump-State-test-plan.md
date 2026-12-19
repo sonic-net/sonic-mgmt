@@ -6,6 +6,7 @@
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/17/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/19/2026 | Khozema Miyaji | Address review: TC-6.1 uses `generate_dump -d` (`show techsupport --debug-dump`); `copp` APPL_DB in the default namespace (N11, TC-3.10); `vlan_member` prefix match (N14, TC-3.3, TC-4.2); static route key (N15, TC-4.3); `dash_*` modules on DPU images (N16, TC-1.1); TC-3.9 step 3 asserts the fixed result; known bugs get issues and conditional marks; TC-4.4 uses an `L3` table; TC-7.1 pass condition is CONFIG_DB; Q1, Q2, Q5, Q7, Q8, Q9, Q11 and the TC-1.3 exit code resolved |
+| 0.3 | 12/19/2026 | Khozema Miyaji | Link the filed issues of N4, N11, N14 and N15 |
 
 ## Table of Contents
 
@@ -219,14 +220,14 @@ N2 to N10 were seen on a Broadcom single-ASIC DUT with a 202511 image (`SONiC.20
 
 #### Known bugs and marks
 
-N4, N11, N14, and N15 are bugs. Each gets a sonic-utilities issue, and the test step that shows it gets a conditional `xfail` in `tests/common/plugins/conditional_mark/tests_mark_conditions.yaml` with the issue URL. The mark stops when the issue closes. The URL is an `/issues/<n>` URL, because the checker does not read `/pull/<n>` URLs (`tests/common/plugins/conditional_mark/issue.py` L39). The `202511` branch keeps a bug until a backport, so each mark also has the condition `release in ['202511']` with `conditions_logical_operator: or`. The issues are not filed yet. They are filed before the automation PR, and their URLs replace "to be filed" here.
+N4, N11, N14, and N15 are bugs. Each gets a sonic-utilities issue, and the test step that shows it gets a conditional `xfail` in `tests/common/plugins/conditional_mark/tests_mark_conditions.yaml` with the issue URL. The mark stops when the issue closes. The URL is an `/issues/<n>` URL, because the checker does not read `/pull/<n>` URLs (`tests/common/plugins/conditional_mark/issue.py` L39). The `202511` branch keeps a bug until a backport, so each mark also has the condition `release in ['202511']` with `conditions_logical_operator: or`. The issues are linked in the table.
 
 | Note | Bug | Test step with the mark | Issue | Fix |
 | ---- | --- | ----------------------- | ----- | --- |
-| N4 | `click.fail` does not exist, `acl_rule BADRULE` ends with a traceback | TC-3.9 step 3 | sonic-utilities, to be filed | [sonic-utilities PR 5211](https://github.com/sonic-net/sonic-utilities/pull/5211) |
-| N11 | `route all` and `copp` (APPL_DB, STATE_DB) read the default namespace | TC-3.10 (multi-ASIC), TC-5.1 step 4, TC-6.1 (`route.asic<N>`, `copp.asic<N>`) | sonic-utilities, to be filed | None |
-| N14 | `vlan_member` matches a prefix of the member name | TC-3.3 step 3 | sonic-utilities, to be filed | None |
-| N15 | `route` does not find `STATIC_ROUTE\|default\|<prefix>` | TC-4.3 step 4 | sonic-utilities, to be filed | None |
+| N4 | `click.fail` does not exist, `acl_rule BADRULE` ends with a traceback | TC-3.9 step 3 | [sonic-utilities#5222](https://github.com/sonic-net/sonic-utilities/issues/5222) | [sonic-utilities PR 5211](https://github.com/sonic-net/sonic-utilities/pull/5211) |
+| N11 | `route all` and `copp` (APPL_DB, STATE_DB) read the default namespace | TC-3.10 (multi-ASIC), TC-5.1 step 4, TC-6.1 (`route.asic<N>`, `copp.asic<N>`) | [sonic-utilities#5223](https://github.com/sonic-net/sonic-utilities/issues/5223) | None |
+| N14 | `vlan_member` matches a prefix of the member name | TC-3.3 step 3 | [sonic-utilities#5224](https://github.com/sonic-net/sonic-utilities/issues/5224) | None |
+| N15 | `route` does not find `STATIC_ROUTE\|default\|<prefix>` | TC-4.3 step 4 | [sonic-utilities#5225](https://github.com/sonic-net/sonic-utilities/issues/5225) | None |
 
 N2, N5, and N7 are current behavior. The plan documents them, and the tests do not fail on them.
 
