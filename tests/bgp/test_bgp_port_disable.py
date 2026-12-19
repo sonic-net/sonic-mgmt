@@ -1,6 +1,5 @@
 import pytest
 import logging
-import time
 
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
@@ -117,15 +116,18 @@ def verify_port_accessibility_fpmsyncd(duthost, asic=None):
     container = asic.get_docker_name("bgp") if asic else "bgp"
     cmd = "docker exec {} supervisorctl restart fpmsyncd".format(container)
 
-    duthost.command(cmd, module_ignore_errors=True)
-    time.sleep(5)
+    duthost.command(cmd)
 
     # verify the connection between fpmsyncd and zebra
     ns_prefix = asic.ns_arg.strip() if asic and asic.ns_arg else "sudo"
-    cmd = '{} ss -tupn | grep 2620'.format(ns_prefix)
-    output = duthost.shell(cmd, module_ignore_errors=True)['stdout']
-    logger.info("cmd = {}, output = {}".format(cmd, output))
-    pytest_assert("fpmsyncd" in output and "zebra" in output, "Connection issue detected")
+    ss_cmd = '{} ss -tupn | grep 2620'.format(ns_prefix)
+
+    def _fpm_connected():
+        output = duthost.shell(ss_cmd, module_ignore_errors=True)['stdout']
+        logger.info("cmd = {}, output = {}".format(ss_cmd, output))
+        return "fpmsyncd" in output and "zebra" in output
+
+    pytest_assert(wait_until(30, 1, 0, _fpm_connected), "Connection issue detected")
 
 
 def test_zebra_uid(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
