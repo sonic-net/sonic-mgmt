@@ -208,15 +208,15 @@ def get_config_reload_wait(tbinfo):
 
 
 @pytest.fixture(autouse=True, scope='module')
-def config_reload_after_tests(duthosts, rand_one_dut_hostname, tbinfo):
-    duthost = duthosts[rand_one_dut_hostname]
+def config_reload_after_tests(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo):
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     yield
     config_reload(duthost, safe_reload=True, check_intf_up_ports=True,
                   wait=get_config_reload_wait(tbinfo), wait_for_bgp=True)
 
 
 @pytest.fixture(autouse=True, scope='module')
-def disable_and_enable_autorestart(duthosts, rand_one_dut_hostname):
+def disable_and_enable_autorestart(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """Changes the autorestart of containers from `enabled` to `disabled` before testing.
        and Rolls them back after testing.
 
@@ -226,7 +226,7 @@ def disable_and_enable_autorestart(duthosts, rand_one_dut_hostname):
     Returns:
         None.
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     containers_autorestart_states = duthost.get_container_autorestart_states()
     disabled_autorestart_containers = []
 
@@ -251,7 +251,7 @@ def disable_and_enable_autorestart(duthosts, rand_one_dut_hostname):
 
 
 @pytest.fixture(autouse=True, scope="module")
-def check_image_version(duthosts, rand_one_dut_hostname):
+def check_image_version(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """Skips this test if the SONiC image installed on DUT is 20191130.70 or older image version.
 
     Args:
@@ -260,7 +260,7 @@ def check_image_version(duthosts, rand_one_dut_hostname):
     Returns:
         None.
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     pytest_require(("20191130" in duthost.os_version and
                     parse_version(duthost.os_version) > parse_version("20191130.72"))
                    or parse_version(duthost.kernel_version) > parse_version("4.9.0"),
@@ -268,7 +268,7 @@ def check_image_version(duthosts, rand_one_dut_hostname):
 
 
 @pytest.fixture(autouse=True, scope="module")
-def modify_monit_config_and_restart(duthosts, rand_one_dut_hostname):
+def modify_monit_config_and_restart(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     """Backup Monit configuration file, then customize and restart it before testing. Restore original
     Monit configuration file and restart it after testing.
 
@@ -278,7 +278,7 @@ def modify_monit_config_and_restart(duthosts, rand_one_dut_hostname):
     Returns:
         None.
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     logger.info("Back up Monit configuration file ...")
     duthost.shell("sudo cp -f /etc/monit/monitrc /home/admin/monitrc.backup")
 
@@ -730,9 +730,9 @@ def get_skip_containers(duthost, tbinfo, skip_vendor_specific_container):
 
 
 @pytest.fixture(scope='function')
-def recover_critical_processes(duthosts, rand_one_dut_hostname, tbinfo, skip_vendor_specific_container,
-                               get_pdu_controller, localhost):
-    duthost = duthosts[rand_one_dut_hostname]
+def recover_critical_processes(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo,
+                               skip_vendor_specific_container, get_pdu_controller, localhost):
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     up_bgp_neighbors = duthost.get_bgp_neighbors_per_asic("established")
     skip_containers = get_skip_containers(duthost, tbinfo, skip_vendor_specific_container)
     containers_in_namespaces = get_containers_namespace_ids(duthost, skip_containers)
@@ -897,7 +897,7 @@ def recover_critical_processes(duthosts, rand_one_dut_hostname, tbinfo, skip_ven
 
 def test_monitoring_critical_processes(
                                    duthosts,
-                                   rand_one_dut_hostname,
+                                   enum_rand_one_per_hwsku_frontend_hostname,
                                    tbinfo,
                                    skip_vendor_specific_container,
                                    recover_critical_processes):
@@ -920,7 +920,7 @@ def test_monitoring_critical_processes(
     Returns:
         None.
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     loganalyzer = LogAnalyzer(ansible_host=duthost, marker_prefix="monitoring_critical_processes")
     loganalyzer.expect_regex = []
@@ -1034,10 +1034,11 @@ def test_monitoring_critical_processes(
                     raise
 
 
-def test_orchagent_heartbeat(duthosts, rand_one_dut_hostname, tbinfo, skip_vendor_specific_container):
+def test_orchagent_heartbeat(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo,
+                             skip_vendor_specific_container):
     """Tests orchagent heartbeat after warm-restart
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     # t1 lag does not have swss container
     swss_running = is_container_running(duthost, 'swss')
