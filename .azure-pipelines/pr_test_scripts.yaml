@@ -1120,6 +1120,8 @@ dualtor-aa-vpp:
   - fdb/test_fdb_mac_expire.py
   - fdb/test_fdb_mac_learning.py
   - fdb/test_fdb_mac_move.py
+  - fib/test_fib.py
+  - route/test_static_route.py
 
 dualtor-vpp:
   - arp/test_arp_dualtor.py
