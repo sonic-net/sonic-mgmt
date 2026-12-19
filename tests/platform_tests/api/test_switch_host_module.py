@@ -5,7 +5,13 @@ import pytest
 
 from tests.common.utilities import wait_until
 from tests.common.helpers.platform_api import chassis, module as module_api
-from tests.common.platform.bmc_utils import get_switch_host_or_skip_test
+from tests.common.platform.bmc_utils import (
+    BMC_INITIATED_REBOOT_CAUSES,
+    check_host_reboot,
+    get_host_boot_id,
+    get_host_uptime,
+    get_switch_host_or_skip_test,
+)
 from tests.common.platform.device_utils import (  # noqa: F401
     platform_api_conn,
     start_platform_api_service
@@ -134,7 +140,10 @@ class TestSwitchHostModuleApi(PlatformApiTestBase):
 
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
         host = get_switch_host_or_skip_test(duthost)
-        pre_boot = host.shell("uptime -s", module_ignore_errors=True).get('stdout', '').strip()
+        pre_boot_id = get_host_boot_id(host)
+        pre_uptime = get_host_uptime(host)
+        self.expect(bool(pre_boot_id),
+                    f"Could not read valid Switch-Host boot_id before shutdown: {pre_boot_id!r}")
         cli_oper_before, cli_admin_before = _cli_status()
         self.expect(cli_oper_before in valid_oper,
                     f"CLI oper-status should be online/offline, got {cli_oper_before!r}")
@@ -158,14 +167,14 @@ class TestSwitchHostModuleApi(PlatformApiTestBase):
                 f"CLI status did not return to online after admin-up, got {_cli_status()!r}"
             )
 
-            post_boot = host.shell("uptime -s").get('stdout', '').strip()
-            self.expect(post_boot and post_boot != pre_boot,
-                        f"Paired switch uptime did not advance: pre={pre_boot!r} post={post_boot!r}")
-
-            cause = host.shell('show reboot-cause', module_ignore_errors=True).get('stdout', '').strip().lower()
-            valid_causes = ('power down request from bmc', 'graceful shutdown from bmc', 'power loss')
-            self.expect(any(c in cause for c in valid_causes),
-                        f"reboot-cause {cause!r} not in expected BMC-initiated set {valid_causes}")
+            reboot_result = check_host_reboot(
+                host,
+                pre_boot_id,
+                expected_causes=BMC_INITIATED_REBOOT_CAUSES,
+                pre_uptime=pre_uptime,
+            )
+            self.expect(reboot_result.rebooted, reboot_result.reboot_error)
+            self.expect(reboot_result.cause_matched, reboot_result.cause_error)
 
             final_oper = _oper()
             self.expect(final_oper == 'online',
@@ -267,8 +276,14 @@ class TestChassisBmcModuleApi(PlatformApiTestBase):
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
         host = get_switch_host_or_skip_test(duthost)
 
-        pre_boot = host.shell("uptime -s", module_ignore_errors=True).get('stdout', '').strip()
-        logger.info(f"Pre-cycle paired switch boot timestamp: {pre_boot!r}")
+        pre_boot_id = get_host_boot_id(host)
+        pre_uptime = get_host_uptime(host)
+        logger.info(
+            "Pre-cycle paired switch boot_id=%r (diagnostic uptime -s=%r)",
+            pre_boot_id, pre_uptime,
+        )
+        self.expect(bool(pre_boot_id),
+                    f"Could not read valid Switch-Host boot_id before power cycle: {pre_boot_id!r}")
 
         result = module_api.do_power_cycle(platform_api_conn, sw_idx)
         self.expect(result is True,
@@ -276,13 +291,16 @@ class TestChassisBmcModuleApi(PlatformApiTestBase):
 
         wait_until(420, 10, 30, lambda: host.critical_services_fully_started())
 
-        post_boot = host.shell("uptime -s").get('stdout', '').strip()
-        logger.info(f"Post-cycle paired switch boot timestamp: {post_boot!r}")
-        self.expect(post_boot and post_boot != pre_boot,
-                    f"Paired switch uptime did not advance: pre={pre_boot!r} post={post_boot!r}")
-
-        cause = host.shell('show reboot-cause', module_ignore_errors=True).get('stdout', '').strip().lower()
-        self.expect(bool(cause), "show reboot-cause returned empty output")
-        valid_causes = ('power down request from bmc', 'graceful shutdown from bmc', 'power loss')
-        self.expect(any(c in cause for c in valid_causes),
-                    f"reboot-cause {cause!r} not in expected BMC-initiated set {valid_causes}")
+        post_uptime = get_host_uptime(host)
+        reboot_result = check_host_reboot(
+            host,
+            pre_boot_id,
+            expected_causes=BMC_INITIATED_REBOOT_CAUSES,
+            pre_uptime=pre_uptime,
+        )
+        logger.info(
+            "Post-cycle paired switch boot_id=%r (diagnostic uptime -s=%r)",
+            reboot_result.boot_id_after, post_uptime,
+        )
+        self.expect(reboot_result.rebooted, reboot_result.reboot_error)
+        self.expect(reboot_result.cause_matched, reboot_result.cause_error)

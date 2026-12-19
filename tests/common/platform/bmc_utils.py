@@ -1,10 +1,12 @@
 """Shared helpers for BMC platform tests (syslog, event.log, Switch-Host)."""
 
+from collections import namedtuple
+from collections.abc import Mapping
+from contextlib import contextmanager
 import logging
+import re
 import shlex
 import time
-
-from contextlib import contextmanager
 
 import pytest
 
@@ -438,17 +440,47 @@ def get_major_leak_min_sensors(duthost, default=None):
 
 # --- Switch-Host power-cycle verification ---------------------------------
 
+BOOT_ID_REGEX = re.compile(
+    r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+)
+
+RebootVerificationResult = namedtuple(
+    "RebootVerificationResult",
+    (
+        "rebooted",
+        "boot_id_before",
+        "boot_id_after",
+        "reboot_error",
+        "cause_checked",
+        "cause_matched",
+        "cause",
+        "cause_error",
+    ),
+)
+
+
+def is_valid_boot_id(boot_id):
+    """Return True if `boot_id` is a valid kernel boot ID UUID string."""
+    return isinstance(boot_id, str) and bool(BOOT_ID_REGEX.fullmatch(boot_id.strip()))
+
+
 def get_host_uptime(host):
-    """Return `uptime -s` (boot timestamp) of the paired Switch-Host; '' on failure."""
+    """Return `uptime -s` (wall-clock boot timestamp, diagnostic only) of `host`; '' on failure."""
     return host.shell("uptime -s", module_ignore_errors=True).get('stdout', '').strip()
 
 
 def get_host_boot_id(host):
-    """Return the kernel boot ID; and '' on failure."""
-    return host.shell(
+    """Return the validated lowercase kernel boot ID UUID, or '' on failure/malformed output."""
+    result = host.shell(
         "cat /proc/sys/kernel/random/boot_id",
         module_ignore_errors=True
-    ).get('stdout', '').strip()
+    )
+    if not isinstance(result, Mapping) or result.get('rc') not in (None, 0):
+        return ''
+    boot_id = (result.get('stdout') or '').strip()
+    if not is_valid_boot_id(boot_id):
+        return ''
+    return boot_id.lower()
 
 
 def wait_host_off(duthost, host, timeout=180, interval=10, delay=30):
@@ -509,18 +541,174 @@ def recover_switch_host_after_power_off(duthost, host, context=""):
     pytest_assert(wait_host_on(host), f"Switch-Host did not power on{suffix}")
 
 
-def verify_bmc_initiated_reboot(host, pre_uptime,
-                                valid_causes=BMC_INITIATED_REBOOT_CAUSES):
-    """Assert paired Switch-Host rebooted (uptime advanced) with a BMC-initiated cause.
+def _normalize_expected_causes(expected_causes):
+    """Normalize an explicitly supplied `expected_causes` into a tuple of lowercase strings."""
+    if isinstance(expected_causes, str):
+        raw_causes = (expected_causes,)
+    else:
+        try:
+            raw_causes = tuple(expected_causes)
+        except TypeError:
+            return ()
+    return tuple(
+        c.strip().lower()
+        for c in raw_causes
+        if isinstance(c, str) and c.strip()
+    )
 
-    `valid_causes` may be a single expected cause string or an iterable of accepted
-    causes; the reported reboot-cause must contain one of them.
+
+def check_host_reboot(host, pre_boot_id, expected_causes=None, pre_uptime=None):
+    """Evaluate whether `host` rebooted using kernel boot IDs and optional cause validation.
+
+    Reboot occurrence is proven strictly by valid, differing `/proc/sys/kernel/random/boot_id`
+    UUIDs. Missing or malformed boot IDs never count as a reboot. Wall-clock timestamps
+    (`pre_uptime`) are included as diagnostics only.
+
+    `expected_causes=None` skips reboot-cause validation and logs that cause was not checked.
+    Any non-None `expected_causes` (a single cause string or an iterable of cause strings) is
+    enforced strictly against `show reboot-cause`.
     """
-    if isinstance(valid_causes, str):
-        valid_causes = (valid_causes,)
-    post_uptime = get_host_uptime(host)
-    pytest_assert(post_uptime and post_uptime != pre_uptime,
-                  f"Switch-Host uptime did not advance: pre={pre_uptime!r} post={post_uptime!r}")
-    cause = host.shell('show reboot-cause', module_ignore_errors=True).get('stdout', '').strip().lower()
-    pytest_assert(any(c in cause for c in valid_causes),
-                  f"Switch-Host reboot-cause {cause!r} not in {valid_causes}")
+    pre_valid = is_valid_boot_id(pre_boot_id)
+    pre_norm = pre_boot_id.strip().lower() if pre_valid else ''
+    post_norm = get_host_boot_id(host)
+    post_valid = is_valid_boot_id(post_norm)
+
+    diag = f" (diagnostic pre_uptime={pre_uptime!r})" if pre_uptime else ""
+    if not pre_valid:
+        rebooted = False
+        reboot_error = (
+            f"Invalid or missing pre-reboot host boot_id: {pre_boot_id!r}{diag}"
+        )
+    elif not post_valid:
+        rebooted = False
+        reboot_error = (
+            f"Invalid or missing post-reboot host boot_id (pre={pre_norm!r}){diag}"
+        )
+    elif post_norm == pre_norm:
+        rebooted = False
+        reboot_error = (
+            f"Host boot_id did not change: pre={pre_norm!r} post={post_norm!r}{diag}"
+        )
+    else:
+        rebooted = True
+        reboot_error = None
+
+    if expected_causes is None:
+        logger.info(
+            "Host reboot-cause validation skipped (expected_causes=None); "
+            "boot_id pre=%r post=%r%s",
+            pre_norm or pre_boot_id, post_norm, diag,
+        )
+        return RebootVerificationResult(
+            rebooted=rebooted,
+            boot_id_before=pre_norm,
+            boot_id_after=post_norm,
+            reboot_error=reboot_error,
+            cause_checked=False,
+            cause_matched=None,
+            cause=None,
+            cause_error=None,
+        )
+
+    normalized_causes = _normalize_expected_causes(expected_causes)
+    if not normalized_causes:
+        return RebootVerificationResult(
+            rebooted=rebooted,
+            boot_id_before=pre_norm,
+            boot_id_after=post_norm,
+            reboot_error=reboot_error,
+            cause_checked=True,
+            cause_matched=False,
+            cause='',
+            cause_error=(
+                f"expected_causes was explicitly provided but empty/invalid: {expected_causes!r}"
+            ),
+        )
+
+    cause_res = host.shell('show reboot-cause', module_ignore_errors=True)
+    cause_rc = cause_res.get('rc') if isinstance(cause_res, Mapping) else 1
+    cause = ((cause_res.get('stdout') or '') if isinstance(cause_res, Mapping) else '').strip().lower()
+    if cause_rc not in (None, 0):
+        cause_matched = False
+        cause_error = (
+            f"show reboot-cause failed (rc={cause_rc}, output={cause!r}); "
+            f"expected one of {normalized_causes}"
+        )
+    elif not cause:
+        cause_matched = False
+        cause_error = (
+            f"show reboot-cause returned empty output; expected one of {normalized_causes}"
+        )
+    elif not any(c in cause for c in normalized_causes):
+        cause_matched = False
+        cause_error = (
+            f"Host reboot-cause {cause!r} not in expected set {normalized_causes}"
+        )
+    else:
+        cause_matched = True
+        cause_error = None
+
+    return RebootVerificationResult(
+        rebooted=rebooted,
+        boot_id_before=pre_norm,
+        boot_id_after=post_norm,
+        reboot_error=reboot_error,
+        cause_checked=True,
+        cause_matched=cause_matched,
+        cause=cause,
+        cause_error=cause_error,
+    )
+
+
+def verify_host_reboot(host, pre_boot_id, expected_causes=None, pre_uptime=None):
+    """Assert `host` rebooted (valid changed kernel boot_id) and optionally verify reboot-cause.
+
+    `expected_causes=None` skips cause verification (logged). Any explicitly provided
+    `expected_causes` (string or iterable of strings) is validated strictly.
+    """
+    result = check_host_reboot(
+        host,
+        pre_boot_id,
+        expected_causes=expected_causes,
+        pre_uptime=pre_uptime,
+    )
+    pytest_assert(result.rebooted, result.reboot_error)
+    if result.cause_checked:
+        pytest_assert(result.cause_matched, result.cause_error)
+    return result
+
+
+def verify_host_no_reboot(host, pre_boot_id, context=""):
+    """Assert `host` did NOT reboot (both pre and post boot IDs are valid and identical)."""
+    suffix = f" ({context})" if context else ""
+    pytest_assert(
+        is_valid_boot_id(pre_boot_id),
+        f"Invalid or missing pre-check host boot_id: {pre_boot_id!r}{suffix}",
+    )
+    pre_norm = pre_boot_id.strip().lower()
+    post_norm = get_host_boot_id(host)
+    pytest_assert(
+        is_valid_boot_id(post_norm),
+        f"Invalid or missing post-check host boot_id (pre={pre_norm!r}){suffix}",
+    )
+    pytest_assert(
+        post_norm == pre_norm,
+        f"Host unexpectedly rebooted{suffix}: pre={pre_norm!r} post={post_norm!r}",
+    )
+    return post_norm
+
+
+def verify_bmc_initiated_reboot(host, pre_boot_id,
+                                expected_causes=BMC_INITIATED_REBOOT_CAUSES,
+                                pre_uptime=None):
+    """Assert paired Switch-Host rebooted (boot_id changed) with a BMC-initiated cause.
+
+    `expected_causes` defaults to `BMC_INITIATED_REBOOT_CAUSES`; passing `None` skips
+    reboot-cause validation while still enforcing boot-ID proof of reboot.
+    """
+    return verify_host_reboot(
+        host,
+        pre_boot_id,
+        expected_causes=expected_causes,
+        pre_uptime=pre_uptime,
+    )
