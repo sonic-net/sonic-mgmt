@@ -160,13 +160,13 @@ def _scan_i2c_errors(duthost, dmesg_start_uptime, operation):
 
 
 def _issue_cdb_abort(duthost, port, physical_index, phase):
-    """Issue CDB abort and identify the call site in the log."""
-    status, err = cli_helpers.issue_cdb_fw_abort(duthost, physical_index)
+    """Issue CDB abort, log the result, and return ``(succeeded, detail, err)``."""
+    succeeded, detail, err = cli_helpers.issue_cdb_fw_abort(duthost, physical_index)
     if err:
         logger.warning("Port %s: %s CDB abort failed: %s", port, phase, err)
     else:
-        logger.info("Port %s: %s CDB abort status=%s", port, phase, status)
-    return status, err
+        logger.info("Port %s: %s CDB abort succeeded=%s, status=%s", port, phase, succeeded, detail)
+    return succeeded, detail, err
 
 
 def verify_firmware_state(duthost, port, before_banks, dual_bank_supported,
@@ -632,7 +632,7 @@ def _download_invalid_binary_op(duthost, port, port_context, metadata_map,
         finally:
             if download_attempted:
                 phase = "invalid-image cleanup"
-                _, cleanup_err = _issue_cdb_abort(duthost, port, physical_index, phase)
+                _, _, cleanup_err = _issue_cdb_abort(duthost, port, physical_index, phase)
                 if cleanup_err:
                     failures.append(f"{phase} CDB abort failed: {cleanup_err}")
     return failures
@@ -721,30 +721,30 @@ def download_interruption_op(duthost, port, port_context, metadata_map):
                         )
                     else:
                         phase = f"{percentage}% interruption recovery"
-                        abort_status, abort_err = _issue_cdb_abort(
+                        abort_ok, abort_detail, abort_err = _issue_cdb_abort(
                             duthost, port, physical_index, phase,
                         )
                         if abort_err:
                             result_failures.append(
                                 f"{phase} CDB abort failed: {abort_err}"
                             )
-                        elif abort_status != "True":
-                            result_failures.append(f"{phase} CDB abort returned {abort_status}")
+                        elif not abort_ok:
+                            result_failures.append(f"{phase} CDB abort returned {abort_detail}")
                         else:
                             cleanup_required = False
 
                     if cleanup_required:
                         cleanup_required = False
                         phase = f"{percentage}% in-loop cleanup"
-                        cleanup_status, cleanup_err = _issue_cdb_abort(
+                        cleanup_ok, cleanup_detail, cleanup_err = _issue_cdb_abort(
                             duthost, port, physical_index, phase,
                         )
                         if cleanup_err:
                             result_failures.append(
                                 f"{phase} CDB abort failed: {cleanup_err}"
                             )
-                        elif cleanup_status != "True":
-                            result_failures.append(f"{phase} CDB abort returned {cleanup_status}")
+                        elif not cleanup_ok:
+                            result_failures.append(f"{phase} CDB abort returned {cleanup_detail}")
 
             if result_failures:
                 break
@@ -766,15 +766,15 @@ def download_interruption_op(duthost, port, port_context, metadata_map):
         if cleanup_required:
             with thermalctld_stopped_if_required(duthost, cdb_attrs, result_failures):
                 phase = f"{percentage}% final cleanup"
-                cleanup_status, cleanup_err = _issue_cdb_abort(
+                cleanup_ok, cleanup_detail, cleanup_err = _issue_cdb_abort(
                     duthost, port, physical_index, phase,
                 )
                 if cleanup_err:
                     result_failures.append(
                         f"{phase} CDB abort failed: {cleanup_err}"
                     )
-                elif cleanup_status != "True":
-                    result_failures.append(f"{phase} CDB abort returned {cleanup_status}")
+                elif not cleanup_ok:
+                    result_failures.append(f"{phase} CDB abort returned {cleanup_detail}")
     return result_failures
 
 
