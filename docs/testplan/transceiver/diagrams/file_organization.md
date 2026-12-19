@@ -264,7 +264,8 @@ tests/transceiver/
 │   │                                        #   timestamp advance, freshness/range, and statistic coherence
 │   ├── test_vdm_interface_state.py          # Advanced TC 1: VDM persistence across bulk shutdown/startup
 │   └── test_vdm_scenario.py                 # Scenario S1: VDM recovery after reboot, config reload, daemon
-│                                            #   restart, and sfputil reset (one case per operation)
+│                                            #   restart, and sfputil reset (one case per operation);
+│                                            #   Scenario S2: VDM during and after low-power mode
 │
 └── pm/
     ├── __init__.py

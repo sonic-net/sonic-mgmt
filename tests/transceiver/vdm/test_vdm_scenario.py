@@ -1,17 +1,20 @@
-"""VDM Scenario S1: VDM recovery after a disruptive operation.
+"""VDM Scenarios S1 and S2.
 
-Each operation is its own pytest case so a failure names the operation that broke:
+S1, VDM recovery after a disruptive operation. Each operation is its own pytest case
+so a failure names the operation that broke:
 
   * cold / warm / fast reboot
   * config reload
   * xcvrd / pmon / swss / syncd restart
   * sfputil reset
 
+S2, VDM behavior during and after low-power mode.
 """
 import logging
 
 import pytest
 
+from tests.common.platform.interface_utils import wait_ports_oper_status
 from tests.transceiver.attribute_parser.attribute_keys import SYSTEM_ATTRIBUTES_KEY
 from tests.transceiver.common import scenario_ops
 from tests.transceiver.common.health_checks import DEFAULT_MONITORED_PROCESSES, capture_baseline
@@ -66,7 +69,7 @@ def _run_vdm_scenario(
 
     health_baseline = capture_baseline(duthost)
     pre_operation_sentinels = capture_flap_sentinels(duthost, ports) if no_flap_across_operation else None
-    logger.info("S1 %s: %d VDM module(s), %d port(s), recovery_wait=%ss",
+    logger.info("VDM scenario %s: %d VDM module(s), %d port(s), recovery_wait=%ss",
                 scenario, len(primary_ports), len(ports), recovery_wait)
     failures, link_wait = operation()
     operation_time = duthost.get_now_time(utc_timezone=True)
@@ -200,4 +203,52 @@ def test_vdm_recovery_after_sfputil_reset(
     _run_vdm_scenario(
         duthost, port_attributes_dict, lport_to_first_subport_mapping, port_peers, expected_pid_changes,
         reset_ports, "sfputil reset", _operation,
+    )
+
+
+def test_vdm_low_power_mode(
+    duthost, vdm_primary_ports, port_attributes_dict, lport_to_first_subport_mapping,
+    port_peers, expected_pid_changes,
+):
+    """S2: VDM keeps publishing in low-power mode and recovers after low power is exited."""
+    lpm_ports = [
+        port for port in vdm_primary_ports
+        if _system_attribute(port_attributes_dict, port, "low_power_mode_supported")
+    ]
+    if not lpm_ports:
+        pytest.skip("No VDM modules with low_power_mode_supported")
+    ports = _module_ports(port_attributes_dict, lpm_ports, lport_to_first_subport_mapping)
+    system_attrs = [port_attributes_dict[port][SYSTEM_ATTRIBUTES_KEY] for port in ports]
+    shutdown_wait = scenario_ops.scale_bulk_wait(
+        max(attrs["port_shutdown_wait_sec"] for attrs in system_attrs), len(ports))
+    startup_wait = scenario_ops.scale_bulk_wait(
+        max(attrs["port_startup_wait_sec"] for attrs in system_attrs), len(ports))
+    field_plan = vdm_helpers.build_vdm_field_plan(
+        port_attributes_dict, lpm_ports, lport_to_first_subport_mapping,
+    )
+    recovery_wait, _ = vdm_helpers.resolve_vdm_recovery_wait(port_attributes_dict, lpm_ports)
+
+    def _operation():
+        failures = []
+        try:
+            for port in lpm_ports:
+                failures += scenario_ops.perform_lpmode_set(duthost, port, low_power=True)
+            low_power_time = duthost.get_now_time(utc_timezone=True)
+            failures += wait_ports_oper_status(duthost, ports, "down", shutdown_wait)
+            failures += [
+                "in low power: {}".format(failure)
+                for failure in vdm_helpers.poll_vdm_republished(
+                    duthost, lpm_ports, field_plan, recovery_wait,
+                    not_before=low_power_time, check_ranges=False, label="VDM in low power",
+                )
+            ]
+            failures += scenario_ops.verify_low_power_state(duthost, lpm_ports)
+        finally:
+            for port in lpm_ports:
+                failures += scenario_ops.perform_lpmode_set(duthost, port, low_power=False)
+        return failures, startup_wait
+
+    _run_vdm_scenario(
+        duthost, port_attributes_dict, lport_to_first_subport_mapping, port_peers, expected_pid_changes,
+        lpm_ports, "low-power mode", _operation,
     )
