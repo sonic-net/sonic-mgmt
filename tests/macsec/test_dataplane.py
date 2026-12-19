@@ -166,6 +166,7 @@ class TestDataPlane():
         PKT_OCTET = 1024
 
         # Select some one macsec link
+        assert len(ctrl_links) > 0, "No controlled MACsec links found for this DUT/topology"
         port_name = list(ctrl_links)[0]
         nbr_ip_addr = upstream_links[port_name]['local_ipv4_addr']
         pc = find_portchannel_from_member(port_name, get_portchannel(duthost))
@@ -182,12 +183,32 @@ class TestDataPlane():
         ret = duthost.command(
             "{} ping -c {} -s {} {}".format(get_ipnetns_prefix(duthost, port_name), PKT_NUM, PKT_OCTET, nbr_ip_addr))
         assert not ret['failed']
-        sleep(10)   # wait 10s for polling counters
+
+        # macsecorch polls the SA OCTETS/PKTS group every 10s and CURRENT_XPN
+        # every 1s, so a fixed 10s sleep can snapshot stats that still predate
+        # the tail of the burst and read a short delta. Wait for the counters
+        # to catch up instead of assuming one poll period is enough.
+        xpn = 'SAI_MACSEC_SA_ATTR_CURRENT_XPN'
+        octets_modelled = duthost.facts["asic_type"] != "vs"
+
+        def _counters_caught_up():
+            egress, ingress = self._get_counters(duthost, up_ports)
+            if (egress[xpn] - egress_start_counters[xpn] < PKT_NUM
+                    or ingress[xpn] - ingress_start_counters[xpn] < PKT_NUM):
+                return False
+            if not octets_modelled:
+                return True
+            return (all(egress[c] - egress_start_counters[c] >= PKT_NUM * PKT_OCTET
+                        for c in EGRESS_SA_COUNTERS if 'OCTETS' in c)
+                    and all(ingress[c] - ingress_start_counters[c] >= PKT_NUM * PKT_OCTET
+                            for c in INGRESS_SA_COUNTERS if 'OCTETS' in c))
+
+        wait_until(60, 5, 0, _counters_caught_up)
 
         # get end counter
         egress_end_counters, ingress_end_counters = self._get_counters(duthost, up_ports)
 
-        i = 'SAI_MACSEC_SA_ATTR_CURRENT_XPN'
+        i = xpn
         assert egress_end_counters[i] - egress_start_counters[i] >= PKT_NUM
         assert ingress_end_counters[i] - ingress_start_counters[i] >= PKT_NUM
 
@@ -214,6 +235,7 @@ class TestDataPlane():
         PKT_OCTET = 1024
 
         # Select some one macsec link
+        assert len(ctrl_links) > 0, "No controlled MACsec links found for this DUT/topology"
         port_name = list(ctrl_links)[0]
         nbr_ip_addr = upstream_links[port_name]['local_ipv4_addr']
         pc = find_portchannel_from_member(port_name, get_portchannel(duthost))
