@@ -1114,11 +1114,11 @@ decap/test_decap.py:
 
 decap/test_subnet_decap.py::test_vip_packet_decap:
   skip:
-    reason: "Supported only on T0 topology with KVM or broadcom td3 asic or mellanox asic, and available for 202405 release and later. Broadcom TD3 rejects VIP subnet decap term when the VIP prefix overlaps an existing VLAN subnet decap term"
+    reason: "Supported only on T0 topology with KVM, VPP or broadcom td3 asic or mellanox asic, and available for 202405 release and later. Broadcom TD3 rejects VIP subnet decap term when the VIP prefix overlaps an existing VLAN subnet decap term"
     conditions_logical_operator: or
     conditions:
       - "topo_type not in ['t0']"
-      - "asic_type not in ['vs', 'mellanox'] and asic_gen not in ['td3']"
+      - "asic_type not in ['vs', 'mellanox', 'vpp'] and asic_gen not in ['td3']"
       - "release in ['202012', '202205', '202305', '202311']"
       - "asic_type == 'broadcom' and asic_gen == 'td3' and https://github.com/sonic-net/sonic-mgmt/issues/26694"
 
@@ -1130,11 +1130,11 @@ decap/test_subnet_decap.py::test_vip_packet_decap[IPv6]:
 
 decap/test_subnet_decap.py::test_vlan_subnet_decap:
   skip:
-    reason: "Supported only on T0 topology with KVM or broadcom td3 asic or mellanox asic, and available for 202405 release and later, need to skip on KVM testbed since subnet_decap feature haven't been added into yang model. Skip on t1-isolated-d32/128 topos"
+    reason: "Supported only on T0 topology with KVM, VPP or broadcom td3 asic or mellanox asic, and available for 202405 release and later, need to skip on KVM testbed since subnet_decap feature haven't been added into yang model. Skip on t1-isolated-d32/128 topos"
     conditions_logical_operator: or
     conditions:
       - "topo_type not in ['t0']"
-      - "asic_type not in ['vs', 'mellanox'] and asic_gen not in ['td3']"
+      - "asic_type not in ['vs', 'mellanox', 'vpp'] and asic_gen not in ['td3']"
       - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-buildimage/issues/21090"
       - "release in ['202012', '202205', '202305', '202311']"
       - "topo_name in ['t1-isolated-d128', 't1-isolated-d32']"
