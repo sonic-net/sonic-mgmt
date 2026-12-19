@@ -60,14 +60,27 @@ else:
     assert data['missing'] == data['mismatched'] == data['invalid_weights'] == []
 
 
-def test_weight_script_reports_command_failure_instead_of_empty_route_success(tmp_path, weight_source):
+@pytest.mark.parametrize('failed_command', ['KEYS', 'HGETALL'])
+@pytest.mark.parametrize('stream', ['stderr', 'stdout'])
+def test_weight_script_reports_command_failure_instead_of_empty_route_success(
+        tmp_path, weight_source, failed_command, stream):
     cli = tmp_path / 'sonic-db-cli'
-    cli.write_text('#!/bin/sh\nexit 9\n')
+    redirect = ' >&2' if stream == 'stderr' else ''
+    cli.write_text(f"""#!/bin/sh
+if [ "$5" = "{failed_command}" ]; then
+    printf 'Redis connection refused\\n'{redirect}
+    exit 9
+fi
+printf 'ROUTE_TABLE:10.1.0.0/24\\n'
+""")
     cli.chmod(0o755)
-    result = subprocess.run(['python3', '-c', weight_source, 'ipv4'], env=dict(os.environ,
-                            PATH=str(tmp_path)+':'+os.environ['PATH']), capture_output=True, text=True)
+    result = subprocess.run(['python3', '-c', weight_source, 'ipv4', 'asic3'],
+                            env=dict(os.environ, PATH=str(tmp_path)+':'+os.environ['PATH']),
+                            capture_output=True, text=True)
     assert result.returncode != 0
-    assert 'CalledProcessError' in result.stderr
+    assert not result.stdout
+    assert f'sonic-db-cli -s -n asic3 APPL_DB {failed_command}' in result.stderr
+    assert 'failed (exit 9): Redis connection refused' in result.stderr
 
 
 @pytest.mark.parametrize('namespace', [None, 'asic3'])
@@ -143,13 +156,15 @@ def test_route_and_srv6_configuration_commands_retain_namespace(relative, name, 
     assert argv[len(expected):len(expected)+3] == ['--authenticate', 'CONFIG_DB', 'HSET']
 
 
-@pytest.mark.parametrize('multi', [False, True])
+@pytest.mark.parametrize('namespace', ['', 'asic0', 'asic3'])
 @pytest.mark.parametrize('interface', ['Ethernet0', 'PortChannel101'])
-def test_mtu_observation_reads_socket_and_preserves_restoration(multi, interface):
+def test_mtu_observation_reads_socket_and_preserves_restoration(namespace, interface):
     def require(condition, message):
         assert condition, message
-    host = Mock(is_multi_asic=multi)
-    host.get_namespace_from_asic_id.return_value = 'asic3'
+    host = Mock(is_multi_asic=bool(namespace))
+    host.get_namespace_from_asic_id.return_value = namespace
+    dump_command = load('common/devices/sonic.py', 'get_sonic_db_dump_command', {'shlex': shlex}, owner='SonicHost')
+    host.get_sonic_db_dump_command = dump_command.__get__(host)
     host.command.return_value = {'stdout': '9100'}
     observed = []
 
@@ -158,14 +173,17 @@ def test_mtu_observation_reads_socket_and_preserves_restoration(multi, interface
         return {'stdout': str(len(observed)) if 'sonic-db-dump -t unix_socket' in command else '0'}
     host.shell.side_effect = shell
     method = load('drop_packets/test_drop_counters.py', 'mtu_config',
-                  {'NAMESPACE_PREFIX': 'sudo ip netns exec {} ', 'pytest_assert': require,
+                  {'pytest_assert': require,
                    'wait_until': lambda timeout, interval, delay, condition: condition()})
     fixture = method({'vlab-01': host}, 'vlab-01')
     config = next(fixture)
-    config.set_mtu(1500, interface, 3 if multi else None)
+    config.set_mtu(1500, interface, int(namespace[4:]) if namespace else None)
     assert len(observed) == 2
-    assert all('-t unix_socket -n ASIC_DB' in cmd for cmd in observed)
-    assert all(cmd.startswith('sudo ip netns exec asic3 ') == multi for cmd in observed)
+    expected = ['sonic-db-dump', '-t', 'unix_socket', '-n', 'ASIC_DB']
+    if namespace:
+        expected += ['--netns', namespace]
+    for command in observed:
+        assert shlex.split(command)[:len(expected) + 1] == expected + ['-y']
     with pytest.raises(StopIteration):
         next(fixture)
     assert host.command.call_args.args[0].endswith('mtu 9100')

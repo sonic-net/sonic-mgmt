@@ -368,9 +368,9 @@ def mtu_config(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
                 cls.mtu = cls.default_mtu
 
             def get_port_count_for_mtu():
-                CMD_PREFIX = NAMESPACE_PREFIX.format(namespace) if duthost.is_multi_asic else ''
-                cmd = CMD_PREFIX + 'sonic-db-dump -t unix_socket -n ASIC_DB -y -k "*SAI_OBJECT_TYPE_ROUTER_INTERFACE*" \
-                    | grep -c \'"SAI_ROUTER_INTERFACE_ATTR_MTU": "{}"\' || true'.format(mtu)
+                dump = duthost.get_sonic_db_dump_command("ASIC_DB", namespace)
+                cmd = (f"{dump} -y -k '*SAI_OBJECT_TYPE_ROUTER_INTERFACE*' "
+                       f"""| grep -c '"SAI_ROUTER_INTERFACE_ATTR_MTU": "{mtu}"' || true""")
                 return int(duthost.shell(cmd)["stdout"])
 
             initial_ports_count_for_mtu = get_port_count_for_mtu()

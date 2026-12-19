@@ -1618,7 +1618,7 @@ def test_port_speed_upgrade(tbinfo, duthosts, ptfadapter, setup_port_speed_upgra
         with setup_gnmi_streaming_context(False, duthost, localhost, ptfhost, gnxi_path):
             env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
             duthost.shell(
-                'sonic-db-cli -s CONFIG_DB hset "%s|gnmi" user_auth none' % (env.gnmi_config_table),
+                'sonic-db-cli -s --authenticate CONFIG_DB hset "%s|gnmi" user_auth none' % (env.gnmi_config_table),
                 module_ignore_errors=False
             )
             duthost.shell(

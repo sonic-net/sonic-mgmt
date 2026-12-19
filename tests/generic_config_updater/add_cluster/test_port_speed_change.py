@@ -1017,7 +1017,8 @@ def test_port_speed_change(tbinfo,
             GNMI_SERVER_START_WAIT_TIME = 15
             env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
             # Set up telemetry server
-            duthost.shell('sonic-db-cli -s CONFIG_DB hset "%s|gnmi" user_auth none' % (env.gnmi_config_table),
+            duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB '
+                          'hset "%s|gnmi" user_auth none' % (env.gnmi_config_table),
                           module_ignore_errors=False)
             duthost.shell('docker exec %s supervisorctl reload' % (env.gnmi_container),
                           module_ignore_errors=False)

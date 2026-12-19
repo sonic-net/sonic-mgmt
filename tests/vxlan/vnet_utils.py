@@ -10,6 +10,7 @@ from .vnet_constants import TEMPLATE_DIR, VXLAN_UDP_SPORT_KEY, VXLAN_UDP_SPORT_M
     DUT_VNET_NBR_JSON, DUT_VNET_ROUTE_JSON, APPLY_NEW_CONFIG_KEY, VXLAN_RANGE_ENABLE_KEY, IPV6_VXLAN_TEST_KEY
 from .vnet_constants import VXLAN_PORT, VXLAN_MAC
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.sonic_db import redis_cli_command
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
@@ -297,7 +298,7 @@ def get_vnet_route_keys(duthost):
 
 def verify_vnet_route_keys(duthost, route_keys, present=True):
     current_keys = set(duthost.shell(
-        "redis-cli -n 0 --scan --pattern 'VNET_ROUTE_*'")["stdout_lines"])
+        redis_cli_command(duthost, 'APPL_DB', use_tcp=False) + " --scan --pattern 'VNET_ROUTE_*'")["stdout_lines"])
     if present:
         return route_keys.issubset(current_keys)
     return route_keys.isdisjoint(current_keys)
