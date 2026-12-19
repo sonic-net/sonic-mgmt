@@ -5,6 +5,7 @@
 | Rev | Date       | Author         | Change Description           |
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/18/2026 | Khozema Miyaji | Initial version of test plan |
+| 0.2 | 12/19/2026 | Khozema Miyaji | Address review comments: safe restore order (`max_sessions 0` before `DEL`, wait for hostcfgd), dead-man timer for every write and for `config_db.json`; `pam_limits` counts logind sessions (TC-3.5, N11); master `PerSourcePenalties authfail:0`; control-plane ACL check for the test port; root key login in TC-3.6; libyang 3 texts and sonic-host-services#492 in TC-4.2 to TC-5.2; `ports abc` stops hostcfgd at its next start (TC-4.4, N5); file restore before the reboot of TC-6.3 (cold only); answers to Q2, Q3, Q5, Q6, Q7; new Q10; full links |
 
 ## Table of Contents
 
@@ -39,7 +40,7 @@
 | Sticky value | A value that stays in `sshd_config` after its CONFIG_DB field is deleted (see N4) |
 | Test user | A local user created for the test (`tacacs_creds['local_user']`), used for every login that is expected to fail or to be limited, so that `admin` is never locked out |
 | Guard session | A paramiko SSH session as `admin` to the management IP, opened before any change and kept open until the teardown is done |
-| Dead-man timer | A transient systemd timer on the DUT that restores the saved `sshd_config` and restarts `ssh` after a fixed time, unless the test cancels it |
+| Dead-man timer | A transient systemd timer on the DUT that runs the restore script (saved row, `sshd_config`, `limits.conf`, and `config_db.json` when the test saved it) after a fixed time, unless the test cancels it |
 | GCU | Generic Config Updater (`config apply-patch`), which validates the result against the SONiC YANG models |
 
 ## Introduction
@@ -82,15 +83,16 @@ SSH_SERVER|POLICIES
 ### Data path
 
 1. A write to `SSH_SERVER|POLICIES` reaches `HostConfigDaemon.ssh_handler`, which calls `SshServer.policies_update` and then `PamLimitsCfg.update_config_file`.
-2. `SshServer.policies_update` replaces its cache with the whole row (or with `{}` when the row is deleted) and calls `set_policies` only when the row is not empty (or when `listen_addresses` was applied before).
+2. `SshServer.policies_update` replaces its cache with the whole row (or with `{}` when the row is deleted; on `202511` it keeps the old row, S17) and calls `set_policies` only when the row is not empty (or when `listen_addresses` was applied before).
 3. `set_policies` copies `sshd_config` to `sshd_config.tmp` and, for each field of the row:
    - `ports`: checks every port against 1..65535. One bad port stops the whole update.
    - an integer field out of the hostcfgd range: logs `Ssh <key> <value> out of range` and skips that field only.
    - a known field: replaces every line that starts with `<Keyword>` or `#<Keyword>` with `<Keyword> <value>`, or appends the line at the end of the file when there is none.
    - `max_sessions`: skipped (handled by `PamLimitsCfg`).
 4. `sshd -T -f sshd_config.tmp` checks the result. On success the file is renamed to `sshd_config` and `systemctl restart ssh` runs. On failure the error is logged and the file is deleted.
-5. `PamLimitsCfg` renders `/etc/security/limits.conf` from `/usr/share/sonic/templates/limits.conf.j2`, which writes `* - maxsyslogins <max_sessions>` when the value is more than 0. `pam_limits.so` is in the session stack of `/etc/pam.d/sshd`.
+5. `PamLimitsCfg` renders `/etc/security/limits.conf` from `/usr/share/sonic/templates/limits.conf.j2`, which writes `* - maxsyslogins <max_sessions>` when the value is more than 0. `pam_limits.so` is in the session stack of `/etc/pam.d/sshd` (after `pam_systemd`). On Debian trixie images (master and `202511`), `pam_limits` 1.7.0 counts logind sessions for `maxsyslogins`, not `utmp` entries (S19, N11).
 6. At hostcfgd start, `SshServer.load` applies the row the same way, and `PamLimitsCfg.update_config_file` renders `limits.conf`.
+7. hostcfgd logs `SSH Update: key: POLICIES, op: ..., data: ...` after both steps 2 and 5 are done (S7 L2595-L2599). The test waits for this line after a marker before the next step.
 
 ### Sources
 
@@ -114,6 +116,16 @@ All links are pinned to the master commits of 2026-12-17/18 used for this plan.
 | S14 | sonic-buildimage [openssh patch 0002](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/src/openssh/patch/0002-Revert-commit-69334996-make-sshd_config-ClientAliveC.patch) | Keeps the old meaning of `ClientAliveCountMax 0`: disconnect after `ClientAliveInterval` of inactivity |
 | S15 | sonic-utilities [config/main.py L11296-11326](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/main.py#L11296-L11326) | `config ssh inactivity-timeout` (`IntRange(0, 35000)`) and `config ssh max-sessions` (`IntRange(0, 100)`) |
 | S16 | sonic-utilities [show/main.py L3062-3076](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/show/main.py#L3062-L3076) | `show ssh`: prints `inactivity_timeout` (default text `900 <default>`) and reads the field `max_session` |
+| S17 | sonic-host-services `202511` [hostcfgd L1057-1074](https://github.com/sonic-net/sonic-host-services/blob/8bece5ce2f9c4878b0e6f3e6c398f8c896b70a25/scripts/hostcfgd#L1057-L1074) | On `202511`, `policies_update` keeps the cached row when the row is deleted, and `modify_conf_file` renders it again and restarts `ssh` |
+| S18 | sonic-swss-common [common/configdb.h L117-144](https://github.com/sonic-net/sonic-swss-common/blob/29ab589786574d7971b99138d6e2864bd7899ac7/common/configdb.h#L117-L144) | `listen()`: the start-up `init_data_handler` call (L117-118) is outside the `try`; a `ValueError` of a table handler is ignored (`except ValueError: pass`, L143-144) |
+| S19 | Linux-PAM `v1.7.0` [pam_limits.c L278-344](https://github.com/linux-pam/linux-pam/blob/v1.7.0/modules/pam_limits/pam_limits.c#L278-L344), [L389-397](https://github.com/linux-pam/linux-pam/blob/v1.7.0/modules/pam_limits/pam_limits.c#L389-L397), [L1202-1205](https://github.com/linux-pam/linux-pam/blob/v1.7.0/modules/pam_limits/pam_limits.c#L1202-L1205) | With logind, `maxsyslogins` counts all logind sessions (`sd_get_sessions`); a limit of 1 is an error (L289-292); the log `Too many logins (max N) for <user>`; root (uid 0) is not checked |
+| S20 | sonic-buildimage [build_debian.sh L596-599, L607-608](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/build_debian.sh#L596-L608) | Master sets `PerSourcePenalties authfail:0` ([sonic-buildimage#29318](https://github.com/sonic-net/sonic-buildimage/pull/29318), merged 2026-09-22, backported to `202605`, not to `202511`) and installs `libpam-systemd` for the login limit |
+| S21 | sonic-host-services [caclmgrd L106-110, L753, L987-991](https://github.com/sonic-net/sonic-host-services/blob/0906e8a11fbd9745f43c5ab65487f09734abadc5/scripts/caclmgrd#L106-L110) | The `SSH` ACL service has the fixed port 22; `ESTABLISHED,RELATED` is accepted ([L753](https://github.com/sonic-net/sonic-host-services/blob/0906e8a11fbd9745f43c5ab65487f09734abadc5/scripts/caclmgrd#L753)); with any control-plane ACL rule, a final `-A INPUT -j DROP` is added ([L987-991](https://github.com/sonic-net/sonic-host-services/blob/0906e8a11fbd9745f43c5ab65487f09734abadc5/scripts/caclmgrd#L987-L991)) |
+| S22 | OpenSSH `V_10_0_P2` [auth-passwd.c L90](https://github.com/openssh/openssh-portable/blob/V_10_0_P2/auth-passwd.c#L90), [auth2.c L385](https://github.com/openssh/openssh-portable/blob/V_10_0_P2/auth2.c#L385), [auth.c L351-369](https://github.com/openssh/openssh-portable/blob/V_10_0_P2/auth.c#L351-L369) | A root password fails unless `PermitRootLogin yes` (only `Failed password for root` is logged); `ROOT LOGIN REFUSED FROM` is logged only after a successful authentication, for example with a key |
+| S23 | sonic-host-services [hostcfgd.service](https://github.com/sonic-net/sonic-host-services/blob/0906e8a11fbd9745f43c5ab65487f09734abadc5/data/debian/sonic-host-services-data.hostcfgd.service) | No `Restart=`: when hostcfgd exits, systemd does not start it again |
+| S24 | libyang `v3.12.2` [ly_common.h L314](https://github.com/CESNET/libyang/blob/v3.12.2/src/ly_common.h#L314) | Master range error text: `Unsatisfied range - value "<v>" is out of the allowed range.` (`202511` uses libyang 1: `Value "<v>" does not satisfy the constraint "<range>"`) |
+
+Related open items: [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) (open PR: rebuilds `sshd_config` from a copy of the image file on each change, and lowers the hostcfgd minimum of `authentication_retries` to 1; affects B1, N4, TC-4.2, TC-4.3, TC-5.1, TC-5.2), [sonic-buildimage#31819](https://github.com/sonic-net/sonic-buildimage/issues/31819) with its fix [sonic-buildimage#31820](https://github.com/sonic-net/sonic-buildimage/pull/31820) (B2, open), and [sonic-host-services#569](https://github.com/sonic-net/sonic-host-services/issues/569) (B5, open).
 
 ### Behavior taken from the code
 
@@ -122,10 +134,10 @@ All links are pinned to the master commits of 2026-12-17/18 used for this plan.
 | A new image has no `SSH_SERVER` row, so hostcfgd does not touch `sshd_config`. The image defaults apply: `MaxAuthTries 3`, `LoginGraceTime` 120 (OpenSSH built-in), `ClientAliveInterval 300`, `ClientAliveCountMax 0`, `Port 22`. | S11, S12, S3 |
 | `authentication_retries` 1 and 2 pass YANG but are below the hostcfgd minimum 3. hostcfgd logs `Ssh authentication_retries <v> out of range` and leaves `MaxAuthTries` as it was. | S2, S5, S9 |
 | `inactivity_timeout` is in minutes. hostcfgd writes `ClientAliveInterval <min * 60>`. 0 writes `ClientAliveInterval 0`, which disables the timeout. | S5 L1382-1384 |
-| `max_sessions` is not written to `sshd_config`. It becomes `* - maxsyslogins N` in `/etc/security/limits.conf` when N > 0. `maxsyslogins` counts all logins on the system. pam_limits does not apply it to root. | S6, limits.conf.j2 on the DUT |
-| One port out of 1..65535 (or not an integer) stops the whole update: no field of the row is applied, and `sshd_config.tmp` is left on disk. | S5 L1350-1354, S4 |
+| `max_sessions` is not written to `sshd_config`. It becomes `* - maxsyslogins N` in `/etc/security/limits.conf` when N > 0. On trixie images `maxsyslogins` counts all logind sessions of all users (also SSH sessions without a terminal and systemd manager sessions). pam_limits does not apply it to root. | S6, S19, limits.conf.j2 on the DUT |
+| One port out of 1..65535 stops the whole update: no field of the row is applied, and `sshd_config.tmp` is left on disk. A port that is not an integer (or an integer field that is not an integer) raises `ValueError`, which `listen()` ignores without a log; at the next hostcfgd start the same row makes hostcfgd exit (N5). | S5 L1350-1354, S4, S18, S23 |
 | `sshd -T` failure (for example an unknown algorithm written directly to CONFIG_DB) logs `Failed to update sshd config file - sshd -T returned <rc> with error <stderr>`, deletes the `.tmp` file, and keeps the running `sshd`. | S5 L1410-1431 |
-| A deleted field, or a deleted row, does not restore anything: `set_policies` is not called for an empty row, and for a smaller row it writes only the remaining fields. | S3, S5 |
+| A deleted field, or a deleted row, does not restore anything: on master `set_policies` is not called for an empty row, and for a smaller row it writes only the remaining fields. On `202511` a deleted row renders the cached old row again and restarts `ssh`. [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) (open) changes this. | S3, S5, S17 |
 | `ssh.service` has `KillMode=process`, so `systemctl restart ssh` keeps the existing sessions. | DUT (`systemctl show ssh`) |
 
 ## Existing Coverage and Gap Analysis
@@ -135,7 +147,7 @@ sonic-mgmt links are pinned to master `d656d3d77560385d5630aa0bc54c15d8f2809b03`
 | Artifact | What it covers | Coverage of the feature |
 | -------- | -------------- | ----------------------- |
 | [tests/ssh/test_ssh_listen_addresses.py](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/tests/ssh/test_ssh_listen_addresses.py) (L48-109, L145-170, L173-243) | `SSH_SERVER\|POLICIES` `listen_addresses`: bind to the configured addresses, removal restores `0.0.0.0` and `::`, restore in `finally` | `listen_addresses` only. This plan reuses its HSET/HDEL helpers, `ss -lntp` parser, and restore pattern |
-| [tests/ssh/test_ssh_limit.py](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/tests/ssh/test_ssh_limit.py) (L55-112, L114-146, L149-163, L166-201) | Replaces `limits.conf.j2` with a per-user `maxlogins 1` line and restarts hostcfgd; the second login of the test user gets `There were too many logins for` | The PAM limit path only. It does not write `max_sessions` and does not test `maxsyslogins`. This plan reuses `setup_local_user`, the AAA switch, and `get_login_result` |
+| [tests/ssh/test_ssh_limit.py](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/tests/ssh/test_ssh_limit.py) (L55-112, L114-146, L149-163, L166-201) | Replaces `limits.conf.j2` with a per-user `maxlogins` line and restarts hostcfgd; the second login of the test user gets `There were too many logins for`. The limit is 1, or 2 on images with `sonic_os_version` 13 or later (trixie), because pam_limits 1.7.0 counts the systemd manager session (L85-95) | The PAM limit path only. It does not write `max_sessions` and does not test `maxsyslogins`. This plan reuses `setup_local_user`, the AAA switch, and `get_login_result` |
 | [tests/ssh/test_ssh_ciphers.py](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/tests/ssh/test_ssh_ciphers.py) (L16-56) and [conftest.py](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/tests/ssh/conftest.py) (L15-32, L45-96) | Logs in with each algorithm of `ssh -Q`; algorithms outside `PERMITTED_*` are `xfail` | Image defaults only. It does not write `ciphers`, `kex_algorithms`, or `macs`. This plan reuses `connect_with_specified_ciphers` and the `PERMITTED_*` lists |
 | [tests/ssh/test_ssh_default_password.py](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/tests/ssh/test_ssh_default_password.py) (L16-50) | Default password login, with TACACS+ switched off | None. The `disable_tacacs_for_test` pattern is reused |
 | [tests/ssh/test_ssh_stress.py](https://github.com/sonic-net/sonic-mgmt/blob/d656d3d77560385d5630aa0bc54c15d8f2809b03/tests/ssh/test_ssh_stress.py) | Many parallel sessions and commands | None |
@@ -166,7 +178,7 @@ A search of open sonic-mgmt pull requests (2026-12-18) for `ssh` test plans, `SS
 - The hostcfgd render of `/etc/ssh/sshd_config` and `/etc/security/limits.conf`, and the restart of `ssh.service`.
 - The effect on `sshd`: the effective value in `sshd -T`, and the behavior of a real login.
 - `config ssh inactivity-timeout`, `config ssh max-sessions`, `show ssh`, `config apply-patch`, and direct CONFIG_DB writes.
-- Field and row deletion, `config reload`, hostcfgd restart, cold reboot, and warm and fast reboot where the topology supports them.
+- Field and row deletion, `config reload`, hostcfgd restart, and cold reboot.
 
 ### Out of scope
 
@@ -180,22 +192,22 @@ A search of open sonic-mgmt pull requests (2026-12-18) for `ssh` test plans, `SS
 
 ## Current Implementation Notes
 
-N1, N2 and N3 (GCU dry run), N9 and N10 (render simulation), the default text of `show ssh` in N6, and N12 were seen on the DUT with read-only commands, GCU dry runs, and the render simulation (see [Pre-validation Summary](#pre-validation-summary)). B4 in N6 comes from the sonic-utilities source (the DUT image has a local fix). N4, N5, N7, N8, and N11 come from the master source and were not run, because they need a change of the SSH server on a shared DUT.
+N1, N2 and N3 (GCU dry run), N9 and N10 (render simulation), the default text of `show ssh` in N6, and N12 were seen on the DUT with read-only commands, GCU dry runs, and the render simulation (see [Pre-validation Summary](#pre-validation-summary)). B4 in N6 comes from the sonic-utilities source (the DUT image has a local fix). N4, N5, N7, and N8 come from the master source, and N11 from the Linux-PAM `v1.7.0` source (S19). They were not run, because they need a change of the SSH server on a shared DUT.
 
 | # | Behavior | Affected test cases | Tracking |
 | - | -------- | ------------------- | -------- |
 | N1 | The image defaults are not the YANG defaults: `MaxAuthTries 3` (YANG 6), `ClientAliveInterval 300` = 5 minutes (YANG 15 minutes), `ClientAliveCountMax 0`. `init_cfg.json.j2` has no `SSH_SERVER` row, although HLD section 1.8 says the defaults are added there. So `show ssh` and the YANG defaults do not describe the running `sshd`. | TC-1.1, TC-1.2 | Q1 |
-| N2 | **Bug B1:** YANG accepts `authentication_retries` 1 and 2 (range 1..100), and GCU applies them (`Patch applied successfully.` in a dry run). hostcfgd has the minimum 3, logs `Ssh authentication_retries 2 out of range`, and does not change `MaxAuthTries`. The user gets no error. `sshd` itself accepts `MaxAuthTries 1` and `2`. The HLD says 3-100. | TC-4.2, TC-4.3 | Q2 |
-| N3 | **Bug B2:** the YANG `ports` pattern ends with `6553[0-6]`, so it accepts 65536. GCU applies `ports` `65536` in a dry run. hostcfgd rejects the port and drops the whole update (no field is applied). `sshd -T` rejects `Port 65536` with `Badly formatted port number.` | TC-4.2, TC-4.4 | Q2 |
-| N4 | **Sticky values:** deleting a field, or the whole row, does not restore the image default. The old value stays in `sshd_config` until another write or a new image. The HLD does not define this. | TC-5.1, TC-5.2 | Q3 |
-| N5 | **Bug B3:** a bad port (out of range, or not an integer) returns from `set_policies` without deleting `/etc/ssh/sshd_config.tmp`. A port that is not an integer (for example `abc`), or an integer field that is not an integer, raises `ValueError` in the hostcfgd callback. YANG blocks both, so only a direct CONFIG_DB write reaches them. | TC-4.4 | Q4 |
+| N2 | **Bug B1:** YANG accepts `authentication_retries` 1 and 2 (range 1..100), and GCU applies them (`Patch applied successfully.` in a dry run). hostcfgd has the minimum 3, logs `Ssh authentication_retries 2 out of range`, and does not change `MaxAuthTries`. The user gets no error. `sshd` itself accepts `MaxAuthTries 1` and `2`. The HLD says 3-100. [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) (open) fixes B1 in hostcfgd (minimum 1), not in YANG. | TC-4.2, TC-4.3 | Q2, [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) |
+| N3 | **Bug B2:** the YANG `ports` pattern ends with `6553[0-6]`, so it accepts 65536. GCU applies `ports` `65536` in a dry run. hostcfgd rejects the port and drops the whole update (no field is applied). `sshd -T` rejects `Port 65536` with `Badly formatted port number.` | TC-4.2, TC-4.4 | Q2, [sonic-buildimage#31819](https://github.com/sonic-net/sonic-buildimage/issues/31819) (fix [sonic-buildimage#31820](https://github.com/sonic-net/sonic-buildimage/pull/31820), open) |
+| N4 | **Sticky values:** deleting a field, or the whole row, does not restore the image default. The old value stays in `sshd_config` until another write or a new image. The HLD does not define this. On `202511`, deleting the row even renders the cached old row again and restarts `ssh` (S17). [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) (open) rebuilds `sshd_config` from a copy of the image file, so a deleted field gets the image value back. | TC-5.1, TC-5.2 | Q3, [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) |
+| N5 | **Bug B3:** a bad port (out of range, or not an integer) returns from `set_policies` without deleting `/etc/ssh/sshd_config.tmp`. A port that is not an integer (for example `abc`), or an integer field that is not an integer, raises `ValueError` in the hostcfgd callback. `ConfigDBConnector.listen()` ignores it (S18 L143-144): hostcfgd stays active and logs nothing. But at start, `listen()` calls the init handler outside the `try` (S18 L117-118), so with such a row in CONFIG_DB hostcfgd exits at its next start (restart, `config reload`, reboot), and `hostcfgd.service` has no `Restart=` (S23). Until the row is fixed and hostcfgd is started again, no change of AAA, NTP, syslog, or other hostcfgd tables is applied. YANG blocks both values, so only a direct CONFIG_DB write reaches them. | TC-4.4 | Q4 |
 | N6 | **Bug B4:** `show ssh` in sonic-utilities master, 202511, and 202505 reads the field `max_session`, not `max_sessions` (S16 L3073). So it always prints `0 <default>`. Its default text for `inactivity-timeout` is `900 <default>`, but the unit of the field is minutes and the image default is 300 seconds. The DUT image used for pre-validation reads `max_sessions` (a local fix), so B4 is not seen there. | TC-1.2, TC-2.7 | None |
-| N7 | **Bug B5:** when the `SSH_SERVER\|POLICIES` row is deleted, `PamLimitsCfg.read_max_sessions_config(None)` keeps the old value, so `* - maxsyslogins N` stays in `limits.conf` until hostcfgd restarts. Deleting only the field removes the line. | TC-5.3 | None |
+| N7 | **Bug B5:** when the `SSH_SERVER\|POLICIES` row is deleted, `PamLimitsCfg.read_max_sessions_config(None)` keeps the old value, so `* - maxsyslogins N` stays in `limits.conf` until hostcfgd restarts. Deleting only the field removes the line. This also hits a restore by `DEL`: hostcfgd writes the line again, maybe after the test copied the saved file back, so the restore writes `max_sessions 0` first (Safety rule 6). | TC-5.3, restore | [sonic-host-services#569](https://github.com/sonic-net/sonic-host-services/issues/569) |
 | N8 | `max_sessions` out of range (for example 101, written directly) is logged as out of range by `SshServer`, but `PamLimitsCfg` has no range check and writes `* - maxsyslogins 101`. | TC-4.3 | None |
 | N9 | Two ports are written in the reverse order (`ports` `22,2222` gives `Port 2222` and then `Port 22`), and `MaxAuthTries` and `ClientAliveInterval` are written on two lines (the commented Debian line and the SONiC line). `sshd -T` is correct. The test reads `sshd -T`, not the file. | TC-2.1, TC-2.3, TC-2.4 | None |
 | N10 | A field that is absent from `sshd_config` (for example `Ciphers`) is appended at the end of the file. If the file ends in an active `Match` block, the line applies only inside the block. The image file has no active `Match` block today. | TC-2.6 | None |
-| N11 | `maxsyslogins` counts every login of every user (only root is exempt), not only SSH logins of one user. A low `max_sessions` on a shared DUT can reject the logins of other users and of the test framework. | TC-3.5 | Q5 |
-| N12 | OpenSSH 10 has per-source penalties on by default (see [Safety Rules](#safety-rules), rule 9). A test that fails many logins or negotiations from one address blocks that address for 15 to 600 seconds. This also applies to the `xfail` algorithms of `tests/ssh/test_ssh_ciphers.py`, which fail negotiation from the test server. | TC-3.1, TC-3.2, TC-3.6 to TC-3.8 | Q6 |
+| N11 | On trixie images (master and `202511`), `pam_limits` 1.7.0 counts logind sessions, not `utmp` entries: for `maxsyslogins` the count is every logind session of every user (S19 L278-344), also SSH sessions without a terminal (Ansible, `scp`) and the systemd manager sessions. `who` does not show all of them; `loginctl list-sessions` does. Only root is exempt (S19 L1202). `/etc/pam.d/sshd` runs `pam_limits` for every SSH session, so a low `max_sessions` on a shared DUT rejects the logins of other users and of the test framework (`duthost`). | TC-2.7, TC-3.5 | Q5 (answered) |
+| N12 | OpenSSH 10 has per-source penalties on by default (see [Safety Rules](#safety-rules), rule 9). On `202511` the DUT has `authfail:5`. Master sets `PerSourcePenalties authfail:0` (S20), so wrong passwords add no penalty there, but failed negotiations (`noauth:1`, TC-3.7) and login grace timeouts (`grace-exceeded:10`, TC-3.2) still do on both branches. A test that fails many logins or negotiations from one address blocks that address for 15 to 600 seconds. This also applies to the `xfail` algorithms of `tests/ssh/test_ssh_ciphers.py`, which fail negotiation from the test server. | TC-3.1, TC-3.2, TC-3.6 to TC-3.8 | Q6 |
 
 Differences between the HLD and the implementation. These are documentation differences, not test failures:
 
@@ -205,7 +217,7 @@ Differences between the HLD and the implementation. These are documentation diff
 | `authentication_retries` 3-100 (section 1.7.2) | YANG 1..100, hostcfgd 3..100 (N2) |
 | Defaults are added to `init_cfg.json.j2` (section 1.8) | Not added (N1) |
 | `ports` 1-65535 | YANG accepts 65536 (N3) |
-| Only five policies | Five more fields since sonic-host-services #238, and `listen_addresses` |
+| Only five policies | Five more fields since [sonic-host-services#238](https://github.com/sonic-net/sonic-host-services/pull/238), and `listen_addresses` |
 | `Configuration.md` example `"permit_root_login": "false"` (S13) | Not a valid enum value. YANG rejects it |
 
 ## Testbed
@@ -220,21 +232,30 @@ The test cases need only the DUT and the sonic-mgmt test server, which reaches t
 | `t2` chassis | All test cases on the supervisor and on one linecard (each card has its own `sshd` and CONFIG_DB) |
 | DUT with management VRF | All test cases. Logins go to the management IP in the management VRF |
 
-The test server must be able to open TCP connections to the management IP on port 22 and on the test port (2222 by default, see [Setup Configuration](#setup-configuration)). A firewall between them must allow the test port, or the test case is skipped.
+The test server must be able to open TCP connections to the management IP on port 22 and on the test port (2222 by default, see [Setup Configuration](#setup-configuration)). A firewall between them must allow the test port, or the test case is skipped. On the DUT itself, caclmgrd allows SSH only on the fixed port 22, and with any control-plane ACL rule it adds a final `-A INPUT -j DROP` (S21). The setup reads `sudo iptables -S INPUT` and `sudo ip6tables -S INPUT`; when this `DROP` is there, the steps that connect to the test port (TC-3.4) are skipped.
 
 ## Safety Rules
 
 The DUT can be a shared CI/CD device, and a wrong SSH setting can lock every user out. These rules apply to every test case that writes the table:
 
 1. **Guard session:** Before the first change, the test opens a paramiko session as `admin` to the management IP and keeps it open until the teardown is done. `systemctl restart ssh` keeps existing sessions (`KillMode=process`), so the guard session survives every render.
-2. **File backup:** Before the first change, the fixture copies `/etc/ssh/sshd_config` and `/etc/security/limits.conf` to `/etc/ssh/sshd_config.sshcfg_test` and `/etc/security/limits.conf.sshcfg_test`, and saves the `SSH_SERVER|POLICIES` row (`HGETALL`, or "absent").
-3. **Dead-man timer:** Before a risky change (ports, `password_authentication`, `max_sessions`, `permit_root_login`), the fixture writes a restore script `/etc/ssh/sshcfg_test_restore.sh` and starts it with `systemd-run --on-active=600 --unit=sshcfg-test-restore /bin/sh /etc/ssh/sshcfg_test_restore.sh`. The script first puts back the saved `SSH_SERVER|POLICIES` row (`DEL`, then `HSET` of the saved fields, if any), waits 5 seconds for hostcfgd, then copies back the two saved files and runs `systemctl restart ssh`. It restores the row too, so that a later hostcfgd restart does not apply the test value again. The teardown stops the timer (`systemctl stop sshcfg-test-restore.timer`). If the test process dies, the DUT restores itself after 10 minutes.
-4. **Port 22 stays:** every `ports` value has 22 in it, except in TC-3.4 step 4, which runs only through the guard session with the dead-man timer.
+2. **File backup:** Before the first change, the fixture copies `/etc/ssh/sshd_config` and `/etc/security/limits.conf` to `/etc/ssh/sshd_config.sshcfg_test` and `/etc/security/limits.conf.sshcfg_test`, and saves the `SSH_SERVER|POLICIES` row (`HGETALL`, or "absent") to `/etc/ssh/sshcfg_test_row.json`. Before a `config save` (TC-6.1, TC-6.3) it also copies `/etc/sonic/config_db.json` to `/etc/sonic/config_db.json.sshcfg_test`. Before TC-3.6 it copies `/root/.ssh/authorized_keys` to `/root/.ssh/authorized_keys.sshcfg_test` (or records that it is absent).
+3. **Dead-man timer:** Before the first write of every test case that writes the table, the fixture writes the restore script `/etc/ssh/sshcfg_test_restore.sh` (the steps of rule 6), stops and resets an old unit (`systemctl stop sshcfg-test-restore.timer sshcfg-test-restore.service; systemctl reset-failed sshcfg-test-restore.timer sshcfg-test-restore.service`, because `systemd-run` fails while a failed unit with this name is loaded), and starts it with `systemd-run --on-active=600 --unit=sshcfg-test-restore /bin/sh /etc/ssh/sshcfg_test_restore.sh`. The teardown runs the same script through the guard session and then stops the timer. If the test process dies, the DUT restores itself after 10 minutes. After a reboot (TC-6.3) the transient timer is gone, so the fixture starts it again first.
+4. **Port 22 stays:** every `ports` value has 22 in it, except in TC-3.4 step 3, which runs only through the guard session with the dead-man timer.
 5. **Test user:** logins that are expected to fail or to be limited use the test user, never `admin`. `authentication_retries` and `login_timeout` tests do not use `admin`.
-6. **Restore:** the teardown (in `finally`) writes back the saved row (or deletes the row if it was absent), copies back the two saved files, restarts `ssh` through the guard session, and checks that `sshd -T` and `limits.conf` are the same as before. It restores the files because of N4: deleting the fields does not restore `sshd_config`.
+6. **Restore (teardown and timer script):** hostcfgd renders `sshd_config` and `limits.conf` in parallel with the restore (N4, N7, S17), so each row write waits until hostcfgd has handled it: the script writes `logger -t SSHCFG_TEST <marker>`, writes the row, and waits (up to 30 seconds; after a timeout it goes on, and the teardown reports it) for the hostcfgd line `SSH Update: key: POLICIES` after the marker. The steps:
+   1. `HSET 'SSH_SERVER|POLICIES' max_sessions 0`, wait for hostcfgd, and wait until `limits.conf` has no `maxsyslogins` line. This clears the cached value of `PamLimitsCfg` (B5), so the `DEL` does not write the test limit again.
+   2. `DEL 'SSH_SERVER|POLICIES'` and wait for hostcfgd. If the saved row is not empty, one `HSET` of the saved fields and wait for hostcfgd.
+   3. Copy back `sshd_config` and `limits.conf`, delete `/etc/ssh/sshd_config.tmp`, and run `systemctl restart ssh`.
+   4. If the test saved `config_db.json`, copy back `/etc/sonic/config_db.json.sshcfg_test`. If the test changed `authorized_keys` of root, copy back the saved file (or delete it when it was absent) and delete the temporary key.
+   5. The teardown then checks that the row, the full `sshd -T` output, and the `sshd_config` and `limits.conf` checksums are the same as before, and that `systemctl is-active hostcfgd ssh` prints `active` twice.
+
+   It restores the files because of N4: deleting the fields does not restore `sshd_config`. It restores the row too, so that a later hostcfgd restart does not apply the test value again.
 7. **Check:** after the teardown, a new paramiko login as `admin` and a `duthost.shell("true")` must succeed. If they fail, the fixture logs the guard session output and raises.
-8. **No `config save`** except in TC-6.1 and TC-6.3, which use the `backup_and_restore_config_db` fixture.
-9. **Failed logins from the DUT itself (N12):** OpenSSH 10 on the DUT has `PerSourcePenalties crash:90 authfail:5 noauth:1 grace-exceeded:10 refuseconnection:10 max:600 min:15` and `PerSourcePenaltyExemptList none`. Failed authentications, connections closed before authentication (for example a failed algorithm negotiation), and login grace timeouts add a penalty to the source address. When the penalty reaches 15 seconds, `sshd` refuses every new connection from that address for up to 600 seconds. If the failed logins come from the sonic-mgmt test server, Ansible is locked out with them. So every login that is expected to fail (TC-3.1, TC-3.2, TC-3.6, TC-3.7 negative part, TC-3.8) runs on the DUT, through the guard session, to `127.0.0.1` (the DUT has `sshpass`, `pexpect` 4.9.0, and `paramiko` 3.5.1). Only logins that are expected to succeed come from the test server.
+8. **No `config save`** except in TC-6.1 and TC-6.3, which use the `backup_and_restore_config_db` fixture and the `config_db.json` copy of rule 2.
+9. **Failed logins from the DUT itself (N12):** OpenSSH 10 on the `202511` DUT has `PerSourcePenalties crash:90 authfail:5 noauth:1 grace-exceeded:10 refuseconnection:10 max:600 min:15` and `PerSourcePenaltyExemptList none`. On master, `authfail` is 0 (S20); the other penalties are the same. Failed authentications (on `202511`), connections closed before authentication (for example a failed algorithm negotiation), and login grace timeouts add a penalty to the source address. When the penalty reaches 15 seconds, `sshd` refuses every new connection from that address for up to 600 seconds. If the failed logins come from the sonic-mgmt test server, Ansible is locked out with them. So every login that is expected to fail (TC-3.1, TC-3.2, TC-3.6, TC-3.7 negative part, TC-3.8) runs on the DUT, through the guard session, to `127.0.0.1` (the DUT has `sshpass`, `pexpect` 4.9.0, and `paramiko` 3.5.1). Only logins that are expected to succeed come from the test server.
+10. **Login limit (N11):** before any write of `max_sessions` more than 0, the test reads `loginctl list-sessions --no-legend | wc -l`. A value of 20 (TC-2.7, TC-4.3, TC-5.3, TC-6.x, TC-7.x) is written only when the count is 10 or less; otherwise the step is skipped. While a limit is set, the test does not use `duthost`.
+11. **hostcfgd start (N5):** while CONFIG_DB has a value that makes hostcfgd exit at start (TC-4.4 step 3), the test does not restart hostcfgd, run `config reload`, or reboot, and the dead-man timer stays until the row is fixed.
 
 ## Setup Configuration
 
@@ -250,6 +271,7 @@ The DUT can be a shared CI/CD device, and a wrong SSH setting can lock every use
 
 - **Effective value:** `sudo sshd -T | grep -i '^<keyword> '`. For a keyword that `sshd -T` prints in lower case and in seconds (`logingracetime`, `clientaliveinterval`), the value is in seconds.
 - **Render done:** `wait_until(30, 2, 0, ...)` until `sshd -T` shows the value, and `systemctl show ssh -p ActiveEnterTimestamp` is later than the write (one restart).
+- **hostcfgd handled the write:** a `SSH Update: key: POLICIES` line in `/var/log/syslog` after the `logger -t SSHCFG_TEST <marker>` line written just before the write.
 - **Applied with error:** a hostcfgd log line in `/var/log/syslog` after a `logger -t SSHCFG_TEST <marker>` line, read with `sudo`.
 - **No leftover:** `/etc/ssh/sshd_config.tmp` does not exist, and `systemctl is-active ssh hostcfgd` prints `active` twice.
 - **Reachable:** a new paramiko login as `admin` to the management IP succeeds.
@@ -265,12 +287,13 @@ The DUT can be a shared CI/CD device, and a wrong SSH setting can lock every use
 | Effective `sshd` value | `sudo sshd -T`, and for one user `sudo sshd -T -C user=<u>,host=<h>,addr=<ip>` |
 | Rendered files | `grep -nE '^#?(Port\|MaxAuthTries\|LoginGraceTime\|ClientAlive\|PermitRootLogin\|PasswordAuthentication\|Ciphers\|KexAlgorithms\|MACs) ' /etc/ssh/sshd_config`, `grep -v '^#' /etc/security/limits.conf` |
 | Listening ports | `sudo ss -lntp \| grep sshd` |
-| Sessions | `who`, `who \| wc -l` (the `maxsyslogins` count) |
+| Sessions | `loginctl list-sessions --no-legend \| wc -l` (the `maxsyslogins` count on trixie images, N11), `who` (terminal sessions only) |
+| Control-plane ACL | `sudo iptables -S INPUT`, `sudo ip6tables -S INPUT` (a final `-A INPUT -j DROP` means that only port 22 is open for SSH) |
 | Logs | `sudo grep -E 'hostcfgd.*(Ssh\|sshd config\|SSH Update)' /var/log/syslog`, `sudo grep sshd /var/log/auth.log` |
 
 ## Test Cases
 
-Each test case that writes the table uses the `sshd_config_guard` fixture (guard session, file backup, saved row, dead-man timer where marked, restore, and reachability check; see [Automation Notes](#automation-notes)).
+Each test case that writes the table uses the `sshd_config_guard` fixture (guard session, file backup, saved row, dead-man timer, restore, and reachability check; see [Safety Rules](#safety-rules) and [Automation Notes](#automation-notes)). The dead-man timer runs for every test case that writes; "Uses the dead-man timer" below marks the cases that can block logins without it.
 
 Labels:
 
@@ -292,6 +315,7 @@ The DUT for the pre-validation is a Broadcom-based single-ASIC switch running `S
   2. Read `sudo sshd -T`, `/etc/security/limits.conf`, and `ls /etc/ssh/`.
 - **Expected:**
   - When the row is absent (the default of a new image): `port 22`, `maxauthtries 3`, `logingracetime 120`, `clientaliveinterval 300`, `clientalivecountmax 0`, `maxsessions 10`, `permitrootlogin without-password`, `passwordauthentication yes`, `listenaddress 0.0.0.0:22` and `listenaddress [::]:22`.
+  - `persourcepenalties` has `authfail:0` on master images (S20) and `authfail:5` on `202511` images (N12). The test records the value.
   - `limits.conf` has no `maxsyslogins` line. `/etc/ssh/` has no `sshd_config.tmp`.
   - On a testbed deployed by sonic-mgmt, `clientaliveinterval` can be 900 (set by `config_sonic_basedon_testbed.yml` L1646). The test records the value and uses it as the baseline.
   - When the row exists, each field in it is effective in `sshd -T` (as in TC-2.1 to TC-2.7). The test records the row as the baseline.
@@ -379,7 +403,7 @@ Common steps of TC-2.1 to TC-2.7: write the field, wait for the render (standard
   2. `sudo config ssh max-sessions 20`, then `show ssh`.
   3. `sudo config ssh max-sessions 0`.
 - **Expected:**
-  - After step 2, `/etc/security/limits.conf` has the line `* - maxsyslogins 20`, `show ssh` prints `20` under `max-sessions`, and `sshd_config` has the same checksum. hostcfgd still restarts `ssh` once, because the row is not empty.
+  - After step 2, `/etc/security/limits.conf` has the line `* - maxsyslogins 20`, `show ssh` prints `20` under `max-sessions`, and `sshd_config` has the same checksum. Today hostcfgd still restarts `ssh` once, because the row is not empty (Q7); [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) skips this restart. The test does not assert the restart.
   - After step 3, `limits.conf` has no `maxsyslogins` line.
 - **Known issue (B4):** with sonic-utilities master, `show ssh` prints `0 <default>` in step 2. The check is marked `xfail` with B4 until it is fixed.
 
@@ -438,6 +462,7 @@ Every login that is expected to fail runs on the DUT to `127.0.0.1` (Safety rule
 
 **Not pre-validated.** Uses the dead-man timer.
 
+- **Precondition:** `sudo iptables -S INPUT` and `sudo ip6tables -S INPUT` have no final `-A INPUT -j DROP`. When they have it (the DUT has a control-plane ACL rule), caclmgrd drops the test port (S21): step 1 would fail and step 3 would block all new SSH logins until the timer runs. The test case is then skipped.
 - **Steps:**
   1. HSET `ports 22,<test port>`. From the test server, log in as `admin` with paramiko on port 22 and on the test port.
   2. HSET `ports 22`. From the test server, connect to the test port.
@@ -452,28 +477,34 @@ Every login that is expected to fail runs on the DUT to `127.0.0.1` (Safety rule
 **Not pre-validated.** Uses the dead-man timer.
 
 - **Steps:**
-  1. Through the guard session, read `C = $(who | wc -l)` (the guard session is one of them).
-  2. `sudo config ssh max-sessions <C + 1>`.
-  3. From the test server, open shell session 1 of the test user with paramiko and read the login output with `get_login_result` (from `test_ssh_limit.py`).
-  4. Open shell session 2 of the test user the same way.
-  5. Close both sessions, then `sudo config ssh max-sessions 0` through the guard session.
+  1. Through the guard session, read `L = $(loginctl list-sessions --no-legend | wc -l)` just before the write, and set `N = L + 2`: the first session of the test user also starts its systemd manager session, which logind counts (as in `test_ssh_limit.py` L85-95). `N` is at least 2, because `pam_limits` with logind refuses a limit of 1 (S19 L289-292).
+  2. `sudo config ssh max-sessions <N>` through the guard session, and wait until `limits.conf` has `* - maxsyslogins <N>`.
+  3. From the test server, open shell sessions of the test user one by one with paramiko, and read the login output with `get_login_result` (from `test_ssh_limit.py`). Before each session, read the count `C` with `loginctl list-sessions --no-legend | wc -l` through the guard session. Stop at the first rejected session, or after 4 sessions.
+  4. Close all sessions of the test user, then `sudo config ssh max-sessions 0` through the guard session, and wait until `limits.conf` has no `maxsyslogins` line.
 - **Expected:**
-  - Session 1 succeeds.
-  - Session 2 gets `There were too many logins for '<test user>'.` and is closed. The log has `Too many logins (max <C + 1>) for <test user>`.
-  - After step 5, a new session of the test user succeeds.
-- **Safety:** the window between step 2 and step 5 is at most 30 seconds, and the test does not use `duthost` in it (N11, Q5).
+  - A session opened when `C` is `N - 2` or less succeeds.
+  - A session opened when `C` is `N` or more gets `There were too many logins for '<test user>'.` and is closed. The log has `Too many logins (max <N>) for <test user>` (S19 L389-392). When `C` is `N - 1`, the result depends on whether a manager session is also started, so the test does not assert it and opens the next session.
+  - At least one session is rejected within the 4 sessions.
+  - After step 4, a new session of the test user succeeds.
+- **Safety (N11, Safety rule 10):** while `C` is at `N`, every non-root login on the DUT is rejected, also `duthost` and other users. The window between step 2 and step 4 is at most 30 seconds, and the test does not use `duthost` in it.
 
 #### TC-3.6 `permit_root_login` refuses root
 
 **Not pre-validated.** Uses the dead-man timer.
 
+A password login cannot show this: with a password, `PermitRootLogin no` and the default `prohibit-password` both refuse root, and `sshd` logs only `Failed password for root`. `ROOT LOGIN REFUSED` is logged only after a successful authentication (S22). So the test uses a temporary key of root.
+
 - **Steps:**
-  1. HSET `permit_root_login no`.
-  2. On the DUT, `sshpass -p wrong ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no root@127.0.0.1 true`.
-  3. HSET `permit_root_login prohibit-password`.
+  1. Through the guard session: save `/root/.ssh/authorized_keys` (Safety rule 2), create a key pair with `sudo ssh-keygen -q -t ed25519 -N '' -C sshcfg_test -f /root/.ssh/sshcfg_test_key`, and append `/root/.ssh/sshcfg_test_key.pub` to `/root/.ssh/authorized_keys`.
+  2. HSET `permit_root_login no`.
+  3. On the DUT, `sudo ssh -i /root/.ssh/sshcfg_test_key -o BatchMode=yes -o PreferredAuthentications=publickey -o StrictHostKeyChecking=no root@127.0.0.1 true`.
+  4. HSET `permit_root_login prohibit-password`, and repeat step 3.
+  5. Restore `/root/.ssh/authorized_keys` and delete the key pair (also done by the restore script).
 - **Expected:**
-  - In step 2, the login fails with `Permission denied`, and the log has `ROOT LOGIN REFUSED FROM 127.0.0.1`.
-  - After step 3, `sudo sshd -T -C user=root,host=localhost,addr=127.0.0.1` prints `permitrootlogin without-password`.
+  - After step 2, `sudo sshd -T -C user=root,host=localhost,addr=127.0.0.1` prints `permitrootlogin no`.
+  - Step 3 fails with `Permission denied`, and the log has `ROOT LOGIN REFUSED FROM 127.0.0.1`.
+  - After step 4, `sshd -T -C ...` prints `permitrootlogin without-password`, the login succeeds, and the log has `Accepted publickey for root from 127.0.0.1`.
+  - After step 5, `authorized_keys` has the saved checksum (or is absent, as before).
 
 #### TC-3.7 `ciphers`, `kex_algorithms`, and `macs` limit the negotiation
 
@@ -521,18 +552,19 @@ Every login that is expected to fail runs on the DUT to `127.0.0.1` (Safety rule
 **Pre-validated (dry run)** for the values marked *; the others were checked with `sonic_yang` in memory on the DUT, or are not pre-validated.
 
 - **Steps:** For each patch, `sudo config apply-patch <file>` with `[{"op": "add", "path": "/SSH_SERVER", "value": {"POLICIES": {<field>: <value>}}}]` (or `replace` when the row exists).
+- **Error text:** the YANG range error differs per branch: `202511` (libyang 1) prints `Value "101" does not satisfy the constraint "1..100"`, master (libyang 3) prints `Unsatisfied range - value "101" is out of the allowed range.` (S24). The test matches only the field name and `range`, as in [sonic-mgmt#30032](https://github.com/sonic-net/sonic-mgmt/pull/30032). The `ports` pattern has its own `error-message` (`Invalid port numbers value`) on both branches.
 - **Expected:**
 
   | Field and value | Expected | Observed on the DUT |
   | --------------- | -------- | ------------------- |
-  | `authentication_retries` `101` * | Rejected: `Value "101" does not satisfy the constraint "1..100"` | Rejected (GCU dry run) |
+  | `authentication_retries` `101` * | Rejected: the field name and `range` | Rejected (GCU dry run, libyang 1 text) |
   | `login_timeout` `0`, `601` | Rejected | `0` rejected (`sonic_yang`) |
   | `inactivity_timeout` `35001` | Rejected | Rejected (`sonic_yang`) |
   | `max_sessions` `101` | Rejected | Rejected (`sonic_yang`) |
   | `ports` `0`, `22, 2222` | Rejected: `Invalid port numbers value` | Rejected (`sonic_yang`) |
   | `permit_root_login` `false` | Rejected | Not run |
-  | `authentication_retries` `2` * | Rejected (HLD range 3-100). `xfail` with B1 | Accepted: `Patch applied successfully.` (dry run). With a real apply, hostcfgd logs `Ssh authentication_retries 2 out of range` and `MaxAuthTries` does not change |
-  | `ports` `65536` * | Rejected. `xfail` with B2 | Accepted: `Patch applied successfully.` (dry run). With a real apply, see TC-4.4 |
+  | `authentication_retries` `2` * | No silent drop: either GCU rejects it, or it is applied and `sshd -T` prints `maxauthtries 2`. [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) (open) applies it in hostcfgd. Today: accepted and dropped, `xfail` with B1 | Accepted: `Patch applied successfully.` (dry run). With a real apply, hostcfgd logs `Ssh authentication_retries 2 out of range` and `MaxAuthTries` does not change |
+  | `ports` `65536` * | Rejected: `Invalid port numbers value`. `xfail` with B2 ([sonic-buildimage#31819](https://github.com/sonic-net/sonic-buildimage/issues/31819)) | Accepted: `Patch applied successfully.` (dry run). With a real apply, see TC-4.4 |
   | `authentication_retries` `5`, `login_timeout` `60` | Applied. `sshd -T` prints `maxauthtries 5` and `logingracetime 60` | Not run (real apply) |
 
 #### TC-4.3 Integer out of range written directly to CONFIG_DB
@@ -542,7 +574,8 @@ Every login that is expected to fail runs on the DUT to `127.0.0.1` (Safety rule
 - **Parametrize:** `authentication_retries 2`, `login_timeout 601`, `inactivity_timeout 35001`, `max_sessions 101`.
 - **Steps:** One HSET of the field out of range and an in-range field: `login_timeout 60`, or `authentication_retries 5` when the bad field is `login_timeout`.
 - **Expected:**
-  - hostcfgd logs `Ssh <field> <value> out of range`. The field out of range does not change `sshd -T`, and the in-range field is applied (only the bad field is skipped).
+  - For `login_timeout 601`, `inactivity_timeout 35001`, and `max_sessions 101`: hostcfgd logs `Ssh <field> <value> out of range`. The field out of range does not change `sshd -T`, and the in-range field is applied (only the bad field is skipped).
+  - For `authentication_retries 2`: the in-range field is applied, and `sshd -T` prints `maxauthtries 2` (the behavior with [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492)). Today hostcfgd logs `Ssh authentication_retries 2 out of range` and keeps `MaxAuthTries`: `xfail` with B1.
   - For `max_sessions 101`, `limits.conf` has `* - maxsyslogins 101` (N8). Expected after a fix: no line.
   - hostcfgd and `ssh` are active.
 
@@ -553,11 +586,12 @@ Every login that is expected to fail runs on the DUT to `127.0.0.1` (Safety rule
 - **Steps:**
   1. One HSET of `ports 65536` and `login_timeout 60`.
   2. HSET `ports 22`. Delete `/etc/ssh/sshd_config.tmp` if it exists.
-  3. (Lab only, last test case of the module) HSET `ports abc`, wait 30 seconds, then HSET `ports 22`.
+  3. (Lab only, last test case of the module) HSET `ports abc`, wait 30 seconds, then HSET `ports 22`, and delete `/etc/ssh/sshd_config.tmp`. The dead-man timer stays until `ports 22` is written (Safety rule 11).
 - **Expected:**
   - After step 1, hostcfgd logs `Ssh port 65536 out of range` and `Failed to update sshd config files - wrong port configuration`. `sshd -T` still prints `port 22` and the old `logingracetime` (the whole update is dropped). `ssh` was not restarted.
   - After step 1, `/etc/ssh/sshd_config.tmp` exists (B3). Expected after a fix: no file.
-  - After step 3, hostcfgd logs an error and is still active (`systemctl is-active hostcfgd`), and `sshd -T` prints `port 22`. Per the code, `int('abc')` raises `ValueError` in the callback (N5); the test records whether hostcfgd exits and is restarted by systemd.
+  - In step 3, hostcfgd logs no line for `ports abc`: `int('abc')` raises `ValueError`, which `listen()` ignores (N5, S18). hostcfgd stays active (`systemctl is-active hostcfgd`), `sshd -T` still prints `port 22`, `ssh` was not restarted, and `/etc/ssh/sshd_config.tmp` exists. After `ports 22`, hostcfgd applies the row again.
+  - The teardown checks `systemctl is-active hostcfgd`. The test does not restart hostcfgd with `ports abc` in CONFIG_DB: per the code, hostcfgd would exit at start (N5) and is not restarted by systemd (S23).
 
 #### TC-4.5 `sshd -T` rejects the result
 
@@ -575,7 +609,9 @@ Every login that is expected to fail runs on the DUT to `127.0.0.1` (Safety rule
 - **Steps:**
   1. One HSET of `authentication_retries 5` and `login_timeout 60`.
   2. `HDEL 'SSH_SERVER|POLICIES' login_timeout`.
-- **Expected (current behavior, N4):** `sshd -T` still prints `logingracetime 60` and `maxauthtries 5`. hostcfgd re-renders the remaining field. The test reports that the deleted field was not restored to 120, and asserts the current behavior until Q3 is answered.
+- **Expected:** `sshd -T` still prints `maxauthtries 5`, and hostcfgd re-renders the remaining field.
+  - With [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) (open), the deleted field gets the image value back: `logingracetime 120`. The test asserts this.
+  - Today (N4) `sshd -T` still prints `logingracetime 60`: `xfail` with N4 until the fix merges (Q3).
 
 #### TC-5.2 Delete the row
 
@@ -585,9 +621,9 @@ Every login that is expected to fail runs on the DUT to `127.0.0.1` (Safety rule
   1. One HSET of `authentication_retries 5` and `login_timeout 60`.
   2. `DEL 'SSH_SERVER|POLICIES'`.
   3. HSET `inactivity_timeout 10`.
-- **Expected (current behavior, N4):**
-  - After step 2, `sshd_config` has the same checksum as after step 1, and `ssh` was not restarted.
-  - After step 3, `sshd -T` prints `clientaliveinterval 600`, and still `maxauthtries 5` and `logingracetime 60`.
+- **Expected:** the test asserts the effective values in `sshd -T`, not the number of `ssh` restarts, because the restart differs per branch.
+  - With [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) (open): after step 2, `sshd -T` prints the baseline values of TC-1.1 (`maxauthtries 3`, `logingracetime 120`). After step 3, `clientaliveinterval 600` and still the baseline `maxauthtries` and `logingracetime`.
+  - Today (N4), `xfail` with N4: after step 2, `sshd -T` still prints `maxauthtries 5` and `logingracetime 60`. On master, `sshd_config` has the same checksum as after step 1 and `ssh` is not restarted. On `202511`, hostcfgd renders the cached row again and restarts `ssh` (S17). After step 3, `sshd -T` prints `clientaliveinterval 600`, and still `maxauthtries 5` and `logingracetime 60`.
 
 #### TC-5.3 Delete `max_sessions`, or the row with it
 
@@ -599,7 +635,7 @@ Every login that is expected to fail runs on the DUT to `127.0.0.1` (Safety rule
   3. `sudo systemctl restart hostcfgd`.
 - **Expected:**
   - After step 1, `limits.conf` has no `maxsyslogins` line.
-  - After step 2, `limits.conf` still has `* - maxsyslogins 20` (B5). Expected after a fix: no line.
+  - After step 2, `limits.conf` still has `* - maxsyslogins 20` (B5, [sonic-host-services#569](https://github.com/sonic-net/sonic-host-services/issues/569)). Expected after a fix: no line.
   - After step 3, `limits.conf` has no `maxsyslogins` line.
 
 ### 6. Persistence
@@ -623,10 +659,13 @@ Every login that is expected to fail runs on the DUT to `127.0.0.1` (Safety rule
 
 #### TC-6.3 Reboot
 
-**Not pre-validated.** Uses `backup_and_restore_config_db`. Cold reboot on every physical topology; warm and fast reboot where the topology supports them.
+**Not pre-validated.** Uses `backup_and_restore_config_db` and the `config_db.json` copy of Safety rule 2. Cold reboot only: hostcfgd starts in the same way after a `cold`, `warm`, and `fast` reboot, so `warm` and `fast` add no coverage of this feature.
 
-- **Parametrize:** `cold`, `warm`, `fast`.
-- **Steps:** Apply and save the row of TC-6.1 step 1 (`max_sessions` 20), reboot with the sonic-mgmt reboot helper, and wait for the critical services.
+- **Steps:**
+  1. Apply and save the row of TC-6.1 step 1 (`max_sessions` 20).
+  2. Restore the saved `sshd_config` and `limits.conf`, restart `ssh`, and check that `sshd -T` and `limits.conf` are back to the baseline (as in TC-6.1 step 2). `/etc/ssh/sshd_config` is on the rw overlay of the image and stays across a reboot, so without this step the case passes also when hostcfgd does not apply the row at boot.
+  3. Cold reboot with the sonic-mgmt reboot helper, and wait for the critical services.
+  4. The guard session and the transient timer are gone after the reboot: the fixture opens a new guard session and starts the dead-man timer again before any other step.
 - **Expected:** After the reboot, `sshd -T` and `limits.conf` show the four values, the management login of `admin` works, and syslog has no `Failed to update sshd config` line.
 
 ### 7. Test Safety
@@ -642,12 +681,12 @@ Every login that is expected to fail runs on the DUT to `127.0.0.1` (Safety rule
 
 **Not pre-validated.**
 
-- **Steps:** Start the timer with `--on-active=30`, write `login_timeout 60` and `max_sessions 20`, and do not stop the timer. Wait 45 seconds.
-- **Expected:** The row is the saved row, `sshd_config` and `limits.conf` have the saved checksums, and `ssh` was restarted. The fixture teardown then finds nothing to restore.
+- **Steps:** Start the timer with `--on-active=30` (after a `stop` and `reset-failed` of an old `sshcfg-test-restore` unit), write `login_timeout 60` and `max_sessions 20` (the saved row is absent), and do not stop the timer. Wait 120 seconds (the script waits for hostcfgd after each row write).
+- **Expected:** The row is the saved row, `limits.conf` has no `maxsyslogins` line, `sshd_config` and `limits.conf` have the saved checksums, and `ssh` was restarted. A second `systemd-run` with the same unit name succeeds. The fixture teardown then finds nothing to restore.
 
 ## Requirements Traceability
 
-R1 to R8 are from the HLD (sections 1.7, 1.8, 1.13.1) and sonic-host-services #238. R9 to R14 come from the implementation and from the need to keep a shared DUT safe.
+R1 to R8 are from the HLD (sections 1.7, 1.8, 1.13.1) and [sonic-host-services#238](https://github.com/sonic-net/sonic-host-services/pull/238). R9 to R14 come from the implementation and from the need to keep a shared DUT safe.
 
 | ID | Requirement | Test cases |
 | -- | ----------- | ---------- |
@@ -658,7 +697,7 @@ R1 to R8 are from the HLD (sections 1.7, 1.8, 1.13.1) and sonic-host-services #2
 | R5 | `login_timeout` X: a connection that does not log in is closed after X seconds (HLD 1.13.1). | TC-3.2 |
 | R6 | `ports`: `sshd` listens on the configured ports only (HLD 1.13.1). | TC-2.4, TC-3.4 |
 | R7 | `inactivity_timeout` X: an idle session is closed after X minutes (HLD 1.13.1). | TC-2.3, TC-3.3 |
-| R8 | `permit_root_login`, `password_authentication`, `ciphers`, `kex_algorithms`, `macs` are applied (sonic-host-services #238). | TC-2.5, TC-2.6, TC-3.6 to TC-3.8 |
+| R8 | `permit_root_login`, `password_authentication`, `ciphers`, `kex_algorithms`, `macs` are applied ([sonic-host-services#238](https://github.com/sonic-net/sonic-host-services/pull/238)). | TC-2.5, TC-2.6, TC-3.6 to TC-3.8 |
 | R9 | The CLI rejects values out of range. | TC-4.1 |
 | R10 | YANG (GCU) rejects values that hostcfgd cannot apply. | TC-4.2 |
 | R11 | Invalid data written directly to CONFIG_DB does not break `sshd` or hostcfgd. | TC-4.3 to TC-4.5 |
@@ -677,7 +716,7 @@ R1 to R8 are from the HLD (sections 1.7, 1.8, 1.13.1) and sonic-host-services #2
 | TC-4.1 to TC-4.5 | Y (TC-4.4 step 3 lab only) | Y (host) | Y (per card) | Y |
 | TC-5.1 to TC-5.3 | Y | Y (host) | Y (per card) | Y |
 | TC-6.1, TC-6.2 | Y | Y (host) | Y (per card) | Y |
-| TC-6.3 | Y (`cold`; `warm` and `fast` where supported) | Y (`cold`) | Y (`cold`) | Optional |
+| TC-6.3 | Y (`cold`) | Y (`cold`) | Y (`cold`) | Optional |
 | TC-7.1, TC-7.2 | Y | Y | Y | Y |
 
 ## Automation Notes
@@ -691,16 +730,16 @@ R1 to R8 are from the HLD (sections 1.7, 1.8, 1.13.1) and sonic-host-services #2
   - `tests/ssh/test_ssh_listen_addresses.py`: the HGET/HSET/HDEL helpers (L54-77) and the `ss -lntp` parser (L79-109). They move to `ssh_server_config_utils.py`, and `test_ssh_listen_addresses.py` imports them in a follow-up.
   - `tests/common/fixtures/duthost_utils.py`: `backup_and_restore_config_db` (L68) for TC-6.1 and TC-6.3.
 - **`sshd_config_guard` fixture** (function scope):
-  - before `yield`: saves the row, copies the two files, saves `sha256sum` and the full `sshd -T` output, opens the guard session (paramiko, keepalive 20 seconds), and starts the dead-man timer when the test has the `ssh_risky` marker;
-  - in `finally`: writes back the row (or deletes it), copies back the files, restarts `ssh` through the guard session, stops the timer, deletes `/etc/ssh/sshd_config.tmp`, compares `sshd -T` and the checksums with the saved ones, checks a new `admin` login and `duthost.shell("true")`, and closes the guard session last;
+  - before `yield`: saves the row, copies the files (Safety rule 2), saves `sha256sum` and the full `sshd -T` output, opens the guard session (paramiko, keepalive 20 seconds), and starts the dead-man timer (Safety rule 3);
+  - in `finally`: runs the restore script through the guard session (Safety rule 6: `max_sessions 0`, `DEL`, saved row, each with a wait for hostcfgd, then the files, `ssh` restart, `config_db.json` and root `authorized_keys` when saved), stops the timer, compares the row, `sshd -T`, and the checksums with the saved ones, checks `systemctl is-active hostcfgd ssh`, a new `admin` login, and `duthost.shell("true")`, and closes the guard session last;
   - if the reachability check fails, it logs the output of `systemctl status ssh` and `sshd -T` from the guard session and raises.
 - **`ssh_test_user` fixture** (module scope): creates the local user with `setup_local_user`, switches `AAA authentication login` to `default` when it is `tacacs+`, and restores both in teardown.
 - **DUT-local client:** a helper that runs `sshpass`, `ssh`, or a small Python `pexpect`/`socket` script on the DUT through the guard session, for every login that is expected to fail (Safety rule 9). It returns the output, the exit code, and the time.
 - **Render wait:** `wait_until(30, 2, 0, ...)` on the `sshd -T` value, and `systemctl show ssh -p ActiveEnterTimestampMonotonic` to count the restarts.
 - **Options:** `--ssh_test_port` (default 2222), `--ssh_destructive` (enables TC-3.8, TC-3.4 step 3, and TC-4.4 step 3).
-- **Loganalyzer:** each test case adds its expected lines to the ignore list: `hostcfgd.*Ssh .* out of range`, `hostcfgd.*Failed to update sshd config`, `sshd.*maximum authentication attempts exceeded`, `sshd.*Timeout before authentication`, `pam_limits.*Too many logins`. Loganalyzer is not disabled for the module.
-- **Known bugs:** the checks for B1, B2, B3, B4, and B5 are `xfail(strict=False)` with the issue link, so that the test passes when a fix merges and the marker can be removed.
-- **Run time:** about 20 minutes without TC-6.3. TC-3.3 needs about 5 minutes, and TC-3.5 holds the limit for at most 30 seconds.
+- **Loganalyzer:** each test case adds its expected lines to the ignore list: `hostcfgd.*Ssh .* out of range`, `hostcfgd.*Failed to update sshd config`, `sshd.*maximum authentication attempts exceeded`, `sshd.*Timeout before authentication`, `sshd.*ROOT LOGIN REFUSED`, `pam_limits.*Too many logins`. Loganalyzer is not disabled for the module.
+- **Known bugs:** the checks for B1, B2, B3, B4, B5, and N4 are `xfail(strict=False)` with the issue link, so that the test passes when a fix merges and the marker can be removed. The expected values are the fixed behavior: for B1 and N4 the behavior of [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492), for B2 [sonic-buildimage#31819](https://github.com/sonic-net/sonic-buildimage/issues/31819), for B5 [sonic-host-services#569](https://github.com/sonic-net/sonic-host-services/issues/569). Conditional marks link issues, not pull requests; B1, B3, B4, and N4 need an issue before the test is merged.
+- **Run time:** about 25 minutes without TC-6.3. TC-3.3 needs about 5 minutes, and TC-3.5 holds the limit for at most 30 seconds.
 
 ## Pre-validation Summary
 
@@ -726,13 +765,19 @@ Also read on the DUT: the hostcfgd ranges (`authentication_retries` minimum 3), 
 
 1. **Q1 Defaults (N1):** HLD section 1.8 says the defaults are added to `init_cfg.json.j2`. They are not, and the image defaults (`MaxAuthTries 3`, `ClientAliveInterval 300`) differ from the YANG defaults (6, 15 minutes). Which values are the intended defaults? Should `show ssh` print the effective value instead of `900 <default>`?
 2. **Q2 YANG ranges (B1, B2):** Should YANG change to `authentication_retries` 3..100 and a `ports` pattern that stops at 65535, or should hostcfgd accept 1 and 2 (which `sshd` accepts)?
-3. **Q3 Deletion (N4):** Should deleting a field (or the row) restore the image default in `sshd_config`? Today the old value stays. TC-5.1 and TC-5.2 assert the current behavior until this is decided.
-4. **Q4 Bad data (B3, N5):** Should `set_policies` delete `sshd_config.tmp` on a bad port, and catch `ValueError` for values that are not integers?
-5. **Q5 `max_sessions` (N11):** `maxsyslogins` limits every login on the system (console, SSH with a terminal), not only SSH. Is that intended? Are SSH sessions without a terminal (Ansible, `scp`) counted, and are they rejected when the limit is reached? TC-3.5 needs the answer to set a safe value on a shared DUT.
+   **Answered (review):** [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) (open) lowers the hostcfgd minimum to 1, so B1 is fixed in hostcfgd and YANG keeps 1..100. For `ports`, [sonic-buildimage#31820](https://github.com/sonic-net/sonic-buildimage/pull/31820) (open, issue [sonic-buildimage#31819](https://github.com/sonic-net/sonic-buildimage/issues/31819)) stops the YANG pattern at 65535. TC-4.2 and TC-4.3 follow the fixes.
+3. **Q3 Deletion (N4):** Should deleting a field (or the row) restore the image default in `sshd_config`?
+   **Answered (review):** [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) (open) proposes it: hostcfgd rebuilds `sshd_config` from a copy of the image file, so a delete gives the image value back. TC-5.1 and TC-5.2 expect this, with an `xfail` on today's behavior. It does not change `PamLimitsCfg` (B5, [sonic-host-services#569](https://github.com/sonic-net/sonic-host-services/issues/569)).
+4. **Q4 Bad data (B3, N5):** Should `set_policies` delete `sshd_config.tmp` on a bad port, and catch `ValueError` for values that are not integers? Today a value that is not an integer gives no log while hostcfgd runs, and makes hostcfgd exit at its next start, with no `Restart=` (N5).
+5. **Q5 `max_sessions` (N11):** Are SSH sessions without a terminal (Ansible, `scp`) counted, and are they rejected when the limit is reached?
+   **Answered (review):** Yes, on trixie images. `pam_limits` 1.7.0 counts all logind sessions (S19) and runs for every SSH session, so they are counted and rejected at the limit. Only root is exempt. TC-3.5 now uses the `loginctl` count.
 6. **Q6 Per-source penalties (N12):** Should SONiC set `PerSourcePenaltyExemptList` (for example for the management network), or add a field for it? Does `tests/ssh/test_ssh_ciphers.py` already trigger penalties with its `xfail` algorithms?
+   **Answered in part (review):** master already sets `PerSourcePenalties authfail:0` ([sonic-buildimage#29318](https://github.com/sonic-net/sonic-buildimage/pull/29318), S20), so wrong passwords add no penalty; `202511` does not have it. Failed negotiations (`noauth`) and login grace timeouts (`grace-exceeded`) still add a penalty on both branches. Open: an exempt list or a field for it.
 7. **Q7 Restart:** hostcfgd runs `systemctl restart ssh` on every write, also when only `max_sessions` changes and `sshd_config` is the same. Is a reload (`SIGHUP`), or no action, preferred?
+   **Answered (review):** Yes, it restarts once (a run of `set_policies` with only `max_sessions 20` did not change `sshd_config` and restarted `ssh` once). [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492) (open) skips the restart when the file does not change. TC-2.7 accepts both.
 8. **Q8 Idle timeout:** `inactivity_timeout` works because of `ClientAliveCountMax 0` and the SONiC OpenSSH patch (S14). If the patch is dropped, idle sessions are not closed. Should hostcfgd use `ChannelTimeout` or `UnusedConnectionTimeout` (OpenSSH 9.2 and later) instead?
 9. **Q9 CLI:** Should `config ssh` get commands for the other fields, so that operators do not need `sonic-db-cli` or GCU?
+10. **Q10 `ports` and caclmgrd:** caclmgrd allows SSH only on the fixed port 22 (S21), and `ports` does not change its rules. On a DUT with a control-plane ACL, an operator who moves SSH only to another port loses SSH access. Should caclmgrd follow `SSH_SERVER|POLICIES` `ports`, or should YANG or the CLI warn?
 
 ## References
 
@@ -740,6 +785,11 @@ Also read on the DUT: the hostcfgd ranges (`authentication_retries` minimum 3), 
 - [sonic-host-services scripts/hostcfgd](https://github.com/sonic-net/sonic-host-services/blob/0906e8a11fbd9745f43c5ab65487f09734abadc5/scripts/hostcfgd) (`SshServer`, `PamLimitsCfg`)
 - [sonic-host-services#32](https://github.com/sonic-net/sonic-host-services/pull/32): Implemented ssh configurations (merged)
 - [sonic-host-services#238](https://github.com/sonic-net/sonic-host-services/pull/238): SSH hardening configuration options (merged)
+- [sonic-host-services#492](https://github.com/sonic-net/sonic-host-services/pull/492): Restore image sshd values on removal and allow `authentication_retries` down to 1 (open)
+- [sonic-host-services#569](https://github.com/sonic-net/sonic-host-services/issues/569): Deleting `SSH_SERVER|POLICIES` leaves `maxsyslogins` in `limits.conf` (B5, open)
+- [sonic-buildimage#31819](https://github.com/sonic-net/sonic-buildimage/issues/31819) and [sonic-buildimage#31820](https://github.com/sonic-net/sonic-buildimage/pull/31820): YANG `ports` accepts 65536 (B2), and its fix (open)
+- [sonic-buildimage#29318](https://github.com/sonic-net/sonic-buildimage/pull/29318): Disable the authfail part of `PerSourcePenalties` (merged)
+- [Linux-PAM pam_limits.c v1.7.0](https://github.com/linux-pam/linux-pam/blob/v1.7.0/modules/pam_limits/pam_limits.c) (logind session count)
 - [sonic-ssh-server.yang](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/src/sonic-yang-models/yang-models/sonic-ssh-server.yang) and the [YANG model test](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/src/sonic-yang-models/tests/yang_model_tests/tests/ssh-server.json)
 - [build_debian.sh](https://github.com/sonic-net/sonic-buildimage/blob/5ac5cce51f025c2dce21c01dd4061c419c5daf68/build_debian.sh#L564-L583) (image `sshd_config`)
 - [sonic-utilities config/main.py](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/main.py#L11296-L11326) (`config ssh`) and [show/main.py](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/show/main.py#L3062-L3076) (`show ssh`)
