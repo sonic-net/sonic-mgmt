@@ -5,6 +5,7 @@
 | Rev | Date       | Author         | Change Description           |
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/19/2026 | Khozema Miyaji | Initial version of test plan |
+| 0.2 | 12/19/2026 | Khozema Miyaji | Review: no-op GCU patch as the validity check; heartbeat interval `keepalive_interval + 1` s (TC-2.2, TC-8.4); immediate session down on `iccpd` kill (TC-7.2); N16 table-creating write depends on the `jsonpatch` version; answers to Q1, Q2, Q3, Q6, Q7 moved into the plan; full links |
 
 ## Table of Contents
 
@@ -143,13 +144,13 @@ Behaviors from the source that the test cases depend on (permalinks in [Referenc
 | Behavior | Source |
 | -------- | ------ |
 | `mclagsyncd` sends only changed domain attributes to `iccpd`. A removed `keepalive_interval` or `session_timeout` is sent as -1 and `iccpd` restores the default (1 s, 15 s). | `processMclagDomainCfg` in `mclaglink.cpp`; `mlacp_link_handler.c` |
-| `iccpd` checks the session every scheduler loop: the session goes down when `now - last_heartbeat > session_timeout`. Keepalives are sent when `now - last_send > keepalive_time`. | `heartbeat_check`, `mlacp_sync_send_heartbeat` |
+| `iccpd` checks the session every scheduler loop: the session goes down when `now - last_heartbeat > session_timeout`. Keepalives are sent when `time(NULL) - heartbeat_send_time > keepalive_time`; `time()` counts whole seconds and the loop waits up to 100 ms, so one heartbeat is sent about every `keepalive_interval + 1` seconds (+-0.1 s). | `heartbeat_check`, `mlacp_sync_send_heartbeat`, `EPOLL_TIMEOUT_MSEC` |
 | The isolation group is `MCLAG_ISO_GRP` of type `bridge-port`, `PORTS` = peer link, `MEMBERS` = MCLAG interfaces that are up on the peer. When no member is left, the group is deleted. The isolation group is used only when the `platform` environment variable of the `iccpd` container (the `asic_type`, exported by `iccpd.sh`) is Broadcom, Centec, Clounix, Marvell Prestera or Marvell Teralynx; every other platform, including `vs` and Mellanox, uses the ACL `mclag` with `OUT_PORTS` and `PACKET_ACTION` `DROP`. | `setPortIsolate`, `setPortIsolate_acl` |
 | `STATE_DB MCLAG_TABLE` `role` is `active` or `standby` (lower case); `mclagdctl` prints `Active` or `Standby`. | `mclaglink.cpp` |
 | `iccpd` and `mclagsyncd` are started by `iccpd.sh` (`mclagsyncd &`, then `iccpd`) under supervisord with `autorestart=false`, and the container has no `critical_processes` file, so a process that exits is not restarted. `iccpd.service` has `Requires=` and `After=` `swss.service`, so a `swss` restart also restarts `iccpd`. | `dockers/docker-iccpd`, `iccpd.service.j2` |
 | `MCLAG_LOCAL_INTF_TABLE|<po>` `port_isolate_peer_link` is `true` or `false`; the row is deleted when the MCLAG interface is removed. | `mclaglink.cpp` |
 | `mclagdctl -i <id> dump state` prints `The MCLAG's keepalive is: OK/ERROR`, `MCLAG info sync is: completed/incomplete`, `Domain id`, `Local Ip`, `Peer Ip`, `Peer Link Interface`, `Keepalive time`, `sesssion Timeout ` (sic), `Peer Link Mac`, `Role: Active/Standby/None`, `MCLAG Interface`, `Loglevel`. Other dumps: `arp`, `nd`, `mac`, `unique_ip`, `portlist local`, `portlist peer`, `debug counters`. | `mclagdctl.c` |
-| `iccpd` handles SIGUSR1 as the warm-reboot notification: it tells the peer and increments the in-memory `Warmboot` debug counter (reset when `iccpd` restarts). The peer logs the warm-reboot messages at DEBUG level only; at session up `iccpd` logs the notice `ICCP session up: warm reboot yes/no, role active/standby`. The default `iccpd` log level is NOTICE. | `iccp_main.c`, `mlacp_link_handler.c`, `logger.c` |
+| `iccpd` handles SIGUSR1 as the warm-reboot notification: it tells the peer and increments the in-memory `Warmboot` debug counter (reset when `iccpd` restarts). The peer logs the warm-reboot messages at DEBUG level only; at session up `iccpd` logs the notice `ICCP session up: warm reboot yes/no, role active/standby`, where `yes` comes only from `SONIC_BOOT_TYPE=warm` in `/proc/cmdline`. On `master` nothing sends SIGUSR1 to `iccpd` (N11). The default `iccpd` log level is NOTICE. | `iccp_main.c`, `mlacp_link_handler.c`, `scheduler.c`, `logger.c` |
 
 ## Existing Coverage and Gap Analysis
 
@@ -176,9 +177,9 @@ Behaviors from the source that the test cases depend on (permalinks in [Referenc
 ### Out of scope
 
 - The L3 scenario already covered by `MCLAG_Test_Plan.md`.
-- VXLAN tunnel as peer link, EVPN multihoming, static anycast gateway with EVPN (sonic-swss#5135).
+- VXLAN tunnel as peer link, EVPN multihoming, static anycast gateway with EVPN ([sonic-swss#5135](https://github.com/sonic-net/sonic-swss/pull/5135)).
 - MCLAG with more than two peers or more than one domain (the YANG model allows one domain).
-- IGMP snooping over MCLAG, LACP fallback (sonic-buildimage#14953).
+- IGMP snooping over MCLAG, LACP fallback ([sonic-buildimage#14953](https://github.com/sonic-net/sonic-buildimage/issues/14953)).
 - The `sonic-mgmt-framework` (KLISH/REST) MCLAG commands in the HLD.
 
 ## Current Implementation Notes
@@ -188,21 +189,21 @@ The plan describes the target behavior. Where the current `master` code differs,
 | # | Area | Current behavior | Affected test cases | Tracking |
 | - | ---- | ---------------- | ------------------- | -------- |
 | N1 | CLI validation | `config/mclag.py` sets `ADHOC_VALIDATION = False` (the other config modules set `True`), so the CLI does not check the domain id range, IPv4 addresses, peer link or member names itself and relies on YANG validation, which does not run either (N16). For example, `config mclag add 5000 ...` is written to CONFIG_DB and then makes every later YANG validation of the config (GCU) fail. YANG uses `inet:ipv4-address`, which checks only the format, so GCU accepts `0.0.0.0`, broadcast, multicast and class E addresses that the ad-hoc CLI check refuses. | TC-1.3, TC-1.7, TC-1.8 | [sonic-buildimage#21339](https://github.com/sonic-net/sonic-buildimage/issues/21339), [sonic-utilities#4875](https://github.com/sonic-net/sonic-utilities/pull/4875) (open PR) |
-| N2 | `config mclag add` without `peer_ifname` | The CLI writes `peer_link` = the string `None` (`str(None)`). The HLD says the peer interface is optional for L3 MCLAG. YANG (leafref) would reject `None`, but the CLI does not run YANG validation (N16), so the row is written in both `yang_validation` modes; a later GCU patch then fails. The existing `test_mclag_l3.py` uses this form (`apply_mclag` in `mclag_helpers.py`), so it depends on this behavior. sonic-utilities#4875 makes the peer link mandatory, which differs from the HLD and would break the L3 setup. | TC-1.2 | [sonic-utilities#4875](https://github.com/sonic-net/sonic-utilities/pull/4875) (open PR); no issue |
-| N3 | Default session timeout | YANG `session_timeout` has `default 30`. The HLD, the CLI (which assumes 15 when the field is absent), `iccpd` (`HEARTBEAT_TIMEOUT_SEC 15`) and `tests/mclag/mclag_helpers.py` (`DEFAULT_SESSION_TIMEOUT = 15`) use 15. A GCU patch that sets `keepalive_interval` 10 without `session_timeout` passes the YANG `must` (3 * 10 <= 30) while the CLI refuses it, and `iccpd` then runs with a 10 s keepalive and a 15 s timeout. The CLI also requires `session_timeout` to be a multiple of `keepalive_interval`; YANG does not. | TC-1.6, TC-2.3 | [sonic-buildimage#31827](https://github.com/sonic-net/sonic-buildimage/issues/31827) (open) |
+| N2 | `config mclag add` without `peer_ifname` | The CLI writes `peer_link` = the string `None` (`str(None)`). The HLD says the peer interface is optional for L3 MCLAG. YANG (leafref) would reject `None`, but the CLI does not run YANG validation (N16), so the row is written in both `yang_validation` modes; a later GCU patch then fails. The existing `test_mclag_l3.py` uses this form (`apply_mclag` in `mclag_helpers.py`), so it depends on this behavior. [sonic-utilities#4875](https://github.com/sonic-net/sonic-utilities/pull/4875) makes the peer link mandatory, which differs from the HLD and from YANG (`peer_link` is not `mandatory` in `sonic-mclag.yang`), and would break the L3 setup. | TC-1.2 | [sonic-utilities#4875](https://github.com/sonic-net/sonic-utilities/pull/4875) (open PR); no issue |
+| N3 | Default session timeout | YANG `session_timeout` has `default 30`. The HLD, the CLI (which assumes 15 when the field is absent), `iccpd` (`HEARTBEAT_TIMEOUT_SEC 15`) and `tests/mclag/mclag_helpers.py` (`DEFAULT_SESSION_TIMEOUT = 15`) use 15. A GCU patch that sets `keepalive_interval` 10 without `session_timeout` passes the YANG `must` (3 * 10 <= 30) while the CLI refuses it, and `iccpd` then runs with a 10 s keepalive and a 15 s timeout. The CLI also requires `session_timeout` to be a multiple of `keepalive_interval`; YANG, `iccpd` and the HLD do not (the HLD only requires `session_timeout >= 3 * keepalive_interval`), so the target is that the CLI drops this rule (no issue filed for it). | TC-1.6, TC-2.3 | [sonic-buildimage#31827](https://github.com/sonic-net/sonic-buildimage/issues/31827) (open) |
 | N4 | Duplicate CLI registration | `config/main.py` registers `mclag.mclag_member` and `mclag.mclag_unique_ip` at the top level as well, so `config member ...` and `config unique-ip ...` exist. Their callbacks read `ctx.obj['db']`, but at the top level `ctx.obj` is a `Db` object, so they fail with a Python error. | TC-1.10 | [sonic-utilities#2310](https://github.com/sonic-net/sonic-utilities/pull/2310), [sonic-utilities#3088](https://github.com/sonic-net/sonic-utilities/pull/3088) (both closed without merge) |
 | N5 | Deleting referenced objects | `config portchannel del` does not check `MCLAG_INTERFACE` or `MCLAG_DOMAIN` `peer_link`. `config vlan del` does not check `MCLAG_UNIQUE_IP`. The rows stay (in both `yang_validation` modes, N16) and then fail validation of the whole config. | TC-1.12 | VLAN: [sonic-utilities#5092](https://github.com/sonic-net/sonic-utilities/pull/5092) (open PR); repair: [sonic-utilities#5091](https://github.com/sonic-net/sonic-utilities/pull/5091) (open PR); PortChannel: not reported |
-| N6 | MAC learning on the peer link | `iccpd` switches learning on the peer link (kernel bridge port, and `learn_mode` in `APPL_DB LAG_TABLE` or `PORT_TABLE` through `mclagsyncd`) at several session state changes (`set_peerlink_learn_kernel` callers), not when the peer link is configured. sonic-buildimage#30814 disables it at configuration time. `learn_mode` on `PORTCHANNEL` is not in the YANG model. | TC-4.5 | [sonic-buildimage#30814](https://github.com/sonic-net/sonic-buildimage/pull/30814), [#30815](https://github.com/sonic-net/sonic-buildimage/pull/30815), [#28471](https://github.com/sonic-net/sonic-buildimage/issues/28471) (open) |
+| N6 | MAC learning on the peer link | `iccpd` switches learning on the peer link (kernel bridge port, and `learn_mode` in `APPL_DB LAG_TABLE` or `PORT_TABLE` through `mclagsyncd`) at several session state changes (`set_peerlink_learn_kernel` callers), not when the peer link is configured. [sonic-buildimage#30814](https://github.com/sonic-net/sonic-buildimage/pull/30814) disables it at configuration time. `learn_mode` on `PORTCHANNEL` is not in the YANG model. | TC-4.5 | [sonic-buildimage#30814](https://github.com/sonic-net/sonic-buildimage/pull/30814), [#30815](https://github.com/sonic-net/sonic-buildimage/pull/30815), [#28471](https://github.com/sonic-net/sonic-buildimage/issues/28471) (open) |
 | N7 | Anycast gateway VLAN MAC, crash recovery | `iccpd` can overwrite anycast gateway VLAN MACs. A killed `iccpd` or `mclagsyncd` is not restarted (supervisord `autorestart=false`, no `critical_processes` in `docker-iccpd`); the container keeps running without the process until `systemctl restart iccpd`. | TC-5.7, TC-7.2 | [sonic-buildimage#30812](https://github.com/sonic-net/sonic-buildimage/pull/30812) (open PR); no issue |
 | N8 | `traffic_disable` | The HLD adds `traffic_disable` to `APPL_DB LAG_TABLE` so that a member stays disabled until the peer acknowledges; `portsorch` does not handle it. | TC-4.6, TC-6.1 | [sonic-swss#2167](https://github.com/sonic-net/sonic-swss/issues/2167) (open) |
-| N9 | Isolation implementation per platform | `mclagsyncd` uses the isolation group only on Broadcom, Centec, Clounix, Marvell Prestera and Marvell Teralynx, and the egress ACL on every other platform, including `vs` and Mellanox. Mellanox and VPP changes are in review. | TC-4.1 | [sonic-swss#5233](https://github.com/sonic-net/sonic-swss/pull/5233), [#5234](https://github.com/sonic-net/sonic-swss/pull/5234), [#5135](https://github.com/sonic-net/sonic-swss/pull/5135) (open PRs) |
+| N9 | Isolation implementation per platform | `mclagsyncd` uses the isolation group only on Broadcom, Centec, Clounix, Marvell Prestera and Marvell Teralynx, and the egress ACL on every other platform, including `vs` and Mellanox. If they merge, [sonic-swss#5233](https://github.com/sonic-net/sonic-swss/pull/5233) adds `mellanox` and [sonic-swss#5135](https://github.com/sonic-net/sonic-swss/pull/5135) adds `vpp` to the isolation group list; `vs` stays on the ACL path. | TC-4.1 | [sonic-swss#5233](https://github.com/sonic-net/sonic-swss/pull/5233), [#5234](https://github.com/sonic-net/sonic-swss/pull/5234), [#5135](https://github.com/sonic-net/sonic-swss/pull/5135) (open PRs) |
 | N10 | `iccpd` receive retry | After `RECV_RETRY_MAX` retries of a partial ICCP message, `iccpd` calls `usleep(session_timeout * 1000000 - total_retry_time)` with `int` operands: it blocks the single-threaded daemon for a full session timeout, and the product overflows for `session_timeout` above 2147. | TC-2.2 (3600 s point), TC-8.1 | Not reported |
-| N11 | Warm reboot | `iccpd` implements the warm-reboot notification on SIGUSR1 and the HLD describes FDB reconciliation, but no script in sonic-utilities `scripts/` signals `iccpd`. The `Warmboot` counter is in `iccpd` memory and restarts at 0 with `iccpd`; the peer logs the notification at DEBUG level only. Support has to be confirmed before TC-7.6 is automated. | TC-7.6 | Open question Q3 |
-| N12 | Image and CI | `iccpd` is built only with `INCLUDE_ICCPD=y` (default `n`); the feature is `disabled` by default. sonic-vs images do not contain `iccpd`, so no PR test runs it. | all | VPP KVM: [sonic-buildimage#25816](https://github.com/sonic-net/sonic-buildimage/issues/25816), [#26088](https://github.com/sonic-net/sonic-buildimage/issues/26088); testbed: [sonic-mgmt#13903](https://github.com/sonic-net/sonic-mgmt/issues/13903) |
+| N11 | Warm reboot | `iccpd` implements the warm-reboot notification on SIGUSR1 and the HLD describes FDB reconciliation, but nothing on `master` sends SIGUSR1 to `iccpd`: sonic-utilities `scripts/fast-reboot` (also run as `warm-reboot`) has no `iccpd` step, and sonic-buildimage `files/scripts/teamd.sh` sends USR1 only to `teamd`. `warm reboot yes` in the session-up notice comes only from `/proc/cmdline`, so it does not show that the peer was notified. The `Warmboot` counter is in `iccpd` memory and restarts at 0 with `iccpd`; the peer logs the notification at DEBUG level only. TC-7.6 needs a peer-side check before it is enabled. | TC-7.6 | Not reported (answer to Q3 in the review) |
+| N12 | Image and CI | `iccpd` is built only with `INCLUDE_ICCPD=y` (default `n`, and no sonic-buildimage pipeline sets it); the feature is `disabled` by default. sonic-vs images do not contain `iccpd`, and `ansible/testbed.yaml`, `ansible/vtestbed.yaml` and `ansible/veos_vtb` have no `t0-mclag` entry, so no CI on `master` can run either module. | all | VPP KVM: [sonic-buildimage#25816](https://github.com/sonic-net/sonic-buildimage/issues/25816), [#26088](https://github.com/sonic-net/sonic-buildimage/issues/26088); testbed: [sonic-mgmt#13903](https://github.com/sonic-net/sonic-mgmt/issues/13903) |
 | N13 | Domain config batch in `mclagsyncd` | `processMclagDomainCfg` uses `return`, not `continue`, for a SET with no change and for a DEL of an unknown domain, so the rest of the popped batch is dropped. On domain DEL it removes the `MCLAG_INTERFACE` subscriber; if the domain DEL is processed before the interface DELs that `config mclag del` writes first, the per-interface cleanup (`deleteLocalIfPortIsolate`) may not run. Suspected from the source only. | TC-1.9, TC-8.3 | Not reported (needs a device) |
 | N14 | `iccpd` robustness | Known memory and bounds issues in `iccpd` and `mclagsyncd`; a crash on member shutdown has been reported. | TC-6.1, TC-8.4 | [sonic-buildimage#28695](https://github.com/sonic-net/sonic-buildimage/issues/28695), [#28696](https://github.com/sonic-net/sonic-buildimage/issues/28696), [#28697](https://github.com/sonic-net/sonic-buildimage/issues/28697), [#30801](https://github.com/sonic-net/sonic-buildimage/pull/30801), [sonic-swss#4378](https://github.com/sonic-net/sonic-swss/issues/4378), [#2913](https://github.com/sonic-net/sonic-swss/issues/2913), FDB delete: [sonic-swss#5103](https://github.com/sonic-net/sonic-swss/pull/5103) |
 | N15 | Domain delete with unique IP rows | `config mclag del` removes `MCLAG_INTERFACE` rows and the domain, but not `MCLAG_UNIQUE_IP` rows. YANG requires a domain for every `MCLAG_UNIQUE_IP` row (`must ... "mclag not configured"`). The rows stay (in both `yang_validation` modes, N16) and every later GCU patch fails validation. | TC-1.9 | [sonic-utilities#5218](https://github.com/sonic-net/sonic-utilities/issues/5218) (open) |
-| N16 | YANG validation of the CLI | With `config yang_config_validation enable`, `ValidatedConfigDBConnector` sends each CLI write through `GenericUpdater.apply_patch(..., sort=False)`. `PatchApplier.apply` validates the target config against YANG only in the patch sorter, which `sort=False` skips; only the empty-table and field-operation checks run. So `config mclag` (and other CLI commands that use `ValidatedConfigDBConnector`) write the same rows with validation enabled or disabled. If the validation ran, its error would be a `ValueError` `Given patch will produce invalid config`, which `config mclag add` reports as `Invalid ConfigDB. Error: ...`. With validation enabled, a write that creates the table (for example the first `config mclag add` when `MCLAG_DOMAIN` is empty) fails with `JsonPointerException` on the same path. Reproduced in sonic-utilities unit tests with the real GCU and YANG models, not on a device. `config apply-patch` sorts by default and validates. | TC-1.2, TC-1.3, TC-1.7, TC-1.8, TC-1.9, TC-1.12 | [sonic-utilities#5219](https://github.com/sonic-net/sonic-utilities/issues/5219) (open), fix [sonic-utilities#5220](https://github.com/sonic-net/sonic-utilities/pull/5220) (open PR) |
+| N16 | YANG validation of the CLI | With `config yang_config_validation enable`, `ValidatedConfigDBConnector` sends each CLI write through `GenericUpdater.apply_patch(..., sort=False)`. `PatchApplier.apply` validates the target config against YANG only in the patch sorter, which `sort=False` skips; only the empty-table and field-operation checks run. So `config mclag` (and other CLI commands that use `ValidatedConfigDBConnector`) write the same rows with validation enabled or disabled. If the validation ran, its error would be a `ValueError` `Given patch will produce invalid config`, which `config mclag add` reports as `Invalid ConfigDB. Error: ...`. Reproduced in sonic-utilities unit tests with the real GCU and YANG models, not on a device. A write that creates the table (for example the first `config mclag add` when `MCLAG_DOMAIN` is empty) depends on the `jsonpatch` version on the DUT: with `sort=False` each operation is its own change, and the config passed to the next change has no empty tables. jsonpatch 1.32 and 1.33 put each `add` value into the config by reference, so after `simulate_patch()` the first operation (`add /MCLAG_DOMAIN`) holds the whole entry and the write succeeds (a 202511 device checked has jsonpatch 1.33). jsonpatch 1.34 and later copy the value, so the second change fails with `JsonPointerException: member 'MCLAG_DOMAIN' not found`; the `master` host image pins jsonpatch 1.48. The version dependency is derived from the code and a local jsonpatch test, not run on a `master` device. `config apply-patch` sorts by default and validates. | TC-1.1, TC-1.2, TC-1.3, TC-1.7, TC-1.8, TC-1.9, TC-1.12 | [sonic-utilities#5219](https://github.com/sonic-net/sonic-utilities/issues/5219) (open), fix [sonic-utilities#5220](https://github.com/sonic-net/sonic-utilities/pull/5220) (open PR) |
 
 ## Testbed
 
@@ -300,7 +301,8 @@ Conventions:
 - Every test case ends with the loganalyzer check from [State checks](#state-checks-used-by-the-test-cases) and restores the configuration it changed.
 - Cleanup of invalid rows: a case that writes an invalid row to CONFIG_DB (the "current" results of N1, N2, N5, N15) removes it with `sonic-db-cli CONFIG_DB del '<key>'` (GCU cannot patch a config that already fails validation), then checks that `mclagdctl -i <id> dump state` no longer shows the domain; if it still does, the case restarts the `iccpd` service (`systemctl restart iccpd`, never a single process) and checks again. The configuration is never saved while such a row exists.
 - "Target" is the behavior that the test asserts. "Current" is the behavior expected on today's `master` code where it differs; see [Current Implementation Notes](#current-implementation-notes).
-- Each CLI case that writes through `ValidatedConfigDBConnector` (`config mclag add/del`, `member`, `unique-ip`, and the delete commands of TC-1.12) is run twice, with YANG config validation disabled (default) and enabled (`config yang_config_validation enable`), parametrized as `yang_validation`. On current `master` both runs are expected to write the same rows (N16), except that with validation enabled a write that creates a table fails with `JsonPointerException` (N16); the `enabled` run detects when the CLI starts to validate ([sonic-utilities#5220](https://github.com/sonic-net/sonic-utilities/pull/5220)). `config mclag keepalive-interval` and `session-timeout` write with the plain `ConfigDBConnector` and are run once.
+- Each CLI case that writes through `ValidatedConfigDBConnector` (`config mclag add/del`, `member`, `unique-ip`, and the delete commands of TC-1.12) is run twice, with YANG config validation disabled (default) and enabled (`config yang_config_validation enable`), parametrized as `yang_validation`. On current `master` both runs are expected to write the same rows (N16). The only difference depends on the `jsonpatch` version on the DUT (N16): with jsonpatch 1.34 or later (the `master` host image pins 1.48), a write that creates a table (TC-1.1, TC-1.7 step 1, TC-1.8 row 2) fails with `JsonPointerException` in the `enabled` run; with 1.32 or 1.33 it writes the same rows as the `disabled` run. The test reads `python3 -c 'import jsonpatch; print(jsonpatch.__version__)'` on the DUT, expects the failure only for 1.34 or later, and marks it xfail with N16. The `enabled` run detects when the CLI starts to validate ([sonic-utilities#5220](https://github.com/sonic-net/sonic-utilities/pull/5220)). `config mclag keepalive-interval` and `session-timeout` write with the plain `ConfigDBConnector` and are run once.
+- Validity check ("no-op GCU patch"): `config apply-patch` with `[{"op": "replace", "path": "/DEVICE_METADATA/localhost/hostname", "value": "<current hostname>"}]`. It changes nothing, but GCU validates the whole target config against YANG, so it succeeds on a valid config and fails when an invalid row exists (for example `MCLAG Domain ID out of range` for `MCLAG_DOMAIN|5000`). The module fixture runs it once before any change; if it fails there, the DUT config is already invalid and the cases skip this check with the GCU error in the reason.
 
 ### 1. Configuration and Validation (1 DUT)
 
@@ -318,8 +320,8 @@ Conventions:
 #### TC-1.2 Add a domain without a peer link (L3 form)
 
 - **Steps:** `config mclag add 100 10.100.1.1 10.100.1.2`.
-- **Expected (target, HLD: the peer interface is optional for L3 MCLAG):** the command succeeds and `MCLAG_DOMAIN|100` has no `peer_link` field; `mclagdctl` shows an empty `Peer Link Interface`.
-- **Current (N2, N16):** in both `yang_validation` modes, `peer_link` is the string `None` and `mclagdctl` shows `Peer Link Interface: None`; an unrelated GCU patch then fails. Mark xfail with N2. Clean up as in the conventions.
+- **Expected (target, HLD: the peer interface is optional for L3 MCLAG, and `peer_link` is not `mandatory` in `sonic-mclag.yang`):** the command succeeds and `MCLAG_DOMAIN|100` has no `peer_link` field; `mclagdctl` shows an empty `Peer Link Interface`.
+- **Current (N2, N16):** in both `yang_validation` modes, `peer_link` is the string `None` and `mclagdctl` shows `Peer Link Interface: None`; the no-op GCU patch then fails. Mark xfail with N2. Clean up as in the conventions.
 
 #### TC-1.3 Invalid domain arguments
 
@@ -333,8 +335,8 @@ Conventions:
 
 - **Expected:**
   - Every case is rejected with a non-zero exit code and an error that names the argument; CONFIG_DB is unchanged; `mclagdctl -i <id> dump state` shows no new domain.
-  - After the case, `config apply-patch` of an unrelated change (for example a `DEVICE_METADATA` description) still succeeds, which shows that no invalid row was left.
-- **Current (N1, N16):** in both `yang_validation` modes, the CLI accepts all rows and writes them as given, and for the domain id, `fc00::1`, `abcd` and peer link rows the unrelated GCU patch then fails; `mclagsyncd` and `iccpd` receive the row, so the case checks that both processes still run and then cleans up as in the conventions. GCU (`config apply-patch`, which validates) rejects the domain id, `fc00::1`, `abcd` and peer link rows, but accepts `0.0.0.0`, `255.255.255.255`, `224.1.1.1` and `240.0.0.1`, because `inet:ipv4-address` checks only the format. Mark these rows xfail with N1.
+  - After the case, the no-op GCU patch (see the conventions) still succeeds, which shows that no invalid row was left.
+- **Current (N1, N16):** in both `yang_validation` modes, the CLI accepts all rows and writes them as given, and for the domain id, `fc00::1`, `abcd` and peer link rows the no-op GCU patch then fails; `mclagsyncd` and `iccpd` receive the row, so the case checks that both processes still run and then cleans up as in the conventions. GCU (`config apply-patch`, which validates) rejects the domain id, `fc00::1`, `abcd` and peer link rows, but accepts `0.0.0.0`, `255.255.255.255`, `224.1.1.1` and `240.0.0.1`, because `inet:ipv4-address` checks only the format. Mark these rows xfail with N1.
 
 #### TC-1.4 Only one domain
 
@@ -359,7 +361,7 @@ Conventions:
 | e | 1 | 3 | accept | accept |
 | f | 60 | 3600 | accept | accept |
 | g | 5 | 14 | session accepted, keepalive rejected (14 < 3 * 5) | reject (`must`) |
-| h | 4 | 14 | session accepted, keepalive rejected (14 is not a multiple of 4) | accept (see N3) |
+| h | 4 | 14 | accept (only `14 >= 3 * 4` is required, Q1) | accept |
 | i | 10 | - | reject (assumed default 15 < 3 * 10) | reject (target), accept (current, N3) |
 | j | 5 | 15 | accept | accept |
 
@@ -367,7 +369,7 @@ Conventions:
   - Accepted values: CONFIG_DB has them; `mclagdctl` shows `Keepalive time` and `sesssion Timeout ` with the values within 10 seconds.
   - Rejected values: CONFIG_DB and `mclagdctl` keep the previous values.
   - Removing `session_timeout` with GCU sets `mclagdctl` back to `sesssion Timeout : 15`, and removing `keepalive_interval` sets `Keepalive time: 1`.
-- **Current (N3):** row `i` is accepted by GCU because YANG uses a default of 30; `mclagdctl` then shows `Keepalive time: 10` and `sesssion Timeout : 15`. Mark row `i` GCU as xfail with N3. Row `h` shows the "multiple of" rule that only the CLI has; the plan treats the GCU result as the reference until Q1 is answered.
+- **Current (N3):** row `i` is accepted by GCU because YANG uses a default of 30; `mclagdctl` then shows `Keepalive time: 10` and `sesssion Timeout : 15`. Mark row `i` GCU as xfail with N3. Row `h` CLI: the session timeout is accepted and the keepalive interval is rejected, because 14 is not a multiple of 4; this rule is only in the CLI (N3). Mark the CLI row `h` xfail with a reason only (no issue covers this rule).
 #### TC-1.7 MCLAG members
 
 - **Steps:**
@@ -388,7 +390,7 @@ Conventions:
 | `config mclag unique-ip add Vlan2000` with no domain | fails with `MCLAG not configured`; GCU fails with `mclag not configured` |
 | with domain 100, `config mclag unique-ip add Vlan2000` | `CONFIG_DB MCLAG_UNIQUE_IP|Vlan2000` `unique_ip` `enable`; `mclagdctl -i 100 dump unique_ip` lists `Vlan2000` |
 | `config mclag unique-ip add Vlan3000` (VLAN does not exist) | fails (target; YANG leafref since 2026-11-19). Current (N1, N16): the CLI only checks the `Vlan` prefix and writes the row in both `yang_validation` modes; GCU rejects it. Mark the CLI row xfail with N1 |
-| `MCLAG_UNIQUE_IP|Vlan4095` through GCU | fails; the message depends on sonic-buildimage#31578 and #31680 (open), which move the Vlan4095 check into the VLAN name pattern |
+| `MCLAG_UNIQUE_IP|Vlan4095` through GCU | fails; the message depends on [sonic-buildimage#31578](https://github.com/sonic-net/sonic-buildimage/pull/31578) and [#31680](https://github.com/sonic-net/sonic-buildimage/pull/31680) (open), which move the Vlan4095 check into the VLAN name pattern |
 | `config mclag unique-ip add Ethernet0` | fails with `Ethernet0 is invalid!, name should have prefix 'Vlan'` |
 | add on a VLAN that already has an IP (`Vlan1000` on a `t0`) | the CLI fails with `is configured with IP ..., remove the IP configuration and reconfigure`; GCU accepts the same row, because the YANG check of `VLAN_INTERFACE` addresses is commented out in `sonic-mclag.yang` (the GCU row is removed again at once) |
 | add on a VLAN bound to a non-default VRF | fails with `is configured with Non default VRF` |
@@ -407,8 +409,8 @@ Conventions:
   - STATE_DB has no `MCLAG_TABLE|100`, no `MCLAG_LOCAL_INTF_TABLE|*` and no `MCLAG_REMOTE_INTF_TABLE|100|*`.
   - APPL_DB has no `ISOLATION_GROUP_TABLE:MCLAG_ISO_GRP`, no `ACL_TABLE:mclag`, no `ACL_RULE_TABLE:mclag:mclag`, and no `MCLAG_FDB_TABLE:*`; ASIC_DB has no `SAI_OBJECT_TYPE_ISOLATION_GROUP` created for MCLAG.
   - `mclagdctl -i 100 dump state` does not show domain 100.
-  - Target: the command either refuses while `MCLAG_UNIQUE_IP` rows exist (and names them) or removes them; in both cases a following unrelated GCU patch succeeds (see Q5).
-  - Current (N15, N16): in both `yang_validation` modes, `MCLAG_UNIQUE_IP|Vlan2000` stays and the unrelated GCU patch fails. Mark xfail with N15 ([sonic-utilities#5218](https://github.com/sonic-net/sonic-utilities/issues/5218)) and remove the row with `sonic-db-cli`.
+  - Target: the command either refuses while `MCLAG_UNIQUE_IP` rows exist (and names them) or removes them; in both cases the no-op GCU patch then succeeds (see Q5).
+  - Current (N15, N16): in both `yang_validation` modes, `MCLAG_UNIQUE_IP|Vlan2000` stays and the no-op GCU patch fails. Mark xfail with N15 ([sonic-utilities#5218](https://github.com/sonic-net/sonic-utilities/issues/5218)) and remove the row with `sonic-db-cli`.
 - **Note:** N13 describes how STATE_DB rows could be left. Run steps 1 to 3 ten times in a loop and check the state after each run.
 
 #### TC-1.10 CLI command tree
@@ -430,9 +432,9 @@ Conventions:
 | ---- | ------ | ------- |
 | `config portchannel del PortChannel0001` while it is in `MCLAG_INTERFACE` (no members, not a VLAN member) | fails, the error names the MCLAG domain | succeeds; `MCLAG_INTERFACE|100|PortChannel0001` stays (N5) |
 | `config portchannel del PortChannel0100` while it is the `peer_link` (no members) | fails | succeeds; `peer_link` still names it (N5) |
-| `config vlan del 2000` while `MCLAG_UNIQUE_IP|Vlan2000` exists | fails | succeeds (N5, sonic-utilities#5092) |
+| `config vlan del 2000` while `MCLAG_UNIQUE_IP|Vlan2000` exists | fails | succeeds (N5, [sonic-utilities#5092](https://github.com/sonic-net/sonic-utilities/pull/5092)) |
 
-`config portchannel del` refuses a PortChannel that has members or VLAN membership for other reasons, so the PortChannels are used without members. On current `master` the "current" column applies in both `yang_validation` modes (N16). In each "current" row, the test checks that a following unrelated GCU patch fails and then removes the stale row with `sonic-db-cli` and re-creates the deleted object.
+`config portchannel del` refuses a PortChannel that has members or VLAN membership for other reasons, so the PortChannels are used without members. On current `master` the "current" column applies in both `yang_validation` modes (N16). In each "current" row, the test checks that the no-op GCU patch fails and then removes the stale row with `sonic-db-cli` and re-creates the deleted object.
 
 ### 2. ICCP Session and Domain State (2 DUT)
 
@@ -451,14 +453,14 @@ Conventions:
 - **Parametrize:** `(keepalive_interval, session_timeout)` in `(1, 3)`, `(1, 15)`, `(5, 15)`, `(10, 60)`, `(60, 3600)` on both DUTs.
 - **Steps:**
   1. Apply the values on both DUTs; check "Session up".
-  2. Capture the keepalive link on `dut1` for `3 * keepalive_interval` seconds (`tcpdump -i <keepalive port> tcp port 8888`, `ICCP_TCP_PORT` in `iccp_csm.h`) with no configuration or traffic change, so that the ICCP messages are heartbeats only.
+  2. Capture the keepalive link on `dut1` for `5 * (keepalive_interval + 1)` seconds (`tcpdump -i <keepalive port> tcp port 8888`, `ICCP_TCP_PORT` in `iccp_csm.h`) with no configuration or traffic change, so that the ICCP messages are heartbeats only.
   3. Shut down the keepalive link on `dut2` and record the time `t0`.
   4. Poll `mclagdctl -i 100 dump state` on `dut1` every second.
 - **Expected:**
-  - Step 2: TCP segments with payload from each side at intervals between `keepalive_interval` and `keepalive_interval + 1` seconds.
-  - Step 4: `dut1` shows `The MCLAG's keepalive is: ERROR` and `STATE_DB MCLAG_TABLE|100` `oper_status` `down` not before `t0 + session_timeout - keepalive_interval - 1` and not after `t0 + session_timeout + 3` seconds (the timer starts at the last message received from the peer, which is up to `keepalive_interval + 1` seconds before `t0`).
+  - Step 2: TCP segments with payload from each side, at least 4 per side, at intervals of `keepalive_interval + 1` seconds +-0.5 s (`iccpd` sends a heartbeat when `time(NULL) - heartbeat_send_time > keepalive_time` in whole seconds, and its loop waits up to 100 ms).
+  - Step 4: `dut1` shows `The MCLAG's keepalive is: ERROR` and `STATE_DB MCLAG_TABLE|100` `oper_status` `down` not before `t0 + session_timeout - keepalive_interval - 2` and not after `t0 + session_timeout + 3` seconds (the timer starts at the last message received from the peer, which is up to about `keepalive_interval + 1` seconds before `t0`).
   - After startup of the link, "Session up" within `session_timeout + 10` seconds.
-  - For `(60, 3600)`, steps 3 and 4 are skipped (one hour); only steps 1 and 2 run, and N10 is noted in the test log.
+  - For `(60, 3600)`, steps 3 and 4 are skipped (one hour); only steps 1 and 2 run (the capture takes 305 seconds), and N10 is noted in the test log.
 
 #### TC-2.3 Default timers
 
@@ -497,7 +499,7 @@ All test cases start from TC-2.1 with traffic from the PTF to make MACs known. "
 #### TC-3.3 Static MAC sync
 
 - **Steps:** on `dut1`, `config mac add 02:00:00:00:01:aa 1000 PortChannel0001`.
-- **Expected:** `dut2` has the remote MAC with `type` `static`; learning the same MAC on `orphan2` does not move it on either DUT (the ASIC and `show mac` keep `PortChannel0001`); `config mac del` removes it from both DUTs within 10 seconds. Related: sonic-buildimage#19909.
+- **Expected:** `dut2` has the remote MAC with `type` `static`; learning the same MAC on `orphan2` does not move it on either DUT (the ASIC and `show mac` keep `PortChannel0001`); `config mac del` removes it from both DUTs within 10 seconds. Related: [sonic-buildimage#19909](https://github.com/sonic-net/sonic-buildimage/issues/19909).
 
 #### TC-3.4 MAC move from orphan to MCLAG interface
 
@@ -526,7 +528,7 @@ All test cases start from TC-2.1 with traffic from the PTF to make MACs known. "
 - **Steps:** from TC-2.1 with two MCLAG interfaces up on both DUTs.
 - **Expected:**
   - Isolation group platforms (Broadcom, Centec, Clounix, Marvell Prestera, Marvell Teralynx; N9): `APPL_DB ISOLATION_GROUP_TABLE:MCLAG_ISO_GRP` with `TYPE` `bridge-port`, `PORTS` `PortChannel0100`, `MEMBERS` `PortChannel0001,PortChannel0002` (order not checked); ASIC_DB has one `SAI_OBJECT_TYPE_ISOLATION_GROUP` with two members and the peer link bridge port has `SAI_BRIDGE_PORT_ATTR_ISOLATION_GROUP` set.
-  - ACL platforms (all others, including `vs` and Mellanox; N9): `APPL_DB ACL_TABLE:mclag` with `ports` `PortChannel0100`, and `ACL_RULE_TABLE:mclag:mclag` with `OUT_PORTS` `PortChannel0001,PortChannel0002` and `PACKET_ACTION` `DROP`. The test selects the branch from `asic_type`.
+  - ACL platforms (all others, including `vs` and Mellanox; N9): `APPL_DB ACL_TABLE:mclag` with `ports` `PortChannel0100`, and `ACL_RULE_TABLE:mclag:mclag` with `OUT_PORTS` `PortChannel0001,PortChannel0002` and `PACKET_ACTION` `DROP`; ASIC_DB has a `SAI_OBJECT_TYPE_ACL_ENTRY` whose `SAI_ACL_ENTRY_ATTR_FIELD_OUT_PORTS` lists the two LAG objects and whose `SAI_ACL_ENTRY_ATTR_ACTION_PACKET_ACTION` is `SAI_PACKET_ACTION_DROP`. The test selects the branch from `asic_type` and checks ASIC_DB on both paths.
   - `STATE_DB MCLAG_LOCAL_INTF_TABLE|PortChannel{k:04d}` `port_isolate_peer_link` `true`.
   - `mclagdctl -i 100 dump portlist local` shows `IsIsolateWithPeerlink: Yes` and `IsTrafficDisable: No` for both.
 
@@ -604,14 +606,14 @@ Setup for this section: `Vlan1000` `192.168.0.1/21` and `fc02:1000::1/64` on bot
 #### TC-5.6 Same-IP gateway MAC on the standby
 
 - **Steps:** read the MAC of `Vlan1000` on both DUTs (`ip link show Vlan1000`, `APPL_DB INTF_TABLE:Vlan1000` `mac_addr`); from `bond1` hosts, send routed traffic with destination MAC = active DUT MAC, hashed to both links.
-- **Expected:** the standby DUT uses the active DUT's system MAC for `Vlan1000` (the same MAC on both DUTs) and routes frames sent to it; ARP replies for `192.168.0.1` from either DUT carry the same MAC; no traffic loss. Related: sonic-buildimage#19618, #19556.
+- **Expected:** the standby DUT uses the active DUT's system MAC for `Vlan1000` (the same MAC on both DUTs) and routes frames sent to it; ARP replies for `192.168.0.1` from either DUT carry the same MAC; no traffic loss. Related: [sonic-buildimage#19618](https://github.com/sonic-net/sonic-buildimage/issues/19618), [#19556](https://github.com/sonic-net/sonic-buildimage/issues/19556).
 
 #### TC-5.7 Anycast gateway MAC is kept
 
 - **Pre-condition:** the image supports a static anycast gateway MAC on the VLAN (`SAG` configuration); otherwise skip.
 - **Steps:** configure an anycast gateway MAC on `Vlan1000` on both DUTs; bring the ICCP session down and up (keepalive link shutdown/startup).
 - **Expected:** the `Vlan1000` MAC stays the anycast MAC in the kernel and `APPL_DB INTF_TABLE` during and after the session change.
-- **Current (N7):** `iccpd` may set the VLAN MAC to the system MAC; mark xfail with N7 until sonic-buildimage#30812 is merged.
+- **Current (N7):** `iccpd` may set the VLAN MAC to the system MAC; mark xfail with N7 until [sonic-buildimage#30812](https://github.com/sonic-net/sonic-buildimage/pull/30812) is merged.
 
 ### 6. Link Events with L2 Traffic (2 DUT)
 
@@ -624,7 +626,7 @@ Traffic for this section: a continuous bidirectional L2 stream between `bond1` h
   - Traffic to and from `bond1` moves to the `dut2` link; loss under 1 second of traffic per flow.
   - `dut2`: `MCLAG_REMOTE_INTF_TABLE|100|PortChannel0001` `oper_status` `down`; isolation updated as in TC-4.4.
   - `dut1`: MACs learned on `PortChannel0001` now point to `PortChannel0100` (`APPL_DB`/ASIC) and traffic from `orphan1` to them crosses the peer link.
-  - No crash of `iccpd`, `mclagsyncd`, `teamd` or `orchagent` (sonic-swss#2913).
+  - No crash of `iccpd`, `mclagsyncd`, `teamd` or `orchagent` ([sonic-swss#2913](https://github.com/sonic-net/sonic-swss/issues/2913)).
 - **Expected after the restore:** the state of TC-2.1 and TC-4.1; loss under 1 second; no duplicates at `bond1` (N8 applies).
 
 #### TC-6.2 Peer link down and up
@@ -658,7 +660,7 @@ Traffic for this section: a continuous bidirectional L2 stream between `bond1` h
 
 - **Steps:** `docker exec iccpd pkill -9 -x iccpd`; wait 60 seconds; check; restore with `systemctl restart iccpd` and wait for "Session up". Repeat with `mclagsyncd`.
 - **Expected (target):** the killed process is restarted (or the container is restarted) without manual action, and the state after recovery is the same as after TC-7.1.
-- **Current (N7):** nothing restarts the process: `docker-iccpd` has no `critical_processes` file and supervisord runs `iccpd.sh` with `autorestart=false`; the container stays `Up` without the process, the peer sees `iccpd connection timeout (heartbeat)` after `session_timeout` (iccpd killed). Record container and process state and mark xfail with N7 (reason only; sonic-buildimage#30812 is a PR, so it is not used as a mark condition). The restore step always runs, in a `finally` block, and the case fails if "Session up" is not reached after the restore.
+- **Current (N7):** nothing restarts the process: `docker-iccpd` has no `critical_processes` file and supervisord runs `iccpd.sh` with `autorestart=false`; the container stays `Up` without the process. When `iccpd` is killed, the kernel closes its TCP socket, so the peer does not wait for `session_timeout`: its `recv()` returns 0 or fails, it logs `Peer disconnect for header read error[...]` at WARNING and drops the session at once (`STATE_DB MCLAG_TABLE|100` `oper_status` `down` on the peer within 5 seconds). `iccpd connection timeout (heartbeat)` occurs only when the TCP connection stays open (TC-2.2, TC-6.3). Record container and process state and mark xfail with N7 (reason only; [sonic-buildimage#30812](https://github.com/sonic-net/sonic-buildimage/pull/30812) is a PR, so it is not used as a mark condition). The restore step always runs, in a `finally` block, and the case fails if "Session up" is not reached after the restore.
 
 #### TC-7.3 `swss` restart (2 DUT)
 
@@ -667,7 +669,7 @@ Traffic for this section: a continuous bidirectional L2 stream between `bond1` h
 
 #### TC-7.4 Config reload (1 DUT and 2 DUT)
 
-- **Steps:** check that no invalid row from section 1 is left (unrelated GCU patch succeeds); `config save -y`; `config reload -y` (with `ignore_loganalyzer=loganalyzer`). The module backup of `config_db.json` (see [Sample configuration](#sample-configuration-dut1)) is restored in teardown.
+- **Steps:** check that no invalid row from section 1 is left (the no-op GCU patch succeeds); `config save -y`; `config reload -y` (with `ignore_loganalyzer=loganalyzer`). The module backup of `config_db.json` (see [Sample configuration](#sample-configuration-dut1)) is restored in teardown.
 - **Expected:** 1 DUT: CONFIG_DB MCLAG tables and `mclagdctl dump state` the same as before. 2 DUT: also "Session up" within 120 seconds and the checks of sections 3 and 4.
 
 #### TC-7.5 Cold reboot of both DUTs
@@ -677,10 +679,11 @@ Traffic for this section: a continuous bidirectional L2 stream between `bond1` h
 
 #### TC-7.6 Warm reboot (2 DUT)
 
-- **Pre-condition:** warm reboot is supported on the platform and with `iccpd` (N11, Q3). Otherwise skip with the reason. Not automated in the first version.
+- **Pre-condition:** warm reboot is supported on the platform, a component sends the warm-reboot notification (SIGUSR1) to `iccpd` (none on `master`, N11), and the peer-side check below is defined. Otherwise skip with the reason. Not automated in the first version.
 - **Steps:** `warm-reboot` on `dut1` with traffic running.
 - **Expected:**
-  - After `dut1` is back, its syslog has the `iccpd` notice `ICCP session up: warm reboot yes` (`iccpd` reads `SONIC_BOOT_TYPE=warm` from `/proc/cmdline`). The `Warmboot` debug counter cannot be used: it is kept in `iccpd` memory and restarts at 0; the peer logs the notification at DEBUG level only.
+  - Peer side (required): `dut2` shows that it received the warm-reboot notification from `dut1` before `dut1` went down, and it keeps the MACs learned on `dut1`'s MCLAG interfaces on those interfaces instead of moving them to the peer link. The exact check is defined when a sender of SIGUSR1 exists.
+  - After `dut1` is back, its syslog has the `iccpd` notice `ICCP session up: warm reboot yes`. This only shows that `iccpd` read `SONIC_BOOT_TYPE=warm` from `/proc/cmdline`; it passes also when the peer got no notification, so it is not a pass criterion on its own. The `Warmboot` debug counter cannot be used: it is kept in `iccpd` memory and restarts at 0; the peer logs the notification at DEBUG level only.
   - Data plane loss on flows through `dut1` within the platform's warm-reboot limit (the same limit as `tests/platform_tests/test_advanced_reboot.py`).
   - After reconciliation, `APPL_DB MCLAG_FDB_TABLE` on both DUTs matches the MACs learned on the other DUT (HLD section 6), and no MAC pointing to the peer link remains for a host that is behind an MCLAG interface.
 
@@ -704,7 +707,7 @@ Traffic for this section: a continuous bidirectional L2 stream between `bond1` h
 #### TC-8.4 Logs and debug counters (1 DUT and 2 DUT)
 
 - **Steps:** run TC-2.1 and leave the testbed idle for 10 minutes; collect `mclagdctl -i 100 dump debug counters` at the start and the end.
-- **Expected:** no `ERR` or `WARNING` from `iccpd` or `mclagsyncd` in syslog during the idle time; the error counters of `dump debug counters` (for example `Receive error`, `Unexpected message type`) do not increase; the ICCP message counters to and from the peer increase, consistent with one heartbeat per `keepalive_interval`; no `/var/core/iccpd*` or `/var/core/mclagsyncd*` file is created.
+- **Expected:** no `ERR` or `WARNING` from `iccpd` or `mclagsyncd` in syslog during the idle time; the error counters of `dump debug counters` (for example `Receive error`, `Unexpected message type`) do not increase; the ICCP message counters to and from the peer increase, consistent with one heartbeat per `keepalive_interval + 1` seconds (about 300 in each direction in 10 minutes for `keepalive_interval` 1); no `/var/core/iccpd*` or `/var/core/mclagsyncd*` file is created.
 
 ## Requirements Traceability
 
@@ -745,7 +748,7 @@ Traffic for this section: a continuous bidirectional L2 stream between `bond1` h
 | TC-6.1 to TC-6.4 | no | yes | no (loss limits) | yes on hardware; loss limits per Q4 |
 | TC-7.1 to TC-7.3, TC-7.5 | no | yes | functional only | yes |
 | TC-7.4 | yes (1 DUT part) | yes | yes | yes |
-| TC-7.6 | no | yes, if supported (N11) | no | no (blocked on Q3) |
+| TC-7.6 | no | yes, if supported (N11) | no | no (N11: nothing sends SIGUSR1 to `iccpd`; peer-side check needed) |
 | TC-8.1, TC-8.2 | no | yes | no | hardware only (FDB and VLAN scale) |
 | TC-8.3, TC-8.4 | yes (1 DUT part) | yes | yes | yes |
 
@@ -769,13 +772,15 @@ This plan has **not** been run on a device. The images available to the author (
 
 ## Open Questions for Reviewers
 
-1. **Q1:** Should the "session timeout is a multiple of keepalive interval" rule apply to all paths (add it to YANG) or to none (remove it from the CLI)? TC-1.6 row `h` depends on it.
-2. **Q2:** Is the peer link optional for L3 MCLAG as the HLD says, or mandatory as sonic-utilities#4875 proposes? TC-1.2 depends on it.
-3. **Q3:** Is warm reboot supported with `iccpd` on `master`? Which component sends SIGUSR1 to `iccpd` during `warm-reboot`? TC-7.6 is skipped until this is answered.
+Q4 and Q5 are open. Q1, Q2, Q3, Q6 and Q7 were answered in the review of this plan; the answers are applied in the sections named below.
+
+1. **Q1 (answered):** The HLD has no "multiple of" rule; it only requires `session_timeout >= 3 * keepalive_interval` (`MCLAG_Enhancements_HLD.md` L529-L536), and YANG and `iccpd` do not need a multiple. Target: the CLI drops the rule, so TC-1.6 row `h` is "accept" on both paths (N3).
+2. **Q2 (answered):** The peer link is optional for L3 MCLAG ("optional for L3 MCLAG, mandatory for L2 MCLAG config", HLD L509-L517), and `peer_link` is not `mandatory` in `sonic-mclag.yang`; [sonic-utilities#4875](https://github.com/sonic-net/sonic-utilities/pull/4875) differs from both (TC-1.2, N2).
+3. **Q3 (answered):** Nothing sends SIGUSR1 to `iccpd` on `master`, and `warm reboot yes` comes only from `/proc/cmdline`. TC-7.6 needs a peer-side check before it is enabled (N11, TC-7.6).
 4. **Q4:** What loss limits should TC-6.x and TC-7.1 assert? The first version reports loss for TC-7.1 and asserts the limits in the test cases for section 6.
 5. **Q5:** Should `config mclag del` remove `MCLAG_UNIQUE_IP` rows or refuse while they exist (N15)?
-6. **Q6:** Is there a lab with a `t0-mclag` testbed that could run `test_mclag_l2.py` nightly (sonic-mgmt#13903 asks for an example testbed file)? Is a two-DUT KVM `t0-mclag` with a vs image that includes `iccpd` acceptable as the first target (sonic-buildimage#25816, #26088)?
-7. **Q7:** `mclagsyncd` chooses the isolation group or the ACL from the `platform` value (N9). Should TC-4.1 also check the ASIC_DB result of the ACL path, and which platforms in the Mellanox and VPP PRs change the choice?
+6. **Q6 (answered):** No CI on `master` can run either module: no testbed file has a `t0-mclag` entry and no sonic-buildimage pipeline sets `INCLUDE_ICCPD` (N12). A lab `t0-mclag` testbed ([sonic-mgmt#13903](https://github.com/sonic-net/sonic-mgmt/issues/13903) asks for an example testbed file) or a two-DUT KVM `t0-mclag` with a vs image that includes `iccpd` ([sonic-buildimage#25816](https://github.com/sonic-net/sonic-buildimage/issues/25816), [#26088](https://github.com/sonic-net/sonic-buildimage/issues/26088)) is still needed to run `test_mclag_l2.py`.
+7. **Q7 (answered):** If they merge, [sonic-swss#5233](https://github.com/sonic-net/sonic-swss/pull/5233) moves `mellanox` and [sonic-swss#5135](https://github.com/sonic-net/sonic-swss/pull/5135) moves `vpp` to the isolation group; `vs` stays on the ACL path. TC-4.1 checks ASIC_DB on both paths (N9).
 
 ## References
 
@@ -793,10 +798,15 @@ This plan has **not** been run on a device. The images available to the author (
   - [`dockers/docker-iccpd`](https://github.com/sonic-net/sonic-buildimage/tree/5f8769ce782af66f5b5afa035a20ca70780c6ba9/dockers/docker-iccpd) ([`supervisord.conf`](https://github.com/sonic-net/sonic-buildimage/blob/5f8769ce782af66f5b5afa035a20ca70780c6ba9/dockers/docker-iccpd/supervisord.conf), [`iccpd.sh`](https://github.com/sonic-net/sonic-buildimage/blob/5f8769ce782af66f5b5afa035a20ca70780c6ba9/dockers/docker-iccpd/iccpd.sh)), [`files/build_templates/iccpd.service.j2`](https://github.com/sonic-net/sonic-buildimage/blob/5f8769ce782af66f5b5afa035a20ca70780c6ba9/files/build_templates/iccpd.service.j2), [`rules/config#L247-L248`](https://github.com/sonic-net/sonic-buildimage/blob/5f8769ce782af66f5b5afa035a20ca70780c6ba9/rules/config#L247-L248), [`files/build_templates/init_cfg.json.j2#L96`](https://github.com/sonic-net/sonic-buildimage/blob/5f8769ce782af66f5b5afa035a20ca70780c6ba9/files/build_templates/init_cfg.json.j2#L96)
   - [`src/iccpd/src/mlacp_link_handler.c#L2251-L2253`](https://github.com/sonic-net/sonic-buildimage/blob/5f8769ce782af66f5b5afa035a20ca70780c6ba9/src/iccpd/src/mlacp_link_handler.c#L2251-L2253) (session up notice), [`src/iccpd/src/scheduler.c#L364-L368`](https://github.com/sonic-net/sonic-buildimage/blob/5f8769ce782af66f5b5afa035a20ca70780c6ba9/src/iccpd/src/scheduler.c#L364-L368) (warm boot detection), [`src/iccpd/src/logger.c#L74`](https://github.com/sonic-net/sonic-buildimage/blob/5f8769ce782af66f5b5afa035a20ca70780c6ba9/src/iccpd/src/logger.c#L74) (default level)
   - Filed issues: [sonic-buildimage#31827](https://github.com/sonic-net/sonic-buildimage/issues/31827) (N3)
+- sonic-buildimage (`b448f2bc1a3a28bbba37bec4d1f266a782dc5102`):
+  - [`src/iccpd/src/mlacp_fsm.c#L414-L425`](https://github.com/sonic-net/sonic-buildimage/blob/b448f2bc1a3a28bbba37bec4d1f266a782dc5102/src/iccpd/src/mlacp_fsm.c#L414-L425) (heartbeat send), [`src/iccpd/include/scheduler.h#L44`](https://github.com/sonic-net/sonic-buildimage/blob/b448f2bc1a3a28bbba37bec4d1f266a782dc5102/src/iccpd/include/scheduler.h#L44) (`EPOLL_TIMEOUT_MSEC`), [`src/iccpd/src/scheduler.c#L152-L167`](https://github.com/sonic-net/sonic-buildimage/blob/b448f2bc1a3a28bbba37bec4d1f266a782dc5102/src/iccpd/src/scheduler.c#L152-L167) and [`#L255-L257`](https://github.com/sonic-net/sonic-buildimage/blob/b448f2bc1a3a28bbba37bec4d1f266a782dc5102/src/iccpd/src/scheduler.c#L255-L257) (`Peer disconnect`), [`#L357-L371`](https://github.com/sonic-net/sonic-buildimage/blob/b448f2bc1a3a28bbba37bec4d1f266a782dc5102/src/iccpd/src/scheduler.c#L357-L371) (warm boot from `/proc/cmdline`)
+  - [`sonic-device_metadata.yang`](https://github.com/sonic-net/sonic-buildimage/blob/b448f2bc1a3a28bbba37bec4d1f266a782dc5102/src/sonic-yang-models/yang-models/sonic-device_metadata.yang) ([`#L94`](https://github.com/sonic-net/sonic-buildimage/blob/b448f2bc1a3a28bbba37bec4d1f266a782dc5102/src/sonic-yang-models/yang-models/sonic-device_metadata.yang#L94) `hostname`), [`files/scripts/teamd.sh#L88-L91`](https://github.com/sonic-net/sonic-buildimage/blob/b448f2bc1a3a28bbba37bec4d1f266a782dc5102/files/scripts/teamd.sh#L88-L91) (USR1 to `teamd` only)
+  - N16 `jsonpatch` pins: [`files/build/versions-public/host-image/versions-py3#L37`](https://github.com/sonic-net/sonic-buildimage/blob/b448f2bc1a3a28bbba37bec4d1f266a782dc5102/files/build/versions-public/host-image/versions-py3#L37) (`jsonpatch==1.48`), [`rules/config#L412`](https://github.com/sonic-net/sonic-buildimage/blob/b448f2bc1a3a28bbba37bec4d1f266a782dc5102/rules/config#L412) (py3 pins enforced by default); jsonpatch 1.33 [`AddOperation`](https://github.com/stefankoegl/python-json-patch/blob/v1.33/jsonpatch.py#L272-L305) stores the `value` by reference
 - sonic-utilities (`02bbb60e76b013e0bfbadec35d257444a2d68f0f`):
   - [`config/mclag.py`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/mclag.py) ([#L9](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/mclag.py#L9), [#L119-L162](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/mclag.py#L119-L162), [#L167-L200](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/mclag.py#L167-L200), [#L203-L266](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/mclag.py#L203-L266))
   - [`config/main.py#L2021-L2024`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/main.py#L2021-L2024), [`#L3196-L3233`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/main.py#L3196-L3233), [`tests/mclag_test.py`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/tests/mclag_test.py)
-  - N16: [`config/validated_config_db_connector.py#L94-L103`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/validated_config_db_connector.py#L94-L103), [`generic_config_updater/generic_updater.py#L158-L163`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/generic_config_updater/generic_updater.py#L158-L163), [`generic_config_updater/patch_sorter.py#L2412-L2416`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/generic_config_updater/patch_sorter.py#L2412-L2416)
+  - N16: [`config/validated_config_db_connector.py#L94-L103`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/validated_config_db_connector.py#L94-L103), [`generic_config_updater/generic_updater.py#L158-L163`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/generic_config_updater/generic_updater.py#L158-L163), [`generic_config_updater/patch_sorter.py#L2412-L2416`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/generic_config_updater/patch_sorter.py#L2412-L2416); table-creating write: [`validated_config_db_connector.py#L47-L65`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/validated_config_db_connector.py#L47-L65), [`gu_common.py#L560-L570`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/generic_config_updater/gu_common.py#L560-L570), [`generic_updater.py#L172-L175`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/generic_config_updater/generic_updater.py#L172-L175), [`change_applier.py#L141-L179`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/generic_config_updater/change_applier.py#L141-L179)
+  - N11: [`scripts/fast-reboot`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/scripts/fast-reboot) (no `iccpd` step)
   - Filed issues: [sonic-utilities#5218](https://github.com/sonic-net/sonic-utilities/issues/5218) (N15)
 - sonic-swss (`1b47784f1f113e863bb5d2086159a5a48cbfdd5d`):
   - [`mclagsyncd/mclaglink.cpp#L190-L280`](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/mclagsyncd/mclaglink.cpp#L190-L280) (isolation group; platform list [#L190-L201](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/mclagsyncd/mclaglink.cpp#L190-L201)), [`#L282-L375`](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/mclagsyncd/mclaglink.cpp#L282-L375) (ACL), [`#L379-L417`](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/mclagsyncd/mclaglink.cpp#L379-L417) (learn mode), [`#L625-L900`](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/mclagsyncd/mclaglink.cpp#L625-L900) (domain config), [`#L988-L1070`](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/mclagsyncd/mclaglink.cpp#L988-L1070) (interface config)
