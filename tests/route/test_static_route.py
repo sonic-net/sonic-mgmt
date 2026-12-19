@@ -48,6 +48,17 @@ allure.logger = logger
 added_routes = set()
 
 
+@pytest.fixture(autouse=True)
+def ignore_expected_loganalyzer_exceptions(loganalyzer, duthosts):
+    ignore_errors = [
+        r".*ERR swss#orchagent: .*meta_sai_validate_route_entry: object key SAI_OBJECT_TYPE_ROUTE_ENTRY:.* doesn't exist.*",  # noqa: E501
+    ]
+    if loganalyzer:
+        for duthost in duthosts:
+            if duthost.hostname in loganalyzer:
+                loganalyzer[duthost.hostname].ignore_regex.extend(ignore_errors)
+
+
 @pytest.fixture(scope='function', autouse=False)
 def clear_static_route(rand_selected_dut):
     """Clear route configuration
