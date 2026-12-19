@@ -362,6 +362,29 @@ bfd/test_bfd_static_route.py:
     conditions:
       - "(is_multi_asic is False) or (hwsku not in ['Cisco-88-LC0-36FH-M-O36', 'Cisco-8800-LC-48H-C48', 'Cisco-88-LC0-36FH-O36'])"
 
+bfd/test_bfd_static_route_t0_t1.py:
+  skip:
+    reason: "Static route BFD tests run on single-ASIC t0 and t1 topologies. Dual ToR and multi-ASIC are not covered
+             by this module yet."
+    conditions_logical_operator: or
+    conditions:
+      - "is_multi_asic==True"
+      - "'dualtor' in topo_name"
+
+bfd/test_bfd_static_route_t0_t1.py::test_bfd_requires_ifname_yang:
+  skip:
+    reason: "The YANG rule that bfd needs ifname is only on master (sonic-static-route.yang revision 2026-11-25,
+             sonic-net/sonic-buildimage PR 28578)."
+    conditions:
+      - "release in ['202305', '202311', '202405', '202411', '202505', '202511', '202512', '202605']"
+
+bfd/test_bfd_static_route_t0_t1.py::test_vlan_interface_nexthop:
+  xfail:
+    reason: "staticroutebfd reads interface addresses only from INTERFACE and PORTCHANNEL_INTERFACE, so a VLAN next hop
+             never gets a session. See https://github.com/sonic-net/sonic-buildimage/issues/31416"
+    conditions:
+      - "https://github.com/sonic-net/sonic-buildimage/issues/31416"
+
 bfd/test_bfd_traffic.py:
   skip:
     reason: "Test only supported on Cisco 8800 platforms."
