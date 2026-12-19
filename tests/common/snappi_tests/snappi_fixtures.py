@@ -26,8 +26,8 @@ from tests.common.snappi_tests.port import SnappiPortConfig, SnappiPortType
 from tests.common.helpers.assertions import pytest_assert, pytest_require   # noqa: F811
 from tests.common.snappi_tests.variables import pfcQueueValueDict, dut_ip_start, snappi_ip_start, \
     prefix_length, dut_ipv6_start, snappi_ipv6_start, v6_prefix_length, dut_ip_for_non_macsec_port
-from tests.common.macsec.macsec_config_helper import set_macsec_profile, enable_macsec_port, disable_macsec_port, \
-    delete_macsec_profile
+from tests.common.macsec.macsec_config_helper import set_macsec_profile, delete_macsec_profile
+from tests.common.macsec.macsec_helper import getns_prefix
 from tests.common.snappi_tests.uhd.uhd_helpers import (NetworkConfigSettings, create_front_panel_ports,
                                                        create_connections, create_connections_pl, create_uhdIp_list,
                                                        create_arp_bypass, create_arp_bypass_pl, create_profiles)
@@ -549,6 +549,37 @@ def _config_pfc_classes(api, config, pfc):
         setattr(pfc, 'pfc_class_{}'.format(prio), prio if size == 8 else pfcQueueValueDict[prio])
 
 
+def _dut_l1_settings(duthost, peer_ports):
+    """
+    Derive TGEN link training and RS-FEC from the DUT PORT table, so both link ends match.
+    A setting is enabled only if every peer port has it enabled; a missing field counts as disabled.
+    Args:
+        duthost (SonicHost): DUT
+        peer_ports (list): DUT interface names facing the TGEN ports
+    Returns:
+        tuple: (link_training (bool), rs_fec (bool))
+    """
+    try:
+        port_table = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts'].get('PORT', {})
+    except Exception as e:
+        logger.warning(f"Failed to read DUT PORT table for link training/FEC detection: {e}")
+        port_table = {}
+
+    lt_values = []
+    rs_fec_values = []
+    for port in peer_ports:
+        attrs = port_table.get(port, {})
+        if 'link_training' in attrs:
+            lt_values.append(str(attrs['link_training']).lower() in ['on', 'true', 'yes', '1'])
+        if 'fec' in attrs:
+            rs_fec_values.append(str(attrs['fec']).lower().startswith('rs'))
+
+    lt_enable = all(lt_values) if lt_values else False
+    rs_fec_enable = all(rs_fec_values) if rs_fec_values else False
+    logger.info(f"Configuring TGEN L1: link_training={lt_enable}, rs_fec={rs_fec_enable} (DUT derived)")
+    return lt_enable, rs_fec_enable
+
+
 @pytest.fixture(scope="function")
 def snappi_testbed_config(conn_graph_facts, fanout_graph_facts,     # noqa: F811
                           duthosts, rand_one_dut_hostname, is_pfc_enabled,
@@ -610,34 +641,7 @@ def snappi_testbed_config(conn_graph_facts, fanout_graph_facts,     # noqa: F811
     l1_config.ieee_media_defaults = False
     l1_config.auto_negotiate = False
 
-    # Determine link training and RS-FEC settings from DUT before applying to TGEN
-    try:
-        run_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
-        port_table = run_facts.get('PORT', {})
-    except Exception as e:
-        logger.warning(f"Failed to read DUT PORT table for link training/FEC detection: {e}")
-        port_table = {}
-
-    def _is_enabled(val):
-        return str(val).lower() in ['on', 'true', 'yes', '1']
-
-    lt_values = []
-    rs_fec_values = []
-    for sp in snappi_ports:
-        p = sp.get('peer_port')
-        attrs = port_table.get(p, {})
-        if 'link_training' in attrs:
-            lt_values.append(_is_enabled(attrs.get('link_training')))
-        if 'fec' in attrs:
-            fec_val = str(attrs.get('fec', '')).lower()
-            rs_fec_values.append(fec_val.startswith('rs'))
-
-    # Enable only if ALL ports have it enabled
-    lt_enable = all(lt_values) if lt_values else False
-    rs_fec_enable = all(rs_fec_values) if rs_fec_values else False
-
-    logger.info(f"Configuring TGEN L1: link_training={lt_enable}, rs_fec={rs_fec_enable} (DUT derived)")
-
+    lt_enable, rs_fec_enable = _dut_l1_settings(duthost, [sp.get('peer_port') for sp in snappi_ports])
     l1_config.auto_negotiation.link_training = lt_enable
     l1_config.auto_negotiation.rs_fec = rs_fec_enable
 
@@ -1246,9 +1250,11 @@ def snappi_dut_base_config(duthost_list,
     l1_config.auto_negotiate = False
     if is_snappi_multidut(duthost_list):
         l1_config.auto_negotiation.link_training = False
+        l1_config.auto_negotiation.rs_fec = True
     else:
-        l1_config.auto_negotiation.link_training = True
-    l1_config.auto_negotiation.rs_fec = True
+        link_training, rs_fec = _dut_l1_settings(duthost_list[0], [sp['peer_port'] for sp in new_snappi_ports])
+        l1_config.auto_negotiation.link_training = link_training
+        l1_config.auto_negotiation.rs_fec = rs_fec
 
     pfc = l1_config.flow_control.ieee_802_1qbb
     pfc.pfc_delay = 0
@@ -1576,6 +1582,34 @@ def _ensure_macsec_profile(duthost, profile_name, profile):
     return True
 
 
+def _enable_macsec_port(duthost, port, profile_name):
+    """
+    Bind a MACsec profile to a DUT port.
+    Not using macsec_config_helper.enable_macsec_port: its portchannel lookup cannot parse newer
+    `show interfaces portchannel` headers, and snappi MACsec ports are never portchannel members
+    (see _skip_macsec_portchannel_members).
+    Args:
+        duthost (SonicHost): DUT
+        port (str): DUT interface name
+        profile_name (str): MACsec profile name
+    Returns:
+        None
+    """
+    duthost.command("config macsec {} port add {} {}".format(getns_prefix(duthost, port), port, profile_name))
+
+
+def _disable_macsec_port(duthost, port):
+    """
+    Unbind the MACsec profile from a DUT port. See _enable_macsec_port.
+    Args:
+        duthost (SonicHost): DUT
+        port (str): DUT interface name
+    Returns:
+        None
+    """
+    duthost.command("config macsec {} port del {}".format(getns_prefix(duthost, port), port))
+
+
 def _select_macsec_rx_subnet(config_facts, peer_port, original_subnet, prefix_length):
     """Choose an expanded RX subnet without overlapping another configured IPv4 interface."""
     occupied = []
@@ -1627,7 +1661,10 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
         return True
 
     global macsec_enabled_ports, macsec_profile_duthosts, macsec_profile_name, reconfigure_port
-    num_of_non_macsec_snappi_devices = 7*(len(snappi_ports) - 1)
+    # HW (inline_crypto) engine: every port, egress included, is one MACsec device that encrypts and decrypts.
+    # SW (encrypt_only) engine: only ingress ports are MACsec.
+    macsec_hw = "--snappi_macsec_hw" in sys.argv
+    num_of_non_macsec_snappi_devices = 0 if macsec_hw else 7*(len(snappi_ports) - 1)
     # +3 to ignore the network and broadcast address and plus one extra buffer
     # since the address is already configure on the dut interface
     static_prefix_length = str(subnet_mask_from_hosts(num_of_non_macsec_snappi_devices + 3))
@@ -1647,7 +1684,8 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             original_profiles[peer_port] = config_facts.get("PORT", {}).get(peer_port, {}).get("macsec")
             int_addrs = list(config_facts['INTERFACE'][peer_port].keys())
             subnet = [ele for ele in int_addrs if "." in ele]
-            if int(port['port_id']) == 0 and int(subnet[0].split("/")[1]) > int(static_prefix_length):
+            if not macsec_hw and int(port['port_id']) == 0 and \
+                    int(subnet[0].split("/")[1]) > int(static_prefix_length):
                 rx_subnet = _select_macsec_rx_subnet(
                     config_facts, peer_port, subnet[0], static_prefix_length)
                 logger.info('Removing existing IP {} from interface {}'.format(subnet[0], port['peer_port']))
@@ -1679,7 +1717,7 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
         all_values = json.load(f)
 
     macsec_profile_name = '256_XPN_SCI'
-    if any(int(port['port_id']) >= 1 for port in ports) and not any(
+    if (macsec_hw or any(int(port['port_id']) >= 1 for port in ports)) and not any(
             dut.hostname == duthost.hostname for dut in macsec_profile_duthosts):
         if _ensure_macsec_profile(duthost, macsec_profile_name, all_values[macsec_profile_name]):
             macsec_profile_duthosts.append(duthost)
@@ -1693,7 +1731,7 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
         if setup:
             gen_data_flow_dest_ip(tgenIp, duthost, port['peer_port'], port['asic_value'], setup)
         port['intf_config_changed'] = True
-        if port_id >= 1:
+        if port_id >= 1 or macsec_hw:
             device = config.devices.device(name='Device Port {}'.format(port_id))[-1]
             ethernet = device.ethernets.add()
             ethernet.name = 'Ethernet Port {}'.format(port_id)
@@ -1706,13 +1744,13 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             if original_profile != macsec_profile_name:
                 if original_profile is not None:
                     logger.info('Temporarily disabling MACsec profile %s on %s', original_profile, port['peer_port'])
-                    disable_macsec_port(port['duthost'], port['peer_port'])
+                    _disable_macsec_port(port['duthost'], port['peer_port'])
                 port_state = {
                     'duthost': port['duthost'], 'peer_port': port['peer_port'],
                     'original_macsec_profile': original_profile, 'test_profile_enabled': False,
                 }
                 macsec_enabled_ports.append(port_state)
-                enable_macsec_port(port['duthost'], port['peer_port'], macsec_profile_name)
+                _enable_macsec_port(port['duthost'], port['peer_port'], macsec_profile_name)
                 port_state['test_profile_enabled'] = True
             if port['asic_value'] is None:
                 duthost.command("sudo arp -i {} -s {} {} \n".
@@ -1730,8 +1768,12 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             ip1.address = tgenIp
             ip1.prefix = int(prefix_length)
             ip1.gateway = dutIp
-            ip1.gateway_mac.choice = "value"
-            ip1.gateway_mac.value = duthost.get_dut_iface_mac(port['peer_port'])
+            if macsec_hw:
+                # Resolve the next hop by ARP over the secured link; its MAC may not be the DUT host's
+                ip1.gateway_mac.choice = "auto"
+            else:
+                ip1.gateway_mac.choice = "value"
+                ip1.gateway_mac.value = duthost.get_dut_iface_mac(port['peer_port'])
             ####################
             # MACsec
             ####################
@@ -1743,21 +1785,26 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
 
             # Data plane and crypto engine
             secy1.data_plane.choice = "encapsulation"
-            secy1.data_plane.encapsulation.crypto_engine.choice = "encrypt_only"
-
-            # Data plane and crypto engine
-            secy1.data_plane.choice = "encapsulation"
             secy1.data_plane.encapsulation.tx.include_sci = True
-            secy1.data_plane.encapsulation.crypto_engine.choice = "encrypt_only"
-            secy1_crypto_engine_enc_only = secy1.data_plane.encapsulation.crypto_engine.encrypt_only
+            if macsec_hw:
+                secy1.data_plane.encapsulation.crypto_engine.choice = "encrypt_decrypt"
+                secy1.data_plane.encapsulation.crypto_engine.encrypt_decrypt.hardware_acceleration.choice = \
+                    "inline_crypto"
+                per_port_options = config.options.per_port_options.add(port_name=config.ports[port_id].name)
+                port_hw_accel = per_port_options.protocols.add().macsec.hardware_acceleration
+                port_hw_accel.choice = "inline_crypto"
+                port_hw_accel.inline_crypto.rx_sc_identifying_field = "sci_system_id"
+            else:
+                secy1.data_plane.encapsulation.crypto_engine.choice = "encrypt_only"
+                secy1_crypto_engine_enc_only = secy1.data_plane.encapsulation.crypto_engine.encrypt_only
 
-            # Data plane Tx SC PN
-            secy1_dataplane_txsc1 = secy1_crypto_engine_enc_only.secure_channels.add()
-            secy1_dataplane_txsc1.tx_pn.choice = all_values['snappi']['tx_pn_choice']
-            if all_values['snappi']['tx_pn_choice'] == 'fixed_pn':
-                # Fixed packet numbers require DUT replay protection to remain disabled.
-                secy1_dataplane_txsc1.tx_pn.fixed.pn = all_values['snappi'].get('tx_pn_fixed_pn', 6)
-                secy1_dataplane_txsc1.tx_pn.fixed.xpn = all_values['snappi'].get('tx_pn_fixed_xpn', '06')
+                # Data plane Tx SC PN
+                secy1_dataplane_txsc1 = secy1_crypto_engine_enc_only.secure_channels.add()
+                secy1_dataplane_txsc1.tx_pn.choice = all_values['snappi']['tx_pn_choice']
+                if all_values['snappi']['tx_pn_choice'] == 'fixed_pn':
+                    # Fixed packet numbers require DUT replay protection to remain disabled.
+                    secy1_dataplane_txsc1.tx_pn.fixed.pn = all_values['snappi'].get('tx_pn_fixed_pn', 6)
+                    secy1_dataplane_txsc1.tx_pn.fixed.xpn = all_values['snappi'].get('tx_pn_fixed_xpn', '06')
 
             ####################
             # MKA
@@ -1804,22 +1851,23 @@ def __intf_config_macsec(config, port_config_list, duthost, snappi_ports, setup=
             kay1_txsc1 = kay1_tx.secure_channels.add()
             kay1_txsc1.name = "txsc{}".format(port_id)
             kay1_txsc1.system_id = mac
-            # Egress only tracking(eotr)
-            eotr = config.egress_only_tracking
-            eotr1 = eotr.add()
-            eotr1.port_name = config.ports[port_id].name
+            # Egress-only tracking exists because encrypt_only cannot decrypt; HW flows use snappi flow metrics
+            if not macsec_hw:
+                eotr = config.egress_only_tracking
+                eotr1 = eotr.add()
+                eotr1.port_name = config.ports[port_id].name
 
-            # eotr filter
-            eotr1_filter1 = eotr1.filters.add()
-            eotr1_filter1.choice = "auto_macsec"
+                # eotr filter
+                eotr1_filter1 = eotr1.filters.add()
+                eotr1_filter1.choice = "auto_macsec"
 
-            # Egress-only tracking uses a full-byte tag for PGID matching.
-            eotr1_mt1 = eotr1.metric_tags.add()
-            eotr1_mt1.name = "pause traffic {}".format(port_id)
-            eotr1_mt1.rx_offset = 0
-            eotr1_mt1.length = 8
-            eotr1_mt1.tx_offset.choice = "custom"
-            eotr1_mt1.tx_offset.custom.value = 0
+                # Egress-only tracking uses a full-byte tag for PGID matching.
+                eotr1_mt1 = eotr1.metric_tags.add()
+                eotr1_mt1.name = "pause traffic {}".format(port_id)
+                eotr1_mt1.rx_offset = 0
+                eotr1_mt1.length = 8
+                eotr1_mt1.tx_offset.choice = "custom"
+                eotr1_mt1.tx_offset.custom.value = 0
             port_config = SnappiPortConfig(
                                 id=port_id,
                                 ip=tgenIp,
@@ -1977,12 +2025,12 @@ def cleanup_config(duthost_list, snappi_ports):
             if port['test_profile_enabled']:
                 logger.info('Disabling MACsec on {} port {}'.
                             format(port['duthost'].hostname, port['peer_port']))
-                disable_macsec_port(port['duthost'], port['peer_port'])
+                _disable_macsec_port(port['duthost'], port['peer_port'])
                 port['test_profile_enabled'] = False
             original_profile = port['original_macsec_profile']
             if original_profile is not None:
                 logger.info('Restoring MACsec profile %s on %s', original_profile, port['peer_port'])
-                enable_macsec_port(port['duthost'], port['peer_port'], original_profile)
+                _enable_macsec_port(port['duthost'], port['peer_port'], original_profile)
             macsec_enabled_ports.pop()
 
         for dut in macsec_profile_duthosts:
