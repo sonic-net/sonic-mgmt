@@ -1,6 +1,7 @@
 """
 Shared Redfish test utilities for SONiC BMC Redfish API tests.
 """
+import ast
 import email.utils
 import ipaddress
 import logging
@@ -13,7 +14,7 @@ import requests
 from cryptography import x509
 
 from tests.common.cert_utils import TlsCertificateGenerator
-from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.helpers.sonic_db import STATE_DB, redis_del, redis_hgetall, redis_keys
 from tests.common.utilities import wait_until
 
@@ -249,6 +250,120 @@ def assert_bridge_down_response(response, path):
     else:
         logger.warning("Retry-After not verified: %s answered %s with %s stopped, not 503",
                        path, response.status_code, BRIDGE_SERVICE)
+
+
+# CONFIG_DB LEAK_CONTROL_POLICY is a single-row table. The CLI and the YANG
+# model use the row "policy"; bmcctld reads that row first and then two legacy
+# rows, so the same order is used here.
+LEAK_CONTROL_POLICY_TABLE = "LEAK_CONTROL_POLICY"
+LEAK_CONTROL_POLICY_KEYS = (
+    LEAK_CONTROL_POLICY_TABLE + "|policy",
+    LEAK_CONTROL_POLICY_TABLE + "|" + LEAK_CONTROL_POLICY_TABLE,
+    LEAK_CONTROL_POLICY_TABLE + "|",
+)
+# bmcctld defaults for the rack manager fields (pmon-bmc-design.md 2.3.1).
+RACK_MGR_POLICY_DEFAULTS = {
+    "rack_mgr_leak_policy": "enabled",
+    "rack_mgr_critical_alert_action": "syslog_only",
+    "rack_mgr_major_alert_action": "syslog_only",
+    "rack_mgr_minor_alert_action": "syslog_only",
+}
+# The only alert action that leaves the switch host running.
+HOST_SAFE_ALERT_ACTION = "syslog_only"
+
+
+def _config_db_hash(duthost, key):
+    """One CONFIG_DB hash as a dict: {} when the key is absent, None when it cannot be read.
+
+    sonic-db-cli prints a hash as a Python dict and an absent key as {}. A
+    failed command, empty output or anything else is reported as unreadable,
+    so a caller never takes a failed read for an unset policy.
+    """
+    res = duthost.shell("sonic-db-cli CONFIG_DB HGETALL {}".format(shlex.quote(key)), module_ignore_errors=True)
+    out = (res.get("stdout") or "").strip()
+    if res.get("rc") != 0 or not out:
+        logger.warning("Could not read CONFIG_DB %s: rc=%s stdout=%r stderr=%r",
+                       key, res.get("rc"), out, res.get("stderr"))
+        return None
+    try:
+        parsed = ast.literal_eval(out)
+    except (ValueError, SyntaxError):
+        parsed = None
+    if not isinstance(parsed, dict):
+        logger.warning("Could not parse CONFIG_DB %s: %r", key, out)
+        return None
+    return {str(field): str(value) for field, value in parsed.items()}
+
+
+def rack_mgr_alert_policy(duthost):
+    """Effective rack manager alert policy as bmcctld resolves it, or None when it cannot be read.
+
+    The first existing row of LEAK_CONTROL_POLICY_KEYS is laid over the
+    bmcctld defaults. Read-only.
+    """
+    policy = dict(RACK_MGR_POLICY_DEFAULTS)
+    for key in LEAK_CONTROL_POLICY_KEYS:
+        row = _config_db_hash(duthost, key)
+        if row is None:
+            return None
+        if row:
+            policy.update({field: value for field, value in row.items() if field in policy})
+            break
+    return policy
+
+
+def alert_severities(payload):
+    """Lower-cased Severity values a SubmitAlert payload carries, at any depth."""
+    found = set()
+    pending = [payload]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            for name, value in node.items():
+                if name == "Severity" and isinstance(value, str):
+                    found.add(value.lower())
+                else:
+                    pending.append(value)
+        elif isinstance(node, list):
+            pending.extend(node)
+    return found
+
+
+def host_unsafe_alert_actions(policy, severities):
+    """The {field: action} pairs under which bmcctld would act on the switch host.
+
+    bmcctld ignores rack manager alerts when rack_mgr_leak_policy is disabled.
+    Otherwise it dispatches rack_mgr_<severity>_alert_action for a CRITICAL,
+    MAJOR or MINOR alert, and only syslog_only leaves the host alone.
+    """
+    if policy.get("rack_mgr_leak_policy") == "disabled":
+        return {}
+    unsafe = {}
+    for severity in sorted(severities):
+        field = "rack_mgr_{}_alert_action".format(severity)
+        if field in RACK_MGR_POLICY_DEFAULTS and policy.get(field) != HOST_SAFE_ALERT_ACTION:
+            unsafe[field] = policy.get(field)
+    return unsafe
+
+
+def require_host_safe_rack_mgr_alerts(duthost, payload):
+    """Skip unless sending `payload` to SONiC.SubmitAlert cannot make bmcctld act on the switch host.
+
+    Every severity in the payload is checked against its own action. The test
+    is also skipped when the policy cannot be read: an unknown policy is never
+    taken as permission to inject an alert. Returns the effective policy.
+    """
+    policy = rack_mgr_alert_policy(duthost)
+    pytest_require(policy is not None,
+                   "CONFIG_DB {} could not be read; refusing to inject a rack manager alert".format(
+                       LEAK_CONTROL_POLICY_TABLE))
+    severities = alert_severities(payload)
+    logger.info("Effective rack manager alert policy: %s; payload severities: %s", policy, sorted(severities))
+    unsafe = host_unsafe_alert_actions(policy, severities)
+    pytest_require(not unsafe,
+                   "{} {} would act on the switch host; refusing to inject a rack manager alert".format(
+                       LEAK_CONTROL_POLICY_TABLE, unsafe))
+    return policy
 
 
 def best_effort(fn, *args, **kwargs):
