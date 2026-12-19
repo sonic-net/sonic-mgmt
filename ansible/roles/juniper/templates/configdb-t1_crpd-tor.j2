@@ -22,7 +22,7 @@ interfaces {
         unit 0 {
             family inet {
                 address {{ mgmt_ip }}/{{ mgmt_prefixlen }};
-                {% if ssh_filter is defined %}
+                {% if ssh_filter %}
                 filter {
                     input {{ ssh_filter }};
                 }
@@ -31,7 +31,7 @@ interfaces {
         }
     }
 
-    {% if configuration[hostname].get('bp_interface') is defined %}
+    {% if configuration[hostname].get('bp_interface') is not none %}
     eth_bp {
         unit 0 {
             family inet {
