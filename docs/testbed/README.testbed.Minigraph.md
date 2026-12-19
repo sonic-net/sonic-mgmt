@@ -33,6 +33,14 @@ The tool works as follows:
 
 - Load the minigraph on DUT.
 
+- Synchronize the DUT system clock using its configured NTP servers. On chrony
+  images, allow a clock step on the next NTP update, request rapid polling, and
+  wait for synchronization with at most 0.5 seconds of remaining correction.
+  On legacy ntpd images, run a bounded one-shot synchronization and restart the
+  NTP service even if it fails. Synchronization failure fails `deploy-mg` rather
+  than being ignored. The management container must also have accurate time;
+  its clock is not used to override the DUT's configured NTP time source.
+
 - Save the configuration in config db.
 
 For more details, please refer the comments in [`config_sonic_basedon_testbed.yml`](/ansible/config_sonic_basedon_testbed.yml).
