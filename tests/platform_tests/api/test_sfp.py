@@ -1110,10 +1110,7 @@ class TestSfpApi(PlatformApiTestBase):
 
     def test_thermals(self, platform_api_conn):     # noqa: F811
         for sfp_id in self.sfp_setup["sfp_test_port_indices"]:
-            try:
-                num_thermals = int(sfp.get_num_thermals(platform_api_conn, sfp_id))
-            except Exception:
-                pytest.fail("SFP {}: num_thermals is not an integer".format(sfp_id))
+            num_thermals = self.get_api_int(sfp.get_num_thermals, platform_api_conn, sfp_id)
 
             thermal_list = sfp.get_all_thermals(platform_api_conn, sfp_id)
             pytest_assert(thermal_list is not None, "Failed to retrieve thermals for sfp {}".format(sfp_id))

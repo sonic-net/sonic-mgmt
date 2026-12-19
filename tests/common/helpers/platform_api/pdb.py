@@ -14,7 +14,9 @@ def pdb_api(conn, pdb_id, name, args=None):
         args = []
     conn.request('POST', f'/platform/chassis/pdb/{pdb_id}/{name}', json.dumps({'args': args}))
     resp = conn.getresponse()
-    res = json.loads(resp.read())['res']
+    body = json.loads(resp.read())
+    res = body['res']
+    conn.platform_api_last_error = body.get('err')
     logger.info(f'Executing PDB API: "{name}", arguments: "{args}", result: "{res}"')
     return res
 

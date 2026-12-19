@@ -50,13 +50,9 @@ class TestPsuFans(PlatformApiTestBase):
     @pytest.fixture(scope="function", autouse=True)
     def setup(self, platform_api_conn, duthosts, enum_rand_one_per_hwsku_hostname):   # noqa: F811
         if self.num_psus is None:
-            try:
-                self.num_psus = chassis.get_num_psus(platform_api_conn)
-            except Exception:
-                pytest.fail("num_fans is not an integer")
-            else:
-                if self.num_psus == 0:
-                    pytest.skip("No psus found on device")
+            self.num_psus = self.get_api_int(chassis.get_num_psus, platform_api_conn)
+            if self.num_psus == 0:
+                pytest.skip("No psus found on device")
 
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
         self.psu_skip_list = get_skip_mod_list(duthost, ['psus'])

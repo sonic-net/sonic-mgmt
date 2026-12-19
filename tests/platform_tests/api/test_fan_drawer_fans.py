@@ -56,17 +56,9 @@ class TestFanDrawerFans(PlatformApiTestBase):
     def setup(self, duthosts, enum_rand_one_per_hwsku_hostname, platform_api_conn):  # noqa: F811
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
         if self.num_fan_drawers is None:
-            try:
-                self.num_fan_drawers = chassis.get_num_fan_drawers(platform_api_conn)
-            except Exception:
-                if "201811" in duthost.os_version or "201911" in duthost.os_version:
-                    pytest.skip("Image version {} does not support API: num_fan_drawers, test will be skipped"
-                                .format(duthost.os_version))
-                else:
-                    pytest.fail("num_fans is not an integer")
-            else:
-                if self.num_fan_drawers == 0:
-                    pytest.skip("No fan drawers found on device")
+            self.num_fan_drawers = self.get_api_int(chassis.get_num_fan_drawers, platform_api_conn)
+            if self.num_fan_drawers == 0:
+                pytest.skip("No fan drawers found on device")
         stop_thermal_control_daemon(duthost)
         yield
         start_thermal_control_daemon(duthost)

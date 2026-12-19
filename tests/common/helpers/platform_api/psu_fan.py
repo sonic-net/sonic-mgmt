@@ -13,7 +13,9 @@ def psu_fan_api(conn, psu_idx, fan_idx, name, args=None):
     conn.request('POST', '/platform/chassis/psu/{}/fan/{}/{}'.format(psu_idx, fan_idx, name),
                  json.dumps({'args': args}))
     resp = conn.getresponse()
-    res = json.loads(resp.read())['res']
+    body = json.loads(resp.read())
+    res = body['res']
+    conn.platform_api_last_error = body.get('err')
     logger.info('Executing psu fan API: "{}", psu index: {}, fan_index {} , arguments: "{}", result: "{}"'
                 .format(name, psu_idx, fan_idx, args, res))
     return res
