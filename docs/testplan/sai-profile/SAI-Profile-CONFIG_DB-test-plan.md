@@ -5,6 +5,7 @@
 | Rev | Date       | Author         | Change Description           |
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/17/2026 | Khozema Miyaji | Initial version of test plan |
+| 0.2 | 12/19/2026 | Khozema Miyaji | Review: restore the saved config, golden config and `syncd` profile after each case; TC-5.3 applies M1 before the reboot; multi-ASIC restart and golden config format; remove `/SAI_PROFILE` for the last row on 202611; N7 details; answers to Q3, Q5, Q6, Q8, Q12 moved into the plan |
 
 > **Status of this plan.** This plan was derived from the source code of sonic-net master and from the merged HLD. **No test case was executed** on a device or on KVM. Read-only probes on one 202511 Broadcom DUT confirmed only the skip conditions (see [Pre-validation](#pre-validation)). Every expected result is taken from the source files listed in [Feature Overview](#feature-overview). Behavior that the source does not show is listed in [Open Questions for Reviewers](#open-questions-for-reviewers), not assumed.
 
@@ -135,6 +136,9 @@ A DUT that runs 202511 has no `SAI_PROFILE` table and no model for it. This plan
 | `sonic-net/SONiC` | blob `5efae65` (merged PR [#2571](https://github.com/sonic-net/SONiC/pull/2571)) | `doc/sai-profile/sai-profile-hld.md` |
 | `sonic-net/sonic-buildimage` | master `c61e075` (PR [#29813](https://github.com/sonic-net/sonic-buildimage/pull/29813)) | `src/sonic-yang-models/yang-models/sonic-sai-profile.yang`, `src/sonic-config-engine/data/sai_profile_dynamic.j2`, `src/sonic-config-engine/setup.py`, `src/sonic-yang-models/doc/Configuration.md` |
 | `sonic-net/sonic-sairedis` | master `6ab224b` (PRs [#2098](https://github.com/sonic-net/sonic-sairedis/pull/2098), [#2238](https://github.com/sonic-net/sonic-sairedis/pull/2238)) | `syncd/scripts/syncd_init_common.sh`, `syncd/scripts/syncd_start.sh`, `syncd/Syncd.cpp`, `unittest/test_syncd_init_common.py` |
+| `sonic-net/sonic-buildimage` | master `e8d452f` | `files/build_templates/docker_image_ctl.j2`, `files/image_config/rsyslog/rsyslog-container.conf.j2`, `platform/broadcom/docker-syncd-brcm/supervisord.conf`, `platform/mellanox/docker-syncd-mlnx/supervisord.conf.j2` |
+| `sonic-net/sonic-utilities` | master `02bbb60`, 202611 `e01741e` | `scripts/generate_dump`, `config/main.py`, `generic_config_updater/generic_updater.py` |
+| `sonic-net/sonic-mgmt` | master `d2c6508` | `tests/common/config_reload.py`, `tests/common/constants.py`, `tests/common/utilities.py`, `tests/common/devices/sonic_asic.py`, `tests/common/devices/multi_asic.py` |
 
 The submodule `src/sonic-sairedis` of `sonic-buildimage` master points to `5a8b7c7`. At that revision `syncd_init_common.sh` still has `config_syncd_barefoot()` (`:603`), which `6ab224b` no longer has. The file is 916 lines there and 877 lines at `6ab224b`, and the functions after `config_syncd_mlnx()` are 37 lines later: `config_syncd_vs()` is at `645` and `config_syncd()` is at `830`. The helper, `config_syncd_bcm()`, and `config_syncd_mlnx()` are on the same lines as at `6ab224b`. Line numbers after `:603` in this plan are for `6ab224b`. The local copy of the HLD is byte-identical to the merged file (same git blob hash).
 
@@ -211,8 +215,8 @@ The following were read in the source. The test cases describe the expected beha
 | N3 | The HLD (sections 4.3 and 4.5) says the helper appends to the profile file. The merged code differs for Broadcom: it copies the base to `/etc/sai.d/sai-runtime.profile` and appends there, and only when overrides exist ([sonic-sairedis#2098](https://github.com/sonic-net/sonic-sairedis/pull/2098)). For Mellanox it also reduces the final profile to one value per key. The plan follows the code. | TC-3.3, TC-4.1, TC-4.4, TC-4.5 |
 | N4 | The Mellanox profile path changed to `/run/nv-syncd-shared/sai.profile` on master ([sonic-sairedis#2238](https://github.com/sonic-net/sonic-sairedis/pull/2238)). On 202611 it is `/tmp/sai.profile`. The automation reads the path from the `syncd` command line. | TC-3.x, TC-4.x |
 | N5 | The template does not check what YANG checks: lowercase keys, empty values, and long values are rendered. Only the reserved key and keys with `=`, CR, or LF are dropped. | TC-2.5 |
-| N6 | Only `SAI_INIT_CONFIG_FILE` is protected. A row can override any other key, including keys that `config_syncd_mlnx()` derives and appends (`DEVICE_MAC_ADDRESS`, `SAI_WARM_BOOT_WRITE_FILE`, `SAI_WARM_BOOT_READ_FILE`, `SAI_KEY_MULTI_ASIC_DEVICE_ID`), because the overrides come last (`:506`, `:523-526`, `:538-540`, `:550`). `SAI_DUMP_STORE_PATH` is not derived. `config_syncd_mlnx()` only reads its final value from the profile after the overrides and creates that directory (`:560-563`), so a row can redirect it. | Safety rules in [Setup Configuration](#setup-configuration) |
-| N7 | On Broadcom, the copies for `show tech` (`/var/run/sswsyncd/sai.profile`) are made before the overrides (S8). The host-visible copy therefore does not show the overrides. | TC-3.3 (check inside the container only) |
+| N6 | Only `SAI_INIT_CONFIG_FILE` is protected. A row can override any other key, including keys that `config_syncd_mlnx()` derives and appends (`DEVICE_MAC_ADDRESS`, `SAI_WARM_BOOT_WRITE_FILE`, `SAI_WARM_BOOT_READ_FILE`, `SAI_KEY_MULTI_ASIC_DEVICE_ID`), because the overrides come last (`:506`, `:523-526`, `:538-540`, `:550`). This is by design: the code applies the table last "so its entries take precedence over all of the static/derived settings above" (`:548-549`). `SAI_DUMP_STORE_PATH` is not derived. `config_syncd_mlnx()` only reads its final value from the profile after the overrides and creates that directory (`:560-563`), so a row can redirect it. | Safety rules in [Setup Configuration](#setup-configuration) |
+| N7 | On Broadcom, the copies for `show tech` (`/var/run/sswsyncd/sai.profile`) are made before the overrides (S8), and only on platforms with `common_config_support` (`:391-393` and `:418-420` are in those branches). `show techsupport` saves this copy (sonic-utilities `scripts/generate_dump:1958-1960`), so the Broadcom dump does not show the overrides. On Mellanox/NVIDIA, `show techsupport` saves the final `/run/nv-syncd-shared/sai.profile`, which has the overrides (`generate_dump:1632-1654`). | TC-3.3 (check inside the container only) |
 | N8 | If `sonic-cfggen` fails, the helper returns an error and `syncd` does not start (S6, S7). | Recovery in [Automation Notes](#automation-notes) |
 | N9 | `Configuration.md` still has the PR scope note (`:4081-4090`), and names `/etc/sai.d/sai.profile` for Broadcom and `/tmp/sai.profile` for Mellanox (`:4074-4076`). Both are outdated by the merged sairedis change (N3, N4). | Q4 |
 
@@ -260,6 +264,8 @@ Sample GCU patch for M1:
 
 When the table already exists, the path is `/SAI_PROFILE/SAI_MGMT_TEST_MARKER` and the value is `{"value": "1"}`. On multi-ASIC, `format_json_patch_for_multiasic` adds the namespace prefix.
 
+To remove the last row, the patch removes the whole table (`[{"op": "remove", "path": "/SAI_PROFILE"}]`). On 202611, a `remove` of the last row fails with `EmptyTableError` (`... Table: SAI_PROFILE`), because GCU rejects a patch that leaves an empty table (sonic-utilities 202611 `generic_config_updater/generic_updater.py:126-131`). Master rewrites such a patch into a table remove since [sonic-utilities#4856](https://github.com/sonic-net/sonic-utilities/pull/4856) (master `generic_updater.py:130-146`), and the 202611 submodule (`e01741e`) does not have this change.
+
 ### Safety rules
 
 - The test cases write only marker keys. TC-4.1 writes an existing key with its own value, which does not change the effective value. TC-4.2 runs only when a key and a value are supplied for the platform (Q1).
@@ -278,7 +284,7 @@ A module fixture records this before the first test and compares against it afte
 | B3 | The base profile files that exist (`/tmp/sai.profile`, `/etc/sai.d/sai.profile` in the container, and the hwsku `sai.profile`), with their SHA-256 |
 | B4 | The rows of `SAI_PROFILE` in each namespace |
 | B5 | Critical processes, `show interfaces status`, and `show ip bgp summary` |
-| B6 | `/etc/sonic/config_db.json` saved as a backup file, and a GCU checkpoint |
+| B6 | `/etc/sonic/config_db.json` (on multi-ASIC also each `/etc/sonic/config_db<N>.json`) saved as backup files, the presence and content of `/etc/sonic/golden_config_db.json`, and a GCU checkpoint |
 
 ### Meaning of the checks
 
@@ -290,9 +296,9 @@ Unless a test case says otherwise:
   - *Broadcom with overrides:* `-p` is `/etc/sai.d/sai-runtime.profile`. The file is the selected base profile, followed by the override lines. The last non-empty lines are the override lines. The base file has the same SHA-256 as in B3.
   - *Broadcom without overrides:* `-p` is the selected base profile, with the same SHA-256 as in B3.
   - *Mellanox/NVIDIA:* Each override key appears exactly once with the CONFIG_DB value, and the other lines equal L0 without the override keys.
-- **Syslog check:** `/var/log/syslog` after the restart has a line from tag `syncd_init_common`: `SAI_PROFILE CONFIG_DB entries applied to <file>: <KEY>=<VALUE> ...` (`syncd_init_common.sh:346`). The `<file>` is the profile in use. When no override exists, the line is absent. See Q8.
+- **Syslog check:** `/var/log/syslog` after the restart has a line from tag `syncd_init_common`: `SAI_PROFILE CONFIG_DB entries applied to <file>: <KEY>=<VALUE> ...` (`syncd_init_common.sh:346`). The `<file>` is the profile in use. When no override exists, the line is absent. The line reaches the host: the `syncd` container starts `rsyslogd` before `syncd_start.sh` (`supervisord.conf` of `docker-syncd-brcm` and `docker-syncd-mlnx`), and `rsyslogd` forwards each line with the container name, so the host line has `<container>#syncd_init_common:`, for example `syncd#syncd_init_common:` (`rsyslog-container.conf.j2:45`, `:73-75`).
 - **Health check:** B5 is restored: critical processes are up, the ports that were up are up, and the BGP sessions that were established are established.
-- Each test case removes the rows it added and restores the baseline (see [Automation Notes](#automation-notes)).
+- Each test case removes the rows it added and restores the baseline, including the saved config, the golden config file, and the running `syncd` profile (see [Automation Notes](#automation-notes)).
 
 ## Related DUT CLI Commands
 
@@ -308,7 +314,7 @@ Unless a test case says otherwise:
 | Profile content | `docker exec syncd cat <path>`, `docker exec syncd sha256sum <path>` |
 | Base profile on the host | `/usr/share/sonic/device/<platform>/<hwsku>/sai.profile` (and `sai.profile.j2` where it exists) |
 | Helper log | `grep syncd_init_common /var/log/syslog` |
-| Restart `syncd` | `systemctl reset-failed swss; systemctl restart swss`. Restarting `swss` starts `syncd` again, as `tests/common/dualtor/dual_tor_mock.py:363-367` does to regenerate `config.bcm` |
+| Restart `syncd` | `systemctl reset-failed swss; systemctl restart swss`. Restarting `swss` starts `syncd` again, as `tests/common/dualtor/dual_tor_mock.py:363-367` does to regenerate `config.bcm`. On multi-ASIC, `swss` and `syncd` run per ASIC as `swss@<N>` and `syncd<N>` (`tests/common/devices/sonic_asic.py:24-25`, `:223-250`), and `systemctl restart swss` does not restart `syncd<N>`. Use `duthost.restart_service("swss")`, which restarts `swss@<N>` on each ASIC (`tests/common/devices/multi_asic.py:461-466`), or `config reload -y` |
 | Save and reload | `config save -y`, `config reload -y`, `config load_minigraph -o -y` |
 | Reboot | `reboot`, `fast-reboot`, `warm-reboot` |
 
@@ -316,7 +322,7 @@ Unless a test case says otherwise:
 
 Unless a test case says otherwise, the test case starts from the baseline snapshot with no test rows, and removes its rows and restores the baseline at the end.
 
-Restart means `systemctl reset-failed swss; systemctl restart swss`, followed by a wait for the critical processes and the Health check.
+Restart means `systemctl reset-failed swss; systemctl restart swss` (on multi-ASIC, `duthost.reset_service("swss")` and `duthost.restart_service("swss")`, which act on `swss@<N>` of each ASIC, see [Related DUT CLI Commands](#related-dut-cli-commands)), followed by a wait for the critical processes and the Health check.
 
 ### 1. YANG Validation through GCU
 
@@ -411,12 +417,13 @@ These test cases run the template in the `syncd` container against the DUT CONFI
 
 #### TC-2.5 Rows that YANG rejects are still rendered
 
-- **Parametrize:** `row` takes a lowercase key `sai_mgmt_test_lower` with the value `1`, M1 with a value of 256 characters, and M1 with the field `value` set to the empty string.
+- **Parametrize:** `row` takes a lowercase key `sai_mgmt_test_lower` with the value `1`, M1 with a value of 256 characters, M1 with the field `value` set to the empty string, and M1 with only the field `foo` set to `bar` (no `value` field).
 - **Steps:** Write the row with `sonic-db-cli`, and run the render command.
 - **Expected (current behavior, N5):**
   - The lowercase key is rendered as `sai_mgmt_test_lower=1`.
   - The long value is rendered in full.
   - The empty value is rendered as `SAI_MGMT_TEST_MARKER=`.
+  - The row with no `value` field is rendered as `SAI_MGMT_TEST_MARKER=`. The reviewer ran the real `sonic-cfggen` with `sai_profile_dynamic.j2` on master: the fields `{"foo": "bar"}` and `{"NULL": "NULL"}` both give this line.
 - **Note:** The test records these results and asserts them as the current behavior. If the maintainers decide that the template must drop such rows (Q5), the expected results change.
 
 ### 3. Application at syncd Start
@@ -455,6 +462,7 @@ These test cases run on Broadcom and Mellanox/NVIDIA only.
 
 - **Steps:** Add M1. Run `config save -y`, because `config reload` reads `/etc/sonic/config_db.json`. Run `config reload -y`. Run the checks of TC-3.3.
 - **Expected:** The same as TC-3.3.
+- **Cleanup:** Restore the saved config from B6 and reload (see "Restore after a case" in [Automation Notes](#automation-notes)).
 
 #### TC-3.5 Several entries, update, and value forms
 
@@ -483,7 +491,7 @@ These test cases run on Broadcom and Mellanox/NVIDIA only.
 #### TC-4.2 Override with a different value (opt-in)
 
 - **Condition:** The run supplies a key K and a value V2 that the platform owners consider harmless (Q1). Otherwise the test case is skipped.
-- **Steps:** Add K with the value V2 and restart. Then delete the row and restart.
+- **Steps:** Add K with the value V2 and restart. Then remove the whole `/SAI_PROFILE` table (the row is the last one, see [Marker entries](#marker-entries)) and restart.
 - **Expected:**
   - After the first restart, the last occurrence of K in the profile is V2. On Broadcom, the base line with the old value is still earlier in the file. On Mellanox/NVIDIA, only one line for K exists.
   - After the second restart, the profile is as in TC-3.1.
@@ -504,7 +512,7 @@ These test cases run on Broadcom and Mellanox/NVIDIA only.
 - **Steps:**
   1. Add M1 and M3. Restart.
   2. Remove M3. Restart.
-  3. Remove M1. Restart.
+  3. Remove M1, the last row, by removing the whole `/SAI_PROFILE` table (see [Marker entries](#marker-entries)). Restart.
 - **Expected:**
   - After step 2, the profile has M1 only.
   - After step 3, the profile has no marker.
@@ -529,25 +537,36 @@ These test cases run on Broadcom and Mellanox/NVIDIA only.
   - `/etc/sonic/config_db.json` has `SAI_PROFILE` with M1, and CONFIG_DB has it after the reload.
   - On Broadcom and Mellanox/NVIDIA, the checks of TC-3.3 pass.
   - On other platforms, only the CONFIG_DB checks apply.
+- **Cleanup:** Restore the saved config from B6 and reload.
 
 #### TC-5.2 An unsaved row is lost
 
 - **Steps:** Make sure that the saved config has no `SAI_PROFILE`. Add M1 without `config save`. Run `config reload -y`.
 - **Expected:** After the reload, CONFIG_DB has no `SAI_PROFILE` key. On Broadcom and Mellanox/NVIDIA, the profile is as in TC-3.1.
+- **Note:** Only `config reload` and a `cold` reboot load `/etc/sonic/config_db.json`. On `fast` and `warm` reboot, CONFIG_DB comes from the Redis dump (sonic-buildimage `files/build_templates/docker_image_ctl.j2:145-147`, `:356-367`), so an unsaved row survives them. This test case therefore does not use a reboot.
 
 #### TC-5.3 Reboot
 
 - **Parametrize:** `reboot_type` takes `cold`, `fast`, and `warm`. A type that the platform does not support is skipped.
-- **Steps:** Add M1, run `config save -y`, reboot, and wait for the DUT.
+- **Steps:**
+  1. Add M1 and restart, as in TC-3.3, so that the `syncd` before the reboot already runs with M1. GCU does not restart `syncd` (N2), and the scripts build the profile again at each `syncd` start, also on a warm start (`syncd_start.sh:7-11`). Without this step, a `warm` reboot would change the profile across the reboot, which this test case does not test (Q7).
+  2. Record the `-p` path and the SHA-256 of the profile.
+  3. Run `config save -y`, reboot, and wait for the DUT.
 - **Expected:**
   - CONFIG_DB has M1, and the checks of TC-3.3 pass.
+  - The `-p` path and the SHA-256 of the profile are the same as in step 2.
   - The Health check passes.
-  - For `warm`, the warm boot completes and the Health check passes (Q7).
+  - For `warm`, the warm boot completes and the Health check passes.
+- **Note:** Only `cold` checks the saved row. On `fast` and `warm`, CONFIG_DB comes from the Redis dump, not from `config_db.json` (see TC-5.2).
+- **Cleanup:** Restore the saved config from B6 and reload.
 
 #### TC-5.4 Golden config
 
-- **Steps:** Put `{"SAI_PROFILE": {"SAI_MGMT_TEST_MARKER": {"value": "1"}}}` into the golden config file, run `config load_minigraph -o -y` (the `config_reload` helper with `config_source='minigraph'` and `override_config=True` does this, `tests/common/config_reload.py:419-427`), and then restore the baseline with a reload of the saved backup.
+- **Steps:**
+  1. Read the current golden config (`/etc/sonic/golden_config_db.json`, or an empty object if the file does not exist) and add `"SAI_PROFILE": {"SAI_MGMT_TEST_MARKER": {"value": "1"}}` to it. On multi-ASIC, the file needs the multi-ASIC format: without a `localhost` key, `config override-config-table` stops with `Wrong config format! 'localhost' not found in host config!` (sonic-utilities `config/main.py:2924-2931`). Put the rows under `asic<N>`. When the file has no `localhost` content yet, put M4 under `localhost`: the value must not be empty, because an empty value makes the host namespace use the whole file (`config/main.py:2938-2941`), and a host row has no effect on the ASIC profiles (TC-7.1).
+  2. Call `reload_minigraph_with_golden_config()` with this content (`tests/common/utilities.py:1570-1585`). It writes the file, runs `config load_minigraph -o -y` through the `config_reload` helper (`tests/common/config_reload.py:419-427`), and then restores the original golden config from `/etc/sonic/golden_config_db.json.origin.backup` (`tests/common/constants.py:20-21`), or removes the test file when there is no original.
 - **Expected:** CONFIG_DB has M1 after the load. On Broadcom and Mellanox/NVIDIA, the checks of TC-3.3 pass. The HLD describes this path as verified on a Broadcom device.
+- **Cleanup:** Check that `/etc/sonic/golden_config_db.json` is as in B6. The `config_reload` helper also runs `config save -y` (`tests/common/config_reload.py:444`), so restore the saved config from B6 and reload.
 
 ### 6. Platforms Without the Helper
 
@@ -570,10 +589,10 @@ These test cases run on Broadcom and Mellanox/NVIDIA only.
   1. With GCU, add M1 with the value `0` to `asic0`, M1 with the value `1` to `asic1`, and M4 to `localhost`.
   2. Restart.
   3. For each ASIC, run the Profile check inside `syncd<N>`.
-- **Expected (to be confirmed, Q3):**
+- **Expected:**
   - The profile of `syncd0` has `SAI_MGMT_TEST_MARKER=0` and the profile of `syncd1` has `SAI_MGMT_TEST_MARKER=1`.
   - No ASIC profile has `SAI_MGMT_TEST_MARKER_HOST`.
-  - Each `docker exec syncd<N> sonic-cfggen -d ...` renders only the rows of its own namespace.
+  - Each `docker exec syncd<N> sonic-cfggen -d ...` renders only the rows of its own namespace. `syncd<N>` mounts `/var/run/redis<N>` as `/var/run/redis` (sonic-buildimage `files/build_templates/docker_image_ctl.j2:747`), so `sonic-cfggen -d` in it reads only the CONFIG_DB of `asic<N>`, as it does for `swss_vars.j2` (`syncd_init_common.sh:20`).
   - On Mellanox/NVIDIA, each profile also has its own `SAI_KEY_MULTI_ASIC_DEVICE_ID` (`:538-540`), unchanged.
   - The Health check passes on every ASIC.
 
@@ -594,7 +613,7 @@ The requirements come from the HLD ([sai-profile-hld.md](https://github.com/soni
 | R9 | Broadcom and Mellanox/NVIDIA apply the table, and other vendors are not wired (HLD 4.4) | TC-3.3, TC-3.4, TC-6.1 |
 | R10 | Rows come from defaults or runtime changes, and applied entries are logged (HLD 4.1, 4.3) | TC-3.3, TC-5.4 |
 | R11 | Application happens at `syncd` start only, and re-initialization does not accumulate lines | TC-3.2, TC-4.4, TC-4.5 |
-| R12 | Rows persist across `config reload` and reboot when saved | TC-5.1 to TC-5.4 |
+| R12 | Rows persist across `config reload` and reboot when saved. Only `config reload` and a `cold` reboot read the saved file; `fast` and `warm` keep CONFIG_DB from the Redis dump, so an unsaved row also survives them (TC-5.2 note) | TC-5.1 to TC-5.4 |
 | R13 | Rows are per ASIC namespace | TC-7.1 |
 
 The HLD downgrade statement (section 7) and malformed values for real SAI keys (section 4.5) are not tested (see [Scope](#scope)).
@@ -636,12 +655,17 @@ All rows apply to any topology (`t0`, `t1`, `t2`, and others), because no test c
   - `tests/common/platform/processes_utils.py`: `wait_critical_processes`
   - `tests/common/devices/sonic_asic.py`: `get_docker_name("syncd")` for the container name on each ASIC
   - A new helper `get_syncd_profile(asic)` that reads the `-p` path from the `syncd` command line and returns the path and the content. The path is not hard-coded, because it differs by vendor and branch (N4). The existing helper `is_sai_profile_multi_binding_enabled` hard-codes `/tmp/sai.profile` and is not reused.
-- **Restart:** `systemctl reset-failed swss; systemctl restart swss`, then `wait_critical_processes` and the Health check. The existing `test_restart_syncd` is skipped for all platforms in `tests_mark_conditions_platform_tests.yaml:1729-1731` ("Restarting syncd is not supported yet"), so the plan does not restart `syncd` alone (Q10). Each test case restarts at most as often as the steps say. Group the steps of TC-3.x and TC-4.x into few restarts where the results can be checked together.
+- **Restart:** `systemctl reset-failed swss; systemctl restart swss`, then `wait_critical_processes` and the Health check. On multi-ASIC, `duthost.reset_service("swss")` and `duthost.restart_service("swss")` (see [Related DUT CLI Commands](#related-dut-cli-commands)); this applies to the multi-ASIC rows of TC-3.x and TC-4.x and to TC-7.1. The existing `test_restart_syncd` is skipped for all platforms in `tests_mark_conditions_platform_tests.yaml:1729-1731` ("Restarting syncd is not supported yet"), so the plan does not restart `syncd` alone (Q10). Each test case restarts at most as often as the steps say. Group the steps of TC-3.x and TC-4.x into few restarts where the results can be checked together.
 - **Cleanup fixture (function scope, autouse):** Before and after each test case, delete the test keys in every namespace with `sonic-db-cli DEL`, in a `finally` block, so that a failed assertion does not leave a row that blocks GCU.
+- **Restore after a case:** Deleting the rows does not change the running `syncd`. After a case that applied a row (TC-3.3 and later), `syncd` keeps the test profile until the next restart (on Broadcom, `-p /etc/sai.d/sai-runtime.profile`). The saved files also keep the row after a case that saves. So, in this order, after each case:
+  1. After a case that saved (TC-3.4, TC-5.1, TC-5.3, and TC-5.4, whose `config_reload` helper runs `config save -y`, `tests/common/config_reload.py:444`): copy the B6 backups back to `/etc/sonic/config_db.json` (and each `/etc/sonic/config_db<N>.json` on multi-ASIC), and run `config reload -y`.
+  2. After TC-5.4: check that `/etc/sonic/golden_config_db.json` is as in B6 (`reload_minigraph_with_golden_config()` restores it).
+  3. After any other case that applied a row: delete the rows and restart.
+  4. Then compare B2 with the baseline. At module end, if B2, the saved files, or the golden config file differ from the baseline, copy the B6 backups back and run `config reload -y`.
 - **Recovery if `syncd` fails to start:** The teardown runs these steps in order and stops at the first that restores the Health check:
   1. Delete the test rows. On Broadcom this returns `-p` to the base profile.
   2. `systemctl reset-failed swss syncd; systemctl restart swss`.
-  3. Copy the backup (B6) to `/etc/sonic/config_db.json` and run `config reload -y`.
+  3. Copy the backups (B6) to `/etc/sonic/config_db.json` (and `/etc/sonic/config_db<N>.json` on multi-ASIC) and run `config reload -y`.
   4. Cold reboot.
 
   A failed start can also show as `start-limit-hit`, which `reset_start_limit_hit` clears.
@@ -661,7 +685,7 @@ No test case was run on a DUT, on KVM, or in a simulator. The only DUT available
 | `syncd -p` without the feature | `ps -eo args \| grep "^/usr/bin/syncd "` | `-p /etc/sai.d/sai.profile` | Checked. A base profile, as TC-3.1 expects for Broadcom |
 | No rows | `sonic-db-cli CONFIG_DB KEYS "SAI_PROFILE\|*"`, `grep -c '"SAI_PROFILE"' /etc/sonic/config_db.json` | No key, `0` | Checked |
 | TC-1.1 to TC-7.1 | | | Not run. They need master or 202611 |
-| `/etc/sai.d/sai-runtime.profile`, `/run/nv-syncd-shared/sai.profile`, the syslog line, multi-ASIC (Q3, Q8) | | | Not checked. Source only |
+| `/etc/sai.d/sai-runtime.profile`, `/run/nv-syncd-shared/sai.profile`, the syslog line, multi-ASIC (TC-7.1) | | | Not checked on a device. Source only |
 
 The expected results of all test cases come from the source files in [Feature Overview](#feature-overview).
 
@@ -669,16 +693,16 @@ The expected results of all test cases come from the source files in [Feature Ov
 
 1. **Q1 Harmless keys:** Do the Broadcom and Mellanox/NVIDIA SAI/SDK ignore a key that they do not query, such as `SAI_MGMT_TEST_MARKER`? The HLD says a malformed value surfaces as an initialization failure, and does not say what happens to an unknown key. Vendor owners: please confirm, or name one real key and a harmless value for each platform family, which enables TC-4.2.
 2. **Q2 KVM:** `config_syncd_vs()` does not call the helper (N1), so the feature cannot be tested end to end on KVM. Is this intended? If the helper is added to `config_syncd_vs()`, TC-3.x and TC-4.x can run in the KVM job with `sai.profile` as the file.
-3. **Q3 Multi-ASIC:** Does `sonic-cfggen -d` in `syncd<N>` read the CONFIG_DB of its own namespace? Is a row in the `localhost` namespace expected to have no effect on the ASIC profiles? TC-7.1 assumes yes to both.
+3. **Q3 Multi-ASIC (resolved):** `sonic-cfggen -d` in `syncd<N>` reads the CONFIG_DB of its own namespace, and a `localhost` row has no effect on the ASIC profiles. See TC-7.1.
 4. **Q4 HLD and docs:** The merged code differs from HLD sections 4.3 and 4.5 (separate Broadcom runtime profile, last-wins reduction on Mellanox, `exit 1` on render failure). `Configuration.md:4074-4090` still has the old paths and the PR scope note (N9). The HLD YANG revision is `2025-09-29` and the model has `2026-09-29`. Should the HLD and `Configuration.md` be updated? The plan follows the code.
-5. **Q5 Template and YANG:** Should the template drop rows that YANG rejects (lowercase key, empty value, value longer than 255)? TC-2.5 records the current behavior (N5). What is rendered for a row with no `value` field?
-6. **Q6 Overriding derived keys:** Only `SAI_INIT_CONFIG_FILE` is protected (N6). Is it intended that a row can override `DEVICE_MAC_ADDRESS`, the warm boot paths, or the dump path on Mellanox/NVIDIA?
+5. **Q5 Template and YANG:** Should the template drop rows that YANG rejects (lowercase key, empty value, value longer than 255)? TC-2.5 records the current behavior (N5). A row with no `value` field renders as `KEY=` (TC-2.5).
+6. **Q6 Overriding derived keys (resolved):** By design, a row can override any key except `SAI_INIT_CONFIG_FILE`, including the derived keys on Mellanox/NVIDIA. See N6.
 7. **Q7 Warm reboot:** Is adding or removing a profile line between two warm boots allowed on Broadcom and Mellanox/NVIDIA? TC-5.3 keeps the row the same before and after the warm reboot, and does not test a change across it.
-8. **Q8 Logging:** Does the `logger -t syncd_init_common` line from inside the `syncd` container reach the host `/var/log/syslog`? TC-3.3 assumes it does.
+8. **Q8 Logging (resolved):** The line reaches the host `/var/log/syslog` as `syncd#syncd_init_common:`. See the Syslog check in [Meaning of the checks](#meaning-of-the-checks).
 9. **Q9 Location:** Is `tests/sai_profile/` the right place, or should the GCU-based test cases go under `tests/generic_config_updater/`?
 10. **Q10 Restart method:** `test_restart_syncd` is skipped because restarting `syncd` is "not supported yet". Is restarting `swss` (which starts `syncd` again) acceptable in the nightly runs, as `dual_tor_mock.py` does?
-11. **Q11 Show tech:** The Broadcom copies for `show tech` are made before the overrides (N7), so a techsupport dump does not show the overrides. Is this intended, and should a later change add them?
-12. **Q12 Pre-existing rows:** Do hwsku `config_db.json` defaults with `SAI_PROFILE` rows exist on any platform (HLD 4.1 allows them)? The plan runs relative to such rows.
+11. **Q11 Show tech:** On Broadcom platforms with `common_config_support`, the copy for `show tech` is made before the overrides, so the Broadcom techsupport dump does not show the overrides. The Mellanox/NVIDIA dump saves the final profile with the overrides (N7). Is this intended for Broadcom, and should a later change add them?
+12. **Q12 Pre-existing rows (resolved):** None found. In sonic-buildimage master, only test files have `SAI_PROFILE` rows, and no hwsku `sai.profile.j2` includes `sai_profile_dynamic.j2` (reviewer search). The fixture still runs relative to such rows (see [Safety rules](#safety-rules)).
 
 ## References
 
