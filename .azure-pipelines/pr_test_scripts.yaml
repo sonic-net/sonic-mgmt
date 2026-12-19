@@ -289,6 +289,8 @@ t0:
   - syslog/test_syslog_rate_limit.py
   - syslog/test_syslog_source_ip.py
   - system_health/test_system_health.py
+  - system_health/test_system_health_fan_direction.py
+  - system_health/test_system_health_led.py
   - system_health/test_system_status.py
   - system_health/test_watchdog.py
   - tacacs/test_accounting.py
@@ -603,6 +605,8 @@ t1-lag:
   - syslog/test_syslog_rate_limit.py
   - syslog/test_syslog_source_ip.py
   - system_health/test_system_health.py
+  - system_health/test_system_health_fan_direction.py
+  - system_health/test_system_health_led.py
   - system_health/test_system_status.py
   - system_health/test_watchdog.py
   - tacacs/test_accounting.py
