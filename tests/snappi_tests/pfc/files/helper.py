@@ -1,6 +1,9 @@
 import logging
 import time
 import sys
+import pytest
+from importlib.metadata import version
+from packaging.version import Version
 from tests.common.cisco_data import is_cisco_device
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.fixtures.conn_graph_facts import conn_graph_facts, \
@@ -38,6 +41,26 @@ PAUSE_FLOW_DUR_BASE_SEC = data_flow_delay_sec + DATA_FLOW_DURATION_SEC
 TOLERANCE_THRESHOLD = 0.05
 CONTINUOUS_MODE = -5
 ANSIBLE_POLL_DELAY_SEC = 4
+# HW (inline_crypto) TGEN MACsec engine needs the snappi model (hardware_acceleration) and snappi-ixnetwork 1.65.1.
+# snappi-ixnetwork does not pin snappi, so both are checked.
+MIN_MACSEC_HW_VERSIONS = {"snappi": "1.65.0", "snappi_ixnetwork": "1.65.1"}
+
+
+def snappi_macsec_marks():
+    """
+    Module-level pytest marks for a pfc test run with --snappi_macsec / --snappi_macsec_hw.
+    Returns:
+        list: marks to add to the module's pytestmark (empty without --snappi_macsec)
+    """
+    marks = []
+    if "--snappi_macsec" in sys.argv:
+        marks.append(pytest.mark.use_running_config_baseline)
+    if "--snappi_macsec_hw" in sys.argv:
+        for pkg, min_version in MIN_MACSEC_HW_VERSIONS.items():
+            marks.append(pytest.mark.skipif(
+                Version(version(pkg)) < Version(min_version),
+                reason="--snappi_macsec_hw needs {} >= {} (found {})".format(pkg, min_version, version(pkg))))
+    return marks
 
 
 def run_pfc_test(api,
@@ -82,7 +105,8 @@ def run_pfc_test(api,
     Returns:
         N/A
     """
-    ptype = "--snappi_macsec" in sys.argv
+    # SW (encrypt_only) MACsec needs the IxNetwork Flow Statistics verifiers; HW MACsec uses the standard ones
+    ptype = "--snappi_macsec" in sys.argv and "--snappi_macsec_hw" not in sys.argv
     if snappi_extra_params is None:
         snappi_extra_params = SnappiTestParams()
 

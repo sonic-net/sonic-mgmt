@@ -13,10 +13,11 @@ from tests.snappi_tests.files.helper import reboot_duts  # noqa: F401
 from tests.snappi_tests.pfc.files.lossless_response_to_external_pause_storms_helper import (
      run_lossless_response_to_external_pause_storms_test,
     )
+from tests.snappi_tests.pfc.files.helper import snappi_macsec_marks
 from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
 from tests.snappi_tests.cisco.helper import disable_voq_watchdog                  # noqa: F401
 logger = logging.getLogger(__name__)
-pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
+pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')] + snappi_macsec_marks()
 
 
 @pytest.fixture(autouse=True, scope='module')

@@ -166,7 +166,7 @@ def run_lossless_response_to_external_pause_storms_test(api,
     drop_percentage = 100 * pkt_drop / total_rx_pkts
     pytest_assert(round(drop_percentage) == 0, 'FAIL: There should be no packet drops in ingress dut counters')
 
-    ptype = "--snappi_macsec" in sys.argv
+    ptype = "--snappi_macsec" in sys.argv and "--snappi_macsec_hw" not in sys.argv
 
     """ Verify Results """
     verify_external_pause_storm_result(flow_stats,
@@ -367,7 +367,10 @@ def __gen_data_flow(testbed_config,
     Returns:
         N/A
     """
-    ptype = "--snappi_macsec" in sys.argv
+    # SW (encrypt_only) MACsec: egress device bank and PGID stats; HW (inline_crypto): device flows on
+    # the standard snappi path
+    ptype = "--snappi_macsec" in sys.argv and "--snappi_macsec_hw" not in sys.argv
+    macsec_hw = "--snappi_macsec_hw" in sys.argv
     if 'PFC Traffic' not in flow_name_prefix:
         tx_port_config = next((x for x in port_config_list if x.id == src_port_id), None)
         rx_port_config = next((x for x in port_config_list if x.id == dst_port_id), None)
@@ -411,8 +414,14 @@ def __gen_data_flow(testbed_config,
                 macsec_pgid(src_index, prio),
             )
         else:
-            flow.tx_rx.port.tx_name = testbed_config.ports[src_port_id].name
-            flow.tx_rx.port.rx_name = testbed_config.ports[dst_port_id].name
+            if macsec_hw:
+                # One MACsec device per port (see __intf_config_macsec); the devices supply the MAC and IP addresses
+                flow.tx_rx.device.tx_names = ["ip_{}".format(src_port_id)]
+                flow.tx_rx.device.rx_names = ["ip_{}".format(dst_port_id)]
+                flow.tx_rx.device.mode = flow.tx_rx.device.ONE_TO_ONE
+            else:
+                flow.tx_rx.port.tx_name = testbed_config.ports[src_port_id].name
+                flow.tx_rx.port.rx_name = testbed_config.ports[dst_port_id].name
             eth, ipv4, udp = flow.packet.ethernet().ipv4().udp()
             global UDP_PORT_START
             src_port = UDP_PORT_START
@@ -421,8 +430,9 @@ def __gen_data_flow(testbed_config,
             udp.src_port.increment.step = 1
             udp.src_port.increment.count = no_of_streams
 
-            eth.src.value = tx_mac
-            eth.dst.value = rx_mac
+            if not macsec_hw:
+                eth.src.value = tx_mac
+                eth.dst.value = rx_mac
 
             if pfc_queue_group_size() == 8:
                 if 'Background Flow' in flow.name:
@@ -438,8 +448,9 @@ def __gen_data_flow(testbed_config,
                 elif 'Flow 2 -> 0' in flow.name:
                     eth.pfc_queue.value = pfcQueueValueDict[flow_prio[1]]
 
-            ipv4.src.value = tx_port_config.ip
-            ipv4.dst.value = gen_data_flow_dest_ip(rx_port_config.ip)
+            if not macsec_hw:
+                ipv4.src.value = tx_port_config.ip
+                ipv4.dst.value = gen_data_flow_dest_ip(rx_port_config.ip)
 
         ipv4.priority.choice = ipv4.priority.DSCP
         ipv4.priority.dscp.phb.values = prio_dscp_map[prio]
@@ -518,7 +529,7 @@ def verify_external_pause_storm_result(rows,
     Returns:
         N/A
     """
-    ptype = "--snappi_macsec" in sys.argv
+    ptype = "--snappi_macsec" in sys.argv and "--snappi_macsec_hw" not in sys.argv
     if ptype:
         pytest_assert(snappi_extra_params is not None,
                       "FAIL: snappi_extra_params is required to verify MACsec statistics")
