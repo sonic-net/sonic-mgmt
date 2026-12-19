@@ -209,9 +209,11 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
                 packet_count=packet_count,
                 check_underlay_ecmp=True)
 
-        except Exception:
+        except BaseException:
             # If anything goes wrong in the try block, atleast bring the intf
-            # back up.
+            # back up. The following test cases share t2_ports and the monitor
+            # file, so restore them too. BaseException: a failed pytest_assert
+            # raises pytest's Failed, which is not an Exception.
             self.vxlan_test_setup[encap_type]['t2_ports'] = all_t2_ports
             ecmp_utils.update_monitor_file(
                 self.vxlan_test_setup['ptfhost'],
@@ -307,7 +309,9 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
                 True,
                 packet_count=packet_count,
                 check_underlay_ecmp=True)
-        except Exception:
+        except BaseException:
+            # BaseException: a failed pytest_assert raises pytest's Failed,
+            # which is not an Exception.
             Logger.info(
                 "If anything goes wrong in the try block,"
                 " atleast bring the intf back up.")
@@ -401,49 +405,54 @@ class Test_VxLAN_underlay_ecmp(Test_VxLAN):
                     self.vxlan_test_setup['duthost'].shell_cmds(cmds=static_route)
         self.vxlan_test_setup[encap_type]['t2_ports'] = ret_list
 
-        '''
-            Traffic verification to see if specific route is preferred before
-            deletion of static route
-        '''
-        self.dump_self_info_and_run_ptf(
-            "underlay_specific_route",
-            encap_type,
-            True,
-            check_underlay_ecmp=True)
-        # Deletion of all static routes
-        gateway = all_t2_neighbors[t2_neighbor][outer_layer_version].lower()
-        for _, nexthops in list(endpoint_nhmap.items()):
-            for nexthop in nexthops:
-                if ecmp_utils.get_outer_layer_version(encap_type) == "v6":
-                    vtysh_config_commands = []
-                    vtysh_config_commands.append(
-                        "no ipv6 route {}/{} {}".format(
-                            nexthop, "64", gateway))
-                    vtysh_config_commands.append(
-                        "no ipv6 route {}/{} {}".format(
-                            nexthop, "68", gateway))
-                    self.vxlan_test_setup['duthost'].copy(
-                        content="\n".join(vtysh_config_commands),
-                        dest="/tmp/specific_route_v6.txt")
-                    self.vxlan_test_setup['duthost'].command(
-                        "docker cp /tmp/specific_route_v6.txt bgp:/")
-                    self.vxlan_test_setup['duthost'].command(
-                        "vtysh -f /specific_route_v6.txt")
+        try:
+            '''
+                Traffic verification to see if specific route is preferred before
+                deletion of static route
+            '''
+            self.dump_self_info_and_run_ptf(
+                "underlay_specific_route",
+                encap_type,
+                True,
+                check_underlay_ecmp=True)
+        finally:
+            # Also when the verification fails, so that the following test cases
+            # do not inherit the narrowed t2_ports or the static routes. t2_ports
+            # first: a failing route deletion command must not skip it.
+            self.vxlan_test_setup[encap_type]['t2_ports'] = backup_t2_ports
+            # Deletion of all static routes
+            gateway = all_t2_neighbors[t2_neighbor][outer_layer_version].lower()
+            for _, nexthops in list(endpoint_nhmap.items()):
+                for nexthop in nexthops:
+                    if ecmp_utils.get_outer_layer_version(encap_type) == "v6":
+                        vtysh_config_commands = []
+                        vtysh_config_commands.append(
+                            "no ipv6 route {}/{} {}".format(
+                                nexthop, "64", gateway))
+                        vtysh_config_commands.append(
+                            "no ipv6 route {}/{} {}".format(
+                                nexthop, "68", gateway))
+                        self.vxlan_test_setup['duthost'].copy(
+                            content="\n".join(vtysh_config_commands),
+                            dest="/tmp/specific_route_v6.txt")
+                        self.vxlan_test_setup['duthost'].command(
+                            "docker cp /tmp/specific_route_v6.txt bgp:/")
+                        self.vxlan_test_setup['duthost'].command(
+                            "vtysh -f /specific_route_v6.txt")
 
-                elif ecmp_utils.get_outer_layer_version(encap_type) == "v4":
-                    static_route = []
-                    static_route.append(
-                        "sudo config route del prefix {}/{} nexthop {}".format(
-                            ".".join(
-                                nexthop.split(".")[:-1])+".0", "24", gateway))
-                    static_route.append(
-                        "sudo config route del prefix {}/{} nexthop {}".format(
-                            nexthop,
-                            ecmp_utils.HOST_MASK[outer_layer_version],
-                            gateway))
+                    elif ecmp_utils.get_outer_layer_version(encap_type) == "v4":
+                        static_route = []
+                        static_route.append(
+                            "sudo config route del prefix {}/{} nexthop {}".format(
+                                ".".join(
+                                    nexthop.split(".")[:-1])+".0", "24", gateway))
+                        static_route.append(
+                            "sudo config route del prefix {}/{} nexthop {}".format(
+                                nexthop,
+                                ecmp_utils.HOST_MASK[outer_layer_version],
+                                gateway))
 
-                    self.vxlan_test_setup['duthost'].shell_cmds(cmds=static_route)
-        self.vxlan_test_setup[encap_type]['t2_ports'] = backup_t2_ports
+                        self.vxlan_test_setup['duthost'].shell_cmds(cmds=static_route)
 
         Logger.info(
             "Allow some time for recovery of default route"
