@@ -1,0 +1,17 @@
+# ASIC layout for msft_two_asic_isolated_vs: two front-end ASICs that are not
+# connected to each other (no backend ASICs, no inter-ASIC links).
+slot0:
+    ASIC0:
+      topology:
+        NEIGH_ASIC:
+      configuration_properties:
+        common:
+          dut_asn: 65100
+          asic_type: FrontEnd
+    ASIC1:
+      topology:
+        NEIGH_ASIC:
+      configuration_properties:
+        common:
+          dut_asn: 65100
+          asic_type: FrontEnd
