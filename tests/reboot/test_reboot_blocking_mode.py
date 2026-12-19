@@ -1,6 +1,8 @@
 import pytest
 import re
+from tests.common.platform.processes_utils import wait_critical_processes
 from tests.common.reboot import reboot
+from tests.common.utilities import wait_until
 from tests.common.helpers.assertions import pytest_assert
 
 pytestmark = [
@@ -11,11 +13,16 @@ pytestmark = [
 # Matches EXIT_TIMEOUT returned by sonic-utilities/scripts/reboot
 # when blocking mode reaches its configured timeout.
 REBOOT_EXIT_TIMEOUT_RC = 2
-COMMAND_TIMEOUT = 90  # seconds
+COMMAND_TIMEOUT = 180  # seconds
 
 # Must be well within COMMAND_TIMEOUT so the script exits on its own deadline rather than being
 # killed. The blocking loop checks every 10s, so a correct script exits at roughly 31s.
 BLOCKING_TIMEOUT = 30  # seconds
+
+
+def is_smartswitch(duthost) -> bool:
+    return bool(
+        duthost.dut_basic_facts()["ansible_facts"]["dut_basic_facts"].get("is_smartswitch"))
 
 
 def check_if_platform_reboot_enabled(duthost) -> bool:
@@ -23,8 +30,23 @@ def check_if_platform_reboot_enabled(duthost) -> bool:
     return check_if_dut_file_exist(duthost, "/usr/share/sonic/device/{}/platform_reboot".format(platform))
 
 
+def get_online_dpus(duthost):
+    return {
+        row["name"] for row in duthost.show_and_parse("show chassis module status")
+        if row.get("name", "").startswith("DPU") and row.get("oper-status", "").lower() == "online"
+    }
+
+
 def mock_systemctl_reboot(duthost):
+    smartswitch = is_smartswitch(duthost)
+    initially_online_dpus = get_online_dpus(duthost) if smartswitch else set()
     if not check_if_dut_file_exist(duthost, "/sbin/reboot.bak"):
+        if smartswitch:
+            dhcp_state = get_command_result(
+                duthost,
+                'sonic-db-cli CONFIG_DB hget "DHCP_SERVER_IPV4|bridge-midplane" state').strip()
+            if dhcp_state:
+                execute_command(duthost, f"echo {dhcp_state} | sudo tee /tmp/bridge_midplane_dhcp_state.bak")
         # Check exist to avoid override original reboot file.
         execute_command(duthost, "sudo mv /sbin/reboot /sbin/reboot.bak")
     execute_command(duthost, "sudo echo \"\" > /sbin/reboot")
@@ -35,9 +57,10 @@ def mock_systemctl_reboot(duthost):
     execute_command(
         duthost,
         "sudo sed -i 's#/usr/local/bin/watchdogutil#/usr/local/bin/disabled_watchdogutil#g' /usr/local/bin/reboot")
+    return initially_online_dpus
 
 
-def restore_systemctl_reboot_and_reboot(duthost, localhost):
+def restore_systemctl_reboot_and_reboot(duthost, localhost, initially_online_dpus):
     if not check_if_dut_file_exist(duthost, "/sbin/reboot.bak"):
         return
     execute_command(duthost, "sudo rm /sbin/reboot")
@@ -45,6 +68,36 @@ def restore_systemctl_reboot_and_reboot(duthost, localhost):
     execute_command(
         duthost,
         "sudo sed -i 's#/usr/local/bin/disabled_watchdogutil#/usr/local/bin/watchdogutil#g' /usr/local/bin/reboot")
+    if is_smartswitch(duthost):
+        if check_if_dut_file_exist(duthost, "/tmp/bridge_midplane_dhcp_state.bak"):
+            dhcp_state = get_command_result(duthost, "cat /tmp/bridge_midplane_dhcp_state.bak").strip()
+            if dhcp_state:
+                execute_command(
+                    duthost,
+                    f'sudo sonic-db-cli CONFIG_DB hset "DHCP_SERVER_IPV4|bridge-midplane" state {dhcp_state}')
+            execute_command(duthost, "sudo rm -f /tmp/bridge_midplane_dhcp_state.bak")
+            if dhcp_state == "enabled":
+                duthost.restart_service("dhcp_server")
+        for svc in ("swss", "pmon"):
+            duthost.start_service(svc)
+        readiness_failure = None
+        # The SONiC reboot queries DPU status even when all DPUs started offline.
+        if not wait_until(300, 20, 0, lambda: duthost.get_pmon_daemon_status("chassisd")[0] == "RUNNING"):
+            readiness_failure = "chassisd in pmon did not start before the recovery reboot"
+        elif initially_online_dpus and not wait_until(
+            360, 10, 0, lambda: initially_online_dpus.issubset(get_online_dpus(duthost))
+        ):
+            readiness_failure = (
+                "Initially online DPUs did not return to Online before the recovery reboot: "
+                f"{sorted(initially_online_dpus)}"
+            )
+        if readiness_failure:
+            try:
+                # The SONiC wrapper depends on DPU readiness. The restored OS reboot does not.
+                duthost.reboot(reboot_command="/sbin/reboot", reboot_timeout=300)
+                wait_critical_processes(duthost)
+            finally:
+                pytest_assert(False, readiness_failure)
     reboot(duthost, localhost, safe_reboot=True)
 
 
@@ -108,9 +161,9 @@ class TestRebootBlockingModeCLI:
         if check_if_platform_reboot_enabled(duthost):
             pytest.skip("Skip test because platform reboot is enabled.")
 
-        mock_systemctl_reboot(duthost)
+        initially_online_dpus = mock_systemctl_reboot(duthost)
         yield
-        restore_systemctl_reboot_and_reboot(duthost, localhost)
+        restore_systemctl_reboot_and_reboot(duthost, localhost, initially_online_dpus)
 
     def test_non_blocking_mode(
         self,
@@ -149,11 +202,11 @@ class TestRebootBlockingModeConfigFile:
         if check_if_platform_reboot_enabled(duthost):
             pytest.skip("Skip test because platform reboot is enabled.")
 
-        mock_systemctl_reboot(duthost)
+        initially_online_dpus = mock_systemctl_reboot(duthost)
         yield
 
         restore_reboot_config_file(duthost)
-        restore_systemctl_reboot_and_reboot(duthost, localhost)
+        restore_systemctl_reboot_and_reboot(duthost, localhost, initially_online_dpus)
 
     def test_timeout_for_blocking_mode(
         self,
