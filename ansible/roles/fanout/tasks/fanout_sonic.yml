@@ -42,18 +42,65 @@
         )
       }}
 
+- name: parse SONiC fanout release from build_version
+  set_fact:
+    fanout_build_version: "{{ _bv }}"
+    fanout_is_201811: "{{ _release_candidate is match('^201811(?:30)?(?:$|[-_])') }}"
+    fanout_is_202012: "{{ _release_candidate is match('^202012(?:31)?(?:$|[-_])') }}"
+    fanout_is_202205: "{{ _release_candidate is match('^202205(?:31)?(?:$|[-_])') }}"
+    fanout_release_ym: >-
+      {{
+        (
+          _release_candidate
+          | regex_search('^20[1-9]\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])?(?:$|[-_])')
+          | default('', true)
+          | regex_search('^20\d{4}')
+          | default('0', true)
+        ) | int
+      }}
+    fanout_is_internal_legacy: >-
+      {{
+        (
+          _release_candidate
+          | regex_search('^20[1-9]\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])?(?:$|[-_])')
+          | default('', true)
+        ) == '' and (_branch_token is match('^internal(?:$|[-_])'))
+      }}
+    fanout_is_latest_branch: "{{ _branch_token is match('^(?:master|HEAD)(?:$|[-_])') }}"
+  vars:
+    _bv: >-
+      {{
+        (fanout_sonic_version | default({})).get('build_version', '')
+        | string | trim | regex_replace('^[\'"]+|[\'"]+$', '') | trim
+      }}
+    _clean_bv: "{{ _bv | trim | regex_replace('^(?:SONiC(?:\\.|_|-OS-))', '') }}"
+    _branch_token: "{{ _clean_bv.split('.')[0] }}"
+    _release_candidate: "{{ _branch_token | regex_replace('^internal-', '') }}"
+
 - fail: msg="sonic version other than 202205 does not support incremental update and dry run"
-  when: "'20220531' not in fanout_sonic_version['build_version'] and (incremental is defined or dry_run is defined)"
+  when: "not (fanout_is_202205 | bool) and (incremental is defined or dry_run is defined)"
+
+- name: fail on empty or unsupported SONiC fanout build_version
+  fail:
+    msg: "Unsupported or empty SONiC fanout build_version: '{{ fanout_build_version }}'"
+  when:
+    - not (is_cisco_env | bool)
+    - not (fanout_is_201811 | bool)
+    - not (fanout_is_202012 | bool)
+    - not (fanout_is_202205 | bool)
+    - not (fanout_is_internal_legacy | bool)
+    - not (fanout_is_latest_branch | bool)
+    - (fanout_release_ym | int) < 202300
 
 - name: deploy SONiC fanout with image version 201811
   include_tasks:
     sonic/fanout_sonic_201811.yml
-  when: "'20181130' in fanout_sonic_version['build_version']"
+  when: (fanout_is_201811 | bool) and not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout with image version 202012
   include_tasks:
     sonic/fanout_sonic_202012.yml
-  when: "'20201231' in fanout_sonic_version['build_version']"
+  when: (fanout_is_202012 | bool) and not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout with image version 202205
   block:
@@ -72,8 +119,8 @@
         sonic/fanout_sonic_dry_run_202205.yml
       when: dry_run is defined
   when: >
-    ('20220531' in fanout_sonic_version['build_version'] or 'internal' in fanout_sonic_version['build_version']) and
-    not is_cisco_env
+    ((fanout_is_202205 | bool) or (fanout_is_internal_legacy | bool)) and
+    not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout with image version 202311
   block:
@@ -82,8 +129,9 @@
         sonic/fanout_sonic_202311.yml
       when: dry_run is not defined and incremental is not defined
   when: >
-    '2023' in fanout_sonic_version['build_version'] and
-    not is_cisco_env
+    (fanout_release_ym | int) >= 202300 and
+    (fanout_release_ym | int) < 202400 and
+    not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout with image version 202405 or 202411
   block:
@@ -92,8 +140,9 @@
         sonic/fanout_sonic_202405.yml
       when: dry_run is not defined and incremental is not defined
   when: >
-    '2024' in fanout_sonic_version['build_version'] and
-    not is_cisco_env
+    (fanout_release_ym | int) >= 202400 and
+    (fanout_release_ym | int) < 202500 and
+    not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout with image version 202505
   block:
@@ -102,8 +151,9 @@
         sonic/fanout_sonic_202505.yml
       when: dry_run is not defined and incremental is not defined
   when: >
-    '202505' in fanout_sonic_version['build_version'] and
-    not is_cisco_env
+    (fanout_release_ym | int) >= 202500 and
+    (fanout_release_ym | int) < 202511 and
+    not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout CISCO minimal (Multi-SKU)
   block:
@@ -111,7 +161,7 @@
       include_tasks:
         cisco/fanout_sonic_cisco_minimal.yml
       when: "dry_run is not defined"
-  when: is_cisco_env
+  when: is_cisco_env | bool
 
 - name: deploy SONiC fanout with latest template (202511 and later)
   block:
@@ -119,15 +169,9 @@
       include_tasks:
         sonic/fanout_sonic_latest.yml
       when: dry_run is not defined and incremental is not defined
-  when:
-    - not is_cisco_env
-    - "'20181130' not in fanout_sonic_version['build_version']"
-    - "'20201231' not in fanout_sonic_version['build_version']"
-    - "'20220531' not in fanout_sonic_version['build_version']"
-    - "'internal' not in fanout_sonic_version['build_version']"
-    - "'2023' not in fanout_sonic_version['build_version']"
-    - "'2024' not in fanout_sonic_version['build_version']"
-    - "'202505' not in fanout_sonic_version['build_version']"
+  when: >
+    ((fanout_release_ym | int) >= 202511 or (fanout_is_latest_branch | bool)) and
+    not (is_cisco_env | bool)
 
 - name: provision console switch on SONiC console fanout (from serial links)
   include_tasks:
