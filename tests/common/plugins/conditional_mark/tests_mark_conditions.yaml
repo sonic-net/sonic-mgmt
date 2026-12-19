@@ -365,6 +365,14 @@ bfd/test_bfd_bgp.py:
       - "is_multi_asic==True"
       - "'dualtor' in topo_name"
 
+bfd/test_bfd_bgp.py::test_bfdd_restart:
+  xfail:
+    reason: "bgpd keeps the cached BFD state Up while bfdd is down. When bfdd is back, the first Down of each new
+             session resets BGP once more for every neighbor that re-established BGP while bfdd was down.
+             See https://github.com/sonic-net/sonic-buildimage/issues/31848"
+    conditions:
+      - "https://github.com/sonic-net/sonic-buildimage/issues/31848"
+
 bfd/test_bfd_bgp.py::test_cacl_rule_kept_after_caclmgrd_restart:
   xfail:
     reason: "In the default FRR mode, caclmgrd allows BFD only after a HW BFD session is created, so a restart

@@ -798,9 +798,13 @@ def test_bfdd_restart(bfd_cacl_allow, ignore_bfd_down_logs):
     sessions = bfd.sessions()
     pytest_assert(set(sessions) == set(p.ip for p in bfd.peers), 'Stale or missing sessions: {}'.format(
         sorted(sessions)))
+    reset_more = []
     for peer in bfd.peers:
-        dropped = bfd.bgp(peer).get('connectionsDropped', 0) - dropped_before[peer.ip]
-        pytest_assert(dropped <= 1, '{}: BGP was reset {} times'.format(peer, dropped))
+        bgp = bfd.bgp(peer)
+        dropped = bgp.get('connectionsDropped', 0) - dropped_before[peer.ip]
+        if dropped > 1:
+            reset_more.append('{}: {} resets, last reset due to {}'.format(peer, dropped, bgp.get('lastResetDueTo')))
+    pytest_assert(not reset_more, 'BGP was reset more than once: {}'.format(reset_more))
 
 
 @pytest.mark.disable_loganalyzer
