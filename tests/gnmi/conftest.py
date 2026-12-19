@@ -20,6 +20,7 @@ from tests.common.helpers.gnmi_utils import (
     prepare_client_cert,
     prepare_root_cert,
     prepare_server_cert,
+    wait_for_gnmi_server,
 )
 from tests.common.helpers.ntp_helper import check_ntp_sync_status, setup_ntp_context
 from tests.common.pygnmi_client import PygnmiClient
@@ -29,7 +30,6 @@ from tests.gnmi.helper import (
     apply_cert_config,
     build_pygnmi_client,
     recover_cert_config,
-    wait_for_gnmi_server,
 )
 
 logger = logging.getLogger(__name__)

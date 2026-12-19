@@ -1,11 +1,15 @@
 import ipaddress
 import logging
+import os
 import re
 from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.x509.oid import NameOID
+
+from tests.common.helpers.assertions import pytest_assert
+from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
 
@@ -502,6 +506,43 @@ def gnmi_capabilities(duthost, localhost):
         return -1, output['stderr']
     else:
         return 0, output['stdout']
+
+
+def wait_for_gnmi_server(duthost, cert_dir=".", timeout=30, interval=3):
+    """
+    Wait until the gNMI server completes a TLS handshake and an RPC with the client certs.
+
+    The server restarts its listener as it notices each new cert file, so after certs are copied
+    or the server is restarted, retry until a request succeeds. A port check (wait_tcp_connection)
+    isn't enough: the old server listens too, so it can pass before the reload.
+
+    cert_dir holds gnmiCA.pem, gnmiclient.crt and gnmiclient.key.
+    """
+    # pygnmi is only needed here; importing it lazily keeps this module importable from
+    # tests/conftest.py (via gnmi_setup) on hosts without pygnmi.
+    from tests.common.pygnmi_client import PygnmiClient
+
+    env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
+    # A short timeout, so a failed attempt returns in time for wait_until to retry: pygnmi waits
+    # up to twice the timeout for a channel before failing.
+    client = PygnmiClient(
+        duthost.mgmt_ip,
+        env.gnmi_port,
+        ca_cert=os.path.abspath(os.path.join(cert_dir, "gnmiCA.pem")),
+        client_cert=os.path.abspath(os.path.join(cert_dir, "gnmiclient.crt")),
+        client_key=os.path.abspath(os.path.join(cert_dir, "gnmiclient.key")),
+        timeout=3,
+        connect=False,
+    )
+
+    def server_accepts_certs():
+        client.capabilities()
+        return True
+
+    pytest_assert(
+        wait_until(timeout, interval, 0, server_accepts_certs),
+        "gNMI server did not accept the client certs",
+    )
 
 
 def ensure_gnmi_insecure_mode(duthost):

@@ -16,7 +16,7 @@ import time
 import tests.common.gu_utils as gu_utils
 
 from tests.common.cert_utils import TlsCertificateGenerator
-from tests.common.helpers.gnmi_utils import GNMIEnvironment
+from tests.common.helpers.gnmi_utils import GNMIEnvironment, wait_for_gnmi_server
 from tests.common.utilities import wait_until
 from tests.common.helpers.ntp_helper import NtpDaemon, get_ntp_daemon_in_use   # noqa: F401
 
@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 # Wait time in seconds after starting GNMI server
 GNMI_SERVER_START_WAIT_TIME = 5
+# Upper bound for the server to accept RPCs after a restart; #26737 saw ~147s from restart
+GNMI_SERVER_READY_TIMEOUT = 150
 
 
 def create_ext_conf(ip, filename):
@@ -255,15 +257,20 @@ def copy_certificates_to_dut(local_path, duthost):
     return True
 
 
-def apply_certs(duthost, checkpoint_name):
+def apply_certs(duthost, checkpoint_name, cert_path=None):
     """
     Apply the certificates to the DUT
     :param duthost: DUT host object
+    :param cert_path: local directory with the client certs; when set, also wait until the
+        gNMI server accepts them
     """
     logger.info(f"Creating checkpoint '{checkpoint_name}' on the DUT.")
     gu_utils.create_checkpoint(duthost, checkpoint_name)
     logger.info("Applying certificate configuration on the DUT.")
     apply_cert_config(duthost)
+    if cert_path is not None:
+        # Listening on the port does not mean the server accepts RPCs yet (sonic-mgmt#26737)
+        wait_for_gnmi_server(duthost, cert_path, timeout=GNMI_SERVER_READY_TIMEOUT)
     logger.info("Certificate configuration applied successfully.")
 
 

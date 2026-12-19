@@ -4255,9 +4255,12 @@ def setup_gnmi_server(request, localhost, duthost, build_gnmi_stubs):
         cert_path = pathlib.Path("/tmp/gnmi_certificates")
         gnmi_setup.create_certificates(localhost, duthost.mgmt_ip, cert_path)
         gnmi_setup.copy_certificates_to_dut(cert_path, duthost)
-        gnmi_setup.apply_certs(duthost, checkpoint_name)
-        yield duthost, cert_path
-        gnmi_setup.remove_certs(duthost, checkpoint_name)
+        # Restore the DUT even if apply_certs() fails before the yield
+        try:
+            gnmi_setup.apply_certs(duthost, checkpoint_name, cert_path)
+            yield duthost, cert_path
+        finally:
+            gnmi_setup.remove_certs(duthost, checkpoint_name)
 
 
 @pytest.fixture(scope="session")
