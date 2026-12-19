@@ -629,6 +629,14 @@ class HashTest(BaseTest):
                 # relax the hashing requirements further
                 balancing_range = self.RELAXED_BALANCING_RANGE_MAXTOPO if "max" in self.topo_name \
                     else self.RELAXED_BALANCING_RANGE
+            elif (self.topo_name == 't1-isolated-d448u15-lag'
+                  and self.test_params.get('asic_name') == 'th5'
+                  and self.ipver == 'ipv4'):
+                # Sweeping the full set of 249 inner IPv4 protocol values that _get_ip_proto can return
+                # produced a maximum ECMP deviation of +56.6% on TH5. Repeating this fixed protocol list
+                # reproduced the same distribution. Relax the balancing tolerance to allow this skew
+                # and variation from random protocol sampling.
+                balancing_range = self.RELAXED_BALANCING_RANGE
         return (percentage, abs(percentage) <= balancing_range)
 
     def check_same_asic(self, src_port, exp_port_list):
