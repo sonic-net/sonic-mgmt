@@ -111,7 +111,6 @@ def format_json_patch_for_multiasic(duthost, json_data,
                     json_patch.append(template)
 
         json_data = json_patch
-    logger.debug("format_json_patch_for_multiasic: {}".format(json_data))
 
     return json_data
 
@@ -125,8 +124,7 @@ def apply_patch(duthost, json_data, dest_file):
         dest_file: Destination file on duthost
     """
     patch_content = json.dumps(json_data, indent=4)
-    duthost.copy(content=patch_content, dest=dest_file)
-    logger.debug("Patch Content: {}".format(patch_content))
+    duthost.copy(content=patch_content, dest=dest_file, verbose=False)
 
     cmds = 'config apply-patch {}'.format(dest_file)
 

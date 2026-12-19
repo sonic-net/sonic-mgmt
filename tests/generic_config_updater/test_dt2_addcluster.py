@@ -65,6 +65,9 @@ from tests.generic_config_updater.util.verify_patch import (
     get_lossless_pg_entries,
     buffer_profile_exists,
     expected_lossless_profile_name,
+    buffer_pg_priorities,
+    normalize_config,
+    validate_lossless_pgs,
 )
 
 from .util.process_minigraph import MinigraphRefactor
@@ -521,7 +524,7 @@ def test_dt2_addcluster_workflow(duthosts, rand_one_dut_hostname, loganalyzer, r
     logger.info(f"Backing up current minigraph from {MINIGRAPH} to {MINIGRAPH_BACKUP}")
     if not duthost.stat(path=MINIGRAPH)["stat"]["exists"]:
         pytest.fail(f"{MINIGRAPH} not found on DUT")
-    duthost.shell(f"sudo cp {MINIGRAPH} {MINIGRAPH_BACKUP}")
+    duthost.shell(f"sudo cp -p {MINIGRAPH} {MINIGRAPH_BACKUP}")
 
     # Step 1.1: Reload minigraph to ensure clean state.
     #
@@ -565,10 +568,28 @@ def test_dt2_addcluster_workflow(duthosts, rand_one_dut_hostname, loganalyzer, r
     dut_config_path = os.path.join(dut_dir, "all.json")
     full_config_path = os.path.join(local_dir, "dt2-all.json")
     os.makedirs(os.path.dirname(full_config_path), exist_ok=True)
-    duthost.shell(f"show runningconfiguration all > {dut_config_path}")
-    duthost.fetch(src=dut_config_path, dest=full_config_path, flat=True)
+
+    def capture_config(dut_path, local_path):
+        duthost.shell(f"show runningconfiguration all > {dut_path}")
+        duthost.fetch(src=dut_path, dest=local_path, flat=True)
+        duthost.shell(f"rm -f {dut_path}")
+        with open(local_path) as f:
+            return normalize_config(json.load(f))
+
+    def baseline_buffers_ready():
+        config = capture_config(dut_config_path, full_config_path)
+        try:
+            validate_lossless_pgs(config, neighbor_interfaces)
+            return True
+        except ValueError as error:
+            logger.info("Waiting for a complete with-T1 buffer baseline: %s", error)
+            return False
+
+    pytest_assert(wait_until(300, 20, 0, baseline_buffers_ready),
+                  "Incomplete with-T1 BUFFER_PG baseline; refusing to remove the neighbor")
+    with open(full_config_path) as f:
+        baseline_config = normalize_config(json.load(f))
     logger.info(f"Saved full configuration backup to {full_config_path}")
-    duthost.shell(f"rm -f {dut_config_path}")
 
     # Step 3: Modify minigraph to remove target T1 neighbor
     logger.info(f"Modifying minigraph to remove {target_t1}")
@@ -620,10 +641,8 @@ def test_dt2_addcluster_workflow(duthosts, rand_one_dut_hostname, loganalyzer, r
     logger.info(f"Capturing running configuration without {target_t1}")
     dut_config_path = os.path.join(dut_dir, "all-without-t1.json")
     no_t1_config_path = os.path.join(local_dir, "dt2-all-without-t1.json")
-    duthost.shell(f"show runningconfiguration all > {dut_config_path}")
-    duthost.fetch(src=dut_config_path, dest=no_t1_config_path, flat=True)
+    capture_config(dut_config_path, no_t1_config_path)
     logger.info(f"Saved configuration without {target_t1} to {no_t1_config_path}")
-    duthost.shell(f"rm -f {dut_config_path}")
 
     # Step 6: Generate GCU patch (diff between with-T1 and without-T1 configs)
     # For single-ASIC, the config structure is flat (no namespace nesting at top level)
@@ -687,6 +706,7 @@ def test_dt2_addcluster_workflow(duthosts, rand_one_dut_hostname, loganalyzer, r
     added_ports = patch_added_ports(patch_data)
     front_panel_ports = {p for p in ports_to_check if is_front_panel_port(p)}
     added_front_panel_ports = {p for p in added_ports if is_front_panel_port(p)}
+    expected_pg_priorities = validate_lossless_pgs(baseline_config, front_panel_ports)
 
     # Guard against the checks below passing vacuously. This is an add-cluster patch, so
     # it must add front-panel ports; if it adds none, the three assertions that follow
@@ -788,14 +808,7 @@ def test_dt2_addcluster_workflow(duthosts, rand_one_dut_hostname, loganalyzer, r
     logger.info("Comparing patched configuration against the with-T1 baseline")
     after_patch_config_path = os.path.join(local_dir, "dt2-all-after-patch.json")
     dut_config_path = os.path.join(dut_dir, "all-after-patch.json")
-    duthost.shell(f"show runningconfiguration all > {dut_config_path}")
-    duthost.fetch(src=dut_config_path, dest=after_patch_config_path, flat=True)
-    duthost.shell(f"rm -f {dut_config_path}")
-
-    with open(full_config_path) as f:
-        baseline_config = json.load(f)
-    with open(after_patch_config_path) as f:
-        after_patch_config = json.load(f)
+    after_patch_config = capture_config(dut_config_path, after_patch_config_path)
 
     # Everything here -- the patch paths, patch_cable_length_ports(), and the CONFIG_DB
     # key "CABLE_LENGTH|AZURE" -- assumes CABLE_LENGTH holds exactly one profile named
@@ -918,9 +931,8 @@ def test_dt2_addcluster_workflow(duthosts, rand_one_dut_hostname, loganalyzer, r
         # the baseline -- while the port carries no lossless buffers at all.
         logger.info("Verifying auto-generated lossless BUFFER_PG entries")
 
-        # An absent cable length is a failure, not a skip. Only the explicit "0m"
-        # sentinel means "this port intentionally has no lossless PG" -- treating a
-        # missing entry the same way would skip exactly the port most likely to be broken.
+        # An absent cable length is a failure, not a skip. The explicit "0m"
+        # sentinel disables automatic PG generation; existing PGs are not checked.
         ports_without_cable_length = sorted(
             port for port in front_panel_ports
             if not get_config_db_field(duthost, "CABLE_LENGTH|AZURE", port))
@@ -941,8 +953,8 @@ def test_dt2_addcluster_workflow(duthosts, rand_one_dut_hostname, loganalyzer, r
                 # Legal, and deliberately not a failure -- but a T1-facing uplink with no
                 # lossless buffers is worth seeing in the log, since "0m by mistake" and
                 # "0m on purpose" look identical from here.
-                logger.warning("Port %s has cable length 0m, so it gets no lossless "
-                               "BUFFER_PG. Skipping its lossless buffer checks.", port)
+                logger.warning("Port %s has cable length 0m, disabling automatic PG "
+                               "generation. Skipping its lossless buffer checks.", port)
                 continue
             speed = get_config_db_field(duthost, "PORT|{}".format(port), 'speed')
             pytest_assert(
@@ -960,25 +972,36 @@ def test_dt2_addcluster_workflow(duthosts, rand_one_dut_hostname, loganalyzer, r
         logger.info("Expecting lossless buffer profiles: %s", expected_profiles)
 
         ports_without_lossless_pg = {}
+        pg_dut_path = os.path.join(dut_dir, "buffers-after-patch.json")
+        pg_config_path = os.path.join(local_dir, "dt2-buffers-after-patch.json")
 
         def check_lossless_pgs_created():
             ports_without_lossless_pg.clear()
-            for port, expected in sorted(expected_profiles.items()):
-                found = get_lossless_pg_entries(
-                    duthost, port, AUTOGEN_BUFFER_PG_PROFILE_PREFIX)
-                if not found:
-                    ports_without_lossless_pg[port] = "no lossless PG (expected {})".format(expected)
+            try:
+                config = capture_config(pg_dut_path, pg_config_path)
+                validate_lossless_pgs(config, front_panel_ports, baseline_config)
+            except ValueError as error:
+                ports_without_lossless_pg['BUFFER_PG'] = str(error)
+            for profile in sorted(set(expected_profiles.values())):
+                if not all(buffer_profile_exists(duthost, profile)):
+                    ports_without_lossless_pg[profile] = "profile missing from CONFIG_DB or APPL_DB"
             return not ports_without_lossless_pg
 
         pytest_assert(
             wait_until(300, 20, 0, check_lossless_pgs_created),
-            "Lossless BUFFER_PG entries were never created for port(s) {}. buffermgrd "
+            "Lossless BUFFER_PG priorities/profiles did not converge for port(s) {}. buffermgrd "
             "generates these from PORT speed and CABLE_LENGTH once the port is up; the patch "
-            "intentionally does not carry them. Their absence means the port is forwarding "
-            "without lossless buffers even though the patch applied cleanly and the port is "
-            "up. Likely causes: CABLE_LENGTH missing or wrong for the port, or no "
+            "intentionally does not carry them. Missing or incorrect coverage leaves the "
+            "intended priorities without correctly sized buffers. Likely causes: "
+            "CABLE_LENGTH missing or wrong for the port, or no "
             "pg_profile_lookup.ini row for this speed/cable-length pair.".format(
                 ports_without_lossless_pg))
+
+        try:
+            config = capture_config(pg_dut_path, pg_config_path)
+            validate_lossless_pgs(config, front_panel_ports, baseline_config)
+        except ValueError as error:
+            pytest.fail("Invalid regenerated BUFFER_PG configuration: {}".format(error))
 
         # The PG must point at the profile derived from *this* port's speed and cable
         # length, and that profile must exist in CONFIG_DB and APPL_DB both. A PG
@@ -987,6 +1010,15 @@ def test_dt2_addcluster_workflow(duthosts, rand_one_dut_hostname, loganalyzer, r
         profiles_missing = {}
         for port, expected in sorted(expected_profiles.items()):
             found = get_lossless_pg_entries(duthost, port, AUTOGEN_BUFFER_PG_PROFILE_PREFIX)
+            pytest_assert(
+                found,
+                "No lossless BUFFER_PG entries found for port {} during final verification "
+                "(expected {}).".format(port, expected))
+            priorities = buffer_pg_priorities(found)
+            pytest_assert(
+                priorities == expected_pg_priorities[port],
+                "Lossless BUFFER_PG priorities for port {} changed during final verification: "
+                "found {}, expected {}.".format(port, sorted(priorities), sorted(expected_pg_priorities[port])))
             for pg_key, profile in sorted(found.items()):
                 if profile != expected:
                     wrong_profile[pg_key] = "{} (expected {})".format(profile, expected)
