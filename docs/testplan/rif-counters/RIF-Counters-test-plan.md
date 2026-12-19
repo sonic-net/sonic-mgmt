@@ -5,6 +5,7 @@
 | Rev | Date       | Author         | Change Description           |
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/18/2026 | Khozema Miyaji | Initial version of test plan |
+| 0.2 | 12/19/2026 | Khozema Miyaji | Address review: TC-6.2 step 4 moved to the new TC-6.4, tag fallback check moved to the new TC-7.7, KVM `vs` and VPP applicability, VOQ and multi-ASIC (`-n`, per-ASIC backup), non-default interval in TC-8.2, TC-8.3 checks only defaults, `sudo -u admin` in TC-7.2, short sub-port name in TC-2.2, N3 `-- -1`, answers to Q1, Q2, Q3, Q9, Q11, full links |
 
 ## Table of Contents
 
@@ -64,11 +65,11 @@ This test plan validates that:
 
 The plan also lists the behaviors where the code differs from the HLD and the gaps that were found while writing it. See [Current Implementation Notes](#current-implementation-notes).
 
-### What the closed 2020 draft (sonic-mgmt PR #1639) got wrong
+### What the closed 2020 draft ([sonic-mgmt PR #1639](https://github.com/sonic-net/sonic-mgmt/pull/1639)) got wrong
 
 A draft plan for this feature was opened in 2020 ([sonic-mgmt #1639](https://github.com/sonic-net/sonic-mgmt/pull/1639)) and closed without merge in April 2026. This plan avoids its problems:
 
-| Problem in sonic-mgmt #1639 | How this plan handles it |
+| Problem in [sonic-mgmt #1639](https://github.com/sonic-net/sonic-mgmt/pull/1639) | How this plan handles it |
 | ---------------- | ------------------------ |
 | Marked "DRAFT, UNDER DEVELOPMENT"; steps such as "verify the counters" with no expected values | Every test case has concrete expected values, tolerances, and timeouts |
 | TX test: "SONiC DUT sends a specific amount of packets to PTF host" (the DUT does not generate data-plane traffic) | TX is measured on the egress RIF of traffic that PTF sends through the DUT ([TC-3.1](#tc-31-portchannel-rif-to-vlan-rif-ipv4)) |
@@ -124,7 +125,7 @@ The byte counters are shown only by the single-interface view (`show interfaces 
 
 ### Behaviors from the source
 
-Permalinks are pinned to sonic-swss `1b47784f`, sonic-utilities `02bbb60e`, sonic-sairedis `dde9cf92` (`syncd/Syncd.cpp` at `4e4db1ff`, which has the same `syncd/FlexCounter.cpp`), sonic-swss-common `06fcf671`, sonic-buildimage `5ac5cce5`, and SONiC `e7a41e21` (master on 12/18/2026 and 12/19/2026).
+Permalinks are pinned to sonic-swss `1b47784f`, sonic-utilities `02bbb60e`, sonic-sairedis `dde9cf92` (`syncd/Syncd.cpp` at `4e4db1ff`, which has the same `syncd/FlexCounter.cpp`; `vslib` at `72a1b69d`, which also has the same `syncd/FlexCounter.cpp`), sonic-swss-common `06fcf671`, sonic-buildimage `5ac5cce5`, sonic-mgmt `167ee4e6`, and SONiC `e7a41e21` (master on 12/18/2026 and 12/19/2026). sonic-swss `7bccf36f` has the same `intfsorch.cpp` and `rif_rates.lua` as `1b47784f`.
 
 | Behavior | Source |
 | -------- | ------ |
@@ -178,8 +179,8 @@ Gaps that this plan covers:
 | G4. The OK and byte counters of VLAN, sub-port, and IPv6 traffic are never checked (`iface_loopback_action` checks only `TX_ERR` on these RIF types) | TC-3.1, TC-3.2, TC-3.4, TC-3.5 |
 | G5. Bridged traffic must not be counted on a RIF | TC-3.6 |
 | G6. `counterpoll rif enable`, `disable`, and `interval` are never checked | TC-5.1 to TC-5.4 |
-| G7. The rates and the EMA are never checked | TC-6.1 to TC-6.3 |
-| G8. `intfstat` snapshots, tags, per-user cache, JSON, and the single-interface view are never checked | TC-7.1 to TC-7.6 |
+| G7. The rates and the EMA are never checked | TC-6.1 to TC-6.4 |
+| G8. `intfstat` snapshots, tags, per-user cache, JSON, and the single-interface view are never checked | TC-7.1 to TC-7.7 |
 | G9. Persistence across reload, restart, and reboot | TC-8.1 to TC-8.3 |
 | G10. Platforms without RIF statistics show `N/A` and are skipped ad hoc in each suite | TC-1.1 (a shared gate) |
 
@@ -213,14 +214,16 @@ These notes come from the source at the commits above and from read-only command
 | - | ---- | ----------------- |
 | N1 | On a Broadcom DUT (`x86_64-juniper_qfx5241-r0`, `Juniper-QFX5241-64-OD`, SONiC `202511I20261217004920`, t0) RIF statistics are not supported. The RIF group is enabled and registered, but syncd logs `bulkAddObject: Rif Counter RIF_STAT_COUNTER does not have supported counters`, `COUNTERS:<oid>` does not exist, and every column of `show interfaces counters rif` is `N/A`. `counterpoll show` still prints `RIF_STAT default (1000) enable`, and nothing above NOTICE is logged. | The suite needs a capability gate (TC-1.1). A user cannot tell "not supported" from "not polled yet" in the CLI. Q1 asks whether `counterpoll show` or `intfstat` should say so. |
 | N2 | `intfstat -p N` prints `The rates are calculated within N seconds period`, but the BPS and PPS columns are the EMA from `RATES:<oid>`, not `(new - old) / N` as in the HLD. Only the OK and ERR columns are computed over the period. | TC-6.3 checks the real behavior and reports the difference from the HLD. |
-| N3 | `counterpoll rif interval` has no type or range check. `abc`, `0`, or `-1` is written to CONFIG_DB. `counterpoll port interval` and `queue interval` reject values outside 100 to 30000; `rif` is the only `counterpoll` group without a range check. | TC-5.3 expects a rejection and is marked xfail until the CLI is fixed. On a DUT it uses only `99` and `30001`, which syncd can parse. `abc`, `0`, and `-1` belong in a sonic-utilities unit test: syncd parses the value with `stoi`, which throws for `abc` with no catch in `processFlexCounterGroupEvent` (sonic-sairedis `syncd/Syncd.cpp` [L4122-L4157](https://github.com/sonic-net/sonic-sairedis/blob/4e4db1ff330b6fd233ff41962769111ccd3b6ad2/syncd/Syncd.cpp#L4122-L4157)); `0` stops the polling (`m_pollInterval > 0`, `syncd/FlexCounter.cpp` [L4946](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L4946)); `-1` becomes 4294967295 ms. |
-| N4 | `rif_rates.lua` ends the whole script, not only the current RIF, when one RIF has no counter values or no `*_last` values. The RIFs after it in the key list get no rate update in that poll. A RIF whose statistics read fails keeps the `COUNTERS:<oid>` of its last good poll (syncd skips the write, sonic-sairedis `syncd/FlexCounter.cpp` [L1631-L1648](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L1631-L1648), but still passes the RIF to the plugin, [L1677-L1694](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L1677-L1694)), so the early return needs a RIF that was never read, a SAI without one of the 4 OK statistics, or a missing `*_last` field. A missing `*_last` field is never written again (the script returns before L86-L89), so the stop is permanent until the RIF is removed. | TC-6.2 step 4 deletes one `*_last` field on purpose and checks the other RIFs (xfail until fixed). Q11 asks for a fix. |
-| N5 | When a RIF is removed, orchagent deletes the map fields and the flex counter key, and syncd deletes `COUNTERS:<oid>`, `RATES:<oid>`, and `RATES:<oid>:RIF` (moved from orchagent to syncd by [sonic-swss #2488](https://github.com/sonic-net/sonic-swss/pull/2488) to avoid a race with the plugin). [sonic-swss #2193](https://github.com/sonic-net/sonic-swss/issues/2193), which reported the stale keys, is still open. | TC-2.1 step 5 checks that the three keys are deleted. Q3 asks to close sonic-swss #2193. |
+| N3 | `counterpoll rif interval` has no type or range check. `abc` and `0` are written to CONFIG_DB. `-1` is written too, but only as `counterpoll rif interval -- -1`: without `--`, click reads `-1` as an option and stops with `No such option: -1` (the argument has no type, `counterpoll/main.py` [L286-L289](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/counterpoll/main.py#L286-L289)). `counterpoll port interval` and `queue interval` reject values outside 100 to 30000; `rif` is the only `counterpoll` group without a range check. | TC-5.3 expects a rejection and is marked xfail until the CLI is fixed. On a DUT it uses only `99` and `30001`, which syncd can parse. `abc`, `0`, and `-1` belong in a sonic-utilities unit test: syncd parses the value with `stoi`, which throws for `abc` with no catch in `processFlexCounterGroupEvent` (sonic-sairedis `syncd/Syncd.cpp` [L4122-L4157](https://github.com/sonic-net/sonic-sairedis/blob/4e4db1ff330b6fd233ff41962769111ccd3b6ad2/syncd/Syncd.cpp#L4122-L4157)); `0` stops the polling (`m_pollInterval > 0`, `syncd/FlexCounter.cpp` [L4946](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L4946)); `-1` becomes 4294967295 ms. |
+| N4 | `rif_rates.lua` ends the whole script, not only the current RIF, when one RIF has no counter values or no `*_last` values. The RIFs after it in the key list get no rate update in that poll. A RIF whose statistics read fails keeps the `COUNTERS:<oid>` of its last good poll (syncd skips the write, sonic-sairedis `syncd/FlexCounter.cpp` [L1631-L1648](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L1631-L1648), but still passes the RIF to the plugin, [L1677-L1694](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L1677-L1694)), so the early return needs a RIF that was never read, a SAI without one of the 4 OK statistics, or a missing `*_last` field. A missing `*_last` field is never written again (the script returns before L86-L89), so the stop is permanent until the RIF is removed. | TC-6.4 deletes one `*_last` field on purpose and checks the other RIFs (xfail until fixed). The fix is to put the body for one RIF in a function, as `compute_rate(port)` in `port_rates.lua` (Q11). |
+| N5 | When a RIF is removed, orchagent deletes the map fields and the flex counter key, and syncd deletes `COUNTERS:<oid>`, `RATES:<oid>`, and `RATES:<oid>:RIF` (moved from orchagent to syncd by [sonic-swss #2488](https://github.com/sonic-net/sonic-swss/pull/2488) to avoid a race with the plugin). [sonic-swss #2193](https://github.com/sonic-net/sonic-swss/issues/2193), which reported the stale keys, is still open, but it was fixed by [sonic-swss #2199](https://github.com/sonic-net/sonic-swss/pull/2199) and [sonic-swss #2488](https://github.com/sonic-net/sonic-swss/pull/2488) (Q3). | TC-2.1 step 5 checks that the three keys are deleted. [sonic-swss #2193](https://github.com/sonic-net/sonic-swss/issues/2193) can be closed (Q3). |
 | N6 | HLD and code differ: the clear command is `sonic-clear rifcounters` (HLD: `sonic-clear interface rifcounters`), the script is `intfstat` (HLD: `rifstat`), and `counterpoll rif_rates` and `config rate smoothing_interval` do not exist. `flexcounterorch` maps a key `RIF_RATES`, but no CLI writes it. | The plan tests the code. The HLD update is listed in Q7. |
-| N7 | `intfstat`, `show interfaces counters rif`, and `sonic-clear rifcounters` have no namespace option; they read the database of the default namespace. `counterpoll rif` has `-n`. | On multi-ASIC the value checks read `sonic-db-cli -n <ns>` (TC-9.1); TC-9.1 records what the CLI shows. The CLI gap is Q4. |
+| N7 | `intfstat`, `show interfaces counters rif`, and `sonic-clear rifcounters` have no namespace option; they read the database of the default namespace. `counterpoll rif` has `-n`, and without it changes only the CONFIG_DB of the host (`counterpoll/main.py` [L38-L46](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/counterpoll/main.py#L38-L46), [L274-L283](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/counterpoll/main.py#L274-L283)). | On multi-ASIC the value checks read `sonic-db-cli -n <ns>` (TC-9.1); TC-9.1 records what the CLI shows. The CLI gap is Q4. Every `counterpoll rif` step and the `restore_rif_flex_counter` fixture use `-n <ns>` for each namespace under test. |
 | N8 | "Clear" is a per-user snapshot. COUNTERS_DB is never reset. `intfstat -D` deletes the snapshots of all users, and there is no CLI that removes `POLL_INTERVAL` to go back to `default (1000)`. | Tests set `SONIC_CLI_CACHE_DIR` to a private directory, never run `-D` outside it, and restore `FLEX_COUNTER_TABLE\|RIF` field by field (see [Setup Configuration](#setup-configuration)). |
 | N9 | SAI does not define whether `*_OCTETS` counts the L3 packet or the L2 frame (with or without FCS and VLAN tag), and whether a dropped packet is also counted in `IN_PACKETS`. | Byte checks use a range and record the per-packet value. The drop cases record whether `RX_OK` also grows. |
 | N10 | A new RIF is registered by a 1 s timer. In the traditional flex counter mode (orchagent `-c traditional`) it also waits until its VID has a RID in `ASIC_DB VIDTORID`; the master default does not use this mode. | Map checks wait up to 10 s, not 1 s. |
+| N11 | On a VOQ chassis (t2 linecard), orchagent also creates a RIF for each remote system port and system LAG of the CHASSIS_APP_DB `SYSTEM_INTERFACE` table (`intfsorch.cpp` [L937-L948](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/intfsorch.cpp#L937-L948), [L1021](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/intfsorch.cpp#L1021), [L1543](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/intfsorch.cpp#L1543)). So `COUNTERS_RIF_NAME_MAP` also lists them, with names such as `<hostname>\|Asic0\|Ethernet0`, and the type map has `SAI_ROUTER_INTERFACE_TYPE_PORT` for them (`Port::SYSTEM`, [L1844-L1848](https://github.com/sonic-net/sonic-swss/blob/1b47784f1f113e863bb5d2086159a5a48cbfdd5d/orchagent/intfsorch.cpp#L1844-L1848)). The same remote entry is in the map of each namespace. | TC-1.2, TC-1.3, and TC-9.1 add the remote entries of `SYSTEM_INTERFACE` to the expected set on VOQ, and the "one namespace only" check of TC-9.1 uses only the local RIFs (names without `\|`). |
+| N12 | KVM. The `vs` SAI returns success and `0` for each counter of an object that is not a port (sonic-sairedis `vslib/SwitchState.cpp` [L315-L363](https://github.com/sonic-net/sonic-sairedis/blob/72a1b69deb871b7cedbd4c450cf5a7c457787904/vslib/SwitchState.cpp#L315-L363)). It has no stats capability for RIFs (`vslib/SwitchStateBase.cpp` [L4880-L4900](https://github.com/sonic-net/sonic-sairedis/blob/72a1b69deb871b7cedbd4c450cf5a7c457787904/vslib/SwitchStateBase.cpp#L4880-L4900)), so syncd tests each counter with a read and polls all 8 (`syncd/FlexCounter.cpp` [L2237-L2241](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L2237-L2241), [L2299-L2322](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L2299-L2322)): `COUNTERS:<oid>` exists with 8 fields that stay `0`. The VPP SAI reads the counters of the VPP interface of the RIF: packets, octets, and error packets; the two error octet counters are always `0`, and a RIF without a VPP interface gives `0` for all 8 (`vslib/vpp/SwitchVpp.cpp` [L808-L828](https://github.com/sonic-net/sonic-sairedis/blob/72a1b69deb871b7cedbd4c450cf5a7c457787904/vslib/vpp/SwitchVpp.cpp#L808-L828), [L849-L923](https://github.com/sonic-net/sonic-sairedis/blob/72a1b69deb871b7cedbd4c450cf5a7c457787904/vslib/vpp/SwitchVpp.cpp#L849-L923)). `ip/test_ip_packet.py` already checks RIF counters on VPP; it skips only `vs` ([L281](https://github.com/sonic-net/sonic-mgmt/blob/167ee4e6c29f74112787279c6d13cb45072d1ce5/tests/ip/test_ip_packet.py#L281)) and sends in chunks on VPP KVM ([L65-L79](https://github.com/sonic-net/sonic-mgmt/blob/167ee4e6c29f74112787279c6d13cb45072d1ce5/tests/ip/test_ip_packet.py#L65-L79)). (Q2) | On `vs` the key checks run (TC-1.1 step 2, TC-2.1 steps 3 and 5, TC-5.4 steps 3 and 4, TC-6.1); only the traffic values are skipped. On VPP (PR CI jobs `t0-vpp` and `t1-lag-vpp`) the traffic cases of sections 3 and 6 also run; the error octet checks are skipped, and a RIF without a VPP interface (the SAI logs `getRifStatsExt: no VPP stats for RIF <oid>` at WARN, L865-L866) is recorded and its value checks are skipped. See the [matrix](#topology-applicability-matrix). |
 
 Observed on the DUT of N1 with read-only commands:
 
@@ -252,7 +255,8 @@ syslog: NOTICE syncd#syncd: :- bulkAddObject: Rif Counter RIF_STAT_COUNTER does 
 | t0 | `Vlan1000` (VLAN), `PortChannel101..104` (port) | Main topology. Server-facing PTF ports are `Vlan1000` members |
 | t1, t1-lag | Routed `Ethernet*` (port), `PortChannel*` (port) | Routed Ethernet RIF |
 | t0 or t1 with sub-port interfaces (for example `t0-backend`, `t1-backend`), or a temporary sub-port | `Ethernet<x>.<vlan>` or `PortChannel<x>.<vlan>` (sub-port) | Sub-port RIF |
-| KVM (vs) t0 and t1 | All of the above | Maps, flex counter, CLI, and persistence cases only. VS does not forward through an ASIC, so counter values are not checked (Q2) |
+| KVM `vs` t0 and t1 | All of the above | Maps, flex counter, counter keys, CLI, and persistence cases. The `vs` SAI polls all 8 counters but they stay `0`, so only the traffic values are skipped (N12) |
+| KVM VPP (`t0-vpp`, `t1-lag-vpp`, PR CI) | All of the above that the topology has | As `vs`, and also the traffic cases of sections 3 and 6: the VPP SAI counts RIF packets, octets, and error packets (N12). PTF sends in chunks, as `ip/test_ip_packet.py` does |
 | Multi-ASIC (t2 linecard, multi-ASIC t1) | Per namespace | Section 9 |
 
 PTF traffic is used for every counter case. No traffic generator is needed.
@@ -266,14 +270,14 @@ No permanent configuration is needed. Cases that create a RIF use the scratch na
 | Object | Value | Used by |
 | ------ | ----- | ------- |
 | VLAN RIF | `Vlan3901`, IP `192.168.239.1/24` and `fc00:3901::1/64`, one tagged member (a `Vlan1000` member port on t0, or a free port) | TC-2.1, TC-5.4 |
-| Sub-port RIF | `<port>.3902`, IP `192.168.240.1/24` | TC-2.2, TC-3.5 |
+| Sub-port RIF | `<port>.3902`, IP `192.168.240.1/24`. The name must have at most 15 characters (`config subinterface add` refuses a longer one, `IFACE_NAME_MAX_LEN`, sonic-swss-common `common/interface.h` [L10](https://github.com/sonic-net/sonic-swss-common/blob/29ab589786574d7971b99138d6e2864bd7899ac7/common/interface.h#L10)): use a port below `Ethernet100` (for example `Ethernet4.3902`), or the short form `Eth<N>.3902` | TC-2.2, TC-3.5 |
 | Second IP on an existing RIF | `Vlan1000` + `192.168.238.1/24` | TC-2.3 |
 
 ### Fixtures
 
-- `rif_counters_supported` (module scope): runs TC-1.1 and skips the traffic cases with the reason `RIF statistics not supported by the platform SAI` when the gate fails. On `vs` ASIC types (`vs`, `nokia-vs`, `micas-vs`) it skips the value checks without looking at the key, as `ip/test_ip_packet.py` does, because the VS SAI is not known to count routed traffic per RIF (Q2).
-- `restore_rif_flex_counter` (function scope): saves `FLEX_COUNTER_TABLE|RIF` with `hgetall` and restores it at teardown. orchagent acts only on the fields present in an update, so deleting `POLL_INTERVAL` alone does not change the poll interval. The fixture first sets `POLL_INTERVAL` to the saved value (or `1000` when the field was absent) and `FLEX_COUNTER_STATUS` to the saved value, waits until `FLEX_COUNTER_GROUP_TABLE:RIF_STAT_COUNTER` has both values, and then deletes the fields that were absent with `hdel` (N8). It then checks that the CONFIG_DB key equals the saved one.
-- `intfstat_cache` (function scope): sets `SONIC_CLI_CACHE_DIR=/tmp/rif_tp_cache_<pid>` for every `intfstat`, `show interfaces counters rif`, and `sonic-clear rifcounters` command of the test, and deletes that directory at teardown. The snapshots of other users are never touched (N8).
+- `rif_counters_supported` (module scope): runs TC-1.1 and skips the traffic cases with the reason `RIF statistics not supported by the platform SAI` when the gate fails. On `vs` ASIC types (`vs`, `nokia-vs`, `micas-vs`) the gate runs and checks the keys, but it skips the traffic value checks, as `ip/test_ip_packet.py` does, because the `vs` SAI returns `0` for every RIF counter (N12). On VPP the traffic value checks run (N12).
+- `restore_rif_flex_counter` (function scope): saves `FLEX_COUNTER_TABLE|RIF` with `hgetall` and restores it at teardown, in each namespace under test on multi-ASIC (`sonic-db-cli -n <ns>`, `counterpoll rif -n <ns>`, N7). orchagent acts only on the fields present in an update, so deleting `POLL_INTERVAL` alone does not change the poll interval. The fixture first sets `POLL_INTERVAL` to the saved value (or `1000` when the field was absent) and `FLEX_COUNTER_STATUS` to the saved value, waits until `FLEX_COUNTER_GROUP_TABLE:RIF_STAT_COUNTER` has both values, and then deletes the fields that were absent with `hdel` (N8). It then checks that the CONFIG_DB key equals the saved one.
+- `intfstat_cache` (function scope): sets `SONIC_CLI_CACHE_DIR=/tmp/rif_tp_cache_<pid>` for every `intfstat`, `show interfaces counters rif`, and `sonic-clear rifcounters` command of the test, and deletes that directory at teardown. The snapshots of other users are never touched (N8). The fixture does not create the directory itself: `intfstat` creates it with umask 0 (`utilities_common/cli.py` [L947-L951](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/utilities_common/cli.py#L947-L951)), so both root and `admin` can write in it (TC-7.2).
 - `loganalyzer`: no `ERR` from `orchagent` or `syncd`. The NOTICE of N1 is allowed.
 
 ### Test packet
@@ -286,7 +290,7 @@ No permanent configuration is needed. Cases that create a RIF use the scratch na
 ### Standard checks
 
 - **Counter read:** `sonic-db-cli COUNTERS_DB hgetall COUNTERS:<oid>` gives the raw integers and is the reference. The CLI is compared with it in TC-3.7.
-- **Sampler:** every read at a fixed period below 1 s (settle, TC-5.2, TC-6.1 to TC-6.3) is done by one loop that runs on the DUT in a single `duthost.shell` call (for example `redis-cli -n 2` in a `bash` loop with `date +%s.%N`, writing one line per sample to a file under the test's private directory), and the file is fetched and parsed after the loop ends. One `duthost.shell` call through Ansible takes about 0.5 to 1.5 s, so it cannot sample at 0.1 s. `COUNTERS:<oid>` and `RATES:<oid>` are read in the same `MULTI`/`EXEC` block so that both come from the same poll.
+- **Sampler:** every read at a fixed period below 1 s (settle, TC-5.2, TC-6.1 to TC-6.4) is done by one loop that runs on the DUT in a single `duthost.shell` call (for example `redis-cli -n 2` in a `bash` loop with `date +%s.%N`, writing one line per sample to a file under the test's private directory), and the file is fetched and parsed after the loop ends. One `duthost.shell` call through Ansible takes about 0.5 to 1.5 s, so it cannot sample at 0.1 s. `COUNTERS:<oid>` and `RATES:<oid>` are read in the same `MULTI`/`EXEC` block so that both come from the same poll.
 - **Settle:** after the last packet, sample every 0.5 s until two samples one `POLL_INTERVAL` apart are equal, at most 10 s. A counter that is still growing after 10 s fails the test.
 - **Background check:** before the traffic step, read the counters of the RIFs under test over an idle window of the same length as the traffic step. `extra = max(10, 2 * background)` packets. Routing protocol packets to the DUT (BGP, BFD) can be counted on a RIF by some platforms.
 - **Packet check:** `N <= delta_packets <= N + extra`.
@@ -333,7 +337,7 @@ Unless stated otherwise, the counter checks are the [standard checks](#standard-
   - Partly supported: some fields are absent. The gate passes, the test records the absent fields, and the checks of those fields are skipped (`N/A` in the CLI). When one of `IN_PACKETS`, `IN_OCTETS`, `OUT_PACKETS`, or `OUT_OCTETS` is absent, `rif_rates.lua` returns before it writes any rate (L40-L42), so the rate cases (section 6) are skipped too.
   - Not supported: the key does not exist after 10 s and step 3 finds the message. The gate skips the traffic cases with `RIF statistics not supported by the platform SAI`.
   - The key does not exist and the message is not found, also after the scratch RIF: the test fails (the group is enabled but nothing is polled).
-  - `vs` ASIC types: the gate skips the value checks without steps 2 to 4 (see [Fixtures](#fixtures)).
+  - `vs` ASIC types: the key exists after step 2 with all 8 fields, and every value is `0` (N12). The gate passes for the key checks and skips the traffic value checks (see [Fixtures](#fixtures)).
   - On the DUT: `exists COUNTERS:oid:0x6000000000a39` is `0` after 22 h of uptime, `RATES:<oid>` is empty, and the syslog has `NOTICE syncd#syncd: :- bulkAddObject: Rif Counter RIF_STAT_COUNTER does not have supported counters` at each RIF creation. Result: not supported.
 
 #### TC-1.2 `COUNTERS_RIF_NAME_MAP` lists exactly the RIFs
@@ -341,7 +345,7 @@ Unless stated otherwise, the counter checks are the [standard checks](#standard-
 **Pre-validated on 202511** (map content; the cross-check with CONFIG_DB and ASIC_DB was not run).
 
 - **Steps:**
-  1. Build the expected set: the interface names of the CONFIG_DB keys of `INTERFACE`, `PORTCHANNEL_INTERFACE`, `VLAN_INTERFACE`, and `VLAN_SUB_INTERFACE` (the part before `|`).
+  1. Build the expected set: the interface names of the CONFIG_DB keys of `INTERFACE`, `PORTCHANNEL_INTERFACE`, `VLAN_INTERFACE`, and `VLAN_SUB_INTERFACE` (the part before `|`). On a VOQ chassis, add the remote system ports and system LAGs of the CHASSIS_APP_DB `SYSTEM_INTERFACE` table that are not on this ASIC (N11).
   2. Read `COUNTERS_RIF_NAME_MAP`.
   3. For each OID, read `ASIC_STATE:SAI_OBJECT_TYPE_ROUTER_INTERFACE:<oid>` in ASIC_DB.
 - **Expected:**
@@ -356,7 +360,7 @@ Unless stated otherwise, the counter checks are the [standard checks](#standard-
 - **Steps:** Read `COUNTERS_RIF_TYPE_MAP` and `SAI_ROUTER_INTERFACE_ATTR_TYPE` of each RIF in ASIC_DB.
 - **Expected:**
   - The field set of the type map equals the value set of the name map.
-  - Routed `Ethernet*` and `PortChannel*`: `SAI_ROUTER_INTERFACE_TYPE_PORT`. `Vlan*`: `SAI_ROUTER_INTERFACE_TYPE_VLAN`. Sub-ports: `SAI_ROUTER_INTERFACE_TYPE_SUB_PORT`. The value equals the ASIC_DB type.
+  - Routed `Ethernet*` and `PortChannel*`: `SAI_ROUTER_INTERFACE_TYPE_PORT`. `Vlan*`: `SAI_ROUTER_INTERFACE_TYPE_VLAN`. Sub-ports: `SAI_ROUTER_INTERFACE_TYPE_SUB_PORT`. On VOQ, the remote system ports and system LAGs: `SAI_ROUTER_INTERFACE_TYPE_PORT` (N11). The value equals the ASIC_DB type.
   - On the DUT: the 4 PortChannels are `SAI_ROUTER_INTERFACE_TYPE_PORT` and `Vlan1000` is `SAI_ROUTER_INTERFACE_TYPE_VLAN`.
 
 #### TC-1.4 Flex counter registration
@@ -408,7 +412,7 @@ Unless stated otherwise, the counter checks are the [standard checks](#standard-
 
 **Not run on a DUT.**
 
-- **Steps:** On a port that is not a PortChannel member (t1), `config subinterface add <port>.3902 3902` and `config interface ip add <port>.3902 192.168.240.1/24`. Wait up to 10 s for `<port>.3902` in the name map. Remove the IP and the sub-interface, and wait up to 10 s for the RIF to leave ASIC_DB.
+- **Steps:** On a port that is not a PortChannel member (t1) and whose sub-port name has at most 15 characters (see [Scratch objects](#scratch-objects)), `config subinterface add <port>.3902 3902` and `config interface ip add <port>.3902 192.168.240.1/24`. Wait up to 10 s for `<port>.3902` in the name map. Remove the IP and the sub-interface, and wait up to 10 s for the RIF to leave ASIC_DB.
 - **Expected:** As TC-2.1, with the name `<port>.3902` and the type `SAI_ROUTER_INTERFACE_TYPE_SUB_PORT`. The parent port, if it is a routed RIF, keeps its OID.
 
 #### TC-2.3 A second IP address does not create a new RIF
@@ -591,7 +595,7 @@ All cases in this section use the `restore_rif_flex_counter` fixture.
 
 ### 6. Rates
 
-All cases in this section use the `rif_counters_supported` gate, and the traffic runs from `PortChannel101` to `Vlan1000` (t0) or between two routed ports (t1). R is the PTF send rate, 100 packets per second, and B is the per-packet byte value recorded in section 3.
+All cases in this section use the `rif_counters_supported` gate, and the traffic runs from `PortChannel101` to `Vlan1000` (t0) or between two routed ports (t1). TC-6.1 sends no traffic and also runs on `vs` (N12). R is the PTF send rate, 100 packets per second, and B is the per-packet byte value recorded in section 3.
 
 #### TC-6.1 Rate state of a new RIF
 
@@ -612,14 +616,13 @@ All cases in this section use the `rif_counters_supported` gate, and the traffic
   1. Read `RATES:RIF` and the poll interval P of the group.
   2. Wait until `RX_PPS` of the ingress RIF is at most the background rate.
   3. PTF sends R packets per second for 40 s. During the traffic, the [sampler](#standard-checks) reads `COUNTERS:<oid>` and `RATES:<oid>` every 0.1 s, and the test runs `show interfaces counters rif` every 5 s. A sample is used only when its `*_last` fields equal the `COUNTERS:<oid>` fields of the same sample (both were read after the same poll). For each poll k the test keeps the first such sample.
-  4. Plugin early return (N4), on supported platforms only. While the traffic runs from `PortChannel101` to `Vlan1000`, for each of the other RIFs X in turn (`PortChannel102` to `PortChannel104` on t0): `HDEL RATES:<oid of X> SAI_ROUTER_INTERFACE_STAT_IN_OCTETS_last`, sample `RATES:<oid>` of `PortChannel101` and `Vlan1000` for 5 polls, then restore X with `DEL RATES:<oid of X>:RIF` (the plugin starts X again with `INIT_DONE` `COUNTERS_LAST`) and wait up to 5 s for `INIT_DONE` `DONE`. The restore runs in a `finally` block.
-  5. Stop the traffic and read `RATES:<oid>` after each poll for 20 s.
+  4. Stop the traffic and read `RATES:<oid>` after each poll for 20 s.
 - **Expected:**
   - Exact update: for two consecutive polls k-1 and k with `INIT_DONE` `DONE`, `RX_PPS_k = ALPHA * (IN_PACKETS_k - IN_PACKETS_last_(k-1)) / P * 1000 + (1 - ALPHA) * RX_PPS_(k-1)` within a relative error of 1e-6. The same for `RX_BPS` with `IN_OCTETS`, and for `TX_PPS` and `TX_BPS` of the egress RIF with the `OUT_*` counters. This is checked for at least 10 polls.
   - Rise: after 17 polls of traffic (the first poll can hold only part of a second of traffic), `RX_PPS` of the ingress RIF and `TX_PPS` of the egress RIF are at least 0.86 R (with ALPHA 0.18, `1 - 0.82^16` is 0.958, less the 10 % tolerance of the PTF send rate). After 30 s they are R +/- 10 %, and `RX_BPS` is `R * B` +/- 10 %.
-  - Step 4 (target): `RX_PPS` of `PortChannel101` and `TX_PPS` of `Vlan1000` change in every poll whatever X is; only X stops. Current code: when X comes before them in the plugin key list, their rates and `*_last` fields stop changing too, for as long as the field is missing (N4). This step is marked `xfail` with a reference to the issue. After each restore, both rates change again within 2 polls.
   - The `RX_BPS` and `RX_PPS` columns of `show interfaces counters rif` are the `RATES:<oid>` values with 2 decimals. `RX_BPS` is shown in `B/s`, `KB/s` above 10000, or `MB/s` above 10000000 (`netstat.py` `format_brate`); `RX_PPS` is shown in `/s`.
   - Decay: 17 polls after the traffic stops, each rate is at most 0.05 R (or 0.05 R B for BPS) plus the background rate.
+  - This case has no `xfail` mark. The early return of the plugin (N4) changes these rates, so it is checked separately in TC-6.4.
 
 #### TC-6.3 `-p` period
 
@@ -636,6 +639,22 @@ All cases in this section use the `rif_counters_supported` gate, and the traffic
   - The `RX_BPS`, `RX_PPS`, `TX_BPS`, and `TX_PPS` columns are `RATES:<oid>` values, not `500 * B / 10` and `500 / 10` as in the HLD (N2). The [sampler](#standard-checks) runs from second 8 of the command until 2 s after it returns; each column, parsed back from its unit and 2 decimals, equals one of the sampled `RATES:<oid>` values within 0.01 (or 0.01 KB/s or MB/s) of the unit shown. The test records both and passes on the current behavior.
   - The single-interface view of step 4 prints the 8 differences of the period. The `-j` output has the same values as the table.
   - A snapshot in the cache (TC-7.1) does not change the `-p` output (`-p` compares two reads and ignores the snapshot, `intfstat` L359-L367).
+
+#### TC-6.4 Plugin early return
+
+**Not run on a DUT** (N1). The case is marked `xfail` until the plugin is fixed (N4, Q11). It is a separate case so that the `xfail` does not hide a failure of TC-6.2, and it runs after TC-6.2 and TC-6.3 so that its rate changes do not affect them.
+
+- **Steps:**
+  1. PTF sends R packets per second from `PortChannel101` to `Vlan1000` (t0) or between two routed ports (t1) during the whole case. Wait until `RX_PPS` of the ingress RIF and `TX_PPS` of the egress RIF are R +/- 10 % (up to 30 polls).
+  2. For each other RIF X in turn (`PortChannel102` to `PortChannel104` on t0, the other routed ports on t1):
+     1. `HDEL RATES:<oid of X> SAI_ROUTER_INTERFACE_STAT_IN_OCTETS_last`. The [sampler](#standard-checks) reads `RATES:<oid>` of the ingress and egress RIFs for 5 polls.
+     2. Restore X with `DEL RATES:<oid of X>:RIF` (the plugin starts X again with `INIT_DONE` `COUNTERS_LAST`) and wait up to 5 s for `INIT_DONE` `DONE` of X. The restore runs in a `finally` block.
+     3. Wait until both rates are R +/- 10 % again (up to 30 polls) before the next X.
+  3. Stop the traffic.
+- **Expected:**
+  - Step 2.1 (target): the rates and `*_last` fields of the ingress and egress RIFs change in every poll whatever X is; only X stops. Current code: when X comes before them in the plugin key list, they stop changing too, for as long as the field is missing (N4).
+  - Step 2.2: after each restore, both rates change again within 2 polls. With the current code, the first update after the restore divides the counts of all the stopped polls by one poll interval, so the rate goes above R (with R = 100, ALPHA 0.18, and 5 stopped polls: about 190, 251, and 291 after the 3 restores on t0). The test records these values.
+  - Step 2.3: both rates are R +/- 10 % again within 30 polls (about 15 polls from 291).
 
 ### 7. CLI and Snapshots
 
@@ -661,13 +680,14 @@ All cases in this section use the `intfstat_cache` fixture. Steps that check cou
 **Not run on a DUT.**
 
 - **Steps:**
-  1. As `admin`: `sonic-clear rifcounters`.
-  2. As root (`sudo env SONIC_CLI_CACHE_DIR=<cache> intfstat`).
-  3. As root: `sudo env SONIC_CLI_CACHE_DIR=<cache> intfstat -c`, then as `admin`: `intfstat`.
+  1. As `admin`: `sudo -u admin env SONIC_CLI_CACHE_DIR=<cache> sonic-clear rifcounters`.
+  2. As root: `sudo env SONIC_CLI_CACHE_DIR=<cache> intfstat`.
+  3. As root: `sudo env SONIC_CLI_CACHE_DIR=<cache> intfstat -c`, then as `admin`: `sudo -u admin env SONIC_CLI_CACHE_DIR=<cache> intfstat`.
 - **Expected:**
+  - Step 1: `<cache>/intfstat/<uid of admin>/intfstat` is created.
   - Step 2: no `Last cached time was` line; the absolute counters are shown (root has no snapshot).
   - Step 3: `<cache>/intfstat/0/intfstat` is created. The `admin` output still has the time of step 1.
-  - `sudo` drops `SONIC_CLI_CACHE_DIR` unless it is passed with `env`; the fixture does so, so that the test never writes to `/tmp/cache/intfstat`.
+  - `duthost` runs every command as root (`become=True`, `tests/common/devices/base.py` [L144](https://github.com/sonic-net/sonic-mgmt/blob/167ee4e6c29f74112787279c6d13cb45072d1ce5/tests/common/devices/base.py#L144)), so the `admin` steps need `sudo -u admin`; without it all 3 steps use the directory of uid 0, and step 2 shows the snapshot of step 1. `sudo` drops `SONIC_CLI_CACHE_DIR` unless it is passed with `env`, so every step passes it with `env` and the test never writes to `/tmp/cache/intfstat`.
 
 #### TC-7.3 Tags, `-d`, and `-D`
 
@@ -677,13 +697,13 @@ All cases in this section use the `intfstat_cache` fixture. Steps that check cou
   1. With an empty cache: `intfstat -t t1`.
   2. `intfstat -c -t t1`. List the cache.
   3. `intfstat -c` (untagged), then `intfstat -c -t t2`. List the cache and compare the untagged file before and after.
-  4. Delete the directory of `t1` with `intfstat -d -t t1` and list the cache at once. Then run `intfstat -t t1`.
+  4. Delete the directory of `t1` with `intfstat -d -t t1` and list the cache at once.
   5. `intfstat -D`. List the cache.
 - **Expected:**
   - Step 1: `File '<cache>/intfstat/<uid>-t1/intfstat' does not exist` and `Did you run 'intfstat -c -t t1' to record the counters via tag t1?`.
   - Step 2: the file `<uid>-t1/intfstat` is created. The untagged file `<uid>/intfstat` is not created (`-t` merges into the untagged file only when it exists, `intfstat` L311-L319). Every `intfstat` run creates both the tagged and the untagged directory (`UserCache` creates its directory, `cli.py` L941-L954), so the checks are on the files, not on the directories.
   - Step 3: `<uid>-t2/intfstat` is created, and the untagged file is updated with the same time as the `t2` file.
-  - Step 4: right after `-d`, the directory `<uid>-t1` does not exist (the next `intfstat -t t1` creates it again, empty). `intfstat -t t1` then prints `Last cached time was` with the time of the untagged file: when the tagged file does not exist, `intfstat` uses the untagged file (`intfstat` L335-L341). The test records this; Q9 asks whether it is intended.
+  - Step 4: right after `-d`, the directory `<uid>-t1` does not exist (the next `intfstat -t t1` creates it again, empty). What `intfstat -t t1` prints then is checked in TC-7.7.
   - Step 5: `<cache>/intfstat` is removed, with the directories of all users. The fixture's private cache makes this safe (N8).
 
 #### TC-7.4 Single interface, alias, and unknown names
@@ -718,9 +738,20 @@ All cases in this section use the `intfstat_cache` fixture. Steps that check cou
   3. Run `show interfaces counters rif` and `show interfaces counters rif Vlan3901`.
 - **Expected:** `Vlan3901` shows `0` for every OK and ERR counter, not a negative number (`ns_diff` returns `max(0, new - old)`, `netstat.py` L22). The other RIFs are not affected. The test records that the differences after a RIF re-creation are hidden until the next clear.
 
+#### TC-7.7 A tag without a snapshot does not use the untagged snapshot
+
+**Not run on a DUT.** The case is marked `xfail` until `intfstat` is fixed (Q9). It is a separate case so that the `xfail` does not hide a failure of TC-7.3.
+
+- **Steps:**
+  1. With an empty cache: `intfstat -c` (untagged).
+  2. `intfstat -t t3` (no snapshot was taken with tag `t3`).
+- **Expected:**
+  - Target, as `portstat -t TAG` (sonic-utilities `scripts/portstat` [L236-L252](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/scripts/portstat#L236-L252)): `File '<cache>/intfstat/<uid>-t3/intfstat' does not exist` and `Did you run 'intfstat -c -t t3' to record the counters via tag t3?`, as in TC-7.3 step 1.
+  - Current code: `intfstat` uses the untagged file when the tagged file does not exist (`intfstat` [L335-L341](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/scripts/intfstat#L335-L341)) and prints `Last cached time was` with the time of step 1. The fallback came with [sonic-utilities #1732](https://github.com/sonic-net/sonic-utilities/pull/1732), which fixed `-i` after a global clear and does not mention tags; it is not intended for tags (Q9).
+
 ### 8. Persistence
 
-The cases in this section back up `/etc/sonic/config_db.json` and restore it with `config reload` at teardown.
+The cases in this section back up the saved configuration with `save_backup_test_config()` and restore it with `restore_backup_test_config()` at teardown (`tests/common/gu_utils.py` [L635-L680](https://github.com/sonic-net/sonic-mgmt/blob/167ee4e6c29f74112787279c6d13cb45072d1ce5/tests/common/gu_utils.py#L635-L680)), which also copy the per-ASIC `/etc/sonic/config_db<N>.json` files on multi-ASIC, followed by `config reload`. On multi-ASIC, every `counterpoll rif` step runs with `-n <ns>` for each namespace (N7).
 
 #### TC-8.1 `config reload`
 
@@ -743,8 +774,11 @@ The cases in this section back up `/etc/sonic/config_db.json` and restore it wit
 
 **Not run on a DUT.**
 
-- **Steps:** `sudo systemctl restart swss`. Wait as in TC-8.1 steps 2 and 3. Run TC-1.2 to TC-1.4.
-- **Expected:** As TC-8.1 step 4. The CONFIG_DB values of `FLEX_COUNTER_TABLE|RIF` are those of before the restart.
+- **Steps:**
+  1. `counterpoll rif interval 2000`. Wait up to 10 s for `POLL_INTERVAL` `2000` in `FLEX_COUNTER_GROUP_TABLE:RIF_STAT_COUNTER`. No `config save` is needed: the restart does not reload CONFIG_DB.
+  2. `sudo systemctl restart swss`. Wait as in TC-8.1 steps 2 and 3.
+  3. Read `FLEX_COUNTER_TABLE|RIF` in CONFIG_DB and `FLEX_COUNTER_GROUP_TABLE:RIF_STAT_COUNTER` in FLEX_COUNTER_DB. Run `counterpoll show` and TC-1.2 to TC-1.4.
+- **Expected:** CONFIG_DB and the group table have `POLL_INTERVAL` `2000` and `FLEX_COUNTER_STATUS` `enable`, and `counterpoll show` prints `RIF_STAT 2000 enable`. The default interval is 1000 (`RIF_FLEX_STAT_COUNTER_POLL_MSECS`, sonic-swss `orchagent/intfsorch.h` [L21](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/orchagent/intfsorch.h#L21)), so `2000` shows that orchagent applied the configured value after the restart. TC-1.2 to TC-1.4 pass as in TC-8.1 step 4, with `POLL_INTERVAL` `2000` in TC-1.4. The `restore_rif_flex_counter` fixture restores the interval.
 
 #### TC-8.3 Cold, fast, and warm reboot
 
@@ -753,6 +787,7 @@ The cases in this section back up `/etc/sonic/config_db.json` and restore it wit
 - **Steps:** This case is a check added before and after the reboots of the existing reboot tests (`tests/platform_tests/test_reboot.py`, `tests/platform_tests/test_advanced_reboot.py`): record `COUNTERS_RIF_NAME_MAP`, `COUNTERS_RIF_TYPE_MAP`, `FLEX_COUNTER_TABLE|RIF`, and the counters of all RIFs, reboot, then wait as in TC-8.1 steps 2 and 3.
 - **Expected:**
   - Every reboot type: the same set of RIF names and types, and the same `FLEX_COUNTER_TABLE|RIF` values. TC-1.4 passes.
+  - The existing reboot tests do not change or save the configuration, so this case checks only the default values (`FLEX_COUNTER_STATUS` `enable` from `init_cfg.json`, no `POLL_INTERVAL`, which gives 1000). It cannot find an error in applying a saved non-default value after a reboot; that is covered by TC-8.1 (saved `2000` after `config reload`) and TC-8.2 (`2000` after a swss restart).
   - Cold and fast reboot: on supported platforms the counters restart from small values (at most the traffic since boot).
   - Warm reboot: the name map has the same OIDs as before (the VIDs are kept). The test records whether the counters continued from the values before the reboot or restarted; the SAI decides this (Q10).
 
@@ -769,7 +804,7 @@ The cases in this section back up `/etc/sonic/config_db.json` and restore it wit
   3. Run `show interfaces counters rif` on the host and `sudo ip netns exec asic0 intfstat`.
   4. Restore the interval of `asic0`.
 - **Expected:**
-  - Step 1: each namespace map lists exactly the RIFs of that namespace (TC-1.2 per namespace). No RIF is in two namespaces.
+  - Step 1: each namespace map lists exactly the RIFs of that namespace (TC-1.2 per namespace; on VOQ with the remote entries of N11). No local RIF is in two namespaces; on VOQ the remote system ports and system LAGs (names with `|`) are excluded from this check, because each namespace has them (N11).
   - Step 2: `POLL_INTERVAL` is `5000` in `asic0` only; the other namespaces keep their value.
   - Step 3: the commands have no namespace option (N7). The test records which database each command reads; Q4 asks for a namespace option. The counter checks of the other sections read `sonic-db-cli -n <ns>`.
 
@@ -784,36 +819,36 @@ The cases in this section back up `/etc/sonic/config_db.json` and restore it wit
 | R5 | RX and TX packets and bytes count routed IPv4 and IPv6 traffic once on the ingress and once on the egress RIF, for each RIF type, and not bridged traffic. | HLD L47-L50 | TC-3.1 to TC-3.6 |
 | R6 | RX and TX error counters count L3 drops on the RIF. | HLD L47-L50 | TC-4.1, TC-4.2 |
 | R7 | `counterpoll rif enable`, `disable`, and `interval` control the polling and are shown by `counterpoll show`; invalid intervals are rejected. | `counterpoll/main.py` L274-L312, L899-L900 | TC-5.1 to TC-5.4 |
-| R8 | The rates follow the EMA with `RIF_ALPHA` from `RATES:RIF`. | Rates HLD L72-L80; `rif_rates.lua`; `enable_counters.py` L6-L20 | TC-1.5, TC-6.1, TC-6.2 |
+| R8 | The rates follow the EMA with `RIF_ALPHA` from `RATES:RIF`. | Rates HLD L72-L80; `rif_rates.lua`; `enable_counters.py` L6-L20 | TC-1.5, TC-6.1, TC-6.2, TC-6.4 |
 | R9 | `-p N` shows the counter differences over N seconds. | HLD L56-L85 | TC-6.3 |
 | R10 | `show interfaces counters rif` shows the COUNTERS_DB values, in a table, in JSON, and per interface; an unknown name gives a warning. | HLD L56-L85; `intfstat` L124-L251 | TC-3.7, TC-7.4, TC-7.5 |
-| R11 | `sonic-clear rifcounters [IF]` takes a per-user snapshot; tags and deletion work as documented. | HLD L56-L85; `intfstat` L288-L358; `cli.py` L929-L966 | TC-7.1, TC-7.2, TC-7.3, TC-7.6 |
+| R11 | `sonic-clear rifcounters [IF]` takes a per-user snapshot; tags and deletion work as documented. | HLD L56-L85; `intfstat` L288-L358; `cli.py` L929-L966 | TC-7.1, TC-7.2, TC-7.3, TC-7.6, TC-7.7 |
 | R12 | Configuration and function persist across `config reload`, `swss` restart, and cold, fast, and warm reboot. | `FLEX_COUNTER_TABLE` in CONFIG_DB | TC-8.1, TC-8.2, TC-8.3 |
 
 ## Topology Applicability Matrix
 
-| Test case | t0 | t1 / t1-lag | t0-backend / t1-backend | Multi-ASIC | KVM |
-| --------- | -- | ----------- | ----------------------- | ---------- | --- |
-| TC-1.1 to TC-1.4 | Y | Y | Y | Y (per namespace) | Y |
-| TC-1.5 | Y | Y | Y | Y | N (step 2 needs counters) |
-| TC-2.1, TC-2.3 | Y | Y | Y | Y | Y |
-| TC-2.2 | N | Y | Y | Y | Y |
-| TC-3.1, TC-3.2, TC-3.6 | Y | N | Y (with a VLAN RIF) | Y | N |
-| TC-3.3 | N | Y | Y (t1-backend) | Y | N |
-| TC-3.4 | Y | Y | Y | Y | N |
-| TC-3.5 | N | Y | Y | Y | N |
-| TC-3.7 | Y | Y | Y | Y | Y (format only) |
-| TC-4.1, TC-4.2 | Y (4.1) | Y | Y | Y | N |
-| TC-5.1, TC-5.2 | Y | Y | Y | Y | Y (no traffic steps) |
-| TC-5.3 | Y | Y | Y | Y | Y |
-| TC-5.4 | Y | Y | Y | Y | Y (no step 4 value check) |
-| TC-6.1 to TC-6.3 | Y | Y | Y | Y | N |
-| TC-7.1 to TC-7.6 | Y | Y | Y | Y (host only, N7) | Y (no value checks) |
-| TC-8.1, TC-8.2 | Y | Y | Y | Y | Y |
-| TC-8.3 | Y | Y | Y | Y (no warm reboot) | N |
-| TC-9.1 | N | N | N | Y | N |
-
-On every topology, the value checks of a case run only when TC-1.1 passes. Dual ToR is out of scope.
+| Test case | t0 | t1 / t1-lag | t0-backend / t1-backend | Multi-ASIC | KVM `vs` | KVM VPP |
+| --------- | -- | ----------- | ----------------------- | ---------- | -------- | ------- |
+| TC-1.1 to TC-1.4 | Y | Y | Y | Y (per namespace) | Y (counter values `0`, N12) | Y |
+| TC-1.5 | Y | Y | Y | Y | Y (step 1 only; step 2 needs traffic) | Y |
+| TC-2.1, TC-2.3 | Y | Y | Y | Y | Y | Y |
+| TC-2.2 | N | Y | Y | Y | Y | Y |
+| TC-3.1, TC-3.2, TC-3.6 | Y | N | Y (with a VLAN RIF) | Y | N | Y (t0-vpp) |
+| TC-3.3 | N | Y | Y (t1-backend) | Y | N | Y (t1-lag-vpp) |
+| TC-3.4 | Y | Y | Y | Y | N | Y |
+| TC-3.5 | N | Y | Y | Y | N | Y |
+| TC-3.7 | Y | Y | Y | Y | Y (values `0`) | Y |
+| TC-4.1, TC-4.2 | Y (4.1) | Y | Y | Y | N | N (not checked which drops VPP counts) |
+| TC-5.1, TC-5.2 | Y | Y | Y | Y | Y (no traffic steps) | Y |
+| TC-5.3 | Y | Y | Y | Y | Y | Y |
+| TC-5.4 | Y | Y | Y | Y | Y (step 4: 8 fields, values `0`) | Y |
+| TC-6.1 | Y | Y | Y | Y | Y (rates `0`) | Y |
+| TC-6.2 to TC-6.4 | Y | Y | Y | Y | N | Y |
+| TC-7.1 to TC-7.7 | Y | Y | Y | Y (host only, N7) | Y (no value checks) | Y |
+| TC-8.1, TC-8.2 | Y | Y | Y | Y | Y | Y |
+| TC-8.3 | Y | Y | Y | Y (no warm reboot) | N | N |
+| TC-9.1 | N | N | N | Y | N | N |
+On every topology, the value checks of a case run only when TC-1.1 passes. On KVM VPP the error octet checks are skipped, and a RIF without a VPP interface is recorded and its value checks are skipped (N12). PR CI runs the `t0-vpp` and `t1-lag-vpp` KVM jobs. Dual ToR is out of scope.
 
 ## Pre-validation Summary
 
@@ -836,31 +871,31 @@ The source behaviors in the [table above](#behaviors-from-the-source) were read 
 ## Automation Notes
 
 - **Location:** A new module `tests/rif_counters/test_rif_counters.py` with a `conftest.py` for the fixtures of [Setup Configuration](#fixtures). Topology marks `t0`, `t1`, and `any` for the schema and CLI cases.
-- **Capability gate:** `rif_counters_supported` skips the value checks on `vs` ASIC types first. Otherwise it checks `COUNTERS:<oid>` of the first RIF with `wait_until(10, 1, 0, ...)`. If the key is absent, it searches the syslog (`sudo zgrep -h "RIF_STAT_COUNTER does not have supported counters" /var/log/syslog*`); if the line was rotated out, it adds and removes the scratch `Vlan3901` RIF after a loganalyzer marker and searches again (TC-1.1 step 3). It skips with the platform, HwSKU, and SONiC version in the reason. The absent fields of a partly supported SAI are stored in the fixture so that each check can skip them. The gate replaces the ad hoc `N/A` skips in each test; `ip/test_ip_packet.py` and `drop_packets` could use it later.
+- **Capability gate:** `rif_counters_supported` checks `COUNTERS:<oid>` of the first RIF with `wait_until(10, 1, 0, ...)`, on every platform. On `vs` ASIC types it then skips only the traffic value checks (the counters stay `0`, N12). Otherwise, if the key is absent, it searches the syslog (`sudo zgrep -h "RIF_STAT_COUNTER does not have supported counters" /var/log/syslog*`); if the line was rotated out, it adds and removes the scratch `Vlan3901` RIF after a loganalyzer marker and searches again (TC-1.1 step 3). It skips with the platform, HwSKU, and SONiC version in the reason. The absent fields of a partly supported SAI are stored in the fixture so that each check can skip them. The gate replaces the ad hoc `N/A` skips in each test; `ip/test_ip_packet.py` and `drop_packets` could use it later.
 - **Poll state restore:** `restore_rif_flex_counter` saves `FLEX_COUNTER_TABLE|RIF`. orchagent acts only on the fields present in a SET (`flexcounterorch.cpp` L201-L222), so deleting `POLL_INTERVAL` does not change the group table. The teardown therefore first sets `POLL_INTERVAL` to the saved value, or to `1000` when it was absent, waits for the group table, and then deletes the field when it was absent. It restores `FLEX_COUNTER_STATUS` the same way. `ConterpollHelper.restore_counterpoll_status` (`tests/common/helpers/counterpoll_helper.py`) restores only the status, and the module-level config check in `tests/conftest.py` compares only `FLEX_COUNTER_STATUS` of `FLEX_COUNTER_TABLE`, so neither would catch a left-over interval.
 - **Waits:** Every wait checks an explicit state with `wait_until`: the map field, the flex counter key, the group table field, `INIT_DONE`, the critical processes, or the counter settle rule. No fixed sleep is used as a check, except the windows that are part of a measurement (the 3 s of TC-5.1 step 3, the `-p` period). Reads at a period below 1 s use the on-DUT [sampler](#standard-checks), never a loop of `duthost.shell` calls.
-- **Traffic:** `ptfadapter` with `testutils.send` for bursts and a paced loop for the rate cases. Forwarding is verified with `testutils.count_matched_packets_all_ports` on the expected egress ports before the counters are evaluated. The router MAC, the PTF port indexes, and the PortChannel members come from `config_facts`, `minigraph_facts`, and `tbinfo`, as in `tests/ip/test_ip_packet.py`.
+- **Traffic:** `ptfadapter` with `testutils.send` for bursts and a paced loop for the rate cases. On KVM VPP the bursts are sent in chunks, as `TestIPPacket.send_packets` in `tests/ip/test_ip_packet.py` does. Forwarding is verified with `testutils.count_matched_packets_all_ports` on the expected egress ports before the counters are evaluated. The router MAC, the PTF port indexes, and the PortChannel members come from `config_facts`, `minigraph_facts`, and `tbinfo`, as in `tests/ip/test_ip_packet.py`.
 - **Tolerances:** The packet, byte, zero, and settle rules of [Standard checks](#standard-checks) are in one helper. Rate checks use +/- 10 % of the PTF send rate. The recorded `B` values and the background values are written to the test log for each platform.
 - **Drop reasons:** TC-4.1 reads the reason list and the expected counter column from `tests/drop_packets` (`L3_COL_KEY` in `drop_packets.py`) instead of keeping its own platform table.
-- **CLI cache:** Every CLI command is run with `SONIC_CLI_CACHE_DIR=<private dir>` (with `sudo env` for root), so the snapshots of other users and other suites are not touched.
+- **CLI cache:** Every CLI command is run with `SONIC_CLI_CACHE_DIR=<private dir>` (with `sudo env` for root, and `sudo -u admin env` for the `admin` steps of TC-7.2, because `duthost` runs every command as root), so the snapshots of other users and other suites are not touched.
 - **Scratch RIFs:** Created and removed with `config` commands in a fixture with a `finally` block; the teardown waits until the RIF is gone from ASIC_DB and the maps.
-- **Persistence cases:** TC-8.1 and TC-8.2 back up `/etc/sonic/config_db.json` and restore it with `config_reload`. TC-8.3 is added as a check to the existing reboot tests instead of rebooting in the new module.
-- **Known issues:** TC-5.3 (N3) and TC-6.2 step 4 (N4) use an `xfail` mark through `conditional_mark`, each tied to the issue of its gap. N2 and the TC-7.3 fallback are recorded in the log and do not fail the test until the questions below are answered.
+- **Persistence cases:** TC-8.1 and TC-8.2 back up the saved configuration with `save_backup_test_config()` and restore it with `restore_backup_test_config()` (`tests/common/gu_utils.py`), which also handle the per-ASIC `config_db<N>.json` files on multi-ASIC. TC-8.3 is added as a check to the existing reboot tests instead of rebooting in the new module.
+- **Known issues:** TC-5.3 (N3), TC-6.4 (N4), and TC-7.7 (Q9) use an `xfail` mark through `conditional_mark`, each tied to the issue of its gap. Each of them is a separate case, so that the `xfail` does not hide the other checks. N2 is recorded in the log and does not fail the test until Q7 is answered.
 - **Loganalyzer:** Enabled for every case. The NOTICE of N1 is not an error and needs no ignore rule. TC-8.x add the usual reload and restart ignore rules.
 
 ## Open Questions for Reviewers
 
-1. **Q1 Unsupported platform (N1):** `counterpoll show` prints `RIF_STAT enable` and the CLI prints `N/A` when the SAI supports no RIF statistic; the only trace is a NOTICE. After `counterpoll rif disable` and a reload, the CLI prints an empty table: the `No COUNTERS_RIF_NAME_MAP in the DB!` check in `intfstat` tests for `None` and is not reached with swsscommon. Should `counterpoll show` or `intfstat` say "not supported" or "disabled"? The same symptom was reported for Tomahawk and Trident2 in [sonic-buildimage #6877](https://github.com/sonic-net/sonic-buildimage/issues/6877). If yes, TC-1.1, TC-3.7, and TC-8.1 will check the new output.
-2. **Q2 KVM:** Does the VS SAI return RIF statistics that change with traffic? If yes, the value checks of sections 3, 6, and 7 can also run on KVM.
-3. **Q3 Stale keys (N5):** [sonic-swss #2193](https://github.com/sonic-net/sonic-swss/issues/2193) (stale `COUNTERS:<oid>` after a RIF is removed) is still open, but it was fixed by [sonic-swss #2199](https://github.com/sonic-net/sonic-swss/pull/2199) and the cleanup was moved to syncd by [sonic-swss #2488](https://github.com/sonic-net/sonic-swss/pull/2488). Can it be closed? TC-2.1 step 5 checks the deletion.
+1. **Q1 Unsupported platform (N1, resolved):** `counterpoll show` prints `RIF_STAT enable` and the CLI prints `N/A` when the SAI supports no RIF statistic; the only trace is a NOTICE. After `counterpoll rif disable` and a reload, the CLI prints an empty table: the `No COUNTERS_RIF_NAME_MAP in the DB!` check in `intfstat` tests for `None` and is not reached with swsscommon. Should `counterpoll show` or `intfstat` say "not supported" or "disabled"? The same symptom was reported for Tomahawk and Trident2 in [sonic-buildimage #6877](https://github.com/sonic-net/sonic-buildimage/issues/6877). If yes, TC-1.1, TC-3.7, and TC-8.1 will check the new output. **Answered:** yes, and the analysis is correct for a DUT: with the real swsscommon and an empty COUNTERS_DB, `intfstat` prints only the header (exit code 0), and `-i PortChannel101` gives the "missing" message (exit code 2). The mock DB of the sonic-utilities unit tests returns `None` here, so a unit test shows `No COUNTERS_RIF_NAME_MAP in the DB!`. A fix needs a unit test with an empty map. Until a fix is merged, TC-1.1, TC-3.7, and TC-8.1 check the current output.
+2. **Q2 KVM (resolved):** Does the VS SAI return RIF statistics that change with traffic? **Answered:** the `vs` SAI polls all 8 counters, but they stay `0`; the VPP SAI counts RIF packets, octets, and error packets (N12). The key checks run on `vs`, and the traffic cases of sections 3 and 6 also run on KVM VPP (see the [matrix](#topology-applicability-matrix)).
+3. **Q3 Stale keys (N5, resolved):** [sonic-swss #2193](https://github.com/sonic-net/sonic-swss/issues/2193) (stale `COUNTERS:<oid>` after a RIF is removed) is still open, but it was fixed by [sonic-swss #2199](https://github.com/sonic-net/sonic-swss/pull/2199) and the cleanup was moved to syncd by [sonic-swss #2488](https://github.com/sonic-net/sonic-swss/pull/2488). Can it be closed? TC-2.1 step 5 checks the deletion. **Answered (resolved):** yes. On master syncd deletes the three keys (sonic-sairedis `syncd/FlexCounter.cpp` [L4373-L4390](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L4373-L4390), [L5144-L5150](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L5144-L5150)).
 4. **Q4 Multi-ASIC CLI (N7):** Should `intfstat`, `show interfaces counters rif`, and `sonic-clear rifcounters` get a `-n` option like `counterpoll rif`?
 5. **Q5 VRF:** Is one check with a RIF in a non-default VRF wanted in section 3?
 6. **Q6 Telemetry:** The HLD describes a telemetry path for RIF counters. Is it covered by the gNMI suites, or should this plan add a case?
 7. **Q7 HLD:** Should the HLD be updated for the names of N6 (`intfstat`, `sonic-clear rifcounters`) and for the `-p` behavior of N2?
 8. **Q8 Egress drops:** On which platforms is an egress MTU drop counted in `SAI_ROUTER_INTERFACE_STAT_OUT_ERROR_PACKETS`? TC-4.2 records the result until this is known.
-9. **Q9 Tag fallback:** `intfstat -t TAG` uses the untagged snapshot when the tagged one does not exist (TC-7.3 step 4). Is this intended, or should it print the "does not exist" message?
+9. **Q9 Tag fallback (resolved):** `intfstat -t TAG` uses the untagged snapshot when the tagged one does not exist. Is this intended, or should it print the "does not exist" message? **Answered:** it is not intended. `portstat -t TAG` has no fallback and prints the message (sonic-utilities `scripts/portstat` [L236-L252](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/scripts/portstat#L236-L252)). The `intfstat` fallback came with [sonic-utilities #1732](https://github.com/sonic-net/sonic-utilities/pull/1732), which fixed `-i` after a global clear and does not mention tags. TC-7.7 expects the message and is marked `xfail` until `intfstat` is fixed.
 10. **Q10 Warm reboot:** Should RIF counters continue across a warm reboot? TC-8.3 records the result.
-11. **Q11 Plugin early return (N4):** Should `rif_rates.lua` skip only the RIF without counters (as a `goto continue` or an `if` around the body) instead of returning, as `port_rates.lua` does? The check was added by [sonic-swss #3218](https://github.com/sonic-net/sonic-swss/pull/3218). TC-6.2 step 4 then passes.
+11. **Q11 Plugin early return (N4, resolved):** Should `rif_rates.lua` skip only the RIF without counters (as a `goto continue` or an `if` around the body) instead of returning, as `port_rates.lua` does? The check was added by [sonic-swss #3218](https://github.com/sonic-net/sonic-swss/pull/3218). **Answered (resolved):** yes. `port_rates.lua` puts the body for one port in `compute_rate(port)`, so its `return` skips only that port (sonic-swss `orchagent/port_rates.lua` [L278-L360](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/orchagent/port_rates.lua#L278-L360)). The same change in `rif_rates.lua` fixes N4, and TC-6.4 then passes.
 
 ## References
 
