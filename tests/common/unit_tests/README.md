@@ -28,6 +28,17 @@ python3 -m pytest --noconftest \
 
 If your environment has the full sonic-mgmt test dependencies installed and you intentionally want global fixtures, you can remove `--noconftest`.
 
+### Thread-pool cleanup regression
+
+```bash
+python3 -m pytest --noconftest \
+  --confcutdir=tests/common/unit_tests \
+  tests/common/unit_tests/helpers/unit_test_multi_thread_utils.py -q
+```
+
+These tests load the helper by filename without loading the integration
+dependencies in `tests/common/__init__.py`. No `PYTHONPATH` setting is needed.
+
 ### DHCP relay cleanup regression
 
 `unit_test_dhcp_relay_cleanup.py` exercises both DHCP relay cleanup blocks with
