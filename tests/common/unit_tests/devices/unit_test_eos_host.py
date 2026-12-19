@@ -49,3 +49,24 @@ def test_failed_probe_is_retried():
             host.is_multiagent()
         assert host.is_multiagent() is True
     assert command.call_count == 2
+
+
+@pytest.mark.parametrize("output,expected_speed", [
+    ("Operational speed: 25G", "25000"),
+    ("Operational speed: 100G(forced)", "100000"),
+    ("Operational Speed: 10G(auto)", "10000"),
+    ("Operational Speed: 40G", "40000"),
+])
+def test_get_speed_parses_operational_speed(output, expected_speed):
+    """Return the operational speed as an Mbps string for each supported format."""
+    host = make_host()
+    with patch.object(host, "eos_command", return_value={"stdout": [output]}):
+        assert host.get_speed("Ethernet1") == expected_speed
+
+
+def test_get_speed_rejects_unparseable_speed():
+    """Raise a parsing error rather than returning an invalid speed."""
+    host = make_host()
+    with patch.object(host, "eos_command", return_value={"stdout": ["Operational Speed: unknown"]}):
+        with pytest.raises(Exception, match="Not able to extract interface Ethernet1 speed"):
+            host.get_speed("Ethernet1")
