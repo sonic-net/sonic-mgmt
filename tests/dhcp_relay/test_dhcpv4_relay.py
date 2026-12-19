@@ -10,7 +10,7 @@ from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_port
 from tests.ptf_runner import ptf_runner
 from tests.common.utilities import wait_until
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzerError
+from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer, LogAnalyzerError
 from tests.common.dhcp_relay_utils import (
         check_dhcpv4_socket_status,
         sonic_dhcpv4_flag_config_and_unconfig,
@@ -112,6 +112,7 @@ SINGLE_TOR_MODE = 'single'
 CLIENT_VRF_NAME = "Vrf01"   # Global macro for Client VRF
 MAX_HOP_COUNT = 16
 CONFIG_HOP_COUNT = 2
+DOWNSTREAM_RELAY_GIADDR = '192.0.2.1'  # RFC 5737 TEST-NET-1; a downstream relay never has a DUT address
 
 logger = logging.getLogger(__name__)
 
@@ -463,6 +464,7 @@ def test_dhcp_relay_agent_mode(
                     "kvm_support": True,
                     "relay_agent": relay_agent,
                     "agent_relay_mode": test_mode,
+                    "downstream_relay_giaddr": DOWNSTREAM_RELAY_GIADDR,
                     "downlink_vlan_iface_name": str(dhcp_relay['downlink_vlan_iface']['name']),
                 },
                 log_file=("/tmp/test_dhcp_relay_agent_mode.DHCPTest.{}.{}.log"
@@ -477,6 +479,110 @@ def test_dhcp_relay_agent_mode(
         # Restore the baseline DHCPV4_RELAY row shape that
         # enable_sonic_dhcpv4_relay_agent set up (dhcpv4_servers only,
         # no agent_relay_mode), by reusing the same helpers.
+        sonic_dhcp_relay_unconfig(duthost, dut_dhcp_relay_data)
+        sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data)
+
+
+# (agent_relay_mode, scenario, Option 82 copies expected in each relayed packet; None = nothing relayed)
+EXISTING_OPTION82_CASES = [
+    # A first-hop request should not carry Option 82; drop it whatever the mode.
+    ("discard", "first_hop_option82", None),
+    ("replace", "first_hop_option82", None),
+    ("forward", "first_hop_option82", None),
+    ("append", "first_hop_option82", None),
+    # A relayed request without Option 82 follows the mode: discard accepts no downstream relay,
+    # forward adds nothing, append and replace add this relay's Option 82.
+    ("discard", "chained_no_option82", None),
+    ("forward", "chained_no_option82", 0),
+    ("append", "chained_no_option82", 1),
+    ("replace", "chained_no_option82", 1),
+    # replace removes every existing Option 82, not only the first.
+    ("replace", "chained_two_option82", 1),
+]
+
+
+@pytest.mark.parametrize("agent_relay_mode,scenario,expected_option82_count", EXISTING_OPTION82_CASES)
+def test_dhcp_relay_existing_option82(
+        ptfhost,
+        dut_dhcp_relay_data,
+        validate_dut_routes_exist, testing_config,
+        setup_standby_ports_on_rand_unselected_tor,
+        rand_unselected_dut,
+        toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa: F811
+        relay_agent,    # noqa: F811
+        agent_relay_mode, scenario, expected_option82_count
+):
+    """
+    Verify how the relay handles a DISCOVER that already carries Option 82, or that another
+    relay forwarded without one.
+
+    - A first-hop request (giaddr 0) carrying Option 82 is dropped in every agent_relay_mode,
+      and the drop is logged.
+    - A relayed request (giaddr of a downstream relay) without Option 82 is dropped in discard,
+      forwarded unchanged in forward, and gets this relay's Option 82 in append and replace.
+    - replace leaves exactly one Option 82, this relay's, when the request carries two.
+    """
+    testing_mode, duthost = testing_config
+
+    try:
+        for dhcp_relay in dut_dhcp_relay_data:
+            vlan = str(dhcp_relay['downlink_vlan_iface']['name'])
+            dhcp_servers = ",".join(dhcp_relay['downlink_vlan_iface']['dhcp_server_addrs'])
+            duthost.shell(f'config dhcpv4_relay del {vlan}')
+            duthost.shell(f'config dhcpv4_relay add --dhcpv4-servers {dhcp_servers}'
+                          f' --agent-relay-mode {agent_relay_mode} {vlan}')
+            pytest_assert(wait_until(40, 5, 0, check_dhcpv4_socket_status, duthost, dut_dhcp_relay_data,
+                                     "sonic_dhcpv4_socket_check"), "dhcp4relay sockets are not ready")
+
+            drop_log = None
+            if scenario == "first_hop_option82":
+                drop_log = LogAnalyzer(ansible_host=duthost, marker_prefix="first_hop_option82")
+                drop_marker = drop_log.init()
+                drop_log.expect_regex = [
+                    r".*Dropping first-hop packet with pre-existing Option 82 on {}.*".format(vlan)
+                ]
+
+            ptf_runner(
+                ptfhost,
+                "ptftests",
+                "dhcp_relay_test.DHCPExistingOption82Test",
+                platform_dir="ptftests",
+                params={
+                    "hostname": duthost.hostname,
+                    "client_port_index": dhcp_relay['client_iface']['port_idx'],
+                    "other_client_port": repr(dhcp_relay['other_client_ports']),
+                    "client_iface_alias": str(dhcp_relay['client_iface']['alias']),
+                    "leaf_port_indices": repr(dhcp_relay['uplink_port_indices']),
+                    "num_dhcp_servers": len(dhcp_relay['downlink_vlan_iface']['dhcp_server_addrs']),
+                    "server_ip": dhcp_relay['downlink_vlan_iface']['dhcp_server_addrs'],
+                    "relay_iface_ip": str(dhcp_relay['downlink_vlan_iface']['addr']),
+                    "relay_iface_mac": str(dhcp_relay['downlink_vlan_iface']['mac']),
+                    "relay_iface_netmask": str(dhcp_relay['downlink_vlan_iface']['mask']),
+                    "dest_mac_address": BROADCAST_MAC,
+                    "client_udp_src_port": DEFAULT_DHCP_CLIENT_PORT,
+                    "switch_loopback_ip": dhcp_relay['switch_loopback_ip'],
+                    "downstream_relay_giaddr": DOWNSTREAM_RELAY_GIADDR,
+                    "uplink_mac": str(dhcp_relay['uplink_mac']),
+                    "host_mac": str(duthost.facts["router_mac"]),
+                    "testing_mode": testing_mode,
+                    "kvm_support": True,
+                    "relay_agent": relay_agent,
+                    "scenario": scenario,
+                    "expected_option82_count": expected_option82_count,
+                    "downlink_vlan_iface_name": vlan,
+                },
+                log_file=("/tmp/test_dhcp_relay_existing_option82.{}.{}.{}.log"
+                          .format(agent_relay_mode, scenario, vlan)),
+                is_python3=True
+            )
+
+            if drop_log:
+                drop_log.analyze(drop_marker)
+
+    except LogAnalyzerError as err:
+        logger.error("Expected first-hop Option 82 drop log was not found")
+        raise err
+    finally:
         sonic_dhcp_relay_unconfig(duthost, dut_dhcp_relay_data)
         sonic_dhcp_relay_config(duthost, dut_dhcp_relay_data)
 
@@ -974,6 +1080,7 @@ def test_dhcp_max_hop_count(ptfhost, dut_dhcp_relay_data, validate_dut_routes_ex
                     "relay_agent": relay_agent,
                     "agent_relay_mode": "append",
                     "max_hop_count": max_hop_count,
+                    "downstream_relay_giaddr": DOWNSTREAM_RELAY_GIADDR,
                     "downlink_vlan_iface_name": str(dhcp_relay['downlink_vlan_iface']['name']),
                 },
                 log_file=("/tmp/test_dhcp_max_hop_count.DHCPTest.{}.{}.log"
