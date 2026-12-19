@@ -393,7 +393,8 @@ def test_dhcp_relay_option82_suboptions(ptfhost, dut_dhcp_relay_data, validate_d
 @pytest.mark.parametrize("test_mode", [
                                     "discard",
                                     "replace",
-                                    "append"
+                                    "append",
+                                    "forward"
                                 ])
 def test_dhcp_relay_agent_mode(
         ptfhost,
@@ -417,6 +418,7 @@ def test_dhcp_relay_agent_mode(
         - "discard": Drops packets containing Option 82.
         - "replace": Replaces existing Option 82 with new data before forwarding.
         - "append": Appends a new Option 82 to packets that already have it.
+        - "forward": Forwards the packet with its existing Option 82 unchanged.
 
     Key Actions:
         - Configures the device under test (DUT) with the selected relay mode.

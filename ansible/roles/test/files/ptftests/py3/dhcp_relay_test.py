@@ -229,6 +229,10 @@ class DHCPTest(DataplaneBaseTest):
         self.option82 += struct.pack('BB', self.REMOTE_ID_SUBOPTION, len(remote_id_string))
         self.option82 += remote_id_string.encode('utf-8')
 
+        # Option 82 carried by a request from a downstream relay (agent_relay_mode tests):
+        # Circuit ID 'Vlan100' and Remote ID MAC 11:22:33:44:55:66.
+        self.downstream_option82 = b'\x01\x07Vlan100' + b'\x02\x06' + bytes.fromhex("112233445566")
+
         link_selection_added = False  # set below; dual-tor block skips SubOption 5 if set
 
         if self.relay_agent == "sonic-relay-agent":
@@ -338,16 +342,6 @@ class DHCPTest(DataplaneBaseTest):
                 discover_packet[scapy.IP].dst = self.switch_loopback_ip
                 discover_packet[scapy.IP].src = self.client_ip
         else:
-            # Sub-option 1: Circuit ID (VLAN 100)
-            # Circuit ID sub-option type 1, length 7, data 'Vlan100'
-            circuit_id = b'\x01' + bytes([7]) + b'Vlan100'
-
-            # Sub-option 2: Remote ID (MAC address)
-            # Remote ID sub-option type 2, length 6, MAC address
-            remote_id = b'\x02' + bytes([6]) + bytes.fromhex("112233445566")
-            # Combine the new sub-options for relay
-            relay_option82 = circuit_id + remote_id
-
             # The packet ingresses on a VLAN member port and is routed to Loopback0, so it must carry the
             # router MAC of the receiving interface. On dual-ToR the VLAN MAC is shared by both ToRs and
             # differs from the switch base MAC used on the uplinks.
@@ -358,7 +352,7 @@ class DHCPTest(DataplaneBaseTest):
             discover_packet[scapy.BOOTP].giaddr = self.downstream_relay_giaddr
             discover_packet[scapy.DHCP].options.insert(
                 discover_packet[scapy.DHCP].options.index("end"),
-                (82, relay_option82)
+                (82, self.downstream_option82)
             )
 
         return discover_packet
@@ -405,24 +399,16 @@ class DHCPTest(DataplaneBaseTest):
             dhcp_options = [('message-type', 'discover'), (82, self.option82), ('end')]
 
         elif self.agent_relay_mode == "append":
-            # Sub-option 1: Circuit ID (VLAN 100)
-            # Circuit ID sub-option type 1, length 7, data 'Vlan100'
-            circuit_id = b'\x01' + bytes([7]) + b'Vlan100'
-
-            # Sub-option 2: Remote ID (MAC address)
-            # Remote ID sub-option type 2, length 6, MAC address
-            remote_id = b'\x02' + bytes([6]) + bytes.fromhex("112233445566")
-
-            # Create two separate Option 82 entries (client and relay)
-            relay_option82 = circuit_id + remote_id  # Combine the new sub-options for relay
-
-            # Construct DHCP options with both client and relay Option 82
             dhcp_options = [
                 ('message-type', 'discover'),
-                (82, relay_option82),   # New Option 82 from the relay
-                (82, self.option82),  # Original Option 82 from the client
+                (82, self.downstream_option82),  # Kept from the downstream relay
+                (82, self.option82),  # Appended by this relay
                 ('end')
             ]
+
+        elif self.agent_relay_mode == "forward":
+            # Forwarded unchanged: only the downstream relay's Option 82.
+            dhcp_options = [('message-type', 'discover'), (82, self.downstream_option82), ('end')]
 
         else:
             dhcp_options = [('message-type', 'discover'),
