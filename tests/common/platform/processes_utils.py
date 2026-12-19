@@ -48,7 +48,12 @@ def get_docker_started_at(duthost, name):
     return (result.get("stdout") or "").strip()
 
 
-def check_pmon_uptime_minutes(duthost, minimal_runtime=6):
+PMON_MIN_UPTIME_MINUTES = 6
+# Margin past the threshold so a pmon that (re)started just before the test can still pass.
+PMON_READY_TIMEOUT_SECS = PMON_MIN_UPTIME_MINUTES * 60 + 120
+
+
+def check_pmon_uptime_minutes(duthost, minimal_runtime=PMON_MIN_UPTIME_MINUTES):
     """
     @summary: This function checks if pmon uptime is at least the minimal_runtime
     @return: True pmon has been running at least the minimal_runtime, False for otherwise
