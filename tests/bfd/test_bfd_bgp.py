@@ -539,8 +539,11 @@ def test_fast_failure_detection(bfd_cacl_allow, ignore_bfd_down_logs, version):
         pytest_assert(session['status'] == 'down' and session['diagnostic'] == 'control detection time expired',
                       '{}: session {}'.format(peer, session))
         bgp = bfd.bgp(peer)
-        pytest_assert(bgp.get('lastNotificationReason') == 'Cease/BFD Down',
-                      '{}: lastNotificationReason is {}'.format(peer, bgp.get('lastNotificationReason')))
+        # FRR 10.5 and later (202605, master) show the Cease that the DUT sends only as lastResetDueTo
+        pytest_assert(bgp.get('lastNotificationReason') == 'Cease/BFD Down' or
+                      bgp.get('lastResetDueTo') == 'BFD down initiated',
+                      '{}: lastResetDueTo is {}, lastNotificationReason is {}'.format(
+                          peer, bgp.get('lastResetDueTo'), bgp.get('lastNotificationReason')))
         time.sleep(5)
         pytest_assert(bfd.bgp(peer).get('bgpState') != 'Established',
                       '{}: BGP re-established while BFD is down (bfd strict)'.format(peer))
@@ -682,7 +685,7 @@ def test_cacl_without_rule(bfd_cacl_allow):
     """
     TC-3.1 step 3 (target behavior): without the BFD ACCEPT rule, the sessions come Up, because caclmgrd allows
     BFD when bfdd runs. In the default FRR mode the DUT addresses that match an ip2me DROP rule drop BFD
-    (host-services#538).
+    (https://github.com/sonic-net/sonic-host-services/issues/571).
     """
     bfd = bfd_cacl_allow
     duthost = bfd.duthost
@@ -725,7 +728,10 @@ def test_cacl_with_rule(bfd_cacl_allow):
 
 
 def test_cacl_rule_kept_after_caclmgrd_restart(bfd_cacl_allow, ignore_bfd_down_logs):
-    """TC-3.2 step 1 (target behavior): a caclmgrd restart keeps BFD allowed (host-services#538)."""
+    """
+    TC-3.2 step 1 (target behavior): a caclmgrd restart keeps BFD allowed
+    (https://github.com/sonic-net/sonic-host-services/issues/571).
+    """
     bfd = bfd_cacl_allow
     try:
         _restart_caclmgrd(bfd.duthost)
