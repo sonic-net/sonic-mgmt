@@ -6152,6 +6152,12 @@ vrf/test_vrf.py::TestVrfAclRedirect:
       - "'switch' in vars() and len([capabilities for capabilities in switch.values() if 'REDIRECT_ACTION' in capabilities]) == 0"
       - "asic_type in ['vs']"
 
+vrf/test_vrf.py::TestVrfLoopbackIntf::test_bgp_with_loopback:
+  xfail:
+    reason: "This test case may fail due to a known issue https://github.com/sonic-net/sonic-mgmt/issues/2637"
+    conditions:
+      - https://github.com/sonic-net/sonic-mgmt/issues/2637
+
 vrf/test_vrf.py::TestVrfWarmReboot::test_vrf_swss_warm_reboot:
   skip:
     reason: "Dualtor topology doesn't support advanced-reboot"
