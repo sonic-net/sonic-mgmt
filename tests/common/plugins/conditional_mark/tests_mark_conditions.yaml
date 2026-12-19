@@ -5655,8 +5655,11 @@ span:
 span/test_erspan_sampling_truncation.py:
   skip:
     reason: "ERSPAN sampling/truncation tests are not supported on the current platform/topology."
+    conditions_logical_operator: or
     conditions:
-      - "asic_gen != 'spc5' or topo_type not in ['t0', 't1']"
+      - "topo_type not in ['t0', 't1']"
+      # The t1-lag-vpp testbed reports the normalized topology name t1-lag.
+      - "asic_gen != 'spc5' and not (asic_type == 'vpp' and topo_name == 't1-lag')"
 
 # Gated on MIRROR_SESSION_HWSFLOW_CAPABLE instead of the span asic_type skip
 span/test_hwsflow_sampling_truncation.py:
