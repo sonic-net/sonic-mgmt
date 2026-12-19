@@ -14,11 +14,13 @@ from tests.common.utilities import wait_until
 from tests.common.errors import RunAnsibleModuleFail
 from collections import defaultdict
 from tests.common.connections.console_host import ConsoleHost, CONSOLE_LINECARD
+from tests.common.connections.line_watch import PortInUseException
 from tests.common.connections.linecard_console_conn import UnsupportedPlatformError
 from tests.common.utilities import get_dut_current_passwd, update_console_creds
 from tests.common.connections.base_console_conn import (
     CONSOLE_SSH_CISCO_CONFIG,
     CONSOLE_SSH_DIGI_CONFIG,
+    CONSOLE_SSH_RARITAN_CONFIG,
     CONSOLE_SSH_SONIC_CONFIG
 )
 import time
@@ -710,7 +712,8 @@ def create_linecard_console(supervisor, linecard_duthost, inv_files, creds):
         pytest.skip(f"Linecard console not supported: {str(e)}")
 
 
-def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_event=None):  # noqa: F811
+def get_duthost_console_params(duthost, localhost, conn_graph_facts, creds):
+    """ConsoleHost() keyword arguments for the DUT's console line, from the inventory and creds."""
     dut_hostname = duthost.hostname
     console_host = conn_graph_facts['device_console_info'][dut_hostname]['ManagementIp']
     if "/" in console_host:
@@ -718,17 +721,12 @@ def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_e
     console_port = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['peerport']
     console_type = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['type']
     console_auth_type = conn_graph_facts['device_console_info'][dut_hostname].get('AuthType', "")
-    console_menu_type = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['menu_type']
     console_username = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['proxy']
     console_device = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['peerdevice']
+    console_direct_ssh_port = conn_graph_facts['device_console_link'][dut_hostname]['ConsolePort']['direct_ssh_port']
 
     console_type = f"console_{console_type}"
     update_console_creds(creds, console_auth_type)
-
-    if console_menu_type and console_menu_type.lower() != "n/a":
-        console_menu_type = f"{console_type}_{console_menu_type}"
-    else:
-        console_menu_type = console_type
 
     # console password and sonic_password are lists, which may contain more than one password
     # ansible-core >= 2.21: variable_manager._hostvars is None outside of a play run (it stays
@@ -763,41 +761,69 @@ def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_e
             f"Could not resolve current DUT console password, using default "
             f"order: {e}")
 
-    # Attempt to clear the console port
-    try:
-        duthost_clear_console_port(
-            menu_type=console_menu_type,
-            console_host=console_host,
-            console_port=console_port,
-            console_username=console_username,
-            console_password=creds['console_password'][console_type],
-            enable_password=creds["console_enable_passwd"].get(console_type)
-        )
-    except Exception as e:
-        logger.warning(f"Issue trying to clear console port: {e}")
+    return dict(
+        console_type=console_type,
+        console_host=console_host,
+        console_port=console_port,
+        sonic_username=creds["sonicadmin_user"],
+        sonic_password=sonic_password,
+        console_username=console_username,
+        console_password=creds["console_password"][console_type],
+        console_device=console_device,
+        console_direct_ssh_port=console_direct_ssh_port,
+    )
+
+
+def get_duthost_console_clear_params(duthost, conn_graph_facts, creds, console_params):
+    """duthost_clear_console_port() keyword arguments for the DUT's console line. console_params is
+    what get_duthost_console_params() returns."""
+    console_type = console_params["console_type"]
+    menu_type = conn_graph_facts['device_console_link'][duthost.hostname]['ConsolePort']['menu_type']
+    if menu_type and menu_type.lower() != "n/a":
+        menu_type = f"{console_type}_{menu_type}"
+    else:
+        menu_type = console_type
+    return dict(
+        menu_type=menu_type,
+        console_host=console_params["console_host"],
+        console_port=console_params["console_port"],
+        console_username=console_params["console_username"],
+        console_password=console_params["console_password"],
+        enable_password=creds["console_enable_passwd"].get(console_type),
+    )
+
+
+def create_duthost_console(duthost, localhost, conn_graph_facts, creds, cancel_event=None,  # noqa: F811
+                           attempts=3, clear_port=True, console_params=None):
+    """
+    Log in to the DUT console, up to attempts tries. console_params is what
+    get_duthost_console_params() returns; pass it to skip working it out again.
+    """
+    if console_params is None:
+        console_params = get_duthost_console_params(duthost, localhost, conn_graph_facts, creds)
 
     # Set up console host
-    for attempt in range(1, 4):
+    for attempt in range(1, attempts + 1):
         try:
-            return ConsoleHost(
-                console_type=console_type,
-                console_host=console_host,
-                console_port=console_port,
-                sonic_username=creds["sonicadmin_user"],
-                sonic_password=sonic_password,
-                console_username=console_username,
-                console_password=creds["console_password"][console_type],
-                console_device=console_device,
-                cancel_event=cancel_event,
-            )
+            return ConsoleHost(cancel_event=cancel_event, **console_params)
         except Exception as e:
-            logger.warning(f"Attempt {attempt}/3 failed: {e}")
+            # A busy line: clear the console port, then redo this try and the ones left, without clearing again
+            if clear_port and isinstance(e, PortInUseException):
+                logger.warning(f"Console port {console_params['console_port']} is busy, clearing it: {e}")
+                clear_params = get_duthost_console_clear_params(duthost, conn_graph_facts, creds, console_params)
+                try:
+                    duthost_clear_console_port(**clear_params)
+                except Exception as clear_error:
+                    logger.warning(f"Issue trying to clear console port: {clear_error}")
+                return create_duthost_console(duthost, localhost, conn_graph_facts, creds,
+                                              cancel_event=cancel_event, attempts=attempts - attempt + 1,
+                                              clear_port=False, console_params=console_params)
+            logger.warning(f"Attempt {attempt}/{attempts} failed: {e}")
             # Back off so rapid retries do not trip the DUT serial-getty start limit.
-            if attempt < 3:
+            if attempt < attempts:
                 time.sleep(CONSOLE_RECONNECT_BACKOFF_SECS)
             continue
-    else:
-        raise Exception("Failed to set up connection to console port. See warning logs for details.")
+    raise Exception("Failed to set up connection to console port. See warning logs for details.")
 
 
 def creds_on_dut(duthost):
@@ -834,6 +860,7 @@ def creds_on_dut(duthost):
     cred_vars = [
         "sonicadmin_user",
         "sonicadmin_password",
+        "sonic_password",
         "docker_registry_host",
         "docker_registry_username",
         "docker_registry_password",
@@ -1018,6 +1045,10 @@ def duthost_clear_console_port(
                 # failed 'clear line' (e.g. invalid port) could otherwise still look like success.
                 (f'clear line {console_port}', r'\[confirm\]'),    # Clear DUT console port
                 ('', r'\[OK\]')                                     # Confirm selection
+            ],
+            CONSOLE_SSH_RARITAN_CONFIG: [
+                ('maintenance', "Maintenance"),
+                (f'logoff port {console_port}', 'Force log off successful.')
             ],
         }
 

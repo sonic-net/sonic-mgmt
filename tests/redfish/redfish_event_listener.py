@@ -16,6 +16,7 @@ Two ways to run it:
 """
 import argparse
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -39,13 +40,33 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class EventReceiver(ThreadingHTTPServer):
+    """HTTP server recording every POST.
+
+    The default bind address ``::`` accepts IPv6 and IPv4 connections on one
+    socket, so the same endpoint serves a BMC whose management network is
+    IPv4, IPv6 or both. On a host without IPv6 it falls back to ``0.0.0.0``.
+    """
     daemon_threads = True
 
-    def __init__(self, host="0.0.0.0", port=0, output=None):
-        super().__init__((host, port), _Handler)
+    def __init__(self, host="::", port=0, output=None):
+        self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        try:
+            super().__init__((host, port), _Handler)
+        except OSError:
+            if host != "::":
+                raise
+            # No IPv6 on this host: serve IPv4 only.
+            self.address_family = socket.AF_INET
+            super().__init__(("0.0.0.0", port), _Handler)
         self._lock = threading.Lock()
         self._events = []
         self._output = output
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6:
+            # Dual stack: also accept IPv4 peers (seen as ::ffff:a.b.c.d).
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
 
     @property
     def port(self):
@@ -73,7 +94,8 @@ class EventReceiver(ThreadingHTTPServer):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
-    parser.add_argument("--bind", default="0.0.0.0")
+    parser.add_argument("--bind", default="::",
+                        help="address to listen on; the default accepts IPv6 and IPv4")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--output", required=True, help="append one JSON line per received POST")
     args = parser.parse_args(argv)

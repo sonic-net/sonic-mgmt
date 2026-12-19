@@ -2,7 +2,7 @@ import logging
 
 from ..device_mocker import DeviceMocker
 from pkg_resources import parse_version
-from tests.common.mellanox_data import get_platform_data, get_hw_management_version
+from tests.common.mellanox_data import SWITCH_MODELS, get_hw_management_version
 from tests.common.helpers.pdb_mocker import PdbData
 from tests.common.helpers.mellanox_thermal_control_test_helper import MockerHelper, FanDrawerData, FanData, \
     FAN_NAMING_RULE
@@ -95,21 +95,35 @@ class MellanoxDeviceMocker(DeviceMocker):
         self.asic_data = AsicData(self.mock_helper)
         naming_rule = FAN_NAMING_RULE['fan']
         self.fan_drawer_data = FanDrawerData(self.mock_helper, naming_rule, 1)
+        self.fan_drawer_data.platform_data = self._get_platform_data()
         self.fan_data = FanData(self.mock_helper, naming_rule, 1)
-
-        platform_data = get_platform_data(dut)
-        self.psu_data = None
-        for i in range(platform_data['psus']['number']):
-            psu_data = PsuData(self.mock_helper, i + 1)
-            if psu_data.power_on and self.psu_data is None:
-                self.psu_data = psu_data
-            if psu_data.power_on and psu_data.is_temperature_supported():
-                self.psu_data = psu_data
-                break
-        if self.psu_data is None:
-            raise RuntimeError('No powered PSU found for system health mocking')
-
+        self._psu_data = None
+        self._psu_initialized = False
         self.pdb_data = self._init_pdb_data()
+
+    def _get_platform_data(self):
+        return SWITCH_MODELS[self.mock_helper.dut.facts['platform']]
+
+    def _get_psu_data(self):
+        if not self._psu_initialized:
+            platform_data = self._get_platform_data()
+            psu_num = platform_data['psus']['number']
+            selected_psu = None
+            for i in range(psu_num):
+                psu_data = PsuData(self.mock_helper, i + 1)
+                if psu_data.power_on and selected_psu is None:
+                    selected_psu = psu_data
+                if psu_data.power_on and psu_data.is_temperature_supported():
+                    selected_psu = psu_data
+                    break
+            if psu_num > 0 and selected_psu is None:
+                raise RuntimeError('No powered PSU found for system health mocking')
+            self._psu_data = selected_psu
+            self._psu_initialized = True
+        return self._psu_data
+
+    def _has_fans(self):
+        return self._get_platform_data()['fans']['number'] > 0
 
     def _init_pdb_data(self):
         for i in range(1, 5):
@@ -123,9 +137,8 @@ class MellanoxDeviceMocker(DeviceMocker):
         self.mock_helper.deinit()
 
     def mock_fan_presence(self, status):
-        platform_data = get_platform_data(self.mock_helper.dut)
-        always_present = not platform_data['fans']['hot_swappable']
-        if always_present:
+        platform_data = self._get_platform_data()
+        if platform_data['fans']['number'] <= 0 or not platform_data['fans']['hot_swappable']:
             return False, None
 
         value = 1 if status else 0
@@ -133,11 +146,17 @@ class MellanoxDeviceMocker(DeviceMocker):
         return True, self.fan_data.name
 
     def mock_fan_status(self, status):
+        if not self._has_fans():
+            return False, None
+
         value = 0 if status else 1
         self.fan_data.mock_status(value)
         return True, self.fan_data.name
 
     def mock_fan_speed(self, good):
+        if not self._has_fans():
+            return False, None
+
         if good:
             actual_speed = MellanoxDeviceMocker.TARGET_SPEED_VALUE
         else:
@@ -157,31 +176,41 @@ class MellanoxDeviceMocker(DeviceMocker):
         return True
 
     def mock_psu_presence(self, status):
-        platform_data = get_platform_data(self.mock_helper.dut)
-        always_present = not platform_data['psus']['hot_swappable']
-        if always_present:
+        platform_data = self._get_platform_data()
+        if platform_data['psus']['number'] <= 0 or not platform_data['psus']['hot_swappable']:
             return False, None
 
-        self.psu_data.mock_presence(1 if status else 0)
-        return True, self.psu_data.name
+        psu_data = self._get_psu_data()
+        if psu_data is None:
+            return False, None
+
+        psu_data.mock_presence(1 if status else 0)
+        return True, psu_data.name
 
     def mock_psu_status(self, status):
-        self.psu_data.mock_status(1 if status else 0)
-        return True, self.psu_data.name
-
-    def mock_psu_temperature(self, good):
-        platform_data = get_platform_data(self.mock_helper.dut)
-        always_present = not platform_data['psus']['hot_swappable']
-        if always_present:
+        psu_data = self._get_psu_data()
+        if psu_data is None:
             return False, None
 
-        threshold = self.psu_data.get_psu_temperature_threshold()
+        psu_data.mock_status(1 if status else 0)
+        return True, psu_data.name
+
+    def mock_psu_temperature(self, good):
+        platform_data = self._get_platform_data()
+        if platform_data['psus']['number'] <= 0 or not platform_data['psus']['hot_swappable']:
+            return False, None
+
+        psu_data = self._get_psu_data()
+        if psu_data is None:
+            return False, None
+
+        threshold = psu_data.get_psu_temperature_threshold()
         if good:
             value = threshold - 1000
         else:
             value = threshold + 1000
-        self.psu_data.mock_temperature(value)
-        return True, self.psu_data.name
+        psu_data.mock_temperature(value)
+        return True, psu_data.name
 
     def mock_psu_voltage(self, good):
         # Not Supported for now
@@ -212,7 +241,7 @@ class MellanoxDeviceMocker(DeviceMocker):
         return True, self.pdb_data.name
 
     def mock_fan_direction(self, good):
-        platform_data = get_platform_data(self.mock_helper.dut)
+        platform_data = self._get_platform_data()
         drawer_num = platform_data['fans']['number']
         if drawer_num < 2:
             return False, None

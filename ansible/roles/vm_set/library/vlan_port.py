@@ -2,6 +2,9 @@
 
 import subprocess
 import logging
+import os
+import re
+import shlex
 import traceback
 
 from ansible.module_utils.basic import AnsibleModule
@@ -24,6 +27,7 @@ EXAMPLES = '''
 DOCUMENTATION = '''
     - external_port: external port
     - vlan_ids:      vlan list
+    - ptf_name:      optional target PTF container for already-bound VLANs
 '''
 
 CMD_DEBUG_FNAME = '/tmp/vlan_port.cmds.txt'
@@ -37,9 +41,10 @@ logging.basicConfig(
 
 
 class VlanPort(object):
-    def __init__(self, external_port, vlan_ids):
+    def __init__(self, external_port, vlan_ids, ptf_name=None):
         self.external_port = external_port
         self.vlan_ids = vlan_ids
+        self.ptf_name = ptf_name
 
         return
 
@@ -52,16 +57,19 @@ class VlanPort(object):
     def create_vlan_port(self, port, vlan_id):
         vlan_port = "%s.%d" % (port, vlan_id)
         existing_vlan_intf = VlanPort.get_vlan_intf(port, vlan_id)
-        if existing_vlan_intf is not None:
+        if existing_vlan_intf == vlan_port:
+            VlanPort.iface_up(vlan_port)
+            return
+        elif existing_vlan_intf is not None:
             self.destroy_vlan_port(existing_vlan_intf)
         elif VlanPort.iface_exists(vlan_port):
-            self.destroy_vlan_port(vlan_port)
+            raise ValueError("Interface %s exists but is not VLAN %d on %s" % (vlan_port, vlan_id, port))
 
         try:
             VlanPort.cmd('ip link add link %s name %s type vlan id %d' % (port, vlan_port, vlan_id))
         except Exception as detail:
             # Allow benign races where another process created the interface.
-            if VlanPort.iface_exists(vlan_port):
+            if VlanPort.get_vlan_intf(port, vlan_id) == vlan_port:
                 logging.debug("VLAN interface %s already exists after add failure: %s", vlan_port, detail)
             else:
                 raise
@@ -76,9 +84,47 @@ class VlanPort(object):
 
         return
 
+    def ptf_pid(self):
+        if not self.ptf_name:
+            raise ValueError("A target PTF container is required")
+        pid = int(VlanPort.cmd(
+            "docker inspect --type container --format '{{.State.Pid}}' %s" % shlex.quote(self.ptf_name)).strip())
+        if pid <= 0:
+            raise ValueError("Target PTF container %s is not running" % self.ptf_name)
+        return pid
+
+    def list_ptf_ports(self):
+        pid = self.ptf_pid()
+        allowed = {int(vid) for vid in self.vlan_ids.values()}
+        return {
+            name[3:]: vid
+            for name, vid in self.get_vlan_interfaces(self.external_port, pid).items()
+            if vid in allowed and name.startswith("eth") and name[3:].isdigit()
+        }
+
     def create_vlan_ports(self):
-        for vlan_id in self.vlan_ids.values():
-            self.create_vlan_port(self.external_port, vlan_id)
+        if self.ptf_name is None:
+            for vlan_id in self.vlan_ids.values():
+                self.create_vlan_port(self.external_port, vlan_id)
+            return
+        pid = self.ptf_pid()
+        desired = {"eth%d" % int(index): int(vid) for index, vid in self.vlan_ids.items()}
+        existing = self.get_vlan_interfaces(self.external_port, pid)
+        reused = set()
+        for name, vid in existing.items():
+            if not re.fullmatch(r"eth(0|[1-9][0-9]*)", name):
+                if vid in desired.values():
+                    raise ValueError("Generic PTF VLAN %d is already bound to %s" % (vid, name))
+                continue
+            vlan_port = "%s.%d" % (self.external_port, vid)
+            if desired.get(name) == vid and not VlanPort.iface_exists(vlan_port):
+                reused.add(vid)
+                continue
+            VlanPort.iface_down(name, pid=pid)
+            VlanPort.cmd("nsenter -t %d -n ip link del %s" % (pid, shlex.quote(name)))
+        for vid in desired.values():
+            if vid not in reused:
+                self.create_vlan_port(self.external_port, vid)
 
     def remove_vlan_ports(self):
         for vlan_id in self.vlan_ids.values():
@@ -122,13 +168,24 @@ class VlanPort(object):
         return bool(iface)
 
     @staticmethod
-    def get_vlan_intf(port, vlan_id):
-        out = VlanPort.cmd('cat /proc/net/vlan/config', ignore_error=True)
+    def get_vlan_intf(port, vlan_id, pid=None):
+        return next((name for name, vid in VlanPort.get_vlan_interfaces(port, pid).items()
+                     if vid == int(vlan_id)), None)
+
+    @staticmethod
+    def get_vlan_interfaces(port, pid=None):
+        command = 'cat /proc/net/vlan/config'
+        if pid is not None:
+            if not os.path.exists('/proc/net/vlan/config'):
+                return {}
+            command = 'nsenter -t %d -n %s' % (pid, command)
+        out = VlanPort.cmd(command, ignore_error=pid is None)
         if not out.strip():
             logging.debug(
                 "VLAN config /proc/net/vlan/config is unavailable or empty; 8021q module may not be loaded")
-            return None
+            return {}
 
+        interfaces = {}
         lines = out.splitlines()
         for line in lines:
             if '|' not in line:
@@ -146,12 +203,11 @@ class VlanPort(object):
                 continue
 
             try:
-                if int(config_vlan_id) == int(vlan_id):
-                    return vlan_intf
+                interfaces[vlan_intf] = int(config_vlan_id)
             except ValueError:
                 continue
 
-        return None
+        return interfaces
 
     @staticmethod
     def iface_updown(iface_name, state, pid):
@@ -184,9 +240,10 @@ class VlanPort(object):
 def main():
 
     module = AnsibleModule(argument_spec=dict(
-        cmd=dict(required=True, choices=['create', 'remove', 'list']),
+        cmd=dict(required=True, choices=['create', 'remove', 'list', 'list_ptf']),
         external_port=dict(required=True, type='str'),
         vlan_ids=dict(required=True, type='dict'),
+        ptf_name=dict(type='str'),
     ))
 
     # log separator
@@ -199,8 +256,11 @@ def main():
 
     fp_ports = {}
 
-    vp = VlanPort(external_port, vlan_ids)
+    vp = VlanPort(external_port, vlan_ids, ptf_name=module.params['ptf_name'])
     try:
+        if cmd == "list_ptf":
+            module.exit_json(changed=False, ptf_vlan_map=vp.list_ptf_ports())
+            return
         vp.up_external_port()
         if cmd == "create":
             vp.create_vlan_ports()
