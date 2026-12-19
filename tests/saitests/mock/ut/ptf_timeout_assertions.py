@@ -1,8 +1,8 @@
 """
 Shared assertions that a PTF test-case timeout ends a probe run.
 
-Each assertion reads Timeout off the module under test, so the class raised is the
-one that module's own handler names.
+Each assertion uses Timeout from the module under test, so the class raised is
+the one that module's own handler names.
 """
 
 import sys
@@ -32,13 +32,12 @@ def assert_algorithm_propagates_ptf_timeout(timeout, algorithm_cls, **run_kwargs
     observer.on_error.assert_not_called()
 
 
-def assert_executor_propagates_ptf_timeout(module, executor, *check_args, **check_kwargs):
+def assert_executor_propagates_ptf_timeout(module_name, timeout, executor, *check_args, **check_kwargs):
     """Assert check() re-raises a PTF timeout raised while reading counters."""
     ports = {"src": {24: "mock_port_24"}, "dst": {28: "mock_port_28"}}
 
-    with patch.object(module, 'port_list', ports), \
-            patch.object(module, 'sai_thrift_read_port_counters',
-                         side_effect=module.Timeout.TimeoutError()), \
-            patch.object(module.time, 'sleep'):
-        with pytest.raises(module.Timeout.TimeoutError):
+    with patch(f'{module_name}.port_list', ports), \
+            patch(f'{module_name}.sai_thrift_read_port_counters', side_effect=timeout.TimeoutError()), \
+            patch(f'{module_name}.time.sleep'):
+        with pytest.raises(timeout.TimeoutError):
             executor.check(*check_args, **check_kwargs)

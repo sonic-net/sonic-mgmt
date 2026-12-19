@@ -442,16 +442,16 @@ class TestIngressDropProbingExecutor:
     @pytest.mark.order(8834)
     def test_check_propagates_ptf_timeout(self):
         """Test the PTF test-case timeout ends the run instead of being reported as a failure"""
-        import ingress_drop_probing_executor
+        from ingress_drop_probing_executor import IngressDropProbingExecutor, Timeout
 
-        executor = ingress_drop_probing_executor.IngressDropProbingExecutor(
+        executor = IngressDropProbingExecutor(
             ptftest=self.mock_ptftest,
             observer=self.observer,
             verbose=True
         )
 
         assert_executor_propagates_ptf_timeout(
-            ingress_drop_probing_executor, executor, 24, 28, 1000)
+            'ingress_drop_probing_executor', Timeout, executor, 24, 28, 1000)
 
     @pytest.mark.order(8817)
     @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})

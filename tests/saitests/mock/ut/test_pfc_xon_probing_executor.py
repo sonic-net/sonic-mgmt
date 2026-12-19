@@ -350,13 +350,13 @@ class TestPfcXonExecutorCheckFlow:
     @pytest.mark.order(8854)
     def test_check_propagates_ptf_timeout(self):
         """Test the PTF test-case timeout ends the run instead of being reported as a failure"""
-        import pfc_xon_probing_executor
+        from pfc_xon_probing_executor import PfcXonProbingExecutor, Timeout
 
-        ex = pfc_xon_probing_executor.PfcXonProbingExecutor(
+        ex = PfcXonProbingExecutor(
             ptftest=self.ptf, observer=self.observer, pfcxoff_point=1000, holder_port=29)
 
         assert_executor_propagates_ptf_timeout(
-            pfc_xon_probing_executor, ex, 24, 28, value=5, pg=3)
+            'pfc_xon_probing_executor', Timeout, ex, 24, 28, value=5, pg=3)
 
 
 class TestPfcXonExecutorMultipleAttempts:
