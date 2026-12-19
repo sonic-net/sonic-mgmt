@@ -9,7 +9,7 @@ from apis.system.basic import replace_line_in_file, service_operations
 from apis.system.connection import execute_command
 import apis.routing.ip as ip_api
 
-from utilities.common import filter_and_select, to_string, remove_last_line_from_string
+from utilities.common import filter_and_select, to_string
 from utilities.common import process_popen, get_query_params, make_list
 import utilities.utils as utils_obj
 
@@ -1715,14 +1715,11 @@ def verify_trans_info(dut):
     To verify the transciever info is present
     :return:
     """
-    cmd = "redis-cli -n 6 keys TRANSCEIVER_DOM_SENSOR*"
-    output = st.config(dut, cmd, skip_error_check=True)
-    output = remove_last_line_from_string(output)
+    cmd = ("output=$(sudo sonic-db-cli -s STATE_DB keys 'TRANSCEIVER_DOM_SENSOR|*') "
+           "&& printf '%s\\n' \"$output\"")
+    output = st.config(dut, cmd, skip_error_check=True, sudo=False, split_cmds=False)
     st.log(output)
-
-    if output in ["(empty list or set)", "(empty array)"]:
-        return False
-    return True
+    return any(re.fullmatch(r"TRANSCEIVER_DOM_SENSOR\|[^\s|]+", line.strip()) for line in (output or "").splitlines())
 
 
 def snmp_int_trap(dut, interface, **kwargs):
