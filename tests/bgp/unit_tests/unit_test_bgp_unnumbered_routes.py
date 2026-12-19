@@ -1,0 +1,184 @@
+"""Regressions for FRR's two explicit interface locations in BGP route JSON."""
+import ast
+import ipaddress
+from pathlib import Path
+import re
+from unittest.mock import Mock
+
+import pytest
+
+
+MODULE = Path(__file__).resolve().parents[1] / "bgp_unnumbered_helpers.py"
+
+
+@pytest.fixture
+def route_uses_peer():
+    names = {"_address", "_best_paths", "_route_uses_peer"}
+    tree = ast.parse(MODULE.read_text())
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert {node.name for node in nodes} == names
+    namespace = {"ipaddress": ipaddress}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MODULE), "exec"), namespace)
+    return namespace["_route_uses_peer"]
+
+
+@pytest.fixture
+def route():
+    return {"paths": [{
+        "valid": True,
+        "bestpath": {"overall": True, "selectionReason": "First path received"},
+        "fibInstalled": True,
+        "nexthops": [
+            {"ip": "fe80::2", "afi": "ipv6", "scope": "link-local", "accessible": True},
+            {"ip": "fe80::2", "afi": "ipv6", "scope": "link-local", "accessible": True, "used": True},
+        ],
+        "peer": {"peerId": "fe80::2", "routerId": "192.0.2.1", "interface": "Ethernet0", "type": "external"},
+    }]}
+
+
+@pytest.fixture
+def peer():
+    return {"unnumbered": True, "keys": {4: "Ethernet0", 6: "Ethernet0"}}
+
+
+def test_frr_peer_interface_without_nexthop_interface(route_uses_peer, route, peer):
+    assert route_uses_peer(route, peer)
+
+
+def test_explicit_nexthop_interface_remains_supported(route_uses_peer, route, peer):
+    del route["paths"][0]["peer"]["interface"]
+    for nexthop in route["paths"][0]["nexthops"]:
+        nexthop["interfaceName"] = "Ethernet0"
+    assert route_uses_peer(route, peer)
+
+
+def test_missing_interface_evidence_is_rejected(route_uses_peer, route, peer):
+    del route["paths"][0]["peer"]["interface"]
+    assert not route_uses_peer(route, peer)
+
+
+def test_conflicting_peer_interface_is_rejected(route_uses_peer, route, peer):
+    route["paths"][0]["peer"]["interface"] = "Ethernet4"
+    for nexthop in route["paths"][0]["nexthops"]:
+        nexthop["interfaceName"] = "Ethernet0"
+    assert not route_uses_peer(route, peer)
+
+
+def test_conflicting_nexthop_interface_is_rejected(route_uses_peer, route, peer):
+    for nexthop in route["paths"][0]["nexthops"]:
+        nexthop["interfaceName"] = "Ethernet4"
+    assert not route_uses_peer(route, peer)
+
+
+@pytest.mark.parametrize("address", ["2001:db8::2", "192.0.2.2"])
+def test_non_link_local_nexthop_is_rejected(route_uses_peer, route, peer, address):
+    for nexthop in route["paths"][0]["nexthops"]:
+        nexthop["ip"] = address
+    assert not route_uses_peer(route, peer)
+
+
+@pytest.mark.parametrize("state", ["invalid", "not-best"])
+def test_non_selected_bgp_path_is_rejected(route_uses_peer, route, peer, state):
+    if state == "invalid":
+        route["paths"][0]["valid"] = False
+    else:
+        route["paths"][0]["bestpath"]["overall"] = False
+    assert not route_uses_peer(route, peer)
+
+
+def test_identical_link_local_on_other_interface_is_rejected(route_uses_peer, route, peer):
+    peer["keys"] = {4: "Ethernet4", 6: "Ethernet4"}
+    assert not route_uses_peer(route, peer)
+    route["paths"][0]["peer"]["interface"] = "Ethernet4"
+    assert route_uses_peer(route, peer)
+
+
+@pytest.mark.parametrize(("scenario", "missing", "ready"), [
+    ("confed_boundary", "external-export", True),
+    ("confed_boundary", "external-default", False),
+    ("confed_boundary", "external-exact-next-hop", False),
+    ("confed_boundary", "external-exact-not-advertised", False),
+    ("confed_boundary", "internal-export", True),
+    ("confed_boundary", "both-exports", True),
+    ("confed_boundary", "both-exports-wrong-internal-default", False),
+    ("confed_boundary", "dut-path", False),
+    ("plain", "external-export", False),
+])
+def test_boundary_exact_export_takes_precedence_over_default(scenario, missing, ready):
+    names = {"_routes_ready"}
+    nodes = [node for node in ast.parse(MODULE.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name in names]
+    internal, external = [
+        {"name": name, "keys": {4: key}, "loopbacks": {4: (prefix.split("/")[0], prefix)}, "unnumbered": False}
+        for name, key, prefix in [
+            ("internal", "192.0.2.1", "198.51.100.1/32"),
+            ("external", "192.0.2.2", "198.51.100.2/32"),
+        ]
+    ]
+    internal["unnumbered"] = True
+    no_internal_export = missing in ("internal-export", "both-exports", "both-exports-wrong-internal-default")
+    no_external_export = missing in (
+        "external-export", "external-default", "external-exact-not-advertised",
+        "both-exports", "both-exports-wrong-internal-default",
+    )
+
+    def vtysh(_, command):
+        if command.endswith("advertised-routes json"):
+            if internal["keys"][4] in command.split():
+                return {"advertisedRoutes": {} if no_internal_export else {"198.51.100.2/32": {}}}
+            advertised = {} if no_external_export else {"198.51.100.1/32": {}}
+            return {"advertisedRoutes": advertised}
+        return {"paths": []} if missing == "dut-path" and "198.51.100.1/32" in command else {"paths": [{}]}
+
+    eos_uses_dut = Mock(side_effect=lambda peer, _: peer is internal or missing != "external-exact-next-hop")
+    default_uses_dut = Mock(side_effect=lambda peer, _: missing != "external-default"
+                            and (peer is external or missing != "both-exports-wrong-internal-default"))
+    namespace = {
+        "_sessions_ready": Mock(return_value=True), "_vtysh_json": Mock(side_effect=vtysh),
+        "_route_uses_peer": lambda route, peer: bool(route["paths"]), "_eos_uses_dut": eos_uses_dut,
+        "_eos_route_entry": Mock(return_value={} if missing == "external-exact-not-advertised" else None),
+        "_eos_default_uses_dut": default_uses_dut,
+        "logger": Mock(),
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MODULE), "exec"), namespace)
+    assert namespace["_routes_ready"](None, [internal, external], 4, scenario) is ready
+    if ready and missing == "external-export":
+        eos_uses_dut.assert_called_once_with(internal, "198.51.100.2/32")
+    if missing.startswith("both-exports"):
+        assert [call.args for call in default_uses_dut.call_args_list] == [
+            (external, "198.51.100.1/32"), (internal, "198.51.100.2/32"),
+        ]
+
+
+@pytest.mark.parametrize(("prefix", "default", "dut_ip", "other_ip"), [
+    ("198.51.100.1/32", "0.0.0.0/0", "192.0.2.1", "192.0.2.2"),
+    ("2001:db8:1::1/128", "::/0", "2001:db8::1", "2001:db8::2"),
+])
+@pytest.mark.parametrize("unnumbered", [False, True])
+def test_default_must_be_effective_and_use_dut_next_hops(prefix, default, dut_ip, other_ip, unnumbered):
+    names = {"_eos_default_uses_dut", "_eos_vias_use_dut", "_dut_next_hops", "_eos_interface_name"}
+    nodes = [node for node in ast.parse(MODULE.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name in names]
+    if unnumbered:
+        dut_ip, other_ip = "fe80::1", "fe80::2"
+    namespace = {"ipaddress": ipaddress, "re": re, "_address": ipaddress.ip_address, "pytest_assert": Mock()}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MODULE), "exec"), namespace)
+    uses_dut = namespace["_eos_default_uses_dut"]
+    via = {"nexthopAddr": dut_ip, "interface": "Ethernet1"}
+    routes = {default: {"vias": [via]}}
+    cli = Mock(return_value={"stdout": [{"vrfs": {"default": {"routes": routes}}}]})
+    peer = {"host": Mock(eos_command=cli), "dut_addresses": {ipaddress.ip_address(dut_ip)},
+            "unnumbered": unnumbered, "eos_interface": "Et1"}
+    assert uses_dut(peer, prefix)
+    destination = ipaddress.ip_network(prefix).network_address
+    command = f"show {'ip' if destination.version == 4 else 'ipv6'} route {destination}"
+    cli.assert_called_once_with(commands=[{"command": command, "output": "json"}])
+    routes[default]["vias"].append({"nexthopAddr": other_ip, "interface": "Ethernet1"})
+    assert not uses_dut(peer, prefix)
+    routes[default]["vias"].pop()
+    if unnumbered:
+        via["interface"] = "Ethernet2"
+        assert not uses_dut(peer, prefix)
+        via["interface"] = "Ethernet1"
+    routes[prefix] = {"vias": [{"nexthopAddr": dut_ip}]}
+    assert not uses_dut(peer, prefix)
