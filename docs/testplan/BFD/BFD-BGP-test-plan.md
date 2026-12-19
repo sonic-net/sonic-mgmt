@@ -8,6 +8,7 @@
 | 0.2 | 12/03/2026 | Khozema Miyaji | Address review comments: OVS flows, caclmgrd BFD rule, timers by neighbor type, FRR configuration modes, COPP `always_enabled`, expected values, and run time |
 | 0.3 | 12/05/2026 | Khozema Miyaji | TC-6.4: correct the default warm-reboot data plane limit (0 seconds on physical testbeds) |
 | 0.4 | 12/06/2026 | Khozema Miyaji | Self-review against master: `bfd_cacl_allow` used by every test case, TC-3.3 COPP policer rates, TC-7.4 echo interval and IPv6 echo peers, TC-1.2 timers by neighbor type, TC-7.1 `bfdd` memory sampling |
+| 0.5 | 12/19/2026 | Khozema Miyaji | TC-2.3 and the BGP reset note: with FRR 10.5 and later, a Cease that the DUT sends shows only as `lastResetDueTo` `BFD down initiated` |
 
 ## Table of Contents
 
@@ -219,7 +220,10 @@ The SONiC branches use these FRR versions: master uses FRR 10.7.1, 202605 uses F
 
 The following behavior was observed on FRR 10.4.1 and does not depend on the version table above:
 
-- After a BFD-triggered reset, the DUT sends a BGP Cease notification with the BFD Down subcode (RFC 9384). `show bgp neighbors <peer> json` reports `lastNotificationReason` as `Cease/BFD Down` and `lastErrorCodeSubcode` as `060A`. `lastResetDueTo` reports `BGP Notification send` because the notification is sent after the reset reason is set.
+- After a BFD-triggered reset, the DUT sends a BGP Cease notification with the BFD Down subcode (RFC 9384). What `show bgp neighbors <peer> json` reports depends on the FRR version:
+  - FRR 10.4 (`202511`): `lastNotificationReason` is `Cease/BFD Down`, `lastErrorCodeSubcode` is `060A`, and `lastResetDueTo` is `BGP Notification send`, because the notification is sent after the reset reason is set.
+  - FRR 10.5 and later (`202605`, `master`): since [FRRouting/frr PR 19557](https://github.com/FRRouting/frr/pull/19557), bgpd records the cause of a Cease that it sends, so `lastResetDueTo` is `BFD down initiated` ([bgp_fsm.c L699](https://github.com/FRRouting/frr/blob/26bfa6134eda615685d772ddb780a1b70738e9fa/bgpd/bgp_fsm.c#L699)). The JSON has `lastNotificationReason` and `lastErrorCodeSubcode` only when the reset cause is a notification that was sent or received ([bgp_vty.c L14500-L14520](https://github.com/FRRouting/frr/blob/26bfa6134eda615685d772ddb780a1b70738e9fa/bgpd/bgp_vty.c#L14500-L14520)), so they are absent.
+  - When the neighbor detects the failure first and sends its Cease, the DUT reports `lastNotificationReason` `Cease/BFD Down` and `lastErrorCodeSubcode` `060A` on all versions.
 - Unless `neighbor <peer> bfd strict` is configured, BGP re-establishes about 2 seconds after a BFD-triggered reset, even while BFD is still down. With `bfd strict`, BGP stays down until BFD is Up.
 - The SONiC BGP template (`bgpd/templates/general/instance.conf.j2`) renders `neighbor <peer> timers` only when `BGP_NEIGHBOR` has non-default `keepalive` or `holdtime` values.
 
@@ -288,7 +292,7 @@ The following behavior was observed on FRR 10.4.1 and does not depend on the ver
 | `vtysh -c "show bfd [vrf <name>] peers counters [json]"` | Control and echo packet counters, session up and down events |
 | `vtysh -c "show bfd peer <ip> [multihop] [local-address <ip>] [interface <if>] [json]"` | Detailed per-session information |
 | `vtysh -c "clear bfd peer <ip> [multihop] [local-address <ip>] [interface <if>] counters"` | Clear per-session counters |
-| `vtysh -c "show bgp neighbors <peer> json"` | `bgpState`, `peerBfdInfo` (`type`, `status`, timers), `lastNotificationReason`, and `lastErrorCodeSubcode` |
+| `vtysh -c "show bgp neighbors <peer> json"` | `bgpState`, `peerBfdInfo` (`type`, `status`, timers), `lastResetDueTo`, `lastNotificationReason`, and `lastErrorCodeSubcode` |
 | `vtysh -c "debug bfd peer"`, `vtysh -c "debug bfd network"` | BFD debug logging |
 | `sudo iptables -S INPUT`, `sudo ip6tables -S INPUT` | Rendered CACL |
 | `show copp configuration` | COPP traps, trap groups, and HW status |
@@ -460,7 +464,7 @@ Unless a test case says otherwise:
 - **Expected:**
   - The DUT session reports `status` as `down` and `diagnostic` as `control detection time expired`. This happens within DetectTime plus a 500 ms tolerance.
   - BGP to the peer goes down within DetectTime plus 2 seconds. This is well below the BGP hold timer.
-  - `lastNotificationReason` for the peer is `Cease/BFD Down`.
+  - For the peer, `lastNotificationReason` is `Cease/BFD Down` or `lastResetDueTo` is `BFD down initiated` (FRR 10.5 and later, when the DUT sends the Cease; see [FRR version dependencies](#frr-version-dependencies)).
   - BGP stays down while F1 is applied.
   - The next hop of the peer is removed from `APPL_DB:ROUTE_TABLE:<prefix>`.
   - In ASIC_DB, the next-hop group member count decreases by one. When only one path remains, the route points to a single next hop (`SAI_OBJECT_TYPE_NEXT_HOP`) instead of a next-hop group.
