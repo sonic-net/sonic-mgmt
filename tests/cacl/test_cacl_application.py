@@ -1487,9 +1487,9 @@ def _caclmgrd_rules_quiescent(duthost, pre_start_mono=None, syslog_start_line=1)
         frontend_namespaces = [ns for ns in duthost.get_frontend_asic_namespace_list() if ns]
 
     current_run_syslog = _get_caclmgrd_startup_messages(duthost, main_pid, syslog_start_line)
-    # caclmgrd logs "Issuing the following iptables commands:" twice per managed namespace
-    # (once for filter/raw rules and once in update_control_plane_nat_acls after filter/raw completes).
-    if current_run_syslog.count("Issuing the following iptables commands:") < 2 * len(asic_ids):
+    # Do not require a 2*N raw header count: on multi-ASIC DUTs an empty host NAT batch followed
+    # by the first ASIC filter batch emits consecutive identical headers that rsyslog collapses.
+    if "Issuing the following iptables commands:" not in current_run_syslog:
         return False
     if "iptables -P INPUT ACCEPT" not in current_run_syslog:
         return False

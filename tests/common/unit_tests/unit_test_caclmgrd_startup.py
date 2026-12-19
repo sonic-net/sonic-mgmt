@@ -17,7 +17,13 @@ def restart():
     helpers = {}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), helpers)
 
-    state = SimpleNamespace(tag="caclmgrd[123]", wchan="ep_poll", trailing_log="", has_ipv6_nat=True)
+    state = SimpleNamespace(
+        tag="caclmgrd[123]",
+        wchan="ep_poll",
+        trailing_log="",
+        has_ipv6_nat=True,
+        reduce_duplicate_headers=False,
+    )
     batch = "Issuing the following iptables commands:"
 
     def result(stdout="", rc=0):
@@ -43,7 +49,14 @@ def restart():
         if cmdstr == "sudo tail -n +2 /var/log/syslog":
             messages = ["Starting up ...", batch, "  iptables -P INPUT ACCEPT", batch]
             if dut.is_multi_asic:
-                messages.extend([batch, "  ip netns exec asic0 iptables -P INPUT ACCEPT", batch])
+                if state.reduce_duplicate_headers:
+                    messages.extend([
+                        "message repeated 1 time: [ Issuing the following iptables commands:]",
+                        "  ip netns exec asic0 iptables -P INPUT ACCEPT",
+                        batch,
+                    ])
+                else:
+                    messages.extend([batch, "  ip netns exec asic0 iptables -P INPUT ACCEPT", batch])
             log = "\n".join(f"2026 Dec 17 10:00:00.001 dut INFO {state.tag}: {msg}" for msg in messages)
             return result(log + state.trailing_log)
         return rule_query(cmdstr)
@@ -86,4 +99,10 @@ def test_frontend_asic_queries_require_both_nat_families(restart):
     restart.has_ipv6_nat = False
     assert not restart.converged()
     restart.has_ipv6_nat = True
+    assert restart.converged()
+
+
+def test_rsyslog_duplicate_header_reduction_does_not_timeout(restart):
+    restart.dut.is_multi_asic = True
+    restart.reduce_duplicate_headers = True
     assert restart.converged()
