@@ -5661,9 +5661,9 @@ span:
 
 span/test_erspan_sampling_truncation.py:
   skip:
-    reason: "ERSPAN sampling/truncation tests are not supported on the current platform/topology."
+    reason: "ERSPAN sampling/truncation tests are supported on Mellanox SPC5 t0/t1 and on VPP."
     conditions:
-      - "asic_gen != 'spc5' or topo_type not in ['t0', 't1']"
+      - "not ((asic_gen == 'spc5' and topo_type in ['t0', 't1']) or asic_type == 'vpp')"
 
 # Gated on MIRROR_SESSION_HWSFLOW_CAPABLE instead of the span asic_type skip
 span/test_hwsflow_sampling_truncation.py:
