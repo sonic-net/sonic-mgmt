@@ -10,13 +10,16 @@ class CounterCommandError(RuntimeError):
 class SnmpCounterFieldRestorer:
     """Snapshot fields once while their counter poller is paused."""
 
-    def __init__(self, duthost):
+    def __init__(self, duthost, database=None):
         self._duthost = duthost
         self._snapshots = {}
+        # On multi-ASIC DUTs the counters live in the COUNTERS_DB of the ASIC's database container
+        self._redis_cli = (["docker", "exec", database, "redis-cli"]
+                           if database else ["sudo", "redis-cli"])
 
     def _command(self, operation, interface_oid, counter_name, *values):
-        args = ["sudo", "redis-cli", "-e", "--raw", "-n", "2", operation,
-                f"COUNTERS:{interface_oid}", counter_name]
+        args = self._redis_cli + ["-e", "--raw", "-n", "2", operation,
+                                  f"COUNTERS:{interface_oid}", counter_name]
         args.extend(str(value) for value in values)
         result = self._duthost.command(
             argv=args, strip_empty_ends=False, module_ignore_errors=True)
@@ -77,9 +80,9 @@ class SnmpCounterFieldRestorer:
 
 
 @contextmanager
-def preserve_injected_snmp_rif_counter_fields(duthost):
+def preserve_injected_snmp_rif_counter_fields(duthost, database=None):
     """Restore injected RIF fields before resuming their counterpolls."""
-    counter_field_restorer = SnmpCounterFieldRestorer(duthost)
+    counter_field_restorer = SnmpCounterFieldRestorer(duthost, database)
     try:
         yield counter_field_restorer
     finally:
