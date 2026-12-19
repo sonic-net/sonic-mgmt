@@ -3,6 +3,7 @@ import datetime
 import logging
 import math
 import os
+import pytest
 import shutil
 import signal
 import tempfile
@@ -97,6 +98,12 @@ class SonicProcess(Process):
         try:
             Process.run(self)
             self._cconn.send(None)
+        except pytest.fail.Exception as e:
+            tb = traceback.format_exc()
+            # Use AssertionError to send the failure message to the parent process;
+            # the pipe cannot transfer pytest's exception object.
+            self._cconn.send((AssertionError(str(e)), tb))
+            raise
         except Exception as e:
             tb = traceback.format_exc()
             self._cconn.send((e, tb))
