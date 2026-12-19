@@ -119,7 +119,12 @@ def check_dshell_ready(duthost, asic=None):
     asic_index = asic if asic is not None else 0
     show_command = f"sudo show platform npu rx cgm_global{asic_arg}"
     err_msg = f"debug shell server for asic {asic_index} is not running"
+    enable_cmd = "config platform cisco sdk-debug enable"
     output = duthost.command(show_command)['stdout']
+    if enable_cmd in output:
+        duthost.command(f"sudo {enable_cmd}{asic_arg}",
+                        module_ignore_errors=True)
+        output = duthost.command(show_command)['stdout']
     if err_msg in output:
         return False
     return True
