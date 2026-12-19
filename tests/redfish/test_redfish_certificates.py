@@ -97,6 +97,9 @@ pytestmark = [
 SERVICE_ROOT_PATH = "/redfish/v1"
 UPDATE_SERVICE_PATH = "{}/UpdateService".format(SERVICE_ROOT_PATH)
 FIRMWARE_INVENTORY_PATH = "{}/FirmwareInventory".format(UPDATE_SERVICE_PATH)
+# Besides the service root, the resources DSP0266 13.3.2 exempts from
+# authentication (certificate provisioning design, client authentication).
+EXEMPT_PATHS = ["/redfish", "{}/$metadata".format(SERVICE_ROOT_PATH), "{}/odata".format(SERVICE_ROOT_PATH)]
 ALTERNATE_PORT = 8443
 WATCHER = "credentials-watcher"
 
@@ -408,6 +411,41 @@ class TestRedfishCertAuth:
         assert_status_ok(response, SERVICE_ROOT_PATH)
         pytest_assert("@odata.id" in response.json(),
                       "Service root did not return a Redfish body")
+
+    @pytest.mark.parametrize("path", EXEMPT_PATHS)
+    def test_exempt_resources_readable_without_a_certificate(self, bmc_ip, bmc_tls_certs, path):
+        """The version, metadata and OData documents answer a client that presents no certificate.
+
+        Together with the service root these are the resources DSP0266 13.3.2
+        exempts, and the certificate provisioning design keeps them reachable
+        while mTLS is enforced. The server is still verified against the CA.
+        """
+        response = requests.get(
+            redfish_url(bmc_ip, path, bmc_tls_certs["port"]),
+            verify=bmc_tls_certs["ca"],
+            timeout=30,
+        )
+        logger.info("GET {} (no cert) -> {}".format(path, response.status_code))
+        assert_status_ok(response, path)
+        pytest_assert(response.content, "{} returned an empty body".format(path))
+
+    def test_password_refused_without_a_certificate(self, bmc_ip, bmc_tls_certs):
+        """A user name and password do not authenticate.
+
+        The container has no local accounts, so Basic authentication must be
+        answered with 401 for any credentials: the client certificate is the
+        only credential that can succeed.
+        """
+        response = requests.get(
+            redfish_url(bmc_ip, PRIVILEGED_PATH, bmc_tls_certs["port"]),
+            auth=(CLIENT_CN, "not-a-real-password"),
+            verify=bmc_tls_certs["ca"],
+            timeout=30,
+        )
+        pytest_assert(
+            response.status_code == 401,
+            "Expected 401 on {} with a user name and password and no client certificate, got {}".format(
+                PRIVILEGED_PATH, response.status_code))
 
     def test_privileged_path_refused_without_a_certificate(self, bmc_ip, bmc_tls_certs):
         """Everything beyond the exempt resources needs a certificate.
