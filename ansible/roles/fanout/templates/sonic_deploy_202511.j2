@@ -22,8 +22,17 @@
     {% if fanout_hwsku == "Arista-720DT-G48S4" and (fanout_port_config[port_name]['lanes'] | int) <= 24 %}
             "autoneg": "on",
     {% endif %}
-    {% if fanout_port_config[port_name]['speed'] | default('100000') in ["100000", "400000"] %}
+    {% if fanout_config_scope | default('') == 'asic' and fanout_port_config[port_name]['fec'] is defined %}
+            "fec" : "{{ fanout_port_config[port_name]['fec'] }}",
+    {% elif fanout_port_config[port_name]['speed'] | default('100000') in ["100000", "400000", "800000", "1600000"] %}
             "fec" : "rs",
+    {% endif %}
+    {% if fanout_config_scope | default('') == 'asic' and fanout_port_config[port_name]['link_training'] is defined %}
+            "link_training" : "{{ fanout_port_config[port_name]['link_training'] }}",
+    {% endif %}
+    {% if fanout_config_scope | default('') == 'asic' and fanout_port_config[port_name]['autoneg'] is defined and
+          not (port_name in device_conn[inventory_hostname] and 'autoneg' in device_conn[inventory_hostname][port_name]) %}
+            "autoneg" : "{{ fanout_port_config[port_name]['autoneg'] }}",
     {% endif %}
     {% if port_name in device_conn[inventory_hostname] %}
         {% if 'autoneg' in device_conn[inventory_hostname][port_name] %}
@@ -92,6 +101,8 @@
     {% endfor %}
     },
 
+{# The management interface belongs to the host config_db.json, not to the per-ASIC config_db<N>.json #}
+{% if fanout_config_scope | default('') != 'asic' %}
     "MGMT_INTERFACE": {
         "eth0|{{ device_info[inventory_hostname]["ManagementIp"] }}": {
             "gwaddr": "{{ device_info[inventory_hostname]["ManagementGw"] }}"
@@ -103,6 +114,7 @@
             "alias": "eth0"
         }
     },
+{% endif %}
 
     "VERSIONS": {
         "DATABASE": {
@@ -214,7 +226,7 @@
     "NH-5010-F-O64", "Arista-720DT-G48S4",
     "Arista-7050CX3-32S-S128", "Arista-7050CX3-32S-C6S104", "Arista-7050CX3-32S-C28S16"
 ) %}
-{% if 'marvell-teralynx' not in fanout_sonic_version["asic_type"] and not (fanout_hwsku in no_buffer_hwsku or "Arista-7060X6" in fanout_hwsku) %}
+{% if 'marvell-teralynx' not in fanout_sonic_version["asic_type"] and not (fanout_hwsku in no_buffer_hwsku or "Arista-7060X6" in fanout_hwsku) and fanout_buffer_tables | default(true) | bool %}
     "BUFFER_QUEUE": {
     {% for port_name in fanout_port_config %}
          "{{ port_name }}|0-7": {
