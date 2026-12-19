@@ -47,6 +47,8 @@ from netmiko.cisco_base_connection import CiscoBaseConnection  # noqa: E402
 from netmiko.exceptions import NetMikoAuthenticationException, ReadException  # noqa: E402
 
 from tests.common.connections.ssh_console_conn import (  # noqa: E402
+    ATTACH_READ_INTERVAL_S,
+    ATTACH_WAIT_S,
     BOOTLOADER_BANNER_RE,
     SSHConsoleConn,
     ConsoleRebootStartedError,
@@ -146,6 +148,7 @@ def _make_console(read_chunks):
     touch. ``read_channel`` yields ``read_chunks`` in order, then "" forever.
     """
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.attach_only = False
     conn.RETURN = RETURN
     conn.logger = mock.MagicMock()
     conn.select_delay_factor = mock.MagicMock(return_value=1)
@@ -211,6 +214,7 @@ def test_session_preparation_defers_login_in_bootloader():
     bootloader path must not call it.
     """
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.attach_only = False
     conn.logger = mock.MagicMock()
     conn.console_type = "ssh"  # not a "*config" menu type
     conn.menu_port = None
@@ -247,6 +251,7 @@ def test_session_preparation_menu_port_defers_login_in_bootloader():
     DUT-side key (no CR / username / login / finalise) once a bootloader banner
     is observed on the DUT serial line."""
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.attach_only = False
     conn.RETURN = RETURN
     conn.host = "dut"
     conn.logger = mock.MagicMock()
@@ -397,6 +402,7 @@ def test_session_preparation_menu_port_defers_when_banner_lags_first_read():
     bootloader banner still defers login and NO DUT-side key is sent. With the
     old single-read code the first empty read would have triggered a CR."""
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.attach_only = False
     conn.RETURN = RETURN
     conn.host = "dut"
     conn.logger = mock.MagicMock()
@@ -438,6 +444,7 @@ def test_try_session_preparation_writes_no_priming_cr():
     of our own guards. SSHConsoleConn overrides _try_session_preparation to force
     force_data=False, so NO byte is written before session_preparation() runs."""
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.attach_only = False
     conn.RETURN = RETURN
     conn.logger = mock.MagicMock()
     conn.write_channel = mock.MagicMock()
@@ -459,6 +466,7 @@ def test_session_preparation_direct_path_defers_on_bootloader():
     session_preparation_finalise() (whose set_base_prompt writes CRs that would
     abort autoboot)."""
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.attach_only = False
     conn.RETURN = RETURN
     conn.logger = mock.MagicMock()
     conn.console_type = "ssh"          # not a "*config" menu type
@@ -495,6 +503,7 @@ def test_read_initial_console_bounded_on_silent_console():
     (0.5s per empty read) a bound of <=6 keeps the worst case around 3s; the old
     unbounded value (20) burned the entire 10s budget on a silent console."""
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.attach_only = False
     conn.logger = mock.MagicMock()
     conn.select_delay_factor = mock.MagicMock(return_value=1)
     conn.write_channel = mock.MagicMock()
@@ -558,6 +567,7 @@ def test_session_preparation_defers_when_bootloader_only_in_initial_read():
 def _make_gate_console(cancel_event):
     """A bare SSHConsoleConn wired only for write_channel() gate testing."""
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.attach_only = False
     conn.RETURN = RETURN
     conn.logger = mock.MagicMock()
     conn.select_delay_factor = mock.MagicMock(return_value=1)
@@ -633,6 +643,7 @@ def _connect_with_reads(chunks, fail=True):
 
     def fake_connect(self, **kwargs):
         self._read_buffer = ""    # as netmiko's constructor does, before any read
+        self.remote_conn = None
         while reads:
             self.read_channel()
         if fail:
@@ -659,6 +670,7 @@ def test_connect_reports_busy_notice_after_banner(line):
 def _recovering_console(reads):
     """A bare SSHConsoleConn, still connecting, whose transport returns ``reads`` in turn."""
     conn = _make_gate_console(None)
+    conn.remote_conn = None
     conn._read_buffer = ""
     conn.line_watch = LineWatch()
     chunks = collections.deque(reads)
@@ -701,6 +713,8 @@ def test_line_watch_is_disarmed_once_connected():
 
 def test_line_watch_is_fed_only_new_text():
     conn = SSHConsoleConn.__new__(SSHConsoleConn)
+    conn.attach_only = False
+    conn.remote_conn = None
     conn.line_watch = mock.MagicMock()
     conn._read_buffer = "kept by read_until_pattern "
     with mock.patch.object(BaseConnection, "read_channel", return_value="kept by read_until_pattern and new"):
@@ -831,3 +845,132 @@ def test_disconnect_before_login_keeps_paramikos_error():
         transport.close()
         listener.close()
         thread.join(5)
+
+
+# ---------------------------------------------------------------------------
+# A session the console server closed: once everything it sent has been read,
+# a read raises instead of handing out "" for ever.
+# ---------------------------------------------------------------------------
+
+class _Channel(object):
+    """paramiko's channel, as SSHConsoleConn.read_channel() sees it."""
+
+    def __init__(self, closed):
+        self.closed = closed
+
+
+def test_read_raises_once_a_closed_session_is_read_out():
+    conn, read = _recovering_console(["bye\r\n"])
+    conn.line_watch = None
+    conn.remote_conn = _Channel(closed=True)
+    with mock.patch.object(BaseConnection, "read_channel", side_effect=read):
+        assert conn.read_channel() == "bye\r\n"      # what the server sent before closing comes first
+        with pytest.raises(ReadException, match="Channel stream closed by remote device"):
+            conn.read_channel()
+
+
+def test_read_of_an_open_session_returns_nothing_without_raising():
+    conn, read = _recovering_console([])
+    conn.remote_conn = _Channel(closed=False)
+    with mock.patch.object(BaseConnection, "read_channel", side_effect=read):
+        assert conn.read_channel() == ""
+
+
+# ---------------------------------------------------------------------------
+# attach_only: the attach waits, writing nothing, until it is known that the
+# console server gave us the line.
+# ---------------------------------------------------------------------------
+
+LINE_CONNECTED = "Successful connection to line [14]\r\nPress ^A ^X to disconnect\r\n"
+
+
+def _attaching_console(reads, ssh_version="SSH-2.0-OpenSSH_8.4p1 Debian-5", closed=False):
+    """A bare SSHConsoleConn attaching through a console server with SSH version ssh_version,
+    whose transport returns ``reads`` in turn."""
+    conn, read = _recovering_console(reads)
+    conn.remote_conn = _Channel(closed)
+    conn.remote_conn_pre = mock.MagicMock()
+    conn.remote_conn_pre.get_transport.return_value.remote_version = ssh_version
+    return conn, read
+
+
+@contextlib.contextmanager
+def _clock(read):
+    """read_channel() patched with ``read``, and a clock that only moves when the code sleeps."""
+    now = [0.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+    with mock.patch.object(BaseConnection, "read_channel", side_effect=read), \
+            mock.patch("tests.common.connections.ssh_console_conn.time.sleep", side_effect=sleep), \
+            mock.patch("tests.common.connections.ssh_console_conn.time.time", side_effect=lambda: now[0]):
+        yield now
+
+
+def test_attach_returns_once_the_console_server_gives_the_line():
+    conn, read = _attaching_console(["", LINE_CONNECTED, "sonic login: "])
+    with _clock(read) as now:
+        SSHConsoleConn._wait_for_line(conn, BANNER)
+    assert now[0] == pytest.approx(2 * ATTACH_READ_INTERVAL_S)
+    # Everything read is there for the caller's first read; nothing after the line was given is read.
+    assert conn._read_buffer == BANNER + LINE_CONNECTED
+
+
+def test_attach_raises_on_a_busy_notice_after_the_banner():
+    conn, read = _attaching_console(["", "", "Cannot connect: line [14] is busy\r\n"])
+    with _clock(read):
+        with pytest.raises(PortInUseException, match=r"line \[14\] is busy"):
+            SSHConsoleConn._wait_for_line(conn, BANNER)
+
+
+def test_attach_reads_the_busy_notice_of_a_session_already_closed():
+    # The notice and the close arrived before the read: the watch still sees the notice first.
+    conn, read = _attaching_console(["Cannot connect: line [14] is busy\r\n"], closed=True)
+    with _clock(read):
+        with pytest.raises(PortInUseException):
+            SSHConsoleConn._wait_for_line(conn, BANNER)
+
+
+def test_attach_raises_when_the_session_closes_without_a_known_notice():
+    conn, read = _attaching_console(["Goodbye\r\n"], closed=True)
+    with _clock(read) as now:
+        with pytest.raises(ReadException):
+            SSHConsoleConn._wait_for_line(conn, BANNER)
+    assert now[0] < ATTACH_WAIT_S
+
+
+def test_attach_to_a_cisco_console_server_returns_at_once():
+    conn, read = _attaching_console([LINE_CONNECTED], ssh_version="SSH-2.0-Cisco-1.25")
+    with _clock(read) as now:
+        SSHConsoleConn._wait_for_line(conn, "")
+    assert now[0] == 0
+    assert conn._read_buffer == ""
+
+
+def test_attach_without_a_line_notice_returns_after_the_wait():
+    conn, read = _attaching_console([])
+    with _clock(read) as now:
+        SSHConsoleConn._wait_for_line(conn, BANNER)
+    assert now[0] == pytest.approx(ATTACH_WAIT_S, abs=ATTACH_READ_INTERVAL_S)
+    assert conn._read_buffer == BANNER
+
+
+def test_attach_session_preparation_waits_for_the_line_and_writes_nothing():
+    conn = _make_console([BANNER])
+    conn.attach_only = True
+    conn.menu_port = None
+    conn._wait_for_line = mock.MagicMock()
+    with mock.patch("tests.common.connections.ssh_console_conn.time.sleep"):
+        SSHConsoleConn.session_preparation(conn)
+    conn._wait_for_line.assert_called_once_with(BANNER)
+    assert _written(conn) == []
+
+
+def test_attach_cleanup_only_closes():
+    conn = _make_console(["admin@sonic:~$ "])
+    conn.attach_only = True
+    conn.remote_conn = mock.MagicMock()
+    remote_conn = conn.remote_conn
+    SSHConsoleConn.cleanup(conn)
+    assert _written(conn) == []
+    remote_conn.close.assert_called_once_with()
