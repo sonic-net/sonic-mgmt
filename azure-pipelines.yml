@@ -134,6 +134,8 @@ stages:
         sudo apt-get -o DPkg::Lock::Timeout=600 -y install jq
         sudo uv pip install --system pytest PyYAML natsort
         python3 -m pytest -q -p no:cacheprovider .azure-pipelines/impacted_area_testing
+        python3 -m pytest -q -p no:cacheprovider --noconftest --confcutdir=tests/common/unit_tests \
+          tests/common/unit_tests/snappi_tests/unit_test_snappi_fixtures.py
       displayName: "Run impacted area unit tests"
 
   - job: static_analysis
