@@ -105,6 +105,12 @@ class PfcXonProbing(ProbingBase):
     # Point uses 1 (step-by-step is self-verifying).
     DEFAULT_VERIFICATION_ATTEMPTS = 2
 
+    # Role-bound destination PortInfo objects populated by setup_traffic().
+    # Retained so probe() resolves actual LAG member IDs (.port_id) per role
+    # rather than reading configured ports or unordered StreamManager port sets.
+    dst_drain = None
+    dst_holder = None
+
     #
     # PTF Lifecycle
     #
@@ -120,6 +126,8 @@ class PfcXonProbing(ProbingBase):
            an exact xoff_point (mirrors PfcXoffProbing / HeadroomPoolProbing pattern).
         """
         super().setUp()
+        self.dst_drain = None
+        self.dst_holder = None
         self.parse_param()
         # Step 1+2 chain (design v3 §2 Step 2) requires precise xoff_point detection
         # to remove the fill_retry_margin systematic bias. Mirrors peer probing
@@ -235,6 +243,8 @@ class PfcXonProbing(ProbingBase):
 
         Both flows go to the SAME ingress PG.
         """
+        self.dst_drain = None
+        self.dst_holder = None
         if not self.probing_port_ids or len(self.probing_port_ids) < 3:
             log_message(
                 f"ERROR: PfcXonProbing requires 3 probing ports (1 src + 2 dst); "
@@ -271,6 +281,8 @@ class PfcXonProbing(ProbingBase):
             ip=port_ips[holder_port_id]["peer_addr"],
             vlan=port_ips[holder_port_id].get("vlan_id", None),
         )
+        self.dst_drain = dst_drain
+        self.dst_holder = dst_holder
 
         # Platform-independent: 64-byte packets = 1 cell
         packet_length = 64
@@ -304,7 +316,8 @@ class PfcXonProbing(ProbingBase):
 
         log_message(
             f"[PfcXonProbing] Traffic setup: src={self.probing_port_ids[0]} "
-            f"dst_drain={drain_port_id} dst_holder={holder_port_id} "
+            f"dst_drain={drain_port_id}->{self.dst_drain.port_id} "
+            f"dst_holder={holder_port_id}->{self.dst_holder.port_id} "
             f"pfcxoff_point={self.pfcxoff_point} pg={self.pg} dscp={self.dscp}",
             to_stderr=True,
         )
@@ -550,9 +563,24 @@ class PfcXonProbing(ProbingBase):
             ThresholdResult: Probing result with XOn offset
         """
         src_port = self.probing_port_ids[0]
-        drain_port = self.probing_port_ids[1]
-        holder_port = self.probing_port_ids[2]
+        configured_drain_port = self.probing_port_ids[1]
+        configured_holder_port = self.probing_port_ids[2]
+        drain_port = (
+            self.dst_drain.port_id
+            if self.dst_drain is not None
+            else configured_drain_port
+        )
+        holder_port = (
+            self.dst_holder.port_id
+            if self.dst_holder is not None
+            else configured_holder_port
+        )
         traffic_keys = {"pg": self.pg}
+        ProbingObserver.console(
+            f"[PfcXonProbing] Port roles: src={src_port}, "
+            f"drain={configured_drain_port}->{drain_port}, "
+            f"holder={configured_holder_port}->{holder_port}"
+        )
 
         # ================================================================
         # Step 1-4: PfcXoff chain probe to obtain exact xoff_point
