@@ -1,5 +1,6 @@
 import pytest
 import re
+from tests.common.errors import RunAnsibleModuleFail
 from tests.common.platform.processes_utils import wait_critical_processes
 from tests.common.reboot import reboot
 from tests.common.utilities import wait_until
@@ -69,35 +70,50 @@ def restore_systemctl_reboot_and_reboot(duthost, localhost, initially_online_dpu
         duthost,
         "sudo sed -i 's#/usr/local/bin/disabled_watchdogutil#/usr/local/bin/watchdogutil#g' /usr/local/bin/reboot")
     if is_smartswitch(duthost):
+        recovery_failures = []
         if check_if_dut_file_exist(duthost, "/tmp/bridge_midplane_dhcp_state.bak"):
             dhcp_state = get_command_result(duthost, "cat /tmp/bridge_midplane_dhcp_state.bak").strip()
             if dhcp_state:
-                execute_command(
-                    duthost,
-                    f'sudo sonic-db-cli CONFIG_DB hset "DHCP_SERVER_IPV4|bridge-midplane" state {dhcp_state}')
-            execute_command(duthost, "sudo rm -f /tmp/bridge_midplane_dhcp_state.bak")
+                hset_res = duthost.shell(
+                    f'sudo sonic-db-cli CONFIG_DB hset "DHCP_SERVER_IPV4|bridge-midplane" state {dhcp_state}',
+                    module_ignore_errors=True,
+                )
+                if hset_res["rc"] != 0:
+                    recovery_failures.append(
+                        f"Failed to restore bridge-midplane DHCP state ({dhcp_state}): rc={hset_res['rc']}"
+                    )
+            execute_command_ignore_error(duthost, "sudo rm -f /tmp/bridge_midplane_dhcp_state.bak")
             if dhcp_state == "enabled":
-                duthost.restart_service("dhcp_server")
+                try:
+                    duthost.restart_service("dhcp_server")
+                except RunAnsibleModuleFail as exc:
+                    recovery_failures.append(f"Failed to restart dhcp_server before the recovery reboot: {exc}")
+        pmon_started = True
         for svc in ("swss", "pmon"):
-            duthost.start_service(svc)
-        readiness_failure = None
+            try:
+                duthost.start_service(svc)
+            except RunAnsibleModuleFail as exc:
+                recovery_failures.append(f"Failed to start {svc} before the recovery reboot: {exc}")
+                if svc == "pmon":
+                    pmon_started = False
         # The SONiC reboot queries DPU status even when all DPUs started offline.
-        if not wait_until(300, 20, 0, lambda: duthost.get_pmon_daemon_status("chassisd")[0] == "RUNNING"):
-            readiness_failure = "chassisd in pmon did not start before the recovery reboot"
-        elif initially_online_dpus and not wait_until(
-            360, 10, 0, lambda: initially_online_dpus.issubset(get_online_dpus(duthost))
-        ):
-            readiness_failure = (
-                "Initially online DPUs did not return to Online before the recovery reboot: "
-                f"{sorted(initially_online_dpus)}"
-            )
-        if readiness_failure:
+        if pmon_started:
+            if not wait_until(300, 20, 0, lambda: duthost.get_pmon_daemon_status("chassisd")[0] == "RUNNING"):
+                recovery_failures.append("chassisd in pmon did not start before the recovery reboot")
+            elif initially_online_dpus and not wait_until(
+                360, 10, 0, lambda: initially_online_dpus.issubset(get_online_dpus(duthost))
+            ):
+                recovery_failures.append(
+                    "Initially online DPUs did not return to Online before the recovery reboot: "
+                    f"{sorted(initially_online_dpus)}"
+                )
+        if recovery_failures:
             try:
                 # The SONiC wrapper depends on DPU readiness. The restored OS reboot does not.
                 duthost.reboot(reboot_command="/sbin/reboot", reboot_timeout=300)
                 wait_critical_processes(duthost)
             finally:
-                pytest_assert(False, readiness_failure)
+                pytest_assert(False, "; ".join(recovery_failures))
     reboot(duthost, localhost, safe_reboot=True)
 
 
