@@ -7,6 +7,7 @@ import ast
 
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
+from tests.common.utilities import wait_until
 from ptf.mask import Mask
 
 
@@ -23,6 +24,8 @@ ROUTE_PATTERN_PREFIX = "ASIC_STATE:SAI_OBJECT_TYPE_ROUTE_ENTRY:"
 PACKET_COUNT = 100
 QUEUE = 3
 BLOCKING_SCHEDULER = "SCHEDULER_BLOCK_DATA_PLANE"
+CRM_READY_TIMEOUT = 360
+SRV6_ROW_TIMEOUT = 10
 
 # SRv6-related constants
 LOCATOR_NAME = "loc_wred"
@@ -109,7 +112,25 @@ def create_blocking_scheduler(duthost):
 @pytest.fixture(scope="module")
 def is_srv6_supported(duthost):
     ret = False
-    result = duthost.shell("crm show resources srv6-my-sid-entry", module_ignore_errors=True)
+    result = None
+
+    def crm_counters_ready():
+        routes = duthost.shell("crm show resources ipv4 route", module_ignore_errors=True)
+        return routes["rc"] == 0 and "CRM counters are not ready" not in routes["stdout"]
+
+    def srv6_row_read():
+        nonlocal result
+        result = duthost.shell("crm show resources srv6-my-sid-entry", module_ignore_errors=True)
+        return result["rc"] == 0 and "CRM counters are not ready" not in result["stdout"]
+
+    # The CRM counters stay empty until orchagent polls them, which takes up to one polling interval (300 seconds by
+    # default) after a config reload. Wait for them, otherwise SRv6 would be reported as not supported. Wait for the
+    # IPv4 route row, which every platform has: the CLI prints the same "not ready" message for a resource that the
+    # platform does not report, so waiting for the SRv6 row would wait in vain on a platform without SRv6.
+    if not wait_until(CRM_READY_TIMEOUT, 10, 0, crm_counters_ready):
+        logger.warning(f"CRM counters are still not ready after {CRM_READY_TIMEOUT} seconds.")
+    # orchagent writes the rows of a poll one by one, so give the SRv6 row a few seconds more to appear.
+    wait_until(SRV6_ROW_TIMEOUT, 2, 0, srv6_row_read)
     # The output of the above command looks like this if SRv6 is supported:
     # Resource Name        Used Count    Available Count
     # -----------------  ------------  -----------------
@@ -323,6 +344,10 @@ def setup(duthost, tbinfo, request, enable_wred_counters, create_blocking_schedu
     if is_srv6_test:
         logger.info(f"Adding a static route to {NEXTHOP_PREFIX} via {neigh_ip}.")
         duthost.shell(f"sudo config route add prefix {NEXTHOP_PREFIX} nexthop {neigh_ip}")
+        # Register cleanup before later setup checks can fail.
+        request.addfinalizer(
+            lambda: duthost.shell(f"sudo config route del prefix {NEXTHOP_PREFIX} nexthop {neigh_ip}")
+        )
 
     logger.info("Waiting 10 seconds for the configuration to take effect.")
     time.sleep(10)  # Wait for the configuration to take effect
@@ -465,7 +490,8 @@ def check_wred_counters(duthost, egress_ports, expect_drop, expect_zero=False):
         counter_key = "ecnmarkedpacket"
     for port in egress_ports:
         wred_counters = get_wred_counters(duthost, port, QUEUE)
-        queue_count_str = wred_counters.get(counter_key, "N/A")
+        # After the counters are cleared, the CLI prints them with thousands separators, for example "3,400".
+        queue_count_str = wred_counters.get(counter_key, "N/A").replace(",", "")
         logger.info(f"WRED {action} counter for {port}|{QUEUE} is {queue_count_str}.")
         pytest_assert(queue_count_str.isdigit(),
                       f"Could not get the WRED {action} counter for queue {port}|{QUEUE}.")

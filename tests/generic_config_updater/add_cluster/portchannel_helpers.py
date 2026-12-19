@@ -103,11 +103,14 @@ def restore_dut_via_minigraph(duthost, loganalyzer=None):
     """
     Restore the selected DUT with minigraph config reload.
     """
+    golden_cfg = duthost.stat(path="/etc/sonic/golden_config_db.json")
+    override_config = golden_cfg.get("stat", {}).get("exists", False)
     config_reload(
         duthost,
         config_source="minigraph",
         safe_reload=True,
         wait_for_bgp=True,
+        override_config=override_config,
         ignore_loganalyzer=loganalyzer,
     )
 

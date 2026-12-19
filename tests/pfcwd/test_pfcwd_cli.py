@@ -360,7 +360,7 @@ def manage_lag_config(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinf
     port = list(ports.keys())[0]
 
     vm_host, neigh_port_channel, min_links = shutdown_lag_members(
-        duthost, port, tbinfo, nbrhosts, ports)
+        duthost, port, tbinfo, nbrhosts, ports, loganalyzer=loganalyzer)
 
     yield
 
