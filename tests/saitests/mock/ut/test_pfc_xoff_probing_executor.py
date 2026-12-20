@@ -43,7 +43,6 @@ class TestPfcXoffProbingExecutor:
         self.mock_ptftest.asic_type = "broadcom"
         self.mock_ptftest.cnt_pg_idx = 5  # PFC counter index for PG 3
 
-    @pytest.mark.order(8700)
     def test_init_with_default_parameters(self):
         """Test initialization with default parameters"""
         from pfc_xoff_probing_executor import PfcXoffProbingExecutor
@@ -58,7 +57,6 @@ class TestPfcXoffProbingExecutor:
         assert executor.verbose is False
         assert executor.name == ""
 
-    @pytest.mark.order(8701)
     def test_init_with_custom_name(self):
         """Test initialization with custom executor name"""
         from pfc_xoff_probing_executor import PfcXoffProbingExecutor
@@ -73,7 +71,6 @@ class TestPfcXoffProbingExecutor:
         assert executor.name == "threshold_point"
         assert executor.verbose is True
 
-    @pytest.mark.order(8702)
     @patch('pfc_xoff_probing_executor.time.sleep')
     def test_prepare_calls_buffer_ctrl(self, mock_sleep):
         """Test prepare() calls buffer_ctrl correctly"""
@@ -92,7 +89,6 @@ class TestPfcXoffProbingExecutor:
         # Verify sleep was called (PORT_TX_CTRL_DELAY)
         assert mock_sleep.call_count == 2
 
-    @pytest.mark.order(8703)
     @patch('pfc_xoff_probing_executor.time.sleep')
     def test_prepare_with_verbose_logging(self, mock_sleep):
         """Test prepare() with verbose logging enabled"""
@@ -108,7 +104,6 @@ class TestPfcXoffProbingExecutor:
         # Should not raise exceptions
         assert True
 
-    @pytest.mark.order(8704)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -137,7 +132,6 @@ class TestPfcXoffProbingExecutor:
         # Verify traffic was sent
         self.mock_ptftest.buffer_ctrl.send_traffic.assert_called_once_with(24, 28, 500)
 
-    @pytest.mark.order(8705)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -165,7 +159,6 @@ class TestPfcXoffProbingExecutor:
         assert success is True
         assert detected is True
 
-    @pytest.mark.order(8706)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -190,7 +183,6 @@ class TestPfcXoffProbingExecutor:
         assert detected is True
         # Single attempt: direct result
 
-    @pytest.mark.order(8707)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -219,7 +211,6 @@ class TestPfcXoffProbingExecutor:
         assert success is True
         assert detected is True
 
-    @pytest.mark.order(8708)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -247,7 +238,6 @@ class TestPfcXoffProbingExecutor:
         assert success is True
         assert detected is False
 
-    @pytest.mark.order(8709)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -276,7 +266,6 @@ class TestPfcXoffProbingExecutor:
         assert success is False  # Inconsistent results
         assert detected is False
 
-    @pytest.mark.order(8710)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -300,7 +289,6 @@ class TestPfcXoffProbingExecutor:
         assert self.mock_ptftest.buffer_ctrl.drain_buffer.called
         assert self.mock_ptftest.buffer_ctrl.hold_buffer.called
 
-    @pytest.mark.order(8711)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -325,7 +313,6 @@ class TestPfcXoffProbingExecutor:
         # Check that send_traffic was called
         self.mock_ptftest.buffer_ctrl.send_traffic.assert_called()
 
-    @pytest.mark.order(8712)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -349,7 +336,6 @@ class TestPfcXoffProbingExecutor:
         self.mock_ptftest.buffer_ctrl.send_traffic.assert_not_called()
         assert detected is False
 
-    @pytest.mark.order(8713)
     def test_check_requires_observer(self):
         """Test check() raises error without observer (Step3.3.6)"""
         from pfc_xoff_probing_executor import PfcXoffProbingExecutor
@@ -362,7 +348,6 @@ class TestPfcXoffProbingExecutor:
         with pytest.raises(AssertionError, match="Observer is required"):
             executor.check(24, 28, 1000)
 
-    @pytest.mark.order(8714)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -387,7 +372,6 @@ class TestPfcXoffProbingExecutor:
             24, 28, 1000, pg=3, queue=5, vlan=100
         )
 
-    @pytest.mark.order(8715)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -416,7 +400,6 @@ class TestPfcXoffProbingExecutor:
         assert success is True
         assert detected is True
 
-    @pytest.mark.order(8716)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -439,7 +422,6 @@ class TestPfcXoffProbingExecutor:
 
         assert success is True
 
-    @pytest.mark.order(8717)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -461,7 +443,6 @@ class TestPfcXoffProbingExecutor:
         assert success is False
         assert detected is False
 
-    @pytest.mark.order(8718)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -489,7 +470,6 @@ class TestPfcXoffProbingExecutor:
         assert detected is True
         self.mock_ptftest.buffer_ctrl.send_traffic.assert_called_with(24, 28, 10**6)
 
-    @pytest.mark.order(8719)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -508,7 +488,6 @@ class TestPfcXoffProbingExecutor:
         success, detected = executor.check(24, 28, 1000)
         assert (success, detected) == (True, True)
 
-    @pytest.mark.order(8720)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -525,7 +504,6 @@ class TestPfcXoffProbingExecutor:
         success, detected = executor.check(24, 28, 1000)
         assert (success, detected) == (True, False)
 
-    @pytest.mark.order(8721)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -547,7 +525,6 @@ class TestPfcXoffProbingExecutor:
         success, detected = executor.check(24, 28, 1000, attempts=2)
         assert (success, detected) == (True, True)
 
-    @pytest.mark.order(8722)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -565,7 +542,6 @@ class TestPfcXoffProbingExecutor:
         success, detected = executor.check(24, 28, 1000, attempts=2)
         assert (success, detected) == (True, False)
 
-    @pytest.mark.order(8723)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')
@@ -587,7 +563,6 @@ class TestPfcXoffProbingExecutor:
         success, detected = executor.check(24, 28, 1000, attempts=2)
         assert (success, detected) == (False, False)
 
-    @pytest.mark.order(8724)
     @patch('pfc_xoff_probing_executor.port_list', {"src": {24: "mock_port_24"}})
     @patch('pfc_xoff_probing_executor.sai_thrift_read_port_counters')
     @patch('pfc_xoff_probing_executor.time.sleep')

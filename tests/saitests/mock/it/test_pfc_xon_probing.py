@@ -36,7 +36,6 @@ MODEL FIDELITY DISCLAIMER (per code review I4, 2026-05-06):
   Broadcom/Cisco/Mellanox remains required before merge.
 """
 
-import pytest
 from unittest.mock import patch
 from probe_test_helper import setup_test_environment  # noqa: E402
 
@@ -100,21 +99,18 @@ class TestPfcXonPointOnly:
             pg=3,
         )
 
-    @pytest.mark.order(9000)
     def test_point_finds_broadcom_th3_offset(self, mock_sleep):
         """Broadcom TH3: pfcxoff_point=8800, true_xon_offset=13."""
         lower, upper, elapsed = self._run_point(8800, 13)
         assert lower == 13
         assert upper == 13
 
-    @pytest.mark.order(9001)
     def test_point_finds_broadcom_td2_offset(self, mock_sleep):
         """Broadcom TD2: pfcxoff_point=2000, true_xon_offset=18."""
         lower, upper, elapsed = self._run_point(2000, 18)
         assert lower == 18
         assert upper == 18
 
-    @pytest.mark.order(9002)
     def test_point_finds_offset_one(self, mock_sleep):
         """Edge: true_xon_offset=1 (minimum possible offset)."""
         lower, upper, elapsed = self._run_point(1000, 1)
@@ -180,28 +176,24 @@ class TestPfcXonRangeAndPoint:
         )
         return point_lower, point_upper, range_elapsed + point_elapsed
 
-    @pytest.mark.order(9003)
     def test_range_plus_point_finds_cisco_j2c_offset(self, mock_sleep):
         """Cisco J2C: pfcxoff_point=388047, true_xon_offset=3245."""
         lower, upper, elapsed = self._run_range_then_point(388047, 3245)
         assert lower == 3245
         assert upper == 3245
 
-    @pytest.mark.order(9004)
     def test_range_plus_point_finds_mellanox_pac_offset(self, mock_sleep):
         """Mellanox PAC (SN4600C/SPC3): true_xon_offset=1045."""
         lower, upper, elapsed = self._run_range_then_point(10000, 1045)
         assert lower == 1045
         assert upper == 1045
 
-    @pytest.mark.order(9005)
     def test_range_plus_point_finds_cisco_q3d_largest_offset(self, mock_sleep):
         """Cisco Q3D worst case: true_xon_offset=12985 (largest known)."""
         lower, upper, elapsed = self._run_range_then_point(388047, 12985)
         assert lower == 12985
         assert upper == 12985
 
-    @pytest.mark.order(9006)
     def test_point_on_prenarrow_range(self, mock_sleep):
         """Point on a small pre-narrowed range [100, 200] with offset=150."""
         executor = SimPfcXonProbingExecutor(

@@ -34,53 +34,44 @@ class TestGetIngressDropCounterMode:
 
     # --- pg_drop platforms ---
 
-    @pytest.mark.order(5000)
     def test_cisco_8000_returns_pg_drop(self):
         """cisco-8000 supports per-PG SAI drop counter → pg_drop."""
         assert get_ingress_drop_counter_mode(_make_params("cisco-8000")) == "pg_drop"
 
-    @pytest.mark.order(5001)
     def test_mellanox_returns_pg_drop(self):
         """Mellanox SPC1/SPC3 support per-PG SAI drop counter → pg_drop."""
         assert get_ingress_drop_counter_mode(_make_params("mellanox")) == "pg_drop"
 
     # --- port_drop platforms (fallback) ---
 
-    @pytest.mark.order(5010)
     def test_broadcom_returns_port_drop(self):
         """Broadcom: pg_drop not yet verified → port_drop fallback."""
         assert get_ingress_drop_counter_mode(_make_params("broadcom")) == "port_drop"
 
-    @pytest.mark.order(5011)
     def test_broadcom_dnx_returns_port_drop(self):
         """broadcom-dnx: pg_drop not yet verified → port_drop fallback."""
         assert get_ingress_drop_counter_mode(_make_params("broadcom-dnx")) == "port_drop"
 
-    @pytest.mark.order(5012)
     def test_marvell_returns_port_drop(self):
         """Unknown platform (marvell) → port_drop fallback."""
         assert get_ingress_drop_counter_mode(_make_params("marvell")) == "port_drop"
 
     # --- edge cases ---
 
-    @pytest.mark.order(5020)
     def test_none_platform_returns_port_drop(self):
         """platform_asic=None → safe default port_drop."""
         assert get_ingress_drop_counter_mode(_make_params(None)) == "port_drop"
 
-    @pytest.mark.order(5021)
     def test_missing_platform_asic_key_returns_port_drop(self):
         """Missing platform_asic key entirely → port_drop."""
         assert get_ingress_drop_counter_mode({"basicParams": {}}) == "port_drop"
 
-    @pytest.mark.order(5022)
     def test_empty_string_platform_returns_port_drop(self):
         """Empty string platform_asic → port_drop."""
         assert get_ingress_drop_counter_mode(_make_params("")) == "port_drop"
 
     # --- contract: return value is always one of the 3 known modes ---
 
-    @pytest.mark.order(5030)
     @pytest.mark.parametrize("platform", [
         "cisco-8000", "mellanox", "broadcom", "broadcom-dnx", None, "", "unknown"
     ])

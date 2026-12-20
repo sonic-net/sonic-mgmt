@@ -25,7 +25,6 @@ from sim_ingress_drop_probing_executor import (  # noqa: E402, F401
 )
 
 
-@pytest.mark.order(5)
 def test_ingress_drop_normal_scenario(mock_observer):
     """
     UT #3: Ingress Drop - Normal scenario
@@ -73,7 +72,6 @@ def test_ingress_drop_normal_scenario(mock_observer):
     print("[OK] Ingress Drop normal scenario test passed")
 
 
-@pytest.mark.order(6)
 def test_ingress_drop_wrong_config(mock_observer):
     """
     UT #4: Ingress Drop - Wrong configuration (Abnormal scenario)
@@ -137,7 +135,6 @@ def test_ingress_drop_wrong_config(mock_observer):
     print("[OK] Ingress Drop wrong configuration test passed (detected offset behavior)")
 
 
-@pytest.mark.order(7)
 def test_ingress_drop_bad_spot_normal_values(mock_observer):
     """
     UT: Ingress Drop Bad-spot executor with normal (non-bad) values
@@ -166,7 +163,6 @@ def test_ingress_drop_bad_spot_normal_values(mock_observer):
     print("[OK] Ingress Drop bad-spot normal values test passed")
 
 
-@pytest.mark.order(8)
 def test_ingress_drop_bad_spot_bad_values(mock_observer):
     """
     UT: Ingress Drop Bad-spot executor always fails at bad values
@@ -194,7 +190,6 @@ def test_ingress_drop_bad_spot_bad_values(mock_observer):
     print("[OK] Ingress Drop bad-spot bad values test passed")
 
 
-@pytest.mark.order(9)
 def test_ingress_drop_bad_spot_empty(mock_observer):
     """
     UT: Ingress Drop Bad-spot with empty bad_values acts like normal
@@ -213,7 +208,6 @@ def test_ingress_drop_bad_spot_empty(mock_observer):
     print("[OK] Ingress Drop bad-spot empty test passed")
 
 
-@pytest.mark.order(10)
 def test_ingress_drop_bad_spot_repeated(mock_observer):
     """
     UT: Ingress Drop Bad-spot tracks repeated hits
@@ -234,7 +228,6 @@ def test_ingress_drop_bad_spot_repeated(mock_observer):
     print("[OK] Ingress Drop bad-spot repeated test passed")
 
 
-@pytest.mark.order(14)
 def test_ingress_drop_intermittent_returns_tuple_not_exception(mock_observer):
     """
     Bug: Intermittent executor raises Exception instead of returning (False, False).
@@ -259,7 +252,6 @@ def test_ingress_drop_intermittent_returns_tuple_not_exception(mock_observer):
     print("[OK] Intermittent executor returns (False, False) on failure")
 
 
-@pytest.mark.order(15)
 def test_ingress_drop_intermittent_success_path(mock_observer):
     """Intermittent executor normal path (no failure) returns correct result."""
     executor = SimIngressDropProbingExecutorIntermittent(

@@ -107,11 +107,9 @@ from egress_drop_probing import EgressDropProbing  # noqa: E402
 # Test Classes
 #
 
-@pytest.mark.order(4000)
 class TestEgressDropProbingParameterParsing(unittest.TestCase):
     """Test parameter parsing and configuration methods."""
 
-    @pytest.mark.order(4000)
     def test_queue_attr_present(self):
         """Test that queue attribute is available directly from test_params.
 
@@ -129,7 +127,6 @@ class TestEgressDropProbingParameterParsing(unittest.TestCase):
         assert 'parse_param' not in EgressDropProbing.__dict__, \
             "EgressDropProbing should rely on ProbingBase.parse_param (no override)"
 
-    @pytest.mark.order(4010)
     def test_get_probe_config(self):
         """Test get_probe_config returns ProbeConfig with correct attributes."""
         instance = TestEgressDropProbingInstance()
@@ -140,17 +137,14 @@ class TestEgressDropProbingParameterParsing(unittest.TestCase):
         assert config.thrift_client == instance.dst_client
         assert config.asic_type == instance.asic_type
 
-    @pytest.mark.order(4015)
     def test_probe_target(self):
         """Test PROBE_TARGET class attribute."""
         assert EgressDropProbing.PROBE_TARGET == "egress_drop"
 
 
-@pytest.mark.order(4020)
 class TestEgressDropProbingConfiguration(unittest.TestCase):
     """Test configuration and threshold methods."""
 
-    @pytest.mark.order(4020)
     def test_get_expected_threshold_present(self):
         """Test get_expected_threshold when pkts_num_trig_egr_drp is set."""
         instance = TestEgressDropProbingInstance()
@@ -163,7 +157,6 @@ class TestEgressDropProbingConfiguration(unittest.TestCase):
         assert value == 1500
         assert "Egress Drop threshold" in description
 
-    @pytest.mark.order(4025)
     def test_get_expected_threshold_with_egr_mem(self):
         """Test get_expected_threshold includes configured egress memory."""
         instance = TestEgressDropProbingInstance()
@@ -175,7 +168,6 @@ class TestEgressDropProbingConfiguration(unittest.TestCase):
 
         assert result == (instance.pkts_num_trig_egr_drp + instance.pkts_num_egr_mem, "Egress Drop threshold")
 
-    @pytest.mark.order(4030)
     def test_get_expected_threshold_absent(self):
         """Test get_expected_threshold when pkts_num_trig_egr_drp is None."""
         instance = TestEgressDropProbingInstance()
@@ -186,11 +178,9 @@ class TestEgressDropProbingConfiguration(unittest.TestCase):
         assert result is None
 
 
-@pytest.mark.order(4050)
 class TestEgressDropProbingSetUp(unittest.TestCase):
     """Test setUp method with environment variable override."""
 
-    @pytest.mark.order(4050)
     def test_setup_with_point_probing_limit(self):
         """Test setUp enables point probing when POINT_PROBING_LIMIT is set."""
         instance = TestEgressDropProbingInstance()
@@ -209,7 +199,6 @@ class TestEgressDropProbingSetUp(unittest.TestCase):
         finally:
             os.environ.pop('POINT_PROBING_LIMIT', None)
 
-    @pytest.mark.order(4060)
     def test_setup_with_zero_point_probing_limit(self):
         """Test setUp disables point probing when POINT_PROBING_LIMIT is 0."""
         instance = TestEgressDropProbingInstance()
@@ -228,11 +217,9 @@ class TestEgressDropProbingSetUp(unittest.TestCase):
             os.environ.pop('POINT_PROBING_LIMIT', None)
 
 
-@pytest.mark.order(4070)
 class TestEgressDropProbingSetupTraffic(unittest.TestCase):
     """Test setup_traffic method for 1 src -> 1 dst pattern."""
 
-    @pytest.mark.order(4070)
     @patch('egress_drop_probing.StreamManager')
     @patch('egress_drop_probing.PortInfo')
     @patch('egress_drop_probing.FlowConfig')
@@ -258,7 +245,6 @@ class TestEgressDropProbingSetupTraffic(unittest.TestCase):
         # Verify generate_packets called
         mock_stream_instance.generate_packets.assert_called_once()
 
-    @pytest.mark.order(4080)
     def test_setup_traffic_no_probing_ports(self):
         """Test setup_traffic handles empty probing_port_ids gracefully."""
         instance = TestEgressDropProbingInstance()
@@ -270,11 +256,9 @@ class TestEgressDropProbingSetupTraffic(unittest.TestCase):
         assert instance.stream_mgr is None
 
 
-@pytest.mark.order(4090)
 class TestEgressDropProbingAlgorithmCreation(unittest.TestCase):
     """Test _create_algorithms method."""
 
-    @pytest.mark.order(4090)
     @patch('egress_drop_probing.ProbingObserver')
     def test_create_algorithms_without_point_probing(self, mock_observer_class):
         """Test _create_algorithms creates 3 algorithms when point probing disabled."""
@@ -294,7 +278,6 @@ class TestEgressDropProbingAlgorithmCreation(unittest.TestCase):
         assert "threshold_range" in algorithms
         assert "threshold_point" not in algorithms
 
-    @pytest.mark.order(4100)
     @patch('egress_drop_probing.ProbingObserver')
     def test_create_algorithms_with_point_probing(self, mock_observer_class):
         """Test _create_algorithms creates 4 algorithms when point probing enabled."""
@@ -315,11 +298,9 @@ class TestEgressDropProbingAlgorithmCreation(unittest.TestCase):
         assert "threshold_point" in algorithms
 
 
-@pytest.mark.order(4110)
 class TestEgressDropProbingAlgorithmExecution(unittest.TestCase):
     """Test _run_algorithms method execution flow."""
 
-    @pytest.mark.order(4110)
     def test_run_algorithms_success_without_point_probing(self):
         """Test _run_algorithms completes all phases successfully."""
         instance = TestEgressDropProbingInstance()
@@ -354,7 +335,6 @@ class TestEgressDropProbingAlgorithmExecution(unittest.TestCase):
         assert lower == 1200
         assert upper == 1300
 
-    @pytest.mark.order(4120)
     def test_run_algorithms_success_with_point_probing(self):
         """Test _run_algorithms executes point probing when enabled and range is small."""
         instance = TestEgressDropProbingInstance()
@@ -394,7 +374,6 @@ class TestEgressDropProbingAlgorithmExecution(unittest.TestCase):
         assert lower == 1204
         assert upper == 1205
 
-    @pytest.mark.order(4130)
     def test_run_algorithms_skips_point_probing_large_range(self):
         """Test _run_algorithms skips point probing when range exceeds limit."""
         instance = TestEgressDropProbingInstance()
@@ -431,7 +410,6 @@ class TestEgressDropProbingAlgorithmExecution(unittest.TestCase):
         assert lower == 1200
         assert upper == 1250
 
-    @pytest.mark.order(4140)
     def test_run_algorithms_upper_bound_failure(self):
         """Test _run_algorithms handles upper bound detection failure."""
         instance = TestEgressDropProbingInstance()
@@ -456,7 +434,6 @@ class TestEgressDropProbingAlgorithmExecution(unittest.TestCase):
         algorithms["lower_bound"].run.assert_not_called()
         algorithms["threshold_range"].run.assert_not_called()
 
-    @pytest.mark.order(4150)
     def test_run_algorithms_lower_bound_failure(self):
         """Test _run_algorithms handles lower bound detection failure."""
         instance = TestEgressDropProbingInstance()
@@ -483,7 +460,6 @@ class TestEgressDropProbingAlgorithmExecution(unittest.TestCase):
         assert upper is None
         algorithms["threshold_range"].run.assert_not_called()
 
-    @pytest.mark.order(4160)
     def test_run_algorithms_threshold_range_failure(self):
         """Test _run_algorithms handles threshold range detection failure."""
         instance = TestEgressDropProbingInstance()
@@ -513,7 +489,6 @@ class TestEgressDropProbingAlgorithmExecution(unittest.TestCase):
         assert lower == 1000
         assert upper == 2000
 
-    @pytest.mark.order(4170)
     def test_run_algorithms_point_probing_failure(self):
         """Test _run_algorithms handles point probing failure gracefully."""
         instance = TestEgressDropProbingInstance()
@@ -548,7 +523,6 @@ class TestEgressDropProbingAlgorithmExecution(unittest.TestCase):
         assert lower == 1200
         assert upper == 1208
 
-    @pytest.mark.order(4180)
     def test_run_algorithms_with_traffic_keys(self):
         """Test _run_algorithms passes traffic_keys correctly to algorithms."""
         instance = TestEgressDropProbingInstance()
@@ -580,7 +554,6 @@ class TestEgressDropProbingAlgorithmExecution(unittest.TestCase):
         mock_lower.run.assert_called_once_with(24, 28, 2000, pg=3, queue=5, custom="value")
         mock_range.run.assert_called_once_with(24, 28, 1000, 2000, pg=3, queue=5, custom="value")
 
-    @pytest.mark.order(4190)
     def test_run_algorithms_point_probing_partial_success(self):
         """Test _run_algorithms handles partial point probing results."""
         instance = TestEgressDropProbingInstance()
@@ -617,11 +590,9 @@ class TestEgressDropProbingAlgorithmExecution(unittest.TestCase):
         assert upper == 1208
 
 
-@pytest.mark.order(4200)
 class TestEgressDropProbingGetPoolSize(unittest.TestCase):
     """Test get_pool_size method with egress lossy pool override."""
 
-    @pytest.mark.order(4200)
     def test_get_pool_size_egress_lossy_pool(self):
         """Test get_pool_size uses egress_lossy_pool_size when available."""
         instance = TestEgressDropProbingInstance()
@@ -633,7 +604,6 @@ class TestEgressDropProbingGetPoolSize(unittest.TestCase):
         # 104000 // 208 = 500
         assert result == 500
 
-    @pytest.mark.order(4210)
     def test_get_pool_size_env_var_override(self):
         """Test get_pool_size uses epoolsz env var when set."""
         instance = TestEgressDropProbingInstance()
@@ -645,7 +615,6 @@ class TestEgressDropProbingGetPoolSize(unittest.TestCase):
         finally:
             os.environ.pop('epoolsz', None)
 
-    @pytest.mark.order(4220)
     def test_get_pool_size_raises_when_egress_pool_missing(self):
         """Test get_pool_size raises RuntimeError when egress_lossy_pool_size is not configured."""
         instance = TestEgressDropProbingInstance()
@@ -658,7 +627,6 @@ class TestEgressDropProbingGetPoolSize(unittest.TestCase):
         with pytest.raises(RuntimeError, match="egress_lossy_pool_size is not configured"):
             EgressDropProbing.get_pool_size(instance)
 
-    @pytest.mark.order(4221)
     def test_get_pool_size_raises_when_cell_size_invalid(self):
         """Test get_pool_size raises RuntimeError when cell_size is invalid (<= 0)."""
         instance = TestEgressDropProbingInstance()
@@ -669,11 +637,9 @@ class TestEgressDropProbingGetPoolSize(unittest.TestCase):
             EgressDropProbing.get_pool_size(instance)
 
 
-@pytest.mark.order(4300)
 class TestEgressDropProbingProbeMethod(unittest.TestCase):
     """Test probe method integration."""
 
-    @pytest.mark.order(4300)
     @patch('egress_drop_probing.ThresholdResult')
     @patch('egress_drop_probing.ProbingObserver')
     def test_probe_integration(self, mock_observer_class, mock_result_class):
@@ -725,7 +691,6 @@ class TestEgressDropProbingProbeMethod(unittest.TestCase):
 
         assert result == mock_result
 
-    @pytest.mark.order(4310)
     @patch('egress_drop_probing.ProbingObserver')
     def test_probe_logs_configuration(self, mock_observer_class):
         """Test probe method logs probing configuration."""
@@ -770,7 +735,6 @@ class TestEgressDropProbingProbeMethod(unittest.TestCase):
         # logged configuration (this is what the test name implies it should check).
         assert "physical" in log_output.lower()
 
-    @pytest.mark.order(4320)
     @patch('egress_drop_probing.ProbingObserver')
     def test_probe_uses_correct_traffic_keys(self, mock_observer_class):
         """Test probe method passes correct traffic_keys (pg=queue) to algorithms."""
@@ -808,7 +772,6 @@ class TestEgressDropProbingProbeMethod(unittest.TestCase):
         assert 'pg' in call_args.kwargs
         assert call_args.kwargs['pg'] == 5
 
-    @pytest.mark.order(4330)
     @patch('egress_drop_probing.ProbingObserver')
     def test_probe_failure_handling(self, mock_observer_class):
         """Test probe method handles algorithm failures."""

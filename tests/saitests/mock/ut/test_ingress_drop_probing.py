@@ -107,11 +107,9 @@ from ingress_drop_probing import IngressDropProbing  # noqa: E402
 # Test Classes
 #
 
-@pytest.mark.order(3000)
 class TestIngressDropProbingParameterParsing(unittest.TestCase):
     """Test parameter parsing and configuration methods."""
 
-    @pytest.mark.order(3000)
     def test_parse_param(self):
         """Test parse_param sets cnt_pg_idx correctly."""
         instance = TestIngressDropProbingInstance()
@@ -122,7 +120,6 @@ class TestIngressDropProbingParameterParsing(unittest.TestCase):
         assert instance.cnt_pg_idx == expected_idx, \
             f"Expected cnt_pg_idx={expected_idx}, got {instance.cnt_pg_idx}"
 
-    @pytest.mark.order(3010)
     def test_get_probe_config(self):
         """Test get_probe_config returns ProbeConfig with correct attributes."""
         instance = TestIngressDropProbingInstance()
@@ -134,11 +131,9 @@ class TestIngressDropProbingParameterParsing(unittest.TestCase):
         assert config.asic_type == instance.asic_type
 
 
-@pytest.mark.order(3020)
 class TestIngressDropProbingConfiguration(unittest.TestCase):
     """Test configuration and threshold methods."""
 
-    @pytest.mark.order(3020)
     def test_get_expected_threshold_present(self):
         """Test get_expected_threshold when pkts_num_trig_ingr_drp is set."""
         instance = TestIngressDropProbingInstance()
@@ -151,7 +146,6 @@ class TestIngressDropProbingConfiguration(unittest.TestCase):
         assert value == 1500
         assert "Ingress Drop threshold" in description
 
-    @pytest.mark.order(3025)
     def test_get_expected_threshold_with_egr_mem(self):
         """Test get_expected_threshold includes configured egress memory."""
         instance = TestIngressDropProbingInstance()
@@ -163,7 +157,6 @@ class TestIngressDropProbingConfiguration(unittest.TestCase):
 
         assert result == (instance.pkts_num_trig_ingr_drp + instance.pkts_num_egr_mem, "Ingress Drop threshold")
 
-    @pytest.mark.order(3030)
     def test_get_expected_threshold_absent(self):
         """Test get_expected_threshold when pkts_num_trig_ingr_drp is None."""
         instance = TestIngressDropProbingInstance()
@@ -173,17 +166,14 @@ class TestIngressDropProbingConfiguration(unittest.TestCase):
 
         assert result is None
 
-    @pytest.mark.order(3040)
     def test_probe_target(self):
         """Test PROBE_TARGET class attribute."""
         assert IngressDropProbing.PROBE_TARGET == "ingress_drop"
 
 
-@pytest.mark.order(3050)
 class TestIngressDropProbingSetUp(unittest.TestCase):
     """Test setUp method with environment variable override."""
 
-    @pytest.mark.order(3050)
     def test_setup_with_point_probing_limit(self):
         """Test setUp enables point probing when POINT_PROBING_LIMIT is set."""
         instance = TestIngressDropProbingInstance()
@@ -202,7 +192,6 @@ class TestIngressDropProbingSetUp(unittest.TestCase):
         finally:
             os.environ.pop('POINT_PROBING_LIMIT', None)
 
-    @pytest.mark.order(3060)
     def test_setup_with_zero_point_probing_limit(self):
         """Test setUp disables point probing when POINT_PROBING_LIMIT is 0."""
         instance = TestIngressDropProbingInstance()
@@ -221,11 +210,9 @@ class TestIngressDropProbingSetUp(unittest.TestCase):
             os.environ.pop('POINT_PROBING_LIMIT', None)
 
 
-@pytest.mark.order(3070)
 class TestIngressDropProbingSetupTraffic(unittest.TestCase):
     """Test setup_traffic method for 1 src -> N dst pattern."""
 
-    @pytest.mark.order(3070)
     @patch('ingress_drop_probing.StreamManager')
     @patch('ingress_drop_probing.PortInfo')
     @patch('ingress_drop_probing.FlowConfig')
@@ -251,7 +238,6 @@ class TestIngressDropProbingSetupTraffic(unittest.TestCase):
         # Verify generate_packets called
         mock_stream_instance.generate_packets.assert_called_once()
 
-    @pytest.mark.order(3080)
     def test_setup_traffic_no_probing_ports(self):
         """Test setup_traffic handles empty probing_port_ids gracefully."""
         instance = TestIngressDropProbingInstance()
@@ -263,11 +249,9 @@ class TestIngressDropProbingSetupTraffic(unittest.TestCase):
         assert instance.stream_mgr is None
 
 
-@pytest.mark.order(3090)
 class TestIngressDropProbingAlgorithmCreation(unittest.TestCase):
     """Test _create_algorithms method."""
 
-    @pytest.mark.order(3090)
     @patch('ingress_drop_probing.ProbingObserver')
     def test_create_algorithms_without_point_probing(self, mock_observer_class):
         """Test _create_algorithms creates 3 algorithms when point probing disabled."""
@@ -287,7 +271,6 @@ class TestIngressDropProbingAlgorithmCreation(unittest.TestCase):
         assert "threshold_range" in algorithms
         assert "threshold_point" not in algorithms
 
-    @pytest.mark.order(3100)
     @patch('ingress_drop_probing.ProbingObserver')
     def test_create_algorithms_with_point_probing(self, mock_observer_class):
         """Test _create_algorithms creates 4 algorithms when point probing enabled."""
@@ -308,11 +291,9 @@ class TestIngressDropProbingAlgorithmCreation(unittest.TestCase):
         assert "threshold_point" in algorithms
 
 
-@pytest.mark.order(3110)
 class TestIngressDropProbingAlgorithmExecution(unittest.TestCase):
     """Test _run_algorithms method execution flow."""
 
-    @pytest.mark.order(3110)
     def test_run_algorithms_success_without_point_probing(self):
         """Test _run_algorithms completes all phases successfully."""
         instance = TestIngressDropProbingInstance()
@@ -347,7 +328,6 @@ class TestIngressDropProbingAlgorithmExecution(unittest.TestCase):
         assert lower == 1200
         assert upper == 1300
 
-    @pytest.mark.order(3120)
     def test_run_algorithms_success_with_point_probing(self):
         """Test _run_algorithms executes point probing when enabled and range is small."""
         instance = TestIngressDropProbingInstance()
@@ -387,7 +367,6 @@ class TestIngressDropProbingAlgorithmExecution(unittest.TestCase):
         assert lower == 1204
         assert upper == 1205
 
-    @pytest.mark.order(3130)
     def test_run_algorithms_skips_point_probing_large_range(self):
         """Test _run_algorithms skips point probing when range exceeds limit."""
         instance = TestIngressDropProbingInstance()
@@ -424,7 +403,6 @@ class TestIngressDropProbingAlgorithmExecution(unittest.TestCase):
         assert lower == 1200
         assert upper == 1250
 
-    @pytest.mark.order(3140)
     def test_run_algorithms_upper_bound_failure(self):
         """Test _run_algorithms handles upper bound detection failure."""
         instance = TestIngressDropProbingInstance()
@@ -449,7 +427,6 @@ class TestIngressDropProbingAlgorithmExecution(unittest.TestCase):
         algorithms["lower_bound"].run.assert_not_called()
         algorithms["threshold_range"].run.assert_not_called()
 
-    @pytest.mark.order(3150)
     def test_run_algorithms_lower_bound_failure(self):
         """Test _run_algorithms handles lower bound detection failure."""
         instance = TestIngressDropProbingInstance()
@@ -476,7 +453,6 @@ class TestIngressDropProbingAlgorithmExecution(unittest.TestCase):
         assert upper is None
         algorithms["threshold_range"].run.assert_not_called()
 
-    @pytest.mark.order(3160)
     def test_run_algorithms_threshold_range_failure(self):
         """Test _run_algorithms handles threshold range detection failure."""
         instance = TestIngressDropProbingInstance()
@@ -506,7 +482,6 @@ class TestIngressDropProbingAlgorithmExecution(unittest.TestCase):
         assert lower == 1000
         assert upper == 2000
 
-    @pytest.mark.order(3170)
     def test_run_algorithms_point_probing_failure(self):
         """Test _run_algorithms handles point probing failure gracefully."""
         instance = TestIngressDropProbingInstance()
@@ -541,7 +516,6 @@ class TestIngressDropProbingAlgorithmExecution(unittest.TestCase):
         assert lower == 1200
         assert upper == 1208
 
-    @pytest.mark.order(3180)
     def test_run_algorithms_with_traffic_keys(self):
         """Test _run_algorithms passes traffic_keys correctly to algorithms."""
         instance = TestIngressDropProbingInstance()
@@ -573,7 +547,6 @@ class TestIngressDropProbingAlgorithmExecution(unittest.TestCase):
         mock_lower.run.assert_called_once_with(24, 28, 2000, pg=3, queue=5, custom="value")
         mock_range.run.assert_called_once_with(24, 28, 1000, 2000, pg=3, queue=5, custom="value")
 
-    @pytest.mark.order(3190)
     def test_run_algorithms_point_probing_partial_success(self):
         """Test _run_algorithms handles partial point probing results."""
         instance = TestIngressDropProbingInstance()
@@ -610,11 +583,9 @@ class TestIngressDropProbingAlgorithmExecution(unittest.TestCase):
         assert upper == 1208
 
 
-@pytest.mark.order(3200)
 class TestIngressDropProbingProbeMethod(unittest.TestCase):
     """Test probe method integration."""
 
-    @pytest.mark.order(3200)
     @patch('ingress_drop_probing.ThresholdResult')
     @patch('ingress_drop_probing.ProbingObserver')
     def test_probe_integration(self, mock_observer_class, mock_result_class):
@@ -666,7 +637,6 @@ class TestIngressDropProbingProbeMethod(unittest.TestCase):
 
         assert result == mock_result
 
-    @pytest.mark.order(3210)
     @patch('ingress_drop_probing.ProbingObserver')
     def test_probe_logs_configuration(self, mock_observer_class):
         """Test probe method logs probing configuration."""
@@ -708,7 +678,6 @@ class TestIngressDropProbingProbeMethod(unittest.TestCase):
         assert "src_port=24" in log_output
         assert "dst_port=28" in log_output
 
-    @pytest.mark.order(3220)
     @patch('ingress_drop_probing.ProbingObserver')
     def test_probe_uses_correct_traffic_keys(self, mock_observer_class):
         """Test probe method passes correct traffic_keys (pg) to algorithms."""
@@ -746,7 +715,6 @@ class TestIngressDropProbingProbeMethod(unittest.TestCase):
         assert 'pg' in call_args.kwargs
         assert call_args.kwargs['pg'] == 5
 
-    @pytest.mark.order(3230)
     @patch('ingress_drop_probing.ProbingObserver')
     def test_probe_failure_handling(self, mock_observer_class):
         """Test probe method handles algorithm failures."""
@@ -781,7 +749,6 @@ class TestIngressDropProbingProbeMethod(unittest.TestCase):
             mock_result_class.from_bounds.assert_called_once_with(None, None)
             assert result == mock_result
 
-    @pytest.mark.order(3250)
     @patch('ingress_drop_probing.ThresholdResult')
     @patch('ingress_drop_probing.ProbingObserver')
     def test_probe_pool_size_conversion_multi_cell(self, mock_observer_class, mock_result_class):
