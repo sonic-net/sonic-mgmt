@@ -1,8 +1,8 @@
 """High frequency telemetry counter configuration keyed by platform and object type.
 
-The base counters are the release-independent subset supported on target
-Spectrum-4 images. ``_QUEUE_COUNTERS_SPC6_EXTRA`` contains additional queue
-counters supported only on Spectrum-6 (SN6600 / SPC6) and above.
+The counters listed here are supported on Spectrum-4 (SN5600 / SPC4) and above.
+``_QUEUE_COUNTERS_SPC6_EXTRA`` are the queue counters that are additionally
+supported only on Spectrum-6 (SN6600 / SPC6) and above.
 
 Each entry in ``SUPPORTED_STATS`` lists exactly the counters that platform
 supports for each object type.
@@ -25,11 +25,14 @@ class CounterObjectType(Enum):
 
 _DEFAULT_PLATFORM = "default"
 
-# Counters supported across target Spectrum-4 releases
+# Counters supported on Spectrum-4 (SN5600 / SPC4) and above
 _PORT_COUNTERS = (
     "IF_IN_OCTETS",
     "IF_IN_DISCARDS",
     "IF_OUT_OCTETS",
+    "IF_IN_UCAST_PKTS",
+    "IF_OUT_ERRORS",
+    "IF_OUT_UCAST_PKTS",
 )
 
 _QUEUE_COUNTERS = (
@@ -37,14 +40,20 @@ _QUEUE_COUNTERS = (
     "CURR_OCCUPANCY_CELLS",
     "WATERMARK_CELLS",
     "WRED_ECN_MARKED_PACKETS",
+    "PACKETS",
 )
 
 _INGRESS_PRIORITY_GROUP_COUNTERS = (
     "CURR_OCCUPANCY_CELLS",
     "WATERMARK_CELLS",
+    "PACKETS",
+    "BYTES",
 )
 
-_BUFFER_POOL_COUNTERS = ()
+_BUFFER_POOL_COUNTERS = (
+    "CURR_OCCUPANCY_CELLS",
+    "WATERMARK_CELLS",
+)
 
 # Queue counters supported only on Spectrum-6 (SN6600 / SPC6) and above
 _QUEUE_COUNTERS_SPC6_EXTRA = (
@@ -69,6 +78,29 @@ SUPPORTED_STATS: Mapping[str, Mapping[CounterObjectType, Sequence[str]]] = {
         CounterObjectType.QUEUE: _QUEUE_COUNTERS + _QUEUE_COUNTERS_SPC6_EXTRA,
         CounterObjectType.INGRESS_PRIORITY_GROUP: _INGRESS_PRIORITY_GROUP_COUNTERS,
         CounterObjectType.BUFFER_POOL: _BUFFER_POOL_COUNTERS,
+    },
+    # The current SN6810_LD SDK does not support these counters yet, add them back once supported:
+    #   PORT: IF_IN_UCAST_PKTS, IF_OUT_UCAST_PKTS, IF_OUT_ERRORS
+    #   QUEUE: PACKETS, DROPPED_PACKETS
+    #   INGRESS_PRIORITY_GROUP: PACKETS, BYTES
+    #   BUFFER_POOL: CURR_OCCUPANCY_CELLS, WATERMARK_CELLS
+    "x86_64-nvidia_sn6810_ld-r0": {
+        CounterObjectType.PORT: (
+            "IF_IN_OCTETS",
+            "IF_IN_DISCARDS",
+            "IF_OUT_OCTETS",
+        ),
+        CounterObjectType.QUEUE: (
+            "BYTES",
+            "CURR_OCCUPANCY_CELLS",
+            "WATERMARK_CELLS",
+            "WRED_ECN_MARKED_PACKETS",
+        ),
+        CounterObjectType.INGRESS_PRIORITY_GROUP: (
+            "CURR_OCCUPANCY_CELLS",
+            "WATERMARK_CELLS",
+        ),
+        CounterObjectType.BUFFER_POOL: (),
     },
     "x86_64-arista_7060x6_64pe_b": {
         CounterObjectType.PORT: (),

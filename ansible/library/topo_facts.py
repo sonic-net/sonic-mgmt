@@ -263,6 +263,12 @@ class ParseTestbedTopoinfo():
     def get_topo_config(self, topo_name, hwsku, testbed_name, asics_present, card_type):
         CLET_SUFFIX = "-clet"
 
+        if topo_name == 'generic':
+            # The stock minigraph needs a device type, but Generic has no VM or ASN.
+            return {'dut_type': 'ToRRouter', 'dut_num': 1, 'topo_type': None, 'topo_is_multi_vrf': False,
+                    'vm': {}, 'DUT': {}, 'host_interfaces_by_dut': [[]],
+                    'disabled_host_interfaces_by_dut': [[]], 'devices_interconnect_interfaces': []}, {}
+
         if 'ptf32' in topo_name:
             topo_name = 't1'
         if 'ptf64' in topo_name:
@@ -323,8 +329,13 @@ class ParseTestbedTopoinfo():
                 topo_definition, po_map, dut_num, 'VMs')
 
         if 'DPUs' in topo_definition['topology']:
-            vm_topo_config['vm'].update(self.parse_topo_defintion(
+            vm_topo_config.setdefault('vm', {}).update(self.parse_topo_defintion(
                 topo_definition, po_map, dut_num, 'DPUs'))
+
+        # VM-less topos (e.g. ptf8 with no VMs key) still need an empty map so
+        # deploy-mg can iterate vm_topo_config['vm'].
+        if 'vm' not in vm_topo_config:
+            vm_topo_config['vm'] = {}
 
         if 'cable' in topo_name:
             dut_asn = topo_definition['configuration_properties']['common']['dut_asn']

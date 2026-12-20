@@ -71,7 +71,7 @@ def pytest_addoption(parser):
 @pytest.fixture(scope="module", autouse=True)
 def common_setup_teardown(rand_selected_dut, request, tbinfo, vmhost):
     # Skip dualtor test cases on unsupported platform
-    if rand_selected_dut.facts['asic_type'] != 'vs':
+    if rand_selected_dut.facts['asic_type'] not in ('vs', 'vpp'):
         supported_platforms = ['broadcom_td3_hwskus', 'broadcom_th2_hwskus', 'cisco_hwskus', 'mellanox_dualtor_hwskus']
         hostvars = get_host_visible_vars(rand_selected_dut.host.options['inventory'], rand_selected_dut.hostname)
         hwsku = rand_selected_dut.facts['hwsku']
@@ -277,8 +277,8 @@ def setup_interfaces(ptfhost, upper_tor_host, lower_tor_host, tbinfo, test_devic
             )
         yield connections
     finally:
-        upper_tor_host.shell("show arp")
-        lower_tor_host.shell("show arp")
+        upper_tor_host.shell("show arp", module_ignore_errors=True)
+        lower_tor_host.shell("show arp", module_ignore_errors=True)
         ptfhost.shell("ip route show")
         for conn in list(connections.values()):
             ptfhost.shell("ifconfig %s 0.0.0.0" % conn["neighbor_intf"], module_ignore_errors=True)

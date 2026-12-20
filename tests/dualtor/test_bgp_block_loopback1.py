@@ -4,6 +4,7 @@ import time
 from tests.common.dualtor.dual_tor_utils import upper_tor_host                                      # noqa: F401
 from tests.common.dualtor.dual_tor_utils import lower_tor_host                                      # noqa: F401
 from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_upper_tor      # noqa: F401
+from tests.common.fixtures.ptfhost_utils import run_icmp_responder                                  # noqa: F401
 
 pytestmark = [
     pytest.mark.topology("dualtor")

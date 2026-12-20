@@ -10,9 +10,9 @@
 - [Test Cases](#test-cases)
   - [Basic Functionality Tests](#basic-functionality-tests)
     - [Test HFT Full Queue Counters](#test-case-test-hft-full-queue-counters)
+    - [Test HFT Full Counters](#test-case-test-hft-full-counters)
     - [Test HFT Full Ingress Priority Group Counters](#test-case-test-hft-full-ingress-priority-group-counters)
     - [Test HFT Full Buffer Pool Counters](#test-case-test-hft-full-buffer-pool-counters)
-    - [Test HFT Full Counters](#test-case-test-hft-full-counters)
     - [Test HFT Full Port Counters](#test-case-test-hft-full-port-counters)
   - [State Transition Tests](#state-transition-tests)
     - [Test HFT Disabled Stream](#test-case-test-hft-disabled-stream)
@@ -29,18 +29,18 @@
 
 This test plan outlines the approach for validating the [High Frequency Telemetry (HFT)](https://github.com/sonic-net/SONiC/blob/master/doc/high-frequency-telemetry/high-frequency-telemetry-hld.md) feature in SONiC.
 
-HFT enables microsecond-level polling and streaming of network statistics (port counters, queue counters, ingress priority group counters, buffer pool counters) via the `countersyncd` daemon running inside the `swss` container. The tests verify that the system can accurately collect and report real-time telemetry data, respond correctly to dynamic configuration changes, and handle port state transitions gracefully.
+HFT enables microsecond-level polling and streaming of network statistics (port counters, queue counters, ingress priority group counters, buffer pool counters) via the `countersyncd` daemon running inside the `hft` container. The tests verify that the system can accurately collect and report real-time telemetry data, respond correctly to dynamic configuration changes, and handle port state transitions gracefully.
 
 ### Scope
 
 The test suite covers:
 - **Counter data collection**: Verifying that HFT correctly polls and reports PORT, QUEUE, INGRESS_PRIORITY_GROUP, and BUFFER_POOL counters.
-- **Platform-aware counter support**: Ensuring tests select a release-independent supported counter subset per platform using the `counter_profiles` module.
+- **Platform-aware counter support**: Ensuring tests cover the full supported counter set per platform using the `counter_profiles` module.
 - **Stream state management**: Testing dynamic enable/disable of HFT streams and verifying InfluxDB write watermarks stop and resume.
 - **Configuration lifecycle**: Validating create → delete → recreate of HFT profiles/groups while `countersyncd` runs continuously.
 - **Poll interval accuracy**: Verifying the measured message rate matches expected rate based on configured poll interval.
 - **Port state interaction**: Confirming counter behavior (increasing vs. stable) when monitored ports are shut down/started up under traffic.
-- **Test infrastructure**: Validation of fixtures (`ensure_swss_ready`, `cleanup_high_frequency_telemetry`, `hft_influxdb`) and utility functions for HFT config management.
+- **Test infrastructure**: Validation of fixtures (`ensure_swss_ready`, `hft_influxdb`) and utility functions for HFT config management.
 
 ### Testbed
 
@@ -62,7 +62,7 @@ HFT Phase 1 supports key AI data center statistics across four object types:
 | **BUFFER_POOL** | `SAI_BUFFER_POOL_STAT_DROPPED_PACKETS`, `SAI_BUFFER_POOL_STAT_CURR_OCCUPANCY_BYTES`, `SAI_BUFFER_POOL_STAT_WATERMARK_BYTES`, `SAI_BUFFER_POOL_STAT_XOFF_ROOM_WATERMARK_BYTES` |
 | **INGRESS_PRIORITY_GROUP** | `SAI_INGRESS_PRIORITY_GROUP_STAT_PACKETS`, `SAI_INGRESS_PRIORITY_GROUP_STAT_BYTES`, `SAI_INGRESS_PRIORITY_GROUP_STAT_CURR_OCCUPANCY_BYTES`, `SAI_INGRESS_PRIORITY_GROUP_STAT_WATERMARK_BYTES`, `SAI_INGRESS_PRIORITY_GROUP_STAT_XOFF_ROOM_CURR_OCCUPANCY_BYTES`, `SAI_INGRESS_PRIORITY_GROUP_STAT_XOFF_ROOM_WATERMARK_BYTES`, `SAI_INGRESS_PRIORITY_GROUP_STAT_DROPPED_PACKETS` |
 
-> **Note**: Not all counters are supported on all platforms. The `counter_profiles.py` module provides conservative per-platform counter definitions that work across supported image releases. Tests skip when no counters are available.
+> **Note**: Not all counters are supported on all platforms. The `counter_profiles.py` module defines the full supported counter set for each platform. Tests skip when no counters are available.
 >
 > `SAI_PORT_STAT_TRIM_PACKETS` and `SAI_QUEUE_STAT_TRIM_PACKETS` have limited platform availability and are not currently enabled in `counter_profiles.py` for any tested platform.
 
@@ -72,9 +72,14 @@ HFT Phase 1 supports key AI data center statistics across four object types:
 
 ### Prerequisites
 - DUT must have the `swss` container running and stable (uptime ≥ 10 seconds).
-- The `countersyncd` daemon must be functional inside the `swss` container.
-- The supervisor-owned `countersyncd` daemon must be running with `--enable-otel`.
-  Tests keep it continuous except for one explicit restart after the exhaustive
+- The DUT must provide the locally managed standalone `hft` feature on a single ASIC.
+- Reserve the DUT and PTF host exclusively for HFT; all `influxdb3 serve` processes on that PTF host
+  are disposable. Setup starts a healthy PTF InfluxDB server
+  and saves the original settings before clearing DUT profiles, groups and `docker-hft:latest` containers.
+  It stops `hft.service` and runs `docker-hft:latest` directly with `--enable-otel` and
+  `--otel-endpoint=http://localhost:4317` as Docker `Cmd` arguments. Teardown removes the test
+  container; an initially enabled feature gets a fresh stock container. The image and `hft.env` are kept.
+  Tests keep `countersyncd` running except for one explicit restart after the exhaustive
   Queue case, once that case's configuration and STATE_DB session are gone.
 - The DUT must provide the `otel` container image.
 - InfluxDB 3 Core (`influxdb3`) must be installed on the PTF host.
@@ -82,6 +87,13 @@ HFT Phase 1 supports key AI data center statistics across four object types:
 - CONFIG_DB (database 4) must be accessible for HFT table management.
 - COUNTERS_DB (database 2) must be accessible for queue/buffer object discovery.
 - For port shutdown tests: PTF adapter must be available for traffic injection.
+
+After an interruption, rerun on the same reserved DUT/PTF pair. Before checking case capabilities,
+the module looks for `/var/lib/sonic-mgmt-hft-otel.json` and finishes any outstanding cleanup.
+If only sink startup was reached, recovery stops the sink and leaves DUT services alone. Once DUT
+setup has started, recovery stops the test exporter and sink, clears the HFT profiles and waits for
+the operational sessions to disappear before restoring OTEL and starting stock HFT. A failure retains
+the backup for retry. Other CONFIG_DB tables and non-InfluxDB listeners are left alone.
 
 ### Platform Support
 
@@ -94,7 +106,7 @@ HFT tests are conditionally skipped via `tests_mark_conditions.yaml` on unsuppor
 | `x86_64-arista_7060x6_64pe_b` | Supported (limited) |
 | All other platforms | Skipped |
 
-Per-platform supported counters are defined in `tests/high_frequency_telemetry/counter_profiles.py`. Definitions use counters known to work across supported releases rather than selecting behavior from a branch or release number. Tests skip if none are available.
+Per-platform supported counters are defined in `tests/high_frequency_telemetry/counter_profiles.py`. Spectrum-4 platforms cover six port counters, five queue counters, four ingress priority group counters, and two buffer pool counters. Spectrum-6 additionally covers the queue `DROPPED_PACKETS` counter. Tests skip if no counters are available for the platform and object type.
 
 ---
 
@@ -114,9 +126,9 @@ monitoring remains enabled for all HFT cases.
 Each case declares its counter, object, and port prerequisites with the
 `hft_requirements` marker. Before that case can request HFT infrastructure, the
 `skip_unsupported_hft_test` fixture checks those prerequisites and returns the
-validated objects and counters. A capability-skipped case therefore performs no
-InfluxDB startup, OTEL change, or HFT cleanup of its own. Infrastructure already
-owned by an earlier supported case remains module-scoped until module teardown.
+validated objects and counters. On a clean testbed, a capability skip does not change the DUT,
+start InfluxDB, or initialize the PTF dataplane adapter. On an interrupted testbed, module recovery
+runs before a case-specific skip. Services started by a supported case remain available until module teardown.
 
 For counter coverage tests, the expected set is generated independently from
 the configured object and counter lists. Validation requires every expected
@@ -158,12 +170,36 @@ boundary.
 5. Validate complete series/tag coverage, nonnegative values, and average source interval and CPS within 10%.
 6. Disable the profile and wait for the session to stop, then delete the group
    and profile.
-7. Restart only `countersyncd`, require a new running PID with `--enable-otel`,
+7. Restart only `countersyncd` in the test HFT container and require a new running PID,
    and leave the SWSS container and forwarding state intact.
 
 **Expected Results**
 - Every configured queue/counter combination is present with nonnegative values.
 - Every series reports an average interval and CPS within 10% of the configured 10ms cadence; counter values are not required to increase.
+
+---
+
+#### Test Case: Test HFT Full Counters
+
+| Item | Description |
+|---|---|
+| **Test Name** | `test_hft_full_counters` |
+| **Objective** | Verify that one HFT profile streams the counters of several object types at the same time. |
+| **Fixtures** | `skip_unsupported_hft_test`, `hft_influxdb` |
+| **Topology** | `any` |
+
+**Test Steps**
+1. Select up to four objects with supported counters per type (port, queue, ingress priority group, buffer pool).
+   Skip if fewer than two types remain.
+2. Create a disabled `full_hft_profile` with the PORT group and a 10 ms poll interval.
+3. Add the remaining groups to the profile in one config patch. Wait for each group to have a `STATE_DB` session,
+   then enable the stream.
+4. Verify that each expected object/counter series has at least 20 samples in InfluxDB within 90 seconds.
+5. Clean up the HFT configuration.
+
+**Expected Results**
+- Every configured object/counter combination of every object type is present with exact SAI tags.
+- Counter values ≥ 0 are reported.
 
 ---
 
@@ -211,23 +247,6 @@ boundary.
 **Expected Results**
 - Counter values ≥ 0 are reported for buffer pool objects.
 - Every configured pool/counter combination is present.
-
----
-
-#### Test Case: Test HFT Full Counters
-
-| Item | Description |
-|---|---|
-| **Test Name** | `test_hft_full_counters` |
-| **Objective** | Verify HFT when monitoring all supported object types (PORT, QUEUE, INGRESS_PRIORITY_GROUP, BUFFER_POOL) under a single profile. |
-| **Fixtures** | `hft_influxdb`, `tbinfo` |
-| **Topology** | `any` |
-| **Status** | **Skipped** — Full counters HFT isn't supported. On SN5640, multiple types in one session are not supported. On 7060X6, HFT tests are not yet supported. |
-
-The test remains capability-skipped until a supported platform can carry
-multiple object types in one HFT session. When enabled, it will use the same
-complete InfluxDB series coverage and cadence validation as the individual
-object-type tests.
 
 ---
 
@@ -386,9 +405,9 @@ cadence validation to two port series.
 
 **Test Steps**
 1. **Start isolated infrastructure**: Reuse the module's test-owned in-memory InfluxDB process on port 8181.
-2. **Isolate the case**: Stop the collector, create a unique empty database, and install an OTEL configuration targeting it.
+2. **Isolate the case**: Create a unique empty database, then install the OTEL configuration targeting it.
 3. **Restart OTEL safely**: Restart the systemd-managed `otel.service` and require its critical collector process to become healthy.
-4. **Verify countersyncd**: Require the supervisor daemon to be running with `--enable-otel`; do not alter it.
+4. **Verify countersyncd**: Check that supervisor reports the daemon running in the test's OTEL-enabled `hft` container.
 5. **Configure HFT**: Get available ports (desired: 2, minimum: 1). Atomically create HFT profile `e2e_port_profile` (poll interval 10ms, stream `enabled`) and its PORT group monitoring `IF_IN_OCTETS`.
 6. **Poll InfluxDB for metrics**: Query the exact expected measurements and object tags.
 7. **Verify data arrived**: Require complete series coverage, values, interval, and CPS within 5%.
@@ -414,5 +433,4 @@ Pipeline:   metrics → [otlp] → [batch] → [influxdb]
 
 | Item | Notes |
 |---|---|
-| `test_hft_full_counters` | Currently skipped. Enable once platforms support multiple object types in a single HFT session. |
 | Arista 7060X6 support | Platform is listed in conditional marks but has empty counter definitions — HFT tests not yet functional. |

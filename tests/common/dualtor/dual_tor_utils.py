@@ -1555,25 +1555,30 @@ def remove_static_routes(duthost, route_dst):
     duthost.shell('ip route del {}/{}'.format(str(route_dst), subnet_mask_len), module_ignore_errors=True)
 
 
-def recover_linkmgrd_probe_interval(duthosts, tbinfo):
+def recover_linkmgrd_probe_interval(duthosts, tbinfo, ipv6=False):
     '''
-    Recover the linkmgrd probe interval to default value
+    Recover IPv4 and, when selected, IPv6 probe intervals to their defaults
     '''
     default_probe_interval_ms = 100
     update_linkmgrd_probe_interval(duthosts, tbinfo, default_probe_interval_ms)
-    duthosts.shell('sonic-db-cli CONFIG_DB DEL "MUX_LINKMGR|LINK_PROBER"')
+    if ipv6 and 'dualtor' in tbinfo['topo']['name']:
+        duthosts.shell('sonic-db-cli -s --authenticate CONFIG_DB HSET "MUX_LINKMGR|LINK_PROBER" "interval_v6" "1000"')
+    duthosts.shell('sonic-db-cli -s --authenticate CONFIG_DB DEL "MUX_LINKMGR|LINK_PROBER"')
 
 
-def update_linkmgrd_probe_interval(duthosts, tbinfo, probe_interval_ms):
+def update_linkmgrd_probe_interval(duthosts, tbinfo, probe_interval_ms, ipv6=False):
     '''
-    Update the linkmgrd probe interval
+    Update the IPv4 probe interval and IPv6 interval when selected
     '''
     if 'dualtor' not in tbinfo['topo']['name']:
         return
 
     logger.info("Update linkmgrd probe interval on {} to {}ms".format(duthosts, probe_interval_ms))
-    duthosts.shell('sonic-db-cli CONFIG_DB HSET "MUX_LINKMGR|LINK_PROBER" "interval_v4" "{}"'
-                   .format(probe_interval_ms))
+    command = 'sonic-db-cli -s --authenticate CONFIG_DB HSET "MUX_LINKMGR|LINK_PROBER" "interval_v4" "{}"'.format(
+        probe_interval_ms)
+    if ipv6:
+        command += ' "interval_v6" "{}"'.format(probe_interval_ms)
+    duthosts.shell(command)
 
 
 @pytest.fixture(scope='module')
@@ -1619,7 +1624,7 @@ def dualtor_ports(request, duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     "
 
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-    dualtor_ports_str = duthost.run_redis_cmd(argv=["sonic-db-cli", "CONFIG_DB", "eval",
+    dualtor_ports_str = duthost.run_redis_cmd(argv=["sonic-db-cli", "-s", "CONFIG_DB", "eval",
                                                     fetch_dual_tor_ports_script, "0"])
     if dualtor_ports_str:
         dualtor_ports_set = set(dualtor_ports_str)
@@ -1753,6 +1758,8 @@ def validate_active_active_dualtor_setup(
                 "config mux mode active all failed on device {}".format(duthost.hostname)
             )
 
+    # Clear a potentially exhausted systemd start budget before recovery.
+    duthosts.shell("systemctl reset-failed mux.service")
     duthosts.shell("systemctl restart mux.service")
     # verify both ToRs are active
     for duthost in duthosts:
@@ -1837,9 +1844,8 @@ def _create_config_active_active_dualtor_handler(active_active_ports, ports_to_r
                 if port not in active_active_ports:
                     raise ValueError("Port {} is not in the active-active ports".format(port))
 
-        config_active_active_dualtor(active_tor, standby_tor, ports, unconditionally)
-
         ports_to_restore.extend(active_active_ports if ports == "all" else ports)
+        config_active_active_dualtor(active_tor, standby_tor, ports, unconditionally)
 
     return _config_active_active_dualtor_active_standby
 
@@ -2129,5 +2135,7 @@ def disable_timed_oscillation_active_standby(duthosts, tbinfo):
         return
 
     for duthost in duthosts:
-        duthost.shell('sonic-db-cli CONFIG_DB HSET "MUX_LINKMGR|TIMED_OSCILLATION" "oscillation_enabled" "false"')
+        duthost.shell(
+            'sonic-db-cli -s --authenticate CONFIG_DB HSET '
+            '"MUX_LINKMGR|TIMED_OSCILLATION" "oscillation_enabled" "false"')
         duthost.shell("config save -y")
