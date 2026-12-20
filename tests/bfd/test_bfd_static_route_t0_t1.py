@@ -10,6 +10,12 @@ so every BFD session stays Down. This group therefore runs on every BFD path:
 - Software path (no BFD offload): BfdOrch writes STATE_DB BFD_SOFTWARE_SESSION_TABLE.
 The module changes no interface address except in TC-4.1, and needs no PTF.
 
+N8 (HW path): BfdOrch::create_bfd_session reports the new session Down, and NeighOrch::updateNextHop sets
+NHFLAGS_IFDOWN on every next hop with the peer address. BfdOrch::remove_bfd_session does not clear it, so after a
+session was removed its next hop stays out of every ECMP group, and orchagent does not program a new route whose
+next hops are all marked (sonic-net/sonic-buildimage#31853). The route checks keep the ASIC_DB check and xfail this
+case. The module flaps the next-hop interfaces at the end to clear the mark (NeighOrch::ifChangeInformNextHop).
+
 Covered: TC-1.1 (session fields), TC-1.2 steps 1 and 2, TC-1.4 and TC-1.6 (one session shared by two routes, route
 deletion), TC-1.5 (sessions Down), TC-2.2 steps 1 and 2, TC-2.3 (sessions Down), TC-4.1, TC-4.2 (xfail, N1), TC-4.4,
 TC-4.5 (the companion route is checked by its session) and the local address of TC-4.6 when the neighbor interfaces
@@ -53,6 +59,9 @@ BGP_TIMEOUT = 180
 # (1 second timeout) time to read the event before the next CONFIG_DB write
 EVENT_SETTLE = 5
 SEPARATOR = '@@SRBFD@@'
+NH_DOWN_REASON = ('N8: on the HW BFD path orchagent keeps a next hop marked down (NHFLAGS_IFDOWN) after its BFD '
+                  'session is removed, so the route is in FRR and APPL_DB ROUTE_TABLE but not in ASIC_DB. '
+                  'https://github.com/sonic-net/sonic-buildimage/issues/31853')
 # staticroutebfd and StaticRouteMgr (APPL_DB) use the APPL_DB table STATIC_ROUTE, key <vrf>:<prefix>
 APPL_STATIC_ROUTE = 'STATIC_ROUTE:default:{}'
 # Prints "<db>\t<key>\t<fields>" for every BFD session entry of APPL_DB and STATE_DB
@@ -259,10 +268,24 @@ class StaticRouteBfd(object):
             'asic': bool(asic_out.strip()),
         }
 
+    @staticmethod
+    def _in_frr_and_route_table(state, nexthops):
+        return state['frr'] == set((nh.ip, nh.intf) for nh in nexthops) and \
+            state['route_table'] == set(nh.ip for nh in nexthops)
+
     def route_installed(self, prefix, nexthops):
         state = self.route_state(prefix)
-        return state['frr'] == set((nh.ip, nh.intf) for nh in nexthops) and \
-            state['route_table'] == set(nh.ip for nh in nexthops) and state['asic']
+        return self._in_frr_and_route_table(state, nexthops) and state['asic']
+
+    def assert_route_installed(self, prefix, nexthops, message):
+        """Waits for the route in FRR, ROUTE_TABLE and ASIC_DB. Only the N8 case (missing from ASIC_DB on the HW path)
+        is an xfail."""
+        if wait_until(REACTION_TIMEOUT, 1, 0, self.route_installed, prefix, nexthops):
+            return
+        state = self.route_state(prefix)
+        if self.path == 'hw' and self._in_frr_and_route_table(state, nexthops) and not state['asic']:
+            pytest.xfail('{}: {}'.format(NH_DOWN_REASON, state))
+        pytest_assert(False, '{}: {}'.format(message, state))
 
     def route_absent(self, prefix):
         state = self.route_state(prefix)
@@ -284,6 +307,16 @@ class StaticRouteBfd(object):
             key, fields = self.removed_addresses.pop()
             args = ' '.join('{} {}'.format(quote(k), quote(v)) for k, v in fields.items())
             self.duthost.shell('sonic-db-cli CONFIG_DB HSET {} {}'.format(quote(key), args))
+
+    def restore_nexthop_state(self):
+        """N8: an oper up of the interface clears the next hop down mark that the removed HW sessions left."""
+        intfs = sorted(set(nh.intf for nhs in self.nexthops.values() for nh in nhs))
+        logger.info('Flapping {} to clear the next hop down mark of the removed BFD sessions'.format(intfs))
+        for intf in intfs:
+            self.duthost.shell('config interface shutdown {}'.format(intf))
+        for intf in intfs:
+            self.duthost.shell('config interface startup {}'.format(intf))
+        return wait_until(BGP_TIMEOUT, 5, 0, self.duthost.check_bgp_session_state, self.bgp_neighbors)
 
     def staticroutebfd_pid(self):
         out = self.duthost.shell('docker exec bgp supervisorctl status staticroutebfd', module_ignore_errors=True)
@@ -355,7 +388,9 @@ def static_route_bfd(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
         yield srb
     finally:
         srb.cleanup()
+        bgp_up = srb.restore_nexthop_state() if srb.path == 'hw' else True
     # Runs only after a normal teardown, so that it does not replace an error raised during setup
+    pytest_assert(bgp_up, 'Not all BGP sessions are Established after the next-hop interfaces were flapped')
     leftovers = srb.leftovers()
     frr_after = srb.frr_static_config()
     pytest_assert(not leftovers, 'Left after the module: {}'.format(leftovers))
@@ -472,8 +507,7 @@ def test_bfd_false_to_true_hold_state(srbfd, version):
     a, b = _nexthops(srbfd, version)
     prefix = PREFIXES[version][0]
     srbfd.add_route(prefix, [a, b], bfd='false')
-    pytest_assert(wait_until(REACTION_TIMEOUT, 1, 0, srbfd.route_installed, prefix, [a, b]),
-                  'The route without BFD is not installed: {}'.format(srbfd.route_state(prefix)))
+    srbfd.assert_route_installed(prefix, [a, b], 'The route without BFD is not installed')
     pytest_assert(not srbfd.appl_static_route(prefix) and srbfd.session_absent(a.ip) and srbfd.session_absent(b.ip),
                   'staticroutebfd handled a route without BFD: {} {}'.format(
                       srbfd.appl_static_route(prefix), srbfd.leftovers()))
@@ -502,12 +536,11 @@ def test_bfd_true_to_false(srbfd, version):
     pytest_assert(srbfd.route_absent(prefix), 'The route is installed: {}'.format(srbfd.route_state(prefix)))
 
     srbfd.set_route(prefix, {'bfd': 'false'})
-    pytest_assert(wait_until(REACTION_TIMEOUT, 1, 0, srbfd.route_installed, prefix, [a, b]),
-                  'The route is not installed after bfd changed to false: {}'.format(srbfd.route_state(prefix)))
     pytest_assert(srbfd.wait_sessions([a.ip, b.ip], present=False), 'The sessions were not removed: {}'.format(
         srbfd.leftovers()))
     pytest_assert(not srbfd.appl_static_route(prefix), 'APPL_DB STATIC_ROUTE entry is left: {}'.format(
         srbfd.appl_static_route(prefix)))
+    srbfd.assert_route_installed(prefix, [a, b], 'The route is not installed after bfd changed to false')
 
 
 @pytest.mark.parametrize('version', VERSIONS)
