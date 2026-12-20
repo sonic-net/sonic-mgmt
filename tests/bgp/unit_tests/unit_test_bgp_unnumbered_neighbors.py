@@ -298,11 +298,13 @@ def test_docker_candidate_preserves_session_context_and_refuses_commit(docker_ho
 
 
 @pytest.fixture
-def role_selection():
+def role_workflow():
     source = MODULE.with_name("test_bgp_unnumbered_roles.py")
     nodes = [
         node for node in ast.parse(source.read_text()).body
-        if (isinstance(node, ast.FunctionDef) and node.name in ("_select_role_peers", "_peer_mode"))
+        if (isinstance(node, ast.FunctionDef) and node.name in (
+            "_select_role_peers", "_peer_mode", "_preconfigured_lma_sessions", "test_bgp_unnumbered_by_role",
+        ))
         or (isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id == "ROLE_PEERS" for target in node.targets
         ))
@@ -312,7 +314,131 @@ def role_selection():
         "_is_address": lambda value: "." in value or ":" in value,
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
-    return namespace["_select_role_peers"]
+    return namespace
+
+
+@pytest.fixture
+def role_selection(role_workflow):
+    return role_workflow["_select_role_peers"]
+
+
+@pytest.fixture
+def nightly_checks():
+    source = MODULE.with_name("test_bgp_unnumbered_nightly.py")
+    names = {"_admin_cycle", "_uses_link_local", "_show_neighbor"}
+    nodes = [node for node in ast.parse(source.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name in names]
+    namespace = {"json": json, "re": re, "_address": ipaddress.ip_address, "pytest_assert": _assert}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
+    return namespace
+
+
+@pytest.mark.parametrize("address, interface, expected", [
+    ("fe80::2", "Ethernet0", True),
+    ("fe80::3", "Ethernet0", False),
+    ("fe80::2", "Ethernet4", False),
+])
+def test_nightly_requires_actual_scoped_link_local(nightly_checks, address, interface, expected):
+    path = {"peer": {"interface": interface}, "nexthops": [{"ip": address}]}
+    assert nightly_checks["_uses_link_local"](path, "Ethernet0", ipaddress.ip_address("fe80::2")) == expected
+
+
+def test_nightly_show_requires_the_requested_neighbor(nightly_checks):
+    info = "BGP neighbor on Ethernet0: fe80::2, remote AS 65001, local AS 65000\n"
+    nightly_checks["_command"] = Mock(return_value=info + "  BGP state = Established\n")
+    show = nightly_checks["_show_neighbor"]
+    show(None, "Ethernet0", 65001, 4)
+    nightly_checks["_command"].assert_called_once_with(None, "show", "ip", "bgp", "neighbor", "Ethernet0")
+    with pytest.raises(pytest.fail.Exception, match="expected Ethernet4"):
+        show(None, "Ethernet4", 65001, 6)
+
+
+def test_nightly_startup_runs_even_if_withdrawal_fails(nightly_checks):
+    flags = '[{"flags":["UP","LOWER_UP"]}]'
+    baseline = {4: {"Ethernet0": 65001, "Ethernet4": 65002}, 6: {"Ethernet0": 65001, "Ethernet4": 65002}}
+    established = Mock(return_value=baseline)
+    command = Mock(return_value=flags)
+    recovered = Mock()
+    nightly_checks.update(_command=command, _established=established,
+                          wait_until=lambda timeout, interval, delay, check: check(), TIMEOUT=1, INTERVAL=1)
+    peer = ("peer", "Ethernet0", 65001, ipaddress.ip_address("fe80::2"), {})
+    with pytest.raises(pytest.fail.Exception, match="targeted withdrawal failed"):
+        nightly_checks["_admin_cycle"](None, peer, baseline, recovered)
+    assert [call.args[1:] for call in command.call_args_list] == [
+        ("ip", "-j", "link", "show", "dev", "Ethernet0"),
+        ("sudo", "config", "bgp", "shutdown", "neighbor", "Ethernet0"),
+        ("sudo", "config", "bgp", "startup", "neighbor", "Ethernet0"),
+    ]
+    recovered.assert_called_once_with()
+
+
+@pytest.mark.parametrize("topo, numbered, configure, expected_error", [
+    ("lma_unnumber", "m3", False, "m3: lma_unnumber requires exactly one interface neighbor"),
+    ("lma_unnumber", None, True, "lma_unnumber is verification-only"),
+    ("lma_unnumber", None, False, None),
+    ("lma", "m2", False, None),
+    ("lma", None, False, "The selected transit link must remain numbered"),
+])
+def test_lma_role_workflow(role_workflow, topo, numbered, configure, expected_error):
+    peers = ("uma", "m2", "m3")
+    facts = {
+        "DEVICE_METADATA": {"localhost": {"type": "LowerMgmtAggregator"}},
+        "DEVICE_NEIGHBOR_METADATA": {
+            "uma": {"type": "UpperMgmtAggregator"},
+            "m2": {"type": "MgmtSpineRouter"}, "m3": {"type": "MgmtSpineRouter"},
+        },
+        "BGP_NEIGHBOR": {
+            "Ethernet{}".format(4 * index): {"name": name, "asn": asn}
+            for index, (name, asn) in enumerate(zip(peers, (64588, 65300, 65300)))
+            if name != numbered
+        },
+    }
+    if numbered:
+        for key in ("192.0.2.1", "2001:db8::1"):
+            facts["BGP_NEIGHBOR"][key] = {"name": numbered, "asn": 65300}
+    properties = {
+        "configuration": dict.fromkeys(peers, {}),
+        "topology": {"VMs": dict.fromkeys(peers, {})},
+        "bgp_unnumbered_peers": list(peers),
+    }
+    options = {
+        "--bgp-unnumbered-configure": configure, "--bgp-unnumbered-ceos-docker": True,
+        "--bgp-unnumbered-seed": 1, "--bgp-unnumbered-transit-neighbor": "m2",
+    }
+    dut = SimpleNamespace(hostname="dut", is_multi_asic=False, config_facts=Mock(return_value={
+        "ansible_facts": facts,
+    }))
+    checks = ("check_unnumbered_session", "check_confed_as_presentation",
+              "check_loopback_reachability", "check_confed_path_propagation")
+    view = {"confed": {"identifier": 64582}}
+    role_workflow.update(
+        {name: Mock() for name in checks},
+        logger=logging.getLogger(__name__), wait_until=Mock(return_value=True), TIMEOUT=1, INTERVAL=1,
+        _sessions_ready=Mock(), _open_neighbors=Mock(), _read_transit=Mock(return_value=view),
+        configure_numbered_link=Mock(),
+    )
+    run = role_workflow["test_bgp_unnumbered_by_role"]
+    args = (SimpleNamespace(config=SimpleNamespace(getoption=options.get)),
+            (dut, None, {"topo": {"name": topo, "properties": properties}}))
+    if expected_error:
+        with pytest.raises(pytest.fail.Exception, match=expected_error):
+            run(*args)
+        role_workflow["_read_transit"].assert_not_called()
+    else:
+        run(*args)
+        role_workflow["_read_transit"].assert_called_once_with(
+            dut, role_workflow["_open_neighbors"].return_value,
+            {"uma": True, "m2": numbered != "m2"}, "confed_boundary",
+        )
+        for name in checks:
+            assert role_workflow[name].call_args_list == [((dut, view, 4), {}), ((dut, view, 6), {})]
+        if topo == "lma_unnumber":
+            waits = [call.args for call in role_workflow["wait_until"].call_args_list]
+            assert [args[-1] for args in waits] == [4, 6]
+            assert [{peer["name"] for peer in args[-2]} for args in waits] == [set(peers)] * 2
+        else:
+            role_workflow["wait_until"].assert_not_called()
+    role_workflow["configure_numbered_link"].assert_not_called()
 
 
 def test_role_selection_uses_running_roles_and_selects_one_per_role(role_selection):

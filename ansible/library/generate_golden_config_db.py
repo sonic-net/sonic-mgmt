@@ -14,6 +14,7 @@ import re
 import ipaddress
 
 from ansible.module_utils.basic import AnsibleModule
+from ansible.module_utils.bgp_unnumbered import unnumbered_tables
 from sonic_py_common import device_info, multi_asic
 from ansible.module_utils.smartswitch_utils import smartswitch_hwsku_config, smartswitch_vlan_config
 
@@ -181,6 +182,7 @@ class GenerateGoldenConfigDBModule(object):
                                     port_override_from_links=dict(required=False, type='bool', default=False),
                                     macsec_profile=dict(required=False, type='str', default=None),
                                     num_asics=dict(required=False, type='int', default=1),
+                                    bgp_unnumbered_peers=dict(required=False, type='list', elements='str', default=[]),
                                     hwsku=dict(required=False, type='str', default=None),
                                     vm_configuration=dict(required=False, type='dict', default={}),
                                     prober_type=dict(required=False, type='str', default=None),
@@ -1603,6 +1605,19 @@ class GenerateGoldenConfigDBModule(object):
             if not dm.get("platform") and self.platform:
                 dm["platform"] = self.platform
             config = json.dumps(config_dict, indent=4)
+
+        unnumbered_peers = self.module.params["bgp_unnumbered_peers"]
+        if unnumbered_peers:
+            if multi_asic.is_multi_asic():
+                self.module.fail_json(msg="BGP unnumbered topologies require a single ASIC")
+            rc, baseline, err = self.module.run_command("sonic-cfggen -H -m -j /etc/sonic/init_cfg.json --print-data")
+            if rc:
+                self.module.fail_json(msg=f"Cannot render unnumbered topology from minigraph: {err}")
+            try:
+                golden = json.loads(config)
+                config = json.dumps({**golden, **unnumbered_tables(json.loads(baseline), unnumbered_peers)}, indent=4)
+            except (KeyError, ValueError, TypeError) as error:
+                self.module.fail_json(msg=f"Cannot build unnumbered topology: {error}")
 
         with open(GOLDEN_CONFIG_DB_PATH, "w") as temp_file:
             temp_file.write(config)

@@ -112,6 +112,13 @@
   - name: Load topo variables
     include_vars: "vars/topo_{{ topo }}.yml"
 
+  - name: Require cEOS for unnumbered topologies
+    assert:
+      that:
+        - vm_type == 'ceos'
+        - not (topo_is_multi_vrf | default(false) | bool)
+    when: bgp_unnumbered_peers | default([]) | length > 0
+
   - name: Read duts minigraph
     conn_graph_facts:
       host: "{{ duts_name }}"

@@ -57,6 +57,17 @@
   template: src="{{ base_topo }}-{{ props.swrole }}.j2"
             dest="/{{ ceos_image_mount_dir }}/ceos_{{ vm_set_name }}_{{ inventory_hostname }}/startup-config"
   delegate_to: "{{ VM_host[0] }}"
+  when: hostname not in (bgp_unnumbered_peers | default([]))
+
+- name: Render unnumbered cEOS startup configuration
+  become: yes
+  copy:
+    content: >-
+      {{ lookup('template', base_topo ~ '-' ~ props.swrole ~ '.j2')
+         | render_unnumbered_eos(configuration[hostname]) }}
+    dest: "/{{ ceos_image_mount_dir }}/ceos_{{ vm_set_name }}_{{ inventory_hostname }}/startup-config"
+  delegate_to: "{{ VM_host[0] }}"
+  when: hostname in (bgp_unnumbered_peers | default([]))
 
 # Converged-only: append a stock-compat backplane shim (untagged VLAN 1 path,
 # Vlan1 SVI in the prime peer's VRF carrying its bp_interface IP, and BGP

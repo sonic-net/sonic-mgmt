@@ -663,6 +663,14 @@
       - name: Load variables from topology file for topo_{{ topo }}.yml
         include_vars: "vars/topo_{{ topo }}.yml"
 
+      - name: Require golden config generation for unnumbered topologies
+        assert:
+          that:
+            - init_cfg_profile is not defined
+            - enable_macsec is not defined
+            - not (topo_is_multi_vrf | default(false) | bool)
+        when: bgp_unnumbered_peers | default([]) | length > 0
+
       - name: set BGP confd ASN facts
         set_fact:
           bgp_confd_asn: "{{ hostvars[inventory_hostname]['configuration_properties']['common']['dut_confed_asn'] | default(None) }}"
@@ -912,7 +920,9 @@
       # that golden config does not inherit stale admin_status from old minigraph
       - name: Apply minigraph prior to generating golden_config_db.json
         become: true
-        shell: config load_minigraph -y
+        shell: >-
+          config load_minigraph -y
+          {{ '-n' if (bgp_unnumbered_peers | default([]) | length > 0) else '' }}
         when: "'lt2' in topo or 'ft2' in topo or 'dualtor' in topo or 't2_single_node' in topo"
 
       - name: Extract port speeds and hwsku from lab CSV files for PORT override
@@ -949,7 +959,8 @@
 
       - name: Generate golden_config_db.json
         generate_golden_config_db:
-          topo_name: "{{ topo }}"
+          topo_name: "{{ topo | regex_replace('_unnumber$', '') if (bgp_unnumbered_peers | default([]) | length > 0) else topo }}"
+          bgp_unnumbered_peers: "{{ bgp_unnumbered_peers | default([]) }}"
           port_index_map: "{{ port_index_map | default({}) }}"
           port_speeds: "{{ (lab_csv_result.stdout | from_json).port_speeds if (port_override_from_links | default(false) | bool) and lab_csv_result is defined and lab_csv_result.rc == 0 else omit }}"
           port_override_from_links: "{{ port_override_from_links | default(false) | bool }}"
@@ -1002,7 +1013,9 @@
           register: load_minigraph_result
           failed_when:
             - load_minigraph_result.rc != 0
-            - "'no such option: --override_config' not in load_minigraph_result.stderr"
+            - >-
+              (bgp_unnumbered_peers | default([]) | length > 0) or
+              ('no such option: --override_config' not in load_minigraph_result.stderr)
           # When switching to IPv6-only, the management IP changes and connection may drop
           # Use async to prevent SSH connection timeout from failing the task
           async: "{{ 300 if (use_ipv6_mgmt|default(false)|bool) else 0 }}"

@@ -8,7 +8,7 @@ import pytest
 
 from tests.bgp.bgp_unnumbered_helpers import (
     INTERVAL, PING_COUNT, TIMEOUT, _assert_ping_statistics, _bgp_config, _check_confed_export, _eos_uses_dut,
-    _is_address, _link_addresses, _open_neighbors, _read_transit, _route_uses_peer,
+    _is_address, _link_addresses, _open_neighbors, _read_transit, _route_uses_peer, _sessions_ready,
     _vtysh, _vtysh_json, check_confed_as_presentation, check_confed_path_propagation,
     check_loopback_reachability, check_unnumbered_session,
 )
@@ -37,7 +37,24 @@ def _peer_mode(keys):
     return None
 
 
-def _select_role_peers(facts, properties, overrides, seed):
+def _preconfigured_lma_sessions(facts, properties):
+    names = properties.get("bgp_unnumbered_peers")
+    pytest_assert(names, "lma_unnumber topology has no unnumbered peer list")
+    by_name = {name: [] for name in names}
+    for key, entry in facts.get("BGP_NEIGHBOR", {}).items():
+        if entry.get("name") in by_name:
+            by_name[entry["name"]].append((key, entry))
+    sessions = []
+    for name in names:
+        rows = by_name[name]
+        pytest_assert(_peer_mode([key for key, _ in rows]) == "unnumbered",
+                      "{}: lma_unnumber requires exactly one interface neighbor".format(name))
+        key, entry = rows[0]
+        sessions.append({"name": name, "keys": {4: key, 6: key}, "asn": int(entry["asn"])})
+    return sessions
+
+
+def _select_role_peers(facts, properties, overrides, seed, eligible=None):
     role = facts.get("DEVICE_METADATA", {}).get("localhost", {}).get("type", "").lower()
     pytest_assert(role in ROLE_PEERS, "Unsupported or missing DUT role: {!r}".format(role))
     slots = ROLE_PEERS[role]
@@ -52,6 +69,8 @@ def _select_role_peers(facts, properties, overrides, seed):
     for key, entry in facts.get("BGP_NEIGHBOR", {}).items():
         entries.setdefault(entry.get("name"), []).append(key)
     modes = {name: _peer_mode(keys) for name, keys in entries.items() if name in inventory and name in vms}
+    if eligible is not None:
+        modes = {name: mode for name, mode in modes.items() if name in eligible}
 
     def peer_role(name):
         return (metadata.get(name, {}).get("type") or "").strip().lower()
@@ -127,7 +146,21 @@ def test_bgp_unnumbered_by_role(request, role_bgp_trial):
     seed = option("--bgp-unnumbered-seed")
     seed = secrets.randbits(32) if seed is None else seed
     overrides = [option("--bgp-unnumbered-neighbor"), option("--bgp-unnumbered-transit-neighbor")]
-    role, modes = _select_role_peers(facts, tbinfo["topo"]["properties"], overrides, seed)
+    topo = tbinfo["topo"]
+    preconfigured_lma = topo["name"] == "lma_unnumber"
+    eligible = None
+    if preconfigured_lma:
+        pytest_assert(not configure, "lma_unnumber is verification-only; deploy the topology before running pytest")
+        sessions = _preconfigured_lma_sessions(facts, topo["properties"])
+        eligible = {peer["name"] for peer in sessions}
+        eligible.update(name for name, entry in facts.get("DEVICE_NEIGHBOR_METADATA", {}).items()
+                        if (entry.get("type") or "").strip().lower() == "mgmtspinerouter")
+    role, modes = _select_role_peers(facts, topo["properties"], overrides, seed, eligible=eligible)
+    if preconfigured_lma:
+        pytest_assert(role == "lowermgmtaggregator", "lma_unnumber requires a LowerMgmtAggregator DUT")
+        for version in (4, 6):
+            pytest_assert(wait_until(TIMEOUT, INTERVAL, 0, _sessions_ready, dut, sessions, version),
+                          "Not all lma_unnumber IPv{} sessions established".format(version))
     targets = list(modes) if role == "lowerspinerouter" else list(modes)[:1]
     logger.info("BGP role workflow: role=%s seed=%s peer modes=%s targets=%s", role, seed, modes, targets)
     mutations = [name for name in targets if not modes[name]] if configure else []
@@ -147,7 +180,7 @@ def test_bgp_unnumbered_by_role(request, role_bgp_trial):
         }
         if not transit_as.intersection(_bgp_config(running, "DUT")["peers"]):
             scenario = "confed_boundary"
-    if role in ("mgmtleafrouter", "lowermgmtaggregator"):
+    if role == "mgmtleafrouter" or (role == "lowermgmtaggregator" and not preconfigured_lma):
         pytest_assert(not modes[list(modes)[1]], "The selected transit link must remain numbered")
     loopbacks = {}
     if len(modes) == 1:

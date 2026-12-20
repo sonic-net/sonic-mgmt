@@ -243,6 +243,69 @@ captures, throughput qualification, restart recovery, AF transition, or
 withdrawal testing. Successful endpoint ping proves forwarding under the
 observed route state, not line-rate performance.
 
+## Preconfigured unnumbered testbeds
+
+Set the testbed's `topo` to one of the following opt-in variants, then run
+the normal `add-topo` (cEOS) and `deploy-mg` (SONiC) steps. Use a single-ASIC
+DUT and images with dual-stack interface-based BGP support. The original
+topologies and all unselected links are unchanged.
+
+| Testbed `topo` | Links deployed as unnumbered | Links left unchanged |
+| --- | --- | --- |
+| `m1-128_unnumber` | First 2 MA | Last 2 MA; MB, M0, C0 |
+| `lma_unnumber` | First UMA, first M2, first M3 | Second UMA, second M2, second M3 |
+| `lt2-p32o64_unnumber` | First 4 UT2 and first 12 FT2 | Last 4 UT2 and last 12 FT2; T1 |
+| `ft2-64_unnumber` | First 31 LT2 | Last 32 LT2 |
+
+The split follows the YAML VM order within each role and rounds down for odd
+counts. For LMA, list only interface-BGP-capable M2/M3 peers in
+`bgp_unnumbered_peers`. If the first peer of a role is not capable, swap it
+with a capable peer of the same role in that list before deployment, leaving
+the unsupported peer numbered. If neither supports it, this profile cannot
+provide both modes for that role. Nightly fails on a missing mode rather than
+silently substituting a different path.
+
+Both ends use interface neighbors for the selected links. SONiC applies
+complete `BGP_NEIGHBOR` and `INTERFACE` tables through the golden CONFIG_DB
+override; the minigraph still describes the original physical topology and
+must be loaded with the override. cEOS renders the selected links into its
+startup configuration. The role-based runtime conversion below is not
+required to provision these testbeds.
+
+### Nightly verification
+
+Schedule `bgp/test_bgp_unnumbered_nightly.py` on each deployed variant.
+Use serial execution on an exclusive testbed. From `tests/`, for cEOS Docker:
+
+```bash
+./run_tests.sh -n "$TESTBED" -t "$TOPOLOGY" -i "$INVENTORY" -f "$TESTBED_FILE" \
+  -a False -u -c bgp/test_bgp_unnumbered_nightly.py \
+  -e "--bgp-unnumbered-ceos-docker -n 0"
+```
+
+Use the base topology marker (`m1`, `lma`, `lt2`, or `ft2`) for `TOPOLOGY`.
+No conversion or rollback flags are needed. The test checks each expected
+interface session, its actual peer link-local next hop and scope, and the
+IPv4/IPv6 neighbor query CLI. It runs bidirectional IPv4/IPv6 Loopback pings
+and checks the expected routing path for these representative cases:
+
+| DUT | Path | Link modes |
+| --- | --- | --- |
+| M1 | MA to M0 | Unnumbered / numbered |
+| LMA | UMA to M2 and UMA to M3 | Unnumbered / numbered, numbered / unnumbered, unnumbered / unnumbered |
+| LT2 | FT2 to UT2 | Unnumbered / numbered, numbered / unnumbered, unnumbered / unnumbered |
+| FT2 | DUT to LT2 | One unnumbered LT2 and one numbered LT2, tested separately |
+
+There are no same-role peer-to-peer pings. M0 remains numbered in this M1
+topology, and FT2 has no second peer role for transit. Confed tests preserve
+the existing policy checks, including validated default-route forwarding at
+the boundary.
+
+The test then shuts down one representative BGP neighbor by interface name,
+checks path withdrawal and that the link and other established sessions stay
+up, and always attempts neighbor startup in cleanup. It checks session, route
+and traffic recovery. It never shuts down a physical interface.
+
 ## Role-based execution
 
 [test_bgp_unnumbered_roles.py](../../../tests/bgp/test_bgp_unnumbered_roles.py) is
@@ -254,7 +317,7 @@ changes it.
 | Running DUT type | Conversion candidates in order | Test path |
 | --- | --- | --- |
 | `MgmtLeafRouter` | MgmtSpineRouter | MgmtSpineRouter to MgmtToRRouter via DUT; ToR stays numbered |
-| `LowerMgmtAggregator` | UMA (`UpperMgmtAggregator`) | UMA to external M2 (`MgmtSpineRouter`) via DUT; M2 stays numbered |
+| `LowerMgmtAggregator` | UMA (`UpperMgmtAggregator`) | UMA to external M2 (`MgmtSpineRouter`) via DUT; M2 stays numbered on `lma`. Use the nightly entry above for the full mixed-mode matrix on `lma_unnumber`. |
 | `UpperMgmtAggregator` | LMA (`LowerMgmtAggregator`) | DUT to LMA; optionally supply another peer for transit verification |
 | `LowerSpineRouter` | FT2 (`FabricSpineRouter`), then UT2 (`UpperSpineRouter`) | FT2 to UT2 via DUT, after each conversion |
 | `FabricSpineRouter` | LT2 (`LowerSpineRouter`) | DUT to LT2 only |
