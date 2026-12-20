@@ -440,6 +440,56 @@ def _check_ip_routes_programmed(duthost, inner_dst_ip_list):
     return True
 
 
+def _wait_for_routes_forwarding(ptfadapter,
+                                ptf_src_port_id,
+                                ptf_dst_port_ids,
+                                ptf_src_mac,
+                                dst_mac,
+                                outer_src_pkt_ip,
+                                outer_dst_pkt_ip,
+                                inner_src_pkt_ip,
+                                inner_dst_ip_list,
+                                decap_mode,
+                                timeout=60):
+    """Poll a DSCP-agnostic forwarding probe per test route to confirm hardware FIB readiness.
+
+    In Redis-async mode, syncd writes ASIC_DB keys when popping events before
+    completing the underlying SAI route create, so ASIC_DB key presence alone
+    does not guarantee hardware programming. Probing with TOS masked out
+    verifies hardware forwarding readiness without masking DSCP mismatches in
+    the measured test loop.
+    """
+    remaining = list(inner_dst_ip_list)
+
+    def _probe_remaining():
+        for dst_ip in list(remaining):
+            pkt, exp_pkt = create_ipip_packet(
+                outer_src_mac=ptf_src_mac,
+                outer_dst_mac=dst_mac,
+                outer_src_pkt_ip=outer_src_pkt_ip,
+                outer_dst_pkt_ip=outer_dst_pkt_ip,
+                outer_dscp=DEFAULT_DSCP,
+                inner_src_pkt_ip=inner_src_pkt_ip,
+                inner_dst_pkt_ip=dst_ip,
+                inner_dscp=DEFAULT_DSCP,
+                decap_mode=decap_mode,
+            )
+            exp_pkt.set_do_not_care_scapy(IP, 'tos')
+            ptfadapter.dataplane.flush()
+            testutils.send(ptfadapter, ptf_src_port_id, pkt, count=1)
+            try:
+                testutils.verify_packet_any_port(ptfadapter, exp_pkt, ports=ptf_dst_port_ids, timeout=1)
+                remaining.remove(dst_ip)
+            except AssertionError:
+                logger.info("Route %s/32 not yet forwarding in hardware; will retry", dst_ip)
+        return not remaining
+
+    pytest_assert(
+        wait_until(timeout, 2, 0, _probe_remaining),
+        f"Test routes {remaining} are not forwarding in hardware after config reload",
+    )
+
+
 class TestQoSSaiDSCPQueueMapping_IPIP_Base():
     """
     Test class for DSCP to Queue Mapping for IP-IP packets.
@@ -569,6 +619,20 @@ class TestQoSSaiDSCPQueueMapping_IPIP_Base():
         logger.info("Checking ip routes")
         pytest_assert(wait_until(180, 10, 0, _check_ip_routes_programmed, duthost, inner_dst_pkt_ip_list),
                       "IP routes are not configured in FRR RIB and ASIC_DB")
+        if asic_type != 'vs':
+            logger.info("Probing hardware forwarding readiness for test routes")
+            _wait_for_routes_forwarding(
+                ptfadapter=ptfadapter,
+                ptf_src_port_id=ptf_src_port_id,
+                ptf_dst_port_ids=ptf_dst_port_ids,
+                ptf_src_mac=ptf_src_mac,
+                dst_mac=dst_mac,
+                outer_src_pkt_ip=outer_src_pkt_ip,
+                outer_dst_pkt_ip=outer_dst_pkt_ip,
+                inner_src_pkt_ip=inner_src_pkt_ip,
+                inner_dst_ip_list=inner_dst_pkt_ip_list,
+                decap_mode=decap_mode,
+            )
 
         # Log packet information
         logger.info("Outer Pkt Src IP: {}".format(outer_src_pkt_ip))
@@ -801,6 +865,19 @@ class TestQoSSaiDSCPQueueMapping_IPIP_Base():
         logger.info("Checking ip routes")
         pytest_assert(wait_until(180, 10, 0, _check_ip_routes_programmed, duthost, inner_dst_ip_list),
                       "IP routes are not configured in FRR RIB and ASIC_DB")
+        logger.info("Probing hardware forwarding readiness for test routes")
+        _wait_for_routes_forwarding(
+            ptfadapter=ptfadapter,
+            ptf_src_port_id=ptf_src_port_id,
+            ptf_dst_port_ids=ptf_dst_port_ids,
+            ptf_src_mac=ptf_src_mac,
+            dst_mac=dst_mac,
+            outer_src_pkt_ip=outer_src_pkt_ip,
+            outer_dst_pkt_ip=outer_dst_pkt_ip,
+            inner_src_pkt_ip=inner_src_pkt_ip,
+            inner_dst_ip_list=inner_dst_ip_list,
+            decap_mode="pipe",
+        )
 
         with allure.step("Run DSCP preservation test"):
             for rotating_dscp in range(0, 64, step):
