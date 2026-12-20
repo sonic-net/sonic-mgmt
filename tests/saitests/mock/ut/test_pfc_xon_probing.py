@@ -67,6 +67,8 @@ class _PfcXonProbingFixture(PfcXonProbing):
         # exercise probe() which would have already run setUp.
         self.ENABLE_PRECISE_DETECTION = True
         self.PRECISE_DETECTION_RANGE_LIMIT = 100
+        self.probe_packet_length = 64
+        self.probe_cells_per_packet = 1
 
         def mock_get_rx_port(src_port, dst_port):
             return dst_port
@@ -443,6 +445,34 @@ class TestPfcXonProbingXoffChain:
         assert mock_point.call_count == 2
         # pfcxoff_point updated from yaml 20035 to measured 20037
         assert pfc.pfcxoff_point == 20037
+
+    @pytest.mark.order(1368)
+    def test_probe_chain_upper_bound_uses_pool_size_in_packets(self):
+        """The chain's UpperBound search gets the pool size in probe packets,
+        like PfcXoffProbing: cells // probe_cells_per_packet."""
+        pfc = _PfcXonProbingFixture()
+        pfc.test_params = {
+            "pfcxoff_point": 3037,
+            "enable_xon_range_probe": False,
+            "enable_xoff_chain_probe": True,
+        }
+        pfc.parse_param()
+        pfc.probe_cells_per_packet = 4  # Cisco: 1350B / 384B
+        pfc.create_executor = MagicMock(return_value=MagicMock())
+        pfc.get_pool_size = MagicMock(return_value=174762)
+
+        with patch('pfc_xon_probing.UpperBoundProbingAlgorithm') as mock_upper, \
+                patch('pfc_xon_probing.LowerBoundProbingAlgorithm'), \
+                patch('pfc_xon_probing.ThresholdRangeProbingAlgorithm'), \
+                patch('pfc_xon_probing.ThresholdPointProbingAlgorithm') as mock_point, \
+                patch('pfc_xon_probing.ThresholdResult'), \
+                patch('pfc_xon_probing.ProbingObserver'):
+            mock_upper.return_value.run.return_value = (None, 0.1)
+            mock_point.return_value.run.return_value = (5, 6, 0.1)
+            pfc.probe()
+
+        upper_run_args = mock_upper.return_value.run.call_args[0]
+        assert upper_run_args[2] == 43690  # 174762 cells // 4 cells per packet
 
     @pytest.mark.order(1362)
     def test_probe_chain_falls_back_to_yaml_when_phase1_fails(self):
