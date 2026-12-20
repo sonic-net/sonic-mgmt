@@ -195,6 +195,58 @@ class TestPfcXonProbingTrafficSetup:
         except Exception as e:
             pytest.fail(f"setup_traffic should not raise on insufficient ports: {e}")
 
+    @pytest.mark.order(1321)
+    def test_setup_traffic_uses_resolved_lag_members(self):
+        """On a LAG, get_rx_port() resolves the member each flow leaves on
+        (drain 28 -> 31, holder 29 -> 26). The PfcXoff chain, the XOn
+        executors and the packet lookups must use those members, and both
+        flows are built with probe_packet_length."""
+        import stream_manager  # the real module; conftest drops the mock before each test
+
+        pfc = _PfcXonProbingFixture()
+        pfc.test_params = {"pfcxoff_point": 1000, "enable_xoff_chain_probe": True}
+        pfc.parse_param()
+        pfc.probe_packet_length = 1350
+        pfc.dataplane.get_mac.side_effect = lambda dev, port: "00:00:00:00:00:%02x" % port
+        lag_member = {28: 31, 29: 26}
+        pfc.get_rx_port = MagicMock(side_effect=lambda src, dmac, dip, sip, dst, vlan: lag_member[dst])
+        lengths = []
+
+        def construct_pkt(length, dmac, smac, sip, dip, dscp, vlan, ecn=0, ttl=64):
+            lengths.append(length)
+            return {"dip": dip}
+
+        with patch.multiple('pfc_xon_probing', PortInfo=stream_manager.PortInfo,
+                            FlowConfig=stream_manager.FlowConfig, StreamManager=stream_manager.StreamManager,
+                            determine_traffic_dmac=stream_manager.determine_traffic_dmac,
+                            construct_ip_pkt=construct_pkt):
+            pfc.setup_traffic()
+
+        assert pfc.probing_port_ids == [24, 31, 26]
+        assert lengths == [1350, 1350]
+        port_ips = pfc.test_port_ips[0][0]
+        assert pfc.stream_mgr.get_packet(24, 31, pg=3) == {"dip": port_ips[28]["peer_addr"]}  # drain flow
+        assert pfc.stream_mgr.get_packet(24, 26, pg=3) == {"dip": port_ips[29]["peer_addr"]}  # holder flow
+
+        pfc.get_pool_size = MagicMock(return_value=50000)
+        pfc.create_executor = MagicMock(return_value=MagicMock())
+        with patch('pfc_xon_probing.UpperBoundProbingAlgorithm') as mock_upper, \
+                patch('pfc_xon_probing.LowerBoundProbingAlgorithm'), \
+                patch('pfc_xon_probing.ThresholdRangeProbingAlgorithm'), \
+                patch('pfc_xon_probing.ThresholdPointProbingAlgorithm') as mock_point, \
+                patch('pfc_xon_probing.ThresholdResult'), \
+                patch('pfc_xon_probing.ProbingObserver'):
+            mock_upper.return_value.run.return_value = (None, 0.1)  # chain falls back to the yaml value
+            mock_point.return_value.run.return_value = (13, 13, 0.1)
+            pfc.probe()
+
+        assert mock_upper.return_value.run.call_args[0][:2] == (24, 31)
+        xon_executors = [c.kwargs for c in pfc.create_executor.call_args_list if "holder_port" in c.kwargs]
+        assert len(xon_executors) == 2
+        assert all(kwargs["holder_port"] == 26 for kwargs in xon_executors)
+        assert mock_point.return_value.run.call_args.kwargs["src_port"] == 24
+        assert mock_point.return_value.run.call_args.kwargs["dst_port"] == 31
+
 
 class TestPfcXonProbingProbeAttributes:
     """Test probe() reads tunables correctly (without exercising algorithm calls)."""
