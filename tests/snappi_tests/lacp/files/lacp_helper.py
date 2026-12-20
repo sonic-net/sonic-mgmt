@@ -145,6 +145,39 @@ def run_lacp_add_remove_link_from_dut(snappi_api,
                                       number_of_routes,)
 
 
+def _unbind_ports_from_acl_tables(duthost, ports):
+    """
+    Remove the specified ports from CONFIG_DB ACL_TABLE bindings so they can be
+    added as PortChannel members.
+    """
+    target_ports = set(ports)
+    config_db = json.loads(duthost.shell("sonic-cfggen -d --print-data")['stdout'])
+    acl_tables = config_db.get("ACL_TABLE", {})
+    updated_acl_tables = {}
+    for table_name, table_cfg in acl_tables.items():
+        bound_ports = table_cfg.get("ports", [])
+        if isinstance(bound_ports, str):
+            bound_ports = [p.strip() for p in bound_ports.split(",") if p.strip()]
+        if not any(port in target_ports for port in bound_ports):
+            continue
+        remaining_ports = [port for port in bound_ports if port not in target_ports]
+        logger.info("Unbinding ports %s from ACL_TABLE %s", sorted(target_ports & set(bound_ports)), table_name)
+        if remaining_ports:
+            updated_cfg = dict(table_cfg)
+            updated_cfg["ports"] = remaining_ports
+            updated_acl_tables[table_name] = updated_cfg
+        else:
+            duthost.remove_acl_table(table_name)
+
+    if updated_acl_tables:
+        acl_update_file = "/tmp/temp_lacp_acl_config.json"
+        with open(acl_update_file, "w") as fp:
+            json.dump({"ACL_TABLE": updated_acl_tables}, fp, indent=4)
+        duthost.copy(src=acl_update_file, dest=acl_update_file)
+        duthost.command("sudo config load {} -y".format(acl_update_file))
+        duthost.shell("sudo rm -f {}".format(acl_update_file))
+
+
 def duthost_bgp_config(duthost,
                        tgen_ports,
                        port_count,):
@@ -165,37 +198,29 @@ def duthost_bgp_config(duthost,
         logger.info('PortChannel2 already configured by a previous run, keeping the DUT config')
         return
     for i in range(0, port_count):
-        intf_config = (
-            "sudo config interface ip remove %s %s/%s \n"
-            "sudo config interface ip remove %s %s/%s \n"
-        )
-        intf_config %= (tgen_ports[i]['peer_port'], tgen_ports[i]['peer_ip'], tgen_ports[i]['prefix'],
-                        tgen_ports[i]['peer_port'], tgen_ports[i]['peer_ipv6'], tgen_ports[i]['ipv6_prefix'])
         logger.info('Removing configured IP and IPv6 Address from %s' %
                     (tgen_ports[i]['peer_port']))
-        duthost.shell(intf_config)
+        duthost.command("sudo config interface ip remove %s %s/%s" %
+                        (tgen_ports[i]['peer_port'], tgen_ports[i]['peer_ip'], tgen_ports[i]['prefix']))
+        duthost.command("sudo config interface ip remove %s %s/%s" %
+                        (tgen_ports[i]['peer_port'], tgen_ports[i]['peer_ipv6'], tgen_ports[i]['ipv6_prefix']))
 
-    tx_portchannel_config = (
-        "sudo config portchannel add PortChannel1 \n"
-        "sudo config portchannel member add PortChannel1 %s\n"
-        "sudo config interface ip add PortChannel1 %s/%s\n"
-        "sudo config interface ip add PortChannel1 %s/%s\n"
-    )
-    tx_portchannel_config %= (tgen_ports[0]['peer_port'], tgen_ports[0]
-                              ['peer_ip'], tgen_ports[0]['prefix'], tgen_ports[0]['peer_ipv6'],
-                              tgen_ports[0]['ipv6_prefix'])
+    _unbind_ports_from_acl_tables(duthost, [tgen_ports[i]['peer_port'] for i in range(0, port_count)])
+
     logger.info('Configuring %s to PortChannel1 with IPs %s,%s' % (
         tgen_ports[0]['peer_port'], tgen_ports[0]['peer_ip'], tgen_ports[0]['peer_ipv6']))
-    duthost.shell(tx_portchannel_config)
-    duthost.shell("sudo config portchannel add PortChannel2 \n")
+    duthost.command("sudo config portchannel add PortChannel1")
+    duthost.command("sudo config portchannel member add PortChannel1 %s" % tgen_ports[0]['peer_port'])
+    duthost.command("sudo config interface ip add PortChannel1 %s/%s" %
+                    (tgen_ports[0]['peer_ip'], tgen_ports[0]['prefix']))
+    duthost.command("sudo config interface ip add PortChannel1 %s/%s" %
+                    (tgen_ports[0]['peer_ipv6'], tgen_ports[0]['ipv6_prefix']))
+
+    duthost.command("sudo config portchannel add PortChannel2")
     for i in range(1, port_count):
-        rx_portchannel_config = (
-            "sudo config portchannel member add PortChannel2 %s\n"
-        )
-        rx_portchannel_config %= (tgen_ports[i]['peer_port'])
         logger.info('Configuring %s to PortChannel2' %
                     (tgen_ports[i]['peer_port']))
-        duthost.shell(rx_portchannel_config)
+        duthost.command("sudo config portchannel member add PortChannel2 %s" % tgen_ports[i]['peer_port'])
     duthost.shell("sudo config interface ip add PortChannel2 %s/%s \n" %
                   (tgen_ports[1]['peer_ip'], tgen_ports[1]['prefix']))
     duthost.shell("sudo config interface ip add PortChannel2 %s/%s \n" %
