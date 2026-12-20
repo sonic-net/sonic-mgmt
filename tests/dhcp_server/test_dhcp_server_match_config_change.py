@@ -281,17 +281,25 @@ def test_match_vlan_prefix_change(duthost, ptfadapter, match_env, relay_agent): 
     cfg = baseline_config(env)
     cfg.apply(duthost)
     pids = get_dhcp_server_pids(duthost)
+    moved_added = original_removed = False
     try:
-        run_cli(duthost, "config interface ip remove {} {}".format(env.vlan, env.vlan_interface))
+        # The CLI refuses to leave a VLAN with DHCP relay servers without an IPv4 address, so the VLAN
+        # gets the new prefix before it loses the old one, and the restore below runs in reverse.
         run_cli(duthost, "config interface ip add {} {}".format(env.vlan, MOVED_PREFIX_INTERFACE))
+        moved_added = True
+        run_cli(duthost, "config interface ip remove {} {}".format(env.vlan, env.vlan_interface))
+        original_removed = True
         wait_for_kea_pools(duthost, env, set())
         DhcpClient(env, ptfadapter, env.p1, VENDOR_A).expect_no_offer()
         DhcpClient(env, ptfadapter, env.p2).expect_no_offer()
         pytest_assert(get_dhcp_server_pids(duthost) == pids, "DHCP server processes restarted")
     finally:
-        duthost.shell("config interface ip remove {} {}".format(env.vlan, MOVED_PREFIX_INTERFACE),
-                      module_ignore_errors=True)
-        duthost.shell("config interface ip add {} {}".format(env.vlan, env.vlan_interface), module_ignore_errors=True)
+        if original_removed:
+            duthost.shell("config interface ip add {} {}".format(env.vlan, env.vlan_interface),
+                          module_ignore_errors=True)
+        if moved_added:
+            duthost.shell("config interface ip remove {} {}".format(env.vlan, MOVED_PREFIX_INTERFACE),
+                          module_ignore_errors=True)
     wait_for_kea_pools(duthost, env, cfg.expected_pools())
     _wait_offer(env, ptfadapter, env.p2, None, env.ip(30), "VLAN prefix restore")
     _assert_baseline_served(env, ptfadapter)
