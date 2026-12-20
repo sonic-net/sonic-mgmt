@@ -155,6 +155,7 @@ These notes describe behavior on master that the test cases expose. The related 
 | N5 | On the software path, `BfdMgr.get_def_res_fields()` sets `passive-mode`, and clears it only when `type` is `async_active`. `staticroutebfd` does not set `type`, so FRR runs the session in passive mode. Two SONiC devices that use static route BFD toward each other never start the session. Issue: [sonic-net/sonic-buildimage#31418](https://github.com/sonic-net/sonic-buildimage/issues/31418). | TC-6.1 |
 | N6 | On the software path, `caclmgrd` adds the BFD accept rule only after a `SET` in `STATE_DB BFD_SESSION_TABLE` ([sonic-net/sonic-host-services#538](https://github.com/sonic-net/sonic-host-services/issues/538), fix in review: [sonic-net/sonic-host-services#542](https://github.com/sonic-net/sonic-host-services/pull/542)). Without a HW session, BFD packets to the DUT test address hit the ip2me drop rules, and the FRR session stays Down even with an active peer. | TC-6.1 |
 | N7 | `bfd_state_set_handler` removes a next hop only when `state` is `Down`. When the peer signals AdminDown, `BfdOrch` reports `Admin_Down`, and the next hop stays installed. RFC 5882 section 3.2 says that a client with no independent means of liveness detection, such as a static route, SHOULD assume the semantics of Down when the local or remote session state changes to AdminDown. Issue: [sonic-net/sonic-buildimage#31419](https://github.com/sonic-net/sonic-buildimage/issues/31419). | TC-1.9 |
+| N8 | On the hardware path, `BfdOrch::create_bfd_session` reports a new session Down, and `NeighOrch::updateNextHop` sets `NHFLAGS_IFDOWN` on every next hop with the peer address. `BfdOrch::remove_bfd_session` does not clear it. After a session is removed, its next hop stays out of every ECMP group (also the BGP ones), and a route whose next hops are all marked is not programmed in ASIC_DB until the interface goes oper down and up. Issue: [sonic-net/sonic-buildimage#31853](https://github.com/sonic-net/sonic-buildimage/issues/31853). | TC-2.2, TC-2.3 |
 
 ## Preconditions
 
@@ -485,6 +486,7 @@ Unless a test case says otherwise:
 - **Expected:**
   - Step 2: the sessions are created, and `STATE_DB` has `state` `Down`. The route keeps next hops A and B in `APPL_DB`, FRR, and ASIC_DB (hold state), and no packet is lost.
   - Step 3: when the session for A comes up, the route leaves the hold state and has only next hop A.
+- **Current master (hardware path):** if a session for A or B was removed earlier, the route of step 1 is in FRR and `APPL_DB ROUTE_TABLE` but not in ASIC_DB (N8). The test marks this `xfail`, and flaps the next-hop interfaces at the end of the module to clear the mark.
 
 #### TC-2.3 From true to false
 
@@ -496,6 +498,7 @@ Unless a test case says otherwise:
   - The sessions for A and B are removed from `APPL_DB` and `STATE_DB`.
   - The `APPL_DB STATIC_ROUTE` entry is deleted.
   - StaticRouteMgr (CONFIG_DB) installs the route with next hops A and B. The route is never removed from FRR or ASIC_DB during the change, and no packet is lost.
+- **Current master (hardware path):** the sessions are removed, but their next hops stay marked down, so the route is in FRR and `APPL_DB ROUTE_TABLE` but not in ASIC_DB (N8). The test marks this `xfail`.
 
 ### 3. Failure Detection
 
