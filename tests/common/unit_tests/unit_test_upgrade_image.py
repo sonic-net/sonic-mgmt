@@ -251,3 +251,65 @@ def test_configured_pdu_lookup_is_unchanged(environment):
         call("dut-pdu", links, info, {"pdu1": env.hosts.get_host_visible_vars.return_value}),
         call("dut-no-pdu", {}, {}, {}),
     ]
+
+
+@pytest.mark.parametrize("rel_path", [
+    ".azure-pipelines/bgp_startup.py",
+    ".azure-pipelines/collect_dump.py",
+    ".azure-pipelines/common.py",
+    ".azure-pipelines/get_dut_version.py",
+    ".azure-pipelines/sonic_l1_cli.py",
+    ".azure-pipelines/testbed_health_check.py",
+    ".azure-pipelines/upgrade_image.py",
+    ".azure-pipelines/recover_testbed/common.py",
+    ".azure-pipelines/recover_testbed/dut_connection.py",
+    ".azure-pipelines/recover_testbed/recover_testbed.py",
+])
+def test_pipeline_scripts_prepend_repo_paths_before_site_packages(rel_path, tmp_path, monkeypatch):
+    """Prepend repo root and ansible paths before site-packages so top-level tests/ is not shadowed."""
+    import importlib.util
+
+    script = ROOT / rel_path
+    tree = ast.parse(script.read_text(encoding="utf-8"))
+
+    # Locate the sys.path bootstrap statements and ensure they precede any repo-local imports.
+    first_local_import_line = None
+    bootstrap_nodes = []
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module and (
+            node.module.startswith("tests.") or node.module.startswith("devutil.")
+        ):
+            if first_local_import_line is None:
+                first_local_import_line = node.lineno
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id in {"_self_dir", "base_path", "ansible_path"}
+            for t in node.targets
+        ):
+            bootstrap_nodes.append(node)
+        elif isinstance(node, ast.If) and "sys.path" in ast.unparse(node):
+            bootstrap_nodes.append(node)
+
+    assert bootstrap_nodes, f"{rel_path} should configure sys.path"
+    if first_local_import_line is not None:
+        assert max(n.lineno for n in bootstrap_nodes) < first_local_import_line
+
+    # Simulate a third-party package (e.g. textfsm 2.1.1) shipping site-packages/tests/.
+    fake_site_packages = tmp_path / "site-packages"
+    (fake_site_packages / "tests").mkdir(parents=True)
+    (fake_site_packages / "tests" / "__init__.py").write_text("", encoding="utf-8")
+
+    fake_sys_path = [str(script.parent), str(fake_site_packages)]
+    monkeypatch.setattr(sys, "path", fake_sys_path)
+    monkeypatch.delitem(sys.modules, "tests", raising=False)
+
+    ns = {"__file__": str(script), "os": os, "sys": sys}
+    exec(compile(ast.Module(body=bootstrap_nodes, type_ignores=[]), str(script), "exec"), ns)
+
+    expected_root = os.path.realpath(str(ROOT))
+    expected_ansible = os.path.realpath(str(ROOT / "ansible"))
+    assert fake_sys_path.index(expected_root) < fake_sys_path.index(str(fake_site_packages))
+    assert fake_sys_path.index(expected_ansible) < fake_sys_path.index(str(fake_site_packages))
+
+    spec = importlib.util.find_spec("tests")
+    assert spec is not None and spec.origin is not None
+    assert os.path.realpath(spec.origin) == os.path.realpath(str(ROOT / "tests" / "__init__.py"))

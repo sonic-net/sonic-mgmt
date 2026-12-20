@@ -178,6 +178,8 @@ class GenerateGoldenConfigDBModule(object):
     def __init__(self):
         self.module = AnsibleModule(argument_spec=dict(topo_name=dict(required=True, type='str'),
                                     port_index_map=dict(required=False, type='dict', default=None),
+                                    port_config=dict(type='dict', default={}),
+                                    finalize_generic_buffers=dict(type='bool', default=False),
                                     port_speeds=dict(required=False, type='dict', default=None),
                                     port_override_from_links=dict(required=False, type='bool', default=False),
                                     macsec_profile=dict(required=False, type='str', default=None),
@@ -224,6 +226,17 @@ class GenerateGoldenConfigDBModule(object):
         self.enabled_dpu_indices = self.module.params['enabled_dpu_indices']
         self.lacp_fast_rate = self.module.params['lacp_fast_rate']
         self.device_conn = self.module.params['device_conn'] or {}
+        self.generic = None
+        self.finalize_generic_buffers = self.module.params['finalize_generic_buffers']
+        layout = self.module.params['port_config']
+        if self.topo_name == "generic":
+            from ansible.module_utils.generic_config_db import GenericConfigDB
+
+            if self.port_override_from_links:
+                self.module.fail_json(msg="Generic port_config cannot be combined with port_override_from_links")
+            self.generic = GenericConfigDB(self.module, layout, dut_hwsku)
+        elif layout or self.finalize_generic_buffers:
+            self.module.fail_json(msg="port_config and finalize_generic_buffers are only supported on Generic")
 
     def _update_config_db_in_ns(self, config, table, value, namespaces_to_update='asic'):
         """Update a table entry across all ASIC namespaces for multi-ASIC platforms.
@@ -1492,9 +1505,14 @@ class GenerateGoldenConfigDBModule(object):
         return json.dumps(config, indent=4)
 
     def generate(self):
+        if self.finalize_generic_buffers:
+            self.generic.finalize_generic_lossless(GOLDEN_CONFIG_DB_PATH, GOLDEN_CONFIG_DB_PATH_ORI)
+            return
         module_msg = "Success to generate golden_config_db.json"
         # topo check
-        if self.topo_name == "mx" or "m0" in self.topo_name:
+        if self.generic:
+            config = self.generic.build(is_full_lossy_hwsku(self.generic.hwsku))
+        elif self.topo_name == "mx" or "m0" in self.topo_name:
             config = self.generate_mgfx_golden_config_db()
             module_msg = module_msg + " for mgfx"
             self.module.run_command("sudo rm -f {}".format(TEMP_DHCP_SERVER_CONFIG_PATH))
@@ -1618,6 +1636,9 @@ class GenerateGoldenConfigDBModule(object):
                 config = json.dumps({**golden, **unnumbered_tables(json.loads(baseline), unnumbered_peers)}, indent=4)
             except (KeyError, ValueError, TypeError) as error:
                 self.module.fail_json(msg=f"Cannot build unnumbered topology: {error}")
+
+        if self.generic:
+            config = self.generic.generate_generic_qos_config(config)
 
         with open(GOLDEN_CONFIG_DB_PATH, "w") as temp_file:
             temp_file.write(config)

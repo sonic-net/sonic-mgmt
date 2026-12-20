@@ -61,10 +61,9 @@ def get_user_expire_time_global(duthost, age_type):
     return days_num
 
 
-def modify_last_password_change_user(duthost, normal_account):
-    "Modify the passw change day of a user (subtract 100 days)."
+def modify_last_password_change_user(duthost, normal_account, days_to_subtract):
+    "Modify the passw change day of a user (subtract days_to_subtract days)."
 
-    days_to_subtract = 100
     old_date = datetime.date.today() - datetime.timedelta(days=days_to_subtract)
     command = 'chage {} -i --lastday {}'.format(normal_account, str(old_date.isoformat()))
 
@@ -168,7 +167,7 @@ def review_one_policy_with_user(duthost, passw_hardening_ob, passw_test, passw_b
                       .format(passw_hardening_utils.USERNAME_ONE_POLICY, passw_bad_test, passw_exp_error))
 
 
-def verify_age_flow(duthost, passw_hardening_ob, expected_login_error):
+def verify_age_flow(duthost, passw_hardening_ob, expected_login_error, passw_age_days):
     login_response = ''
 
     # config one policy, check show CLI, test policy configured in switch
@@ -183,8 +182,8 @@ def verify_age_flow(duthost, passw_hardening_ob, expected_login_error):
                   "Fail creating user: username='{}' with strong password='{}'"
                   .format(passw_hardening_utils.USERNAME_AGE, passw_test))
 
-    # (mimic passw is old by rest 100 days)
-    modify_last_password_change_user(duthost, passw_hardening_utils.USERNAME_AGE)
+    # mimic that the passw was last changed passw_age_days days ago
+    modify_last_password_change_user(duthost, passw_hardening_utils.USERNAME_AGE, passw_age_days)
 
     # verify Age configuration in Linux files
     compare_passw_age_in_pam_dir(duthost, passw_hardening_ob, passw_hardening_utils.USERNAME_AGE)
@@ -322,7 +321,7 @@ def test_passw_hardening_history(duthosts, enum_rand_one_per_hwsku_hostname, cle
 def test_passw_hardening_age_expiration(duthosts, enum_rand_one_per_hwsku_hostname, clean_passw_policies,
                                         clean_passw_age):
     """
-        Test password hardening age expiration, by change the last passw change of the user to a date old by 100 days
+        Test password hardening age expiration, by change the last passw change of the user so it expired 70 days ago
         then the test will try to login and its expected a failure beacause the passw is expered,
         other the test will fail.
     """
@@ -343,14 +342,15 @@ def test_passw_hardening_age_expiration(duthosts, enum_rand_one_per_hwsku_hostna
                                                               special_class='false')
 
     expected_login_error = 'You are required to change your password immediately (password expired).'
-    verify_age_flow(duthost, passw_hardening_ob, expected_login_error)
+    # check_expiration_value() may raise the expiration, so age the passw relative to it: expired 70 days ago
+    verify_age_flow(duthost, passw_hardening_ob, expected_login_error, int(expiration) + 70)
 
 
 def test_passw_hardening_age_expiration_warning(duthosts, enum_rand_one_per_hwsku_hostname, clean_passw_policies,
                                                 clean_passw_age):
     """
-        Test password hardening age expiration, by change the last passw change of the user to a date old by 100 days
-        then the test will try to login and its expected a failure beacause the passw is expered,
+        Test password hardening age expiration, by change the last passw change of the user so it expires in 20 days
+        then the test will try to login and its expected a warning that the passw will expire,
         other the test will fail.
     """
 
@@ -372,7 +372,7 @@ def test_passw_hardening_age_expiration_warning(duthosts, enum_rand_one_per_hwsk
     # warning msg is expected because in the flow the function modify_last_password_change_user
     # mimic that the passw should be change in 20 days time and the warning is higher than that.
     expected_login_error = 'Warning: your password will expire'
-    verify_age_flow(duthost, passw_hardening_ob, expected_login_error)
+    verify_age_flow(duthost, passw_hardening_ob, expected_login_error, int(expiration) - 20)
 
 
 def test_passw_hardening_len_min(duthosts, enum_rand_one_per_hwsku_hostname,
