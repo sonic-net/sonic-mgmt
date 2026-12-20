@@ -83,6 +83,7 @@ class ProfileTest:
         else:
             assert args[:4] == ["sonic-db-cli", "-s", "CONFIG_DB", "HGETALL"]
             verb, key = args[3:]
+            fields = []
         response = self.failures.pop((verb, key), None)
         if isinstance(response, Exception):
             raise response
@@ -162,10 +163,13 @@ def test_setup_or_body_failure_restores_profile(fixture, failure_point):
         state.failures["HSET", CERTS_KEY] = {"rc": 1, "stdout": ""}
     elif failure_point == "restart":
         state.failures["restarted", "gnmi"] = RuntimeError("restart failed")
+    fixture_yielded = False
     with pytest.raises(RuntimeError, match="Failed to configure|restart failed|body failed"):
         with state.context:
-            assert failure_point == "body"
-            raise RuntimeError("body failed")
+            fixture_yielded = True
+            if failure_point == "body":
+                raise RuntimeError("body failed")
+    assert fixture_yielded == (failure_point == "body")
     assert state.tables == {GNMI_KEY: {"user_auth": "password,jwt"}, CERTS_KEY: {}}
     assert state.listener
     state.dut.service.assert_called_with(name="gnmi", state="started")
