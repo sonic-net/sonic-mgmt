@@ -6526,8 +6526,16 @@ watermark:
     reason: "Watermark tests are only supported on certain physical testbeds."
     conditions_logical_operator: OR
     conditions:
-      - "asic_type in ['vs', 'cisco-8000']"
+      - "asic_type in ['vs']"
+      - "asic_type in ['cisco-8000'] and platform not in ['x86_64-8101_32fh_o-r0', 'x86_64-8102_64h_o-r0']"
+      - "asic_type in ['cisco-8000'] and topo_type not in ['t1']"
       - "asic_type in ['mellanox'] and 'sn5640' not in hwsku.lower()"
+
+watermark/test_pg_watermark.py:
+  skip:
+    reason: "The PG buffer size estimates of this test do not apply to the VOQ buffer allocation of Cisco-8000. PG shared watermarks on Cisco-8000 are covered by qos/test_qos_sai.py."
+    conditions:
+      - "asic_type in ['cisco-8000']"
 
 #######################################
 #####             wol            #####

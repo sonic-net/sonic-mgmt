@@ -506,11 +506,21 @@ def check_watermarks(duthost, ports, container_id, watermark_type, container, su
 
 def clear_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix, verify=True):
     logger.info(f"Clearing {container} {WATERMARK_TYPE_TO_STR[watermark_type]}s...")
-    duthost.shell(f"sudo sonic-clear {container} {watermark_type} {subtype} {get_namespace_option()}")
+    clear_cmd = f"sudo sonic-clear {container} {watermark_type} {subtype} {get_namespace_option()}"
+    duthost.shell(clear_cmd)
     if verify:
-        py_assert(wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks,
-                             duthost, ports, container_id, watermark_type, container, subtype, column_prefix,
-                             expected_value=0),
+        check_args = (duthost, ports, container_id, watermark_type, container, subtype, column_prefix)
+        cleared = wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks, *check_args, expected_value=0)
+        if not cleared and duthost.facts["asic_type"] == "cisco-8000":
+            # On cisco-8000 the DUT's own control traffic on its queue reads as the lowest watermark level, and a
+            # periodic watermark poll between the clear and the read (about 2 s of a 60 s poll) writes it back
+            # although the clear worked. There, clear and check once more before failing (a clear that fails once
+            # and works the second time then passes); other platforms keep the single clear.
+            logger.info(f"{WATERMARK_TYPE_TO_STR[watermark_type]}s for {column_prefix}{container_id} are not 0 "
+                        f"after the clear; clearing them once more.")
+            duthost.shell(clear_cmd)
+            cleared = wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks, *check_args, expected_value=0)
+        py_assert(cleared,
                   f"{WATERMARK_TYPE_TO_STR[watermark_type]}s for {column_prefix}{container_id} across ports "
                   f"{ports} were not cleared after {WATERMARK_CLEAR_WAIT_TIME} seconds.")
     else:
