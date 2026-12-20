@@ -65,9 +65,10 @@ def setup_vrf_configuration(duthosts, rand_one_dut_hostname, vrf_config):
     vrf_name = vrf_config["vrf"]
     mgmt_vrf_enabled = is_mgmt_vrf_enabled(duthost)
     original_vrf = duthost.shell('sonic-db-cli -s CONFIG_DB hget "GNMI|gnmi" vrf')["stdout"]
-    original_vrf_exists = duthost.shell(
-        'sonic-db-cli -s CONFIG_DB hexists "GNMI|gnmi" vrf'
-    )["stdout"].strip() in ("True", "1")
+    original_vrf_exists = duthost.shell('sonic-db-cli -s CONFIG_DB hexists "GNMI|gnmi" vrf')["stdout"].strip() in (
+        "True",
+        "1",
+    )
 
     try:
         if vrf_name == MGMT_VRF_NAME and not mgmt_vrf_enabled:
