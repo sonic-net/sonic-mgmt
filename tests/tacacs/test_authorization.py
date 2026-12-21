@@ -1,5 +1,4 @@
 import logging
-from tests.common.helpers.redis_reader import redis_reader_cli
 import sys
 
 import paramiko
@@ -309,7 +308,7 @@ def test_authorization_tacacs_only(
 
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     use_tcp = request.config.getoption("--redis-protection-mode", default=None) != "enforce"
-    redis_cli = redis_reader_cli(use_tcp=use_tcp)
+    redis_cli = "sonic-db-cli" if use_tcp else "sonic-db-cli -s"
 
     # check commands used by scripts
     commands = [
