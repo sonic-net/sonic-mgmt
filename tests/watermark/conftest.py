@@ -303,22 +303,23 @@ def select_random_containers(duthost, ingress_port, container_ports, tc_list, tc
 
 def _find_range_queue_scheduler(duthost, queue_key, queue):
     """
-    Returns the scheduler from a range-keyed CONFIG_DB QUEUE entry covering ``queue``,
-    supporting both per-port range keys (e.g. 'QUEUE|Ethernet0|3-4') and comma-joined
-    port-list range keys (e.g. 'QUEUE|Ethernet0,Ethernet1,...|3-4'), or an empty string
-    if none exists.
+    Returns the scheduler from a range-keyed or comma-joined port-list CONFIG_DB QUEUE entry
+    covering ``queue``, supporting per-port range keys (e.g. 'QUEUE|Ethernet0|3-4'),
+    comma-joined port-list range keys (e.g. 'QUEUE|Ethernet0,Ethernet1,...|3-4'), and
+    singleton comma-joined port-list keys (e.g. 'QUEUE|Ethernet0,Ethernet4|7'), or an empty
+    string if none exists.
     """
     key_prefix = queue_key.rsplit("|", 1)[0]
     base_prefix, target_port = key_prefix.rsplit("|", 1)
     keys = duthost.shell(
-        f"{sonic_db_cli} CONFIG_DB KEYS '{base_prefix}|*|*-*'"
+        f"{sonic_db_cli} CONFIG_DB KEYS '{base_prefix}|*|*'"
     )["stdout"].splitlines()
     queue_id = int(queue)
     for raw_key in keys:
         key = raw_key.strip()
-        if not key:
+        if not key or key == queue_key:
             continue
-        cand_prefix, queue_range = key.rsplit("|", 1)
+        cand_prefix, queue_spec = key.rsplit("|", 1)
         if "|" not in cand_prefix:
             continue
         cand_base, cand_ports = cand_prefix.rsplit("|", 1)
@@ -326,14 +327,22 @@ def _find_range_queue_scheduler(duthost, queue_key, queue):
             continue
         if cand_prefix != key_prefix and target_port not in cand_ports.split(","):
             continue
-        parts = queue_range.split("-")
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            if int(parts[0]) <= queue_id <= int(parts[1]):
-                sched = duthost.shell(
-                    f"{sonic_db_cli} CONFIG_DB HGET '{key}' 'scheduler'"
-                )["stdout"].strip()
-                if sched:
-                    return sched
+        if queue_spec.isdigit():
+            matches_queue = (int(queue_spec) == queue_id)
+        else:
+            parts = queue_spec.split("-")
+            matches_queue = (
+                len(parts) == 2
+                and parts[0].isdigit()
+                and parts[1].isdigit()
+                and int(parts[0]) <= queue_id <= int(parts[1])
+            )
+        if matches_queue:
+            sched = duthost.shell(
+                f"{sonic_db_cli} CONFIG_DB HGET '{key}' 'scheduler'"
+            )["stdout"].strip()
+            if sched:
+                return sched
     return ""
 
 
@@ -341,9 +350,9 @@ def apply_blocking_scheduler(duthost, egress_ports, queues):
     """
     For each egress port, sets the scheduler of each specified queue to the blocking scheduler
     and returns a mapping of CONFIG_DB queue key -> original scheduler name (or empty string if
-    unset). Falls back to range-keyed QUEUE entries (both per-port 'QUEUE|<port>|3-4' and
-    comma-joined port-list 'QUEUE|<port1>,<port2>,...|3-4') when an exact single-queue entry
-    has no scheduler so restoration does not HDEL a queue back to NULL.
+    unset). Falls back to range-keyed or comma-joined port-list QUEUE entries (e.g.
+    'QUEUE|<port>|3-4', 'QUEUE|<port1>,<port2>,...|3-4', or 'QUEUE|<port1>,<port2>|7') when
+    an exact single-queue entry has no scheduler so restoration does not HDEL a queue back to NULL.
     Rolls back any queues already modified if a subsequent operation fails.
     """
     orig_schedulers = {}
