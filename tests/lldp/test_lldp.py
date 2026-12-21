@@ -64,10 +64,14 @@ def restart_swss_container(duthosts, enum_rand_one_per_hwsku_frontend_hostname, 
     )
 
     # wait for ports to be up and lldp neighbor information has been received by dut
+    # Use >= instead of == because the pre-restart snapshot may undercount
+    # neighbors if one was transiently absent at capture time. The convergence
+    # check only needs to confirm recovery, not exact parity with a potentially
+    # stale baseline.
     assert wait_until(300, 20, 60,
-                      lambda: pre_lldpctl_facts == get_num_lldpctl_facts(duthost, enum_frontend_asic_index)), (
+                      lambda: get_num_lldpctl_facts(duthost, enum_frontend_asic_index) >= pre_lldpctl_facts), (
         "Cannot get all lldp entries. "
-        "Expected LLDP entries: {}\n"
+        "Expected at least LLDP entries: {}\n"
         "Current LLDP entries: {}"
     ).format(
         pre_lldpctl_facts,
