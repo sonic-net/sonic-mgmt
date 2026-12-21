@@ -255,7 +255,7 @@ pdu1,10,t0-dut,PSU1,
 pdu1,11,t0-dut,PSU0,
 ```
 
-If this section is missing, the script writes only the header line to `files/sonic_lab_pdu_links.csv`. For details about PDU configuration, check doc [pdu wiring](./README.testbed.PDUWiring.md).
+If this section is missing or empty, `files/sonic_lab_pdu_links.csv` is not changed. For details about PDU configuration, check doc [pdu wiring](./README.testbed.PDUWiring.md).
 
 ### (OPTIONAL) lab_config section:
 **USAGE**: group_vars/lab/lab.yml

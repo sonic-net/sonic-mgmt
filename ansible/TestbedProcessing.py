@@ -1327,9 +1327,10 @@ def main():
     print("\tCREATING SONIC LAB CONSOLE LINKS: " + args.basedir + console_links_file)
     # Generate sonic_lab_console_links.csv (DEVICES)
     makeSonicLabConsoleLinks(devices, args.basedir + console_links_file)
-    print("\tCREATING SONIC LAB PDU LINKS: " + args.basedir + labPduLinks_file)
-    # Generate sonic_lab_pdu_links.csv (PDU_LINKS)
-    makeSonicLabPduLinks(pdu_links, args.basedir + labPduLinks_file)
+    if pdu_links:
+        print("\tCREATING SONIC LAB PDU LINKS: " + args.basedir + labPduLinks_file)
+        # Generate sonic_lab_pdu_links.csv (PDU_LINKS)
+        makeSonicLabPduLinks(pdu_links, args.basedir + labPduLinks_file)
     print("\tCREATING TEST BED: " + args.basedir + testbed_file)
     # Generate testbed.yaml (TESTBED)
     makeTestbed(testbed, args.basedir + testbed_file)
