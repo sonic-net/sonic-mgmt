@@ -399,6 +399,7 @@ CONFIG_RELOAD_TRANSIENT_IGNORE_REGEX = [
     r".* ERR journalctl: tac_connect_single: connection to .* failed: Network is unreachable.*",
     r".* ERR journalctl: nss_tacplus: failed to connect TACACS\+ server .* Network is unreachable.*",
     r".* ERR monit.* 'chrony' process is not running.*",
+    r".* ERR monit.* 'chrony' failed to get (?:process|service) data.*",
 ]
 
 
