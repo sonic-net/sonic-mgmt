@@ -206,13 +206,14 @@ def makeVMHostCreds(data, outfile):
 makeSonicLabDevices(data, outfile)
 @:parameter data - the dictionary to look through (devices dictionary)
 @:parameter outfile - the file to write to
-generates files/sonic_lab_devices.csv by pulling hostname, managementIP, hwsku, and type
+generates files/sonic_lab_devices.csv by pulling hostname, managementIP, hwsku, type,
+protocol, os and auth_type
 error handling: checks if attribute values are None type or string "None"
 """
 
 
 def makeSonicLabDevices(data, outfile):
-    csv_columns = "Hostname,ManagementIp,HwSku,Type,CardType"
+    csv_columns = "Hostname,ManagementIp,HwSku,Type,Protocol,Os,AuthType"
     topology = data
     csv_file = outfile
 
@@ -226,8 +227,12 @@ def makeSonicLabDevices(data, outfile):
                 hwsku = deviceDetails.get("hwsku")
                 # DevSonic, server, FanoutRoot etc
                 devType = deviceDetails.get("device_type")
-                # supervisor, Linecard etc
-                cardType = deviceDetails.get("card_type")
+                # ssh, snmp, telnet etc
+                protocol = deviceDetails.get("protocol")
+                # sonic, eos, ubuntu etc
+                deviceOs = deviceDetails.get("os")
+                # tacacs etc
+                authType = deviceDetails.get("auth_type")
                 # catch empty values
                 if not managementIP:
                     managementIP = ""
@@ -235,11 +240,15 @@ def makeSonicLabDevices(data, outfile):
                     hwsku = ""
                 if not devType:
                     devType = ""
-                if not cardType:
-                    cardType = ""
+                if not protocol:
+                    protocol = ""
+                if not deviceOs:
+                    deviceOs = ""
+                if not authType:
+                    authType = ""
 
-                row = hostname + "," + managementIP + "," + \
-                    hwsku + "," + devType + "," + cardType
+                row = hostname + "," + managementIP + "," + hwsku + "," + \
+                    devType + "," + protocol + "," + deviceOs + "," + authType
                 f.write(row + "\n")
     except IOError:
         print("I/O error: makeSonicLabDevices")

@@ -77,12 +77,14 @@ The devices section is a dictionary that contains all devices and hosts. This se
 
 For each device that you add, add the following:
 
-| Hostname        | ansible_host | ansible_ssh_user | ansible_ssh_pass | HwSKU            | device_type |
-| --------------- | ------------ | ---------------- | ---------------- | ---------------- | ----------- |
-| str-msn2700-01  | [IP Address] | [username]       | [password]       | DevSonic         | DevSonic    |
-| str-7260-10     | [IP Address] | [username]       | [password]       | Arista-7260QX-64 | FanoutRoot  |
-| str-7260-10     | [IP Address] | [username]       | [password]       | Arista-7260QX-64 | FanoutLeaf  |
-| str-acs-serv-01 | [IP Address] | [username]       | [password]       | TestServ         | Server      |
+| Hostname        | ansible_host | ansible_ssh_user | ansible_ssh_pass | HwSKU            | device_type   | protocol | os     | auth_type |
+| --------------- | ------------ | ---------------- | ---------------- | ---------------- | ------------- | -------- | ------ | --------- |
+| str-msn2700-01  | [IP Address] | [username]       | [password]       | DevSonic         | DevSonic      |          | sonic  |           |
+| str-7260-10     | [IP Address] | [username]       | [password]       | Arista-7260QX-64 | FanoutRoot    |          | eos    |           |
+| str-7260-10     | [IP Address] | [username]       | [password]       | Arista-7260QX-64 | FanoutLeaf    |          | sonic  |           |
+| str-acs-serv-01 | [IP Address] | [username]       | [password]       | TestServ         | Server        |          | ubuntu |           |
+| pdu1            | [IP Address] |                  |                  | Sentry           | Pdu           | snmp     |        |           |
+| console-1       | [IP Address] |                  |                  | Cisco            | ConsoleServer | ssh      | sonic  | tacacs    |
 
 - hostname - names the devices you will use
 - ansible_host - this is the managementIP where you can connect to to the device
@@ -90,6 +92,11 @@ For each device that you add, add the following:
 - ansible_ssh_pass - this is your password to login to the device
 - hwsku - this is the look up value for credentials in /group_vars/all/labinfo.json. Without this section, things will fail. Make sure this field is filled out and verify labinfo.json is accurate.
 - device type - the type of device. If you only have 4 devices, you can leave the provided labels alone
+- protocol - (optional) the protocol used to manage the device, written to the `Protocol` column. For a PDU, set it to `snmp`: the PDU controller is created only when `Protocol` is `snmp`. For a console server, the `devutils` tool reads it as the console type, for example `ssh` or `telnet`.
+- os - (optional) the OS of the device, for example `sonic`, `eos` or `ubuntu`, written to the `Os` column.
+- auth_type - (optional) the console login type, for example `tacacs`, written to the `AuthType` column
+
+
 
 The lab server section requires different fields to be entered: ansible_become_pass, sonicadmin_user, sonicadmin_password, sonicadmin_initial_password. Sonicadmin_user is still just the username. The other fields is the password. These fields were selected because they are variables taken directly group_var/lab/secrets.yml. For more information related to authentication, take a look at the [credentials section below](#credentials-management). So for convenience, this section of the config file takes a copy of the variable labels.
 
