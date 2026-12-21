@@ -9,7 +9,7 @@
 | 0.3 | 12/05/2026 | Khozema Miyaji | TC-6.4: correct the default warm-reboot data plane limit (0 seconds on physical testbeds) |
 | 0.4 | 12/06/2026 | Khozema Miyaji | Self-review against master: `bfd_cacl_allow` used by every test case, TC-3.3 COPP policer rates, TC-7.4 echo interval and IPv6 echo peers, TC-1.2 timers by neighbor type, TC-7.1 `bfdd` memory sampling |
 | 0.5 | 12/19/2026 | Khozema Miyaji | TC-2.3 and the BGP reset note: with FRR 10.5 and later, a Cease that the DUT sends shows only as `lastResetDueTo` `BFD down initiated` |
-| 0.6 | 12/21/2026 | Khozema Miyaji | Address review comments: FRR version note wording; TC-2.7 and TC-6.1 name the known issues (sonic-buildimage 31686 and 31848) that the automation marks as expected failures; TC-3.1 and TC-3.2 link sonic-host-services 571 for the default mode; link sonic-mgmt PR 18370 |
+| 0.6 | 12/21/2026 | Khozema Miyaji | Address review comments: FRR version note wording; TC-2.7 and TC-6.1 name the known issues ([sonic-buildimage#31686](https://github.com/sonic-net/sonic-buildimage/issues/31686) and [sonic-buildimage#31848](https://github.com/sonic-net/sonic-buildimage/issues/31848)) that the automation marks as expected failures; TC-3.1 and TC-3.2 link [sonic-host-services#571](https://github.com/sonic-net/sonic-host-services/issues/571) for the default mode; link [sonic-mgmt#18370](https://github.com/sonic-net/sonic-mgmt/pull/18370) |
 
 ## Table of Contents
 
