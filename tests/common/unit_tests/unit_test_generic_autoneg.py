@@ -19,7 +19,7 @@ def dut(monkeypatch):
     """Model a stale advertisement and a correctly programmed port with no peer."""
     monkeypatch.setattr(generic, "time", Mock())
     module = Mock(check_mode=False)
-    module.fail_json.side_effect = lambda msg: pytest.fail(msg)
+    module.fail_json.side_effect = AssertionError("Unexpected module failure")
     config = {table: {} for table in ("CABLE_LENGTH", "BREAKOUT_CFG", "INTERFACE", "STATIC_ROUTE",
                                       "VLAN", "VLAN_INTERFACE", "VLAN_MEMBER")}
     oids = {"Ethernet0": "oid:0x1", "Ethernet4": "oid:0x2"}
@@ -85,8 +85,14 @@ def test_missing_advertisement_after_retry(dut):
     assert not any(name == "Ethernet4" for name, _ in dut.writes)
 
 
-def test_recovered_without_peer(dut):
+@pytest.mark.parametrize("single_port", [False, True])
+def test_recovered_without_peer(dut, single_port):
     """Fresh ASIC evidence is sufficient even if the link remains down."""
+    if single_port:
+        del dut.port_config["PORT"]["Ethernet4"]
+        del dut.oids["Ethernet4"]
+        del dut.state["PORT_TABLE|Ethernet4"]
+
     def advertise(_):
         if ("Ethernet0", "enabled") in dut.writes:
             dut.asic["Ethernet0"]["SAI_PORT_ATTR_ADVERTISED_SPEED"] = "1:100000"
@@ -94,3 +100,11 @@ def test_recovered_without_peer(dut):
     generic.time.sleep.side_effect = advertise
     assert dut.reconcile_generic_autoneg_ports(dut.port_config, dut.state)
     assert dut.writes == [("Ethernet0", "disabled"), ("Ethernet0", "enabled")]
+
+
+def test_unknown_autoneg_state(dut):
+    """Don't mutate ports if the ASIC cannot report autoneg transitions."""
+    del dut.asic["Ethernet0"]["SAI_PORT_ATTR_AUTO_NEG_MODE"]
+    with pytest.raises(ValueError, match="autoneg mode.*Ethernet0"):
+        dut.reconcile_generic_autoneg_ports(dut.port_config, dut.state)
+    assert not dut.writes

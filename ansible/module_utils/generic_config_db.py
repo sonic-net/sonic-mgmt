@@ -593,11 +593,10 @@ class GenericConfigDB:
         self._wait_for_autoneg(disabled, port_oids, "true")
 
     def reconcile_generic_autoneg_ports(self, config, port_table):
-        names = sorted(name for name, port in config["PORT"].items()
-                       if name not in self.service_ports and port.get("admin_status") == "up"
-                       and port.get("autoneg") == "on" and port.get("adv_speeds"))
-        down = [name for name in names
-                if port_table["PORT_TABLE|" + name]["value"].get("netdev_oper_status") == "down"]
+        down = sorted(name for name, port in config["PORT"].items()
+                      if name not in self.service_ports and port.get("admin_status") == "up"
+                      and port.get("autoneg") == "on" and port.get("adv_speeds")
+                      and port_table["PORT_TABLE|" + name]["value"].get("netdev_oper_status") == "down")
         if not down:
             return False
         port_oids = self._read_port_db("COUNTERS_DB", "COUNTERS_PORT_NAME_MAP")["COUNTERS_PORT_NAME_MAP"]["value"]
@@ -609,13 +608,15 @@ class GenericConfigDB:
                     if state["PORT_TABLE|" + name]["value"].get("netdev_oper_status") != "up"
                     and not asic[name].get("SAI_PORT_ATTR_ADVERTISED_SPEED")]
 
-        asic = self._read_asic_ports(names, port_oids)
-        if not any(row.get("SAI_PORT_ATTR_ADVERTISED_SPEED") for row in asic.values()):
-            # Some platforms do not expose this attribute at all.
-            return False
+        asic = self._read_asic_ports(down, port_oids)
         candidates = unresolved(down, port_table, asic)
         if not candidates:
             return False
+        # Every advertisement can be missing, even on a supported platform.
+        unknown = [name for name in candidates
+                   if asic[name].get("SAI_PORT_ATTR_AUTO_NEG_MODE") not in ("true", "false")]
+        if unknown:
+            raise ValueError("Cannot verify ASIC autoneg mode on " + ", ".join(unknown))
         pending = candidates
         for attempt in range(18):
             if attempt in (0, 10, 15):
