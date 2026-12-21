@@ -1,5 +1,7 @@
 import json
 import logging
+import os
+from tests.common.errors import RunAnsibleModuleFail
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import get_ptf_eth_ports_from_minigraph_interfaces
 from tests.ptf_runner import ptf_runner
@@ -186,7 +188,71 @@ def tear_down(duthost, route, ptfIp, gwIp):
     teardownRouteToPtfhost(duthost, route, ptfIp, gwIp)
 
 
-def testWrArp(request, duthost, ptfhost, creds):
+def fetch_wr_arp_logs(test_name, duthost, test_started_at):
+    """Fetch current DUT logs and shutdown copies refreshed during this PTF run."""
+    report_file_dir = os.path.realpath(os.path.join(os.path.dirname(__file__), "../logs/arp/"))
+    log_dir = os.path.join(report_file_dir, test_name)
+    if not os.path.exists(log_dir):
+        os.makedirs(log_dir)
+
+    bgp_log_dir = '/var/log/quagga' if '201811' in duthost.os_version else '/var/log/frr'
+    remote_logs = [
+        '/var/log/syslog',
+        '/var/log/swss/sairedis.rec',
+        '/var/log/swss/swss.rec',
+        f'{bgp_log_dir}/bgpd.log',
+    ]
+
+    if test_started_at is not None:
+        # Like advanced reboot, keep only the active logs and their first rotation.
+        # The persistent shutdown directory can retain files from earlier runs.
+        log_names = [os.path.basename(path) for path in remote_logs]
+        log_dir_before_reboot = os.path.join(log_dir, 'logs_before_reboot')
+        try:
+            backup = duthost.find(paths='/host/logs_before_reboot',
+                                  patterns=log_names + [name + '.1' for name in log_names])
+        except RunAnsibleModuleFail as error:
+            logger.warning('Failed to find pre-reboot logs: %s', error)
+        else:
+            for entry in backup['files']:
+                if entry['mtime'] < test_started_at:
+                    continue
+                remote_path = entry['path']
+                try:
+                    os.makedirs(log_dir_before_reboot, exist_ok=True)
+                    destination = os.path.join(log_dir_before_reboot, os.path.basename(remote_path))
+                    duthost.fetch(src=remote_path, dest=destination, flat=True)
+                except (OSError, RunAnsibleModuleFail) as error:
+                    logger.warning('Failed to fetch pre-reboot log %s: %s', remote_path, error)
+
+    logger.info('Fetching full current logs from dut host {}'.format(duthost.hostname))
+    for remote_path in remote_logs:
+        try:
+            duthost.fetch(src=remote_path, dest=os.path.join(log_dir, os.path.basename(remote_path)),
+                          flat=True, fail_on_missing=False)
+        except Exception as e:
+            logger.warning("Failed to fetch log {}: {}".format(remote_path, repr(e)))
+
+    return log_dir
+
+
+def run_wr_arp_test(request, duthost, ptfhost, creds, advance=False, ferret_endpoint_ip=None):
+    '''
+        Run the Control Plane Assistant warm-reboot ARP PTF test and always collect
+        the DUT logs after the warm-reboot attempt - even on failure - to allow
+        diagnosis. Fresh shutdown backups and the current /var/log are captured.
+
+        Args:
+            request: pytest request object
+            duthost (AnsibleHost): Device Under Test (DUT)
+            ptfhost (AnsibleHost): Packet Test Framework (PTF)
+            creds (dict): credentials fixture
+            advance (bool): run the advance (ferret/non-broadcast/vxlan) variant
+            ferret_endpoint_ip (str): endpoint IP from the Ferret fixture for advanced mode
+
+        Returns:
+            None
+    '''
     testDuration = request.config.getoption('--test_duration', default=DEFAULT_TEST_DURATION)
     ptfIp = ptfhost.host.options['inventory_manager'].get_host(ptfhost.hostname).vars['ansible_host']
     dutIp = duthost.host.options['inventory_manager'].get_host(duthost.hostname).vars['ansible_host']
@@ -195,23 +261,46 @@ def testWrArp(request, duthost, ptfhost, creds):
     sonicadmin_alt_password = duthost.host.options['variable_manager']. \
         _hostvars[duthost.hostname]['sonic_default_passwords']
 
-    ptf_runner(
-        ptfhost,
-        'ptftests',
-        'wr_arp.ArpTest',
-        qlen=PTFRUNNER_QLEN,
-        platform_dir='ptftests',
-        platform='remote',
-        params={
-            'ferret_ip': ptfIp,
-            'dut_ssh': dutIp,
-            'dut_username': creds['sonicadmin_user'],
-            'dut_password': creds['sonicadmin_password'],
-            "alt_password": sonicadmin_alt_password,
-            'config_file': VXLAN_CONFIG_FILE,
-            'how_long': testDuration,
-            'advance': False,
-        },
-        log_file='/tmp/wr_arp.ArpTest.log',
-        is_python3=True
-    )
+    log_file = '/tmp/wr_arp.ArpTest.Advance.log' if advance else '/tmp/wr_arp.ArpTest.log'
+    params = {
+        'ferret_ip': ptfIp,
+        'dut_ssh': dutIp,
+        'dut_username': creds['sonicadmin_user'],
+        'dut_password': creds['sonicadmin_password'],
+        'alt_password': sonicadmin_alt_password,
+        'config_file': VXLAN_CONFIG_FILE,
+        'how_long': testDuration,
+        'advance': advance,
+    }
+    if advance:
+        params.update(
+            ferret_endpoint_ip=ferret_endpoint_ip,
+            asic_type=duthost.facts['asic_type'],
+            asic_name=duthost.get_asic_name(),
+        )
+
+    test_started_at = None
+    try:
+        test_started_at = float(duthost.command('date +%s.%N')['stdout'])
+    except (RunAnsibleModuleFail, ValueError) as error:
+        logger.warning('Could not read DUT time; skipping pre-reboot backups: %s', error)
+
+    try:
+        ptf_runner(
+            ptfhost,
+            'ptftests',
+            'wr_arp.ArpTest',
+            qlen=PTFRUNNER_QLEN,
+            platform_dir='ptftests',
+            platform='remote',
+            params=params,
+            log_file=log_file,
+            is_python3=True
+        )
+    finally:
+        # Always capture logs after the warm-reboot attempt, regardless of whether
+        # it succeeded, failed, or the DUT never rebooted.
+        try:
+            fetch_wr_arp_logs(request.node.name, duthost, test_started_at)
+        except OSError as error:
+            logger.warning("Failed to collect warm-reboot ARP logs for %s: %s", request.node.name, error)
