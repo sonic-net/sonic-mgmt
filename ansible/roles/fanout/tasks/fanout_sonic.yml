@@ -43,20 +43,11 @@
       }}
 
 - name: fail on empty SONiC fanout build_version
-  vars:
-    _bv: >-
-      {{
-        (
-          (fanout_sonic_version | default({})).get('build_version', '')
-          | string | trim | regex_replace('^[\'"]+|[\'"]+$', '') | trim
-          | regex_replace('(?i)^(?:sonic(?:\.|_|-os-))+', '')
-        ).split('.')[0] | trim
-      }}
   fail:
-    msg: "Empty SONiC fanout build_version: '{{ (fanout_sonic_version | default({})).get('build_version', '') }}'"
+    msg: "Empty SONiC fanout build_version"
   when:
     - not is_cisco_env
-    - _bv == '' or (_bv | lower in ['none', 'null', 'n/a'])
+    - (fanout_sonic_version | default({})).get('build_version', '') | trim(" '\"") == ''
 
 - fail: msg="sonic version other than 202205 does not support incremental update and dry run"
   when: "'20220531' not in fanout_sonic_version['build_version'] and (incremental is defined or dry_run is defined)"
