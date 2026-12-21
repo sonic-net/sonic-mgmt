@@ -506,12 +506,38 @@ def check_watermarks(duthost, ports, container_id, watermark_type, container, su
 def clear_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix):
     watermark_str = "user-watermark" if watermark_type == "watermark" else watermark_type
     logger.info(f"Clearing {container} {watermark_str}s...")
-    duthost.shell(f"sudo sonic-clear {container} {watermark_type} {subtype} {get_namespace_option()}")
-    py_assert(wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks,
-                         duthost, ports, container_id, watermark_type, container, subtype, column_prefix,
-                         expected_value=0),
+    clear_cmd = f"sudo sonic-clear {container} {watermark_type} {subtype} {get_namespace_option()}"
+    duthost.shell(clear_cmd)
+    check_args = (duthost, ports, container_id, watermark_type, container, subtype, column_prefix)
+    cleared = wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks, *check_args, expected_value=0)
+    if not cleared and container == "queue" and duthost.facts["asic_type"] == "cisco-8000":
+        # On cisco-8000 the DUT's own control traffic on its queue reads as the lowest watermark level, and a
+        # periodic watermark poll between the clear and the read (about 2 s of a 60 s poll) writes it back
+        # although the clear worked. There, clear and check a queue once more before failing (a clear that fails
+        # once and works the second time then passes); PGs and other platforms keep the single clear.
+        logger.info(f"{watermark_str}s for {column_prefix}{container_id} are not 0 after the clear; "
+                    f"clearing them once more.")
+        duthost.shell(clear_cmd)
+        cleared = wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks, *check_args, expected_value=0)
+    py_assert(cleared,
               f"{watermark_str}s for {column_prefix}{container_id} across ports {ports} were not " +
               f"cleared after {WATERMARK_CLEAR_WAIT_TIME} seconds.")
+
+
+def check_updated_watermarks(duthost, ports, containers, watermark_type, container, subtype, column_prefix,
+                             tolerance):
+    """
+    Verifies that the persistent/user watermarks for the given containers (queues or priority groups) are
+    increased as expected after the congestion packets were sent.
+    """
+    min_watermark_value = PACKET_COUNT * PACKET_SIZE * (1 - tolerance / 100)
+    for container_id in containers:
+        py_assert(wait_until(WATERMARK_UPDATE_WAIT_TIME, 10, 0, check_watermarks,
+                             duthost, ports, container_id, watermark_type, container, subtype,
+                             column_prefix, expected_value=min_watermark_value),
+                  f"{watermark_type}s for {column_prefix}{container_id} across ports " +
+                  f"{ports} were not updated correctly after " +
+                  f"{WATERMARK_UPDATE_WAIT_TIME} seconds.")
 
 
 def run_watermark_test(duthost, ptfadapter, test_params, watermark_type, container, subtype, column_prefix, tolerance):
@@ -523,6 +549,11 @@ def run_watermark_test(duthost, ptfadapter, test_params, watermark_type, contain
     ports = test_params["watermark_ports"]
     container_to_dscp = test_params["container_to_dscp"]
     containers = list(container_to_dscp.keys())
+    # On cisco-8000 the packets held in a blocked queue show in its watermark only after they are transmitted,
+    # so the queue watermarks are checked after the queues are unblocked (as the queue watermark tests of
+    # qos/test_qos_sai.py do on this platform). This also keeps the queues blocked only briefly. The PG shared
+    # watermark shows the held packets at once, so PGs, like every other platform, are checked while blocked.
+    check_after_unblock = container == "queue" and duthost.facts["asic_type"] == "cisco-8000"
 
     orig_schedulers = apply_blocking_scheduler(
         duthost, test_params["egress_ports"], test_params["queues_to_block"]
@@ -537,14 +568,9 @@ def run_watermark_test(duthost, ptfadapter, test_params, watermark_type, contain
             create_congestion(ptfadapter, test_params["dest_mac"], test_params["ip_version"],
                               test_params["neigh_ip"], dscp, test_params["ingress_port_index"])
 
-        min_watermark_value = PACKET_COUNT * PACKET_SIZE * (1 - tolerance / 100)
-        for container_id in containers:
-            py_assert(wait_until(WATERMARK_UPDATE_WAIT_TIME, 10, 0, check_watermarks,
-                                 duthost, ports, container_id, watermark_type, container, subtype,
-                                 column_prefix, expected_value=min_watermark_value),
-                      f"{watermark_type}s for {column_prefix}{container_id} across ports " +
-                      f"{ports} were not updated correctly after " +
-                      f"{WATERMARK_UPDATE_WAIT_TIME} seconds.")
+        if not check_after_unblock:
+            check_updated_watermarks(duthost, ports, containers, watermark_type, container, subtype, column_prefix,
+                                     tolerance)
     except BaseException:
         test_failed = True
         raise
@@ -556,6 +582,9 @@ def run_watermark_test(duthost, ptfadapter, test_params, watermark_type, contain
                 logger.exception("Failed to restore schedulers during cleanup after test failure")
             else:
                 raise
+    if check_after_unblock:
+        check_updated_watermarks(duthost, ports, containers, watermark_type, container, subtype, column_prefix,
+                                 tolerance)
 
 
 class WatermarkTestBase(ABC):
