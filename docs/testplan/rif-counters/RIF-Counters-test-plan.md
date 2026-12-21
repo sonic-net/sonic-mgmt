@@ -7,6 +7,7 @@
 | 0.1 | 12/18/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/19/2026 | Khozema Miyaji | Address review: TC-6.2 step 4 moved to the new TC-6.4, tag fallback check moved to the new TC-7.7, KVM `vs` and VPP applicability, VOQ and multi-ASIC (`-n`, per-ASIC backup), non-default interval in TC-8.2, TC-8.3 checks only defaults, `sudo -u admin` in TC-7.2, short sub-port name in TC-2.2, N3 `-- -1`, answers to Q1, Q2, Q3, Q9, Q11, full links |
 | 0.3 | 12/19/2026 | Khozema Miyaji | Link the filed issues of N3, N4 and Q9 (TC-5.3, TC-6.4, TC-7.7) |
+| 0.4 | 12/21/2026 | Khozema Miyaji | Address review: `syncd`, restore and polling checks of TC-5.3 moved to the new TC-5.5 without a mark; TC-6.4 peaks about 1.9 R after each restore (182, 198, 197) and 10 or 11 polls in step 2.3; empty line after the applicability matrix |
 
 ## Table of Contents
 
@@ -179,7 +180,7 @@ Gaps that this plan covers:
 | G3. `RX_OK`, `TX_OK`, and the byte counters are never checked against a known number of packets | TC-3.1 to TC-3.5 |
 | G4. The OK and byte counters of VLAN, sub-port, and IPv6 traffic are never checked (`iface_loopback_action` checks only `TX_ERR` on these RIF types) | TC-3.1, TC-3.2, TC-3.4, TC-3.5 |
 | G5. Bridged traffic must not be counted on a RIF | TC-3.6 |
-| G6. `counterpoll rif enable`, `disable`, and `interval` are never checked | TC-5.1 to TC-5.4 |
+| G6. `counterpoll rif enable`, `disable`, and `interval` are never checked | TC-5.1 to TC-5.5 |
 | G7. The rates and the EMA are never checked | TC-6.1 to TC-6.4 |
 | G8. `intfstat` snapshots, tags, per-user cache, JSON, and the single-interface view are never checked | TC-7.1 to TC-7.7 |
 | G9. Persistence across reload, restart, and reboot | TC-8.1 to TC-8.3 |
@@ -215,7 +216,7 @@ These notes come from the source at the commits above and from read-only command
 | - | ---- | ----------------- |
 | N1 | On a Broadcom DUT (`x86_64-juniper_qfx5241-r0`, `Juniper-QFX5241-64-OD`, SONiC `202511I20261217004920`, t0) RIF statistics are not supported. The RIF group is enabled and registered, but syncd logs `bulkAddObject: Rif Counter RIF_STAT_COUNTER does not have supported counters`, `COUNTERS:<oid>` does not exist, and every column of `show interfaces counters rif` is `N/A`. `counterpoll show` still prints `RIF_STAT default (1000) enable`, and nothing above NOTICE is logged. | The suite needs a capability gate (TC-1.1). A user cannot tell "not supported" from "not polled yet" in the CLI. Q1 asks whether `counterpoll show` or `intfstat` should say so. |
 | N2 | `intfstat -p N` prints `The rates are calculated within N seconds period`, but the BPS and PPS columns are the EMA from `RATES:<oid>`, not `(new - old) / N` as in the HLD. Only the OK and ERR columns are computed over the period. | TC-6.3 checks the real behavior and reports the difference from the HLD. |
-| N3 | `counterpoll rif interval` has no type or range check. `abc` and `0` are written to CONFIG_DB. `-1` is written too, but only as `counterpoll rif interval -- -1`: without `--`, click reads `-1` as an option and stops with `No such option: -1` (the argument has no type, `counterpoll/main.py` [L286-L289](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/counterpoll/main.py#L286-L289)). `counterpoll port interval` and `queue interval` reject values outside 100 to 30000; `rif` is the only `counterpoll` group without a range check. | TC-5.3 expects a rejection and is marked xfail until the CLI is fixed. On a DUT it uses only `99` and `30001`, which syncd can parse. `abc`, `0`, and `-1` belong in a sonic-utilities unit test: syncd parses the value with `stoi`, which throws for `abc` with no catch in `processFlexCounterGroupEvent` (sonic-sairedis `syncd/Syncd.cpp` [L4122-L4157](https://github.com/sonic-net/sonic-sairedis/blob/4e4db1ff330b6fd233ff41962769111ccd3b6ad2/syncd/Syncd.cpp#L4122-L4157)); `0` stops the polling (`m_pollInterval > 0`, `syncd/FlexCounter.cpp` [L4946](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L4946)); `-1` becomes 4294967295 ms. |
+| N3 | `counterpoll rif interval` has no type or range check. `abc` and `0` are written to CONFIG_DB. `-1` is written too, but only as `counterpoll rif interval -- -1`: without `--`, click reads `-1` as an option and stops with `No such option: -1` (the argument has no type, `counterpoll/main.py` [L286-L289](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/counterpoll/main.py#L286-L289)). `counterpoll port interval` and `queue interval` reject values outside 100 to 30000; `rif` is the only `counterpoll` group without a range check. | TC-5.3 expects a rejection and is marked xfail until the CLI is fixed; TC-5.5 (no mark) checks that `syncd` keeps polling. On a DUT they use only `99` and `30001`, which syncd can parse. `abc`, `0`, and `-1` belong in a sonic-utilities unit test: syncd parses the value with `stoi`, which throws for `abc` with no catch in `processFlexCounterGroupEvent` (sonic-sairedis `syncd/Syncd.cpp` [L4122-L4157](https://github.com/sonic-net/sonic-sairedis/blob/4e4db1ff330b6fd233ff41962769111ccd3b6ad2/syncd/Syncd.cpp#L4122-L4157)); `0` stops the polling (`m_pollInterval > 0`, `syncd/FlexCounter.cpp` [L4946](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L4946)); `-1` becomes 4294967295 ms. |
 | N4 | `rif_rates.lua` ends the whole script, not only the current RIF, when one RIF has no counter values or no `*_last` values. The RIFs after it in the key list get no rate update in that poll. A RIF whose statistics read fails keeps the `COUNTERS:<oid>` of its last good poll (syncd skips the write, sonic-sairedis `syncd/FlexCounter.cpp` [L1631-L1648](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L1631-L1648), but still passes the RIF to the plugin, [L1677-L1694](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L1677-L1694)), so the early return needs a RIF that was never read, a SAI without one of the 4 OK statistics, or a missing `*_last` field. A missing `*_last` field is never written again (the script returns before L86-L89), so the stop is permanent until the RIF is removed. | TC-6.4 deletes one `*_last` field on purpose and checks the other RIFs (xfail until fixed). The fix is to put the body for one RIF in a function, as `compute_rate(port)` in `port_rates.lua` (Q11). |
 | N5 | When a RIF is removed, orchagent deletes the map fields and the flex counter key, and syncd deletes `COUNTERS:<oid>`, `RATES:<oid>`, and `RATES:<oid>:RIF` (moved from orchagent to syncd by [sonic-swss #2488](https://github.com/sonic-net/sonic-swss/pull/2488) to avoid a race with the plugin). [sonic-swss #2193](https://github.com/sonic-net/sonic-swss/issues/2193), which reported the stale keys, is still open, but it was fixed by [sonic-swss #2199](https://github.com/sonic-net/sonic-swss/pull/2199) and [sonic-swss #2488](https://github.com/sonic-net/sonic-swss/pull/2488) (Q3). | TC-2.1 step 5 checks that the three keys are deleted. [sonic-swss #2193](https://github.com/sonic-net/sonic-swss/issues/2193) can be closed (Q3). |
 | N6 | HLD and code differ: the clear command is `sonic-clear rifcounters` (HLD: `sonic-clear interface rifcounters`), the script is `intfstat` (HLD: `rifstat`), and `counterpoll rif_rates` and `config rate smoothing_interval` do not exist. `flexcounterorch` maps a key `RIF_RATES`, but no CLI writes it. | The plan tests the code. The HLD update is listed in Q7. |
@@ -572,11 +573,11 @@ All cases in this section use the `restore_rif_flex_counter` fixture.
 
 #### TC-5.3 Invalid poll interval is rejected
 
-**Not run on a DUT.** Runs on KVM and on any DUT with the two integer values below (N3).
+**Not run on a DUT.** Runs on KVM and on any DUT with the two integer values below (N3). The case is marked `xfail` until the CLI is fixed (N3, [sonic-utilities#5227](https://github.com/sonic-net/sonic-utilities/issues/5227)), so it checks only the exit code, the output, and CONFIG_DB. The `syncd`, restore, and polling checks are in TC-5.5, which has no mark, so that the `xfail` does not hide a failure there.
 
-- **Steps:** Record the PID of `syncd` (`docker exec syncd pgrep -x syncd`). For each value of `99` and `30001`: run `counterpoll rif interval <value>`, record the exit code and the output, read `FLEX_COUNTER_TABLE|RIF`, and restore it at once with the fixture. The values `abc`, `0`, and `-1` are not sent on a DUT (N3); the same check for them belongs in the sonic-utilities unit tests of `counterpoll` with the fix.
+- **Steps:** For each value of `99` and `30001`: run `counterpoll rif interval <value>`, record the exit code and the output, read `FLEX_COUNTER_TABLE|RIF`, and restore it at once with the fixture. The values `abc`, `0`, and `-1` are not sent on a DUT (N3); the same check for them belongs in the sonic-utilities unit tests of `counterpoll` with the fix.
 - **Expected (target):** the same as `counterpoll port interval`: exit code 2, a click usage error that names `POLL_INTERVAL` (the wording depends on the click version), and CONFIG_DB not changed.
-- **Expected (current code):** exit code 0 and `POLL_INTERVAL` set to the value (N3). The case is marked `xfail` with a reference to [sonic-utilities#5227](https://github.com/sonic-net/sonic-utilities/issues/5227). After each restore: the group table has the old `POLL_INTERVAL` again, the `syncd` PID is the one recorded at the start (syncd did not restart), and on supported platforms `COUNTERS:<oid>` of `PortChannel101` changes again within 3 polls. syncd parses the value with `stoi` (sonic-sairedis `syncd/FlexCounter.cpp` [L4424-L4427](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L4424-L4427)); `99` and `30001` are valid integers for it.
+- **Expected (current code):** exit code 0 and `POLL_INTERVAL` set to the value (N3).
 
 #### TC-5.4 RIF created while the group is disabled
 
@@ -593,6 +594,13 @@ All cases in this section use the `restore_rif_flex_counter` fixture.
   - Step 3: `COUNTERS:<oid>` does not exist (the group is not polled).
   - Step 4 (supported platforms): `COUNTERS:<oid>` exists within 3 s with the 8 fields.
   - Step 5: as TC-2.1 after step 4.
+
+#### TC-5.5 `syncd` keeps polling after an out-of-range poll interval
+
+**Not run on a DUT.** Runs on KVM and on any DUT, like TC-5.3. This case has no `xfail` mark: its checks hold with the current code (the value is written and then restored) and after the fix of N3 (the value is rejected and the restore changes nothing).
+
+- **Steps:** Record the PID of `syncd` (`docker exec syncd pgrep -x syncd`). For each value of `99` and `30001`: run `counterpoll rif interval <value>`, log the exit code and whether `POLL_INTERVAL` was written (not checked, see TC-5.3), and restore `FLEX_COUNTER_TABLE|RIF` at once with the fixture.
+- **Expected:** after each restore, the group table has the old `POLL_INTERVAL` again, the `syncd` PID is the one recorded at the start (syncd did not restart), and on supported platforms `COUNTERS:<oid>` of `PortChannel101` changes again within 3 polls. syncd parses the value with `stoi` (sonic-sairedis `syncd/FlexCounter.cpp` [L4424-L4427](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L4424-L4427)); `99` and `30001` are valid integers for it.
 
 ### 6. Rates
 
@@ -654,8 +662,8 @@ All cases in this section use the `rif_counters_supported` gate, and the traffic
   3. Stop the traffic.
 - **Expected:**
   - Step 2.1 (target): the rates and `*_last` fields of the ingress and egress RIFs change in every poll whatever X is; only X stops. Current code: when X comes before them in the plugin key list, they stop changing too, for as long as the field is missing (N4).
-  - Step 2.2: after each restore, both rates change again within 2 polls. With the current code, the first update after the restore divides the counts of all the stopped polls by one poll interval, so the rate goes above R (with R = 100, ALPHA 0.18, and 5 stopped polls: about 190, 251, and 291 after the 3 restores on t0). The test records these values.
-  - Step 2.3: both rates are R +/- 10 % again within 30 polls (about 15 polls from 291).
+  - Step 2.2: after each restore, both rates change again within 2 polls. With the current code, the first update after the restore divides the counts of all the stopped polls by one poll interval, so the rate goes above R. Step 2.3 brings the rates back to R +/- 10 % first, so each restore starts from about R and each peak is about `0.18 * 6R + 0.82 * R` = 1.9 R (with R = 100, ALPHA 0.18, and 5 stopped polls: 182, 198, and 197 after the 3 restores on t0 in a run of the `master` `rif_rates.lua` in redis 8.0.2 during the review, and the same in a model of its EMA; the first is lower because step 1 ends when the rates first reach R - 10 %, the others start near R + 10 %, where step 2.3 ends). The test records these values.
+  - Step 2.3: both rates are R +/- 10 % again within 30 polls (10 or 11 polls from about 190 in the run above).
 
 ### 7. CLI and Snapshots
 
@@ -819,7 +827,7 @@ The cases in this section back up the saved configuration with `save_backup_test
 | R4 | Creating or removing a RIF adds or removes its map fields and flex counter key, without changing the other RIFs; removal also deletes its `COUNTERS` and `RATES` keys. | `intfsorch.cpp` L1576-L1580, L1789-L1802; sonic-sairedis `FlexCounter.cpp` L5144-L5150 | TC-2.1, TC-2.2, TC-2.3, TC-5.4 |
 | R5 | RX and TX packets and bytes count routed IPv4 and IPv6 traffic once on the ingress and once on the egress RIF, for each RIF type, and not bridged traffic. | HLD L47-L50 | TC-3.1 to TC-3.6 |
 | R6 | RX and TX error counters count L3 drops on the RIF. | HLD L47-L50 | TC-4.1, TC-4.2 |
-| R7 | `counterpoll rif enable`, `disable`, and `interval` control the polling and are shown by `counterpoll show`; invalid intervals are rejected. | `counterpoll/main.py` L274-L312, L899-L900 | TC-5.1 to TC-5.4 |
+| R7 | `counterpoll rif enable`, `disable`, and `interval` control the polling and are shown by `counterpoll show`; invalid intervals are rejected. | `counterpoll/main.py` L274-L312, L899-L900 | TC-5.1 to TC-5.5 |
 | R8 | The rates follow the EMA with `RIF_ALPHA` from `RATES:RIF`. | Rates HLD L72-L80; `rif_rates.lua`; `enable_counters.py` L6-L20 | TC-1.5, TC-6.1, TC-6.2, TC-6.4 |
 | R9 | `-p N` shows the counter differences over N seconds. | HLD L56-L85 | TC-6.3 |
 | R10 | `show interfaces counters rif` shows the COUNTERS_DB values, in a table, in JSON, and per interface; an unknown name gives a warning. | HLD L56-L85; `intfstat` L124-L251 | TC-3.7, TC-7.4, TC-7.5 |
@@ -841,7 +849,7 @@ The cases in this section back up the saved configuration with `save_backup_test
 | TC-3.7 | Y | Y | Y | Y | Y (values `0`) | Y |
 | TC-4.1, TC-4.2 | Y (4.1) | Y | Y | Y | N | N (not checked which drops VPP counts) |
 | TC-5.1, TC-5.2 | Y | Y | Y | Y | Y (no traffic steps) | Y |
-| TC-5.3 | Y | Y | Y | Y | Y | Y |
+| TC-5.3, TC-5.5 | Y | Y | Y | Y | Y | Y |
 | TC-5.4 | Y | Y | Y | Y | Y (step 4: 8 fields, values `0`) | Y |
 | TC-6.1 | Y | Y | Y | Y | Y (rates `0`) | Y |
 | TC-6.2 to TC-6.4 | Y | Y | Y | Y | N | Y |
@@ -849,6 +857,7 @@ The cases in this section back up the saved configuration with `save_backup_test
 | TC-8.1, TC-8.2 | Y | Y | Y | Y | Y | Y |
 | TC-8.3 | Y | Y | Y | Y (no warm reboot) | N | N |
 | TC-9.1 | N | N | N | Y | N | N |
+
 On every topology, the value checks of a case run only when TC-1.1 passes. On KVM VPP the error octet checks are skipped, and a RIF without a VPP interface is recorded and its value checks are skipped (N12). PR CI runs the `t0-vpp` and `t1-lag-vpp` KVM jobs. Dual ToR is out of scope.
 
 ## Pre-validation Summary
