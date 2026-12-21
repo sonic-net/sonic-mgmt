@@ -366,6 +366,18 @@ class PfcXonProbingExecutor:
             self.ptftest.buffer_ctrl.hold_buffer([dst_port, holder_port])
             time.sleep(PORT_TX_CTRL_DELAY)
 
+            # cisco-8000: a held port still lets a few packets out. As in
+            # PfcXoffProbingExecutor, queue one packet on each held port first,
+            # so that the packets sent below stay in the buffer.
+            if 'cisco-8000' in (getattr(self.ptftest, 'asic_type', '') or ''):
+                leak_out = int(getattr(self.ptftest, 'pkts_num_leak_out', 0) or 0)
+                if pkts_to_drain > 0:
+                    self._fill_leakout_plus_one(src_port, dst_port, **traffic_keys)
+                    pkts_to_drain += leak_out - 1
+                if pkts_to_holder > 0:
+                    self._fill_leakout_plus_one(src_port, holder_port, **traffic_keys)
+                    pkts_to_holder += leak_out - 1
+
             # Snapshot pre-fill PAUSE counter
             pre_pause = self._read_pause_count(src_port)
 
@@ -397,6 +409,13 @@ class PfcXonProbingExecutor:
                 return True, post_pause
 
         return False, 0
+
+    def _fill_leakout_plus_one(self, src_port: int, dst_port: int, **traffic_keys) -> None:
+        """cisco-8000: queue one packet on held dst_port despite the port's leakout."""
+        from sai_qos_tests import fill_leakout_plus_one
+        pkt = self.ptftest.stream_mgr.get_packet(src_port, dst_port, **traffic_keys)
+        fill_leakout_plus_one(
+            self.ptftest, src_port, dst_port, pkt, traffic_keys.get('pg', 0), self.ptftest.asic_type)
 
     def _drain_phase(
         self,
