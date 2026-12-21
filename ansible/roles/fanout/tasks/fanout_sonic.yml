@@ -42,71 +42,48 @@
         )
       }}
 
-- name: parse SONiC fanout release from build_version
+- name: extract SONiC fanout branch prefix
   set_fact:
-    fanout_build_version: "{{ _bv }}"
-    fanout_is_empty_version: >-
-      {{
-        (_bv == '') or
-        (_bv | lower in ['none', 'null', 'n/a']) or
-        not (_bv is search('[A-Za-z0-9]'))
-      }}
-    fanout_is_201811: "{{ _release_candidate is match('^201811(?:30)?(?:$|[-_])') }}"
-    fanout_is_202012: "{{ _release_candidate is match('^202012(?:31)?(?:$|[-_])') }}"
-    fanout_is_202205: "{{ _release_candidate is match('^202205(?:31)?(?:$|[-_])') }}"
-    fanout_release_ym: "{{ _parsed_ym | int }}"
-    fanout_is_internal_legacy: "{{ (_parsed_ym | int) == 0 and (_branch_token is match('^internal(?:$|[-_])')) }}"
+    fanout_branch: "{{ _branch }}"
     fanout_is_legacy: >-
       {{
-        (_release_candidate is match('^(?:201811(?:30)?|202012(?:31)?|202205(?:31)?)(?:$|[-_])')) or
-        ((_parsed_ym | int) == 0 and (_branch_token is match('^internal(?:$|[-_])'))) or
-        ((_parsed_ym | int) >= 202300 and (_parsed_ym | int) < 202511)
-      }}
-    fanout_is_unsupported_legacy_release: >-
-      {{
-        (_parsed_ym | int) > 0 and
-        (_parsed_ym | int) < 202300 and
-        not (_release_candidate is match('^(?:201811(?:30)?|202012(?:31)?|202205(?:31)?)(?:$|[-_])'))
+        _branch is match(
+          '^(?:(?:internal-)?(?:201811|202012|202205|2023(?:0[1-9]|1[0-2])|2024(?:0[1-9]|1[0-2])|20250[1-9])|internal(?:$|[-_](?!20\d{4})))'
+        )
       }}
   vars:
-    _bv: >-
-      {{
-        (fanout_sonic_version | default({})).get('build_version', '')
-        | string | trim | regex_replace('^[\'"]+|[\'"]+$', '') | trim
-      }}
-    _clean_bv: "{{ _bv | regex_replace('^(?:SONiC(?:\\.|_|-OS-))', '') }}"
-    _branch_token: "{{ _clean_bv.split('.')[0] }}"
-    _release_candidate: "{{ _branch_token | regex_replace('^internal-', '') }}"
-    _parsed_ym: >-
+    _branch: >-
       {{
         (
-          _release_candidate
-          | regex_search('^20[1-9]\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])?(?:$|[-_])')
-          | default('', true)
-          | regex_search('^20\d{4}')
-          | default('0', true)
-        ) | int
+          (fanout_sonic_version | default({})).get('build_version', '')
+          | string | trim | regex_replace('^[\'"]+|[\'"]+$', '') | trim
+          | regex_replace('(?i)^(?:sonic(?:\.|_|-os-))+', '')
+        ).split('.')[0] | trim
       }}
 
 - fail: msg="sonic version other than 202205 does not support incremental update and dry run"
-  when: "not (fanout_is_202205 | bool) and (incremental is defined or dry_run is defined)"
+  when: "fanout_branch is not match('^(?:internal-)?202205') and (incremental is defined or dry_run is defined)"
 
 - name: fail on empty or unsupported SONiC fanout build_version
   fail:
-    msg: "Unsupported or empty SONiC fanout build_version: '{{ fanout_build_version }}'"
+    msg: "Unsupported or empty SONiC fanout build_version: '{{ (fanout_sonic_version | default({})).get('build_version', '') }}'"
   when:
     - not (is_cisco_env | bool)
-    - (fanout_is_empty_version | bool) or (fanout_is_unsupported_legacy_release | bool)
+    - >
+      (fanout_branch == '') or
+      (fanout_branch | lower in ['none', 'null', 'n/a', 'unknown']) or
+      not (fanout_branch is search('^[A-Za-z0-9]')) or
+      (fanout_branch is match('^(?:internal-)?(?:201\d|202[0-2])(?:0[1-9]|1[0-2])') and not (fanout_is_legacy | bool))
 
 - name: deploy SONiC fanout with image version 201811
   include_tasks:
     sonic/fanout_sonic_201811.yml
-  when: (fanout_is_201811 | bool) and not (is_cisco_env | bool)
+  when: fanout_branch is match('^(?:internal-)?201811') and not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout with image version 202012
   include_tasks:
     sonic/fanout_sonic_202012.yml
-  when: (fanout_is_202012 | bool) and not (is_cisco_env | bool)
+  when: fanout_branch is match('^(?:internal-)?202012') and not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout with image version 202205
   block:
@@ -125,7 +102,7 @@
         sonic/fanout_sonic_dry_run_202205.yml
       when: dry_run is defined
   when: >
-    ((fanout_is_202205 | bool) or (fanout_is_internal_legacy | bool)) and
+    fanout_branch is match('^(?:(?:internal-)?202205|internal(?:$|[-_](?!20\d{4})))') and
     not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout with image version 202311
@@ -135,8 +112,7 @@
         sonic/fanout_sonic_202311.yml
       when: dry_run is not defined and incremental is not defined
   when: >
-    (fanout_release_ym | int) >= 202300 and
-    (fanout_release_ym | int) < 202400 and
+    fanout_branch is match('^(?:internal-)?2023(?:0[1-9]|1[0-2])') and
     not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout with image version 202405 or 202411
@@ -146,8 +122,7 @@
         sonic/fanout_sonic_202405.yml
       when: dry_run is not defined and incremental is not defined
   when: >
-    (fanout_release_ym | int) >= 202400 and
-    (fanout_release_ym | int) < 202500 and
+    fanout_branch is match('^(?:internal-)?2024(?:0[1-9]|1[0-2])') and
     not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout with image version 202505
@@ -157,8 +132,7 @@
         sonic/fanout_sonic_202505.yml
       when: dry_run is not defined and incremental is not defined
   when: >
-    (fanout_release_ym | int) >= 202500 and
-    (fanout_release_ym | int) < 202511 and
+    fanout_branch is match('^(?:internal-)?20250[1-9]') and
     not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout CISCO minimal (Multi-SKU)
@@ -177,8 +151,6 @@
       when: dry_run is not defined and incremental is not defined
   when: >
     not (is_cisco_env | bool) and
-    not (fanout_is_empty_version | bool) and
-    not (fanout_is_unsupported_legacy_release | bool) and
     not (fanout_is_legacy | bool)
 
 - name: provision console switch on SONiC console fanout (from serial links)
