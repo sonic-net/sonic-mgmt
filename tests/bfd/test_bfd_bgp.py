@@ -96,9 +96,8 @@ class BgpBfd(object):
         self.duthost = duthost
         self.dut_asn = dut_asn
         self.peers = peers
-        # EOS interface that faces the DUT, per neighbor name
+        # Neighbor interface that faces the DUT, per neighbor name
         self.nbr_intfs = nbr_intfs
-        self.restored_agents = []
         # Neighbors that had no explicit timers, so the test added them
         self.added_timers = set()
 
@@ -209,46 +208,27 @@ class BgpBfd(object):
 
     def nbr_bfd_agent_on(self):
         for name, host in self.nbr_peers():
-            config = host.run_command('show running-config')['stdout'][0]
-            if 'agent Bfd shutdown' in config:
-                # sonic-mgmt EOS templates disable the BFD agent
-                host.config(lines=['no agent Bfd shutdown'])
-                self.restored_agents.append(name)
+            host.enable_bfd()
 
     def nbr_set_timers(self, name, host, timers=TIMERS):
-        tx, rx, mult = timers
-        host.config(lines=['bfd interval {} min-rx {} multiplier {}'.format(tx, rx, mult)],
-                    parents=['interface {}'.format(self.nbr_intfs[name])])
+        host.set_bfd_timers(self.nbr_intfs[name], *timers)
 
     def nbr_enable(self):
         for name, host in self.nbr_peers():
             asn = next(p.asn for p in self.peers if p.name == name)
-            lines = ['neighbor {} bfd'.format(p.local_addr) for p in self.peers if p.name == name]
-            host.config(lines=lines, parents=['router bgp {}'.format(asn)])
+            host.set_bgp_neighbor_bfd(asn, [p.local_addr for p in self.peers if p.name == name])
             self.nbr_set_timers(name, host)
 
     def nbr_disable(self):
         for name, host in self.nbr_peers():
             asn = next(p.asn for p in self.peers if p.name == name)
-            lines = ['no neighbor {} bfd'.format(p.local_addr) for p in self.peers if p.name == name]
-            host.config(lines=lines, parents=['router bgp {}'.format(asn)])
-            host.config(lines=['no bfd interval'], parents=['interface {}'.format(self.nbr_intfs[name])])
-            if name in self.restored_agents:
-                host.config(lines=['agent Bfd shutdown'])
+            host.set_bgp_neighbor_bfd(asn, [p.local_addr for p in self.peers if p.name == name], enable=False)
+            host.set_bfd_timers(self.nbr_intfs[name])
+            host.restore_bfd()
 
     def nbr_session(self, peer):
-        """The neighbor view of the session: {'status': ..., 'lastDiag': ...}, or None."""
-        out = peer.host.run_command_json('show bfd peers')
-        family = 'ipv{}Neighbors'.format(peer.version)
-        # A converged cEOS host (KVM testbeds) has each logical neighbor in a VRF with its name
-        vrf = getattr(peer.host, 'bgp_vrf', None) or 'default'
-        for intfs in out.get('vrfs', {}).get(vrf, {}).get(family, {}).get(peer.local_addr, {}).get(
-                'peers', {}).values():
-            for types in intfs.get('types', {}).values():
-                stats = types.get('peerStats', {}).get(peer.ip)
-                if stats:
-                    return stats
-        return None
+        """The neighbor view of the session: {'status': ..., 'diagnostic': ...} as in FRR bfdd, or None."""
+        return peer.host.get_bfd_session(peer.local_addr, peer.ip)
 
 
 def _interface_of(config_facts, local_addr):
@@ -339,18 +319,10 @@ def bgp_bfd(duthosts, enum_rand_one_per_hwsku_frontend_hostname, nbrhosts, tbinf
 
     nbr_intfs = {}
     for name in names:
-        host = nbrhosts[name]['host']
-        # A converged cEOS host reports its own interface names. EosHost.config() translates the logical names
-        # of the neighbor (intf_map, {logical: converged}), so keep the logical name.
-        logical_intfs = {v: k for k, v in (getattr(host, 'intf_map', None) or {}).items()}
-        addrs = host.run_command_json('show ip interface')['interfaces']
         peer_ip = next(p.ip for p in peers if p.name == name and p.version == 4)
-        for intf, data in addrs.items():
-            address = data.get('interfaceAddress', {})
-            address = address[0] if isinstance(address, list) and address else address
-            if address.get('primaryIp', {}).get('address') == peer_ip:
-                nbr_intfs[name] = logical_intfs.get(intf, intf)
-        pytest_assert(name in nbr_intfs, '{}: no interface with {}'.format(name, peer_ip))
+        # On a converged cEOS host, this is the logical name of the neighbor (intf_map)
+        nbr_intfs[name] = nbrhosts[name]['host'].get_interface_by_ip(peer_ip)
+        pytest_assert(nbr_intfs[name], '{}: no interface with {}'.format(name, peer_ip))
 
     bfd = BgpBfd(duthost, dut_asn, peers, nbr_intfs)
     bgp_config_before = sorted(bfd.vtysh('show running-config bgpd').splitlines())
@@ -474,7 +446,8 @@ def test_session_follows_bgp_config(bfd_cacl_allow, ignore_bfd_down_logs):
                           '{}: the neighbor session is not Down'.format(peer))
             # The DUT sends a final Down packet, so the neighbor reports "neighbor signaled session down"
             nbr_session = bfd.nbr_session(peer) or {}
-            pytest_assert(nbr_session.get('status') == 'down' and nbr_session.get('lastDiag') == 'diagNeighDown',
+            pytest_assert(nbr_session.get('status') == 'down' and
+                          nbr_session.get('diagnostic') == 'neighbor signaled session down',
                           '{}: neighbor session after the DUT removed BFD: {}'.format(peer, nbr_session))
             pytest_assert(wait_until(60, 2, 0, lambda: bfd.bgp(peer).get('bgpState') == 'Established'),
                           '{}: BGP is not Established after BFD is removed'.format(peer))
@@ -789,15 +762,24 @@ def test_bfdd_process_failure(bfd_cacl_allow, ignore_bfd_down_logs):
 
 
 def test_bfdd_restart(bfd_cacl_allow, ignore_bfd_down_logs):
-    """TC-6.1: After a bfdd restart, all sessions are Up within 30 s, BGP is reset at most once per neighbor."""
+    """TC-6.1: After a bfdd restart, all sessions are Up within 30 s, and no stale or missing session remains."""
     bfd = bfd_cacl_allow
-    dropped_before = {p.ip: bfd.bgp(p).get('connectionsDropped', 0) for p in bfd.peers}
     bfd.kill_bfdd()
     bfd.apply_dut_config()
     bfd.wait_all_up(timeout=30)
     sessions = bfd.sessions()
     pytest_assert(set(sessions) == set(p.ip for p in bfd.peers), 'Stale or missing sessions: {}'.format(
         sorted(sessions)))
+
+
+def test_bfdd_restart_bgp_reset(bfd_cacl_allow, ignore_bfd_down_logs):
+    """TC-6.1: A bfdd restart resets BGP at most once per neighbor."""
+    bfd = bfd_cacl_allow
+    dropped_before = {p.ip: bfd.bgp(p).get('connectionsDropped', 0) for p in bfd.peers}
+    bfd.kill_bfdd()
+    bfd.apply_dut_config()
+    # The 30 s limit is checked by test_bfdd_restart
+    bfd.wait_all_up(timeout=90)
     reset_more = []
     for peer in bfd.peers:
         bgp = bfd.bgp(peer)

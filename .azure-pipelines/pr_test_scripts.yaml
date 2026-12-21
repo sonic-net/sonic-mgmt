@@ -640,6 +640,7 @@ t1-lag-vpp:
   - arp/test_neighbor_mac_aging.py
   - arp/test_neighbor_mac_noptf.py
   - bfd/test_bfd.py
+  - bfd/test_bfd_bgp.py
   - bgp/test_bgp_speaker.py
   - bgp/test_bgp_stress_link_flap.py
   - bgp/test_bgp_sentinel.py
@@ -790,6 +791,7 @@ t0-vpp:
   - arp/test_tagged_arp.py
   - arp/test_unknown_mac.py
   - autorestart/test_container_autorestart.py
+  - bfd/test_bfd_bgp.py
   - bgp/test_bgp_command.py
   - bgp/test_bgp_dual_asn.py
   - bgp/test_bgp_fact.py
