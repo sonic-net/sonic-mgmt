@@ -7,6 +7,7 @@
 | 0.1 | 12/17/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/19/2026 | Khozema Miyaji | Address review: TC-6.1 uses `generate_dump -d` (`show techsupport --debug-dump`); `copp` APPL_DB in the default namespace (N11, TC-3.10); `vlan_member` prefix match (N14, TC-3.3, TC-4.2); static route key (N15, TC-4.3); `dash_*` modules on DPU images (N16, TC-1.1); TC-3.9 step 3 asserts the fixed result; known bugs get issues and conditional marks; TC-4.4 uses an `L3` table; TC-7.1 pass condition is CONFIG_DB; Q1, Q2, Q5, Q7, Q8, Q9, Q11 and the TC-1.3 exit code resolved |
 | 0.3 | 12/19/2026 | Khozema Miyaji | Link the filed issues of N4, N11, N14 and N15 |
+| 0.4 | 12/21/2026 | Khozema Miyaji | Review: each check with a conditional mark is a separate test or parametrized case, and its test name is the key (Known bugs and marks, TC-3.3, TC-3.9, TC-3.10, TC-4.3, TC-5.1, TC-6.1, Automation Notes); the marks also list `202605` and `202611` |
 
 ## Table of Contents
 
@@ -220,14 +221,32 @@ N2 to N10 were seen on a Broadcom single-ASIC DUT with a 202511 image (`SONiC.20
 
 #### Known bugs and marks
 
-N4, N11, N14, and N15 are bugs. Each gets a sonic-utilities issue, and the test step that shows it gets a conditional `xfail` in `tests/common/plugins/conditional_mark/tests_mark_conditions.yaml` with the issue URL. The mark stops when the issue closes. The URL is an `/issues/<n>` URL, because the checker does not read `/pull/<n>` URLs (`tests/common/plugins/conditional_mark/issue.py` L39). The `202511` branch keeps a bug until a backport, so each mark also has the condition `release in ['202511']` with `conditions_logical_operator: or`. The issues are linked in the table.
+N4, N11, N14, and N15 are bugs. Each has a sonic-utilities issue, and each check that shows it gets a conditional `xfail` in `tests/common/plugins/conditional_mark/tests_mark_conditions.yaml` with the issue URL. The mark stops when the issue closes. The URL is an `/issues/<n>` URL, because the checker does not read `/pull/<n>` URLs (`tests/common/plugins/conditional_mark/issue.py` L39).
 
-| Note | Bug | Test step with the mark | Issue | Fix |
-| ---- | --- | ----------------------- | ----- | --- |
-| N4 | `click.fail` does not exist, `acl_rule BADRULE` ends with a traceback | TC-3.9 step 3 | [sonic-utilities#5222](https://github.com/sonic-net/sonic-utilities/issues/5222) | [sonic-utilities PR 5211](https://github.com/sonic-net/sonic-utilities/pull/5211) |
-| N11 | `route all` and `copp` (APPL_DB, STATE_DB) read the default namespace | TC-3.10 (multi-ASIC), TC-5.1 step 4, TC-6.1 (`route.asic<N>`, `copp.asic<N>`) | [sonic-utilities#5223](https://github.com/sonic-net/sonic-utilities/issues/5223) | None |
-| N14 | `vlan_member` matches a prefix of the member name | TC-3.3 step 3 | [sonic-utilities#5224](https://github.com/sonic-net/sonic-utilities/issues/5224) | None |
-| N15 | `route` does not find `STATIC_ROUTE\|default\|<prefix>` | TC-4.3 step 4 | [sonic-utilities#5225](https://github.com/sonic-net/sonic-utilities/issues/5225) | None |
+A mark applies to a whole test, not to one step: the keys of the file are test names (`tests/common/plugins/conditional_mark/README.md` L40), and a key matches every test whose name starts with it (`tests/common/plugins/conditional_mark/__init__.py` L515). So each marked check is a separate test function or a parametrized case that has no other check, and its name (column "Marked test") is the key. The other steps of the same test case are in tests without the mark, so an open issue does not hide their failures. No other test name starts with a marked test name.
+
+The bugs are the same on `202511`, `202605`, and `202611` (`dump/` of `202605` differs from master only in `dash_util.py`, and `202611` is the same as master, Q1). These branches keep them until a backport, so each mark also has the condition `release in ['202511', '202605', '202611']`, with `conditions_logical_operator: or`. The issues are linked in the table.
+
+| Note | Bug | Marked check | Marked test (key of `tests_mark_conditions.yaml`) | Issue | Fix |
+| ---- | --- | ------------ | ------------------------------------------------- | ----- | --- |
+| N4 | `click.fail` does not exist, `acl_rule BADRULE` ends with a traceback | TC-3.9 step 3 | `dump/test_dump_state_modules.py::test_acl_rule_invalid_name` | [sonic-utilities#5222](https://github.com/sonic-net/sonic-utilities/issues/5222) | [sonic-utilities PR 5211](https://github.com/sonic-net/sonic-utilities/pull/5211) |
+| N11 | `copp` reads APPL_DB and STATE_DB in the default namespace | TC-3.10, APPL_DB and STATE_DB on multi-ASIC | `dump/test_dump_state_multi_asic.py::test_copp_namespace` | [sonic-utilities#5223](https://github.com/sonic-net/sonic-utilities/issues/5223) | None |
+| N11 | `route all` reads the default namespace | TC-5.1 step 4 | `dump/test_dump_state_multi_asic.py::test_route_all_namespace` | [sonic-utilities#5223](https://github.com/sonic-net/sonic-utilities/issues/5223) | None |
+| N11 | Both, in the techsupport files | TC-6.1, content of `route.asic<N>` and `copp.asic<N>` | `dump/test_dump_state_techsupport.py::test_techsupport_namespace_files` | [sonic-utilities#5223](https://github.com/sonic-net/sonic-utilities/issues/5223) | None |
+| N14 | `vlan_member` matches a prefix of the member name | TC-3.3 step 3 | `dump/test_dump_state_modules.py::test_vlan_member_prefix` | [sonic-utilities#5224](https://github.com/sonic-net/sonic-utilities/issues/5224) | None |
+| N15 | `route` does not find `STATIC_ROUTE\|default\|<prefix>` | TC-4.3 step 4 | `dump/test_dump_state_config_change.py::test_static_route[config_db]` | [sonic-utilities#5225](https://github.com/sonic-net/sonic-utilities/issues/5225) | None |
+
+Example entry (N4):
+
+```yaml
+dump/test_dump_state_modules.py::test_acl_rule_invalid_name:
+  xfail:
+    reason: "dump state ends with a traceback for an invalid acl_rule name (click.fail)"
+    conditions_logical_operator: or
+    conditions:
+      - "https://github.com/sonic-net/sonic-utilities/issues/5222"
+      - "release in ['202511', '202605', '202611']"
+```
 
 N2, N5, and N7 are current behavior. The plan documents them, and the tests do not fail on them.
 
@@ -505,11 +524,11 @@ For each module the steps are the same, and the Expected lists the keys per sect
 - **Steps:**
   1. `dump state vlan_member <vlan>\|<port> --key-map`, with a member `<port>` whose name is not the start of another member name of the VLAN (see [Test objects](#test-objects), N14).
   2. `dump state vlan_member <vlan> --key-map` (no `\|`).
-  3. When the VLAN has a member `<short>` whose name is the start of another member name (on KVM `t0`: `Ethernet4`, `Ethernet8`), `dump state vlan_member <vlan>\|<short> --key-map`. Skip the step when there is none (the DUT).
+  3. When the VLAN has a member `<short>` whose name is the start of another member name (on KVM `t0`: `Ethernet4`, `Ethernet8`), `dump state vlan_member <vlan>\|<short> --key-map`. Skip the step when there is none (the DUT). This step is a separate test, `test_vlan_member_prefix`, because it has the N14 mark (see [Known bugs and marks](#known-bugs-and-marks)). Steps 1 and 2 are in a test without the mark.
 - **Expected:**
   - After step 1, existing member (`Vlan1000|Ethernet256`): CONFIG_DB `VLAN_MEMBER|Vlan1000|Ethernet256`, APPL_DB `VLAN_MEMBER_TABLE:Vlan1000:Ethernet256`, STATE_DB `VLAN_MEMBER_TABLE|Vlan1000|Ethernet256`, and in ASIC_DB one `SAI_OBJECT_TYPE_VLAN_MEMBER` (`oid:0x27...`) and one `SAI_OBJECT_TYPE_BRIDGE_PORT` (`oid:0x3a...`), both in `vidtorid`. The VLAN member has `SAI_VLAN_MEMBER_ATTR_VLAN_ID` equal to the OID of the VLAN, and `SAI_VLAN_MEMBER_ATTR_BRIDGE_PORT_ID` equal to the bridge port.
   - After step 2, no `\|` in the identifier: all `keys` are empty, and `tables_not_found` is `["VLAN_MEMBER"]` (CONFIG_DB), `["VLAN_MEMBER_TABLE"]` (APPL_DB and STATE_DB), and `["ASIC_STATE:SAI_OBJECT_TYPE_BRIDGE_PORT", "ASIC_STATE:SAI_OBJECT_TYPE_VLAN_MEMBER"]` (ASIC_DB). Exit code 0.
-  - After step 3, the intended result has only the keys of `<short>` in each section. On the current code, CONFIG_DB, APPL_DB, and STATE_DB also have the keys of the longer names (`Ethernet40`, `Ethernet44`, `Ethernet48` for `Ethernet4`), and ASIC_DB has the keys of `<short>` only (N14). The step asserts the intended result, with the conditional `xfail` of N14 (see [Known bugs and marks](#known-bugs-and-marks)).
+  - After step 3, the intended result has only the keys of `<short>` in each section. On the current code, CONFIG_DB, APPL_DB, and STATE_DB also have the keys of the longer names (`Ethernet40`, `Ethernet44`, `Ethernet48` for `Ethernet4`), and ASIC_DB has the keys of `<short>` only (N14). The step asserts the intended result, with the conditional `xfail` of N14 on `test_vlan_member_prefix` (see [Known bugs and marks](#known-bugs-and-marks)).
   - A port that is in the VLAN of CONFIG_DB but whose VLAN member object is missing in ASIC_DB is not reproducible on a healthy DUT (not tested).
 
 #### TC-3.4 `portchannel`
@@ -571,11 +590,11 @@ For each module the steps are the same, and the Expected lists the keys per sect
 - **Steps:**
   1. `dump state acl_rule <table>\|<rule> --key-map` for a rule that exists (TC-4.4).
   2. `dump state acl_rule DATAACL\|RULE_1 --key-map` (absent).
-  3. `dump state acl_rule BADRULE --key-map`.
+  3. `dump state acl_rule BADRULE --key-map`. This step is a separate test, `test_acl_rule_invalid_name`, because it has the N4 mark (see [Known bugs and marks](#known-bugs-and-marks)). Steps 1 and 2 are in tests without the mark.
 - **Expected:**
   - After step 1: CONFIG_DB `ACL_RULE|<table>|<rule>`, and ASIC_DB `SAI_OBJECT_TYPE_ACL_COUNTER`, and `SAI_OBJECT_TYPE_ACL_ENTRY` of the table (the entry has `SAI_ACL_ENTRY_ATTR_TABLE_ID` equal to the table OID).
   - After step 2, on the DUT: all three sections have empty `keys` and empty `tables_not_found`, exit code 0.
-  - After step 3, the intended result is exit code 2, the line `Error: Failed to execute plugin: Invalid rule name passed BADRULE` (the `click` usage error, on stderr), and no `Traceback`. This is the result with the fix [sonic-utilities PR 5211](https://github.com/sonic-net/sonic-utilities/pull/5211) (`ctx.fail`). On the current code the command ends with a traceback (`AttributeError: module 'click' has no attribute 'fail'`, exit code 1, empty stdout, N4). The step asserts the intended result, with the conditional `xfail` of N4 (see [Known bugs and marks](#known-bugs-and-marks)).
+  - After step 3, the intended result is exit code 2, the line `Error: Failed to execute plugin: Invalid rule name passed BADRULE` (the `click` usage error, on stderr), and no `Traceback`. This is the result with the fix [sonic-utilities PR 5211](https://github.com/sonic-net/sonic-utilities/pull/5211) (`ctx.fail`). On the current code the command ends with a traceback (`AttributeError: module 'click' has no attribute 'fail'`, exit code 1, empty stdout, N4). The step asserts the intended result, with the conditional `xfail` of N4 on `test_acl_rule_invalid_name` (see [Known bugs and marks](#known-bugs-and-marks)).
 
 #### TC-3.10 `copp`
 
@@ -586,7 +605,7 @@ For each module the steps are the same, and the Expected lists the keys per sect
   - Default trap `bgp`: `CONFIG_FILE` has `COPP_TRAP|bgp` and `COPP_GROUP|queue4_group1` (read from `/etc/sonic/copp_cfg.json`). `CONFIG_DB` has `keys: []` (no user override, N10). `APPL_DB` has `COPP_TABLE:queue4_group1`. `STATE_DB` has `COPP_TRAP_TABLE|bgp` and `COPP_GROUP_TABLE|queue4_group1`. `ASIC_DB` has `SAI_OBJECT_TYPE_HOSTIF_TRAP:oid:<t>` (with `SAI_HOSTIF_TRAP_ATTR_TRAP_TYPE` `SAI_HOSTIF_TRAP_TYPE_BGP`), `SAI_OBJECT_TYPE_HOSTIF_TRAP_GROUP:oid:<g>`, `SAI_OBJECT_TYPE_POLICER:oid:<p>`, and the `SAI_OBJECT_TYPE_QUEUE` keys whose `SAI_QUEUE_ATTR_INDEX` is the queue of the group (`4`; 64 keys on the DUT, one per port). The group name in APPL_DB and STATE_DB is the trap group of the trap in `copp_cfg.json`.
   - `nosuchtrap`: all sections have empty `keys`. `tables_not_found` is `["COPP_TRAP", "COPP_GROUP"]` in CONFIG_DB and `CONFIG_FILE`, `["COPP_TABLE"]` in APPL_DB, `["ASIC_STATE:SAI_OBJECT_TYPE_HOSTIF_TRAP", "ASIC_STATE:SAI_OBJECT_TYPE_HOSTIF_TRAP_GROUP"]` in ASIC_DB, and `["COPP_TRAP_TABLE", "COPP_GROUP_TABLE"]` in STATE_DB. The module prints an error to stderr for the unknown trap (source: `handle_error`, not read on the DUT).
   - With `-d CONFIG_FILE -d APPL_DB`, only these two sections are returned. The `CONFIG_FILE` content is the same with and without `--key-map` filtering (FV check against `/etc/sonic/copp_cfg.json`).
-  - On multi-ASIC, the steps run with `-n asic<N>` for each namespace. The intended result has the keys of `asic<N>` in every section. On the current code, `CONFIG_FILE`, `CONFIG_DB`, and `ASIC_DB` are read in `asic<N>`, but `APPL_DB` and `STATE_DB` are read in the default namespace (N11). When the host has no COPP data, `bgp` then has `tables_not_found` `["COPP_TABLE"]` in APPL_DB and `["COPP_TRAP_TABLE", "COPP_GROUP_TABLE"]` in STATE_DB. On multi-ASIC the test asserts the intended result, with the conditional `xfail` of N11 (see [Known bugs and marks](#known-bugs-and-marks)).
+  - On multi-ASIC, the steps run with `-n asic<N>` for each namespace. The intended result has the keys of `asic<N>` in every section. On the current code, `CONFIG_FILE`, `CONFIG_DB`, and `ASIC_DB` are read in `asic<N>`, but `APPL_DB` and `STATE_DB` are read in the default namespace (N11). When the host has no COPP data, `bgp` then has `tables_not_found` `["COPP_TABLE"]` in APPL_DB and `["COPP_TRAP_TABLE", "COPP_GROUP_TABLE"]` in STATE_DB. So on multi-ASIC the test of TC-3.10 checks `CONFIG_FILE`, `CONFIG_DB`, and `ASIC_DB` in each namespace, without a mark. The `APPL_DB` and `STATE_DB` checks of `bgp` in each `asic<N>` are a separate test, `test_copp_namespace` (`test_dump_state_multi_asic.py`), which asserts the intended result with the conditional `xfail` of N11 (see [Known bugs and marks](#known-bugs-and-marks)).
 
 #### TC-3.11 `fdb`
 
@@ -664,6 +683,7 @@ Not pre-validated.
 
 Not pre-validated.
 
+- **Parametrize:** `check` takes `appl_asic_db` and `config_db`. Each case runs steps 1, 2, 3, and 5 and adds and removes the route itself. The case `appl_asic_db` asserts the results of steps 1, 2, 3, and 5. The case `config_db` asserts only the result of step 4, and has the N15 mark on `test_static_route[config_db]` (see [Known bugs and marks](#known-bugs-and-marks)). So an open issue does not hide the APPL_DB and ASIC_DB checks.
 - **Steps:**
   1. Check that `dump state route 203.0.113.0/24 --key-map` shows no keys (absent first).
   2. `config route add prefix 203.0.113.0/24 nexthop <ip>`, with `<ip>` the address of a BGP neighbor (a connected next hop). Check that `sonic-db-cli CONFIG_DB EXISTS 'STATIC_ROUTE|default|203.0.113.0/24'` returns 1 (the key that the CLI writes for the default VRF, N15).
@@ -673,7 +693,7 @@ Not pre-validated.
 - **Expected:**
   - After step 3: APPL_DB `ROUTE_TABLE:203.0.113.0/24`, and ASIC_DB one `SAI_OBJECT_TYPE_ROUTE_ENTRY` with `dest` `203.0.113.0/24`, one `SAI_OBJECT_TYPE_VIRTUAL_ROUTER`, one `SAI_OBJECT_TYPE_NEXT_HOP`, and one `SAI_OBJECT_TYPE_ROUTER_INTERFACE`. There is no `NEXT_HOP_GROUP` (single next hop). `vidtorid` has the VR, the next hop, and the RIF.
   - The next hop of the ASIC key has `SAI_NEXT_HOP_ATTR_ROUTER_INTERFACE_ID` equal to the RIF key.
-  - After step 4: the intended result is a `CONFIG_DB` section with `STATIC_ROUTE|default|203.0.113.0/24`. On the current code there is no `CONFIG_DB` section, because `route` looks up only `STATIC_ROUTE|203.0.113.0/24` (N15). The step asserts the intended result, with the conditional `xfail` of N15 (see [Known bugs and marks](#known-bugs-and-marks)).
+  - After step 4: the intended result is a `CONFIG_DB` section with `STATIC_ROUTE|default|203.0.113.0/24`. On the current code there is no `CONFIG_DB` section, because `route` looks up only `STATIC_ROUTE|203.0.113.0/24` (N15). The step asserts the intended result, with the conditional `xfail` of N15 on `test_static_route[config_db]` (see [Known bugs and marks](#known-bugs-and-marks)).
   - After step 5: the result is the same as in step 1.
 
 #### TC-4.4 ACL rule
@@ -701,12 +721,12 @@ Not pre-validated: the DUT is single-ASIC. These test cases run on multi-ASIC DU
   1. `dump state port <p> --key-map --namespace asic<N>`.
   2. `dump state port <p> --key-map` (no namespace).
   3. `dump state vlan <vlan> --key-map -n asic<N>` for a VLAN that is configured in that namespace.
-  4. `dump state route all --key-map -d APPL_DB -n asic<N>`, and compare the number of identifiers with `sonic-db-cli -n asic<N> APPL_DB KEYS 'ROUTE_TABLE:*'`.
+  4. `dump state route all --key-map -d APPL_DB -n asic<N>`, and compare the number of identifiers with `sonic-db-cli -n asic<N> APPL_DB KEYS 'ROUTE_TABLE:*'`. This step is a separate test, `test_route_all_namespace`, because it has the N11 mark (see [Known bugs and marks](#known-bugs-and-marks)). Steps 1 to 3 are in a test without the mark.
 - **Expected:**
   - After step 1: the same structure as TC-3.1, and every key passes the key check against the database of `asic<N>` (`sonic-db-cli -n asic<N> ... EXISTS`). The ASIC_DB keys are the ones of that ASIC's `syncd`.
   - After step 2: the default (host) namespace is read, and has no `PORT` key for a front-panel port. The result has `tables_not_found` in all sections (source: `main.py` passes `DEFAULT_NAMESPACE`, `SonicV2Connector(namespace="")`).
   - After step 3: the keys of the VLAN in that namespace.
-  - After step 4: the number of identifiers is equal to the number of `ROUTE_TABLE` keys of `asic<N>`. The source reads the default namespace (N11), so this step is expected to fail where the default namespace has a different number of routes. It has the conditional `xfail` of N11 (see [Known bugs and marks](#known-bugs-and-marks)).
+  - After step 4: the number of identifiers is equal to the number of `ROUTE_TABLE` keys of `asic<N>`. The source reads the default namespace (N11), so this step is expected to fail where the default namespace has a different number of routes. It has the conditional `xfail` of N11 on `test_route_all_namespace` (see [Known bugs and marks](#known-bugs-and-marks)).
 
 #### TC-5.2 Invalid namespace
 
@@ -719,6 +739,7 @@ Not pre-validated: the DUT is single-ASIC. These test cases run on multi-ASIC DU
 
 Not pre-validated (only the script lines were read on the DUT).
 
+- **Tests:** Steps 1 and 2 run once, in a module-scoped fixture, because `generate_dump -d` is slow (N13). `test_techsupport_dump_files` asserts every expected result below except the content of the `route.asic<N>` and `copp.asic<N>` files. `test_techsupport_namespace_files` (multi-ASIC only) asserts only that content, and has the N11 mark (see [Known bugs and marks](#known-bugs-and-marks)). So an open issue does not hide the other checks.
 - **Steps:**
   1. Run `show techsupport --debug-dump` (or `generate_dump -d`) with the shortest `--since` window, and copy the archive to the test server. A default `show techsupport` or `generate_dump` does not run `dump state`: only `-d` sets `DEBUG_DUMP` (`scripts/generate_dump` L53, L3068-3070, L3403-3404), and `show techsupport` adds `-d` only with `--debug-dump` (`show/main.py` L1892, L1915-1916).
   2. Extract it, and list `<base>/dump/unified_view_dump/` (`scripts/generate_dump` L2763, L2766).
@@ -727,7 +748,7 @@ Not pre-validated (only the script lines were read on the DUT).
 - **Expected:**
   - There is one file `<module>` for each module of `dump state -s` (L2762): 14 on the images of the module table, 26 on a DPU image (N16). The file is the output of `dump state <module> all --key-map` (L2770), so it is a JSON object with one key for each identifier.
   - For a module with objects, the set of top-level keys is the set of identifiers of TC-2.6 at the time of the dump (a difference is allowed for the objects that changed between the two runs, for `route` and `fdb` only).
-  - On multi-ASIC, the files `<module>.asic<N>` exist for each namespace, and the files of the default namespace exist. The `route.asic<N>` and `copp.asic<N>` files have the errors of N11, and their checks have the conditional `xfail` of N11 (see [Known bugs and marks](#known-bugs-and-marks)).
+  - On multi-ASIC, the files `<module>.asic<N>` exist for each namespace, and the files of the default namespace exist. The `route.asic<N>` and `copp.asic<N>` files have the errors of N11. Their content is checked in `test_techsupport_namespace_files` with the conditional `xfail` of N11: the identifiers of `route.asic<N>` are the `ROUTE_TABLE` keys of `asic<N>`, and the `APPL_DB` and `STATE_DB` keys of `copp.asic<N>` are the ones of `asic<N>` (see [Known bugs and marks](#known-bugs-and-marks)).
   - The `dump state` step does not make `generate_dump` fail. Each call is stopped at the `-t` timeout (default 5 minutes, L48, L247; `show techsupport` passes `--cmd-timeout`, `show/main.py` L1921). Every `dump state` time in `techsupport_time_info` is below 300000 msec (the default timeout). A call that reaches the timeout leaves an incomplete file, and the test fails with the module name and the time (Q5).
   - No sonic-mgmt test uses `--debug-dump` today (`tests/show_techsupport/test_techsupport.py` runs only `generate_dump -n`, L649).
 
@@ -786,7 +807,7 @@ The test cases do not use a peer or traffic, except that TC-3.11 and TC-4.3 need
 
 ## Automation Notes
 
-- **Location:** A new directory `tests/dump/` (Q12), with `test_dump_state_cli.py` (Groups 1 and 2), `test_dump_state_modules.py` (Group 3), `test_dump_state_config_change.py` (Group 4), `test_dump_state_multi_asic.py` (Group 5), `test_dump_state_techsupport.py` (TC-6.1), and a `conftest.py` with the helpers. Mark all with `pytest.mark.topology("any")`, and the group-specific skips in the matrix above.
+- **Location:** A new directory `tests/dump/` (Q12), with `test_dump_state_cli.py` (Groups 1 and 2), `test_dump_state_modules.py` (Group 3), `test_dump_state_config_change.py` (Group 4), `test_dump_state_multi_asic.py` (Group 5, and the multi-ASIC `APPL_DB` and `STATE_DB` check of TC-3.10), `test_dump_state_techsupport.py` (TC-6.1), and a `conftest.py` with the helpers. Mark all with `pytest.mark.topology("any")`, and the group-specific skips in the matrix above.
 - **Helper `dump_state(duthost, module, identifier, *opts, namespace=None, check_json=True)`:** runs `dump state` with `module_ignore_errors=True`, and returns `stdout`, `stderr`, `rc`, and the parsed JSON. It parses stdout only (N1) and does not parse when `-v` is in the options (N5).
 - **Helper `assert_unified_view(result, module, id)`:** implements the structure, key, and FV checks of [Standard checks](#standard-checks).
 - **Object discovery:** `sonic-db-cli [-n asic<N>] CONFIG_DB KEYS '<table>|*'` for each object type, and `skip` with a reason when one is absent. A test does not hard-code `Vlan1000` or `Ethernet256`.
@@ -794,7 +815,7 @@ The test cases do not use a peer or traffic, except that TC-3.11 and TC-4.3 need
 - **Cleanup:** Group 4 uses a function-scoped fixture that removes `Vlan3999`, its members, `203.0.113.0/24`, and `DUMP_STATE_RULE` before and after each test case. A failed assertion does not leave an object.
 - **Shared DUT:** Group 1 to 3, 7 are read-only and can run in parallel with other tests. Group 4 changes the configuration and runs alone. Use `config_reload` or a checkpoint (`tests/common/gu_utils.py`: `create_checkpoint`, `rollback`) to recover from a failed Group 4 teardown.
 - **Slow cases:** `route all` and `generate_dump -d` are marked `slow` (N13).
-- **Known bugs:** The steps of [Known bugs and marks](#known-bugs-and-marks) get conditional `xfail` marks in `tests/common/plugins/conditional_mark/tests_mark_conditions.yaml`, with `/issues/<n>` URLs and `release in ['202511']`, joined with `conditions_logical_operator: or`. A step that shows current behavior (N2, N5, N7) is not marked and does not fail on it.
+- **Known bugs:** The checks of [Known bugs and marks](#known-bugs-and-marks) are separate tests or parametrized cases, because a mark applies to a whole test (`README.md` L40). Each gets a conditional `xfail` in `tests/common/plugins/conditional_mark/tests_mark_conditions.yaml`, keyed by its test name, with the `/issues/<n>` URL and `release in ['202511', '202605', '202611']`, joined with `conditions_logical_operator: or`. A step that shows current behavior (N2, N5, N7) is not marked and does not fail on it.
 - **Loganalyzer:** The read-only groups do not write to syslog. No ignore list is assumed.
 - **Pre-validation:** See [Pre-validation Status](#pre-validation-status). The plan was run on one DUT with read-only commands.
 
@@ -838,14 +859,14 @@ DUT: Juniper QFX5241-64-OD (`x86_64-juniper_qfx5241-r0`), Broadcom, single ASIC,
 
 ## Open Questions for Reviewers
 
-1. **Q1 Target version (resolved in review):** In `dump/`, `202511` differs from master by the multi-ASIC init of [sonic-utilities PR 4108](https://github.com/sonic-net/sonic-utilities/pull/4108) (`main.py` L65-66, the 3-line offset of N1), by typo fixes, and by the `dash_util.py` change below (DASH only). It has the connector fix of [sonic-utilities PR 4276](https://github.com/sonic-net/sonic-utilities/pull/4276). `202605` differs from master only in `dash_util.py`, and `202611` is the same as master. So the single-ASIC results are the same on all branches.
-2. **Q2 Exit codes and `click.fail` (resolved in review):** N2 is current behavior: the tests record the exit code 0 and do not fail on it. N4 is a bug: TC-3.9 step 3 asserts the result of the fix [sonic-utilities PR 5211](https://github.com/sonic-net/sonic-utilities/pull/5211) (exit code 2, the `Error:` line, no `Traceback`) with a conditional `xfail` (see [Known bugs and marks](#known-bugs-and-marks)).
+1. **Q1 Target version (resolved in review):** In `dump/`, `202511` differs from master by the multi-ASIC init of [sonic-utilities PR 4108](https://github.com/sonic-net/sonic-utilities/pull/4108) (`main.py` L65-66, the 3-line offset of N1), by typo fixes, and by the `dash_util.py` change below (DASH only). It has the connector fix of [sonic-utilities PR 4276](https://github.com/sonic-net/sonic-utilities/pull/4276). `202605` differs from master only in `dash_util.py`, and `202611` is the same as master. So the single-ASIC results are the same on all branches. The four bugs of [Known bugs and marks](#known-bugs-and-marks) are on all four branches (also `202605` `0767ce9c` and `202611` `e01741e3`), so their marks list `202511`, `202605`, and `202611`.
+2. **Q2 Exit codes and `click.fail` (resolved in review):** N2 is current behavior: the tests record the exit code 0 and do not fail on it. N4 is a bug: TC-3.9 step 3 (the separate test `test_acl_rule_invalid_name`) asserts the result of the fix [sonic-utilities PR 5211](https://github.com/sonic-net/sonic-utilities/pull/5211) (exit code 2, the `Error:` line, no `Traceback`) with a conditional `xfail` (see [Known bugs and marks](#known-bugs-and-marks)).
 3. **Q3 Empty `tables_not_found`:** `acl_table`, `acl_rule`, and `portchannel_member` (no `\|`) return empty lists for an absent object, and the other modules list the tables (N3). Is this intended? The plan records the current behavior.
 4. **Q4 `CONFIG_FILE`:** Only `copp` has a `CONFIG_FILE`. Should `-d CONFIG_FILE` for another module be an error and not an empty result (N6)? The plan does not test it.
 5. **Q5 Cost of `all` (resolved in review):** `generate_dump` runs `dump state` only with `-d` (TC-6.1), and stops each call at the `-t` timeout (default 5 minutes). The main cost is `route all`: one `KEYS` over ASIC_DB for each route (`plugins/route.py` L20-21, L123). TC-6.1 uses the timeout as the limit, and reads the time of each call from `log/techsupport_time_info.*`.
 6. **Q6 Unknown `--db`:** `-d FOO` gives `{"<id>": {}}` with no message (N6). Is an error message wanted?
 7. **Q7 Glob identifiers (resolved in review):** The engine accepts glob patterns by design (`match_infra.py` L42), and the CLI does not escape the identifier. TC-2.9 records it and does not fail when a later image matches the exact name only. For `vlan_member` the prefix match gives a wrong result (N14): it is a bug, tracked with an issue and a mark.
-8. **Q8 Namespace in `route all` and `copp` (resolved in review):** `route.get_all_args` uses `self.ns` instead of `ns`, and `copp` does not pass the namespace to its APPL_DB and STATE_DB queries (N11). The reviewer confirmed both offline with a mock multi-ASIC DB. They are bugs: TC-3.10 (multi-ASIC), TC-5.1 step 4, and the `route.asic<N>` and `copp.asic<N>` files of TC-6.1 get the conditional `xfail` of N11. Not run on a multi-ASIC DUT.
+8. **Q8 Namespace in `route all` and `copp` (resolved in review):** `route.get_all_args` uses `self.ns` instead of `ns`, and `copp` does not pass the namespace to its APPL_DB and STATE_DB queries (N11). The reviewer confirmed both offline with a mock multi-ASIC DB. They are bugs: the `APPL_DB` and `STATE_DB` check of TC-3.10 on multi-ASIC (`test_copp_namespace`), TC-5.1 step 4 (`test_route_all_namespace`), and the content of the `route.asic<N>` and `copp.asic<N>` files of TC-6.1 (`test_techsupport_namespace_files`) are separate tests with the conditional `xfail` of N11. Not run on a multi-ASIC DUT.
 9. **Q9 Techsupport layout (resolved in review):** The files are `<base>/dump/unified_view_dump/<module>`, and `<module>.asic<N>` on multi-ASIC (`scripts/generate_dump` L2763-2777; `202511` L2268-2282). The module list comes from `dump state -s` (L2762). Only `generate_dump -d` (`show techsupport --debug-dump`) makes them. No sonic-mgmt test uses `--debug-dump`: `tests/show_techsupport/test_techsupport.py` runs only `generate_dump -n` (L649).
 10. **Q10 KVM:** Does the `vs` `syncd` create the ASIC_DB objects that the modules look up (hostif with `SAI_HOSTIF_ATTR_NAME`, FDB entry, route entry)? If not, the ASIC_DB expectations are skipped on KVM.
 11. **Q11 Strict module list (resolved in review):** TC-1.1 requires the 14 modules, and accepts other modules only when their name starts with `dash_` (N16).
@@ -868,10 +889,11 @@ DUT: Juniper QFX5241-64-OD (`x86_64-juniper_qfx5241-r0`), Broadcom, single ASIC,
   - [`dump/plugins/__init__.py`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/dump/plugins/__init__.py): module import and `dash_api` skip L12-22
   - [`tests/dump_tests/dump_state_test.py`](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/tests/dump_tests/dump_state_test.py): namespace messages L221-225, L335-338
 - sonic-utilities `202511` (`61e324d0`): [`scripts/generate_dump`](https://github.com/sonic-net/sonic-utilities/blob/61e324d0fd6f8dfdfbe4729e51a5e4f5a4bf8eaa/scripts/generate_dump) (`unified_view_dump` L2268-2282, `if $DEBUG_DUMP` L2468-2470, `-d` L2790) and [`config/main.py`](https://github.com/sonic-net/sonic-utilities/blob/61e324d0fd6f8dfdfbe4729e51a5e4f5a4bf8eaa/config/main.py) (L1372, L1423).
+- sonic-utilities `202605` (`0767ce9cbdedc0369d6134dbeccb01160e519455`) and `202611` (`e01741e3786770d35d4d98562f51cbf10896978c`): `dump/` differs from master only in `dash_util.py` (`202605`) or not at all (`202611`). Both have the code of N4, N11, N14, and N15 on the same lines as master.
 - sonic-utilities PRs: [PR 4108](https://github.com/sonic-net/sonic-utilities/pull/4108) (multi-ASIC init of `dump`), [PR 4276](https://github.com/sonic-net/sonic-utilities/pull/4276) (connector fix of `dump port` on multi-ASIC), [PR 5211](https://github.com/sonic-net/sonic-utilities/pull/5211) (`ctx.fail`, fix of N4, open)
 - sonic-buildimage master `e8d452f171e7289a24f24729c7dd839a65138bb3`: [`files/build_templates/sonic_debian_extension.j2`](https://github.com/sonic-net/sonic-buildimage/blob/e8d452f171e7289a24f24729c7dd839a65138bb3/files/build_templates/sonic_debian_extension.j2) L1553, L1576 (`libdashapi` only for `nvidia-bluefield`), [`sonic-static-route.yang`](https://github.com/sonic-net/sonic-buildimage/blob/e8d452f171e7289a24f24729c7dd839a65138bb3/src/sonic-yang-models/yang-models/sonic-static-route.yang) L106-107, L196-197 (both key forms)
 - sonic-swss master `7bccf36f21bad27895f52c6872675f07a3640fb5`: [`orchagent/aclorch.cpp`](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/orchagent/aclorch.cpp) L5023-5028 (`CTRLPLANE` table, no SAI table)
-- sonic-mgmt master `d2c6508048323d9198e8472a0b3d3a414dde2a80`: [`tests/show_techsupport/test_techsupport.py`](https://github.com/sonic-net/sonic-mgmt/blob/d2c6508048323d9198e8472a0b3d3a414dde2a80/tests/show_techsupport/test_techsupport.py) L649, [`tests/common/plugins/conditional_mark/issue.py`](https://github.com/sonic-net/sonic-mgmt/blob/d2c6508048323d9198e8472a0b3d3a414dde2a80/tests/common/plugins/conditional_mark/issue.py) L39, [`ansible/vars/topo_t0.yml`](https://github.com/sonic-net/sonic-mgmt/blob/d2c6508048323d9198e8472a0b3d3a414dde2a80/ansible/vars/topo_t0.yml) L61, [`ansible/module_utils/port_utils.py`](https://github.com/sonic-net/sonic-mgmt/blob/d2c6508048323d9198e8472a0b3d3a414dde2a80/ansible/module_utils/port_utils.py) L36-38
+- sonic-mgmt master `d2c6508048323d9198e8472a0b3d3a414dde2a80`: [`tests/show_techsupport/test_techsupport.py`](https://github.com/sonic-net/sonic-mgmt/blob/d2c6508048323d9198e8472a0b3d3a414dde2a80/tests/show_techsupport/test_techsupport.py) L649, [`tests/common/plugins/conditional_mark/issue.py`](https://github.com/sonic-net/sonic-mgmt/blob/d2c6508048323d9198e8472a0b3d3a414dde2a80/tests/common/plugins/conditional_mark/issue.py) L39, [`tests/common/plugins/conditional_mark/README.md`](https://github.com/sonic-net/sonic-mgmt/blob/d2c6508048323d9198e8472a0b3d3a414dde2a80/tests/common/plugins/conditional_mark/README.md) L40 (keys are test names), [`tests/common/plugins/conditional_mark/__init__.py`](https://github.com/sonic-net/sonic-mgmt/blob/d2c6508048323d9198e8472a0b3d3a414dde2a80/tests/common/plugins/conditional_mark/__init__.py) L515 (prefix match), [`ansible/vars/topo_t0.yml`](https://github.com/sonic-net/sonic-mgmt/blob/d2c6508048323d9198e8472a0b3d3a414dde2a80/ansible/vars/topo_t0.yml) L61, [`ansible/module_utils/port_utils.py`](https://github.com/sonic-net/sonic-mgmt/blob/d2c6508048323d9198e8472a0b3d3a414dde2a80/ansible/module_utils/port_utils.py) L36-38
 - [Dump Utility HLD](https://github.com/sonic-net/SONiC/blob/e7a41e216d32faf2cfaf437af3795c39e0a8b826/doc/dump-utility/Dump-Utility.md) (sonic-net/SONiC, commit `e7a41e216d32faf2cfaf437af3795c39e0a8b826`)
 - sonic-mgmt search for `dump state` on master (indexed commit `0d463e2`): no test case. The only hits are the unrelated `mclagdctl dump state` and a PMON document.
 - DUT evidence: `crdc-garnet-sonic-uk` (Juniper QFX5241-64-OD, `SONiC.202511I20261217004920`, build commit `41e1183c7`), `/usr/local/bin/generate_dump` L2242-2254, read-only commands only.
