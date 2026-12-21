@@ -6,6 +6,7 @@
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/17/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/19/2026 | Khozema Miyaji | Address review comments     |
+| 0.3 | 12/21/2026 | Khozema Miyaji | Address review comments: TC-8.7 step 3 runs `config reload -y -f` with the file name, and the backup covers all files on multi-ASIC; TC-7.2 `flag_xcvrd` expects the PID in the `pmon#xcvrd[<pid>]` tag |
 
 ## Table of Contents
 
@@ -130,7 +131,7 @@ Behaviors from the source that the test cases depend on. File names are in sonic
 | On a warm upgrade, `db_migrator` version 3_0_5 copies `LOGLEVEL` and `LOGOUTPUT` of every LOGLEVEL DB key (`<c>:<c>`) to `LOGGER\|<c>` and deletes every LOGLEVEL DB key. | sonic-utilities `scripts/db_migrator.py` L1197-1227 |
 | `fast-reboot` saves all Redis databases to `/host/warmboot/dump.rdb`. It flushes only `ASIC_DB`, `COUNTERS_DB`, `FLEX_COUNTER_DB`, and `RESTAPI_DB`, and deletes most STATE_DB keys. CONFIG_DB stays. | sonic-utilities `scripts/fast-reboot` L536-584, L1385 |
 | When `BOOT_TYPE` is `warm` or `fast` and the dump exists, the `database` service loads the dump and does not load `config_db.json`. So the `LOGGER` table of a fast or warm boot is the table before the reboot, saved or not. | sonic-buildimage `files/build_templates/docker_image_ctl.j2` L145-148, L356-367 (202511: L126, L302) |
-| `config reload` without `-f` validates the saved `config_db.json` against YANG before it stops any service. An invalid file stops the command with `<file> fails YANG validation! Error: <error>`. | sonic-utilities `config/main.py` L1923-1953, L2413-2455 (services stop at L2485) |
+| `config reload` with a file name validates that file against YANG before it stops any service, also with `-f`. Without a file name, it validates the saved `config_db.json` only without `-f`, and only on master. An invalid file stops the command with `<file> fails YANG validation! Error: <error>`. Without `-f`, the command first exits with 1 and `SwSS container is not ready` when `swss` has been active for less than 120 seconds. | sonic-utilities `config/main.py` L1923-1953, L2413-2462 (services stop at L2485), L1364-1379, L2372-2379; `202511` branch `61e324d` L2087-2093 |
 | When it is not a warm start, `vlanmgrd` deletes and creates the kernel `Bridge` at start. The kernel then deletes every `Vlan<id>` interface on `Bridge`, with its IP addresses. `vlanmgrd` adds the VLANs again, but only `intfmgrd` adds the IP addresses, when it reads the interface tables at its own start. So a restart of `vlanmgrd` alone leaves the VLAN interfaces without IP addresses. | sonic-swss `cfgmgr/vlanmgr.cpp` L41, L92-107, L123-135, `cfgmgr/intfmgrd.cpp` L31-39 |
 
 ## Existing Coverage and Gap Analysis
@@ -562,7 +563,7 @@ Test cases marked **Pre-validated on 202511** were run on the DUT with the comma
   - `target_no_flag`: the row changes. No signal is sent, because the row has no `require_manual_refresh` (L692-694). `vlanmgrd` keeps running with the same PID. (A SIGHUP would end it, which is why this case never uses a row with the field.)
   - `flag_pid`: the row changes, and `kill -s SIGHUP <pid>` runs (L702). The `sleep` process ends.
   - `flag_bad_pid`: the command exits with 1 and prints `Error: Failed: <output of kill>` (L704-705). The row has the new level.
-  - `flag_xcvrd`: the row has `LOGLEVEL` `INFO`, and `require_manual_refresh` is still `true`. The command runs `docker exec -i pmon supervisorctl signal HUP xcvrd` (L698). After the marker, syslog has the NOTICE line `pmon#xcvrd: Caught SIGHUP...`, and `xcvrd` keeps running with the same PID. `xcvrd` then calls `update_log_level()` for all its loggers and threads (`sonic-xcvrd/xcvrd/xcvrd.py` L942-957), so this is the only case that checks the real effect of a SysLogger level. The restore with `-l NOTICE` writes a second `Caught SIGHUP...` line. The case is skipped when `xcvrd` does not run (for example on KVM). Other `DaemonBase` daemons ignore SIGHUP (`daemon_base.py` L97-99), so they are not used.
+  - `flag_xcvrd`: the row has `LOGLEVEL` `INFO`, and `require_manual_refresh` is still `true`. The command runs `docker exec -i pmon supervisorctl signal HUP xcvrd` (L698). After the marker, syslog has the NOTICE line `pmon#xcvrd[<pid>]: Caught SIGHUP...`, with the PID in the tag, because SysLogger formats each message as `%(name)s[%(process)d]: %(message)s` (sonic-buildimage `src/sonic-py-common/sonic_py_common/syslogger.py` L37, also on 202511). The test matches `pmon#xcvrd\[\d+\]: Caught SIGHUP`, and `xcvrd` keeps running with the same PID. `xcvrd` then calls `update_log_level()` for all its loggers and threads (`sonic-xcvrd/xcvrd/xcvrd.py` L942-957), so this is the only case that checks the real effect of a SysLogger level. The restore with `-l NOTICE` writes a second `Caught SIGHUP...` line. The case is skipped when `xcvrd` does not run (for example on KVM). Other `DaemonBase` daemons ignore SIGHUP (`daemon_base.py` L97-99), so they are not used.
   - `bad_level`: click rejects the value, because the choices are `DEBUG`, `INFO`, `NOTICE`, `WARN`, and `ERROR` (L661). The exit code is 2, and the row is unchanged.
 - **Not pre-validated.** The command exists on the 202511 DUT (`config syslog level --help` was read), but it was not run.
 
@@ -651,18 +652,19 @@ Test cases marked **Pre-validated on 202511** were run on the DUT with the comma
   - `bad_level`: `sonic-db-cli CONFIG_DB HSET 'LOGGER|vlanmgrd' LOGLEVEL BOGUS`
   - `no_loglevel`: the scratch row `ll_test_nolevel` with only `LOGOUTPUT` `SYSLOG`, as in TC-1.2 step 3
 - **Steps:**
-  1. Back up `/etc/sonic/config_db.json`. Record the PIDs of `vlanmgrd` and `orchagent`.
+  1. Back up `/etc/sonic/config_db.json` (on multi-ASIC also `config_db<N>.json`). Record the PIDs of `vlanmgrd` and `orchagent`.
   2. Apply the damage. Run `config save -y`.
-  3. Run `config reload -y` without `-f`.
-  4. Restore the rows (`logger_rows`) and copy the backup file back to `/etc/sonic/config_db.json`.
+  3. Run `config reload -y -f /etc/sonic/config_db.json`. On a multi-ASIC DUT, give all files, comma-separated (`/etc/sonic/config_db.json,/etc/sonic/config_db0.json,...`).
+  4. Restore the rows (`logger_rows`) and copy the backup files back.
 - **Expected:**
   - After step 2, CONFIG_DB has the value (N3), and `config save` writes it: the saved `LOGGER.vlanmgrd.LOGLEVEL` is `BOGUS`, or the saved `LOGGER.ll_test_nolevel` has no `LOGLEVEL`. For `bad_level`, `vlanmgrd` logs the ERROR line of TC-4.1 and stays at `NOTICE`.
-  - After step 3, the command stops before it stops any service. `config reload` validates the saved file against YANG first (sonic-utilities `config/main.py` L2413-2455, services stop at L2485). The output has `/etc/sonic/config_db.json fails YANG validation! Error: <error>` (L1945-1947) and `Aborted!`, and the exit code is 1. The error comes from libyang, as in TC-6.2, so the test checks only the fixed part of the message.
+  - After step 3, the command stops before it stops any service. With a file name, `config reload` validates that file against YANG first, also with `-f` (sonic-utilities master `config/main.py` L2456-2462, services stop at L2485; `202511` branch `61e324d` L2087-2093, services stop at L2098). The output has `/etc/sonic/config_db.json fails YANG validation! Error: <error>` (L1945-1947) and `Aborted!`, and the exit code is 1, on master and on 202511. The error comes from libyang, as in TC-6.2, so the test checks only the fixed part of the message.
+  - Why `-f` and a file name: without `-f`, the command first checks that the system is up and that `swss` has been active for more than 120 seconds, and otherwise exits with 1 and `SwSS container is not ready. Retry later or use -f to avoid system checks` (master L1364-1379, L2372-2379). TC-8.3 and TC-8.4 restart `swss`, so step 3 could stop there and never reach the YANG check. Without a file name, the saved file is validated only on master and only without `-f` (L2413-2455, since sonic-net/sonic-utilities#4521). On a 202511 image, `config reload -y` without a file name stops the services and loads the invalid file.
   - The PIDs of `vlanmgrd` and `orchagent` are the same, and CONFIG_DB is unchanged: the reload did not run.
-  - After step 4, the saved file is byte-identical to the backup, and the rows are the same as in the snapshot. No `config reload` is needed, because the stopped reload changed nothing. If step 3 does not stop (an image without the validation), the teardown restores the backup and runs `config_reload`.
-  - The test does not use the sonic-mgmt `config_reload()` for step 3. It adds `-f` when the image supports it, which skips the validation (`tests/common/config_reload.py` L447-452), and then its own YANG check fails (`yang_validate=True` by default, L364, L538-542). The test runs the command with `duthost.shell(..., module_ignore_errors=True)`.
+  - After step 4, the saved files are byte-identical to the backup, and the rows are the same as in the snapshot. No `config reload` is needed, because the stopped reload changed nothing. If step 3 does not stop (an image without the validation), the teardown restores the backup and runs `config_reload`.
+  - The test does not use the sonic-mgmt `config_reload()` for step 3. It runs `config reload -y -f` without a file name when the image supports it, which skips the validation (`tests/common/config_reload.py` L447-452), and then its own YANG check fails (`yang_validate=True` by default, L364, L538-542). The test runs the command with `duthost.shell(..., module_ignore_errors=True)`.
 - **Loganalyzer:** `bad_level` adds the TC-4.1 pattern to the ignore list.
-- **Not pre-validated.** It writes `config_db.json` on the DUT. The validation is on master and on 202511 (`config/main.py` L1613, L1632 on the 202511 branch).
+- **Not pre-validated.** It writes `config_db.json` on the DUT. The validation of a given file is on master and on 202511 (`config/main.py` L1613, L1632, L2087-2093 on the 202511 branch).
 
 ### 9. Upgrade
 
