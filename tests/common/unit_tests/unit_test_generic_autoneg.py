@@ -108,3 +108,16 @@ def test_unknown_autoneg_state(dut):
     with pytest.raises(ValueError, match="autoneg mode.*Ethernet0"):
         dut.reconcile_generic_autoneg_ports(dut.port_config, dut.state)
     assert not dut.writes
+
+
+@pytest.mark.parametrize("oper_status", ["down", "up"])
+def test_retry_after_enable_timeout(dut, oper_status):
+    """A speed advertisement must not hide disabled autoneg on a later playbook attempt."""
+    dut.stuck = "enabled"
+    with pytest.raises(ValueError, match="Timed out.*true.*Ethernet0"):
+        dut.reconcile_generic_autoneg_ports(dut.port_config, dut.state)
+    dut.asic["Ethernet0"]["SAI_PORT_ATTR_ADVERTISED_SPEED"] = "1:100000"
+    dut.state["PORT_TABLE|Ethernet0"]["value"]["netdev_oper_status"] = oper_status
+    dut.stuck = None
+    assert dut.reconcile_generic_autoneg_ports(dut.port_config, dut.state)
+    assert dut.asic["Ethernet0"]["SAI_PORT_ATTR_AUTO_NEG_MODE"] == "true"

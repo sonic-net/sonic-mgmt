@@ -593,40 +593,39 @@ class GenericConfigDB:
         self._wait_for_autoneg(disabled, port_oids, "true")
 
     def reconcile_generic_autoneg_ports(self, config, port_table):
-        down = sorted(name for name, port in config["PORT"].items()
-                      if name not in self.service_ports and port.get("admin_status") == "up"
-                      and port.get("autoneg") == "on" and port.get("adv_speeds")
-                      and port_table["PORT_TABLE|" + name]["value"].get("netdev_oper_status") == "down")
-        if not down:
+        expected_on = sorted(name for name, port in config["PORT"].items()
+                             if name not in self.service_ports and port.get("admin_status") == "up"
+                             and port.get("autoneg") == "on" and port.get("adv_speeds"))
+        if not expected_on:
             return False
         port_oids = self._read_port_db("COUNTERS_DB", "COUNTERS_PORT_NAME_MAP")["COUNTERS_PORT_NAME_MAP"]["value"]
 
-        def unresolved(names, state, asic):
-            # A port without a peer can stay down. Conversely, a negotiated link
-            # can be up even when the SDK did not republish the advertisement.
-            return [name for name in names
-                    if state["PORT_TABLE|" + name]["value"].get("netdev_oper_status") != "up"
-                    and not asic[name].get("SAI_PORT_ATTR_ADVERTISED_SPEED")]
+        def unresolved(names, state):
+            asic = self._read_asic_ports(names, port_oids)
+            pending = []
+            for name in names:
+                mode = asic[name].get("SAI_PORT_ATTR_AUTO_NEG_MODE")
+                # A previous attempt can leave autoneg off with the advertisement still present.
+                up = state["PORT_TABLE|" + name]["value"].get("netdev_oper_status") == "up"
+                if mode == "false" or (not up and not asic[name].get("SAI_PORT_ATTR_ADVERTISED_SPEED")):
+                    if mode not in ("true", "false"):
+                        raise ValueError("Cannot verify ASIC autoneg mode on " + name)
+                    pending.append(name)
+            return pending
 
-        asic = self._read_asic_ports(down, port_oids)
-        candidates = unresolved(down, port_table, asic)
+        candidates = unresolved(expected_on, port_table)
         if not candidates:
             return False
-        # Every advertisement can be missing, even on a supported platform.
-        unknown = [name for name in candidates
-                   if asic[name].get("SAI_PORT_ATTR_AUTO_NEG_MODE") not in ("true", "false")]
-        if unknown:
-            raise ValueError("Cannot verify ASIC autoneg mode on " + ", ".join(unknown))
         pending = candidates
         for attempt in range(18):
             if attempt in (0, 10, 15):
                 self._toggle_ports_autoneg(pending, port_oids)
             time.sleep(5)
             state = self._read_port_db("STATE_DB", "PORT_TABLE|*")
-            pending = unresolved(candidates, state, self._read_asic_ports(candidates, port_oids))
+            pending = unresolved(candidates, state)
             if not pending:
                 return True
-        raise ValueError("Missing ASIC advertised speed after autoneg recovery: " + ", ".join(pending))
+        raise ValueError("Unresolved ASIC autoneg mode or advertised speed on " + ", ".join(pending))
 
     def finalize_generic_lossless(self, golden_path, backup_path):
         """Finish native PG/PFC configuration after the ordinary port reload."""
