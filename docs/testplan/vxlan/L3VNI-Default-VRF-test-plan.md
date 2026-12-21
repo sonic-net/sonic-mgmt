@@ -6,7 +6,7 @@
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/18/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/19/2026 | Khozema Miyaji | Address review: TC-4.6 no longer writes the NVO back (the queued delete is not cancelled); TC-7.5 finds the map pair again after the swss warm restart (new view, new OIDs); orchagent add or update line in cases other than TC-3.1; `202611` images have the feature, GCU removes `/VRF` there when `default` is the last row; note 12 corrected; Q4, Q8, Q10, Q11 resolved; two-phase automation (no rig / leaf rig); full links |
-| 0.3 | 12/21/2026 | Khozema Miyaji | Address review: TC-4.6 steps 2 to 4 run only when the fixture created both the VTEP and the NVO; TC-7.5 compares the S2 count, not the virtual router keys (named VRFs get new OIDs in the new view) |
+| 0.3 | 12/21/2026 | Khozema Miyaji | Address review: TC-4.6 steps 2 to 4 run only when the fixture created both the VTEP and the NVO; TC-7.5 compares the S2 count, not the virtual router keys (named VRFs get new OIDs in the new view); TC-7.6 gives the warm-reboot loss limit with its value and source |
 
 ## Table of Contents
 
@@ -629,7 +629,7 @@ HW only. Needs sonic-utilities [#4902](https://github.com/sonic-net/sonic-utilit
 
 1. From TC-7.1 step 1 (saved), with traffic of TC-8.1 running if the rig is present, `sudo warm-reboot`.
 
-Expected: TC-3.1 passes after the reboot with exactly one S3 pair; no duplicate tunnel map entries; data plane loss within the warm-reboot budget of the testbed.
+Expected: TC-3.1 passes after the reboot with exactly one S3 pair; no duplicate tunnel map entries; data plane loss of at most the sonic-mgmt warm-reboot limit: 0 s by default on hardware, or the `--reboot_limit` value given to the run ([`advanced_reboot.py` L149-L155](https://github.com/sonic-net/sonic-mgmt/blob/cfe3ee67644efd40ee20a22302c340ecd93f9ed1/tests/common/fixtures/advanced_reboot.py#L149-L155)).
 
 #### TC-7.7 Cold reboot
 
