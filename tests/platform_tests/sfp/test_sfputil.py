@@ -199,8 +199,8 @@ def get_transceiver_info(duthost, enum_frontend_asic_index, logical_intf):
 
 def get_transceiver_info_table(duthost, enum_frontend_asic_index):
     namespace = duthost.get_namespace_from_asic_id(enum_frontend_asic_index)
-    prefix = "sudo ip netns exec {} ".format(namespace) if namespace else ""
-    cmd = "{}sonic-db-dump -n STATE_DB -y -k 'TRANSCEIVER_INFO|*'".format(prefix)
+    namespace_option = "--netns {} ".format(namespace) if namespace else ""
+    cmd = "sonic-db-dump -t unix_socket {}-n STATE_DB -y -k 'TRANSCEIVER_INFO|*'".format(namespace_option)
     res = duthost.command(cmd, module_ignore_errors=True)
     if res.get("rc", 0) != 0:
         return None
@@ -236,7 +236,7 @@ def is_passive_copper_module(duthost, enum_frontend_asic_index, logical_intf, xc
         spec = str(xcvr_info_table.get(logical_intf, {}).get("specification_compliance") or "").strip()
     else:
         namespace_cmd_opt = get_namespace_cmd_option(duthost, enum_frontend_asic_index)
-        cmd = "sonic-db-cli {} STATE_DB HGET 'TRANSCEIVER_INFO|{}' specification_compliance".format(
+        cmd = "sonic-db-cli -s {} STATE_DB HGET 'TRANSCEIVER_INFO|{}' specification_compliance".format(
             namespace_cmd_opt, logical_intf
         )
         spec = duthost.command(cmd)["stdout"].strip()

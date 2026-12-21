@@ -297,7 +297,7 @@ def test_authorization_tacacs_and_local(
         Verify TACACS+ user run command in server side whitelist:
             If command have local permission, user can run command.
     """
-    exit_code, stdout, stderr = ssh_run_command(remote_user_client, "show aaa", expect_exit_code=0, verify=True)
+    ssh_run_command(remote_user_client, "show aaa", expect_exit_code=0, verify=True)
 
     exit_code, stdout, stderr = ssh_run_command(remote_user_client, "config aaa", expect_exit_code=1, verify=True)
     check_ssh_output_any_of(stderr, ['Root privileges are required for this operation'])
