@@ -511,10 +511,7 @@ class GenericConfigDB:
             if any(str(config["PORT"][name].get(field)) != str(running.get(name, {}).get(field))
                    for field in ("lanes", "speed", "mtu")):
                 raise ValueError("Running Generic port layout does not match " + name)
-        rc, out, err = self.module.run_command(["sonic-db-dump", "-n", "STATE_DB", "-k", "PORT_TABLE|*"])
-        if rc != 0:
-            raise ValueError("Failed to read native PORT_TABLE: {}".format(err))
-        port_table = json.loads(out)
+        port_table = self._read_port_db("STATE_DB", "PORT_TABLE|*")
         uses_tx_ready = any(isinstance(row, dict) and "host_tx_ready" in row.get("value", {})
                             for row in port_table.values())
         for name in sorted(ports):
@@ -545,109 +542,90 @@ class GenericConfigDB:
                 raise ValueError("Invalid native headroom limit for " + name)
         return limits
 
+    def _read_port_db(self, database, pattern):
+        rc, out, err = self.module.run_command(
+            ["sonic-db-dump", "-n", database, "-k", pattern], handle_exceptions=False)
+        if rc != 0:
+            raise ValueError("Failed to read {} {}: {}".format(database, pattern, err))
+        return json.loads(out)
+
+    def _read_asic_ports(self, names, port_oids):
+        ports = self._read_port_db("ASIC_DB", "ASIC_STATE:SAI_OBJECT_TYPE_PORT:*")
+        return {name: ports["ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + port_oids[name]]["value"] for name in names}
+
+    def _wait_for_autoneg(self, names, port_oids, expected):
+        for _ in range(60):
+            ports = self._read_asic_ports(names, port_oids)
+            pending = [name for name in names if ports[name].get("SAI_PORT_ATTR_AUTO_NEG_MODE") != expected]
+            if not pending:
+                return
+            time.sleep(0.5)
+        raise ValueError("Timed out waiting for ASIC autoneg={} on {}".format(expected, ", ".join(pending)))
+
+    def _set_autoneg(self, name, mode):
+        try:
+            rc, _, err = self.module.run_command(
+                ["config", "interface", "autoneg", name, mode], handle_exceptions=False)
+        except OSError as error:
+            raise ValueError("Failed to set autoneg {} on {}: {}".format(mode, name, error)) from error
+        if rc != 0:
+            raise ValueError("Failed to set autoneg {} on {}: {}".format(mode, name, err))
+
     def _toggle_ports_autoneg(self, port_names, port_oids):
-        if not port_names:
-            return
-        tracked = [(name, port_oids[name]) for name in port_names if port_oids.get(name)]
         disabled = []
+        errors = []
         try:
             for name in port_names:
-                rc, _, err = self.module.run_command(["config", "interface", "autoneg", name, "disabled"])
-                if rc != 0:
-                    self.module.fail_json(
-                        msg="Failed to set Generic autoneg disabled on {}: {}".format(name, err))
+                self._set_autoneg(name, "disabled")
                 disabled.append(name)
-            if tracked:
-                for _ in range(60):
-                    pending = False
-                    for _, oid in tracked:
-                        rc, out, _ = self.module.run_command([
-                            "sonic-db-cli", "ASIC_DB", "HGET",
-                            "ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + oid, "SAI_PORT_ATTR_AUTO_NEG_MODE",
-                        ])
-                        if rc != 0 or out.strip() != "false":
-                            pending = True
-                            break
-                    if not pending:
-                        break
-                    time.sleep(0.5)
-            else:
-                time.sleep(2)
+            # Back-to-back CONFIG_DB updates can coalesce before the ASIC sees the disable.
+            self._wait_for_autoneg(disabled, port_oids, "false")
+        except (OSError, ValueError, KeyError) as error:
+            errors.append(str(error))
         finally:
             for name in disabled:
-                rc, _, err = self.module.run_command(["config", "interface", "autoneg", name, "enabled"])
-                if rc != 0:
-                    self.module.fail_json(
-                        msg="Failed to set Generic autoneg enabled on {}: {}".format(name, err))
-        if tracked:
-            for _ in range(60):
-                pending = False
-                for _, oid in tracked:
-                    rc, out, _ = self.module.run_command([
-                        "sonic-db-cli", "ASIC_DB", "HGET",
-                        "ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + oid, "SAI_PORT_ATTR_AUTO_NEG_MODE",
-                    ])
-                    if rc != 0 or out.strip() != "true":
-                        pending = True
-                        break
-                if not pending:
-                    break
-                time.sleep(0.5)
+                try:
+                    self._set_autoneg(name, "enabled")
+                except ValueError as error:
+                    errors.append(str(error))
+        if errors:
+            raise ValueError("; ".join(errors))
+        self._wait_for_autoneg(disabled, port_oids, "true")
 
     def reconcile_generic_autoneg_ports(self, config, port_table):
-        ports = set(config["PORT"]) - set(self.service_ports)
-        active_ports = sorted(name for name in ports if config["PORT"][name].get("admin_status") == "up")
-        autoneg_ports = [name for name in active_ports
-                         if config["PORT"][name].get("autoneg") == "on" and config["PORT"][name].get("adv_speeds")]
-        if not active_ports:
+        names = sorted(name for name, port in config["PORT"].items()
+                       if name not in self.service_ports and port.get("admin_status") == "up"
+                       and port.get("autoneg") == "on" and port.get("adv_speeds"))
+        down = [name for name in names
+                if port_table["PORT_TABLE|" + name]["value"].get("netdev_oper_status") == "down"]
+        if not down:
             return False
-        repaired = set()
-        tracked_oids = {}
-        if autoneg_ports:
-            rc_map, out_map, _ = self.module.run_command(
-                ["sonic-db-dump", "-n", "COUNTERS_DB", "-k", "COUNTERS_PORT_NAME_MAP"])
-            rc_asic, out_asic, _ = self.module.run_command(
-                ["sonic-db-dump", "-n", "ASIC_DB", "-k", "ASIC_STATE:SAI_OBJECT_TYPE_PORT:*"])
-            if rc_map == 0 and rc_asic == 0:
-                port_oids = json.loads(out_map).get("COUNTERS_PORT_NAME_MAP", {}).get("value", {})
-                asic_ports = json.loads(out_asic)
-                if any(asic_ports.get("ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + port_oids[name], {})
-                       .get("value", {}).get("SAI_PORT_ATTR_AUTO_NEG_MODE") in ("true", "false")
-                       for name in autoneg_ports if name in port_oids):
-                    tracked_oids = port_oids
-                if any(asic_ports.get("ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + port_oids[name], {})
-                       .get("value", {}).get("SAI_PORT_ATTR_ADVERTISED_SPEED")
-                       for name in autoneg_ports if name in port_oids):
-                    stale_an = []
-                    for name in autoneg_ports:
-                        oid = port_oids.get(name)
-                        oper = port_table.get("PORT_TABLE|" + name, {}).get("value", {}).get("netdev_oper_status")
-                        adv = (asic_ports.get("ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + oid, {})
-                               .get("value", {}).get("SAI_PORT_ATTR_ADVERTISED_SPEED") if oid else None)
-                        if oid and not adv and oper != "up":
-                            stale_an.append(name)
-                    if stale_an:
-                        self._toggle_ports_autoneg(stale_an, tracked_oids)
-                        repaired.update(stale_an)
-        if not any("netdev_oper_status" in row.get("value", {})
-                   for row in port_table.values() if isinstance(row, dict)):
-            return bool(repaired)
+        port_oids = self._read_port_db("COUNTERS_DB", "COUNTERS_PORT_NAME_MAP")["COUNTERS_PORT_NAME_MAP"]["value"]
+
+        def unresolved(names, state, asic):
+            # A port without a peer can stay down. Conversely, a negotiated link
+            # can be up even when the SDK did not republish the advertisement.
+            return [name for name in names
+                    if state["PORT_TABLE|" + name]["value"].get("netdev_oper_status") != "up"
+                    and not asic[name].get("SAI_PORT_ATTR_ADVERTISED_SPEED")]
+
+        asic = self._read_asic_ports(names, port_oids)
+        if not any(row.get("SAI_PORT_ATTR_ADVERTISED_SPEED") for row in asic.values()):
+            # Some platforms do not expose this attribute at all.
+            return False
+        candidates = unresolved(down, port_table, asic)
+        if not candidates:
+            return False
+        pending = candidates
         for attempt in range(18):
-            down_active = [name for name in active_ports
-                           if port_table.get("PORT_TABLE|" + name, {})
-                           .get("value", {}).get("netdev_oper_status") != "up"]
-            if not down_active:
-                break
-            if attempt in (10, 15):
-                retry_ports = [name for name in down_active if name in autoneg_ports]
-                if retry_ports:
-                    self._toggle_ports_autoneg(retry_ports, tracked_oids)
-                    repaired.update(retry_ports)
+            if attempt in (0, 10, 15):
+                self._toggle_ports_autoneg(pending, port_oids)
             time.sleep(5)
-            rc, out, _ = self.module.run_command(["sonic-db-dump", "-n", "STATE_DB", "-k", "PORT_TABLE|*"])
-            if rc == 0:
-                port_table = json.loads(out)
-        return bool(repaired)
+            state = self._read_port_db("STATE_DB", "PORT_TABLE|*")
+            pending = unresolved(candidates, state, self._read_asic_ports(candidates, port_oids))
+            if not pending:
+                return True
+        raise ValueError("Missing ASIC advertised speed after autoneg recovery: " + ", ".join(pending))
 
     def finalize_generic_lossless(self, golden_path, backup_path):
         """Finish native PG/PFC configuration after the ordinary port reload."""
@@ -682,7 +660,7 @@ class GenericConfigDB:
                 rows = {key: value for key, value in after.items() if before.get(key) != value}
                 if rows:
                     delta[table] = rows
-        except (ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError) as error:
             self.module.fail_json(msg="Failed to finalize Generic lossless QoS: {}".format(error))
         if delta and not self.module.check_mode:
             with tempfile.TemporaryDirectory(prefix="generic-lossless-") as directory:
@@ -699,7 +677,10 @@ class GenericConfigDB:
         pfcwd_started = False
         autoneg_repaired = False
         if not self.module.check_mode:
-            autoneg_repaired = self.reconcile_generic_autoneg_ports(configured, port_table)
+            try:
+                autoneg_repaired = self.reconcile_generic_autoneg_ports(configured, port_table)
+            except (OSError, ValueError, KeyError) as error:
+                self.module.fail_json(msg="Failed to reconcile Generic autoneg: {}".format(error))
             set_generic_layout_active(self.module, True)
             rc, out, err = self.module.run_command(
                 ["sonic-cfggen", "-d", "-v", "DEVICE_METADATA.localhost.get('default_pfcwd_status', 'enable')"])
