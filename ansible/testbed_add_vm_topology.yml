@@ -146,6 +146,7 @@
         anchor: ["{{ duts_name }}"]
         group: "{{ conn_graph_group | default(omit) }}"
       delegate_to: localhost
+      no_log: true
       register: fanout_layout_graph
 
     - name: Read local native SONiC fanout capabilities from installed metadata
@@ -159,6 +160,7 @@
         inventory_hosts: "{{ groups['all'] }}"
         device_root: "{{ generic_device_root | default(omit) }}"
       delegate_to: localhost
+      no_log: true
 
     - name: Calculate canonical port configuration using existing lab connections
       port_alias:

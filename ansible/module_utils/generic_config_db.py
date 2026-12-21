@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+import time
 
 GENERIC_PORT_CONFIG_FILES = ("/host/port_config_generic.json", "/etc/sonic/port_config_generic.json")
 
@@ -101,6 +102,69 @@ class GenericConfigDB:
             self.module.fail_json(msg="Failed to get config from minigraph: {}".format(err))
         return json.loads(out)
 
+    @staticmethod
+    def _has_lossless_lookup(lookup):
+        return any(line.split() and not line.lstrip().startswith("#") for line in lookup.splitlines())
+
+    def configure_generic_lossy(self, native_config, deduct_reservations=False):
+        """Validate native lossy QoS/buffer tables when HWSKU has no lossless lookup."""
+        configured = copy.deepcopy(native_config)
+        pools = configured.get("BUFFER_POOL", {})
+        if "ingress_lossless_pool" in pools or "egress_lossless_pool" in pools:
+            raise ValueError("pg_profile_lookup contains no speed/cable entries")
+        tables = (
+            "BUFFER_POOL", "BUFFER_PROFILE", "BUFFER_QUEUE",
+            "PORT_QOS_MAP", "TC_TO_PRIORITY_GROUP_MAP", "TC_TO_QUEUE_MAP",
+        )
+        missing = [table for table in tables if table not in configured]
+        if missing:
+            raise ValueError("Missing native QoS tables: " + ", ".join(missing))
+        for name, pool_type in (("ingress_lossy_pool", "ingress"), ("egress_lossy_pool", "egress")):
+            if name not in pools or pools[name].get("type") != pool_type:
+                raise ValueError("Missing native " + name)
+        data_ports = set(configured["PORT"]) - set(self.service_ports)
+        for name in sorted(data_ports):
+            if name not in configured["PORT_QOS_MAP"]:
+                raise ValueError("Native QoS templates omitted data port " + name)
+            if str(configured["PORT_QOS_MAP"][name].get("pfc_enable", "")).strip():
+                raise ValueError("Full-lossy Generic HWSKU cannot enable lossless PFC on " + name)
+        if deduct_reservations:
+            profiles = configured["BUFFER_PROFILE"]
+            counts = {}
+            for key, row in configured["BUFFER_QUEUE"].items():
+                names, selector = key.split("|", 1)
+                port_count = len([item for item in names.split(",") if item])
+                queue_count = 0
+                for token in selector.split(","):
+                    bounds = [int(value) for value in token.split("-")]
+                    if len(bounds) not in (1, 2) or not 0 <= bounds[0] <= bounds[-1] <= 255:
+                        raise ValueError("Invalid native buffer selector " + selector)
+                    queue_count += bounds[-1] - bounds[0] + 1
+                prof_name = row["profile"]
+                if prof_name.startswith("[") and prof_name.endswith("]"):
+                    prof_name = prof_name[1:-1].split("|", 1)[-1]
+                counts[prof_name] = counts.get(prof_name, 0) + port_count * queue_count
+            reserved = 0
+            for prof_name, total_queues in counts.items():
+                if prof_name not in profiles:
+                    raise ValueError("Missing native buffer profile " + prof_name)
+                prof = profiles[prof_name]
+                pool_ref = prof.get("pool", "")
+                if pool_ref.startswith("[") and pool_ref.endswith("]"):
+                    pool_ref = pool_ref[1:-1].split("|", 1)[-1]
+                size = int(prof.get("size", "0"))
+                if pool_ref == "egress_lossy_pool" and size > 0:
+                    reserved += (total_queues + total_queues % 2) * size
+            if reserved > 0:
+                remaining = int(pools["egress_lossy_pool"]["size"]) - reserved
+                if remaining <= 0:
+                    raise ValueError(
+                        "egress_lossy_pool native buffer budget cannot fit Generic queue reservations"
+                    )
+                pools["egress_lossy_pool"]["size"] = str(remaining)
+        configured.setdefault("DEVICE_METADATA", {}).setdefault("localhost", {})["default_pfcwd_status"] = "disable"
+        return configured
+
     def generate_generic_qos_config(self, config):
         """Render native QoS/buffers using selected cables before loading the configuration."""
         from sonic_py_common import device_info
@@ -110,14 +174,41 @@ class GenericConfigDB:
             configured["PORT"][name] = copy.deepcopy(self.port_config["PORT"][name])
         platform_dir, _ = device_info.get_paths_to_platform_and_hwsku_dirs()
         hwsku_dir = os.path.join(platform_dir, self.hwsku)
+        lookup_path = os.path.join(hwsku_dir, "pg_profile_lookup.ini")
+        lookup = ""
+        if os.path.isfile(lookup_path):
+            with open(lookup_path) as lookup_file:
+                lookup = lookup_file.read()
+        has_lossless = self._has_lossless_lookup(lookup)
         with tempfile.TemporaryDirectory(prefix="generic-qos-") as directory:
             config_path = os.path.join(directory, "config.json")
             template_path = os.path.join(directory, "buffers.j2")
             buffers_path = os.path.join(directory, "buffers.json")
             qos_path = os.path.join(directory, "qos.json")
             render_config = dict(configured)
-            # The physical graph must not restrict configured mode/PG coverage.
-            render_config.pop("DEVICE_NEIGHBOR", None)
+            if has_lossless:
+                # The physical graph must not restrict configured mode/PG coverage.
+                render_config.pop("DEVICE_NEIGHBOR", None)
+            else:
+                routed_ports = {key.split("|", 1)[0] for key in self.port_config.get("INTERFACE", {})}
+                active_ports = [
+                    port for port in render_config.get("PORT", {})
+                    if not port.startswith(("Ethernet-Rec", "Ethernet-IB"))
+                ]
+                dut_type = render_config.get("DEVICE_METADATA", {}).get("localhost", {}).get("type", "ToRRouter")
+                uplink_type = "SpineRouter" if "LeafRouter" in dut_type else "LeafRouter"
+                downlink_type = "ToRRouter" if "LeafRouter" in dut_type else "Server"
+                render_config["DEVICE_NEIGHBOR"] = {
+                    port: {
+                        "name": "_generic_uplink" if port in routed_ports else "_generic_downlink",
+                        "port": "Ethernet1",
+                    }
+                    for port in active_ports
+                }
+                render_config["DEVICE_NEIGHBOR_METADATA"] = {
+                    "_generic_uplink": {"type": uplink_type},
+                    "_generic_downlink": {"type": downlink_type},
+                }
             with open(config_path, "w") as config_file:
                 json.dump(render_config, config_file)
             with open(template_path, "w") as template_file:
@@ -140,10 +231,11 @@ class GenericConfigDB:
                     rendered.update(json.load(generated))
             if rendered.get("CABLE_LENGTH") != self.port_config["CABLE_LENGTH"]:
                 self.module.fail_json(msg="Native QoS/buffer templates replaced generated cable lengths")
-            with open(os.path.join(hwsku_dir, "pg_profile_lookup.ini")) as lookup_file:
-                lookup = lookup_file.read()
             try:
-                rendered = self.configure_generic_lossless(rendered, lookup)
+                if has_lossless:
+                    rendered = self.configure_generic_lossless(rendered, lookup)
+                else:
+                    rendered = self.configure_generic_lossy(rendered, deduct_reservations=True)
             except (ValueError, KeyError) as error:
                 self.module.fail_json(msg="Failed to configure Generic lossless QoS: {}".format(error))
             return json.dumps(rendered, indent=4)
@@ -408,7 +500,7 @@ class GenericConfigDB:
             qos["pfc_enable"] = ",".join(map(str, selected))
         return configured
 
-    def read_generic_headroom_limits(self, config):
+    def read_generic_port_state(self, config):
         command = ["sonic-cfggen", "-d", "--var-json", "PORT"]
         rc, out, err = self.module.run_command(command)
         if rc != 0:
@@ -419,25 +511,143 @@ class GenericConfigDB:
             if any(str(config["PORT"][name].get(field)) != str(running.get(name, {}).get(field))
                    for field in ("lanes", "speed", "mtu")):
                 raise ValueError("Running Generic port layout does not match " + name)
-        state = {}
-        for table in ("PORT_TABLE", "BUFFER_MAX_PARAM_TABLE"):
-            rc, out, err = self.module.run_command(
-                ["sonic-db-dump", "-n", "STATE_DB", "-k", table + "|*"])
-            if rc != 0:
-                raise ValueError("Failed to read native {}: {}".format(table, err))
-            state[table] = json.loads(out)
-        limits = {}
+        rc, out, err = self.module.run_command(["sonic-db-dump", "-n", "STATE_DB", "-k", "PORT_TABLE|*"])
+        if rc != 0:
+            raise ValueError("Failed to read native PORT_TABLE: {}".format(err))
+        port_table = json.loads(out)
+        uses_tx_ready = any(isinstance(row, dict) and "host_tx_ready" in row.get("value", {})
+                            for row in port_table.values())
         for name in sorted(ports):
-            port = state["PORT_TABLE"].get("PORT_TABLE|" + name, {}).get("value", {})
+            port = port_table.get("PORT_TABLE|" + name, {}).get("value", {})
             if port.get("state") != "ok":
                 raise ValueError("Native Generic port is not initialized: " + name)
-            row = state["BUFFER_MAX_PARAM_TABLE"].get("BUFFER_MAX_PARAM_TABLE|" + name, {}).get("value", {})
+            if (uses_tx_ready and config["PORT"][name].get("admin_status") == "up"
+                    and port.get("host_tx_ready") != "true"):
+                raise ValueError("Native Generic port serdes is not ready: " + name)
+        return port_table
+
+    def read_generic_headroom_limits(self, config, port_table=None):
+        if port_table is None:
+            self.read_generic_port_state(config)
+        ports = set(config["PORT"]) - set(self.service_ports)
+        rc, out, err = self.module.run_command(
+            ["sonic-db-dump", "-n", "STATE_DB", "-k", "BUFFER_MAX_PARAM_TABLE|*"])
+        if rc != 0:
+            raise ValueError("Failed to read native BUFFER_MAX_PARAM_TABLE: {}".format(err))
+        max_param = json.loads(out)
+        limits = {}
+        for name in sorted(ports):
+            row = max_param.get("BUFFER_MAX_PARAM_TABLE|" + name, {}).get("value", {})
             if "max_headroom_size" not in row:
                 raise ValueError("Missing native headroom limit for " + name)
             limits[name] = int(row["max_headroom_size"])
             if limits[name] < 0:
                 raise ValueError("Invalid native headroom limit for " + name)
         return limits
+
+    def _toggle_ports_autoneg(self, port_names, port_oids):
+        if not port_names:
+            return
+        tracked = [(name, port_oids[name]) for name in port_names if port_oids.get(name)]
+        disabled = []
+        try:
+            for name in port_names:
+                rc, _, err = self.module.run_command(["config", "interface", "autoneg", name, "disabled"])
+                if rc != 0:
+                    self.module.fail_json(
+                        msg="Failed to set Generic autoneg disabled on {}: {}".format(name, err))
+                disabled.append(name)
+            if tracked:
+                for _ in range(60):
+                    pending = False
+                    for _, oid in tracked:
+                        rc, out, _ = self.module.run_command([
+                            "sonic-db-cli", "ASIC_DB", "HGET",
+                            "ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + oid, "SAI_PORT_ATTR_AUTO_NEG_MODE",
+                        ])
+                        if rc != 0 or out.strip() != "false":
+                            pending = True
+                            break
+                    if not pending:
+                        break
+                    time.sleep(0.5)
+            else:
+                time.sleep(2)
+        finally:
+            for name in disabled:
+                rc, _, err = self.module.run_command(["config", "interface", "autoneg", name, "enabled"])
+                if rc != 0:
+                    self.module.fail_json(
+                        msg="Failed to set Generic autoneg enabled on {}: {}".format(name, err))
+        if tracked:
+            for _ in range(60):
+                pending = False
+                for _, oid in tracked:
+                    rc, out, _ = self.module.run_command([
+                        "sonic-db-cli", "ASIC_DB", "HGET",
+                        "ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + oid, "SAI_PORT_ATTR_AUTO_NEG_MODE",
+                    ])
+                    if rc != 0 or out.strip() != "true":
+                        pending = True
+                        break
+                if not pending:
+                    break
+                time.sleep(0.5)
+
+    def reconcile_generic_autoneg_ports(self, config, port_table):
+        ports = set(config["PORT"]) - set(self.service_ports)
+        active_ports = sorted(name for name in ports if config["PORT"][name].get("admin_status") == "up")
+        autoneg_ports = [name for name in active_ports
+                         if config["PORT"][name].get("autoneg") == "on" and config["PORT"][name].get("adv_speeds")]
+        if not active_ports:
+            return False
+        repaired = set()
+        tracked_oids = {}
+        if autoneg_ports:
+            rc_map, out_map, _ = self.module.run_command(
+                ["sonic-db-dump", "-n", "COUNTERS_DB", "-k", "COUNTERS_PORT_NAME_MAP"])
+            rc_asic, out_asic, _ = self.module.run_command(
+                ["sonic-db-dump", "-n", "ASIC_DB", "-k", "ASIC_STATE:SAI_OBJECT_TYPE_PORT:*"])
+            if rc_map == 0 and rc_asic == 0:
+                port_oids = json.loads(out_map).get("COUNTERS_PORT_NAME_MAP", {}).get("value", {})
+                asic_ports = json.loads(out_asic)
+                if any(asic_ports.get("ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + port_oids[name], {})
+                       .get("value", {}).get("SAI_PORT_ATTR_AUTO_NEG_MODE") in ("true", "false")
+                       for name in autoneg_ports if name in port_oids):
+                    tracked_oids = port_oids
+                if any(asic_ports.get("ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + port_oids[name], {})
+                       .get("value", {}).get("SAI_PORT_ATTR_ADVERTISED_SPEED")
+                       for name in autoneg_ports if name in port_oids):
+                    stale_an = []
+                    for name in autoneg_ports:
+                        oid = port_oids.get(name)
+                        oper = port_table.get("PORT_TABLE|" + name, {}).get("value", {}).get("netdev_oper_status")
+                        adv = (asic_ports.get("ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + oid, {})
+                               .get("value", {}).get("SAI_PORT_ATTR_ADVERTISED_SPEED") if oid else None)
+                        if oid and not adv and oper != "up":
+                            stale_an.append(name)
+                    if stale_an:
+                        self._toggle_ports_autoneg(stale_an, tracked_oids)
+                        repaired.update(stale_an)
+        if not any("netdev_oper_status" in row.get("value", {})
+                   for row in port_table.values() if isinstance(row, dict)):
+            return bool(repaired)
+        for attempt in range(18):
+            down_active = [name for name in active_ports
+                           if port_table.get("PORT_TABLE|" + name, {})
+                           .get("value", {}).get("netdev_oper_status") != "up"]
+            if not down_active:
+                break
+            if attempt in (10, 15):
+                retry_ports = [name for name in down_active if name in autoneg_ports]
+                if retry_ports:
+                    self._toggle_ports_autoneg(retry_ports, tracked_oids)
+                    repaired.update(retry_ports)
+            time.sleep(5)
+            rc, out, _ = self.module.run_command(["sonic-db-dump", "-n", "STATE_DB", "-k", "PORT_TABLE|*"])
+            if rc == 0:
+                port_table = json.loads(out)
+        return bool(repaired)
 
     def finalize_generic_lossless(self, golden_path, backup_path):
         """Finish native PG/PFC configuration after the ordinary port reload."""
@@ -446,12 +656,19 @@ class GenericConfigDB:
         with open(golden_path) as config_file:
             initialized = json.load(config_file)
         platform_dir, _ = device_info.get_paths_to_platform_and_hwsku_dirs()
-        with open(os.path.join(platform_dir, self.hwsku, "pg_profile_lookup.ini")) as lookup_file:
-            lookup = lookup_file.read()
+        lookup_path = os.path.join(platform_dir, self.hwsku, "pg_profile_lookup.ini")
+        lookup = ""
+        if os.path.isfile(lookup_path):
+            with open(lookup_path) as lookup_file:
+                lookup = lookup_file.read()
         try:
-            if int(initialized["BUFFER_POOL"]["ingress_lossless_pool"].get("xoff", "0")) <= 0:
-                self.generic_headroom_limits = self.read_generic_headroom_limits(initialized)
-            configured = self.configure_generic_lossless(initialized, lookup)
+            port_table = self.read_generic_port_state(initialized)
+            if self._has_lossless_lookup(lookup):
+                if int(initialized["BUFFER_POOL"]["ingress_lossless_pool"].get("xoff", "0")) <= 0:
+                    self.generic_headroom_limits = self.read_generic_headroom_limits(initialized, port_table)
+                configured = self.configure_generic_lossless(initialized, lookup)
+            else:
+                configured = self.configure_generic_lossy(initialized)
             ordered_tables = ("TC_TO_PRIORITY_GROUP_MAP", "PFC_PRIORITY_TO_PRIORITY_GROUP_MAP",
                               "BUFFER_POOL", "BUFFER_PG", "PORT_QOS_MAP")
             if any(initialized.get(table) != configured.get(table)
@@ -480,7 +697,9 @@ class GenericConfigDB:
                 with open(path, "w") as config_file:
                     json.dump(configured, config_file, indent=4)
         pfcwd_started = False
+        autoneg_repaired = False
         if not self.module.check_mode:
+            autoneg_repaired = self.reconcile_generic_autoneg_ports(configured, port_table)
             set_generic_layout_active(self.module, True)
             rc, out, err = self.module.run_command(
                 ["sonic-cfggen", "-d", "-v", "DEVICE_METADATA.localhost.get('default_pfcwd_status', 'enable')"])
@@ -491,5 +710,5 @@ class GenericConfigDB:
                 if rc != 0:
                     self.module.fail_json(msg="Failed to start Generic PFC watchdog: {}".format(err))
                 pfcwd_started = True
-        self.module.exit_json(changed=bool(delta or pfcwd_started),
+        self.module.exit_json(changed=bool(delta or pfcwd_started or autoneg_repaired),
                               msg="Finalized Generic lossless QoS using native port limits")

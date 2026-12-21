@@ -136,8 +136,11 @@ class SonicPortAliasMap():
 
         inputs = self.get_config_inputs(current_ports)
         hwsku_dir = os.path.join(FILE_PATH, inputs["platform"], self.hwsku)
-        with open(os.path.join(hwsku_dir, "pg_profile_lookup.ini")) as source:
-            lookup = source.read()
+        lookup_path = os.path.join(hwsku_dir, "pg_profile_lookup.ini")
+        lookup = ""
+        if os.path.isfile(lookup_path):
+            with open(lookup_path) as source:
+                lookup = source.read()
         result = generate_port_config(
             inputs["cages"], lookup, inputs["base_ports"], connections, vlan_map, min_subports,
             current_ports=current_ports, fanouts=fanouts, dut_name=dut_name, vlan_config=vlan_config)
