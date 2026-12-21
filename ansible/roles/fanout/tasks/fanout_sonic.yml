@@ -48,7 +48,7 @@
     fanout_is_legacy: >-
       {{
         _branch is match(
-          '^(?:(?:internal-)?(?:201811|202012|202205|2023(?:0[1-9]|1[0-2])|2024(?:0[1-9]|1[0-2])|20250[1-9])|internal(?:$|[-_](?!20\d{4})))'
+          '^(?:(?:internal-)?(?:201811|202012|202205|2023(?:0[1-9]|1[0-2])|2024(?:0[1-9]|1[0-2])|2025(?:0[1-9]|10))|internal(?:$|[-_](?!20\d{4})))'
         )
       }}
   vars:
@@ -132,7 +132,7 @@
         sonic/fanout_sonic_202505.yml
       when: dry_run is not defined and incremental is not defined
   when: >
-    fanout_branch is match('^(?:internal-)?20250[1-9]') and
+    fanout_branch is match('^(?:internal-)?2025(?:0[1-9]|10)') and
     not (is_cisco_env | bool)
 
 - name: deploy SONiC fanout CISCO minimal (Multi-SKU)
