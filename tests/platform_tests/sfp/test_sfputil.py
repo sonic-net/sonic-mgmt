@@ -4,6 +4,8 @@ Check SFP status and configure SFP using sfputil.
 This script covers test case 'Check SFP status and configure SFP' in the SONiC platform test plan:
 https://github.com/sonic-net/SONiC/blob/master/doc/pmon/sonic_platform_test_plan.md
 """
+import ast
+import json
 import logging
 import time
 import copy
@@ -199,12 +201,69 @@ def get_transceiver_info(duthost, enum_frontend_asic_index, logical_intf):
     return xcvr_info_output
 
 
+def get_transceiver_info_table(duthost, enum_frontend_asic_index):
+    namespace = duthost.get_namespace_from_asic_id(enum_frontend_asic_index)
+    prefix = "sudo ip netns exec {} ".format(namespace) if namespace else ""
+    cmd = "{}sonic-db-dump -n STATE_DB -y -k 'TRANSCEIVER_INFO|*'".format(prefix)
+    res = duthost.command(cmd, module_ignore_errors=True)
+    if res.get("rc", 0) != 0:
+        return None
+    stdout = res.get("stdout", "").strip()
+    if not stdout:
+        return {}
+    try:
+        dump = json.loads(stdout)
+    except ValueError:
+        return None
+    if not isinstance(dump, dict):
+        return None
+    return {
+        key.split("|", 1)[1]: entry.get("value", {})
+        for key, entry in dump.items()
+        if key.startswith("TRANSCEIVER_INFO|") and isinstance(entry, dict)
+    }
+
+
 def is_cmis_module(duthost, enum_frontend_asic_index, logical_intf):
     return "cmis_rev" in get_transceiver_info(duthost, enum_frontend_asic_index, logical_intf)
 
 
-def is_power_class_1_module(duthost, enum_frontend_asic_index, logical_intf):
+def is_power_class_1_module(duthost, enum_frontend_asic_index, logical_intf, xcvr_info_table=None):
+    if xcvr_info_table is not None:
+        info = xcvr_info_table.get(logical_intf, {})
+        return any("Power Class 1" in str(val) for val in info.values())
     return "Power Class 1" in get_transceiver_info(duthost, enum_frontend_asic_index, logical_intf)
+
+
+def is_passive_copper_module(duthost, enum_frontend_asic_index, logical_intf, xcvr_info_table=None):
+    if xcvr_info_table is not None:
+        spec = str(xcvr_info_table.get(logical_intf, {}).get("specification_compliance") or "").strip()
+    else:
+        namespace_cmd_opt = get_namespace_cmd_option(duthost, enum_frontend_asic_index)
+        cmd = "sonic-db-cli {} STATE_DB HGET 'TRANSCEIVER_INFO|{}' specification_compliance".format(
+            namespace_cmd_opt, logical_intf
+        )
+        spec = duthost.command(cmd)["stdout"].strip()
+    if not spec:
+        return False
+    if spec in ("Passive Copper Cable", "passive_copper_media_interface"):
+        return True
+    try:
+        spec_dict = json.loads(spec)
+    except (ValueError, TypeError):
+        try:
+            spec_dict = ast.literal_eval(spec)
+        except (ValueError, SyntaxError):
+            return False
+    if not isinstance(spec_dict, dict):
+        return False
+    if spec_dict.get("SFP+CableTechnology") == "Passive Cable":
+        return True
+    if "CR" in str(spec_dict.get("10/40G Ethernet Compliance Code") or ""):
+        return True
+    if "CR" in str(spec_dict.get("Extended Specification Compliance") or ""):
+        return True
+    return False
 
 
 def set_lpmode(duthost, logical_intf, lpmode):
@@ -619,6 +678,7 @@ def test_check_sfputil_low_power_mode(request, duthosts, enum_rand_one_per_hwsku
     request.addfinalizer(restore_lpmode.close)
 
     not_supporting_lpm_physical_ports = set()
+    xcvr_info_table = get_transceiver_info_table(duthost, enum_frontend_asic_index)
     for intf in dev_conn:
         if intf not in xcvr_skip_list[duthost.hostname]:
             phy_intf = portmap[intf][0]
@@ -632,7 +692,9 @@ def test_check_sfputil_low_power_mode(request, duthosts, enum_rand_one_per_hwsku
             sfp_type = duthost.command(sfp_type_docker_cmd)["stdout"]
 
             if ("QSFP" not in sfp_type and "OSFP" not in sfp_type) or \
-                    (intf in port_list_with_flat_memory[duthost.hostname]):
+                    (intf in port_list_with_flat_memory[duthost.hostname]) or \
+                    is_power_class_1_module(duthost, enum_frontend_asic_index, intf, xcvr_info_table) or \
+                    is_passive_copper_module(duthost, enum_frontend_asic_index, intf, xcvr_info_table):
                 logging.info("skip testing port {} which doesn't support LPM".format(intf))
                 not_supporting_lpm_physical_ports.add(phy_intf)
                 continue
@@ -642,9 +704,15 @@ def test_check_sfputil_low_power_mode(request, duthosts, enum_rand_one_per_hwsku
             restore_lpmode.callback(
                 duthost.command, "{} {} {}".format(cmd_sfp_set_lpmode, original_lpmode[intf].lower(), intf))
             lpmode_set_result = duthost.command("{} {} {}".format(cmd_sfp_set_lpmode, new_lpmode, intf))
-            assert lpmode_set_result["rc"] == 0, (
-                "'{} {} {}' failed"
-            ).format(cmd_sfp_set_lpmode, new_lpmode, intf)
+            assert lpmode_set_result["rc"] == 0 and "failed" not in lpmode_set_result["stdout"].lower(), (
+                "'{} {} {}' failed: stdout={}, stderr={}"
+            ).format(
+                cmd_sfp_set_lpmode,
+                new_lpmode,
+                intf,
+                lpmode_set_result["stdout"],
+                lpmode_set_result.get("stderr", ""),
+            )
 
     time.sleep(10)
 
@@ -681,9 +749,15 @@ def test_check_sfputil_low_power_mode(request, duthosts, enum_rand_one_per_hwsku
             logging.info("restoring {} physical interface {}".format(intf, phy_intf))
             new_lpmode = original_lpmode[intf].lower()
             lpmode_set_result = duthost.command("{} {} {}".format(cmd_sfp_set_lpmode, new_lpmode, intf))
-            assert lpmode_set_result["rc"] == 0, (
-                "'{} {} {}' failed."
-            ).format(cmd_sfp_set_lpmode, new_lpmode, intf)
+            assert lpmode_set_result["rc"] == 0 and "failed" not in lpmode_set_result["stdout"].lower(), (
+                "'{} {} {}' failed: stdout={}, stderr={}"
+            ).format(
+                cmd_sfp_set_lpmode,
+                new_lpmode,
+                intf,
+                lpmode_set_result["stdout"],
+                lpmode_set_result.get("stderr", ""),
+            )
 
     time.sleep(10)
 
