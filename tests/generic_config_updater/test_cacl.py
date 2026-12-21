@@ -26,8 +26,6 @@ from tests.common.config_reload import (
 
 pytestmark = [
     pytest.mark.topology('t0', 'm0', 'mx', 'm1', 'uma', 'lma', 't1', 't2', 'lrh', 'urh', 'lt2', 'ft2', 'bmc'),
-    # disable_port_toggle sets mux mode to manual at module scope, so skip per-test mux setup toggles.
-    pytest.mark.dualtor_skip_setup_mux_ports,
 ]
 
 logger = logging.getLogger(__name__)
@@ -95,13 +93,14 @@ def disable_port_toggle(duthosts, tbinfo, restore_test_env):
 
 @pytest.fixture(autouse=True)
 def setup_env(request, duthosts, rand_one_dut_front_end_hostname,
-              enum_rand_one_frontend_asic_index, ip_netns_namespace_prefix):
+              enum_rand_one_frontend_asic_index, ip_netns_namespace_prefix, setup_dualtor_mux_ports):
     """
     Setup/teardown fixture for acl config
     Args:
         duthosts: list of DUTs.
         rand_one_dut_front_end_hostname: The fixture returns a randomly selected DuT.
         enum_rand_one_frontend_asic_index: The fixture returns a randomly selected asic index.
+        setup_dualtor_mux_ports: Complete mux setup before capturing the rollback baseline.
     """
     duthost = duthosts[rand_one_dut_front_end_hostname]
 
