@@ -1,17 +1,15 @@
 import logging
 import pytest
 
+from tests.common.config_reload import config_reload
 from tests.common.gu_utils import apply_patch, expect_op_success, expect_op_failure
 from tests.common.gu_utils import generate_tmpfile, delete_tmpfile
 from tests.common.gu_utils import format_json_patch_for_multiasic
-from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
 
 pytestmark = [
     pytest.mark.topology("t0", "t1"),
     # For the invalid test case, syslog errors are expected. For example:
     # ERR sonic_yang: Data Loading Failed:Invalid value "100" in "dscp_value" element.
-    # ERR swss#orchagent: :- doCfgSwitchTrimmingTableTask: Failed to remove switch trimming:
-    #   operation is not supported: ASIC and CONFIG DB are diverged
     pytest.mark.disable_loganalyzer
 ]
 
@@ -39,13 +37,9 @@ TRIM_DSCP_ASYM_INVALID = "tc_invalid"
 
 
 @pytest.fixture(autouse=True)
-def setup_env(duthost):
-    """
-    Setup/teardown fixture for syslog config
-
-    Args:
-        duthost: DUT.
-    """
+def setup_env(rand_selected_dut):
+    """Select ASIC-specific trimming settings and restore the saved configuration after the test."""
+    duthost = rand_selected_dut
     global TRIM_SIZE
     global TRIM_SIZE_UPDATE
     global TRIM_QUEUE
@@ -79,16 +73,10 @@ def setup_env(duthost):
         TRIM_SIZE = 392
         TRIM_SIZE_UPDATE = TRIM_SIZE
 
-    create_checkpoint(duthost)
-
     yield
 
-    try:
-        logger.info("Rolled back to original checkpoint")
-        rollback_or_reload(duthost)
-
-    finally:
-        delete_checkpoint(duthost)
+    # Rolling back to a checkpoint without SWITCH_TRIMMING leaves stale settings on the ASIC.
+    config_reload(duthost, safe_reload=True, check_intf_up_ports=True, wait_for_bgp=True)
 
 
 def trimming_global_config_asym_add(duthost):
@@ -198,18 +186,9 @@ def trimming_global_config_asym_replace_xfail(duthost):
         delete_tmpfile(duthost, tmpfile)
 
 
-def test_packet_trimming_config_asym(rand_selected_dut, loganalyzer, skip_if_packet_trimming_not_supported):
+def test_packet_trimming_config_asym(rand_selected_dut, skip_if_packet_trimming_not_supported):
     """ Test packet trimming config
     """
-    # After GCU test finished, it will rollback to the original configuration, but the packet trimming field removal
-    # is prohibited, so the error log will be generated.
-    if loganalyzer:
-        ignoreRegex = [
-            r".*Failed to remove switch trimming.*",
-            r".*doCfgSwitchTrimmingTableTask: Failed to set switch trimming: ASIC and CONFIG DB are diverged.*"
-        ]
-        loganalyzer[rand_selected_dut.hostname].ignore_regex.extend(ignoreRegex)
-
     trimming_global_config_asym_add(rand_selected_dut)
     trimming_global_config_asym_replace(rand_selected_dut)
     trimming_global_config_asym_replace_xfail(rand_selected_dut)

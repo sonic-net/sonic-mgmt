@@ -266,7 +266,7 @@ def get_physical_port_indices(duthost, logical_intfs=None):
         interface_list = get_port_map(duthost, asic_index)
         interfaces_per_asic = {k: v for k, v in list(interface_list.items()) if k in logical_intfs}
         logging.debug("ASIC index={} interfaces = {}".format(asic_index, interfaces_per_asic))
-        asic_subcommand = f'-n asic{asic_index}' if asic_index is not None else ''
+        asic_subcommand = f'-n asic{asic_index}' if asic_index is not None else '-s'
         cmd_keys = f'sonic-db-cli {asic_subcommand} CONFIG_DB KEYS "PORT|Ethernet*"'
         cmd_hget = f'sonic-db-cli {asic_subcommand} CONFIG_DB HGET $key index'
         cmd = f'for key in $({cmd_keys}); do echo "$key : $({cmd_hget})" ; done'  # noqa: E702,E203
@@ -467,12 +467,12 @@ def get_ports_with_flat_memory(dut, conn_graph_facts):
     """
     This method is to get ports with flat memory
     """
-    port_indexes_with_flat_memory = []
-    if is_mellanox_device(dut):
-        port_indexes_with_flat_memory = get_port_indexes_with_flat_memory(dut)
-
     physical_intfs = conn_graph_facts["device_conn"][dut.hostname]
     physical_port_index_map = get_physical_port_indices(dut, physical_intfs)
+    port_indexes_with_flat_memory = []
+    if is_mellanox_device(dut):
+        port_indexes_with_flat_memory = get_port_indexes_with_flat_memory(dut, physical_port_index_map.values())
+
     ports_with_flat_memory = []
     for port, index in physical_port_index_map.items():
         if index in port_indexes_with_flat_memory:
@@ -481,17 +481,21 @@ def get_ports_with_flat_memory(dut, conn_graph_facts):
     return ports_with_flat_memory
 
 
-def get_port_indexes_with_flat_memory(dut):
+def get_port_indexes_with_flat_memory(dut, port_indices=None):
     """
     This method is to get port indexes with flat memory
     """
-    cmd = """
+    if port_indices is None:
+        port_indices = get_physical_port_indices(dut).values()
+    sfp_port_indices = sorted(set(idx for idx in port_indices if idx is not None))
+    if not sfp_port_indices:
+        return []
+    cmd = f"""
 cat << EOF > get_port_indexes_with_flat_memory.py
 import sonic_platform.platform as P
 chassis = P.Platform().get_chassis()
-num_sfps = chassis.get_num_sfps()
 port_indexes_with_flat_memory = []
-for i in range(1, num_sfps + 1):
+for i in {sfp_port_indices}:
     sfp = chassis.get_sfp(i)
     if sfp is None:
         continue

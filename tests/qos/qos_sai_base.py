@@ -56,10 +56,10 @@ class QosBase:
         "t0-120", "t0-80", "t0-backend", "t0-56-o8v48", "t0-8-lag", "t0-standalone-32", "t0-standalone-64",
         "t0-standalone-128", "t0-standalone-256", "t0-28", "t0-isolated-d16u16s1", "t0-isolated-d16u16s2",
         "t0-isolated-d96u32s2",  "t0-isolated-d32u32s2", "t0-isolated-d32u32s2-mix",
-        "t0-88-o8c80", "t0-f2-d40u8", "t0-f2-d40u8-po2vlan"
+        "t0-88-o8c80", "t0-f2-d40u8", "t0-f2-d40u8-32", "t0-f2-d40u8-po2vlan"
     ]
     SUPPORTED_T1_TOPOS = ["t1", "t1-lag", "t1-64-lag", "t1-56-lag", "t1-backend", "t1-28-lag", "t1-32-lag", "t1-48-lag",
-                          "t1-f2-d10u8", "t1-isolated-d32u1s2",
+                          "t1-f2-d10u8", "t1-f2-d10u8-32", "t1-isolated-d32u1s2",
                           "t1-isolated-d28u1", "t1-isolated-v6-d28u1", "t1-isolated-d56u2", "t1-isolated-v6-d56u2",
                           "t1-isolated-d56u1-lag", "t1-isolated-v6-d56u1-lag", "t1-isolated-d128", "t1-isolated-d32",
                           "t1-isolated-d448u15-lag", "t1-isolated-v6-d448u15-lag", 't1-d96u4']
@@ -1768,11 +1768,11 @@ class QosSaiBase(QosBase):
             for a_asic in all_asics:
                 a_asic.bgp_drop_rule(state="absent", **ipVersion)
 
-    @pytest.fixture(scope='class')
+    @pytest.fixture(scope='module')
     def freeze_mux_for_qos(
-        self, duthosts, get_mux_status, tbinfo, upper_tor_host, lower_tor_host,  # noqa: F811
-        toggle_all_simulator_ports, active_active_ports, active_standby_ports,  # noqa: F811
-        mux_status_from_nic_simulator, nic_simulator_info  # noqa: F811
+        self, duthosts, ptfhost, get_mux_status, tbinfo, upper_tor_host, lower_tor_host,  # noqa: F811
+        swapSyncd_on_selected_duts, toggle_all_simulator_ports, active_active_ports,  # noqa: F811
+        active_standby_ports, mux_status_from_nic_simulator, nic_simulator_info  # noqa: F811
     ):
         """Keep dual-ToR mux ports stable during QoS tests.
 
@@ -1797,6 +1797,25 @@ class QosSaiBase(QosBase):
                 'docker exec mux supervisorctl status linkmgrd',
                 module_ignore_errors=True)['stdout']
             return 'RUNNING' in status
+
+        def icmp_responder_running():
+            if not ptfhost:
+                return False
+            status = ptfhost.shell(
+                'supervisorctl status icmp_responder',
+                module_ignore_errors=True)['stdout']
+            return 'RUNNING' in status
+
+        def all_mux_ports_healthy():
+            for tor_host in tor_hosts:
+                status = json.loads(tor_host.shell('show muxcable status --json')['stdout'])['MUX_CABLE']
+                if not mux_ports.issubset(status) or any(
+                        status[port]['HEALTH'] != 'healthy'
+                        for port in mux_ports):
+                    return False
+            return True
+
+        expect_healthy_mux = bool(active_active_ports) or icmp_responder_running()
 
         def start_linkmgrd(tor_host):
             if not linkmgrd_running(tor_host):
@@ -1856,7 +1875,7 @@ class QosSaiBase(QosBase):
                 for port_status in mux_status.values())
 
         def mux_status_recovered():
-            if active_standby_ports and not check_mux_status(duthosts, LOWER_TOR):
+            if active_standby_ports and expect_healthy_mux and not check_mux_status(duthosts, LOWER_TOR):
                 return False
             if active_active_ports:
                 if has_nic_simulator:
@@ -1869,17 +1888,29 @@ class QosSaiBase(QosBase):
                 elif not (active_active_tor_status(lower_tor_host, 'active')
                           and active_active_tor_status(upper_tor_host, 'active')):
                     return False
+            tor_statuses = {}
             for tor_host in tor_hosts:
                 status = json.loads(tor_host.shell('show muxcable status --json')['stdout'])['MUX_CABLE']
+                tor_statuses[tor_host.hostname] = status
                 if not mux_ports.issubset(status) or any(
-                        status[port]['HEALTH'] != 'healthy'
-                        or status[port]['HWSTATUS'] != 'consistent'
+                        status[port]['HWSTATUS'] != 'consistent'
+                        or (expect_healthy_mux and status[port]['HEALTH'] != 'healthy')
                         for port in mux_ports):
                     return False
                 recovered_session_ports = {
                     key.split(':')[2] for key in mux_icmp_session_keys(tor_host, 'APPL_DB')}
                 if not removed_session_ports[tor_host.hostname].issubset(recovered_session_ports):
                     return False
+            if active_standby_ports and not expect_healthy_mux:
+                lower_status = tor_statuses[lower_tor_host.hostname]
+                upper_status = tor_statuses[upper_tor_host.hostname]
+                for port in active_standby_ports:
+                    lower_state = lower_status[port].get('STATUS')
+                    upper_state = upper_status[port].get('STATUS')
+                    if (lower_state not in ('active', 'standby')
+                            or upper_state not in ('active', 'standby')
+                            or lower_state == upper_state):
+                        return False
             return True
 
         try:
@@ -1895,6 +1926,13 @@ class QosSaiBase(QosBase):
                 check_result = wait_until(
                     120, 10, 10, check_mux_status, duthosts, LOWER_TOR)
                 validate_check_result(check_result, duthosts, get_mux_status)
+                if not expect_healthy_mux:
+                    expect_healthy_mux = all_mux_ports_healthy()
+                    if not expect_healthy_mux:
+                        logger.info(
+                            'icmp_responder is not running and mux ports are not healthy on %s; '
+                            'teardown will verify complementary active/standby status and HWSTATUS consistency',
+                            tbinfo['topo']['name'])
 
             if active_active_ports:
                 active_commands = [
@@ -1930,9 +1968,14 @@ class QosSaiBase(QosBase):
             for tor_host in tor_hosts:
                 try:
                     tor_host.shell('sudo config muxcable mode auto all')
+                    # stopServices calls enable/disable_container_autorestart which runs
+                    # "config save -y" while mux ports are in manual mode; re-save auto mode
+                    # so subsequent config_reload (e.g. restore_default_syncd) does not revert
+                    # MUX_CABLE back to manual.
+                    tor_host.shell('sudo config save -y')
                 except Exception as e:
                     cleanup_errors.append(
-                        "failed to restore mux ports to auto mode on {}: {}".format(
+                        "failed to restore and save mux auto mode on {}: {}".format(
                             tor_host.hostname, e))
             for tor_host in tor_hosts:
                 try:
@@ -2583,7 +2626,10 @@ class QosSaiBase(QosBase):
         return
 
     @pytest.fixture(scope='module', autouse=True)
-    def dut_disable_ipv6(self, duthosts, tbinfo, lower_tor_host, swapSyncd_on_selected_duts, ip_type):  # noqa: F811
+    def dut_disable_ipv6(
+        self, duthosts, tbinfo, lower_tor_host, swapSyncd_on_selected_duts,  # noqa: F811
+        freeze_mux_for_qos, ip_type
+    ):
 
         if ip_type == "ipv6":
             logger.info("skip dut_disable_ipv6 fixture for ipv6")
@@ -3380,6 +3426,10 @@ class QosSaiBase(QosBase):
             src_mgfacts = src_dut.get_extended_minigraph_facts(tbinfo)
             src_intf = dutConfig['dutInterfaces'][dutConfig['testPorts']['src_port_id']]
             src_vm_neighbor = src_mgfacts['minigraph_neighbors'][src_intf]
+            if src_vm_neighbor['name'] not in nbrhosts:
+                logger.info("Source peer %s is not a neighbor VM; no VM LLDP change", src_vm_neighbor['name'])
+                yield
+                return
             src_vm_host = nbrhosts[src_vm_neighbor['name']]['host']
             if isinstance(src_vm_host, EosHost):
                 logger.info("Disabling LLDP Transmit for %s's peer on %s" % (src_intf, src_vm_neighbor['name']))
@@ -3454,7 +3504,7 @@ class QosSaiBase(QosBase):
     @pytest.fixture(scope="function", autouse=False)
     def permit_only_test_traffic_on_fanout(
             self, get_src_dst_asic_and_duts, tbinfo,
-            nbrhosts, dutConfig, dutQosConfig, fanouthosts,
+            nbrhosts, dutConfig, dutQosConfig,
             conn_graph_facts, request):
         """
         Block non-test L2 traffic from reaching DUT ingress ports during QoS
@@ -3518,6 +3568,7 @@ class QosSaiBase(QosBase):
             yield
             return
 
+        fanouthosts = request.getfixturevalue("fanouthosts")
         src_interfaces = [dutConfig['dutInterfaces'][idx]
                           for idx in sorted(protected_port_ids)
                           if idx in dutConfig.get('dutInterfaces', {})]
@@ -4207,19 +4258,34 @@ def clear_pg_watermark(interface):
         if get_src_dst_asic_and_duts['all_duts'][0].facts["asic_type"] == 'cisco-8000':
             yield
             return
+        counterpoll_configs = []
         for duthost in get_src_dst_asic_and_duts['all_duts']:
             for dut_asic in duthost.asics:
-                try:
-                    ConterpollHelper.enable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
-                except Exception as e:  # VS/KVM counterpoll may not support -n namespace
-                    logging.error(f"Failed to enable counterpoll for {dut_asic.hostname} with error: {e}")
-            duthost.command("sudo config save -y")
+                for group in ('WRED_ECN_QUEUE', 'WRED_ECN_PORT'):
+                    key = 'FLEX_COUNTER_TABLE|{}'.format(group)
+                    fields = dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'hgetall', key])
+                    counterpoll_configs.append((dut_asic, key, fields))
 
-        yield
-        for duthost in get_src_dst_asic_and_duts['all_duts']:
-            for dut_asic in duthost.asics:
-                try:
-                    ConterpollHelper.disable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
-                except Exception as e:  # VS/KVM counterpoll may not support -n namespace
-                    logging.error(f"Failed to disable counterpoll for {dut_asic.hostname} with error: {e}")
-            duthost.command("sudo config save -y")
+        try:
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                for dut_asic in duthost.asics:
+                    try:
+                        ConterpollHelper.enable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
+                    except Exception as e:  # VS/KVM counterpoll may not support -n namespace
+                        logging.error(f"Failed to enable counterpoll for {dut_asic.hostname} with error: {e}")
+                duthost.command("sudo config save -y")
+
+            yield
+        finally:
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                for dut_asic in duthost.asics:
+                    try:
+                        ConterpollHelper.disable_counterpoll(dut_asic, ['wredqueue', 'wredport'])
+                    except Exception as e:  # VS/KVM counterpoll may not support -n namespace
+                        logging.error(f"Failed to disable counterpoll for {dut_asic.hostname} with error: {e}")
+            for dut_asic, key, fields in counterpoll_configs:
+                dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'del', key])
+                if fields:
+                    dut_asic.run_redis_cmd(argv=['redis-cli', '-n', '4', 'hset', key] + fields)
+            for duthost in get_src_dst_asic_and_duts['all_duts']:
+                duthost.command("sudo config save -y")

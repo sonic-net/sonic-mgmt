@@ -21,6 +21,7 @@ from sub_ports_helpers import SUB_PORTS_TEMPLATE
 from sub_ports_helpers import TUNNEL_TEMPLATE
 from sub_ports_helpers import PTF_NN_AGENT_TEMPLATE
 from sub_ports_helpers import check_sub_port
+from sub_ports_helpers import clear_fdb_entries
 from sub_ports_helpers import remove_member_from_vlan
 from sub_ports_helpers import get_port
 from sub_ports_helpers import remove_sub_port
@@ -42,7 +43,10 @@ from sub_ports_helpers import remove_sub_port_from_ptf
 from sub_ports_helpers import remove_bond_port
 from sub_ports_helpers import add_static_route_to_dut
 from sub_ports_helpers import remove_static_route_from_dut
+from sub_ports_helpers import shutdown_port
 from sub_ports_helpers import update_dut_arp_table
+from sub_ports_helpers import get_port_ip_vlan_config
+from sub_ports_helpers import restore_port_ip_vlan_config
 
 logger = logging.getLogger(__name__)
 
@@ -338,6 +342,9 @@ def apply_route_config_for_port(request, tbinfo, duthost, ptfhost, port_type, de
         interface_num = 1
     else:
         interface_num = 2
+    # get_port() and the configuration below remove IP addresses and VLAN membership
+    # of the selected ports, save them to restore in teardown
+    orig_port_config = get_port_ip_vlan_config(duthost)
     dut_ports, ptf_ports = get_port(duthost, ptfhost, interface_num, port_type, list(dut_ports.values()),
                                     exclude_sub_interface_ports=True)
 
@@ -421,17 +428,24 @@ def apply_route_config_for_port(request, tbinfo, duthost, ptfhost, port_type, de
             remove_namespace(ptfhost, name_of_namespace, namespace_member, namespace_member_ip)
 
         if 'svi' in request.param:
-            # Remove SVI port from the DUT
-            remove_member_from_vlan(duthost, vlan_id, next_hop_sub_ports['dut_port'])
-            remove_ip_from_port(duthost, 'Vlan{}'.format(vlan_id), ip=next_hop_sub_ports['neighbor_ip'])
-            # Remove additional sub-port from the PTF
-            remove_sub_port_from_ptf(ptfhost, src_port, next_hop_sub_ports['ip'])
+            try:
+                # Remove SVI port from the DUT
+                if 'port_in_lag' in port_type:
+                    shutdown_port(duthost, next_hop_sub_ports['dut_port'])
+                    clear_fdb_entries(duthost, vlan_id, next_hop_sub_ports['dut_port'])
+                remove_member_from_vlan(duthost, vlan_id, next_hop_sub_ports['dut_port'])
+                remove_ip_from_port(duthost, 'Vlan{}'.format(vlan_id), ip=next_hop_sub_ports['neighbor_ip'])
 
-            if 'port_in_lag' in port_type:
-                bond_port = src_port.split('.')[0]
-                cfg_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
-                remove_lag_port(duthost, cfg_facts, next_hop_sub_ports['dut_port'])
-                remove_bond_port(ptfhost, bond_port, ptf_ports[bond_port])
+                if 'port_in_lag' in port_type:
+                    cfg_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+                    remove_lag_port(duthost, cfg_facts, next_hop_sub_ports['dut_port'])
+            finally:
+                # PTF resources are independent and must not leak if DUT cleanup fails.
+                remove_sub_port_from_ptf(ptfhost, src_port, next_hop_sub_ports['ip'])
+
+                if 'port_in_lag' in port_type:
+                    bond_port = src_port.split('.')[0]
+                    remove_bond_port(ptfhost, bond_port, ptf_ports[bond_port])
         else:
             # Remove L3 RIF from the DUT
             remove_ip_from_port(duthost, next_hop_sub_ports['dut_port'], ip=next_hop_sub_ports['neighbor_ip'])
@@ -446,6 +460,10 @@ def apply_route_config_for_port(request, tbinfo, duthost, ptfhost, port_type, de
 
     if 'svi' in request.param:
         remove_vlan(duthost, vlan_id)
+
+    # Without this the selected ports have no router interface until the class teardown,
+    # so later tests sending traffic from them (e.g. test_balancing_sub_ports) fail
+    restore_port_ip_vlan_config(duthost, orig_port_config)
 
 
 @pytest.fixture()
