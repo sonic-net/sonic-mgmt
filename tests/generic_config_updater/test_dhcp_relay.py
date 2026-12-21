@@ -8,7 +8,9 @@ from tests.common.gu_utils import apply_patch, expect_op_success, expect_res_suc
 from tests.common.gu_utils import generate_tmpfile, delete_tmpfile
 from tests.common.gu_utils import format_json_patch_for_multiasic
 from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload, rollback
-from tests.common.dhcp_relay_utils import restart_dhcp_service, wait_dhcp_relay_ready
+from tests.common.dhcp_relay_utils import (
+    get_dhcpv4_relay_types, restart_dhcp_service, wait_dhcp_relay_ready
+)
 
 
 pytestmark = [
@@ -167,7 +169,7 @@ def setup_vlan(duthosts, rand_one_dut_hostname, vlan_intfs_dict, first_avai_vlan
         finally:
             logger.info("Rolled back to original checkpoint")
             rollback_or_reload(duthost)
-            wait_dhcp_relay_ready(duthost, ['isc'])
+            wait_dhcp_relay_ready(duthost, get_dhcpv4_relay_types(duthost))
     finally:
         delete_checkpoint(duthost, SETUP_ENV_CP)
         delete_checkpoint(duthost)
