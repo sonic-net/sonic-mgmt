@@ -6,6 +6,7 @@
 | --- | ---------- | ------ | ---------------------------- |
 | 0.1 | 12/05/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/19/2026 | Khozema Miyaji | The `APPL_DB` table written by `staticroutebfd` is `STATIC_ROUTE`, not `STATIC_ROUTE_TABLE` |
+| 0.3 | 12/21/2026 | Khozema Miyaji | Add N8 (on the hardware path, a removed BFD session leaves its next hops marked down, [sonic-net/sonic-buildimage#31853](https://github.com/sonic-net/sonic-buildimage/issues/31853)), and the current-master behavior with N8 to TC-2.2 and TC-2.3 |
 
 ## Table of Contents
 
