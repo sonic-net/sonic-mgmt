@@ -235,6 +235,10 @@ This section defines which PDU outlet is connected to which device PSU. Each top
 - EndPort - the PSU of the device, for example PSU1
 - EndFeed - (optional) the feed of the PSU, when one PSU is connected to more than one outlet. Leave it out if the PSU has only one feed.
 
+If one outlet powers more than one device, for example a switch and its BMC that share the same PSU, write a list of links for that outlet. Each item in the list generates one row.
+
+EndDevice and EndPort are required for every link. If an outlet has no value, or EndDevice or EndPort is missing, the script prints an error for each such outlet and stops. `files/sonic_lab_pdu_links.csv` is not changed.
+
 Example:
 ```
 pdu_links:
@@ -246,6 +250,11 @@ pdu_links:
             11:
                 EndDevice: t0-dut
                 EndPort: PSU0
+            12:
+                - EndDevice: switch01
+                  EndPort: PSU1
+                - EndDevice: switch01-bmc
+                  EndPort: PSU1
 ```
 
 The example above generates:
@@ -253,6 +262,8 @@ The example above generates:
 StartDevice,StartPort,EndDevice,EndPort,EndFeed
 pdu1,10,t0-dut,PSU1,
 pdu1,11,t0-dut,PSU0,
+pdu1,12,switch01,PSU1,
+pdu1,12,switch01-bmc,PSU1,
 ```
 
 If this section is missing or empty, `files/sonic_lab_pdu_links.csv` is not changed. For details about PDU configuration, check doc [pdu wiring](./README.testbed.PDUWiring.md).

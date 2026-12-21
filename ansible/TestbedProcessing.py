@@ -5,6 +5,7 @@ from shutil import copyfile
 import yaml
 import datetime
 import os
+import sys
 import argparse
 from collections import OrderedDict
 import copy
@@ -1127,42 +1128,88 @@ def updateDockerRegistry(docker_registry, outfile):
 
 
 """
+validatePduLinks(data)
+@:parameter data - the pdu_links dictionary
+Checks pdu_links before sonic_lab_pdu_links.csv is written. An outlet is one link or a list
+of links, and every link must have EndDevice and EndPort. A PDU with no value or no
+interfaces is allowed (it is skipped).
+Returns a list of error messages; the list is empty when pdu_links is valid.
+"""
+
+
+def validatePduLinks(data):
+    errors = []
+    for startDevice, item in data.items():
+        if item is None:
+            continue
+        if not isinstance(item, dict):
+            errors.append("pdu_links.%s: must be a mapping with an 'interfaces' key" % startDevice)
+            continue
+        interfacesDetails = item.get("interfaces")
+        if not interfacesDetails:
+            continue
+        if not isinstance(interfacesDetails, dict):
+            errors.append("pdu_links.%s.interfaces: must be a mapping of outlet to EndDevice/EndPort" % startDevice)
+            continue
+
+        for startPort, element in interfacesDetails.items():
+            links = element if isinstance(element, list) else [element]
+            if not links:
+                errors.append("pdu_links.%s.interfaces.%s: missing EndDevice, EndPort" % (startDevice, startPort))
+            for link in links:
+                if not isinstance(link, dict):
+                    errors.append("pdu_links.%s.interfaces.%s: missing EndDevice, EndPort" % (startDevice, startPort))
+                    continue
+                missing = [key for key in ("EndDevice", "EndPort") if not link.get(key)]
+                if missing:
+                    errors.append("pdu_links.%s.interfaces.%s: missing %s" % (
+                        startDevice, startPort, ", ".join(missing)))
+    return errors
+
+
+"""
 makeSonicLabPduLinks(data, outfile)
 @:parameter data - reads from pdu_links dictionary
 @:parameter outfile - the file to write to
 generates /files/sonic_lab_pdu_links.csv by pulling EndDevice, EndPort, EndFeed
-error handling: skips devices that declare no interfaces, blanks out empty values
+an outlet with a list of links gets one row per link
+error handling: skips PDUs that declare no interfaces, writes a missing EndFeed as an empty field.
+If validatePduLinks finds errors, prints them and exits before outfile is opened.
 """
 
 
 def makeSonicLabPduLinks(data, outfile):
     csv_columns = "StartDevice,StartPort,EndDevice,EndPort,EndFeed"
-    topology = data
+
+    errors = validatePduLinks(data)
+    if errors:
+        for error in errors:
+            print("ERROR: " + error)
+        sys.exit("pdu_links is not valid, %s was not modified" % outfile)
 
     try:
         with open(outfile, "w") as f:
             f.write(csv_columns + "\n")
-            for startDevice, item in topology.items():
-                interfacesDetails = item.get("interfaces")
+            for startDevice, item in data.items():
+                interfacesDetails = (item or {}).get("interfaces")
                 if not interfacesDetails:
                     continue
 
                 for startPort, element in interfacesDetails.items():
-                    endDevice = element.get("EndDevice")
-                    endPort = element.get("EndPort")
-                    endFeed = element.get("EndFeed")
+                    # an outlet can power more than one device, e.g. a switch and its BMC
+                    links = element if isinstance(element, list) else [element]
+                    for link in links:
+                        endDevice = link["EndDevice"]
+                        endPort = link["EndPort"]
+                        endFeed = link.get("EndFeed")
 
-                    # catch empty values
-                    if not endDevice:
-                        endDevice = ""
-                    if not endPort:
-                        endPort = ""
-                    if not endFeed:
-                        endFeed = ""
+                        # EndFeed is optional
+                        if not endFeed:
+                            endFeed = ""
 
-                    row = str(startDevice) + "," + str(startPort) + "," + \
-                        str(endDevice) + "," + str(endPort) + "," + str(endFeed)
-                    f.write(row + "\n")
+                        row = str(startDevice) + "," + str(startPort) + "," + \
+                            str(endDevice) + "," + str(endPort) + "," + str(endFeed)
+                        f.write(row + "\n")
     except IOError:
         print("I/O error: issue creating sonic_lab_pdu_links.csv")
 
@@ -1305,14 +1352,10 @@ def main():
     # load docker_registry
     generateDictionary(doc, docker_registry, "docker_registry")
     # dictionary contains information about pdu_links (optional)
-    pdu_links = dict()
-    if "pdu_links" in doc:
-        generateDictionary(doc, pdu_links, "pdu_links")     # load pdu_links
+    # a bare "pdu_links:" key loads as None, so treat it as empty
+    pdu_links = dict(doc.get("pdu_links") or {})
     # dictionary contains lab-wide group variables (optional)
-    lab_config = dict()
-    if "lab_config" in doc:
-        generateDictionary(doc, lab_config, "lab_config")   # load lab_config
-
+    lab_config = dict(doc.get("lab_config") or {})
     print("LOADING PROCESS COMPLETED")
 
     ##############################################################
