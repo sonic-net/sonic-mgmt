@@ -9,11 +9,6 @@ import pytest
 from tests.platform_tests import test_memory_exhaustion as mod
 
 
-pytestmark = [
-    pytest.mark.topology("any"),
-]
-
-
 def test_wait_until_reboot_asserts_on_timeout(monkeypatch):
     monkeypatch.setattr(mod, "wait_until", lambda *args, **kwargs: False)
     duthost = SimpleNamespace(hostname="dut-1")
@@ -74,7 +69,7 @@ def test_teardown_recovers_via_pdu_when_dut_unreachable(monkeypatch):
     wait_procs_mock = MagicMock()
     monkeypatch.setattr(mod, "wait_for_startup", wait_startup_mock)
     monkeypatch.setattr(mod, "wait_critical_processes", wait_procs_mock)
-    monkeypatch.setattr(mod, "is_vs_device", lambda _: False)
+    monkeypatch.setattr(mod, "is_vs_device", lambda _: False, raising=False)
 
     test_obj = mod.TestMemoryExhaustion()
     pdu_reboot_mock = MagicMock()
