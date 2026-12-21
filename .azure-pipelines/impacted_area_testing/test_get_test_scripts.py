@@ -69,6 +69,22 @@ def test_bgp_session_flap_keeps_classic_topology_selection():
     assert script in result["t2_checker"]
 
 
+def test_wrapped_topology_mark_is_selected(test_dir):
+    _write_file(
+        test_dir,
+        "snmp/test_wrapped.py",
+        "pytestmark = [\n"
+        "    pytest.mark.topology('t0', 'm1',\n"
+        "                         't1'),\n"
+        "]\n",
+    )
+
+    result = collect_scripts_by_topology_type("snmp", test_dir)
+
+    assert "snmp/test_wrapped.py" in result["t0_checker"]
+    assert "snmp/test_wrapped.py" in result["t1_checker"]
+
+
 # ── VPP allowlist intersection ────────────────────────────
 
 class TestVppImpactedArea:
