@@ -421,7 +421,7 @@ def validate_dump_file_content(duthost, dump_folder_path, is_bmc_present):
             sai_xml_regex = re.compile(r'sai_[\w-]+\.xml(?:\.gz)?')
             assert any(sai_xml_regex.fullmatch(file_name) for file_name in sai_sdk_dump), \
                 "No SAI XML file found in sai_sdk_dump folder"
-        if is_bmc_present:
+        if is_bmc_present and not bmc.is_sonic_bmc_os(duthost):
             bmc_dump = duthost.command(f"ls {dump_folder_path}/bmc/")["stdout_lines"]
             logger.info("BMC is present, validate BMC dump files existence")
             assert len(bmc_dump), "Folder 'bmc_dump' in dump archive is empty. Expected not empty folder"
