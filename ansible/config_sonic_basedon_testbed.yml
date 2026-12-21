@@ -1230,7 +1230,10 @@
           finalize_generic_buffers: true
         become: true
         register: generic_lossless_finalization
-        until: generic_lossless_finalization is succeeded
+        # Keep the module failure, but don't restart its bounded autoneg recovery.
+        until: >-
+          generic_lossless_finalization is succeeded or
+          generic_lossless_finalization.autoneg_recovery_exhausted | default(false)
         retries: 30
         delay: 5
         when: topo == 'generic' and init_cfg_profile is not defined

@@ -607,7 +607,8 @@ class GenericConfigDB:
                 mode = asic[name].get("SAI_PORT_ATTR_AUTO_NEG_MODE")
                 # A previous attempt can leave autoneg off with the advertisement still present.
                 up = state["PORT_TABLE|" + name]["value"].get("netdev_oper_status") == "up"
-                if mode == "false" or (not up and not asic[name].get("SAI_PORT_ATTR_ADVERTISED_SPEED")):
+                speeds = asic[name].get("SAI_PORT_ATTR_ADVERTISED_SPEED")
+                if mode == "false" or (not up and (not speeds or speeds == "0:null")):
                     if mode not in ("true", "false"):
                         raise ValueError("Cannot verify ASIC autoneg mode on " + name)
                     pending.append(name)
@@ -625,7 +626,9 @@ class GenericConfigDB:
             pending = unresolved(candidates, state)
             if not pending:
                 return True
-        raise ValueError("Unresolved ASIC autoneg mode or advertised speed on " + ", ".join(pending))
+        self.module.fail_json(
+            msg="Unresolved ASIC autoneg mode or advertised speed on " + ", ".join(pending),
+            autoneg_recovery_exhausted=True)
 
     def finalize_generic_lossless(self, golden_path, backup_path):
         """Finish native PG/PFC configuration after the ordinary port reload."""

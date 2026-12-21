@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 from unittest.mock import Mock
 
+import jinja2
 import pytest
+import yaml
 
 
 SOURCE = Path(__file__).resolve().parents[3] / "ansible" / "module_utils" / "generic_config_db.py"
@@ -78,11 +80,28 @@ def test_restore_all_ports(dut):
     assert ("Ethernet4", "enabled") in dut.writes
 
 
-def test_missing_advertisement_after_retry(dut):
-    """Toggling alone does not resolve a down port with no advertised speed."""
-    with pytest.raises(ValueError, match="advertised speed.*Ethernet0"):
+@pytest.mark.parametrize("advertisement", [None, "0:null"])
+def test_missing_advertisement_after_retry(dut, advertisement):
+    """An exhausted recovery must fail without restarting the toggle loop in Ansible."""
+    if advertisement is not None:
+        dut.asic["Ethernet0"]["SAI_PORT_ATTR_ADVERTISED_SPEED"] = advertisement
+    dut.module.fail_json.side_effect = SystemExit(1)
+    with pytest.raises(SystemExit):
         dut.reconcile_generic_autoneg_ports(dut.port_config, dut.state)
-    assert not any(name == "Ethernet4" for name, _ in dut.writes)
+    failure = dut.module.fail_json.call_args.kwargs
+    assert "Ethernet0" in failure["msg"]
+    assert dut.writes == [("Ethernet0", "disabled"), ("Ethernet0", "enabled")] * 3
+
+    playbook = SOURCE.parents[1] / "config_sonic_basedon_testbed.yml"
+    play = yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]
+    task = next(task for block in play["tasks"] for task in block.get("block", [])
+                if task.get("generate_golden_config_db", {}).get("finalize_generic_buffers"))
+    env = jinja2.Environment()
+    env.tests["succeeded"] = lambda result: not result["failed"]
+    stop = env.compile_expression(task["until"])
+    assert stop(**{task["register"]: dict(failure, failed=True)})
+    assert not stop(**{task["register"]: {"failed": True, "msg": "Failed to re-enable autoneg"}})
+    assert stop(**{task["register"]: {"failed": False}})
 
 
 @pytest.mark.parametrize("single_port", [False, True])
