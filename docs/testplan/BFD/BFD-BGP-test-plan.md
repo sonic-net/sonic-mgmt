@@ -9,6 +9,7 @@
 | 0.3 | 12/05/2026 | Khozema Miyaji | TC-6.4: correct the default warm-reboot data plane limit (0 seconds on physical testbeds) |
 | 0.4 | 12/06/2026 | Khozema Miyaji | Self-review against master: `bfd_cacl_allow` used by every test case, TC-3.3 COPP policer rates, TC-7.4 echo interval and IPv6 echo peers, TC-1.2 timers by neighbor type, TC-7.1 `bfdd` memory sampling |
 | 0.5 | 12/19/2026 | Khozema Miyaji | TC-2.3 and the BGP reset note: with FRR 10.5 and later, a Cease that the DUT sends shows only as `lastResetDueTo` `BFD down initiated` |
+| 0.6 | 12/21/2026 | Khozema Miyaji | Address review comments: FRR version note wording; TC-2.7 and TC-6.1 name the known issues (sonic-buildimage 31686 and 31848) that the automation marks as expected failures; TC-3.1 and TC-3.2 link sonic-host-services 571 for the default mode; link sonic-mgmt PR 18370 |
 
 ## Table of Contents
 
@@ -146,7 +147,7 @@ The data path and configuration of `sonic-mgmt` testbeds affect how the test cas
     | -------------------- | -------------- | ----------- |
     | BFD single-hop, UDP 3784 (IPv4 and IPv6) | Yes | Yes |
     | BFD multi-hop, UDP 4784, IPv4 | No | Yes |
-    | BFD multi-hop, UDP 4784, IPv6 | No. A dedicated flow sends it only to PTF, for HW BFD multi-hop tests (sonic-net/sonic-mgmt#18370). | Yes |
+    | BFD multi-hop, UDP 4784, IPv6 | No. A dedicated flow sends it only to PTF, for HW BFD multi-hop tests ([sonic-net/sonic-mgmt#18370](https://github.com/sonic-net/sonic-mgmt/pull/18370)). | Yes |
     | BFD echo, UDP 3785, IPv4 | No | Yes |
     | BFD echo, UDP 3785, IPv6 | Yes | Yes |
     | Other IPv4 traffic, except BGP, SSH, IP-in-IP, fragments, ICMP, SNMP, DNS, and OSPF. SmartSwitch HA topologies send all IPv4 to the VM. | No | Yes |
@@ -218,7 +219,7 @@ The SONiC branches use these FRR versions: master uses FRR 10.7.1, 202605 uses F
 | `show bfd peers counters json` field `controlPacketBadInput` | Present | Not present |
 | BGP when BFD goes Down and the BGP neighbor has no explicit `timers` configuration | BGP is reset immediately | BGP waits for the BFD strict hold time (30 seconds) before it is reset. Observed on FRR 10.4.1; the same code is in FRR 10.5.4. |
 
-The following behavior was observed on FRR 10.4.1 and does not depend on the version table above:
+The following behavior was observed on FRR 10.4.1. Except for the BGP reset cause, it does not depend on the FRR version:
 
 - After a BFD-triggered reset, the DUT sends a BGP Cease notification with the BFD Down subcode (RFC 9384). What `show bgp neighbors <peer> json` reports depends on the FRR version:
   - FRR 10.4 (`202511`): `lastNotificationReason` is `Cease/BFD Down`, `lastErrorCodeSubcode` is `060A`, and `lastResetDueTo` is `BGP Notification send`, because the notification is sent after the reset reason is set.
@@ -525,6 +526,7 @@ Unless a test case says otherwise:
   - The `remote-*` fields match the values configured on the neighbor. Read the remote values only while the session is Up, because the remote timers are reported as 1000 ms before the session is Up.
   - DetectTime is `remote-detect-multiplier` multiplied by the larger of `receive-interval` and `remote-transmit-interval`. On FRR 10.7.0 and later, it equals the `detection-timeout` field.
   - The packet rate measured from `control-packet-output` over 30 seconds matches the larger of `transmit-interval` and `remote-receive-interval`. Allow for the 0 to 25 percent jitter in RFC 5880 section 6.8.7.
+    - On `202511` (FRR 10.4.1) and `202605` (FRR 10.5.4), `bfdd` keeps sending at the old interval when the interval increases while the session is Up, so this check fails. FRR 10.6 and later have the fix ([FRRouting/frr PR 20210](https://github.com/FRRouting/frr/pull/20210)). The automation marks this check as an expected failure on these branches with [sonic-net/sonic-buildimage#31686](https://github.com/sonic-net/sonic-buildimage/issues/31686).
   - `session-down` does not change.
 
 #### TC-2.8 BFD profile on a peer group
@@ -569,7 +571,7 @@ Unless a test case says otherwise:
   - the network address of each interface and loopback prefix, which is the DUT address of an IPv4 /31 link on `sonic-mgmt` topologies (for example 10.0.0.0 in `ansible/vars/topo_t1.yml`), and the Loopback0 address
   - the first host address of each VLAN prefix, which is the VLAN gateway
 
-  This is a product gap, tracked in [sonic-net/sonic-host-services#538](https://github.com/sonic-net/sonic-host-services/issues/538): `caclmgrd` should allow BFD whenever `bfdd` runs.
+  This is a product gap: `caclmgrd` should allow BFD whenever `bfdd` runs. It is tracked in [sonic-net/sonic-host-services#571](https://github.com/sonic-net/sonic-host-services/issues/571) for the default mode, in which the fixture starts `bfdd`, and in [sonic-net/sonic-host-services#538](https://github.com/sonic-net/sonic-host-services/issues/538) for frrcfgd mode and `software_bfd` (open fix: [sonic-net/sonic-host-services#542](https://github.com/sonic-net/sonic-host-services/pull/542)).
 - **Parametrize:** Local address type takes these values:
   - Loopback0 (multi-hop; requires the OVS flow prerequisite)
   - VLAN interface address (T0)
@@ -584,7 +586,7 @@ Unless a test case says otherwise:
   - After step 3 (master behavior):
     - There is no BFD ACCEPT rule.
     - Sessions whose DUT address matches an ip2me DROP rule stay Down, and their `control-packet-input` does not increase.
-    - The target behavior is that all sessions are Up without the rule. The automation marks this check as an expected failure with [sonic-net/sonic-host-services#538](https://github.com/sonic-net/sonic-host-services/issues/538), and removes the mark when the issue is fixed.
+    - The target behavior is that all sessions are Up without the rule. The automation marks this check as an expected failure with [sonic-net/sonic-host-services#571](https://github.com/sonic-net/sonic-host-services/issues/571) on `202511` and `202605`, and on other branches while the issue is open.
   - After step 4:
     - The ACCEPT rule is present before the ip2me DROP rules, for IPv4 and IPv6.
     - All sessions are Up, and `control-packet-input` increases for every session.
@@ -596,7 +598,7 @@ Unless a test case says otherwise:
   2. Re-add the rule with the fixture, and wait for the sessions to come Up.
   3. Add and remove an unrelated `CTRLPLANE` ACL table.
 - **Expected:**
-  - After step 1 (master behavior): `caclmgrd` re-renders the iptables rules without the BFD rule, and the sessions from TC-3.1 that depend on the rule go Down. The target behavior is that the rule is kept and the sessions stay Up. The automation marks this check as an expected failure with [sonic-net/sonic-host-services#538](https://github.com/sonic-net/sonic-host-services/issues/538).
+  - After step 1 (master behavior): `caclmgrd` re-renders the iptables rules without the BFD rule, and the sessions from TC-3.1 that depend on the rule go Down. The target behavior is that the rule is kept and the sessions stay Up. The automation marks this check as an expected failure with [sonic-net/sonic-host-services#571](https://github.com/sonic-net/sonic-host-services/issues/571) on `202511` and `202605`, and on other branches while the issue is open.
   - After step 2, the sessions are Up within 30 seconds.
   - After step 3, the result is the same as after step 1. The fixture re-adds the rule, and the sessions recover within 30 seconds.
 
@@ -745,6 +747,7 @@ In default mode, `bfdd` and the BFD configuration are not restored after a `bgp`
 - **Expected:**
   - All sessions return to Up within 30 seconds.
   - Each BGP neighbor is reset at most once.
+    - On all branches, bgpd keeps the cached BFD state Up while `bfdd` is down. When `bfdd` is back, the first Down of each new session resets BGP once more for every neighbor that re-established BGP while `bfdd` was down (`BFD down initiated`). The automation marks this check as an expected failure with [sonic-net/sonic-buildimage#31848](https://github.com/sonic-net/sonic-buildimage/issues/31848), and removes the mark when the issue is fixed.
   - No stale sessions remain.
 
 #### TC-6.2 bgp container restart
