@@ -261,8 +261,8 @@ def match_config_snapshot(duthost):
         cleanup_test_leases(duthost)
         if original_pools is not None and not wait_until(
                 KEA_CONVERGE_TIMEOUT, 2, 0, lambda: get_kea_pools_by_subnet(duthost) == original_pools):
-            logger.warning("Kea pools after restore differ from the original %s: %s",
-                           original_pools, get_kea_pools_by_subnet(duthost))
+            pytest.fail("Kea pools after restore differ from the original {}: {}".format(
+                original_pools, get_kea_pools_by_subnet(duthost)))
     finally:
         _restore_saved_config(duthost, saved_path)
         shutil.rmtree(local_dir, ignore_errors=True)
