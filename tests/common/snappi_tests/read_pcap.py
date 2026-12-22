@@ -1,4 +1,5 @@
 import logging
+import struct
 import dpkt
 from dpkt.utils import mac_to_str
 from scapy.all import PcapReader
@@ -10,6 +11,8 @@ PCAP_MAGIC_STANDARD = b'\xd4\xc3\xb2\xa1'   # little-endian standard pcap
 PCAP_MAGIC_STANDARD_BE = b'\xa1\xb2\xc3\xd4'  # big-endian standard pcap
 PCAP_MAGIC_NSEC = b'\x4d\x3c\xb2\xa1'         # little-endian nanosecond pcap
 PCAP_MAGIC_NSEC_BE = b'\xa1\xb2\x3c\x4d'      # big-endian nanosecond pcap
+PCAPNG_BT_PB = 2    # pcapng (obsolete) Packet Block
+PCAPNG_BT_EPB = 6   # pcapng Enhanced Packet Block
 
 
 def _open_pcap_reader(f):
@@ -161,6 +164,30 @@ def validate_pfc_frame_cisco(pfc_pcap_file, SAMPLE_SIZE=15000, UTIL_THRESHOLD=0.
     return True, None
 
 
+def _pcapng_ticks(pcap_file_name):
+    """Raw integer timestamp of every packet block in a pcapng file, in file order.
+
+    dpkt turns the 64-bit timestamp into float seconds using the interface's declared
+    resolution. A float near 1e12 only steps in 1/4096 s, so with a tgen that writes
+    nanosecond counts under a microsecond resolution, nearby packets collapse onto the
+    same float timestamp. Integer counts keep the real spacing.
+    """
+    with open(pcap_file_name, "rb") as f:
+        data = f.read()
+    endian = '<' if data[8:12] == b'\x4d\x3c\x2b\x1a' else '>'  # SHB byte-order magic
+    ticks = []
+    off = 0
+    while off + 12 <= len(data):
+        blk_type, blk_len = struct.unpack_from(endian + 'II', data, off)
+        if blk_len < 12:
+            break
+        if blk_type in (PCAPNG_BT_EPB, PCAPNG_BT_PB):  # the blocks dpkt yields packets from
+            ts_high, ts_low = struct.unpack_from(endian + 'II', data, off + 12)
+            ticks.append((ts_high << 32) | ts_low)
+        off += blk_len
+    return ticks
+
+
 def get_ipv4_pkts(pcap_file_name, protocol_num=61, with_ts=False):
     """
     Get IPv4 packets from the pcap/pcapng file
@@ -169,23 +196,26 @@ def get_ipv4_pkts(pcap_file_name, protocol_num=61, with_ts=False):
         pcap_file_name (str): name of the pcap/pcapng file to store captured packets
         protocol_num (int): protocol number to filter packets. See
                             https://en.wikipedia.org/wiki/List_of_IP_protocol_numbers
-        with_ts (bool): return (capture timestamp, packet) tuples instead of packets
+        with_ts (bool): return (capture timestamp, packet) tuples instead of packets. The
+                        timestamp is the raw integer count from the capture, in capture ticks;
+                        only differences between packets are meaningful.
 
     Returns:
         Captured IP packets (list)
     """
     f = open(pcap_file_name, "rb")
     pcap = dpkt.pcapng.Reader(f)
+    ticks = _pcapng_ticks(pcap_file_name) if with_ts else None
 
     logger.info("Reading packets from pcap file -> {}".format(pcap_file_name))
     logger.info("Extracting ethernet frames from pcap file")
 
     ip_pkts = []
-    for ts, pkt in pcap:
+    for idx, (_, pkt) in enumerate(pcap):
         eth = dpkt.ethernet.Ethernet(pkt)
         if isinstance(eth.data, dpkt.ip.IP):
             if eth.data.p == protocol_num:
-                ip_pkts.append((ts, eth.data) if with_ts else eth.data)
+                ip_pkts.append((ticks[idx], eth.data) if with_ts else eth.data)
 
     return ip_pkts
 

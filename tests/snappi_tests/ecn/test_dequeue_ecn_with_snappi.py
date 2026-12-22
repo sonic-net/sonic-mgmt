@@ -125,8 +125,9 @@ def test_dequeue_ecn(request,
     # On VOQ (Broadcom DNX) switches, when PFC is sent to the egress port, a few
     # packets build up in the egress block before congestion builds in the ingress
     # VOQ. ECN marking is done on dequeue from the ingress VOQ, based on the VOQ's
-    # congestion level at that moment, so packets already in the egress block are
-    # not marked once PFC is removed. run_ecn_test derives the count from the
+    # congestion level at that moment, so the marking of packets already in the
+    # egress block reflects the VOQ depth when they left it, not their place in the
+    # drain once PFC is removed; they are not judged. run_ecn_test derives the count from the
     # capture timeline (snappi_extra_params.egress_offset); it stays 0 on other
     # platforms, keeping the original first-packet check.
     egress_offset = snappi_extra_params.egress_offset

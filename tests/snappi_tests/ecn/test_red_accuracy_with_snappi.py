@@ -119,7 +119,8 @@ def test_red_accuracy(request,
     pytest_assert(len(ip_pkts_list) == num_iterations,
                   'Only capture {}/{} rounds of packets'.format(len(ip_pkts_list), num_iterations))
 
-    # Skip the first egress_offset packets: buffered in the egress port before the VOQ filled, never marked.
+    # Skip the first egress_offset packets: buffered in the egress port before the VOQ filled, so their
+    # marking reflects the VOQ depth when they left it, not the depth on this histogram's axis.
     egress_offset = snappi_extra_params.egress_offset
     if egress_offset:
         logger.info("Dropping first %d egress-buffered packets from the ECN histogram",
