@@ -36,6 +36,7 @@ from tests.common.utilities import wait_until
 from tests.redfish.redfish_utils import (
     BMCWEB_CONTAINER,
     bmcweb_pid,
+    BRIDGE_SERVICE,
     build_cert_chain,
     CA_CERT_NAME,
     cert_status,
@@ -142,7 +143,7 @@ def local_serial(path):
 def restore_session_port(duthost, port):
     """Put the Redfish port back to the one the session started on."""
     if port == DEFAULT_PORT:
-        duthost.shell('sonic-db-cli CONFIG_DB hdel "{}" port'.format(REDFISH_CONFIG_TABLE),
+        duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hdel "{}" port'.format(REDFISH_CONFIG_TABLE),
                       module_ignore_errors=True)
     else:
         db_set(duthost, "CONFIG_DB", REDFISH_CONFIG_TABLE, port=str(port))
@@ -269,9 +270,11 @@ class TestRedfishCertProvisioning:
         pytest_assert(rc == 0,
                       "CA hash symlink {}.0 missing from the truststore".format(ca_hash.strip()))
 
-        stdout, _, _ = bmc_exec(in_container("supervisorctl status bmcweb"))
-        pytest_assert("RUNNING" in stdout,
-                      "bmcweb is not running after provisioning: {}".format(stdout))
+        # The redfish container's critical processes: every Redfish resource depends on both.
+        for program in (BRIDGE_SERVICE, "bmcweb"):
+            state = program_state(bmc_duthost, program)
+            pytest_assert(state == "RUNNING",
+                          "{} is not running after provisioning: {}".format(program, state))
 
     def test_provisioned_state_is_recorded(self, bmc_tls_certs, bmc_exec):
         """Provisioning writes the marker and the staging stamp on the host mount."""
@@ -1027,9 +1030,9 @@ class TestRedfishConfiguredPaths:
         sit where the REST API server reads them. Configuring the paths later
         provisions it without a restart.
         """
-        bmc_duthost.shell('sonic-db-cli CONFIG_DB del "{}"'.format(REDFISH_CERTS_TABLE),
+        bmc_duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB del "{}"'.format(REDFISH_CERTS_TABLE),
                           module_ignore_errors=True)
-        bmc_duthost.shell('sonic-db-cli CONFIG_DB del "{}"'.format(REDFISH_CONFIG_TABLE),
+        bmc_duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB del "{}"'.format(REDFISH_CONFIG_TABLE),
                           module_ignore_errors=True)
         pytest_assert(unprovision(bmc_duthost),
                       "Device did not come up with no Redfish configuration")
@@ -1072,7 +1075,7 @@ class TestRedfishConfiguredPort:
 
     def test_default_port_is_443(self, bmc_duthost):
         """With no port configured, the API is published on the standard port."""
-        bmc_duthost.shell('sonic-db-cli CONFIG_DB del "{}"'.format(REDFISH_CONFIG_TABLE),
+        bmc_duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB del "{}"'.format(REDFISH_CONFIG_TABLE),
                           module_ignore_errors=True)
         pytest_assert(restart_service(bmc_duthost), "Device did not restart")
         pytest_assert(listening_port(bmc_duthost) == DEFAULT_PORT,

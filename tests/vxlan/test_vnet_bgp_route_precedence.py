@@ -270,7 +270,7 @@ def fixture_setUp(duthosts,
         data['loopback_v4'] = data['minigraph_facts']['minigraph_lo_interfaces'][1]['addr']
         data['loopback_v6'] = data['minigraph_facts']['minigraph_lo_interfaces'][0]['addr']
     asic_type = duthosts[rand_one_dut_hostname].facts["asic_type"]
-    if asic_type not in ["cisco-8000", "mellanox", "vpp"]:
+    if asic_type not in ["cisco", "cisco-8000", "mellanox", "vpp"]:
         pytest.skip(f"{asic_type} is not a supported platform for this test. "
                     f"Only support MNLX, CISCO and VPP platforms.")
 
@@ -907,7 +907,7 @@ class Test_VNET_BGP_route_Precedence():
             self.prefix_type = 'v4'
             self.prefix_mask = 24
             self.adv_mask = 24
-            if monitor_type == 'custom' and asic_type in ["cisco-8000", "mellanox"]:
+            if monitor_type == 'custom' and asic_type in ["cisco", "cisco-8000", "mellanox"]:
                 self.adv_mask = 24
             elif monitor_type == 'custom':
                 self.adv_mask = 16
@@ -915,7 +915,7 @@ class Test_VNET_BGP_route_Precedence():
             self.prefix_type = 'v6'
             self.adv_mask = 64
             self.prefix_mask = 64
-            if monitor_type == 'custom' and asic_type in ["cisco-8000", "mellanox"]:
+            if monitor_type == 'custom' and asic_type in ["cisco", "cisco-8000", "mellanox"]:
                 self.adv_mask = 64
             elif monitor_type == 'custom':
                 self.adv_mask = 60

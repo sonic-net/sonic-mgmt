@@ -11,6 +11,7 @@ from .syslog_utils import create_vrf, remove_vrf, capture_syslog_packets, \
 from tests.common.utilities import wait_until
 from tests.common.helpers.syslog_helpers import add_syslog_server, del_syslog_server, is_mgmt_vrf_enabled
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.plugins.memory_utilization.memory_utilization import MemoryMonitor
 from tests.common.reboot import reboot, SONIC_SSH_PORT, SONIC_SSH_REGEX
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network, IPv6Network
 from tests.common.fixtures.duthost_utils import backup_and_restore_config_db_on_duts  # noqa F401
@@ -23,6 +24,7 @@ logger = logging.getLogger(__name__)
 pytestmark = [
     pytest.mark.topology("any")
 ]
+
 
 DEFAULT_VRF_IP_ADDRESSES = {"ipv4": {"syslog_server_ip": "100.100.100.1", "syslog_server_mac": "90:90:90:90:90:01",
                                      "source_ip": "100.100.100.2/24"},
@@ -150,7 +152,7 @@ def skip_ssip_reboot_test_when_dut_mgmt_network_is_sub_network_forced_mgmt(dutho
     assert dut_mgmt_network, "Not find mgmt interface eth0"
 
     cmd_get_forced_mgmt_network_info = \
-        f'redis-cli -n 4 hget \"MGMT_INTERFACE|eth0|{dut_mgmt_network}\" forced_mgmt_routes@'
+        f'sonic-db-cli -s CONFIG_DB hget \"MGMT_INTERFACE|eth0|{dut_mgmt_network}\" forced_mgmt_routes@'
     forced_mgmt_routes_info = duthost.shell(cmd_get_forced_mgmt_network_info)["stdout"]
     forced_mgmt_routes_info_list = forced_mgmt_routes_info.split(",") if forced_mgmt_routes_info else []
 
@@ -310,6 +312,11 @@ class TestSSIP:
         if syslog_config_list:
             for syslog_config in syslog_config_list:
                 del_syslog_server(self.duthost, syslog_server_ip=syslog_config["server ip"])
+
+        memory_monitor = MemoryMonitor(ansible_host=self.duthost)
+        validate_output = memory_monitor.execute_command("sudo monit validate")
+        memory_monitor.record_monit_baseline_from_validate_output(validate_output)
+        memory_monitor.read_monit_status_with_freshness_retry("sudo monit status", enable_retry=True)
 
     def configure_data_vrf_test_data(self, routed_interfaces):
         """
@@ -825,7 +832,7 @@ class TestSSIP:
                 port, vrf_list=vrf_list, is_set_source=is_set_source, is_set_vrf=is_set_vrf)
 
         with allure.step("Configure protocol and verify"):
-            self.duthost.shell('sonic-db-cli CONFIG_DB hset "SYSLOG_SERVER|{0}" "protocol" "tcp"'
+            self.duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hset "SYSLOG_SERVER|{0}" "protocol" "tcp"'
                                .format(default_vrf_rsyslog_ip))
 
         with allure.step("Check interface of {} send syslog msg ".format(routed_interfaces[0])):
@@ -844,7 +851,7 @@ class TestSSIP:
             filter_regex = 'sonic'
             logging_data = [(logger_flags, filter_regex)]
             self.duthost.shell(
-                'sonic-db-cli CONFIG_DB hset "SYSLOG_SERVER|{0}" '
+                'sonic-db-cli -s --authenticate CONFIG_DB hset "SYSLOG_SERVER|{0}" '
                 '"filter_type" "include" "filter_regex" {1}'
                 .format(default_vrf_rsyslog_ip, filter_regex)
             )
@@ -859,13 +866,13 @@ class TestSSIP:
                                              is_set_source=is_set_source, logging_data=logging_data)
 
         with allure.step("Remove include filter and verify"):
-            self.duthost.shell('sonic-db-cli CONFIG_DB hdel '
+            self.duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hdel '
                                '"SYSLOG_SERVER|{0}" "filter_type"'.format(default_vrf_rsyslog_ip))
 
         with allure.step("Configure exclude filter and verify"):
             filter_regex = 'aa'
             self.duthost.shell(
-                'sonic-db-cli CONFIG_DB hset'
+                'sonic-db-cli -s --authenticate CONFIG_DB hset'
                 ' "SYSLOG_SERVER|{0}" "filter_type" "exclude" "filter_regex" {1}'
                 .format(default_vrf_rsyslog_ip, filter_regex)
             )
@@ -880,11 +887,11 @@ class TestSSIP:
                                           is_set_source=is_set_source, logging_data=logging_data)
 
         with allure.step("Remove exclude filter and verify"):
-            self.duthost.shell('sonic-db-cli CONFIG_DB hdel '
+            self.duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hdel '
                                '"SYSLOG_SERVER|{0}" "filter_type"'.format(default_vrf_rsyslog_ip))
 
         with allure.step("Change severity level to notice"):
-            self.duthost.shell('sonic-db-cli CONFIG_DB hset'
+            self.duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hset'
                                ' "SYSLOG_SERVER|{0}" "severity" "notice"'.format(default_vrf_rsyslog_ip))
 
         with allure.step("Check interface of {} will not send syslog msg due to severity level".format(

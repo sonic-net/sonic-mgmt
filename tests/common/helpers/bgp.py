@@ -46,7 +46,7 @@ def get_db_cli_prefix(duthost, asic_index):
 
     Example::
 
-        sonic-db-cli                  # single-ASIC / default namespace
+        sonic-db-cli -s               # single-ASIC / default namespace
         sonic-db-cli -n asic1         # multi-ASIC, namespace asic1
     """
     return get_db_cli_prefix_for_namespace(get_asic_namespace(duthost, asic_index))
@@ -57,7 +57,7 @@ def get_db_cli_prefix_for_namespace(namespace):
     resolved ``namespace`` (e.g. helpers that take a ``namespace`` parameter
     rather than an ``asic_index``).
     """
-    return "sonic-db-cli {}".format(namespace_cli_arg(namespace)).rstrip()
+    return "sonic-db-cli {}".format(namespace_cli_arg(namespace) or "-s")
 
 
 def get_asic_config_facts(duthost, asic_index):
@@ -220,13 +220,17 @@ class BGPNeighbor(object):
 
         self.duthost = duthost
         self.ptfhost = ptfhost
-        self.ptfip = ptfhost.mgmt_ip
+        self.ptfip = ptfhost.mgmt_ip.split("/", 1)[0]
         self.name = name
         self.ip = neighbor_ip
         self.asn = neighbor_asn
         self.peer_ip = dut_ip
         self.peer_asn = dut_asn
         self.port = port
+        http_host = self.ptfip
+        if ":" in http_host and not http_host.startswith("["):
+            http_host = "[{}]".format(http_host)
+        self.http_api_url = "http://{}:{}".format(http_host, self.port)
         self.type = neigh_type
         self.namespace = namespace
         self.is_passive = is_passive
@@ -318,8 +322,9 @@ class BGPNeighbor(object):
             )
         elif not self.is_passive:
             asichost = self.duthost.asic_instance_from_namespace(self.namespace)
-            asichost.run_sonic_db_cli_cmd("CONFIG_DB del 'BGP_NEIGHBOR|{}'".format(self.ip))
-            asichost.run_sonic_db_cli_cmd("CONFIG_DB del 'DEVICE_NEIGHBOR_METADATA|{}'".format(self.name))
+            asichost.run_sonic_db_cli_cmd("CONFIG_DB del 'BGP_NEIGHBOR|{}'".format(self.ip), authenticate=True)
+            asichost.run_sonic_db_cli_cmd(
+                "CONFIG_DB del 'DEVICE_NEIGHBOR_METADATA|{}'".format(self.name), authenticate=True)
 
         self.ptfhost.exabgp(name=self.name, state="absent")
 
@@ -328,7 +333,7 @@ class BGPNeighbor(object):
         msg = "neighbor {} teardown 3"
         msg = msg.format(self.peer_ip)
         logging.debug("teardown session: %s", msg)
-        url = "http://%s:%d" % (self.ptfip, self.port)
+        url = self.http_api_url
         resp = requests.post(url, data={"commands": msg}, proxies={"http": None, "https": None})
         logging.debug("teardown session return: %s" % resp)
         assert resp.status_code == 200, (
@@ -350,7 +355,8 @@ class BGPNeighbor(object):
             for asichost in self.duthost.asics:
                 if asichost.namespace == self.namespace:
                     logging.debug("update CONFIG_DB admin_status to down on {}".format(asichost.namespace))
-                    asichost.run_sonic_db_cli_cmd("CONFIG_DB hset 'BGP_NEIGHBOR|{}' admin_status down".format(self.ip))
+                    asichost.run_sonic_db_cli_cmd(
+                        "CONFIG_DB hset 'BGP_NEIGHBOR|{}' admin_status down".format(self.ip), authenticate=True)
 
     def announce_route(self, route):
         if "aspath" in route:
@@ -359,7 +365,7 @@ class BGPNeighbor(object):
             msg = "announce route {prefix} next-hop {nexthop}"
         msg = msg.format(**route)
         logging.debug("announce route: %s", msg)
-        url = "http://%s:%d" % (self.ptfip, self.port)
+        url = self.http_api_url
         resp = requests.post(url, data={"commands": msg}, proxies={"http": None, "https": None})
         logging.debug("announce return: %s", resp)
         assert resp.status_code == 200, (
@@ -375,7 +381,7 @@ class BGPNeighbor(object):
             msg = "withdraw route {prefix} next-hop {nexthop}"
         msg = msg.format(**route)
         logging.debug("withdraw route: %s", msg)
-        url = "http://%s:%d" % (self.ptfip, self.port)
+        url = self.http_api_url
         resp = requests.post(url, data={"commands": msg}, proxies={"http": None, "https": None})
         logging.debug("withdraw return: %s", resp)
         assert resp.status_code == 200, (
@@ -401,7 +407,7 @@ class BGPNeighbor(object):
 
         full_cmd = ";".join(commands)
 
-        url = "http://%s:%d" % (self.ptfip, self.port)
+        url = self.http_api_url
         resp = requests.post(url, data={"commands": full_cmd}, proxies={"http": None, "https": None})
         logging.debug("announce return: %s", resp)
         assert resp.status_code == 200, (
@@ -427,7 +433,7 @@ class BGPNeighbor(object):
 
         full_cmd = ";".join(commands)
 
-        url = "http://%s:%d" % (self.ptfip, self.port)
+        url = self.http_api_url
         resp = requests.post(url, data={"commands": full_cmd}, proxies={"http": None, "https": None})
         logging.debug("announce return: %s", resp)
         assert resp.status_code == 200, (

@@ -20,10 +20,11 @@ def test_redis_save_disabled(duthosts, rand_one_dut_hostname):
     """
     duthost = duthosts[rand_one_dut_hostname]
 
-    save_config_json = duthost.command(argv=["redis-cli", "--json", "CONFIG", "GET", "save"])["stdout"]
-    save_config = json.loads(save_config_json)
-    pytest_assert(save_config["save"] == "", "Redis should not be persisting contents to disk, save config is {}"
-                  .format(save_config["save"]))
+    save_config_json = duthost.command(
+        argv=["sonic-db-cli", "-s", "--json", "CONFIG_DB", "CONFIG", "GET", "save"])["stdout"]
+    save_config = json.loads(save_config_json)[1]
+    pytest_assert(save_config == "", "Redis should not be persisting contents to disk, save config is {}"
+                  .format(save_config))
 
 
 def test_redis_database_count(duthosts, rand_one_dut_hostname):
@@ -32,10 +33,11 @@ def test_redis_database_count(duthosts, rand_one_dut_hostname):
     """
     duthost = duthosts[rand_one_dut_hostname]
 
-    database_config_json = duthost.command(argv=["redis-cli", "--json", "CONFIG", "GET", "databases"])["stdout"]
-    database_config = json.loads(database_config_json)
-    pytest_assert(database_config["databases"] == "100", "Redis is configured to support {} instead of 100 databases"
-                  .format(database_config["databases"]))
+    database_config_json = duthost.command(
+        argv=["sonic-db-cli", "-s", "--json", "CONFIG_DB", "CONFIG", "GET", "databases"])["stdout"]
+    database_config = json.loads(database_config_json)[1]
+    pytest_assert(database_config == "100", "Redis is configured to support {} instead of 100 databases"
+                  .format(database_config))
 
 
 def test_redis_unix_socket(duthosts, rand_one_dut_hostname):
@@ -44,7 +46,8 @@ def test_redis_unix_socket(duthosts, rand_one_dut_hostname):
     """
     duthost = duthosts[rand_one_dut_hostname]
 
-    unixsocket_config_json = duthost.command(argv=["redis-cli", "--json", "CONFIG", "GET", "unixsocket"])["stdout"]
-    unixsocket_config = json.loads(unixsocket_config_json)
-    pytest_assert(unixsocket_config["unixsocket"] == "/var/run/redis/redis.sock",
+    unixsocket_config_json = duthost.command(
+        argv=["sonic-db-cli", "-s", "--json", "CONFIG_DB", "CONFIG", "GET", "unixsocket"])["stdout"]
+    unixsocket_config = json.loads(unixsocket_config_json)[1]
+    pytest_assert(unixsocket_config == "/var/run/redis/redis.sock",
                   "Redis unixsocket is not configured correctly")
