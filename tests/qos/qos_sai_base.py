@@ -151,7 +151,7 @@ class QosBase:
         yield dut_test_params_qos
 
     def runPtfTest(self, ptfhost, testCase='', testParams={}, relax=False, pdb=False,
-                   skip_pcap=False, test_subdir='py3'):
+                   skip_pcap=False, test_subdir='py3', timeout=1850):
         """
             Runs QoS SAI test case on PTF host
 
@@ -159,6 +159,7 @@ class QosBase:
                 ptfhost (AnsibleHost): Packet Test Framework (PTF)
                 testCase (str): SAI tests test case name
                 testParams (dict): Map of test params required by testCase
+                timeout (int): PTF case timeout in seconds (default: 1850)
                 relax (bool): Relax ptf verify packet requirements (default: False)
                 skip_pcap (bool): Skip pcap file generation to avoid OOM with high packet counts (default: False)
 
@@ -189,7 +190,7 @@ class QosBase:
             qlen=10000,
             is_python3=True,
             relax=relax,
-            timeout=1850,
+            timeout=timeout,
             socket_recv_size=16384,
             custom_options=custom_options,
             pdb=pdb,
@@ -202,6 +203,11 @@ class QosSaiBase(QosBase):
         QosSaiBase contains collection of pytest fixtures that ready the
         testbed for QoS SAI test cases.
     """
+
+    @staticmethod
+    def skip_test_on_no_lossless_pg(portSpeedCableLength):
+        if portSpeedCableLength == "0_0m":
+            pytest.skip("No lossless buffer priority group is configured")
 
     def __computeBufferThreshold(self, dut_asic, bufferProfile):
         """
@@ -386,14 +392,34 @@ class QosSaiBase(QosBase):
             keystr = "{0}|{1}|{2}".format(table, port, priorityGroup)
             bufkeystr = "BUFFER_PROFILE|"
 
+        single_queue = table in ("BUFFER_QUEUE", "BUFFER_QUEUE_TABLE") and str(priorityGroup).isdigit()
+        profile_content = dut_asic.run_redis_cmd(argv=["redis-cli", "-n", db, "HGET", keystr, "profile"])
+        if single_queue and not any(profile_content):
+            # Redis does not resolve a queue number to its containing range key.
+            separator = ":" if db == "0" else "|"
+            key_prefix = keystr.rsplit(separator, 1)[0]
+            range_keys = []
+            for key in dut_asic.run_redis_cmd(argv=["redis-cli", "-n", db, "KEYS", key_prefix + separator + "*"]):
+                if not key.startswith(key_prefix + separator):
+                    continue
+                queue_range = key[len(key_prefix + separator):]
+                if re.fullmatch(r"\d+-\d+", queue_range):
+                    low, high = map(int, queue_range.split("-"))
+                    if low <= int(priorityGroup) <= high:
+                        range_keys.append(key)
+            pytest_assert(len(range_keys) == 1,
+                          "Expected one buffer queue range for '{}', found {}".format(keystr, range_keys))
+            keystr = range_keys[0]
+            profile_content = dut_asic.run_redis_cmd(argv=["redis-cli", "-n", db, "HGET", keystr, "profile"])
+            pytest_assert(any(profile_content), "Missing buffer profile binding for '{}'".format(keystr))
+
         if check_qos_db_fv_reference_with_table(dut_asic):
-            out = dut_asic.run_redis_cmd(argv=["redis-cli", "-n", db, "HGET", keystr, "profile"])[0]
+            out = profile_content[0]
             if six.PY2:
                 bufferProfileName = out.encode("utf-8").translate(None, "[]")
             else:
                 bufferProfileName = out.translate({ord(i): None for i in '[]'})
         else:
-            profile_content = dut_asic.run_redis_cmd(argv=["redis-cli", "-n", db, "HGET", keystr, "profile"])
             if profile_content:
                 bufferProfileName = bufkeystr + profile_content[0]
             else:
@@ -416,6 +442,8 @@ class QosSaiBase(QosBase):
         result = dut_asic.run_redis_cmd(
             argv=["redis-cli", "-n", db, "HGETALL", bufferProfileName]
         )
+        if single_queue:
+            pytest_assert(result, "Buffer profile '{}' is empty or missing".format(bufferProfileName))
         it = iter(result)
         bufferProfile = dict(list(zip(it, it)))
         bufferProfile.update({"profileName": bufferProfileName})

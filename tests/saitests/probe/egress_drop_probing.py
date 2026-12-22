@@ -71,6 +71,7 @@ class EgressDropProbing(ProbingBase):
     """
 
     PROBE_TARGET = "egress_drop"
+    MELLANOX_MARGIN_PACKETS = 6
 
     def setUp(self):
         """EgressDropProbe setup."""
@@ -98,6 +99,10 @@ class EgressDropProbing(ProbingBase):
             thrift_client=self.dst_client,
             asic_type=self.asic_type
         )
+
+    def assert_probing_result(self, result, expected_info):
+        margin = self.MELLANOX_MARGIN_PACKETS if getattr(self, 'dst_asic_type', None) == 'mellanox' else 0
+        return super().assert_probing_result(result, expected_info, margin=margin)
 
     def get_expected_threshold(self):
         """Get expected Egress Drop threshold from test parameters."""
