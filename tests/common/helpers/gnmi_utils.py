@@ -2,6 +2,8 @@ import ipaddress
 import logging
 import os
 import re
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
@@ -516,31 +518,64 @@ def wait_for_gnmi_server(duthost, cert_dir=".", timeout=30, interval=3):
 
     cert_dir holds gnmiCA.pem, gnmiclient.crt and gnmiclient.key.
     """
-    # pygnmi is only needed here; importing it lazily keeps this module importable from
-    # tests/conftest.py (via gnmi_setup) on hosts without pygnmi.
-    from tests.common.pygnmi_client import PygnmiClient
-
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
-    # A short timeout, so a failed attempt returns in time for wait_until to retry: pygnmi waits
-    # up to twice the timeout for a channel before failing.
-    client = PygnmiClient(
-        duthost.mgmt_ip,
-        env.gnmi_port,
-        ca_cert=os.path.abspath(os.path.join(cert_dir, "gnmiCA.pem")),
-        client_cert=os.path.abspath(os.path.join(cert_dir, "gnmiclient.crt")),
-        client_key=os.path.abspath(os.path.join(cert_dir, "gnmiclient.key")),
-        timeout=3,
-        connect=False,
+    # Keep pygnmi's protobuf descriptors out of pytest's process. SAI validation loads a
+    # separately generated gNMI stub later in setup_connection(), and both descriptor sets
+    # register gnmi_ext.ExtensionID in the default pool. The child still probes the external
+    # DUT management address with the locally generated client certificates.
+    probe_script = (
+        "import sys; "
+        "from tests.common.pygnmi_client import PygnmiClient; "
+        "host, port, ca_cert, client_cert, client_key = sys.argv[1:]; "
+        "client = PygnmiClient(host, int(port), ca_cert=ca_cert, client_cert=client_cert, "
+        "client_key=client_key, timeout=3, connect=False); "
+        "client.capabilities()"
     )
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    probe_args = [
+        sys.executable,
+        "-c",
+        probe_script,
+        str(duthost.mgmt_ip),
+        str(env.gnmi_port),
+        os.path.abspath(os.path.join(cert_dir, "gnmiCA.pem")),
+        os.path.abspath(os.path.join(cert_dir, "gnmiclient.crt")),
+        os.path.abspath(os.path.join(cert_dir, "gnmiclient.key")),
+    ]
+    # Pygnmi may spend up to twice its 3s RPC timeout opening a channel; allow startup margin.
+    probe_process_timeout = 10
+    last_probe_error = ["No Capabilities probe completed"]
 
     def server_accepts_certs():
-        client.capabilities()
-        return True
+        try:
+            result = subprocess.run(
+                probe_args,
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                timeout=probe_process_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            last_probe_error[0] = "Capabilities probe subprocess exceeded {} seconds".format(
+                probe_process_timeout)
+            return False
+        except OSError as exc:
+            last_probe_error[0] = str(exc)
+            return False
+        if result.returncode == 0:
+            return True
+        last_probe_error[0] = (result.stderr or result.stdout).strip()[-2000:]
+        if not last_probe_error[0]:
+            last_probe_error[0] = "Capabilities probe exited with status {}".format(result.returncode)
+        return False
 
-    pytest_assert(
-        wait_until(timeout, interval, 0, server_accepts_certs),
-        "gNMI server did not accept the client certs",
-    )
+    server_ready = wait_until(timeout, interval, 0, server_accepts_certs)
+    if not server_ready:
+        logger.error("Last external gNMI Capabilities probe failed: %s", last_probe_error[0])
+        dump_gnmi_log(duthost)
+        dump_system_status(duthost)
+        pytest_assert(False, "gNMI server did not accept the client certs")
 
 
 def ensure_gnmi_insecure_mode(duthost):

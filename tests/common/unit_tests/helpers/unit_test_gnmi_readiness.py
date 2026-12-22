@@ -6,10 +6,11 @@ Run with python3 -m pytest --noconftest --confcutdir=tests/common/unit_tests \
 
 import ast
 import os
+import subprocess
 import sys
 import traceback
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -33,57 +34,73 @@ def _assert(condition, message):
 
 
 @pytest.fixture
-def server(monkeypatch):
+def server():
     # Run the real wait_until and wait_for_gnmi_server with a clock that charges each failed
-    # Capabilities RPC the client timeout, against a server that answers from ready_at on.
+    # external Capabilities probe, against a server that answers from ready_at on.
     clock = SimpleNamespace(now=0.0)
 
     def advance(seconds):
         clock.now += seconds
 
-    state = SimpleNamespace(ready_at=0, attempts=[], clients=[])
+    state = SimpleNamespace(ready_at=0, attempts=[], commands=[], timeout_next=False)
 
-    class FakeClient:
-        def __init__(self, host, port, **kwargs):
-            state.clients.append((host, port, kwargs))
+    def run_probe(command, **kwargs):
+        state.commands.append((command, kwargs))
+        state.attempts.append(clock.now)
+        if state.timeout_next:
+            state.timeout_next = False
+            advance(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if clock.now < state.ready_at:
+            advance(6)
+            return SimpleNamespace(returncode=1, stdout="", stderr="failed to connect to all addresses")
+        return SimpleNamespace(returncode=0, stdout="Capabilities succeeded", stderr="")
 
-        def capabilities(self):
-            state.attempts.append(clock.now)
-            if clock.now < state.ready_at:
-                advance(state.clients[-1][2]["timeout"] * 2)
-                raise RuntimeError("failed to connect to all addresses")
-            return {"gnmi_version": "0.7.0"}
-
-    pygnmi_client = ModuleType("tests.common.pygnmi_client")
-    pygnmi_client.PygnmiClient = FakeClient
-    monkeypatch.setitem(sys.modules, "tests.common.pygnmi_client", pygnmi_client)
-
+    logger = Mock()
+    dump_gnmi_log = Mock()
+    dump_system_status = Mock()
     namespace = {
-        "logger": Mock(), "pytest": pytest, "sys": sys, "traceback": traceback, "os": os,
+        "logger": logger, "pytest": pytest, "sys": sys, "traceback": traceback, "os": os,
+        "subprocess": SimpleNamespace(run=run_probe, TimeoutExpired=subprocess.TimeoutExpired),
+        "__file__": str(COMMON_DIR / "helpers" / "gnmi_utils.py"),
         "time": SimpleNamespace(time=lambda: clock.now, sleep=advance),
         "pytest_assert": _assert,
+        "dump_gnmi_log": dump_gnmi_log,
+        "dump_system_status": dump_system_status,
         "GNMIEnvironment": Mock(return_value=SimpleNamespace(gnmi_port=50052)),
     }
     _load_functions(COMMON_DIR / "utilities.py", ["wait_until"], namespace)
     _load_functions(COMMON_DIR / "helpers" / "gnmi_utils.py", ["wait_for_gnmi_server"], namespace)
     state.wait = namespace["wait_for_gnmi_server"]
     state.dut = SimpleNamespace(mgmt_ip="10.0.0.1")
+    state.dump_gnmi_log = dump_gnmi_log
+    state.dump_system_status = dump_system_status
     return state
 
 
 def test_retries_until_server_accepts_certs(server):
     server.ready_at = 20
+    pygnmi_module_before = sys.modules.get("tests.common.pygnmi_client")
 
     server.wait(server.dut, "/tmp/gnmi_certificates")
+    assert sys.modules.get("tests.common.pygnmi_client") is pygnmi_module_before
     assert server.attempts == [0, 9, 18, 27]
-    host, port, kwargs = server.clients[0]
-    assert (host, port) == ("10.0.0.1", 50052)
+    command, kwargs = server.commands[0]
+    assert command[:2] == [sys.executable, "-c"]
+    assert "PygnmiClient" in command[2]
+    assert command[3:] == [
+        "10.0.0.1",
+        "50052",
+        "/tmp/gnmi_certificates/gnmiCA.pem",
+        "/tmp/gnmi_certificates/gnmiclient.crt",
+        "/tmp/gnmi_certificates/gnmiclient.key",
+    ]
     assert kwargs == {
-        "ca_cert": "/tmp/gnmi_certificates/gnmiCA.pem",
-        "client_cert": "/tmp/gnmi_certificates/gnmiclient.crt",
-        "client_key": "/tmp/gnmi_certificates/gnmiclient.key",
-        "timeout": 3,
-        "connect": False,
+        "cwd": str(TESTS_DIR.parent),
+        "capture_output": True,
+        "text": True,
+        "timeout": 10,
+        "check": False,
     }
 
 
@@ -93,11 +110,21 @@ def test_fails_when_server_never_accepts_certs(server):
     with pytest.raises(pytest.fail.Exception, match="gNMI server did not accept the client certs"):
         server.wait(server.dut, "/tmp/gnmi_certificates", timeout=30)
     assert server.attempts == [0, 9, 18, 27]
+    server.dump_gnmi_log.assert_called_once_with(server.dut)
+    server.dump_system_status.assert_called_once_with(server.dut)
 
 
 def test_default_cert_dir_is_working_directory(server):
     server.wait(server.dut)
-    assert server.clients[0][2]["ca_cert"] == os.path.abspath("gnmiCA.pem")
+    assert server.commands[0][0][5] == os.path.abspath("gnmiCA.pem")
+
+
+def test_retries_after_probe_process_timeout(server):
+    server.timeout_next = True
+
+    server.wait(server.dut, "/tmp/gnmi_certificates")
+
+    assert server.attempts == [0, 13]
 
 
 @pytest.fixture
