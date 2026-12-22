@@ -459,7 +459,10 @@ def test_tc18_ignore_result_for_frr_policy_validation():
     policy = {
         "ztp": {
             "01-frr-config": {
-                "files": [{"url": {"source": "http://127.0.0.1:9/does_not_exist_frr.conf", "destination": "/etc/sonic/frr/frr.conf"}}],
+                "files": [{"url": {
+                    "source": "http://127.0.0.1:9/does_not_exist_frr.conf",
+                    "destination": "/etc/sonic/frr/frr.conf",
+                }}],
                 "ignore-result": True,
             }
         }
@@ -1514,4 +1517,3 @@ def test_tc36_option_timestamp_payload():
     pytest_assert(payload["ztp"].get("timestamp"), "ZTP root timestamp missing")
     pytest_assert(payload["ztp"]["01-step"].get("timestamp"), "Step timestamp missing")
     _assert_payload_json_roundtrips(payload)
-
