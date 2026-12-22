@@ -1,5 +1,4 @@
 from enum import Enum
-import json
 import logging
 import pytest
 import time
@@ -107,25 +106,22 @@ def setup_ntp_context(ptfhost, duthost, ptf_use_ipv6):
     # setup ntp on dut to sync with ntp server
     config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
     ntp_servers = config_facts.get('NTP_SERVER', {})
-    ptf_ntp_server = ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip
-
-    # Remove the existing servers with one command, so that the NTP service restarts only once.
-    if ntp_servers:
-        _change_ntp_servers(duthost, "sonic-db-cli CONFIG_DB DEL %s" % " ".join(
-            "'NTP_SERVER|%s'" % ntp_server for ntp_server in ntp_servers))
-    _change_ntp_servers(duthost, "config ntp add %s %s" % (
-        "--iburst" if ntp_add_iburst_present else "", ptf_ntp_server))
+    _change_ntp_servers(
+        duthost,
+        ["config ntp del %s" % ntp_server for ntp_server in ntp_servers] +
+        ["config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "",
+                                   ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip)])
 
     try:
         yield
     finally:
         restore_ntp_context(
-            ptfhost, duthost, ptf_ntp_server, ntp_conf_path, ntp_service_name,
-            ntp_servers, ntp_conf_backup_path)
+            ptfhost, duthost, ptf_use_ipv6, ntp_conf_path, ntp_service_name,
+            ntp_servers, ntp_add_iburst_present, ntp_conf_backup_path)
 
 
-def _change_ntp_servers(duthost, command):
-    """Run a command that changes NTP_SERVER on the DUT and wait for the NTP service to restart.
+def _change_ntp_servers(duthost, commands):
+    """Run 'config ntp' commands on the DUT, waiting for the NTP service to restart after each one.
 
     hostcfgd restarts the NTP service in the background after every change. If the next change, or a
     restart done by the test, overlaps with that restart, chrony can hit its start rate limit, get
@@ -141,15 +137,17 @@ def _change_ntp_servers(duthost, command):
         state = get_service_state()
         return state["ActiveState"] == "active" and state["InvocationID"] != old_invocation_id
 
-    invocation_id = get_service_state()["InvocationID"]
-    duthost.command(command)
-    if not wait_until(30, 1, 0, is_restarted, invocation_id):
-        logger.warning("%s on %s did not restart within 30 seconds of '%s'", ntp_service, duthost.hostname, command)
+    for command in commands:
+        invocation_id = get_service_state()["InvocationID"]
+        duthost.command(command)
+        if not wait_until(30, 1, 0, is_restarted, invocation_id):
+            logger.warning("%s on %s did not restart within 30 seconds of '%s'",
+                           ntp_service, duthost.hostname, command)
 
 
 def restore_ntp_context(
-        ptfhost, duthost, ptf_ntp_server, ntp_conf_path, ntp_service_name,
-        ntp_servers, ntp_conf_backup_path):
+        ptfhost, duthost, ptf_use_ipv6, ntp_conf_path, ntp_service_name,
+        ntp_servers, ntp_add_iburst_present, ntp_conf_backup_path):
     """Restore PTF and DUT NTP configuration after setup_ntp_context."""
     # stop ntp server
     ptfhost.service(name=ntp_service_name, state="stopped")
@@ -161,9 +159,11 @@ def restore_ntp_context(
     ptfhost.command("mv -f {} {}".format(ntp_conf_backup_path, ntp_conf_path))
 
     # reset ntp client configuration
-    _change_ntp_servers(duthost, "config ntp del %s" % ptf_ntp_server)
-    if ntp_servers:
-        _change_ntp_servers(duthost, "sonic-cfggen -a '%s' --write-to-db" % json.dumps({"NTP_SERVER": ntp_servers}))
+    _change_ntp_servers(
+        duthost,
+        ["config ntp del %s" % (ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip)] +
+        ["config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "", ntp_server)
+         for ntp_server in ntp_servers])
     # The time jump leads to exception in lldp_syncd. The exception has been handled by lldp_syncd,
     # but it will leave error messages in syslog, which will cause subsequent test cases to fail.
     # So we need to wait for a while to make sure the error messages are flushed.
