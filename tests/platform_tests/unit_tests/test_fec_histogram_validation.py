@@ -39,6 +39,25 @@ def test_fec_histogram_reports_unavailable_configured_bins(
         )
 
 
+@pytest.mark.parametrize("snapshot_name", ["current", "previous"])
+@pytest.mark.parametrize("row", [{"codewords": "N/A"}, {"codewords": "invalid"}, {}])
+def test_fec_histogram_reports_invalid_codewords(monkeypatch, snapshot_name, row):
+    """Identify an invalid or missing critical counter in either snapshot."""
+    current = [{"codewords": "0"}, {"codewords": "0"}]
+    previous = [{"codewords": "0"}, {"codewords": "0"}]
+    snapshots = {"current": current, "previous": previous}
+    snapshots[snapshot_name][1] = row
+    monkeypatch.setattr(test_intf_fec, "get_fec_histogram", lambda *args, **kwargs: current)
+
+    with pytest.raises(pytest.fail.Exception) as exc:
+        test_intf_fec.validate_fec_histogram(object(), "Ethernet0", False, previous, critical_bins=[1])
+
+    assert str(exc.value) == (
+        f"Invalid FEC histogram codewords for interface Ethernet0, {snapshot_name} snapshot, bin 1: "
+        f"{row.get('codewords')!r}"
+    )
+
+
 def test_fec_histogram_accepts_highest_available_bin(monkeypatch):
     histogram = [{"codewords": "0"}] * 8
     monkeypatch.setattr(test_intf_fec, "get_fec_histogram", lambda *args, **kwargs: histogram)
