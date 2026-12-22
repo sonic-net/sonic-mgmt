@@ -299,14 +299,6 @@ class TestQosProbe(QosSaiBase):
         if "pkts_num_egr_mem" in list(qosConfig.keys()):
             testParams["pkts_num_egr_mem"] = qosConfig["pkts_num_egr_mem"]
 
-        if dutTestParams["basicParams"].get("platform_asic", None) == "cisco-8000" \
-                and not get_src_dst_asic_and_duts["src_long_link"] and get_src_dst_asic_and_duts["dst_long_link"]:
-            if "pkts_num_egr_mem_short_long" in list(qosConfig.keys()):
-                testParams["pkts_num_egr_mem"] = qosConfig["pkts_num_egr_mem_short_long"]
-            else:
-                pytest.skip(
-                    "pkts_num_egr_mem_short_long is missing in yaml file ")
-
         if "pkts_num_margin" in list(qosConfig[xoffProfile].keys()):
             testParams["pkts_num_margin"] = qosConfig[xoffProfile]["pkts_num_margin"]
 
@@ -412,14 +404,6 @@ class TestQosProbe(QosSaiBase):
 
         if "pkts_num_egr_mem" in list(qosConfig.keys()):
             testParams["pkts_num_egr_mem"] = qosConfig["pkts_num_egr_mem"]
-
-        if dutTestParams["basicParams"].get("platform_asic", None) == "cisco-8000" \
-                and not get_src_dst_asic_and_duts["src_long_link"] and get_src_dst_asic_and_duts["dst_long_link"]:
-            if "pkts_num_egr_mem_short_long" in list(qosConfig.keys()):
-                testParams["pkts_num_egr_mem"] = qosConfig["pkts_num_egr_mem_short_long"]
-            else:
-                pytest.skip(
-                    "pkts_num_egr_mem_short_long is missing in yaml file ")
 
         if "pkts_num_margin" in list(qosConfig[xoffProfile].keys()):
             testParams["pkts_num_margin"] = qosConfig[xoffProfile]["pkts_num_margin"]
@@ -593,13 +577,6 @@ class TestQosProbe(QosSaiBase):
         if "pkts_num_egr_mem" in list(qosConfig.keys()):
             testParams["pkts_num_egr_mem"] = qosConfig["pkts_num_egr_mem"]
 
-        if dutTestParams["basicParams"].get("platform_asic", None) == "cisco-8000" \
-                and not get_src_dst_asic_and_duts["src_long_link"] and get_src_dst_asic_and_duts["dst_long_link"]:
-            if "pkts_num_egr_mem_short_long" in list(qosConfig.keys()):
-                testParams["pkts_num_egr_mem"] = qosConfig["pkts_num_egr_mem_short_long"]
-            else:
-                pytest.skip("pkts_num_egr_mem_short_long is missing in yaml file ")
-
         # Optional yaml params (mirrors testQosSaiPfcXonLimit)
         if "pkts_num_dismiss_pfc" in list(qosConfig[xonProfile].keys()):
             testParams["pkts_num_dismiss_pfc"] = qosConfig[xonProfile]["pkts_num_dismiss_pfc"]
@@ -641,6 +618,16 @@ class TestQosProbe(QosSaiBase):
         if expected_xon is not None and not is_mellanox:
             hyst = qosConfig[xonProfile].get("pkts_num_hysteresis", 0)
             testParams["expected_xon_offset"] = int(expected_xon) + int(hyst)
+
+        # Cisco-8000 counts the xon thresholds in packets of the profile's packet_size
+        # (see CiscoProbeParamsResolver), so the probe must send packets of that size.
+        # Its PFC pause counters also advance only about once a second, so the drain check
+        # needs a longer observation window than the probe's 0.1 s default.
+        # Other platforms keep the probe's default 64-byte packets and window.
+        platform_asic = dutTestParams["basicParams"].get("platform_asic", None)
+        if platform_asic == "cisco-8000":
+            testParams.update(self.get_probe_params(platform_asic, qosConfig[xonProfile], dutQosConfig))
+            testParams["pause_observation_window"] = 2.0
 
         # Get pdb parameter from command line
         enable_qos_ptf_pdb = request.config.getoption("--enable_qos_ptf_pdb", default=False)

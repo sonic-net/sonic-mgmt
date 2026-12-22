@@ -35,36 +35,39 @@
   gather_facts: no
   tasks:
 
-  # Auto-detect if DUT is IPv6-only by trying to connect
-  # This must run BEFORE any task that connects to the DUT
-  # Save original IPv4 address before potentially switching
-  - name: Save original IPv4 address from inventory
-    set_fact:
-      original_ipv4_address: "{{ ansible_host }}"
-    when:
-      - ansible_host is defined
-      - "':' not in ansible_host"
+  - name: Validate the IPv6 address when supplied
+    assert:
+      that:
+        - ansible_hostv6 is ansible.utils.ipv6_address
+      fail_msg: "ansible_hostv6 must be a valid IPv6 address."
+    when: ansible_hostv6 is defined
+    tags: always
 
-  - name: Try to connect using IPv4 address (pre-task check)
-    wait_for:
-      host: "{{ ansible_host }}"
-      port: 22
-      timeout: 10
-    delegate_to: localhost
-    ignore_errors: true
-    register: ipv4_reachable_precheck
-    when:
-      - "':' not in ansible_host"
+  - name: Repair a primary that is not an IP address
+    when: (ansible_host | default('')) is not ansible.utils.ip_address
+    tags: always
+    block:
+      - name: Require an IPv6 address to replace the invalid primary
+        assert:
+          that:
+            - ansible_hostv6 is defined
+          fail_msg: "ansible_host is not an IP address and ansible_hostv6 is missing."
 
-  - name: Switch to IPv6 if IPv4 is not reachable and IPv6 is available (pre-task)
-    set_fact:
-      ansible_host: "{{ ansible_hostv6 }}"
-      dut_was_ipv6_only: true
+      - name: Use the supplied IPv6 address as the primary
+        set_fact:
+          ansible_host: "{{ ansible_hostv6 }}"
+
+  - name: Reject conflicting IPv6 management addresses
+    assert:
+      that:
+        - >-
+          (ansible_host | ansible.utils.ipaddr('address')) ==
+          (ansible_hostv6 | ansible.utils.ipaddr('address'))
+      fail_msg: "ansible_host and ansible_hostv6 specify different IPv6 addresses."
     when:
-      - ipv4_reachable_precheck is defined
-      - ipv4_reachable_precheck.failed|default(false)
       - ansible_hostv6 is defined
-      - ansible_hostv6 != ''
+      - ansible_host is ansible.utils.ipv6_address
+    tags: always
 
   - block:
     - name: set default testbed file
@@ -82,18 +85,27 @@
       when: inventory_hostname not in testbed_facts['duts']
       tags: always
 
-    - name: Debug connection mode
-      debug:
-        msg: "Connecting to {{ inventory_hostname }} via {{ ansible_host }} (was IPv6-only: {{ dut_was_ipv6_only|default(false) }}, original IPv4: {{ original_ipv4_address|default('N/A') }})"
+    - name: Require a supplied IPv6 address for IPv6-only deployment
+      assert:
+        that:
+          - ansible_hostv6 is defined or ansible_host is ansible.utils.ipv6_address
+        fail_msg: "IPv6-only deployment requested but no IPv6 management address is supplied for {{ inventory_hostname }}"
+      when: use_ipv6_mgmt|default(false)|bool
 
-    # IPv6-only management network configuration loading
+    # IPv6 management network configuration loading
     - name: Load IPv6 management configuration
-      include_vars: "group_vars/{{ group_names[1] }}/ipv6.yml"
+      include_vars: "group_vars/{{ ipv6_mgmt_config_group | default(group_names[1]) }}/ipv6.yml"
       when:
-        - use_ipv6_mgmt is defined
-        - use_ipv6_mgmt|bool == true
-        - group_names|length > 1
+        - (use_ipv6_mgmt | default(false) | bool) or ansible_hostv6 is defined
+        - ipv6_mgmt_config_group is defined or (group_names | length > 1)
       ignore_errors: true
+
+    - name: Include IPv6 forced management routes for dual-stack management
+      set_fact:
+        forced_mgmt_routes: "{{ ((forced_mgmt_routes | default([])) + (forced_mgmt_routes_ipv6 | default([]))) | unique | list }}"
+      when:
+        - not (use_ipv6_mgmt | default(false) | bool)
+        - ansible_hostv6 is defined
 
     - name: Override management service configurations for IPv6-only mode
       set_fact:
@@ -111,22 +123,11 @@
         - use_ipv6_mgmt is defined
         - use_ipv6_mgmt|bool == true
 
-    # DO NOT override ansible_host here - we need to use IPv4 to connect initially
-    # The DUT will be configured with IPv6 management through the minigraph
-    - name: Set management IP configuration for IPv6-only mode
-      set_fact:
-        target_mgmt_ip: "{{ ansible_hostv6 }}"
-        mgmt_subnet_mask_length: 64
-      when:
-        - use_ipv6_mgmt is defined
-        - use_ipv6_mgmt|bool == true
-        - ansible_hostv6 is defined
-
     - name: Debug IPv6-only management configuration
       debug:
         msg: |
-          IPv6-only management mode enabled for {{ inventory_hostname }}
-          Management IP: {{ ansible_host }}
+          IPv6-only management mode requested for {{ inventory_hostname }}
+          Target management IP: {{ ansible_hostv6 | default(ansible_host, true) }}
           NTP servers: {{ ntp_servers | join(', ') }}
           DNS servers: {{ dns_servers | join(', ') }}
           TACACS servers: {{ tacacs_servers | join(', ') }}
@@ -271,6 +272,105 @@
       sort_by_index: false
     when: switch_type is defined and switch_type == "voq" and type == "kvm"
 
+  - name: Select the data-plane defaults for the Generic baseline minigraph
+    set_fact:
+      neighbor_eosvm_mgmt: {}
+      enable_data_plane_acl: false
+    when: topo == 'generic' and init_cfg_profile is not defined
+
+  - name: Require a single front-panel DUT for Generic configuration
+    assert:
+      that:
+        - testbed_facts.duts | length == 1
+        - num_asics | int == 1
+        - card_type | default('fixed') != 'supervisor'
+        - init_cfg_profile is not defined and enable_macsec is not defined
+      fail_msg: "Generic deploy-mg requires one single-ASIC DUT and the standard golden CONFIG_DB path"
+    when: topo == 'generic' and deploy | default(false) | bool
+
+  - name: Inspect native Generic state before standard deployment
+    port_alias:
+      hwsku: "{{ hwsku }}"
+      inspect_config: true
+      dut_name: "{{ inventory_hostname }}"
+      topo_name: "{{ topo }}"
+      min_subports: "{{ generic_min_subports | default(0) }}"
+      dhcp_servers: "{{ dhcp_servers | default([]) }}"
+      dhcpv6_servers: "{{ dhcpv6_servers | default([]) }}"
+    become: true
+    when:
+      - deploy | default(false) | bool
+      - init_cfg_profile is not defined
+      - num_asics | int == 1
+      - not (is_bmc_topo | bool)
+      - card_type | default('fixed') != 'supervisor'
+
+  - name: Synchronize Generic or previously Generic fanouts in standard deploy-mg
+    block:
+      - name: Read static physical wiring for ordinary fanout restoration
+        conn_graph_facts:
+          anchor: ["{{ inventory_hostname }}"]
+          group: "{{ conn_graph_group | default(omit) }}"
+        delegate_to: localhost
+        register: restore_layout_graph
+        when: topo != 'generic'
+
+      - name: Build CSV fanout restoration targets
+        port_alias:
+          hwsku: "{{ hwsku }}"
+          collect_local_fanouts: true
+          restore_only: true
+          dut_name: "{{ inventory_hostname }}"
+          device_conn: "{{ restore_layout_graph.ansible_facts.device_conn }}"
+          device_info: "{{ restore_layout_graph.ansible_facts.device_info }}"
+          device_port_vlans: "{{ restore_layout_graph.ansible_facts.device_port_vlans }}"
+          inventory_hosts: "{{ groups['all'] }}"
+        delegate_to: localhost
+        when: topo != 'generic'
+
+      - name: Select existing native SONiC fanout credentials
+        vars:
+          login: "{{ hostvars[item.key] }}"
+          use_tacacs: >-
+            {{ (login.get('fanout_tacacs_user') or '') | length > 0 and
+               (login.get('fanout_tacacs_password') or '') | length > 0 }}
+          use_tacacs_sonic: >-
+            {{ (login.get('fanout_tacacs_sonic_user') or '') | length > 0 and
+               (login.get('fanout_tacacs_sonic_password') or '') | length > 0 }}
+        set_fact:
+          ansible_ssh_user: >-
+            {{ login.fanout_tacacs_user if (use_tacacs | bool) else
+               (login.fanout_tacacs_sonic_user if (use_tacacs_sonic | bool) else login.fanout_sonic_user) }}
+          ansible_ssh_pass: >-
+            {{ login.fanout_tacacs_password if (use_tacacs | bool) else
+               (login.fanout_tacacs_sonic_password if (use_tacacs_sonic | bool) else login.fanout_sonic_password) }}
+        delegate_to: "{{ (item | default({})).get('key', inventory_hostname) }}"
+        delegate_facts: true
+        loop: "{{ (fanout_targets | default({})) | dict2items }}"
+        loop_control:
+          label: "{{ (item | default({})).get('key', '') }}"
+        no_log: true
+
+      - name: Synchronize native fanout CONFIG_DB for paired cages
+        port_alias:
+          hwsku: "{{ item.value.hwsku }}"
+          hostname: "{{ item.key }}"
+          fanout_layout: "{{ item.value }}"
+        delegate_to: "{{ (item | default({})).get('key', inventory_hostname) }}"
+        become: true
+        throttle: 1
+        async: "{{ 0 if ansible_check_mode else 900 }}"
+        poll: 10
+        vars:
+          ansible_python_interpreter: "{{ hostvars[item.key].ansible_python_interpreter | default('/usr/bin/python3') }}"
+        loop: "{{ (fanout_targets | default({})) | dict2items }}"
+        loop_control:
+          label: "{{ (item | default({})).get('key', '') }}"
+    when:
+      - deploy | default(false) | bool
+      - init_cfg_profile is not defined
+      - topo == 'generic' or (generic_port_config_state | default({})).get('needs_restore', false)
+
   - name: find interface name mapping and individual interface speed if defined from dut
     port_alias:
       hwsku: "{{ hwsku }}"
@@ -338,7 +438,10 @@
 
   - name: set is_tor_dut fact (aggregator dut_types contain the 'tor' substring but are NOT ToRs)
     set_fact:
-      is_tor_dut: "{{ ('tor' in vm_topo_config['dut_type'] | lower) and ('aggregator' not in vm_topo_config['dut_type'] | lower) }}"
+      # Generic data-plane tables are supplied by golden config, not the baseline XML.
+      is_tor_dut: >-
+        {{ topo != 'generic' and ('tor' in vm_topo_config['dut_type'] | lower)
+           and ('aggregator' not in vm_topo_config['dut_type'] | lower) }}
 
   - name: find all enabled host_interfaces
     set_fact:
@@ -405,7 +508,7 @@
     when: vm_file is not defined
 
   - set_fact:
-      VM_topo: "{% if 'ptf' in topo %}False{% else %}True{% endif %}"
+      VM_topo: "{% if 'ptf' in topo or topo == 'generic' %}False{% else %}True{% endif %}"
       remote_dut: "{{ ansible_ssh_host }}"
 
   - name: gather testbed VM information
@@ -593,6 +696,13 @@
         cert_subject: "{{ subject_t }}"
     when: deploy is defined and deploy|bool == true
 
+  - name: Select IPv6 proxy for IPv6-only management
+    set_fact:
+      proxy_env: "{{ proxy_env_ipv6 }}"
+    when:
+      - use_ipv6_mgmt | default(false) | bool
+      - proxy_env_ipv6 is defined
+
   - name: Set docker proxy
     block:
       - name: Ensures /etc/systemd/system/docker.service.d dir exists
@@ -619,6 +729,30 @@
     become: true
     when: proxy_env is defined and deploy is defined and deploy|bool == true
 
+  - name: Remove docker proxy when no proxy is configured
+    block:
+      - name: Remove docker proxy config
+        file:
+          path: /etc/systemd/system/docker.service.d/http-proxy.conf
+          state: absent
+        register: docker_proxy_removed
+
+      - name: Restart docker service after removing proxy
+        systemd:
+          state: restarted
+          daemon_reload: yes
+          name: docker
+        when: docker_proxy_removed.changed
+
+      - name: Wait 60s for docker containers to restart
+        pause:
+          seconds: 60
+        when: docker_proxy_removed.changed
+    become: true
+    when:
+      - proxy_env is not defined
+      - deploy is defined and deploy|bool == true
+
   - name: Enable PTF tacacs server by default
     set_fact:
         use_ptf_tacacs_server: true
@@ -630,11 +764,12 @@
   - block:
       - name: Load variables from topology file for topo_{{ topo }}.yml
         include_vars: "vars/topo_{{ topo }}.yml"
+        when: topo != 'generic'
 
       - name: set BGP confd ASN facts
         set_fact:
-          bgp_confd_asn: "{{ hostvars[inventory_hostname]['configuration_properties']['common']['dut_confed_asn'] | default(None) }}"
-          bgp_confd_peers: "{{ hostvars[inventory_hostname]['configuration_properties']['common']['dut_confed_peers'] | default(None) }}"
+          bgp_confd_asn: "{{ ((hostvars[inventory_hostname]['configuration_properties'] | default({})).get('common') or {}).get('dut_confed_asn') | default('', true) }}"
+          bgp_confd_peers: "{{ ((hostvars[inventory_hostname]['configuration_properties'] | default({})).get('common') or {}).get('dut_confed_peers') | default('', true) }}"
 
       - name: saved original minigraph file in SONiC DUT(ignore errors when file does not exist)
         shell: mv /etc/sonic/minigraph.xml /etc/sonic/minigraph.xml.orig
@@ -673,6 +808,30 @@
         when: use_ptf_tacacs_server is defined and use_ptf_tacacs_server|bool == true
 
       - debug: msg="tacacs_servers {{ tacacs_servers }}"
+
+      - name: Add PTF mgmt IPv4 address to NTP servers
+        set_fact:
+            ntp_servers: "{{ ntp_servers + [testbed_facts['multi_servers_tacacs_ip'] if 'multi_servers_tacacs_ip' in testbed_facts else testbed_facts['ptf_ip']] }}"
+        when:
+          - not sonic_mgmt_ipv6|bool
+
+      - name: Add PTF mgmt IPv6 address to NTP servers
+        set_fact:
+            ntp_servers: "{{ ntp_servers + [testbed_facts['ptf_ipv6']] }}"
+        when:
+          - testbed_facts['ptf_ipv6'] | default('', true) != ''
+
+      - name: Add PTF inband IPv4 address to NTP servers
+        set_fact:
+            ntp_servers: "{{ ntp_servers + [hostvars[inventory_hostname]['configuration_properties']['common']['nhipv4']] }}"
+        when:
+          - hostvars[inventory_hostname]['configuration_properties']['common']['nhipv4'] is defined
+
+      - name: Add PTF inband IPv6 address to NTP servers
+        set_fact:
+            ntp_servers: "{{ ntp_servers + [hostvars[inventory_hostname]['configuration_properties']['common']['nhipv6']] }}"
+        when:
+          - hostvars[inventory_hostname]['configuration_properties']['common']['nhipv6'] is defined
 
       - name: create new minigraph file for SONiC device
         template: src=templates/minigraph_template.j2
@@ -840,16 +999,9 @@
 
       - name: Adjust BCM DNX soc properties to set STAN_ALN mode correctly
         block:
-          - name: Get active fabric links
-            block:
-            - name: Get online fabric cards
-              shell: show chassis module status | grep "FABRIC-CARD" | grep "Online" | wc -l
-              register: active_fabric_cards
-
-            - name: Set fabric links based on active fabric cards
-              set_fact:
-                fabric_links: "{{ active_fabric_cards.stdout | int * 24 }}"
-
+          - name: Set fabric links based on statically configured num_fabric_cards
+            set_fact:
+              fabric_links: "{{ (hostvars[sup_dut]['num_fabric_cards'] | int) * 24 }}"
             when: inventory_hostname == sup_dut
 
           - name: Adjust SOC properties if appl_param_active_links_thr_high is greater than fabric links
@@ -876,7 +1028,7 @@
                 # Needs to be followed by config reload to take affect
 
             when: inventory_hostname != sup_dut
-        when: ("t2" in topo) and (switch_type is defined and (switch_type == "voq" or switch_type == "fabric")) and (hwsku is defined and 'Nokia-IXR7250' in hwsku)
+        when: ("t2" in topo) and (switch_type is defined and (switch_type == "voq" or switch_type == "fabric")) and (hwsku is defined and 'Nokia-IXR7250' in hwsku) and (sup_dut is defined) and (hostvars[sup_dut]['num_fabric_cards'] is defined)
         rescue:
           - debug: msg="SOC properties may not be defined in the device config file. Skipping adjustment of SOC properties."
 
@@ -925,6 +1077,7 @@
       - name: Generate golden_config_db.json
         generate_golden_config_db:
           topo_name: "{{ topo }}"
+          port_config: "{{ generic_layout if topo == 'generic' else omit }}"
           port_index_map: "{{ port_index_map | default({}) }}"
           port_speeds: "{{ (lab_csv_result.stdout | from_json).port_speeds if (port_override_from_links | default(false) | bool) and lab_csv_result is defined and lab_csv_result.rc == 0 else omit }}"
           port_override_from_links: "{{ port_override_from_links | default(false) | bool }}"
@@ -938,10 +1091,11 @@
           bgp_confd_asn: "{{ bgp_confd_asn }}"
           bgp_confd_peers: "{{ bgp_confd_peers }}"
           duts_list: "{{ testbed_facts['duts'] | default([]) | reject('search', '-dpu-') | list }}"
-          dut_loopbacks: "{{ topology.DUT.loopback | default({}) }}"
+          dut_loopbacks: "{{ ((topology | default({})).get('DUT') or {}).get('loopback', {}) }}"
           console_ports: "{{ device_serial_link[inventory_hostname] | default(omit) if 'c0' in topo else omit }}"
           enabled_dpu_indices: "{{ (testbed_facts.enabled_dpus[inventory_hostname] | map(attribute='dpu_index') | list) if (testbed_facts.enabled_dpus is defined and inventory_hostname in testbed_facts.enabled_dpus) else omit }}"
           lacp_fast_rate: "{{ lacp_fast_rate | default(false) }}"
+          device_conn: "{{ generic_layout.device_conn if topo == 'generic' else device_conn[inventory_hostname] | default({}) }}"
         become: true
         when: enable_macsec is not defined and init_cfg_profile is not defined
 
@@ -964,6 +1118,7 @@
           num_asics: "{{ num_asics }}"
           bgp_confd_asn: "{{ bgp_confd_asn }}"
           bgp_confd_peers: "{{ bgp_confd_peers }}"
+          device_conn: "{{ device_conn[inventory_hostname] | default({}) }}"
         become: true
         when: "('t2' in topo) and (enable_macsec is defined)"
 
@@ -975,7 +1130,7 @@
           register: load_minigraph_result
           failed_when:
             - load_minigraph_result.rc != 0
-            - "'no such option: --override_config' not in load_minigraph_result.stderr"
+            - "topo == 'generic' or 'no such option: --override_config' not in load_minigraph_result.stderr"
           # When switching to IPv6-only, the management IP changes and connection may drop
           # Use async to prevent SSH connection timeout from failing the task
           async: "{{ 300 if (use_ipv6_mgmt|default(false)|bool) else 0 }}"
@@ -1000,13 +1155,14 @@
           block:
           - name: Set Ethernet508 subport for Mellanox-SN5640-C508O1X2 uneven port 64 breakout
             become: true
-            shell: sonic-db-cli CONFIG_DB hset "PORT|Ethernet508" subport 2
+            shell: sonic-db-cli -s --authenticate CONFIG_DB hset "PORT|Ethernet508" subport 2
 
           - name: Save subport configuration
             become: true
             shell: config save -y
           when:
           - init_cfg_profile is not defined
+          - topo != 'generic'
           - hwsku is defined
           - hwsku == 'Mellanox-SN5640-C508O1X2'
 
@@ -1019,7 +1175,7 @@
 
         - name: remove DSCP_TO_TC_MAP for {{ hwsku }}. Some platform doesn't support this configuration
           become: true
-          shell: redis-cli -n 4 del "DSCP_TO_TC_MAP|AZURE"
+          shell: sonic-db-cli -s --authenticate CONFIG_DB del "DSCP_TO_TC_MAP|AZURE"
           when:
           - hwsku is defined
           - hwsku == 'cisco-8101-p4-32x100-vs'
@@ -1031,13 +1187,22 @@
         become: yes
         when: init_cfg_profile is defined
 
+      - name: Use IPv6 management after Generic reload
+        set_fact:
+          ansible_host: "{{ ansible_hostv6 | default(ansible_host, true) }}"
+        when: topo == 'generic' and init_cfg_profile is not defined and use_ipv6_mgmt | default(false) | bool
+
+      - name: Reconnect after Generic IPv6 management transition
+        meta: reset_connection
+        when: topo == 'generic' and init_cfg_profile is not defined and use_ipv6_mgmt | default(false) | bool
+
       - name: Wait for switch to become reachable again
         become: false
         local_action: wait_for
         args:
-          # When use_ipv6_mgmt is true, wait on IPv6 address
-          # When use_ipv6_mgmt is false/undefined, wait on IPv4 (original_ipv4_address if we auto-switched to IPv6, otherwise ansible_host)
-          host: "{{ ansible_hostv6 if (use_ipv6_mgmt|default(false)|bool and ansible_hostv6 is defined and ansible_hostv6 != '') else (original_ipv4_address if original_ipv4_address is defined else ansible_host) }}"
+          host: >-
+            {{ (ansible_hostv6 | default(ansible_host, true))
+               if use_ipv6_mgmt|default(false)|bool else ansible_host }}
           port: 22
           state: started
           search_regex: "OpenSSH_[\\w\\.]+ Debian"
@@ -1045,13 +1210,30 @@
           timeout: 600
         changed_when: false
 
-      - name: Switch ansible_host to IPv6 after minigraph load (for subsequent tasks)
-        set_fact:
-          ansible_host: "{{ ansible_hostv6 }}"
+      - name: Wait for Generic native minigraph load to complete
+        async_status:
+          jid: "{{ load_minigraph_result_ipv6.ansible_job_id }}"
+        register: generic_reload_status
+        until: generic_reload_status.finished | bool
+        retries: 30
+        delay: 10
+        become: true
         when:
-          - use_ipv6_mgmt|default(false)|bool
-          - ansible_hostv6 is defined
-          - ansible_hostv6 != ''
+          - topo == 'generic' and init_cfg_profile is not defined and use_ipv6_mgmt | default(false) | bool
+          - (load_minigraph_result_ipv6 | default({})).get('ansible_job_id') is not none
+
+      - name: Finalize Generic PG allocation and default PFC watchdog
+        generate_golden_config_db:
+          topo_name: "{{ topo }}"
+          hwsku: "{{ hwsku }}"
+          port_config: "{{ generic_layout }}"
+          finalize_generic_buffers: true
+        become: true
+        register: generic_lossless_finalization
+        until: generic_lossless_finalization is succeeded
+        retries: 30
+        delay: 5
+        when: topo == 'generic' and init_cfg_profile is not defined
 
       - name: Validate breakout config params
         assert:
@@ -1170,7 +1352,7 @@
         become: true
         shell: |
           for pc in PortChannel1 PortChannel3 PortChannel4 PortChannel6; do
-            for ip in $(redis-cli -n 4 keys "PORTCHANNEL_INTERFACE|$pc|*" | cut -d'|' -f3); do
+            for ip in $(sonic-db-cli -s CONFIG_DB keys "PORTCHANNEL_INTERFACE|$pc|*" | cut -d'|' -f3); do
               echo "Removing $pc $ip"
               config interface ip remove $pc $ip || true
             done
@@ -1276,33 +1458,66 @@
 
       - name: Configure TACACS
         become: true
-        shell: "{{ tacacs_config_cmd }}"
-        loop:
-          - config tacacs passkey {{ tacacs_passkey }}
-          - config tacacs authtype pap
-          - config aaa authentication login tacacs+
-        loop_control:
-          loop_var: tacacs_config_cmd
-        ignore_errors: true
+        shell: |
+          set -Eeo pipefail
+
+          sonic_release=$(sonic-cfggen -y /etc/sonic/sonic_version.yml -v release 2>/dev/null || true)
+          sonic_build_version=$(sonic-cfggen -y /etc/sonic/sonic_version.yml -v build_version 2>/dev/null || true)
+
+          if [[ -n "$sonic_release" && "$sonic_release" != none ]]; then
+              resolved_release="$sonic_release"
+          elif [[ "$sonic_build_version" == *master* ]]; then
+              resolved_release=master
+          elif [[ "$sonic_build_version" =~ ^(20[0-9]{4}) ]]; then
+              resolved_release="${BASH_REMATCH[1]}"
+          else
+              resolved_release=unknown
+          fi
+
+          per_command_authorization_supported=true
+          case "$resolved_release" in
+              201811|201911|202012|202106) per_command_authorization_supported=false ;;
+          esac
+
+          per_command_accounting_supported=true
+          case "$resolved_release" in
+              201811|201911|202106) per_command_accounting_supported=false ;;
+          esac
+
+          {% if use_ptf_tacacs_server is defined and use_ptf_tacacs_server|bool %}
+          ptf_tacacs=true
+          {% else %}
+          ptf_tacacs=false
+          {% endif %}
+
+          config aaa authentication login local
+          if [[ "$per_command_authorization_supported" == true ]]; then
+              config aaa authorization local
+          fi
+          if [[ "$per_command_accounting_supported" == true ]]; then
+              config aaa accounting disable
+          fi
+
+          config tacacs passkey {{ tacacs_passkey | quote }}
+          if [[ "$ptf_tacacs" == true ]]; then
+              config tacacs authtype login
+              if [[ "$per_command_authorization_supported" == true ]]; then
+          {% if topo == "mx" %}
+                  config aaa authorization "tacacs+ local"
+          {% else %}
+                  config aaa authorization tacacs+
+          {% endif %}
+              fi
+          else
+              config tacacs authtype pap
+          fi
+          if [[ "$per_command_accounting_supported" == true ]]; then
+              config aaa accounting "tacacs+ local"
+          fi
+          config aaa authentication login tacacs+
+        args:
+          executable: /bin/bash
         when: tacacs_enabled_by_default is defined and tacacs_enabled_by_default|bool == true
-
-      - block:
-          - name: Configure TACACS with PTF TACACS server
-            become: true
-            shell: "{{ tacacs_config_cmd }}"
-            loop:
-              - config tacacs authtype login
-              - config aaa authorization tacacs+
-              - config aaa accounting "tacacs+ local"
-            loop_control:
-              loop_var: tacacs_config_cmd
-            ignore_errors: true
-
-          - name: Configure TACACS with PTF TACACS server for MX
-            become: true
-            shell: config aaa authorization "tacacs+ local"
-            when: topo == "mx"
-        when: use_ptf_tacacs_server is defined and use_ptf_tacacs_server|bool == true
 
       - name: execute configlet application script, which applies configlets in strict order.
         become: true
@@ -1397,6 +1612,14 @@
         become: true
         shell: config save -y
         when: save is defined and save|bool == true
+
+      - name: Remove Generic layout marker after ordinary restoration
+        file: path={{ item }} state=absent
+        loop: [/host/port_config_generic.json, /etc/sonic/port_config_generic.json]
+        become: true
+        when:
+          - topo != 'generic' and init_cfg_profile is not defined
+          - (generic_port_config_state | default({})).get('needs_restore', false) and (save | default(false) | bool)
 
       - name: remove running golden config file if exists
         become: True

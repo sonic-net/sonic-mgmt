@@ -262,7 +262,11 @@ def gnmi_tls(request, duthosts, ptfhost):
         yield from _gnmi_uds_flow(duthost)
         return
 
-    # --- existing TLS flow below (unchanged) ---
+    yield from _gnmi_tls_flow(duthost, ptfhost)
+
+
+def _gnmi_tls_flow(duthost, ptfhost, strict_cleanup=False):
+    """Managed TLS lifecycle; strict cleanup is opt-in for shared owners."""
     checkpoint_name = "gnoi_tls_setup"
     cert_dir = "/tmp/gnoi_certs"
 
@@ -328,35 +332,50 @@ def gnmi_tls(request, duthosts, ptfhost):
     finally:
         # 6. Cleanup: close the reused gNMI channel, then rollback configuration
         logger.info("Cleaning up gNOI TLS server environment")
-        if pygnmi_client is not None:
+        cleanup_errors = []
+        try:
+            if pygnmi_client is not None:
+                try:
+                    pygnmi_client.close()
+                except Exception as e:
+                    logger.error("Failed to close PygnmiClient: %s", e)
+                    cleanup_errors.append(str(e))
+
             try:
-                pygnmi_client.close()
+                output = rollback(duthost, checkpoint_name)
+                stdout = output.get('stdout', '')
+                if output.get('rc') or "Config rolled back successfully" not in stdout:
+                    error_msg = output.get('stdout', output.get('msg', 'unknown error'))
+                    logger.error("Configuration rollback failed: %s", error_msg)
+                    cleanup_errors.append(error_msg)
+                else:
+                    logger.info("Configuration rollback completed")
             except Exception as e:
-                logger.error("Failed to close PygnmiClient: %s", e)
+                logger.error("Configuration rollback failed with exception: %s", e)
+                cleanup_errors.append(str(e))
 
-        try:
-            output = rollback(duthost, checkpoint_name)
-            stdout = output.get('stdout', '')
-            if output.get('rc') or "Config rolled back successfully" not in stdout:
-                error_msg = output.get('stdout', output.get('msg', 'unknown error'))
-                logger.error("Configuration rollback failed: %s", error_msg)
-            else:
-                logger.info("Configuration rollback completed")
-        except Exception as e:
-            logger.error("Configuration rollback failed with exception: %s", e)
+            try:
+                logger.info("Waiting for critical processes to be healthy after rollback")
+                wait_critical_processes(duthost)
+                logger.info("All critical processes are healthy")
+            except Exception as e:
+                logger.error("Waiting for critical processes failed with exception: %s", e)
+                cleanup_errors.append(str(e))
+        finally:
+            # pytest outcomes derive from BaseException: always remove local
+            # certificates even when a health assertion aborts prior cleanup.
+            try:
+                if strict_cleanup:
+                    _delete_gnoi_certs(cert_dir, strict=True)
+                else:
+                    _delete_gnoi_certs(cert_dir)
+                logger.info("Certificate cleanup completed")
+            except Exception as e:
+                logger.error(f"Failed to cleanup certificates: {e}")
+                cleanup_errors.append(str(e))
 
-        try:
-            logger.info("Waiting for critical processes to be healthy after rollback")
-            wait_critical_processes(duthost)
-            logger.info("All critical processes are healthy")
-        except Exception as e:
-            logger.error("Waiting for critical processes failed with exception: %s", e)
-
-        try:
-            _delete_gnoi_certs(cert_dir)
-            logger.info("Certificate cleanup completed")
-        except Exception as e:
-            logger.error(f"Failed to cleanup certificates: {e}")
+        if strict_cleanup and cleanup_errors:
+            raise RuntimeError("gNMI TLS cleanup failed: {}".format("; ".join(cleanup_errors)))
 
 
 @pytest.fixture(scope="function")
@@ -547,20 +566,22 @@ def _configure_gnoi_tls_server(duthost):
     logger.info("Configuring gNOI server for TLS mode")
 
     # Configure GNMI table for TLS mode
-    duthost.shell('sonic-db-cli CONFIG_DB hset "GNMI|gnmi" port 50052')
-    duthost.shell('sonic-db-cli CONFIG_DB hset "GNMI|gnmi" client_auth true')
-    duthost.shell('sonic-db-cli CONFIG_DB hset "GNMI|gnmi" log_level 2')
-    duthost.shell('sonic-db-cli CONFIG_DB hset "GNMI|gnmi" user_auth cert')
+    duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hset "GNMI|gnmi" port 50052')
+    duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hset "GNMI|gnmi" client_auth true')
+    duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hset "GNMI|gnmi" log_level 2')
+    duthost.shell('sonic-db-cli -s --authenticate CONFIG_DB hset "GNMI|gnmi" user_auth cert')
 
     # Configure certificate paths using centralized config
     config_db_settings = grpc_config.get_config_db_cert_settings()
-    duthost.shell(f'sonic-db-cli CONFIG_DB hset "GNMI|certs" ca_crt "{config_db_settings["ca_crt"]}"')
-    duthost.shell(f'sonic-db-cli CONFIG_DB hset "GNMI|certs" server_crt "{config_db_settings["server_crt"]}"')
-    duthost.shell(f'sonic-db-cli CONFIG_DB hset "GNMI|certs" server_key "{config_db_settings["server_key"]}"')
+    duthost.shell(f'sonic-db-cli -s --authenticate CONFIG_DB hset "GNMI|certs" ca_crt "{config_db_settings["ca_crt"]}"')
+    duthost.shell(
+        f'sonic-db-cli -s --authenticate CONFIG_DB hset "GNMI|certs" server_crt "{config_db_settings["server_crt"]}"')
+    duthost.shell(
+        f'sonic-db-cli -s --authenticate CONFIG_DB hset "GNMI|certs" server_key "{config_db_settings["server_key"]}"')
 
     # Register client certificate with appropriate roles
     duthost.shell(
-        '''sonic-db-cli CONFIG_DB hset "GNMI_CLIENT_CERT|test.client.gnmi.sonic" "role@" '''
+        '''sonic-db-cli -s --authenticate CONFIG_DB hset "GNMI_CLIENT_CERT|test.client.gnmi.sonic" "role@" '''
         '''"gnmi_readwrite,gnmi_config_db_readwrite,gnmi_appl_db_readwrite,'''
         '''gnmi_dpu_appl_db_readwrite,gnoi_readwrite"'''
     )
@@ -693,14 +714,14 @@ def _verify_gnoi_tls_connectivity(duthost, ptfhost):
     logger.info("TLS connectivity verification completed successfully")
 
 
-def _delete_gnoi_certs(cert_dir):
+def _delete_gnoi_certs(cert_dir, strict=False):
     """Clean up generated certificate files."""
 
     logger.info("Cleaning up certificate files")
 
     # Remove the entire certificate directory
     if os.path.exists(cert_dir):
-        shutil.rmtree(cert_dir, ignore_errors=True)
+        shutil.rmtree(cert_dir, ignore_errors=not strict)
 
 
 def reprovision_gnoi_tls(duthost, ptfhost, cert_dir="/tmp/gnoi_certs"):

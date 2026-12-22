@@ -1,7 +1,7 @@
 import datetime
 import ipaddress
+import json
 import sys
-import random
 import pytest
 import contextlib
 import time
@@ -12,7 +12,10 @@ from tests.common import constants
 from tests.common import config_reload
 from tests.common.cisco_data import is_cisco_device
 from tests.common.devices.eos import EosHost
+from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.sonic_db import redis_hgetall
 from tests.common.mellanox_data import is_mellanox_device
+from tests.common.utilities import wait_until
 
 # If the version of the Python interpreter is greater or equal to 3, set the unicode variable to the str class.
 if sys.version_info[0] >= 3:
@@ -32,6 +35,7 @@ PFCWD_DEFAULT_RESTORE_TIME = 200
 PFCWD_DEFAULT_POLL_INTERVAL = 200
 PFCWD_DEFAULT_PORT_NUM = 32
 PFCWD_MAX_POLL_INTERVAL = 1000
+BACKGROUND_TRAFFIC_PORT_MAP = '/root/pfc_wd_background_traffic_port_map.json'
 
 logger = logging.getLogger(__name__)
 
@@ -62,16 +66,32 @@ class TrafficPorts(object):
         self.config_facts = config_facts
         self.ip_version = ip_version
 
+    def _l3_addr_count(self, mg_facts_key):
+        """Number of entries under mg_facts_key carrying an address of self.ip_version"""
+        return sum(1 for item in self.mg_facts.get(mg_facts_key) or []
+                   if ipaddress.ip_address(str(item['addr'])).version == self.ip_version)
+
     def build_port_list(self):
         """
         Generate a list of ports to be used for the test
 
         For T0 topology, the port list is built parsing the portchannel and vlan info and for T1,
         port list is constructed from the interface info
+
+        parse_intf_list(), parse_pc_list(), and parse_vlan_sub_interface_list() spend their
+        first entry on the Rx port and only emit test ports from the second entry on, so a
+        source with a single entry of the tested address family yields no test ports at all.
+        Prefer whichever of routed interfaces, Port-Channels, or VLAN sub-interfaces can
+        actually form a pair instead of taking minigraph_interfaces whenever it is non-empty.
+        Topologies with fewer than two same-family bare routed interfaces (for example an
+        all-LAG T2, where neighbors are reached over Port-Channels) would previously take
+        the interface path and emit nothing.
         """
-        if self.mg_facts['minigraph_interfaces']:
+        routed_intfs = self._l3_addr_count('minigraph_interfaces')
+        portchannel_intfs = self._l3_addr_count('minigraph_portchannel_interfaces')
+        if routed_intfs > 1:
             self.parse_intf_list()
-        elif self.mg_facts['minigraph_portchannels']:
+        elif portchannel_intfs > 1:
             self.parse_pc_list()
         elif 'minigraph_vlan_sub_interfaces' in self.mg_facts:
             self.parse_vlan_sub_interface_list()
@@ -398,7 +418,7 @@ def select_test_ports(test_ports):
         selected_ports = {p: pi for p, pi in list(selected_ports.items())
                           if p not in rx_ports}
     # if only 1 or 2 ports avail, take only one, as they are eachother's rx ports
-    if not selected_ports:
+    if not selected_ports and test_ports:
         random_port = list(test_ports.keys())[0]
         selected_ports[random_port] = test_ports[random_port]
 
@@ -433,7 +453,29 @@ def fetch_vendor_specific_diagnosis_re(duthost):
     return VENDOR_SPEC_ADDITIONAL_INFO_RE.get(duthost.facts["asic_type"], "")
 
 
-def is_pfcwd_hw_recovery_enabled(duthost):
+HARDWARE = "hardware"
+SOFTWARE = "software"
+# --pfcwd-recovery-modes value: run the mechanism the DUT boots into, never switch, keep today's test ids.
+NATIVE = "native"
+
+
+def _pfcwd_state_db_host(duthost, port=None):
+    """Host to read the watchdog's STATE_DB from: on multi-ASIC, the port's ASIC or the first frontend ASIC"""
+    if not getattr(duthost, "is_multi_asic", False):
+        return duthost
+    if port:
+        return duthost.get_port_asic_instance(port)
+    return duthost.frontend_asics[0]
+
+
+def get_pfcwd_recovery_mode(duthost, port=None):
+    """Return HARDWARE or SOFTWARE from STATE_DB; SOFTWARE when unset. Raises if the read fails."""
+    value = _pfcwd_state_db_host(duthost, port).run_sonic_db_cli_cmd(
+        "STATE_DB HGET 'PFC_WD_STATE_TABLE|PFC_WD' RECOVERY_MECHANISM")["stdout"]
+    return HARDWARE if value.strip().strip('"\'').lower() == HARDWARE else SOFTWARE
+
+
+def is_pfcwd_hw_recovery_enabled(duthost, port=None):
     """
     Check if PFC watchdog is using hardware-based recovery mechanism.
 
@@ -442,145 +484,73 @@ def is_pfcwd_hw_recovery_enabled(duthost):
     'show pfcwd stats' are sourced from the software-recovery code path and
     stay at 0 on HW-recovery platforms even when silicon is dropping.
 
+    Args:
+        port (str): port whose ASIC to check on a multi-ASIC DUT
+
     Returns:
         bool: True if RECOVERY_MECHANISM is "hardware", False otherwise.
     """
     try:
-        cmd = 'sonic-db-cli STATE_DB HGET "PFC_WD_STATE_TABLE|PFC_WD" "RECOVERY_MECHANISM"'
-        result = duthost.shell(cmd, module_ignore_errors=True)
-        output = result.get('stdout', '').strip().strip('"').strip("'").lower()
-        is_hardware = (output == "hardware")
-        logger.info("PFC watchdog recovery mechanism: {} (hardware={})".format(
-            output or "not set", is_hardware))
-        return is_hardware
+        mode = get_pfcwd_recovery_mode(duthost, port)
     except Exception as e:
         logger.error("Exception while checking recovery mechanism: {}".format(str(e)))
         return False
+    logger.info("PFC watchdog recovery mechanism: {}".format(mode))
+    return mode == HARDWARE
 
 
-@pytest.fixture(scope='class', autouse=False)
-def start_background_traffic(
-        duthosts,
-        enum_rand_one_per_hwsku_frontend_hostname,
-        pfc_queue_idx,
-        setup_pfc_test,
-        copy_ptftests_directory,
-        ptfhost,
-        tbinfo
-        ):
-    """
-       This fixutre starts a background traffic during
-       the test. This will start a continuous traffic flow from PTF
-       exiting the test port.
-
-       This uses a fixture pfc_queue_idx: which *must* be defined in the
-       test script before using this fixture.
-    """
-    if duthosts[enum_rand_one_per_hwsku_frontend_hostname].facts['asic_type'] != "cisco-8000":
-        yield
-        return
-
-    # This is needed only for cisco-8000
-    program_name = "pfcwd_background_traffic"
-    dut = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-    dst_dut_intf = list(setup_pfc_test['test_ports'].keys())[0]
-    mg_facts = dut.get_extended_minigraph_facts(tbinfo)
-    vlan_ports = []
-    for vlan in mg_facts['minigraph_vlans'].keys():
-        vlan_ports.extend(mg_facts['minigraph_vlans'][vlan]['members'])
-    all_ip_intfs = mg_facts['minigraph_interfaces'] + mg_facts['minigraph_portchannel_interfaces']
-    non_vlan_ports = set(list(setup_pfc_test['test_ports'])) - set(vlan_ports) - set([dst_dut_intf])
-    src_dut_intf = random.choice(list(non_vlan_ports))
-    dest_mac = dut.get_dut_iface_mac(src_dut_intf)
-    # Find out if the selected port is a lag member
-    # If so, we need to use the neighbor address of the portchannel.
-    # else, we need the neighbor address of the interface itself.
-    required_intf = dst_dut_intf
-    for intf in mg_facts['minigraph_portchannels']:
-        if dst_dut_intf in mg_facts['minigraph_portchannels'][intf]['members']:
-            required_intf = intf
-            break
-    # At this point, required_intf is either a portchannel or Ethernet port.
-    # It should have a neighbor address or it is an error.
-    dst_ip_addr = None
-    for intf_obj in all_ip_intfs:
-        if intf_obj['attachto'] == required_intf:
-            dst_ip_addr = intf_obj['peer_addr']
-            break
-    if dst_ip_addr is None:
-        raise RuntimeError("Could not find the neighbor address for intf:{}".format(required_intf))
-    ptf_src_port = mg_facts['minigraph_ptf_indices'][src_dut_intf]
-    ptf_dst_port = mg_facts['minigraph_ptf_indices'][dst_dut_intf]
-    extra_vars = {
-        f'{program_name}_args':
-            'dest_mac=u"{}";dst_ip_addr={};ptf_src_port={};ptf_dst_port={};pfc_queue_idx={}'.format(
-                dest_mac,
-                dst_ip_addr,
-                ptf_src_port,
-                ptf_dst_port,
-                pfc_queue_idx
-                )}
+def get_pfcwd_hw_timer_limits(duthost, port=None):
+    """Return the HW PFCWD timer ranges (ms) from STATE_DB, or None if not in HW mode."""
+    state = redis_hgetall(_pfcwd_state_db_host(duthost, port), 'STATE_DB', 'PFC_WD_STATE_TABLE|PFC_WD')
+    if state.get('RECOVERY_MECHANISM', '').upper() != 'HARDWARE':
+        return None
     try:
-        ptfhost.command('supervisorctl stop {}'.format(program_name))
-    except BaseException:
-        pass
+        limits = {
+            'detection_min': int(state['DETECTION_TIME_MIN']),
+            'detection_max': int(state['DETECTION_TIME_MAX']),
+            'restoration_min': int(state['RESTORATION_TIME_MIN']),
+            'restoration_max': int(state['RESTORATION_TIME_MAX']),
+        }
+    except (KeyError, ValueError) as e:
+        logger.error("Failed to parse hardware PFCWD timer limits {}: {}".format(state, e))
+        return None
+    logger.info("Hardware PFCWD timer limits: {}".format(limits))
+    return limits
 
-    ptfhost.host.options["variable_manager"].extra_vars.update(extra_vars)
-    script_args = \
-        '''dest_mac=u"{}";dst_ip_addr="{}";ptf_src_port={};ptf_dst_port={};pfc_queue_idx={}'''.format(
-                dest_mac,
-                dst_ip_addr,
-                ptf_src_port,
-                ptf_dst_port,
-                pfc_queue_idx)
-    supervisor_conf_content = ('''
-[program:{program_name}]
-command=/root/env-python3/bin/ptf --test-dir /root/ptftests/py3 {program_name}.BG_pkt_sender'''
-                               ''' --platform-dir /root/ptftests/ -t'''
-                               ''' '{script_args}' --relax  --platform remote
-process_name={program_name}
-stdout_logfile=/tmp/{program_name}.out.log
-stderr_logfile=/tmp/{program_name}.err.log
-redirect_stderr=false
-autostart=false
-autorestart=true
-startsecs=1
-numprocs=1
-'''.format(script_args=script_args, program_name=program_name))
-    ptfhost.copy(
-        content=supervisor_conf_content,
-        dest=f'/etc/supervisor/conf.d/{program_name}.conf')
 
-    ptfhost.command('supervisorctl reread')
-    ptfhost.command('supervisorctl update')
-    ptfhost.command(f'supervisorctl start {program_name}')
-
-    yield
-
-    try:
-        ptfhost.command(f'supervisorctl stop {program_name}')
-    except BaseException:
-        pass
-    ptfhost.command(f'supervisorctl remove {program_name}')
+def get_pfcwd_hw_timers(duthost, detect_time, restore_time, port=None):
+    """Clamp detection/restoration times (ms) into the HW ranges; unchanged when none are published."""
+    limits = get_pfcwd_hw_timer_limits(duthost, port)
+    if not limits:
+        return detect_time, restore_time
+    return (min(max(detect_time, limits['detection_min']), limits['detection_max']),
+            min(max(restore_time, limits['restoration_min']), limits['restoration_max']))
 
 
 @contextlib.contextmanager
 def send_background_traffic(duthost, ptfhost, storm_hndle, selected_test_ports, test_ports_info, pkt_count=100000):
     """Send background traffic, stop the background traffic when the context finish """
+    background_traffic_log = None
     if is_mellanox_device(duthost) or is_cisco_device(duthost):
         background_traffic_params = _prepare_background_traffic_params(duthost, storm_hndle,
                                                                        selected_test_ports,
                                                                        test_ports_info,
                                                                        pkt_count)
+        _create_ptf_test_port_map(duthost, ptfhost, selected_test_ports, test_ports_info)
         background_traffic_log = _send_background_traffic(ptfhost, background_traffic_params)
         # Ensure the background traffic is running before moving on
         time.sleep(1)
-    yield
-    if is_mellanox_device(duthost) or is_cisco_device(duthost):
-        _stop_background_traffic(ptfhost, background_traffic_log)
+    try:
+        yield
+    finally:
+        if background_traffic_log is not None:
+            _stop_background_traffic(ptfhost, background_traffic_log)
 
 
 def _prepare_background_traffic_params(duthost, queues, selected_test_ports, test_ports_info, pkt_count):
+    pytest_assert(selected_test_ports,
+                  "No DUT port was selected for PFC watchdog background traffic: the fanout "
+                  "to DUT port mapping yielded no port present in setup_pfc_test['test_ports']")
     src_ports = []
     dst_ports = []
     src_ips = []
@@ -595,9 +565,9 @@ def _prepare_background_traffic_params(duthost, queues, selected_test_ports, tes
         dst_ips.append(selected_test_port_info["test_neighbor_addr"])
         src_ips.append(selected_test_port_info["rx_neighbor_addr"])
 
-    router_mac = duthost.get_dut_iface_mac(selected_test_ports[0])
-
-    ptf_params = {'router_mac': router_mac,
+    fallback_rx_port = test_ports_info[selected_test_ports[0]]["rx_port"][0]
+    ptf_params = {'ptf_test_port_map': BACKGROUND_TRAFFIC_PORT_MAP,
+                  'router_mac': duthost.get_dut_iface_mac(fallback_rx_port),
                   'src_ports': src_ports,
                   'dst_ports': dst_ports,
                   'src_ips': src_ips,
@@ -607,6 +577,20 @@ def _prepare_background_traffic_params(duthost, queues, selected_test_ports, tes
                   'pkt_count': pkt_count}
 
     return ptf_params
+
+
+def _create_ptf_test_port_map(duthost, ptfhost, selected_test_ports, test_ports_info):
+    ports_map = {}
+    for selected_test_port in selected_test_ports:
+        selected_test_port_info = test_ports_info[selected_test_port]
+        rx_port_id = selected_test_port_info["rx_port_id"]
+        if type(rx_port_id) is list:
+            rx_port_id = rx_port_id[0]
+        ports_map[str(rx_port_id)] = {
+            'target_dest_mac': duthost.get_dut_iface_mac(selected_test_port_info["rx_port"][0])
+        }
+
+    ptfhost.copy(content=json.dumps(ports_map), dest=BACKGROUND_TRAFFIC_PORT_MAP)
 
 
 def _send_background_traffic(ptfhost, ptf_params):
@@ -962,7 +946,22 @@ def send_tx_egress(traffic_inst, action, verify, async_mode=False, pkt_count=Non
                log_file=log_file, is_python3=True, async_mode=async_mode)
 
 
-def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports):
+# Beside config_db.json, so that it survives a reboot and its mv back is a rename.
+LAG_CONFIG_DB_BACKUP = "/etc/sonic/pfcwd_lag_config_db_backup.json"
+# mktemp template beside config_db.json: a new file for every setup, which replaces config_db.json by a
+# rename, never by a partial write.
+LAG_CONFIG_DB_STAGED = "/etc/sonic/pfcwd_lag_config_db_staged.XXXXXX"
+
+
+def _lag_up_on_member(duthost, portchannel, member):
+    """True when the PortChannel is up and teamd has the member linked and selected."""
+    if not duthost.is_interface_status_up(portchannel):
+        return False
+    state = duthost.get_port_channel_status(portchannel).get('ports', {}).get(member, {})
+    return state.get('link', {}).get('up') is True and state.get('runner', {}).get('selected') is True
+
+
+def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports, loganalyzer=None):
     """Shut down all LAG members except the selected port so that PFC watchdog
     testing runs over a single link while keeping the port-channel up
     (min-links=1).
@@ -970,9 +969,21 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports):
     Multi-asic-aware: uses minigraph_portchannels (frontend port names on both
     single-asic and multi-asic) instead of config_facts['PORTCHANNEL_MEMBER']
     (which on multi-asic is keyed by asic-internal names like Ethernet1/1
-    that don't match the frontend names in test_ports/vm_neighbors). All DUT
-    config edits go through namespace-aware CLI/sonic-db-cli; no on-disk
-    config_db.json edits, so restore can revert via config_reload.
+    that don't match the frontend names in test_ports/vm_neighbors).
+
+    teammgrd applies min_links only when it creates a LAG, so on single-asic
+    DUTs with other members to shut, the running CONFIG_DB, with min_links
+    lowered and the member shutdowns added, is staged in config_db.json and
+    applied by config_reload, which recreates the LAG and keeps the runtime
+    settings of earlier fixtures. The saved config_db.json is put back right
+    after that reload, so a later reload or boot gets the original
+    configuration, and the setup waits until the PortChannel is up on the
+    selected port. Multi-asic DUTs and single-member LAGs keep the runtime
+    edits through namespace-aware CLI/sonic-db-cli.
+
+    Passing the `loganalyzer` fixture suppresses syslog analysis for the duration
+    of the setup's reload, as in restore_original_config. The rollback's reload
+    runs without it, so that it does not depend on syslog.
     """
     if ports[selected_port]['test_port_type'] != 'portchannel':
         return None, None, None
@@ -988,6 +999,12 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports):
     if portChannel is None:
         return None, None, None
 
+    # A backup left by an earlier run may be the only copy of the original config_db.json, and the saved file
+    # may then be the staged one, which the teardown of any path reloads: stop before anything is changed.
+    pytest_assert(not duthost.stat(path=LAG_CONFIG_DB_BACKUP)['stat']['exists'],
+                  f"{LAG_CONFIG_DB_BACKUP} is left from an earlier run and may be the only copy of the "
+                  "original config_db.json: restore or remove it before running this test again")
+
     vm_neighbors = dst_mgfacts['minigraph_neighbors']
     peer_device = vm_neighbors[portChannelMembers[0]]['name']
     peer_port = vm_neighbors[portChannelMembers[0]]['port']
@@ -1002,40 +1019,132 @@ def shutdown_lag_members(duthost, selected_port, tbinfo, nbrhosts, ports):
             for member in po_config['activePorts']:
                 if member == peer_port:
                     neigh_port_channel = po_name
-                    min_links = len(po_config['activePorts'])
+                    # Save the peer LAG's *configured* min-links threshold so
+                    # teardown can restore the exact original value. Do NOT use
+                    # len(activePorts) here: the active-member count is not the
+                    # configured threshold, and writing it back on cleanup leaves
+                    # the cEOS LAG dirty (e.g. min-links=2 when it was 1). A later
+                    # test that selects the same LAG and removes a member then
+                    # keeps only one active member while the peer still requires
+                    # two, so the LAG never comes up.
+                    min_links = po_config.get('minLinks', 1)
+                    logger.info(
+                        "Peer LAG %s: activePorts=%s, configured minLinks=%s, saved min_links=%s",
+                        neigh_port_channel, po_config['activePorts'],
+                        po_config.get('minLinks'), min_links)
                     break
-        vm_host.eos_config(lines=['port-channel min-links 1'],
-                           parents=[f'int {neigh_port_channel}'])
 
-    # Namespace-aware CLI option: '' on single-asic, '-n asicN' on multi-asic.
-    ns = duthost.get_port_asic_instance(selected_port).cli_ns_option
-    # Drop min-links to 1 so the LAG stays up while N-1 members are shut.
-    duthost.shell(
-        f"sonic-db-cli {ns} CONFIG_DB hset 'PORTCHANNEL|{portChannel}' min_links 1")
-    for port in portChannelMembers:
-        if port == selected_port:
-            continue
-        duthost.shell(f"sudo config interface {ns} shutdown {port}")
+    # A fixture's teardown does not run when its setup fails, so undo the changes on any failure.
+    peer_changed = backup_started = backup_made = running_changed = False
+    try:
+        if isinstance(vm_host, EosHost):
+            peer_changed = True
+            vm_host.eos_config(lines=['port-channel min-links 1'],
+                               parents=[f'int {neigh_port_channel}'])
+
+        if not duthost.is_multi_asic and len(portChannelMembers) > 1:
+            # A runtime CONFIG_DB update of min_links is not applied to the running LAG, which
+            # would then go down when the other members are shut.
+            cmd_data = f'.PORTCHANNEL["{portChannel}"].min_links = "1"'
+            for port in portChannelMembers:
+                if port == selected_port:
+                    continue
+                cmd_data += f' | .PORT["{port}"].admin_status = "down"'
+            backup_started = True
+            duthost.shell(f"cp -p /etc/sonic/config_db.json {LAG_CONFIG_DB_BACKUP}")
+            backup_made = True
+            # Stage from the running CONFIG_DB (as 'config save' does) in a private directory that
+            # is removed also when a step fails. The staged file gets the owner and mode of config_db.json
+            # before anything is written to it, then replaces it by a rename.
+            duthost.shell("d=$(mktemp -d) && trap 'rm -rf $d $s' EXIT && "
+                          "sonic-cfggen -d --print-data > $d/running.json && "
+                          f"s=$(mktemp {LAG_CONFIG_DB_STAGED}) && "
+                          "chown --reference=/etc/sonic/config_db.json $s && "
+                          "chmod --reference=/etc/sonic/config_db.json $s && "
+                          f"jq '{cmd_data}' $d/running.json > $s && "
+                          "mv $s /etc/sonic/config_db.json")
+            running_changed = True
+            config_reload(duthost, config_source='config_db', safe_reload=True,
+                          check_intf_up_ports=True, wait_for_bgp=True,
+                          ignore_loganalyzer=loganalyzer)
+            # Only the reload needs the staged file: a later reload or boot gets the saved one.
+            duthost.shell(f"mv {LAG_CONFIG_DB_BACKUP} /etc/sonic/config_db.json")
+            # The reload's BGP wait covers only the sessions that FRR lists when it starts, so wait for the
+            # PortChannel itself.
+            pytest_assert(wait_until(120, 5, 0, _lag_up_on_member, duthost, portChannel, selected_port),
+                          f"{portChannel} is not up on {selected_port} after the reload that isolates it")
+            return vm_host, neigh_port_channel, min_links
+
+        # Namespace-aware CLI option: '' on single-asic, '-n asicN' on multi-asic.
+        ns = duthost.get_port_asic_instance(selected_port).cli_ns_option
+        # Drop min-links to 1 so the LAG stays up while N-1 members are shut.
+        running_changed = True
+        duthost.shell(
+            f"sonic-db-cli -s --authenticate {ns} CONFIG_DB hset 'PORTCHANNEL|{portChannel}' min_links 1")
+        for port in portChannelMembers:
+            if port == selected_port:
+                continue
+            duthost.shell(f"sudo config interface {ns} shutdown {port}")
+    except BaseException:
+        # Best effort, so that the original failure (also pytest's Failed) is the one raised.
+        if peer_changed:
+            try:
+                vm_host.eos_config(lines=[f'port-channel min-links {min_links}'],
+                                   parents=[f'int {neigh_port_channel}'])
+            except BaseException:
+                logger.exception("Failed to restore min-links of %s on %s", neigh_port_channel, peer_device)
+        saved_restored = True
+        if backup_made:
+            try:
+                # No backup left means that an earlier mv was done and only its reply was lost.
+                duthost.shell(f"[ ! -e {LAG_CONFIG_DB_BACKUP} ] || "
+                              f"mv {LAG_CONFIG_DB_BACKUP} /etc/sonic/config_db.json")
+            except BaseException:
+                saved_restored = False
+                logger.exception("Failed to move %s back to /etc/sonic/config_db.json; not reloading the staged "
+                                 "configuration", LAG_CONFIG_DB_BACKUP)
+        elif backup_started:
+            try:
+                # Only this attempt's copy can be there: config_db.json itself was not changed yet.
+                duthost.shell(f"rm -f {LAG_CONFIG_DB_BACKUP}")
+            except BaseException:
+                logger.exception("Failed to remove %s", LAG_CONFIG_DB_BACKUP)
+        if running_changed and saved_restored:
+            try:
+                # No syslog ignore marks: placing one waits for syslog, which may be what failed.
+                config_reload(duthost, config_source='config_db', safe_reload=True,
+                              check_intf_up_ports=True, wait_for_bgp=True)
+            except BaseException:
+                logger.exception("Failed to reload the original DUT configuration")
+        raise
 
     return vm_host, neigh_port_channel, min_links
 
 
-def restore_original_config(duthost, selected_port, vm_host, neigh_port_channel, min_links, ports):
+def restore_original_config(duthost, selected_port, vm_host, neigh_port_channel, min_links, ports,
+                            loganalyzer=None):
     """Revert LAG/min-links edits made by shutdown_lag_members.
 
-    Since shutdown_lag_members modifies running CONFIG_DB only (no on-disk
-    edits), config_reload from the on-disk config_db is sufficient to bring
-    members back up and restore the original min_links.
+    shutdown_lag_members changes the running CONFIG_DB only (it puts the saved
+    config_db.json back right after its own reload), so config_reload from the
+    on-disk config_db brings members back up and restores the original
+    min_links, also when restoring the peer fails.
+
+    Passing the `loganalyzer` fixture suppresses syslog analysis for the duration of the
+    reload, which bounces containers and makes monit's memory_checker probe log benign
+    ERRs for containers that are momentarily gone.
     """
     if ports[selected_port]['test_port_type'] != 'portchannel':
         return
 
-    if isinstance(vm_host, EosHost):
-        vm_host.eos_config(lines=[f'port-channel min-links {min_links}'],
-                           parents=[f'int {neigh_port_channel}'])
-
-    config_reload(duthost, config_source='config_db', safe_reload=True,
-                  check_intf_up_ports=True, wait_for_bgp=True)
+    try:
+        if isinstance(vm_host, EosHost):
+            vm_host.eos_config(lines=[f'port-channel min-links {min_links}'],
+                               parents=[f'int {neigh_port_channel}'])
+    finally:
+        config_reload(duthost, config_source='config_db', safe_reload=True,
+                      check_intf_up_ports=True, wait_for_bgp=True,
+                      ignore_loganalyzer=loganalyzer)
 
 
 def _is_multi_member_lag(duthost, port, ports):

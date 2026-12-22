@@ -20,4 +20,8 @@ def test_fun(duthosts, rand_one_dut_hostname):
 Takes no arguments.
 
 ## Expected Output
-Returns time since `networking` service started. Returns `None` if there was an excpetion in getting the duration.
+Returns a nonnegative `datetime.timedelta` representing the time since the `networking` service started, measured using the DUT's monotonic clock.
+
+If the duration cannot be calculated, the method logs an error and returns `None`. This includes missing or invalid timestamp data and failures to read the DUT's current monotonic clock.
+
+Errors querying the `networking` service properties propagate to the caller.
