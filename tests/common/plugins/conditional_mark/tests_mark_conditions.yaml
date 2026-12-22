@@ -1382,6 +1382,12 @@ dhcp_relay/test_dhcpv6_relay_runtime_config.py:
     conditions:
       - "release != 'master' and release < '202705'"
 
+dhcp_relay/test_dhcpv6_relay_vrf.py:
+  skip:
+    reason: "Requires dhcp6relay VRF support (sonic-dhcp-relay PRs 116 and 117) from 202705/master onward."
+    conditions:
+      - "release != 'master' and release < '202705'"
+
 #######################################
 #####          dhcp_server        #####
 #######################################
