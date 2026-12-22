@@ -98,6 +98,8 @@ class SonicProcess(Process):
         try:
             Process.run(self)
             self._cconn.send(None)
+        except pytest.xfail.Exception:
+            raise
         except pytest.fail.Exception as e:
             tb = traceback.format_exc()
             # Use AssertionError to send the failure message to the parent process;
@@ -121,8 +123,10 @@ class SonicProcess(Process):
 
     @property
     def exception(self):
-        """Read exception data once and close parent-side pipe."""
+        """Keep the pipe open until a running worker has sent its result."""
         if not self._exception_read:
+            if self.is_alive() and not self._pconn.poll():
+                return None
             try:
                 if self._pconn.poll():
                     self._exception = self._pconn.recv()

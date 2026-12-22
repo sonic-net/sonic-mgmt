@@ -28,6 +28,16 @@ python3 -m pytest --noconftest \
 
 If your environment has the full sonic-mgmt test dependencies installed and you intentionally want global fixtures, you can remove `--noconftest`.
 
+## Parallel worker failure regression
+
+```bash
+python3 -m pytest --noconftest --confcutdir=tests/common/unit_tests \
+  tests/common/unit_tests/helpers/unit_test_parallel.py -v
+```
+
+`--confcutdir` also excludes parent package setup, so this run does not import
+the integration dependencies in `tests/common/__init__.py`.
+
 ## Requirements
 
 - Python 3

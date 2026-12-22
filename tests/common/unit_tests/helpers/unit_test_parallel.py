@@ -17,7 +17,10 @@ exec(compile(TREE, str(SOURCE), "exec"), NAMESPACE)
 SonicProcess = NAMESPACE["SonicProcess"]
 
 
-def _worker(outcome):
+def _worker(outcome, ready=None, release=None):
+    if ready is not None:
+        ready.set()
+        assert release.wait(5), "Parent did not release worker"
     if outcome == "pytest":
         pytest.fail("worker readiness failed")
     if outcome == "ordinary":
@@ -30,10 +33,14 @@ def _worker(outcome):
     ("ordinary", RuntimeError),
 ])
 def test_worker_failure_transport(outcome, error_type):
-    """Forward pytest failures and preserve successful runs and ordinary errors."""
-    worker = SonicProcess(target=_worker, args=(outcome,))
+    """Keep polling safe before forwarding the worker's eventual result."""
+    ready, release = CONTEXT.Event(), CONTEXT.Event()
+    worker = SonicProcess(target=_worker, args=(outcome, ready, release))
     worker.start()
     try:
+        assert ready.wait(5), "Worker did not start"
+        assert worker.exception is None
+        release.set()
         worker.join(timeout=5)
         assert not worker.is_alive()
         error = worker.exception
@@ -42,6 +49,7 @@ def test_worker_failure_transport(outcome, error_type):
             assert error is None
         else:
             assert worker.exitcode != 0
+            assert error is not None
             exception, backtrace = error
             assert isinstance(exception, error_type)
             assert str(exception) == "worker readiness failed"
@@ -59,6 +67,7 @@ def test_worker_failure_transport(outcome, error_type):
 
 @pytest.mark.parametrize("error", [
     pytest.skip.Exception("skip"),
+    pytest.xfail.Exception("xfail"),
     KeyboardInterrupt(),
     SystemExit(3),
 ])
