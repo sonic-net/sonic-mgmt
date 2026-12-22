@@ -1,14 +1,12 @@
 import pytest
 import logging
-import time
 import ptf.testutils as testutils
 
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
 from tests.watermark.conftest import (WatermarkTestBase, WATERMARK_TYPES, WATERMARK_UPDATE_WAIT_TIME,
-                                      WATERMARK_TYPE_TO_STR, BLOCKING_SCHEDULER, ASIC_DB_SYNC_TIME,
-                                      get_congestion_packet, check_watermarks, clear_watermarks,
-                                      get_sonic_db_cli)
+                                      WATERMARK_TYPE_TO_STR, apply_blocking_scheduler, restore_schedulers,
+                                      get_congestion_packet, check_watermarks, clear_watermarks)
 
 
 logger = logging.getLogger(__name__)
@@ -20,19 +18,6 @@ PACKET_SIZE = 128  # total size of each packet in bytes
 # Percentage tolerance for watermark values (meaning that watermark values after sending all of the
 # congestion packets should be at most TOLERANCE% less than the number of bytes sent).
 TOLERANCE = 5
-
-
-def apply_blocking_scheduler(duthost, egress_ports, queues):
-    """
-    For each egress port, sets the scheduler of each specified queue to the blocking scheduler.
-    """
-    for port in egress_ports:
-        for queue in queues:
-            logger.info(f"Setting the scheduler of {port}|{queue} to '{BLOCKING_SCHEDULER}'...")
-            duthost.shell(f"{get_sonic_db_cli()} CONFIG_DB HSET 'QUEUE|{port}|{queue}' "
-                          f"'scheduler' '{BLOCKING_SCHEDULER}'")
-    logger.info(f"Waiting {ASIC_DB_SYNC_TIME} seconds for the configuration to take effect...")
-    time.sleep(ASIC_DB_SYNC_TIME)  # Wait for the configuration to take effect
 
 
 def create_congestion(ptfadapter, dest_mac, ip_version, neigh_ip, dscp, ingress_port_index):
@@ -90,8 +75,21 @@ class QueueWatermarkTest(WatermarkTestBase):
         """
         queues = list(setup["container_to_dscp"].keys())
         ports = setup["egress_ports"]
-        apply_blocking_scheduler(duthost, ports, queues)
-        run_queue_watermark_test(duthost, ptfadapter, setup)
+        orig_schedulers = apply_blocking_scheduler(duthost, ports, queues)
+        test_failed = False
+        try:
+            run_queue_watermark_test(duthost, ptfadapter, setup)
+        except BaseException:
+            test_failed = True
+            raise
+        finally:
+            try:
+                restore_schedulers(duthost, orig_schedulers)
+            except Exception:
+                if test_failed:
+                    logger.exception("Failed to restore schedulers during cleanup after test failure")
+                else:
+                    raise
 
 
 class TestQueueWatermarkIpv4(QueueWatermarkTest):

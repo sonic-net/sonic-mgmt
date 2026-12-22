@@ -134,6 +134,13 @@ GOLDEN_CONFIG_DB_PATH = constants.GOLDEN_CONFIG_DB_PATH
 GOLDEN_CONFIG_DB_PATH_ORI = constants.GOLDEN_CONFIG_DB_PATH_ORI
 RUNTIME_MANAGED_CONFIG_RESTORE_TIMEOUT = 120
 RUNTIME_MANAGED_CONFIG_RESTORE_INTERVAL = 10
+ASIC_ENUM_FIXTURES = frozenset({
+    "enum_asic_index",
+    "enum_frontend_asic_index",
+    "enum_backend_asic_index",
+    "enum_rand_one_asic_index",
+    "enum_rand_one_frontend_asic_index",
+})
 
 pytest_plugins = ('tests.common.plugins.nasa_debug',
                   'tests.common.plugins.ptfadapter',
@@ -2557,9 +2564,7 @@ def pytest_generate_tests(metafunc):
     if duts_selected is None:
         duts_selected = [tbinfo["duts"][0]]
 
-    possible_asic_enums = ["enum_asic_index", "enum_frontend_asic_index", "enum_backend_asic_index",
-                           "enum_rand_one_asic_index", "enum_rand_one_frontend_asic_index"]
-    enums_asic_fixtures = set(metafunc.fixturenames).intersection(possible_asic_enums)
+    enums_asic_fixtures = set(metafunc.fixturenames).intersection(ASIC_ENUM_FIXTURES)
     assert len(enums_asic_fixtures) < 2, \
         "The number of asic_enum fixtures should be 1 or zero, " \
         "the following fixtures conflict one with each other: {}".format(str(enums_asic_fixtures))
@@ -3283,7 +3288,7 @@ def collect_db_dump_on_duts(request, duthosts):
         db_names = ["APPL_DB", "ASIC_DB", "COUNTERS_DB", "CONFIG_DB", "STATE_DB"]
         raw_db_config = duthosts[0].shell("cat /var/run/redis/sonic-db/database_config.json")["stdout"]
         db_config = json.loads(raw_db_config).get("DATABASES", {})
-        db_ids = set()
+        db_names_by_id = {}
         for db_name in db_names:
             # Skip STATE_DB dump on release 201911.
             # JINJA2_CACHE can't be dumped by "redis-dump", and it is stored in STATE_DB on 201911 release.
@@ -3295,7 +3300,7 @@ def collect_db_dump_on_duts(request, duthosts):
                 continue
 
             if db_name in db_config:
-                db_ids.add(db_config[db_name].get("id", 0))
+                db_names_by_id[db_config[db_name].get("id", 0)] = db_name
 
         namespace_list = duthosts[0].get_asic_namespace_list() if duthosts[0].is_multi_asic else []
         if namespace_list:
@@ -3303,17 +3308,18 @@ def collect_db_dump_on_duts(request, duthosts):
                 # Collect DB dump
                 dump_dest_path = os.path.join(db_dump_path, namespace)
                 dump_cmds = ["mkdir -p {}".format(dump_dest_path)]
-                for db_id in db_ids:
-                    dump_cmd = "ip netns exec {} redis-dump -d {} -y -o {}/{}" \
-                               .format(namespace, db_id, dump_dest_path, db_id)
+                for db_id, db_name in db_names_by_id.items():
+                    dump_cmd = "{} -y -o {}/{}".format(
+                        duthosts[0].get_sonic_db_dump_command(db_name, namespace), dump_dest_path, db_id)
                     dump_cmds.append(dump_cmd)
                 duthosts.shell_cmds(cmds=dump_cmds)
         else:
             # Collect DB dump
             dump_dest_path = db_dump_path
             dump_cmds = ["mkdir -p {}".format(dump_dest_path)]
-            for db_id in db_ids:
-                dump_cmd = "redis-dump -d {} -y -o {}/{}".format(db_id, dump_dest_path, db_id)
+            for db_id, db_name in db_names_by_id.items():
+                dump_cmd = "sonic-db-dump -t unix_socket -n {} -y -o {}/{}".format(
+                    db_name, dump_dest_path, db_id)
                 dump_cmds.append(dump_cmd)
             duthosts.shell_cmds(cmds=dump_cmds)
 
@@ -4437,8 +4443,10 @@ def setup_dualtor_mux_ports(duthost, duthosts, tbinfo, request, mux_server_url, 
         return
 
     is_test_func_parametrized = hasattr(request.node, "callspec")
-    is_enum = is_test_func_parametrized and \
-        any(param.startswith("enum_") for param in request.node.callspec.params.keys())
+    is_enum = is_test_func_parametrized and any(
+        param.startswith("enum_") and param not in ASIC_ENUM_FIXTURES
+        for param in request.node.callspec.params.keys()
+    )
     rand_one_unselected_dut_hostname = _get_peer_dut_hostname(rand_one_dut_hostname_var)
 
     if is_dualtor_aa:
@@ -4503,7 +4511,14 @@ def setup_dualtor_mux_ports(duthost, duthosts, tbinfo, request, mux_server_url, 
                 yield False
                 return
 
-        if is_enum and not (dualtor_setup_config & DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_ENUM_TOR):
+        active_standby_toggle_markers = (
+            DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_ENUM_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_UPPER_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_LOWER_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_RANDOM_TOR
+            | DualtorMuxPortSetupConfig.DUALTOR_ACTIVE_STANDBY_TOGGLE_TO_RANDOM_UNSELECTED_TOR
+        )
+        if is_enum and not (dualtor_setup_config & active_standby_toggle_markers):
             logging.info(
                 "skip setup dualtor mux cables on test with enum fixture")
             yield False

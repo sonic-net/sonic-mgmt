@@ -514,9 +514,9 @@ bgp/test_bgp_operation_in_ro.py:
 
 bgp/test_bgp_port_disable.py:
   skip:
-    reason: "Not supported on public branches."
+    reason: "Requires caclmgrd FRR loopback ACL (sonic-host-services PR 389) and Zebra TCP VTY disabled (sonic-buildimage PR 29222) from 202611/master onward."
     conditions:
-      - "'internal' not in branch"
+      - "release != 'master' and release < '202611'"
 
 bgp/test_bgp_queue.py:
   skip:
@@ -734,6 +734,12 @@ bgp/test_bgpmon.py::test_bgpmon_v4:
     conditions:
       - "topo_type not in ['t0', 't1']"
 
+
+bgp/test_ping_bgp_neighbor.py:
+  skip:
+    reason: "Only supported on multi-ASIC devices. Tracking issue: https://github.com/sonic-net/sonic-mgmt/issues/26208"
+    conditions:
+      - "is_multi_asic==False"
 
 bgp/test_startup_tsa_tsb_service.py::test_tsa_tsb_service_with_supervisor_abnormal_reboot:
   skip:
@@ -3689,6 +3695,13 @@ ip/test_mgmt_ipv6_only.py:
     conditions:
       - "topo_type in ['m0', 'mx', 'm1']"
 
+ip/test_mgmt_ipv6_only.py::test_ntp_ipv6_only:
+  xfail:
+    reason: "IPv6 NTP does not synchronize on master multi-ASIC DUTs"
+    strict: false
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/30059 and release == 'master' and is_multi_asic"
+
 #######################################
 #####            ipfwd            #####
 #######################################
@@ -3980,18 +3993,27 @@ mvrf/test_mgmtvrf.py:
       - "asic_type in ['vs', 'mellanox', 'nvidia', 'broadcom']"
       - "topo_type in ['m0', 'mx', 'm1']"
       - "platform in ['x86_64-nokia_ixr7250e_36x400g-r0']"
-      - "https://github.com/sonic-net/sonic-mgmt/issues/3589"
+      - "not (asic_type == 'vpp' and topo_name in ['t0', 't1-lag']) and https://github.com/sonic-net/sonic-mgmt/issues/3589"
 
 mvrf/test_mgmtvrf.py::TestReboot::test_fastboot:
   skip:
-    reason: "Dualtor topology doesn't support advanced-reboot"
+    reason: >-
+      Dualtor topology doesn't support advanced-reboot.
+      Management VRF recovery after fast reboot is unverified on SONiC-VPP.
+      Related SONiC-VPP warm reboot tracking issue: https://github.com/sonic-net/sonic-platform-vpp/issues/354
+    conditions_logical_operator: or
     conditions:
+      - "asic_type == 'vpp' and topo_name in ['t0', 't1-lag']"
       - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
 
 mvrf/test_mgmtvrf.py::TestReboot::test_warmboot:
   skip:
-    reason: "Dualtor topology doesn't support advanced-reboot"
+    reason: >-
+      Dualtor topology doesn't support advanced-reboot.
+      SONiC-VPP system warm reboot is unsupported. See https://github.com/sonic-net/sonic-platform-vpp/issues/354
+    conditions_logical_operator: or
     conditions:
+      - "asic_type == 'vpp' and topo_name in ['t0', 't1-lag']"
       - "topo_name in ['dualtor', 'dualtor-56', 'dualtor-120', 'dualtor-aa', 'dualtor-aa-56', 'dualtor-aa-64-breakout', 'dualtor-aa-72']"
 
 #######################################
@@ -4319,7 +4341,7 @@ pfcwd/test_pfcwd_all_port_storm.py::TestPfcwdAllPortStorm::test_all_port_storm_r
       - "https://github.com/sonic-net/sonic-mgmt/issues/21067 and 't0-56' in topo_type and asic_type in ['mellanox']"
       - "https://github.com/sonic-net/sonic-mgmt/issues/21082 and topo_name in ['t0-88-o8c80', 't1-48-lag', 't1-lag', 't1-32-lag', 't1-64-lag'] and asic_type in ['mellanox']"
 
-pfcwd/test_pfcwd_cli.py:
+pfcwd/test_pfcwd_cli.py::TestPfcwdFunc::test_pfcwd_show_stat:
   xfail:
      reason: "Xfail due to https://github.com/sonic-net/sonic-mgmt/issues/21466 on Mellanox platform"
      conditions:
@@ -5643,6 +5665,10 @@ span/test_erspan_sampling_truncation.py:
     conditions:
       - "asic_gen != 'spc5' or topo_type not in ['t0', 't1']"
 
+# Gated on MIRROR_SESSION_HWSFLOW_CAPABLE instead of the span asic_type skip
+span/test_hwsflow_sampling_truncation.py:
+  use_longest: True
+
 span/test_port_mirroring.py:
   xfail:
     reason: "Testcase ignored on dualtor topology and mellanox setups due to Github issue: https://github.com/sonic-net/sonic-mgmt/issues/9647"
@@ -6152,6 +6178,12 @@ vrf/test_vrf_attr.py::TestVrfAttrSrcMac::test_vrf1_neigh_with_default_router_mac
     reason: "RIF MAC taking precedence over VRF MAC / Vrf test are skipped in PR testing."
     conditions:
       - "asic_type in ['vs']"
+
+vrf/test_vrf_rehome_route_rif_consistency.py:
+  skip:
+    reason: "VRF rehome race is unfixed in the test image; tracked by https://github.com/sonic-net/sonic-buildimage/issues/28619"
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/29841"
 
 #######################################
 #####           vxlan            #####

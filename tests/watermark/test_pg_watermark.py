@@ -9,7 +9,7 @@ from functools import lru_cache
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
 from tests.watermark.conftest import (WatermarkTestBase, WATERMARK_TYPES, WATERMARK_UPDATE_WAIT_TIME,
-                                      WATERMARK_TYPE_TO_STR, ASIC_DB_SYNC_TIME, BLOCKING_SCHEDULER,
+                                      WATERMARK_TYPE_TO_STR, apply_blocking_scheduler, restore_schedulers,
                                       get_congestion_packet, check_watermarks, clear_watermarks,
                                       get_tc_to_container_mapping, find_qos_mapping_table_name,
                                       get_namespace, get_namespace_option, get_sonic_db_cli, normalize)
@@ -421,34 +421,6 @@ def fill_pg_buffer(ptfadapter, dest_mac, ip_version, neigh_ip, dscp, ingress_por
     return sent * PACKET_SIZE
 
 
-def get_queue_scheduler(config_facts, port, queue):
-    return config_facts.get("QUEUE", {}).get(port, {}).get(str(queue), {}).get("scheduler")
-
-
-def block_queues(duthost, config_facts, egress_ports, queues):
-    """Apply the blocking scheduler to 'queues' on 'egress_ports'; return the original schedulers to restore."""
-    original_schedulers = {}
-    for port in egress_ports:
-        for queue in queues:
-            original_schedulers[(port, queue)] = get_queue_scheduler(config_facts, port, queue)
-            duthost.shell(f"{get_sonic_db_cli()} CONFIG_DB HSET 'QUEUE|{port}|{queue}' "
-                          f"scheduler {BLOCKING_SCHEDULER}")
-    logger.info(f"Blocked queues {queues} on {egress_ports}; waiting {ASIC_DB_SYNC_TIME}s to take effect.")
-    time.sleep(ASIC_DB_SYNC_TIME)
-    return original_schedulers
-
-
-def unblock_queues(duthost, original_schedulers):
-    """Restore the schedulers saved by block_queues, re-enabling egress so the buffers drain."""
-    for (port, queue), scheduler in original_schedulers.items():
-        if scheduler:
-            duthost.shell(f"{get_sonic_db_cli()} CONFIG_DB HSET 'QUEUE|{port}|{queue}' scheduler '{scheduler}'")
-        else:
-            duthost.shell(f"{get_sonic_db_cli()} CONFIG_DB HDEL 'QUEUE|{port}|{queue}' scheduler")
-    logger.info(f"Unblocked queues; waiting {ASIC_DB_SYNC_TIME}s to take effect.")
-    time.sleep(ASIC_DB_SYNC_TIME)
-
-
 def is_pg_buffer_drained(duthost, ports, pg, subtype):
     """Clear the watermark peak, then report whether the PG's current 'subtype' occupancy is back to zero."""
     # The user watermark reflects live occupancy after a clear, so either watermark type works here.
@@ -490,7 +462,8 @@ def run_pg_watermark_and_drop_test(duthost, ptfadapter, config_facts, test_param
             continue
         tested_pgs.append(pg)
 
-        original_schedulers = block_queues(duthost, config_facts, egress_ports, queues)
+        original_schedulers = apply_blocking_scheduler(duthost, egress_ports, queues)
+        test_failed = False
         try:
             # Clear the shared/headroom watermarks (both persistent and user) and drop counters before
             # congesting this PG.
@@ -570,10 +543,19 @@ def run_pg_watermark_and_drop_test(duthost, ptfadapter, config_facts, test_param
                                              duthost, ports, pg, expected_value=min_drops),
                                   f"PG{pg} drop counter across {ports} did not reach the estimated value "
                                   f"({min_drops} packets) after congestion.")
+        except BaseException:
+            test_failed = True
+            raise
         finally:
             # Unblock the queues and wait for this PG's buffers to drain before moving to the next PG.
-            unblock_queues(duthost, original_schedulers)
-            wait_for_pg_drain(duthost, ports, pg, is_lossless)
+            try:
+                restore_schedulers(duthost, original_schedulers)
+                wait_for_pg_drain(duthost, ports, pg, is_lossless)
+            except (Exception, pytest.fail.Exception):
+                if test_failed:
+                    logger.exception("Failed to restore schedulers or drain PG%s during cleanup after test failure", pg)
+                else:
+                    raise
     if not tested_pgs:
         pytest.skip(f"Skipped for all PGs: {list(pg_to_dscp.keys())}")
     else:

@@ -52,7 +52,8 @@ class Device:
     os_version = "202605"
     is_multi_asic = False
 
-    def __init__(self, feature="enabled", provisioned=False):
+    def __init__(self, feature="enabled", provisioned=False, integer_format="boolean"):
+        self.integer_format = integer_format
         self.config = {"FEATURE": {"redfish": {"state": feature}}}
         self.files = {}
         self.events = []
@@ -85,12 +86,19 @@ class Device:
         words = shlex.split(command)
         output = ""
         if words[0] == "sonic-db-cli":
+            socket_flag = words.pop(1)
+            assert socket_flag == "-s"
+            authenticated = words[1] == "--authenticate"
+            if authenticated:
+                words.pop(1)
             _, db, action, key, *args = words
+            assert authenticated == (action in ("hset", "hdel"))
             assert db == "CONFIG_DB"
             table, row = key.split("|")
             fields = self.config.get(table, {}).get(row, {})
             if action == "hexists":
-                output = str(int(args[0] in fields))
+                present = args[0] in fields
+                output = str(present) if self.integer_format == "boolean" else str(int(present))
             elif action == "hget":
                 output = fields.get(args[0], "")
             elif action == "hset":
@@ -406,9 +414,10 @@ def test_backup_rollback_logs_failure_and_continues(monkeypatch):
         "Failed to remove partial backup: %s", paths[0] + suffix)
 
 
-def test_config_snapshot_preserves_absent_empty_and_operator_values():
+@pytest.mark.parametrize("integer_format", ["numeric", "boolean"])
+def test_config_snapshot_preserves_absent_empty_and_operator_values(integer_format):
     ns = utility_namespace()
-    device = Device(provisioned=True)
+    device = Device(provisioned=True, integer_format=integer_format)
     fields = device.config["REDFISH"]["certs"]
     fields["client_crt_cname"] = "operator's $(literal) common name"
     fields["ca_crt"] = ""
@@ -545,7 +554,7 @@ def test_all_redfish_fixture_dependents_have_compatible_scopes():
 def test_config_read_failure_does_not_become_missing_state():
     ns = utility_namespace()
     device = Device()
-    device.fail_command = 'sonic-db-cli CONFIG_DB hexists "REDFISH|certs" server_crt'
+    device.fail_command = 'sonic-db-cli -s CONFIG_DB hexists "REDFISH|certs" server_crt'
     with pytest.raises(RuntimeError, match="injected failure"):
         ns["snapshot_redfish_config"](device)
 
@@ -563,3 +572,45 @@ def test_feature_startup_failure_restores_original_state():
     assert len(finalizers) == 1
     finalizers[0]()
     assert device.config == device.golden
+
+
+@pytest.mark.parametrize("reply", ["", "2", "None", "NOAUTH Authentication required", "unexpected"])
+def test_snapshot_rejects_unrecognized_hexists_reply(reply):
+    ns = utility_namespace()
+    device = Mock()
+    device.shell.return_value = {"rc": 0, "stdout": reply}
+    with pytest.raises(RuntimeError, match="Unexpected HEXISTS reply"):
+        ns["snapshot_redfish_config"](device)
+    assert device.shell.call_count == 1
+
+
+@pytest.mark.parametrize("reply", ["field\nvalue\n", "{'field': 'value'}", ""])
+def test_concurrency_reads_use_socket_and_handle_cli_output(reply):
+    ns = {"ast": ast, "SonicAsic": type("SonicAsic", (), {}), "STATE_DB": "STATE_DB"}
+    load_nodes(TESTS / "common/helpers/sonic_db.py", ns,
+               {"_run_sonic_db_cli", "redis_hgetall", "redis_keys"})
+    load_nodes(TESTS / "redfish/test_redfish_concurrency.py", ns,
+               {"_state_db_hgetall", "_command_keys"})
+    device = Mock()
+    device.shell.return_value = {"rc": 0, "stdout": reply}
+    assert ns["_state_db_hgetall"](device, "HOST_STATE|switch-host") == ({"field": "value"} if reply else {})
+    assert shlex.split(device.shell.call_args.args[0]) == [
+        "sonic-db-cli", "-s", "STATE_DB", "HGETALL", "HOST_STATE|switch-host"]
+    ns["COMMAND_KEY_GLOB"] = "RACK_MANAGER_COMMAND|*"
+    device.shell.return_value = {"rc": 0, "stdout": "RACK_MANAGER_COMMAND|one\nRACK_MANAGER_COMMAND|two\n"}
+    assert ns["_command_keys"](device) == {"RACK_MANAGER_COMMAND|one", "RACK_MANAGER_COMMAND|two"}
+    assert shlex.split(device.shell.call_args.args[0]) == [
+        "sonic-db-cli", "-s", "STATE_DB", "KEYS", "RACK_MANAGER_COMMAND|*"]
+
+
+def test_redfish_cleanup_writes_authenticate():
+    ns = utility_namespace()
+    device = Device(provisioned=True)
+    ns["db_hdel"](device, "CONFIG_DB", "REDFISH|certs", "server_key")
+    ns.update(supervisor=Mock(), wait_for_program=Mock(return_value=True))
+    assert ns["set_trusted_cnames"](device, None)
+    load_nodes(TESTS / "redfish/test_redfish_certificates.py", ns, {"restore_session_port"})
+    ns["restore_session_port"](device, ns["DEFAULT_PORT"])
+    assert len(device.events) == 3
+    assert all(shlex.split(command)[:4] == ["sonic-db-cli", "-s", "--authenticate", "CONFIG_DB"]
+               for command in device.events)
