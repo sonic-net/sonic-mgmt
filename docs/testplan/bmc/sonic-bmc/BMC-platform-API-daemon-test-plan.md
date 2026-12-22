@@ -266,7 +266,7 @@ It complements Test Cases #1-#3 by covering aggregate leak-sensor API behavior o
 Skipped when `is_leak_test_supported()` is unavailable or False. All injections are withdrawn on teardown.
 
 **File**: `tests/platform_tests/api/test_thermal_leak_sensor.py`
-- `test_leak_sensor_test_leak` (severity: default, `MINOR`, `CRITICAL`): for each sensor, `set_test_leak(name, True)` returns True; `is_test_leak_enabled()`, `is_leak()` and `is_test_leak()` are True and `get_leak_severity()` is not None; repeated injection is idempotent; `set_test_leak(name, False)` returns True, `is_test_leak_enabled()` and `is_test_leak()` become False and `get_leak_severity()` becomes None; repeated withdrawal is idempotent.
+- `test_leak_sensor_test_leak` (severity: default, `MINOR`, `CRITICAL`): for each supported sensor, `set_test_leak()` returns True and `is_test_leak_enabled()` matches the requested state after each transition. Within a bounded wait, `is_leak()`, `is_test_leak()`, and `get_leak_severity()` must report True/True/non-None after injection and False/False/None after withdrawal. Repeated injection and withdrawal are idempotent.
 
 **File**: `tests/platform_tests/api/test_liquid_cooling_leakage.py`
 - `test_is_leak_test_supported`: returns a bool.
