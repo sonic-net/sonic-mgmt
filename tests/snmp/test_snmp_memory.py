@@ -6,6 +6,7 @@ Parameters:
 
 import pytest
 import logging
+import shlex
 from tests.common.helpers.assertions import pytest_assert  # pylint: disable=import-error
 from tests.common.helpers.snmp_helpers import get_snmp_facts, resolve_snmp_host, format_snmp_cli_target
 pytestmark = [
@@ -146,7 +147,7 @@ def test_snmp_memory_load(duthosts, enum_rand_one_per_hwsku_hostname, localhost,
         # Command to retrieve free memory from SNMP
         "docker exec snmp snmpget -v 2c -c {} {} {}".format(
                                            creds_all_duts[duthost.hostname]["snmp_rocommunity"],
-                                           host_ip,
+                                           shlex.quote(host_ip),
                                            sysTotalFreeMemory_OID) + "| awk '{print $4}'",
         # Command to read free memory from meminfo
         "grep MemFree /proc/meminfo | awk '{print $2}'",
