@@ -217,7 +217,14 @@ class PygnmiClient:
         """
         if self._client is None:
             client = self._build_client()
-            client.connect()
+            try:
+                client.connect()
+            except BaseException:
+                try:
+                    client.close()
+                except Exception:
+                    logger.exception("Failed to close gNMI client after connection failure")
+                raise
             self._client = client
         return self._client
 
