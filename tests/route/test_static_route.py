@@ -411,7 +411,7 @@ def run_static_route_test(duthost, unselected_duthost, ptfadapter, ptfhost, tbin
             duthost.shell("timeout 1 ping -c 1 -w 1 {}".format(nexthop_addr), module_ignore_errors=True)
 
         # show neighbor and check neighbor consistency on dualtor
-        duthost.shell("show arp" if not ipv6 else "show ndp")
+        duthost.shell("show arp" if not ipv6 else "show ndp", module_ignore_errors=True)
         if is_dual_tor:
             duthost.shell("dualtor_neighbor_check.py")
 

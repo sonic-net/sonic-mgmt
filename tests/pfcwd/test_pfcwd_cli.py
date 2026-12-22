@@ -99,7 +99,7 @@ def ignore_expected_loganalyzer_exceptions(duthosts, rand_one_dut_hostname, loga
         loganalyzer[duthost.hostname].ignore_regex.extend(TacacsIgnoreRegex)
         if duthost.facts["asic_type"] == "vs":
             loganalyzer[duthost.hostname].ignore_regex.extend(KVMIgnoreRegex)
-        if duthost.facts["asic_type"] == "cisco-8000":
+        if duthost.facts["asic_type"] in ("cisco", "cisco-8000"):
             loganalyzer[duthost.hostname].ignore_regex.extend(Cisco8000IgnoreRegex)
 
 
@@ -360,7 +360,7 @@ def manage_lag_config(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinf
     port = list(ports.keys())[0]
 
     vm_host, neigh_port_channel, min_links = shutdown_lag_members(
-        duthost, port, tbinfo, nbrhosts, ports)
+        duthost, port, tbinfo, nbrhosts, ports, loganalyzer=loganalyzer)
 
     yield
 
@@ -509,7 +509,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
 
     def set_traffic_action(self, duthost, action):
         action = action if action != "dontcare" else "drop"
-        if duthost.facts["asic_type"] in ["mellanox", "cisco-8000", "marvell-teralynx"] \
+        if duthost.facts["asic_type"] in ["mellanox", "cisco", "cisco-8000", "marvell-teralynx"] \
                 or is_tunnel_qos_remap_enabled(duthost) \
                 or self.is_hw_recovery:
             # HW recovery is egress-only
