@@ -2,9 +2,13 @@
 
 import ast
 import ipaddress
+import shlex
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+
+import pytest
 
 
 MODULE_PATH = Path(__file__).resolve().parents[2] / "helpers/snmp_helpers.py"
@@ -62,3 +66,37 @@ def test_format_snmp_cli_target_wraps_ipv6_address():
 def test_format_snmp_cli_target_preserves_ipv4_and_hostname():
     assert format_snmp_cli_target("192.0.2.10") == "192.0.2.10"
     assert format_snmp_cli_target("dut.example.test") == "dut.example.test"
+
+
+@pytest.mark.parametrize("ipv6_only, has_ansible_host, target", [
+    (False, True, "192.0.2.10"),
+    (True, True, "udp6:[2001:db8::10]"),
+    (True, False, "udp6:[2001:db8::10]"),
+])
+def test_memory_load_queries_active_management_address(ipv6_only, has_ansible_host, target, tmp_path):
+    """Apply the shared address and transport helpers to the actual snmpget command."""
+    path = Path(__file__).resolve().parents[3] / "snmp/test_snmp_memory.py"
+    functions = [node for node in ast.parse(path.read_text()).body
+                 if isinstance(node, ast.FunctionDef)
+                 and node.name in {"test_snmp_memory_load", "CALC_DIFF", "get_percentage_threshold"}]
+    namespace = dict(NAMESPACE, pytest=pytest, shlex=shlex, pytest_assert=MagicMock(), user_input_percentage=None)
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+
+    duthost = _make_duthost(ipv6_only)
+    if not has_ansible_host:
+        del duthost.host.options["inventory_manager"].get_host("dut").vars["ansible_host"]
+    duthost.shell_cmds = MagicMock(return_value={"results": [
+        {"stdout": "1024"}, {"stdout": "1024"}, {"stdout": "8388608"},
+    ]})
+    namespace["test_snmp_memory_load"](
+        {"dut": duthost}, "dut", None, {"dut": {"snmp_rocommunity": "test-community"}}, None,
+    )
+
+    command = duthost.shell_cmds.call_args.kwargs["cmds"][0]
+    # A matching filename must not replace the IPv6 target during shell expansion.
+    (tmp_path / "udp6:2").touch()
+    subprocess.run(
+        ["sh", "-c", 'docker() { printf "%s\\n" "$@" > snmp-args; }; ' + command],
+        cwd=tmp_path, check=True,
+    )
+    assert target in (tmp_path / "snmp-args").read_text().splitlines()

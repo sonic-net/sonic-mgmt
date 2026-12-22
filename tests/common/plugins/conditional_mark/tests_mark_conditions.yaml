@@ -3695,6 +3695,13 @@ ip/test_mgmt_ipv6_only.py:
     conditions:
       - "topo_type in ['m0', 'mx', 'm1']"
 
+ip/test_mgmt_ipv6_only.py::test_ntp_ipv6_only:
+  xfail:
+    reason: "IPv6 NTP does not synchronize on master multi-ASIC DUTs"
+    strict: false
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/30059 and release == 'master' and is_multi_asic"
+
 #######################################
 #####            ipfwd            #####
 #######################################
@@ -5658,6 +5665,10 @@ span/test_erspan_sampling_truncation.py:
     conditions:
       - "asic_gen != 'spc5' or topo_type not in ['t0', 't1']"
 
+# Gated on MIRROR_SESSION_HWSFLOW_CAPABLE instead of the span asic_type skip
+span/test_hwsflow_sampling_truncation.py:
+  use_longest: True
+
 span/test_port_mirroring.py:
   xfail:
     reason: "Testcase ignored on dualtor topology and mellanox setups due to Github issue: https://github.com/sonic-net/sonic-mgmt/issues/9647"
@@ -6167,6 +6178,12 @@ vrf/test_vrf_attr.py::TestVrfAttrSrcMac::test_vrf1_neigh_with_default_router_mac
     reason: "RIF MAC taking precedence over VRF MAC / Vrf test are skipped in PR testing."
     conditions:
       - "asic_type in ['vs']"
+
+vrf/test_vrf_rehome_route_rif_consistency.py:
+  skip:
+    reason: "VRF rehome race is unfixed in the test image; tracked by https://github.com/sonic-net/sonic-buildimage/issues/28619"
+    conditions:
+      - "https://github.com/sonic-net/sonic-mgmt/issues/29841"
 
 #######################################
 #####           vxlan            #####
