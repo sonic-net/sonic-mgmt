@@ -3520,6 +3520,13 @@ hash/test_generic_hash.py::test_reboot[CRC_CCITT-IP_PROTOCOL-ipv4:
     conditions:
       - "asic_type in ['cisco', 'cisco-8000']"
 
+hash/test_generic_hash.py::test_reboot\[.*-warm\]:
+  regex: true
+  skip:
+    reason: "Warm reboot is not supported on Cisco 8000 platforms."
+    conditions:
+      - "asic_type in ['cisco-8000']"
+
 #######################################
 #####             hft             #####
 #######################################
