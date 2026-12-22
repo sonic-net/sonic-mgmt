@@ -255,15 +255,17 @@ def copy_certificates_to_dut(local_path, duthost):
     return True
 
 
-def apply_certs(duthost, checkpoint_name, cert_path=None):
+def apply_certs(duthost, checkpoint_name, cert_path=None, create_checkpoint=True):
     """
     Apply the certificates to the DUT
     :param duthost: DUT host object
     :param cert_path: local directory with the client certs; when set, also wait until the
         gNMI server accepts them
+    :param create_checkpoint: create the rollback checkpoint before applying certificates
     """
-    logger.info(f"Creating checkpoint '{checkpoint_name}' on the DUT.")
-    gu_utils.create_checkpoint(duthost, checkpoint_name)
+    if create_checkpoint:
+        logger.info(f"Creating checkpoint '{checkpoint_name}' on the DUT.")
+        gu_utils.create_checkpoint(duthost, checkpoint_name)
     logger.info("Applying certificate configuration on the DUT.")
     apply_cert_config(duthost)
     if cert_path is not None:

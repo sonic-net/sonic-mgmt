@@ -134,19 +134,35 @@ def apply_certs():
                  "wait_for_gnmi_server": Mock(), "GNMI_SERVER_READY_TIMEOUT": 150}
     _load_functions(COMMON_DIR / "gnmi_setup.py", ["apply_certs"], namespace)
     return SimpleNamespace(run=namespace["apply_certs"], wait=namespace["wait_for_gnmi_server"],
-                           apply_cert_config=namespace["apply_cert_config"], dut=SimpleNamespace(mgmt_ip="10.0.0.1"))
+                           apply_cert_config=namespace["apply_cert_config"], gu_utils=namespace["gu_utils"],
+                           dut=SimpleNamespace(mgmt_ip="10.0.0.1"))
 
 
 def test_apply_certs_waits_for_server_with_cert_path(apply_certs):
     apply_certs.run(apply_certs.dut, "before-applying-gnmi-certs", "/tmp/gnmi_certificates")
+    apply_certs.gu_utils.create_checkpoint.assert_called_once_with(
+        apply_certs.dut, "before-applying-gnmi-certs")
     apply_certs.apply_cert_config.assert_called_once_with(apply_certs.dut)
     apply_certs.wait.assert_called_once_with(apply_certs.dut, "/tmp/gnmi_certificates", timeout=150)
 
 
 def test_apply_certs_without_cert_path_does_not_wait(apply_certs):
     apply_certs.run(apply_certs.dut, "before-applying-gnmi-certs")
+    apply_certs.gu_utils.create_checkpoint.assert_called_once_with(
+        apply_certs.dut, "before-applying-gnmi-certs")
     apply_certs.apply_cert_config.assert_called_once_with(apply_certs.dut)
     apply_certs.wait.assert_not_called()
+
+
+def test_apply_certs_can_use_checkpoint_created_by_caller(apply_certs):
+    apply_certs.run(
+        apply_certs.dut,
+        "before-applying-gnmi-certs",
+        "/tmp/gnmi_certificates",
+        create_checkpoint=False,
+    )
+    apply_certs.gu_utils.create_checkpoint.assert_not_called()
+    apply_certs.apply_cert_config.assert_called_once_with(apply_certs.dut)
 
 
 @pytest.fixture
@@ -170,8 +186,22 @@ def test_session_setup_restores_dut_when_apply_certs_fails(session_fixture):
 
     with pytest.raises(pytest.fail.Exception, match="not ready"):
         next(session_fixture.run())
+    session_fixture.gnmi_setup.create_checkpoint.assert_called_once_with(
+        session_fixture.dut, "before-applying-gnmi-certs")
     session_fixture.gnmi_setup.remove_certs.assert_called_once_with(
         session_fixture.dut, "before-applying-gnmi-certs")
+    session_fixture.gnmi_setup.apply_certs.assert_called_once_with(
+        session_fixture.dut, "before-applying-gnmi-certs", Path("/tmp/gnmi_certificates"),
+        create_checkpoint=False)
+
+
+def test_session_setup_does_not_rollback_when_checkpoint_creation_fails(session_fixture):
+    session_fixture.gnmi_setup.create_checkpoint.side_effect = pytest.fail.Exception("checkpoint failed")
+
+    with pytest.raises(pytest.fail.Exception, match="checkpoint failed"):
+        next(session_fixture.run())
+    session_fixture.gnmi_setup.apply_certs.assert_not_called()
+    session_fixture.gnmi_setup.remove_certs.assert_not_called()
 
 
 def test_session_setup_waits_with_cert_path_and_restores_on_teardown(session_fixture):
@@ -179,7 +209,9 @@ def test_session_setup_waits_with_cert_path_and_restores_on_teardown(session_fix
 
     dut, cert_path = next(fixture)
     session_fixture.gnmi_setup.apply_certs.assert_called_once_with(
-        dut, "before-applying-gnmi-certs", cert_path)
+        dut, "before-applying-gnmi-certs", cert_path, create_checkpoint=False)
+    session_fixture.gnmi_setup.create_checkpoint.assert_called_once_with(
+        dut, "before-applying-gnmi-certs")
     session_fixture.gnmi_setup.remove_certs.assert_not_called()
     with pytest.raises(StopIteration):
         next(fixture)
