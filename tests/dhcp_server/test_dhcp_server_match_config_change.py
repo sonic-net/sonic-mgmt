@@ -518,14 +518,23 @@ def test_match_critical_process(duthost, ptfadapter, match_env, program, ignore_
     cfg = baseline_config(env)
     cfg.apply(duthost)
     kea_state = get_kea_match_state(duthost)
-    started_at = _container_started_at(duthost)
-    pid = duthost.shell("docker exec {} supervisorctl pid dhcp-server-ipv4:{}".format(
-        DHCP_SERVER_CONTAINER, program))["stdout"].strip()
-    pytest_assert(pid.isdigit() and int(pid) > 0, "Cannot find the PID of {}: {}".format(program, pid))
-    # dhcp_server.service allows only StartLimitBurst=3 starts per 20 minutes, and earlier restarts, reloads and
-    # reboots count against it. Reset the counter so systemd restarts the service after this kill.
-    duthost.shell("sudo systemctl reset-failed dhcp_server")
+    # Both the exit listener and the systemd Restart= policy follow the feature's auto_restart, which test beds may
+    # disable for every feature.
+    auto_restart = duthost.shell("sonic-db-cli CONFIG_DB HGET 'FEATURE|{}' auto_restart".format(
+        DHCP_SERVER_CONTAINER))["stdout"].strip()
     try:
+        if auto_restart == "disabled":
+            duthost.shell("sudo config feature autorestart {} enabled".format(DHCP_SERVER_CONTAINER))
+            pytest_assert(wait_until(30, 2, 0, lambda: duthost.shell(
+                "systemctl show dhcp_server -p Restart")["stdout"].strip() == "Restart=always"),
+                "dhcp_server.service did not switch to Restart=always")
+        started_at = _container_started_at(duthost)
+        pid = duthost.shell("docker exec {} supervisorctl pid dhcp-server-ipv4:{}".format(
+            DHCP_SERVER_CONTAINER, program))["stdout"].strip()
+        pytest_assert(pid.isdigit() and int(pid) > 0, "Cannot find the PID of {}: {}".format(program, pid))
+        # dhcp_server.service allows only StartLimitBurst=3 starts per 20 minutes, and earlier restarts, reloads
+        # and reboots count against it. Reset the counter so systemd restarts the service after this kill.
+        duthost.shell("sudo systemctl reset-failed dhcp_server")
         duthost.shell("docker exec {} kill -9 {}".format(DHCP_SERVER_CONTAINER, pid))
         _wait_container_restarted(duthost, started_at)
         _wait_kea_running(duthost)
@@ -540,4 +549,7 @@ def test_match_critical_process(duthost, ptfadapter, match_env, program, ignore_
             duthost.shell("sudo systemctl restart dhcp_server", module_ignore_errors=True)
             if not wait_until(180, 3, 0, _kea_running, duthost):
                 logger.error("kea-dhcp4 is still not running after restarting dhcp_server")
+        if auto_restart == "disabled":
+            duthost.shell("sudo config feature autorestart {} disabled".format(DHCP_SERVER_CONTAINER),
+                          module_ignore_errors=True)
     pytest_assert(get_kea_pools(duthost, env) is not None, "Kea is not reachable after recovery")
