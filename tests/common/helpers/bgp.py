@@ -220,13 +220,17 @@ class BGPNeighbor(object):
 
         self.duthost = duthost
         self.ptfhost = ptfhost
-        self.ptfip = ptfhost.mgmt_ip
+        self.ptfip = ptfhost.mgmt_ip.split("/", 1)[0]
         self.name = name
         self.ip = neighbor_ip
         self.asn = neighbor_asn
         self.peer_ip = dut_ip
         self.peer_asn = dut_asn
         self.port = port
+        http_host = self.ptfip
+        if ":" in http_host and not http_host.startswith("["):
+            http_host = "[{}]".format(http_host)
+        self.http_api_url = "http://{}:{}".format(http_host, self.port)
         self.type = neigh_type
         self.namespace = namespace
         self.is_passive = is_passive
@@ -328,7 +332,7 @@ class BGPNeighbor(object):
         msg = "neighbor {} teardown 3"
         msg = msg.format(self.peer_ip)
         logging.debug("teardown session: %s", msg)
-        url = "http://%s:%d" % (self.ptfip, self.port)
+        url = self.http_api_url
         resp = requests.post(url, data={"commands": msg}, proxies={"http": None, "https": None})
         logging.debug("teardown session return: %s" % resp)
         assert resp.status_code == 200, (
@@ -359,7 +363,7 @@ class BGPNeighbor(object):
             msg = "announce route {prefix} next-hop {nexthop}"
         msg = msg.format(**route)
         logging.debug("announce route: %s", msg)
-        url = "http://%s:%d" % (self.ptfip, self.port)
+        url = self.http_api_url
         resp = requests.post(url, data={"commands": msg}, proxies={"http": None, "https": None})
         logging.debug("announce return: %s", resp)
         assert resp.status_code == 200, (
@@ -375,7 +379,7 @@ class BGPNeighbor(object):
             msg = "withdraw route {prefix} next-hop {nexthop}"
         msg = msg.format(**route)
         logging.debug("withdraw route: %s", msg)
-        url = "http://%s:%d" % (self.ptfip, self.port)
+        url = self.http_api_url
         resp = requests.post(url, data={"commands": msg}, proxies={"http": None, "https": None})
         logging.debug("withdraw return: %s", resp)
         assert resp.status_code == 200, (
@@ -401,7 +405,7 @@ class BGPNeighbor(object):
 
         full_cmd = ";".join(commands)
 
-        url = "http://%s:%d" % (self.ptfip, self.port)
+        url = self.http_api_url
         resp = requests.post(url, data={"commands": full_cmd}, proxies={"http": None, "https": None})
         logging.debug("announce return: %s", resp)
         assert resp.status_code == 200, (
@@ -427,7 +431,7 @@ class BGPNeighbor(object):
 
         full_cmd = ";".join(commands)
 
-        url = "http://%s:%d" % (self.ptfip, self.port)
+        url = self.http_api_url
         resp = requests.post(url, data={"commands": full_cmd}, proxies={"http": None, "https": None})
         logging.debug("announce return: %s", resp)
         assert resp.status_code == 200, (
