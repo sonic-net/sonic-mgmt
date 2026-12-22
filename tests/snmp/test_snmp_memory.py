@@ -6,8 +6,9 @@ Parameters:
 
 import pytest
 import logging
+import shlex
 from tests.common.helpers.assertions import pytest_assert  # pylint: disable=import-error
-from tests.common.helpers.snmp_helpers import get_snmp_facts
+from tests.common.helpers.snmp_helpers import get_snmp_facts, resolve_snmp_host, format_snmp_cli_target
 pytestmark = [
     pytest.mark.topology('any')
 ]
@@ -139,13 +140,14 @@ def test_snmp_memory_load(duthosts, enum_rand_one_per_hwsku_hostname, localhost,
     # Start memory stress generation
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     host_ip = duthost.host.options['inventory_manager'].get_host(
-        duthost.hostname).vars['ansible_host']
+        duthost.hostname).vars.get('ansible_host')
+    host_ip = format_snmp_cli_target(resolve_snmp_host(duthost, host_ip))
     sysTotalFreeMemory_OID = "1.3.6.1.4.1.2021.4.11.0"
     cmds = [
         # Command to retrieve free memory from SNMP
         "docker exec snmp snmpget -v 2c -c {} {} {}".format(
                                            creds_all_duts[duthost.hostname]["snmp_rocommunity"],
-                                           host_ip,
+                                           shlex.quote(host_ip),
                                            sysTotalFreeMemory_OID) + "| awk '{print $4}'",
         # Command to read free memory from meminfo
         "grep MemFree /proc/meminfo | awk '{print $2}'",
