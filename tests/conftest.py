@@ -3291,7 +3291,7 @@ def collect_db_dump_on_duts(request, duthosts):
         db_names_by_id = {}
         for db_name in db_names:
             # Skip STATE_DB dump on release 201911.
-            # JINJA2_CACHE can't be dumped by "sonic-db-dump", and it is stored in STATE_DB on 201911 release.
+            # JINJA2_CACHE can't be dumped by "redis-dump", and it is stored in STATE_DB on 201911 release.
             # Please refer to issue: https://github.com/sonic-net/sonic-buildimage/issues/5587.
             # The issue has been fixed in https://github.com/sonic-net/sonic-buildimage/pull/5646.
             # However, the fix is not included in 201911 release. So we have to skip STATE_DB on release 201911
@@ -3304,16 +3304,15 @@ def collect_db_dump_on_duts(request, duthosts):
 
         namespace_list = duthosts[0].get_asic_namespace_list() if duthosts[0].is_multi_asic else []
         if namespace_list:
-            for duthost in duthosts:
-                for namespace in namespace_list:
-                    # Collect DB dump
-                    dump_dest_path = os.path.join(db_dump_path, namespace)
-                    dump_cmds = ["mkdir -p {}".format(dump_dest_path)]
-                    for db_id, db_name in db_names_by_id.items():
-                        dump_cmd = "{} -y -o {}/{}".format(
-                            duthost.get_sonic_db_dump_command(db_name, namespace), dump_dest_path, db_id)
-                        dump_cmds.append(dump_cmd)
-                    duthost.shell_cmds(cmds=dump_cmds)
+            for namespace in namespace_list:
+                # Collect DB dump
+                dump_dest_path = os.path.join(db_dump_path, namespace)
+                dump_cmds = ["mkdir -p {}".format(dump_dest_path)]
+                for db_id, db_name in db_names_by_id.items():
+                    dump_cmd = "{} -y -o {}/{}".format(
+                        duthosts[0].get_sonic_db_dump_command(db_name, namespace), dump_dest_path, db_id)
+                    dump_cmds.append(dump_cmd)
+                duthosts.shell_cmds(cmds=dump_cmds)
         else:
             # Collect DB dump
             dump_dest_path = db_dump_path

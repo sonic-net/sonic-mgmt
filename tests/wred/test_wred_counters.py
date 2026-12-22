@@ -546,7 +546,8 @@ def restore_original_schedulers(duthost, queue, prev_schedulers):
     for port, scheduler in prev_schedulers.items():
         if scheduler:
             logger.info(f"Restoring scheduler of {port}|{queue} to '{scheduler}'.")
-            duthost.shell(f"{sonic_db_cli} --authenticate CONFIG_DB HSET 'QUEUE|{port}|{queue}' 'scheduler' '{scheduler}'")
+            duthost.shell(f"{sonic_db_cli} --authenticate CONFIG_DB HSET "
+                          f"'QUEUE|{port}|{queue}' 'scheduler' '{scheduler}'")
     logger.info("Waiting 10 seconds for the configuration to take effect.")
     time.sleep(10)  # Wait for the configuration to take effect
 
