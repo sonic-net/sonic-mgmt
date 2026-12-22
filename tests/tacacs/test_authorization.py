@@ -161,13 +161,18 @@ def test_authorization_tacacs_only(
                                 tacacs_creds,
                                 check_tacacs,  # noqa: F811
                                 remote_user_client,
-                                remote_rw_user_client):
+                                remote_rw_user_client,
+                                request):
 
     check_authorization_tacacs_only(
                                     duthosts,
                                     enum_rand_one_per_hwsku_hostname,
                                     tacacs_creds,
                                     remote_user_client)
+
+    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+    use_tcp = request.config.getoption("--redis-protection-mode", default=None) != "enforce"
+    redis_cli = "sonic-db-cli" if use_tcp else "sonic-db-cli -s"
 
     # check commands used by scripts
     commands = [
@@ -188,7 +193,7 @@ def test_authorization_tacacs_only(
         "show lldp table",
         "show reboot-cause",
         "configlet --help",
-        "sonic-db-cli  CONFIG_DB HGET \"FEATURE|macsec\" state"
+        f'{redis_cli} CONFIG_DB HGET "FEATURE|macsec" state'
     ]
 
     frontend_commands = [
@@ -200,7 +205,6 @@ def test_authorization_tacacs_only(
         "show interfaces status"
     ]
 
-    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     if duthost.sonichost.is_frontend_node():
         commands.extend(frontend_commands)
     commands.append("show feature status gnmi")
@@ -214,7 +218,7 @@ def test_authorization_tacacs_only(
         "sudo dmesg -D",
         "sudo sonic-cfggen --print-data",
         "sudo config list-checkpoints",
-        "redis-cli -n 4 keys \\*"
+        "{} CONFIG_DB keys \\*".format(redis_cli)
     ]
 
     for subcommand in rw_commands:
@@ -293,7 +297,7 @@ def test_authorization_tacacs_and_local(
         Verify TACACS+ user run command in server side whitelist:
             If command have local permission, user can run command.
     """
-    exit_code, stdout, stderr = ssh_run_command(remote_user_client, "show aaa", expect_exit_code=0, verify=True)
+    ssh_run_command(remote_user_client, "show aaa", expect_exit_code=0, verify=True)
 
     exit_code, stdout, stderr = ssh_run_command(remote_user_client, "config aaa", expect_exit_code=1, verify=True)
     check_ssh_output_any_of(stderr, ['Root privileges are required for this operation'])
