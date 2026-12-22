@@ -107,7 +107,7 @@ def test_queuestat_rates_columns_present(duthosts, enum_rand_one_per_hwsku_front
 
     res = duthost.shell(f"queuestat -p {port}", module_ignore_errors=True)
     if res.get("rc", 1) != 0:
-        pytest.skip(f"queuestat failed rc={res.get('rc')} stderr={res.get('stderr','')}")
+        pytest.skip(f"queuestat failed rc={res.get('rc')} stderr={res.get('stderr', '')}")
 
     out = res.get("stdout", "") or ""
     if not out.strip():
