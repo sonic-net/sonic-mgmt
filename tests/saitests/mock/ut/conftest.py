@@ -3,22 +3,47 @@
 
 """Pytest fixtures and configuration for probe unit tests"""
 
-import pytest
-import sys
+import importlib.util
+from pathlib import Path
 import os
+import sys
 
-# Probe directory path (used by pytest_sessionstart for cache cleanup)
+import pytest
+
+# Probe directory path (used in standalone UT mode only)
 probe_dir = os.path.join(os.path.dirname(__file__), '../../probe')
-sys.path.insert(0, probe_dir)
 
-from probing_observer import ProbingObserver  # noqa: E402
-from executor_registry import ExecutorRegistry  # noqa: E402
+
+def _load_mock_root_conftest():
+    mod_name = "_sonic_saitests_mock_root_conftest"
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        conftest_path = Path(__file__).resolve().parents[1] / "conftest.py"
+        spec = importlib.util.spec_from_file_location(mod_name, conftest_path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def _ensure_standalone_probe_path():
+    if probe_dir not in sys.path:
+        sys.path.insert(0, probe_dir)
+
+
+def pytest_load_initial_conftests(early_config, args, parser):
+    _load_mock_root_conftest().redirect_to_sonic_mgmt_if_needed(early_config)
+
+
+def pytest_configure(config):
+    if _load_mock_root_conftest().is_standalone_mock_config(config):
+        _ensure_standalone_probe_path()
 
 
 @pytest.fixture(autouse=True)
-def reset_executor_registry():
+def reset_executor_registry(request):
     """
-    Automatically reset ExecutorRegistry before each test.
+    Automatically reset ExecutorRegistry before each test in standalone UT mode.
 
     This ensures test isolation by:
     1. Clearing the executor registry
@@ -27,6 +52,13 @@ def reset_executor_registry():
 
     This fixture runs automatically before every test (autouse=True).
     """
+    if not _load_mock_root_conftest().is_standalone_mock_config(request.config):
+        yield
+        return
+
+    _ensure_standalone_probe_path()
+    from executor_registry import ExecutorRegistry
+
     # Clear ExecutorRegistry state
     ExecutorRegistry.clear_registry()
 
@@ -74,6 +106,9 @@ def mock_observer():
     - trace(): logging output when sai_qos_tests unavailable
     - error(): stderr output when sai_qos_tests unavailable
     """
+    _ensure_standalone_probe_path()
+    from probing_observer import ProbingObserver
+
     class SimpleObserver:
         trace = staticmethod(ProbingObserver.trace)
         console = staticmethod(ProbingObserver.console)
@@ -89,6 +124,9 @@ def pytest_sessionstart(session):
     This prevents issues with stale .pyc files that can cause tests to run
     against old code even after source files have been modified.
     """
+    if not _load_mock_root_conftest().is_standalone_mock_config(session.config):
+        return
+
     import shutil
 
     # Clean __pycache__ in current directory
