@@ -562,8 +562,8 @@ def run_garp_service(duthost, ptfhost, tbinfo, change_mac_addresses, request):
 
         ptf_indices = duthost.get_extended_minigraph_facts(tbinfo)["minigraph_ptf_indices"]
         if 'dualtor' not in tbinfo['topo']['name']:
-            if "test_advanced_reboot" in request.node.name:
-                logger.info("Skip GARP service for advanced-reboot test on non dualtor devices")
+            if any(name in request.node.name for name in ("test_advanced_reboot", "test_dynamic_acl")):
+                logger.info("Skip GARP service for %s on non dualtor devices", request.node.name)
                 yield
                 return
             # For mocked dualtor testbed
