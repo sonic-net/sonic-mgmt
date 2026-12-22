@@ -71,7 +71,10 @@ def _run_queuestat_json(duthost, port):
     if res.get("rc", 1) != 0:
         stdout = (res.get("stdout", "") or "").strip()
         stderr = (res.get("stderr", "") or "").strip()
-        pytest.skip(f"queuestat failed or unsupported in this env rc={res.get('rc')} stdout={stdout} stderr={stderr}")
+        pytest.skip(
+            f"queuestat failed or unsupported in this env "
+            f"rc={res.get('rc')} stdout={stdout} stderr={stderr}"
+        )
 
     raw = (res.get("stdout", "") or "").strip()
     if not raw:
@@ -79,9 +82,14 @@ def _run_queuestat_json(duthost, port):
 
     # queuestat -j prints JSON (possibly with whitespace)
     try:
-        return json.loads(raw)
-    except Exception as e:
-        pytest.fail(f"queuestat -j did not return valid JSON: {e}. Output was: {raw[:500]}")
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        pytest.fail(
+            f"queuestat -j did not return valid JSON: "
+            f"{e}. Output was: {raw[:500]}"
+        )
+
+    return data
 
 
 def test_queuestat_rates_columns_present(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
