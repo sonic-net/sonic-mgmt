@@ -33,6 +33,7 @@ class TopologyValidator(GlobalValidator):
         self.base_path = Path(__file__).parent.parent.parent.parent
         self.vars_path = self.base_path / "vars"
         self.templates_path = self.base_path / "roles" / "eos" / "templates"
+        self.juniper_templates_path = self.base_path / "roles" / "juniper" / "templates"
 
     def _validate(self, context: ValidatorContext) -> None:
         """
@@ -194,15 +195,16 @@ class TopologyValidator(GlobalValidator):
         for swrole in swroles:
             template_filename = f"{topo_name}-{swrole}.j2"
             template_path = self.templates_path / template_filename
+            juniper_template_path = self.juniper_templates_path / f"configdb-{topo_name}-{swrole}.j2"
 
-            if not template_path.exists():
+            if not template_path.exists() and not juniper_template_path.exists():
                 # missing_swrole_template_file: Template file not found for swrole
                 self.result.add_issue(
                     'E5014',
                     {
                         "topology": topo_name,
                         "swrole": swrole,
-                        "expected_path": str(template_path),
+                        "expected_path": f"{template_path} or {juniper_template_path}",
                         "template_filename": template_filename
                     }
                 )
