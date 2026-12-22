@@ -117,7 +117,7 @@ class GenericConfigDB:
             self.module.fail_json(msg="Failed to get config from minigraph: {}".format(err))
         return json.loads(out)
 
-    def configure_generic_lossy(self, native_config, deduct_reservations=False):
+    def configure_generic_lossy(self, native_config, initial_render=False):
         """Validate native lossy QoS/buffer tables when HWSKU has no lossless lookup."""
         configured = copy.deepcopy(native_config)
         pools = configured.get("BUFFER_POOL", {})
@@ -134,9 +134,27 @@ class GenericConfigDB:
         for name in sorted(data_ports):
             if name not in configured["PORT_QOS_MAP"]:
                 raise ValueError("Native QoS templates omitted data port " + name)
-            if str(configured["PORT_QOS_MAP"][name].get("pfc_enable", "")).strip():
+            qos = configured["PORT_QOS_MAP"][name]
+            # The shared QoS template defaults to PFC 3/4 even on SKUs with only lossy PG0.
+            if initial_render and qos.get("pfc_enable") == qos.get("pfcwd_sw_enable") == "3,4":
+                pg = configured["BUFFER_PG"][name + "|0"]["profile"]
+                profile = configured["BUFFER_PROFILE"][pg]
+                if (profile["pool"] != "ingress_lossy_pool" or int(profile.get("xoff", "0"))
+                        or profile.get("headroom_type") == "dynamic"):
+                    raise ValueError("Missing native lossy PG0 on " + name)
+                # Preserve the native map for service ports sharing it with the data ports.
+                maps = configured["TC_TO_PRIORITY_GROUP_MAP"]
+                source = qos["tc_to_pg_map"]
+                target = "GENERIC_LOSSY_" + source
+                lossy_map = dict.fromkeys(maps[source], "0")
+                if not lossy_map or (target in maps and maps[target] != lossy_map):
+                    raise ValueError("Invalid or conflicting Generic lossy TC-to-PG map " + target)
+                maps[target] = lossy_map
+                qos["tc_to_pg_map"] = target
+                del qos["pfc_enable"], qos["pfcwd_sw_enable"]
+            if any(str(qos.get(field, "")).strip() for field in ("pfc_enable", "pfcwd_sw_enable")):
                 raise ValueError("Full-lossy Generic HWSKU cannot enable lossless PFC on " + name)
-        if deduct_reservations:
+        if initial_render:
             profiles = configured["BUFFER_PROFILE"]
             counts = {}
             for key, row in configured["BUFFER_QUEUE"].items():
@@ -239,7 +257,7 @@ class GenericConfigDB:
                 if lookup is not None:
                     rendered = self.configure_generic_lossless(rendered, lookup)
                 else:
-                    rendered = self.configure_generic_lossy(rendered, deduct_reservations=True)
+                    rendered = self.configure_generic_lossy(rendered, initial_render=True)
             except (ValueError, KeyError) as error:
                 policy = "lossy" if lookup is None else "lossless"
                 self.module.fail_json(msg="Failed to configure Generic {} QoS: {}".format(policy, error))
