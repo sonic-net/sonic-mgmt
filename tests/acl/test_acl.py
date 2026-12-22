@@ -566,7 +566,7 @@ def setup(duthosts, ptfhost, rand_selected_dut, rand_selected_front_end_dut, ran
             or tbinfo["topo"]["name"] in (
                 "t1-lag", "t1-64-lag", "t1-64-lag-clet",
                 "t1-56-lag", "t1-28-lag", "t1-32-lag", "t1-48-lag",
-                "t1-f2-d10u8"
+                "t1-f2-d10u8", "t1-f2-d10u8-32",
             )
             or 't1-isolated' in tbinfo["topo"]["name"]
         )
@@ -721,38 +721,45 @@ def populate_vlan_arp_entries(setup, ptfhost, duthosts, rand_one_dut_hostname, i
         json.dump(arp_responder_conf, ar_config)
     ptfhost.copy(src=ARP_RESPONDER_DEFAULT_CONFIG, dest=ARP_RESPONDER_DEFAULT_CONFIG)
 
-    ptfhost.host.options["variable_manager"].extra_vars.update({"arp_responder_args": "-e"})
+    ready_file = "/tmp/arp_responder_acl.ready"
+    ptfhost.host.options["variable_manager"].extra_vars.update({
+        "arp_responder_args": "-e --ready-file {}".format(ready_file)
+    })
     ptfhost.template(src="templates/arp_responder.conf.j2", dest="/etc/supervisor/conf.d/arp_responder.conf")
 
-    ptfhost.shell("supervisorctl reread && supervisorctl update")
-    ptfhost.shell("supervisorctl restart arp_responder")
+    try:
+        ptfhost.shell("supervisorctl reread && supervisorctl update")
+        ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
+        ptfhost.file(path=ready_file, state="absent")
+        ptfhost.shell("supervisorctl start arp_responder")
+        ptfhost.wait_for(path=ready_file, state="present", timeout=60)
 
-    def populate_arp_table():
+        def populate_arp_table():
+            for dut in duthosts:
+                dut.command("sonic-clear fdb all")
+                dut.command("sonic-clear arp")
+                dut.command("sonic-clear ndp")
+                # Wait some time to ensure the async call of clear is completed
+            time.sleep(20)
+            for dut in duthosts:
+                for addr in addr_list:
+                    dut.command("ping {} -c 3".format(addr), module_ignore_errors=True)
+
+        populate_arp_table()
+
+        yield populate_arp_table
+    finally:
+        logging.info("Stopping ARP responder")
+        ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
+        # Remove the rendered config and readiness marker so a later test
+        # cannot inherit stale responder state.
+        for path in (ready_file, ARP_RESPONDER_DEFAULT_CONFIG):
+            ptfhost.file(path=path, state="absent")
+
         for dut in duthosts:
             dut.command("sonic-clear fdb all")
             dut.command("sonic-clear arp")
             dut.command("sonic-clear ndp")
-            # Wait some time to ensure the async call of clear is completed
-        time.sleep(20)
-        for dut in duthosts:
-            for addr in addr_list:
-                dut.command("ping {} -c 3".format(addr), module_ignore_errors=True)
-
-    populate_arp_table()
-
-    yield populate_arp_table
-
-    logging.info("Stopping ARP responder")
-    ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
-    # Remove the rendered arp_responder config we wrote above so it can't be
-    # picked up by a stale invocation in a later test and so /tmp doesn't
-    # accumulate state that mis-leads on-PTF debugging.
-    ptfhost.file(path=ARP_RESPONDER_DEFAULT_CONFIG, state="absent")
-
-    for dut in duthosts:
-        dut.command("sonic-clear fdb all")
-        dut.command("sonic-clear arp")
-        dut.command("sonic-clear ndp")
 
 
 @pytest.fixture(scope="module", params=["ingress", "egress"])
@@ -1824,7 +1831,7 @@ class TestAclWithReboot(TestBasicAcl):
         # We need some additional delay on e1031
         if dut.facts["platform"] == "x86_64-cel_e1031-r0":
             route_convergence_delay = 240
-        elif dut.get_facts().get("modular_chassis") and dut.facts["asic_type"] == "cisco-8000":
+        elif dut.get_facts().get("modular_chassis") and dut.facts["asic_type"] in ("cisco", "cisco-8000"):
             # todo: remove the extra sleep on chassis device after bgp suppress fib pending feature is enabled
             # We observe flakiness failure on chassis devices
             # Suspect it's because the route is not programmed into hardware

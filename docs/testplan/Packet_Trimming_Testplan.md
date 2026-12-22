@@ -632,7 +632,7 @@ Asymmetric DSCP allows different DSCP values to be used for trimmed packets sent
 1. Add trimming configuration via `config apply-patch`, verify configuration is added successfully.
 2. Update trimming configuration via `config apply-patch`, verify configuration is updated successfully.
 3. Add invalid trimming configuration via `config apply-patch`, verify configuration is added fail and report error info.
-4. Remove trimming configuration via `config apply-patch`, verify configuration is removed successfully.
+4. Reload the saved configuration with `config reload` and wait for interfaces and BGP sessions to recover. Removing `SWITCH_TRIMMING` via GCU is unsupported.
 
 ---
 
