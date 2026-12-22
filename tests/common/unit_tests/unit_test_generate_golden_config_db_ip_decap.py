@@ -119,6 +119,10 @@ def run(inst, config=None):
     # Lossy Arista hwskus -> disabled
     ({"type": "LeafRouter"}, "Arista-7060X6-64PE-B-C512S2", "x86_64-arista_7060x6_64pe_b", "disabled"),
     ({"type": "LeafRouter"}, "Arista-7060X6-64PE-B-C448O16", "x86_64-arista_7060x6_64pe_b", "disabled"),
+    ({"type": "LeafRouter"}, "Arista-7060XE7-64PRS-P128X4", "x86_64-arista_7060xe7_64prs_mv3_l", "disabled"),
+    ({"type": "ToRRouter"}, "Arista-7060XE7-64PRS-P64O128X4", "x86_64-arista_7060xe7_64prs_mv3_l", "disabled"),
+    # Other hwsku on the same platform keeps decap -> enabled
+    ({"type": "LeafRouter"}, "Arista-7060XE7-64PRS-P128X2", "x86_64-arista_7060xe7_64prs_mv3_l", "enabled"),
     # Mellanox/NVIDIA non-storage backend -> disabled
     ({"type": "BackEndToRRouter"}, "Mellanox-SN4700", "x86_64-mlnx_msn4700-r0", "disabled"),
     ({"type": "BackEndLeafRouter"}, "Nvidia-SN5600", "x86_64-nvidia_sn5600-r0", "disabled"),
