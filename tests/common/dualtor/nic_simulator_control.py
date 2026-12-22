@@ -1,20 +1,20 @@
 """Control utilities to interacts with nic_simulator."""
 import grpc
 import pytest
-import time
-import collections
 import logging
 
 from tests.common import utilities
-from tests.common.dualtor.dual_tor_common import cable_type                     # noqa F401
-from tests.common.dualtor.dual_tor_common import mux_config                     # noqa F401
-from tests.common.dualtor.dual_tor_common import ActiveActivePortID             # noqa F401
-from tests.common.dualtor.dual_tor_common import active_active_ports            # noqa F401
-from tests.common.dualtor.dual_tor_common import active_active_ports_config     # noqa F401
+from tests.common.helpers.assertions import pytest_assert
+from tests.common.dualtor.dual_tor_common import cable_type                     # noqa: F401
+from tests.common.dualtor.dual_tor_common import mux_config                     # noqa: F401
+from tests.common.dualtor.dual_tor_common import ActiveActivePortID             # noqa: F401
+from tests.common.dualtor.dual_tor_common import active_active_ports            # noqa: F401
+from tests.common.dualtor.dual_tor_common import active_active_ports_config     # noqa: F401
 from tests.common.dualtor.dual_tor_common import CableType
 from tests.common.dualtor.nic_simulator import nic_simulator_grpc_service_pb2
 from tests.common.dualtor.nic_simulator import nic_simulator_grpc_mgmt_service_pb2
 from tests.common.dualtor.nic_simulator import nic_simulator_grpc_mgmt_service_pb2_grpc
+from collections.abc import Iterable
 
 
 __all__ = [
@@ -45,6 +45,7 @@ class ForwardingState(object):
 
 
 GRPC_CLIENT_TIMEOUT_MAX = 60
+NIC_SIMULATOR_READY_TIMEOUT = 180
 
 
 def call_grpc(func, args=None, kwargs=None, timeout=5, retries=3, ignore_errors=False):
@@ -98,29 +99,59 @@ def nic_simulator_info(request, tbinfo):
     return ip, port, vmset_name
 
 
-def _restart_nic_simulator(vmhost, vmset_name):
+def _wait_for_nic_simulator(nic_simulator_info, nic_addresses, timeout=NIC_SIMULATOR_READY_TIMEOUT):
+    """Wait for read-only RPC replies; nic_addresses must already be validated and nonempty."""
+    server_ip, server_port, vmset_name = nic_simulator_info
+    server_url = "%s:%s" % (server_ip, server_port)
+    request = nic_simulator_grpc_mgmt_service_pb2.ListOfAdminRequest(
+        nic_addresses=nic_addresses,
+        admin_requests=[nic_simulator_grpc_service_pb2.AdminRequest(portid=[0, 1]) for _ in nic_addresses],
+    )
+
+    with _create_nic_simulator_channel(server_url) as channel:
+        stub = nic_simulator_grpc_mgmt_service_pb2_grpc.DualTorMgmtServiceStub(channel)
+
+        def _nic_simulator_ready():
+            response = stub.QueryAdminForwardingPortState(request, timeout=5, wait_for_ready=True)
+            return (list(response.nic_addresses) == nic_addresses and
+                    len(response.admin_replies) == len(nic_addresses) and
+                    all(len(reply.portid) == 2 and set(reply.portid) == {0, 1} and len(reply.state) == 2
+                        for reply in response.admin_replies))
+
+        pytest_assert(
+            utilities.wait_until(timeout, 1, 0, _nic_simulator_ready),
+            "NIC simulator {} at {} did not become RPC-ready (polling timeout {}s)".format(
+                vmset_name, server_url, timeout),
+        )
+
+
+def _restart_nic_simulator(vmhost, nic_simulator_info, port_config):
+    _, _, vmset_name = nic_simulator_info
     if vmset_name is not None:
+        nic_addresses = [config["SERVER"]["soc_ipv4"].split("/")[0] for config in port_config.values()]
+        if not nic_addresses:
+            raise ValueError("No active-active NIC addresses configured for {}".format(vmset_name))
         vmhost.command("systemctl restart nic-simulator-%s" % vmset_name)
-        time.sleep(5)
+        _wait_for_nic_simulator(nic_simulator_info, nic_addresses)
 
 
 @pytest.fixture(scope="session", autouse=True)
-def restart_nic_simulator_session(nic_simulator_info, vmhost):
+def restart_nic_simulator_session(request, nic_simulator_info, vmhost):
     """Session level fixture to restart nic_simulator service on the VM server host."""
-    _, _, vmset_name = nic_simulator_info
-    _restart_nic_simulator(vmhost, vmset_name)
+    if nic_simulator_info[2] is None:
+        return
+    port_config = request.getfixturevalue("active_active_ports_config")
+    _restart_nic_simulator(vmhost, nic_simulator_info, port_config)
 
 
 @pytest.fixture(scope="module")
-def restart_nic_simulator(nic_simulator_info, vmhost):
+def restart_nic_simulator(nic_simulator_info, vmhost, active_active_ports_config):  # noqa: F811
     """Fixture to restart nic_simulator service on the VM server host."""
-    _, _, vmset_name = nic_simulator_info
-
-    return lambda: _restart_nic_simulator(vmhost, vmset_name)
+    return lambda: _restart_nic_simulator(vmhost, nic_simulator_info, active_active_ports_config)
 
 
 @pytest.fixture(scope="module")
-def stop_nic_simulator(nic_simulator_info, vmhost):
+def stop_nic_simulator(nic_simulator_info, vmhost, active_active_ports_config):  # noqa: F811
     """Fixture to stop nic_simulator service on the VM server host."""
 
     def _stop_nic_simulator(vmhost, vmset_name):
@@ -130,7 +161,13 @@ def stop_nic_simulator(nic_simulator_info, vmhost):
     _, _, vmset_name = nic_simulator_info
     yield lambda: _stop_nic_simulator(vmhost, vmset_name)
 
-    _restart_nic_simulator(vmhost, vmset_name)
+    _restart_nic_simulator(vmhost, nic_simulator_info, active_active_ports_config)
+
+
+def _create_nic_simulator_channel(server_url):
+    """Share the existing proxy-safe channel creation with readiness checks."""
+    with utilities.update_environ("http_proxy", "https_proxy"):
+        return grpc.insecure_channel(server_url)
 
 
 @pytest.fixture(scope="session")
@@ -143,9 +180,7 @@ def nic_simulator_channel(nic_simulator_info):
         if server_ip is None:
             return None
 
-        # temporarily disable HTTP proxies
-        with utilities.update_environ("http_proxy", "https_proxy"):
-            return grpc.insecure_channel(server_url)
+        return _create_nic_simulator_channel(server_url)
 
     return _setup_grpc_channel_to_nic_simulator
 
@@ -165,7 +200,7 @@ def nic_simulator_client(nic_simulator_channel):
 
 
 @pytest.fixture(scope="session")
-def mux_status_from_nic_simulator(duthost, nic_simulator_client, active_active_ports_config, tbinfo):   # noqa F811
+def mux_status_from_nic_simulator(duthost, nic_simulator_client, active_active_ports_config, tbinfo):   # noqa: F811
     """Get mux status from the nic simulator."""
 
     mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
@@ -210,7 +245,7 @@ def nic_simulator_url(nic_simulator_info):
 def toggle_ports(duthosts, intf_name, state):
     """Toggle port from cmd line"""
 
-    if not isinstance(duthosts, collections.Iterable):
+    if not isinstance(duthosts, Iterable):
         duthosts = [duthosts]
 
     toggled_intfs = []
@@ -225,7 +260,7 @@ def _toggle_cmd(dut, intfs, state):
     toggled_intfs = []
 
     logger.info('Setting {} as {} for intfs {}'.format(dut, state, intfs))
-    if type(intfs) == str:
+    if isinstance(intfs, str):
         cmds = ["config muxcable mode {} {}; true".format(state, intfs)]
         toggled_intfs.append((dut, intfs))
     else:
@@ -239,7 +274,7 @@ def _toggle_cmd(dut, intfs, state):
 
 
 @pytest.fixture
-def toggle_active_all_ports_both_tors(duthosts, cable_type, active_active_ports):       # noqa F811
+def toggle_active_all_ports_both_tors(duthosts, cable_type, active_active_ports):       # noqa: F811
     """A function level fixture to toggle both ToRs' admin forwarding state to active for all active-active ports."""
 
     if cable_type == CableType.active_active:
@@ -259,7 +294,7 @@ class TrafficDirection(object):
 
 
 @pytest.fixture
-def set_drop_active_active(mux_config, nic_simulator_client):       # noqa F811
+def set_drop_active_active(mux_config, nic_simulator_client):       # noqa: F811
     """Return a helper function to simulator link drop for active-active ports."""
     _interface_names = []
     _nic_addresses = []
@@ -323,7 +358,7 @@ def set_drop_active_active(mux_config, nic_simulator_client):       # noqa F811
 
 
 @pytest.fixture(scope="function")
-def toggle_active_active_simulator_ports(active_active_ports_config, nic_simulator_client):     # noqa F811
+def toggle_active_active_simulator_ports(active_active_ports_config, nic_simulator_client):     # noqa: F811
     """Toggle nic_simulator forwarding state."""
 
     def _toggle_active_active_simulator_ports(mux_ports, portid, state):
@@ -363,7 +398,7 @@ def toggle_active_active_simulator_ports(active_active_ports_config, nic_simulat
 
 
 @pytest.fixture(scope="function")
-def stop_nic_grpc_server(mux_config, nic_simulator_client, restart_nic_simulator):      # noqa F811
+def stop_nic_grpc_server(mux_config, nic_simulator_client, restart_nic_simulator):      # noqa: F811
     """Return a helper function to simulate grpc failure for active-active ports."""
 
     def _call_set_nic_server_admin_state_nic_simulator(nic_addresses, admin_state):
@@ -394,7 +429,7 @@ def stop_nic_grpc_server(mux_config, nic_simulator_client, restart_nic_simulator
 
 
 @pytest.fixture
-def simulator_server_down_active_active(active_active_ports, set_drop_active_active):       # noqa F811
+def simulator_server_down_active_active(active_active_ports, set_drop_active_active):       # noqa: F811
     """Simulate server down scenario for active-active mux ports."""
 
     def _simulate_server_down(interface_name):
@@ -418,7 +453,7 @@ def simulator_server_down_active_active(active_active_ports, set_drop_active_act
 
 
 @pytest.fixture
-def nic_simulator_flap_counter(mux_config, nic_simulator_client):   # noqa F811
+def nic_simulator_flap_counter(mux_config, nic_simulator_client):   # noqa: F811
     """Return a helper function to retrieve flap counter for active-active ports."""
 
     def _call_query_flap_counter_nic_simulator(nic_addresses):

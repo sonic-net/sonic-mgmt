@@ -99,10 +99,7 @@ def setup_test_env(request, ptfhost, duthost, tbinfo):
     inner_zone_interfaces = dut_rifs_in_topo_t0[0]
     outer_zone_interfaces = dut_rifs_in_topo_t0[1:]
     for rif in dut_rifs_in_topo_t0:
-        interfaces_nat_zone[rif] = {'interface_name': rif,
-                                    "global_interface_name": '{}_INTERFACE'.format(
-                                        (rif.encode()).translate(None, '0123456789').upper())
-                                    }
+        interfaces_nat_zone[rif] = {'interface_name': rif}
         if rif in inner_zone_interfaces:
             interfaces_nat_zone[rif]['zone_id'] = 0
         elif rif in outer_zone_interfaces:
@@ -191,7 +188,7 @@ def apply_global_nat_config(duthost, config_nat_feature_enabled):
     nat_global_config(duthost)
     yield
     # reload config on teardown
-    config_reload(duthost, config_source='minigraph', safe_reload=True, check_intf_up_ports=True)
+    config_reload(duthost, config_source='minigraph', safe_reload=True, check_intf_up_ports=True, override_config=True)
 
 
 @pytest.fixture()
@@ -207,7 +204,7 @@ def reload_dut_config(request, duthost, setup_test_env):
     dut_iface = setup_data[interface_type]["vrf_conf"]["red"]["dut_iface"]
     gw_ip = setup_data[interface_type]["vrf_conf"]["red"]["gw"]
     mask = setup_data[interface_type]["vrf_conf"]["red"]["mask"]
-    config_reload(duthost, config_source='minigraph', safe_reload=True, check_intf_up_ports=True)
+    config_reload(duthost, config_source='minigraph', safe_reload=True, check_intf_up_ports=True, override_config=True)
     pch_ip = setup_info["pch_ips"][dut_iface]
     duthost.shell("sudo config interface ip remove {} {}/31".format(dut_iface, pch_ip))
     duthost.shell("sudo config interface ip add {} {}/{}".format(dut_iface, gw_ip, mask))

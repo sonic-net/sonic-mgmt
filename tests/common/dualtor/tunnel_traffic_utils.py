@@ -221,6 +221,10 @@ def tunnel_traffic_monitor(ptfadapter, tbinfo):
 
         def _check_queue(self, packet):
             """Check queue for encap packet."""
+            if self.asic_type == "vpp":
+                # SONiC-VPP has no per-queue counters, so every queue reads zero.
+                logging.info("Skip the queue check on VPP platforms.")
+                return ""
 
             def _disassemble_ip_tos(tos):
                 return tos >> 2, tos & 0x3
@@ -250,7 +254,7 @@ def tunnel_traffic_monitor(ptfadapter, tbinfo):
             return " ,".join(check_res)
 
         def __init__(self, standby_tor, active_tor=None, existing=True, inner_packet=None,
-                     check_items=("ttl", "tos", "queue"), packet_count=10, skip_traffic_test=False):
+                     check_items=("ttl", "tos", "queue"), packet_count=10):
             """
             Init the tunnel traffic monitor.
 
@@ -262,7 +266,7 @@ def tunnel_traffic_monitor(ptfadapter, tbinfo):
             self.listen_ports = sorted(self._get_t1_ptf_port_indexes(standby_tor, tbinfo))
             self.ptfadapter = ptfadapter
             self.packet_count = packet_count
-            self.skip_traffic_test = skip_traffic_test
+            self.asic_type = standby_tor.facts["asic_type"]
 
             standby_tor_cfg_facts = self.standby_tor.config_facts(
                 host=self.standby_tor.hostname, source="running"
@@ -293,8 +297,8 @@ def tunnel_traffic_monitor(ptfadapter, tbinfo):
         def __exit__(self, *exc_info):
             if exc_info[0]:
                 return
-            if self.skip_traffic_test is True:
-                logging.info("Skip tunnel traffic verify due to traffic test was skipped.")
+            if self.asic_type == "vs":
+                logging.info("Skipping traffic check on VS platform.")
                 return
             try:
                 port_index, rec_pkt = testutils.verify_packet_any_port(

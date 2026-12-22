@@ -9,6 +9,7 @@ import sys
 import optparse
 import logging
 import logging.handlers
+import os
 from socket import socket, AF_PACKET, SOCK_RAW
 import time
 from ctypes import (
@@ -95,7 +96,7 @@ def main():
                       help="Total amount of time to send pkts. -n option is ignored if this is set",
                       metavar="sendtime", default=0)
     parser.add_option("-n", "--num", type="int", dest="num",
-                      help="Number of packets to be sent", metavar="number", default=1)
+                      help="Number of packets to be sent", metavar="number", default=0)
     parser.add_option("-r", "--rsyslog-server", type="string", dest="rsyslog_server",
                       default="127.0.0.1", help="Rsyslog server IPv4 address", metavar="IPAddress")
     parser.add_option('-g', "--global", action="store_true", dest="global_pf",
@@ -127,6 +128,40 @@ def main():
     interfaces = options.interface.split(',')
 
     length_of_list = len(interfaces)
+
+    # When multiple interfaces are storming, a single process can only refresh
+    # them one after another (round-robin). Once the per-port revisit interval
+    # exceeds the PFC pause quanta window, the trailing ports drain before they
+    # are re-armed and never sustain a storm. Spread the interfaces across
+    # several worker processes so the ports are refreshed concurrently.
+    #
+    # Cap the number of workers at (CPU cores - 1): each worker busy-polls a
+    # non-blocking socket, so forking more busy senders than cores oversubscribes
+    # the fanout CPU. Oversubscribed workers get descheduled for whole scheduler
+    # slices (milliseconds, far longer than the ~tens-of-microseconds quanta
+    # window) and their ports drop the storm, which makes storm coverage flaky.
+    # Leaving one core free also keeps CPU for kernel TX softirqs. Each worker
+    # round-robins only its small slice of interfaces, which stays within the
+    # quanta window.
+    if length_of_list > 1:
+        num_workers = min(length_of_list, max(1, (os.cpu_count() or 2) - 1))
+        if num_workers > 1:
+            worker_intfs = [interfaces[i::num_workers] for i in range(num_workers)]
+            child_pids = []
+            for group in worker_intfs:
+                pid = os.fork()
+                if pid == 0:
+                    # Child: handle only this slice of interfaces.
+                    interfaces = group
+                    length_of_list = len(group)
+                    break
+                child_pids.append(pid)
+            else:
+                # Parent: wait for all workers to finish, then exit.
+                for pid in child_pids:
+                    os.waitpid(pid, 0)
+                sys.exit(0)
+
     sockets = []
 
     # Configure fanout logging
@@ -145,6 +180,7 @@ def main():
 
     # Configure logging
     handler = logging.handlers.SysLogHandler(address=(options.rsyslog_server, 514))
+    handler.ident = 'pfc_gen: '
     my_logger.addHandler(handler)
 
     for s, interface in zip(sockets, interfaces):
@@ -219,9 +255,8 @@ def main():
                 packet = packet + b"\x00\x00"
 
     # construct mmsg header to send in bulk for minimal latency
-
-    total_packets = max(1000, options.num)
-    m_msghdr = (struct_mmsghdr * total_packets)()
+    # Prepare 1000 buffers in advance.
+    m_msghdr = (struct_mmsghdr * 1000)()
 
     iov = struct_iovec(cast(packet, c_void_p), len(packet))
 
@@ -256,18 +291,23 @@ def main():
             num_to_send = 1000
         print("Generating Packet(s) over period of %f seconds" % options.sendtime)
         my_logger.debug(pre_str + '_STORM_START')
+        unable_to_send = 0
         while True:
             for s in sockets:
                 num_sent = _sendmmsg(s.fileno(), m_msghdr[0], num_to_send, 0)   # direct to c library api
                 if num_sent < 0:
                     errno = get_errno()
-                    fo_logger.debug(fo_str + ' sendmmsg got errno ' + str(errno) + ' for socket ' + s.getsockname())
-                    break
+                    fo_logger.debug(fo_str + ' sendmmsg got errno ' + str(errno) + ' for socket ' +
+                                    str(s.getsockname()))
+                    unable_to_send += 1
+                    if unable_to_send > 30:
+                        break
                 else:
+                    unable_to_send = 0
                     if num_sent != num_to_send:
                         fo_logger.debug(fo_str + ' sendmmsg iteration ' + str(iters) + ' only sent ' +
                                         str(num_sent) + ' out of requested ' + str(num_to_send) +
-                                        ' for socket ' + s.getsockname())
+                                        ' for socket ' + str(s.getsockname()))
                 # Count across all sockets
                 total_num_sent += num_sent
             iters += 1
@@ -280,7 +320,7 @@ def main():
         fo_logger.debug(fo_str + '_STORM_END_AFTER_RSYSLOG_CALL : sent ' + str(total_num_sent) + ' pkts in ' + str(
             iters) + ' iterations and elapsed time of ' + str(elapsed_time) + ' secs')
     # send according to requested number of pkts
-    else:
+    elif options.num:
         if length_of_list > 1:
             num_to_send_max = 1
         else:
@@ -290,9 +330,8 @@ def main():
         num_sockets = len(sockets)
         total_pkts_sent = [0] * num_sockets
         total_pkts_remaining = [total_num_remaining] * num_sockets
-        done = [False] * num_sockets
         keep_sending = True
-        test_failed = False
+        unable_to_send = 0
         while keep_sending is True:
             for s in sockets:
                 index = sockets.index(s)
@@ -302,20 +341,22 @@ def main():
                 num_sent = _sendmmsg(s.fileno(), m_msghdr[0], num_to_send, 0)
                 if num_sent < 0:
                     errno = get_errno()
-                    fo_logger.debug(fo_str + ' sendmmsg got errno ' + str(errno) + ' for socket ' + s.getsockname())
-                    test_failed = True
-                    break
+                    fo_logger.debug(fo_str + ' sendmmsg got errno ' + str(errno) + ' for socket ' +
+                                    str(s.getsockname()))
+                    unable_to_send += 1
+                    if unable_to_send > 30:
+                        break
+
                 else:
+                    unable_to_send = 0
                     if num_sent != num_to_send:
                         fo_logger.debug(fo_str + ' sendmmsg iteration ' + str(iters) +
                                         ' only sent ' + str(num_sent) +
-                                        ' out of requested ' + str(num_to_send) + ' for socket ' + s.getsockname())
+                                        ' out of requested ' + str(num_to_send) + ' for socket ' +
+                                        str(s.getsockname()))
+            if num_sent > 0:
                 total_pkts_remaining[index] -= num_sent
                 total_pkts_sent[index] += num_sent
-                if total_pkts_remaining[index] <= 0:
-                    done[index] = True
-            if test_failed is True:
-                break
             iters += 1
             keep_sending = False
             for i in range(0, num_sockets):
@@ -330,6 +371,8 @@ def main():
             fo_logger.debug(fo_str + '_STORM_END : socket ' + str(i) + ' sent ' + str(total_pkts_sent[i]) + ' pkts')
         fo_logger.debug(fo_str + '_STORM_END_AFTER_RSYSLOG_CALL : ' + str(iters) +
                         ' iterations and elapsed time of ' + str(elapsed_time) + ' secs')
+    else:
+        print("Pls provide atleast one -s or -n option.", file=sys.stderr)
 
     for s in sockets:
         s.close()

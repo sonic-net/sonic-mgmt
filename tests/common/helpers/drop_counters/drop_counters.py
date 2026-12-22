@@ -66,7 +66,7 @@ def ensure_no_l3_drops(duthost, packets_count):
     unexpected_drops = {}
     for iface, value in list(intf_l3_counters.items()):
         try:
-            rx_err_value = int(value[RX_ERR])
+            rx_err_value = int(str(value[RX_ERR]).replace(",", ""))
         except ValueError as err:
             logger.info("Unable to verify L3 drops on iface {}, L3 counters may not be supported on this platform\n{}"
                         .format(iface, err))
@@ -83,7 +83,7 @@ def ensure_no_l2_drops(duthost, packets_count):
     unexpected_drops = {}
     for iface, value in list(intf_l2_counters.items()):
         try:
-            rx_drp_value = int(value[RX_DRP])
+            rx_drp_value = int(str(value[RX_DRP]).replace(",", ""))
         except ValueError as err:
             logger.warning("Unable to verify L2 drops on iface {}\n{}".format(iface, err))
             continue
@@ -91,6 +91,18 @@ def ensure_no_l2_drops(duthost, packets_count):
             unexpected_drops[iface] = rx_drp_value
     if unexpected_drops:
         pytest.fail("L2 'RX_DRP' was incremented for the following interfaces:\n{}".format(unexpected_drops))
+
+
+def ensure_no_l3_and_l2_drops(duthost, packets_count):
+    """ Verify L3 and L2 drop counters were not incremented """
+    ensure_no_l3_drops(duthost, packets_count)
+    ensure_no_l2_drops(duthost, packets_count)
+
+
+def ensure_no_l2_and_l3_drops(duthost, packets_count):
+    """ Verify L2 and L3 drop counters were not incremented """
+    ensure_no_l2_drops(duthost, packets_count)
+    ensure_no_l3_drops(duthost, packets_count)
 
 
 def verify_drop_counters(duthosts, asic_index, dut_iface, get_cnt_cli_cmd, column_key, packets_count):
@@ -121,6 +133,10 @@ def verify_drop_counters(duthosts, asic_index, dut_iface, get_cnt_cli_cmd, colum
         DROP_MARGIN = 0 if mg_facts['minigraph_vlans'] else 10
         for vlan in mg_facts['minigraph_vlans']:
             DROP_MARGIN += len(mg_facts['minigraph_vlans'][vlan]['members'])
+            # For dualtor, we need to double the margin
+            config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+            if config_facts['DEVICE_METADATA']['localhost'].get('subtype', '') == 'DualToR':
+                DROP_MARGIN *= 2
         logger.info(f"The DROP_MARGIN is {DROP_MARGIN}")
         actual_drop = _get_drops_across_all_duthosts()
         for drop in actual_drop:

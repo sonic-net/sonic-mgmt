@@ -8,11 +8,6 @@
     session_gre: "0x6558"
     session_queue: "0"
 
-- name: Set Barefoot GRE protocol type
-  set_fact:
-    session_gre: "0x22EB"
-  when: sonic_hwsku in barefoot_hwskus
-
 - name: Set Mellanox GRE protocol type
   set_fact:
     session_gre: "0x8949"
@@ -26,5 +21,5 @@
 
 - name: Initialize session prefixes.
   set_fact:
-    session_prefix_1: "{{ addr_1|ipaddr('network') }}/{{ addr_1|ipaddr('prefix') }}"
-    session_prefix_2: "{{ addr_2|ipaddr('network') }}/{{ addr_2|ipaddr('prefix') }}"
+    session_prefix_1: "{{ addr_1|ansible.utils.ipaddr('network') }}/{{ addr_1|ansible.utils.ipaddr('prefix') }}"
+    session_prefix_2: "{{ addr_2|ansible.utils.ipaddr('network') }}/{{ addr_2|ansible.utils.ipaddr('prefix') }}"

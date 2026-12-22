@@ -1,157 +1,54 @@
 import logging
-import time
 import pytest
-from tests.common.devices.ptf import PTFHost
+from .accounting import LogCursor, MissingAccounting, capture_logs, verify_accounting, LOCAL_TIMEOUT
 from tests.common.helpers.tacacs.tacacs_helper import stop_tacacs_server, start_tacacs_server, \
-    per_command_accounting_skip_versions, remove_all_tacacs_server
+    per_command_accounting_skip_versions, remove_all_tacacs_server, check_tacacs  # noqa: F401
 from .utils import check_server_received, change_and_wait_aaa_config_update, get_auditd_config_reload_timestamp, \
-    ensure_tacacs_server_running_after_ut, ssh_connect_remote_retry, ssh_run_command    # noqa: F401
-from tests.common.errors import RunAnsibleModuleFail
+    ssh_connect_remote_retry, ssh_run_command, cleanup_tacacs_log  # noqa: F401
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import skip_release
 
 
 pytestmark = [
     pytest.mark.disable_loganalyzer,
-    pytest.mark.topology('any'),
+    pytest.mark.topology('any', 't1-multi-asic'),
     pytest.mark.device_type('vs')
 ]
 
 logger = logging.getLogger(__name__)
 
 
-def cleanup_tacacs_log(ptfhost, rw_user_client):
-    try:
-        ptfhost.command('rm /var/log/tac_plus.acct')
-    except RunAnsibleModuleFail:
-        logger.info("/var/log/tac_plus.acct does not exist.")
-
-    res = ptfhost.command('touch /var/log/tac_plus.acct')
-    logger.info(res["stdout_lines"])
-
-    ssh_run_command(rw_user_client, 'sudo truncate -s 0 /var/log/syslog')
+def check_tacacs_accounting(ptfhost, tacacs_creds, rw_user_client):
+    cursors = [LogCursor(ptfhost, "/var/log/tac_plus.acct")]
+    capture_logs(cursors)
+    ssh_run_command(rw_user_client, "grep")
+    verify_accounting(cursors, tacacs_creds['tacacs_rw_user'], ["grep"])
 
 
-def host_run_command(host, command):
-    if isinstance(host, PTFHost):
-        return host.command(command)
-    else:
-        return host.shell("sudo {0}".format(command))
-
-
-def flush_log(host, log_file):
-    if "syslog" in log_file:
-        # force flush syslog by reopen log file and write cached data to disk:
-        #   https://man7.org/linux/man-pages/man8/rsyslogd.8.html
-        #   https://man7.org/linux/man-pages/man1/sync.1.html
-        host_run_command(host, "kill -HUP $(cat /var/run/rsyslogd.pid)")
-        host_run_command(host, "sync {0}".format(log_file))
-    else:
-        host_run_command(host, "sync {0}".format(log_file))
-
-
-def wait_for_log(host, log_file, pattern, timeout=20, check_interval=1):
-    wait_time = 0
-    while wait_time <= timeout:
-        flush_log(host, log_file)
-        sed_command = "sed -nE '{0}' {1}".format(pattern, log_file)
-        logger.debug(sed_command)  # lgtm [py/clear-text-logging-sensitive-data]
-        res = host_run_command(host, sed_command)
-
-        logger.debug(res["stdout_lines"])
-        if len(res["stdout_lines"]) > 0:
-            return res["stdout_lines"]
-
-        time.sleep(check_interval)
-        wait_time += check_interval
-
-    return []
-
-
-def check_tacacs_server_log_exist(ptfhost, tacacs_creds, command):
-    username = tacacs_creds['tacacs_rw_user']
-    """
-        Find logs run by tacacs_rw_user from tac_plus.acct:
-            Find logs match following format: "tacacs_rw_user ... cmd=command"
-            Print matched logs with /P command.
-    """
-    log_pattern = "/	{0}	.*	cmd=.*{1}/P".format(username, command)
-    logs = wait_for_log(ptfhost, "/var/log/tac_plus.acct", log_pattern)
-    pytest_assert(len(logs) > 0)
-
-
-def check_tacacs_server_no_other_user_log(ptfhost, tacacs_creds):
-    username = tacacs_creds['tacacs_rw_user']
-    """
-        Find logs not run by tacacs_rw_user from tac_plus.acct:
-            Remove all tacacs_rw_user's log with /D command.
-            Print logs not removed by /D command, which are not run by tacacs_rw_user.
-    """
-    log_pattern = "/	{0}	/D;/.*/P".format(username)
-    logs = wait_for_log(ptfhost, "/var/log/tac_plus.acct", log_pattern)
-    pytest_assert(len(logs) == 0, "Expected to find no accounting logs but found: {}".format(logs))
-
-
-def check_local_log_exist(duthost, tacacs_creds, command):
-    """
-        Remove all ansible command log with /D command,
-        which will match following format:
-            "ansible.legacy.command Invoked"
-
-        Find logs run by tacacs_rw_user from syslog:
-            Find logs match following format:
-                "INFO audisp-tacplus: Accounting: user: tacacs_rw_user,.*, command: .*command,"
-            Print matched logs with /P command.
-    """
-    username = tacacs_creds['tacacs_rw_user']
-    log_pattern = "/ansible.legacy.command Invoked/D;\
-                  /INFO audisp-tacplus.+Accounting: user: {0},.*, command: .*{1},/P" \
-                  .format(username, command)
-    logs = wait_for_log(duthost, "/var/log/syslog", log_pattern)
-
-    if len(logs) == 0:
-        # Print recent logs for debug
-        recent_logs = duthost.command("tail /var/log/syslog -n 1000")
-        logger.debug("Found logs: %s", recent_logs)
-
-        # Missing log may caused by incorrect NSS config
-        tacacs_config = duthost.command("cat /etc/tacplus_nss.conf")
-        logger.debug("tacplus_nss.conf: %s", tacacs_config)
-
-    pytest_assert(len(logs) > 0)
-
-    # exclude logs of the sed command produced by Ansible
-    logs = list([line for line in logs if 'sudo sed' not in line])
-    logger.info("Found logs: %s", logs)
-
-    pytest_assert(logs, 'Failed to find an expected log message by pattern: ' + log_pattern)
-
-
-def check_local_no_other_user_log(duthost, tacacs_creds):
-    """
-        Find logs not run by tacacs_rw_user from syslog:
-            Remove all ansible command log with /D command,
-            which will match following format:
-                "ansible.legacy.command Invoked"
-
-            Remove all tacacs_rw_user's log with /D command,
-            which will match following format:
-                "INFO audisp-tacplus: Accounting: user: tacacs_rw_user"
-
-            Find all other user's log, which will match following format:
-                "INFO audisp-tacplus: Accounting: user:"
-
-            Print matched logs with /P command, which are not run by tacacs_rw_user.
-    """
-    username = tacacs_creds['tacacs_rw_user']
-    log_pattern = "/ansible.legacy.command Invoked/D;\
-                  /INFO audisp-tacplus: Accounting: user: {0},/D;\
-                  /INFO audisp-tacplus: Accounting: user:/P" \
-                  .format(username)
-    logs = wait_for_log(duthost, "/var/log/syslog", log_pattern)
-
-    logger.info("Found logs: %s", logs)
-    pytest_assert(len(logs) == 0, "Expected to find no accounting logs but found: {}".format(logs))
+def check_local_accounting(duthost, tacacs_creds, command, config_command,
+                           ptfhost, rw_user_client, tacacs=False, retry=6):
+    # Preserve the readiness check and six attempts for the known NSS/config
+    # race. Only missing positives retry; forbidden records/read failures do not.
+    for attempt in range(retry):
+        change_and_wait_aaa_config_update(duthost, config_command)
+        cleanup_tacacs_log(ptfhost, rw_user_client)
+        cursors = [LogCursor(duthost, "/var/log/syslog", local=True)]
+        if tacacs:
+            cursors.append(LogCursor(ptfhost, "/var/log/tac_plus.acct"))
+        capture_logs(cursors)
+        ssh_run_command(rw_user_client, command)
+        try:
+            verify_accounting(cursors, tacacs_creds['tacacs_rw_user'], [command], timeout=LOCAL_TIMEOUT)
+            return
+        except MissingAccounting:
+            # Cleanup on retry would erase an incomplete record before its
+            # user/command can be validated, even if another source is missing.
+            if any(cursor.pending for cursor in cursors):
+                raise AssertionError("Incomplete accounting record prevents retry")
+            logger.debug("Found logs: %s", duthost.command("tail /var/log/syslog -n 2000"))
+            logger.debug("tacplus_nss.conf: %s", duthost.command("cat /etc/tacplus_nss.conf"))
+            if attempt == retry - 1:
+                raise
 
 
 @pytest.fixture
@@ -168,13 +65,14 @@ def rw_user_client(duthosts, enum_rand_one_per_hwsku_hostname, tacacs_creds):
 
 
 @pytest.fixture(scope="module", autouse=True)
-def check_image_version(duthost):
+def check_image_version(duthosts, enum_rand_one_per_hwsku_hostname):
     """Skips this test if the SONiC image installed on DUT is older than 202112
     Args:
-        duthost: Hostname of DUT.
+        duthosts: DUT hosts.
     Returns:
         None.
     """
+    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     skip_release(duthost, per_command_accounting_skip_versions)
 
 
@@ -183,18 +81,15 @@ def test_accounting_tacacs_only(
                             duthosts,
                             enum_rand_one_per_hwsku_hostname,
                             tacacs_creds,
-                            check_tacacs,
-                            rw_user_client):
+                            check_tacacs,  # noqa: F811
+                            rw_user_client,
+                            skip_in_container_test):
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     change_and_wait_aaa_config_update(duthost, "sudo config aaa accounting tacacs+")
     cleanup_tacacs_log(ptfhost, rw_user_client)
 
-    ssh_run_command(rw_user_client, "grep")
-
-    # Verify TACACS+ server side have user command record.
-    check_tacacs_server_log_exist(ptfhost, tacacs_creds, "grep")
-    # Verify TACACS+ server side not have any command record which not run by user.
-    check_tacacs_server_no_other_user_log(ptfhost, tacacs_creds)
+    # Verify expected and forbidden records from the same scenario boundary.
+    check_tacacs_accounting(ptfhost, tacacs_creds, rw_user_client)
 
 
 def test_accounting_tacacs_only_all_tacacs_server_down(
@@ -202,9 +97,9 @@ def test_accounting_tacacs_only_all_tacacs_server_down(
                                                     duthosts,
                                                     enum_rand_one_per_hwsku_hostname,
                                                     tacacs_creds,
-                                                    check_tacacs,
+                                                    check_tacacs,  # noqa: F811
                                                     rw_user_client,
-                                                    ensure_tacacs_server_running_after_ut):  # noqa: F811
+                                                    skip_in_container_test):
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     change_and_wait_aaa_config_update(duthost, "sudo config aaa accounting tacacs+")
     cleanup_tacacs_log(ptfhost, rw_user_client)
@@ -213,26 +108,18 @@ def test_accounting_tacacs_only_all_tacacs_server_down(
         when user login server are accessible.
         user run some command in whitelist and server are accessible.
     """
-    ssh_run_command(rw_user_client, "grep")
-
-    # Verify TACACS+ server side have user command record.
-    check_tacacs_server_log_exist(ptfhost, tacacs_creds, "grep")
-    # Verify TACACS+ server side not have any command record which not run by user.
-    check_tacacs_server_no_other_user_log(ptfhost, tacacs_creds)
+    # Verify expected and forbidden records from the same scenario boundary.
+    check_tacacs_accounting(ptfhost, tacacs_creds, rw_user_client)
 
     cleanup_tacacs_log(ptfhost, rw_user_client)
 
     # Shutdown tacacs server
-    stop_tacacs_server(ptfhost)
-
-    """
-        then all server not accessible, and run some command
-        Verify local user still can run command without any issue.
-    """
-    ssh_run_command(rw_user_client, "grep")
-
-    #  Cleanup UT.
-    start_tacacs_server(ptfhost)
+    try:
+        pytest_assert(stop_tacacs_server(ptfhost), "TACACS server failed to stop")
+        # Keep the existing SSH command path while all servers are inaccessible.
+        ssh_run_command(rw_user_client, "grep")
+    finally:
+        pytest_assert(start_tacacs_server(ptfhost), "TACACS server failed to restart")
 
 
 def test_accounting_tacacs_only_some_tacacs_server_down(
@@ -240,15 +127,17 @@ def test_accounting_tacacs_only_some_tacacs_server_down(
                                                     duthosts,
                                                     enum_rand_one_per_hwsku_hostname,
                                                     tacacs_creds,
-                                                    check_tacacs,
-                                                    rw_user_client):
+                                                    check_tacacs,  # noqa: F811
+                                                    rw_user_client,
+                                                    skip_in_container_test):
     """
         Setup multiple tacacs server for this UT.
-        Tacacs server 127.0.0.1 not accessible.
+        Tacacs server 127.0.0.1/::1 not accessible.
     """
-    invalid_tacacs_server_ip = "127.0.0.1"
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-    tacacs_server_ip = ptfhost.mgmt_ip
+    duthost_mgmt_info = duthost.get_mgmt_ip()
+    invalid_tacacs_server_ip = "::1" if duthost_mgmt_info["version"] == "v6" else "127.0.0.1"
+    tacacs_server_ip = ptfhost.mgmt_ipv6 if duthost_mgmt_info["version"] == "v6" else ptfhost.mgmt_ip
 
     # when tacacs config change multiple time in short time
     # auditd service may been request reload during reloading
@@ -263,17 +152,12 @@ def test_accounting_tacacs_only_some_tacacs_server_down(
                                       "sudo config aaa accounting tacacs+",
                                       last_timestamp)
 
-    cleanup_tacacs_log(ptfhost, rw_user_client)
-
-    ssh_run_command(rw_user_client, "grep")
-
-    # Verify TACACS+ server side have user command record.
-    check_tacacs_server_log_exist(ptfhost, tacacs_creds, "grep")
-    # Verify TACACS+ server side not have any command record which not run by user.
-    check_tacacs_server_no_other_user_log(ptfhost, tacacs_creds)
-
-    # Cleanup
-    duthost.shell("sudo config tacacs delete %s" % invalid_tacacs_server_ip)
+    try:
+        cleanup_tacacs_log(ptfhost, rw_user_client)
+        # Verify expected and forbidden records from the same scenario boundary.
+        check_tacacs_accounting(ptfhost, tacacs_creds, rw_user_client)
+    finally:
+        duthost.shell("sudo config tacacs delete %s" % invalid_tacacs_server_ip)
 
 
 def test_accounting_local_only(
@@ -281,19 +165,19 @@ def test_accounting_local_only(
                             duthosts,
                             enum_rand_one_per_hwsku_hostname,
                             tacacs_creds,
-                            check_tacacs,
-                            rw_user_client):
+                            check_tacacs,  # noqa: F811
+                            rw_user_client,
+                            skip_in_container_test):
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-    change_and_wait_aaa_config_update(duthost, "sudo config aaa accounting local")
-    cleanup_tacacs_log(ptfhost, rw_user_client)
-
-    ssh_run_command(rw_user_client, "grep")
 
     # Verify syslog have user command record.
-    check_local_log_exist(duthost, tacacs_creds, "grep")
-
-    # Verify syslog not have any command record which not run by user.
-    check_local_no_other_user_log(duthost, tacacs_creds)
+    check_local_accounting(
+                        duthost,
+                        tacacs_creds,
+                        "grep",
+                        "sudo config aaa accounting local",
+                        ptfhost,
+                        rw_user_client)
 
 
 def test_accounting_tacacs_and_local(
@@ -301,20 +185,18 @@ def test_accounting_tacacs_and_local(
                                     duthosts,
                                     enum_rand_one_per_hwsku_hostname,
                                     tacacs_creds,
-                                    check_tacacs,
+                                    check_tacacs,  # noqa: F811
                                     rw_user_client):
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-    change_and_wait_aaa_config_update(duthost, 'sudo config aaa accounting "tacacs+ local"')
-    cleanup_tacacs_log(ptfhost, rw_user_client)
 
-    ssh_run_command(rw_user_client, "grep")
-
-    # Verify TACACS+ server and syslog have user command record.
-    check_tacacs_server_log_exist(ptfhost, tacacs_creds, "grep")
-    check_local_log_exist(duthost, tacacs_creds, "grep")
-    # Verify TACACS+ server and syslog not have any command record which not run by user.
-    check_tacacs_server_no_other_user_log(ptfhost, tacacs_creds)
-    check_local_no_other_user_log(duthost, tacacs_creds)
+    check_local_accounting(
+                        duthost,
+                        tacacs_creds,
+                        "grep",
+                        'sudo config aaa accounting "tacacs+ local"',
+                        ptfhost,
+                        rw_user_client,
+                        tacacs=True)
 
 
 def test_accounting_tacacs_and_local_all_tacacs_server_down(
@@ -322,29 +204,24 @@ def test_accounting_tacacs_and_local_all_tacacs_server_down(
                                                         duthosts,
                                                         enum_rand_one_per_hwsku_hostname,
                                                         tacacs_creds,
-                                                        check_tacacs,
+                                                        check_tacacs,  # noqa: F811
                                                         rw_user_client,
-                                                        ensure_tacacs_server_running_after_ut):  # noqa: F811
+                                                        skip_in_container_test):
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-    change_and_wait_aaa_config_update(duthost, 'sudo config aaa accounting "tacacs+ local"')
-    cleanup_tacacs_log(ptfhost, rw_user_client)
 
     # Shutdown tacacs server
-    stop_tacacs_server(ptfhost)
-
-    """
-        After all server not accessible, run some command
-        Verify local user still can run command without any issue.
-    """
-    ssh_run_command(rw_user_client, "grep")
-
-    # Verify syslog have user command record.
-    check_local_log_exist(duthost, tacacs_creds, "grep")
-    # Verify syslog not have any command record which not run by user.
-    check_local_no_other_user_log(duthost, tacacs_creds)
-
-    #  Cleanup UT.
-    start_tacacs_server(ptfhost)
+    try:
+        pytest_assert(stop_tacacs_server(ptfhost), "TACACS server failed to stop")
+        # Verify syslog have user command record.
+        check_local_accounting(
+                            duthost,
+                            tacacs_creds,
+                            "grep",
+                            'sudo config aaa accounting "tacacs+ local"',
+                            ptfhost,
+                            rw_user_client)
+    finally:
+        pytest_assert(start_tacacs_server(ptfhost), "TACACS server failed to restart")
 
 
 def test_send_remote_address(
@@ -352,8 +229,9 @@ def test_send_remote_address(
                             duthosts,
                             enum_rand_one_per_hwsku_hostname,
                             tacacs_creds,
-                            check_tacacs,
-                            rw_user_client):
+                            check_tacacs,  # noqa: F811
+                            rw_user_client,
+                            skip_in_container_test):
     """
         Verify TACACS+ send remote address to server.
     """

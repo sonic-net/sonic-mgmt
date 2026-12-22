@@ -155,9 +155,9 @@ def get_all_up_ports(config_facts):
     """
     split_port_alias_pattern = r"etp\d+[a-z]"
     split_up_ports = [p for p, v in list(config_facts['PORT'].items()) if v.get('admin_status', None) == 'up' and
-                      not re.match(split_port_alias_pattern, v['alias'])]
+                      not re.match(split_port_alias_pattern, v['alias']) and v.get('role', None) != 'Dpc']
     non_split_up_ports = [p for p, v in list(config_facts['PORT'].items()) if v.get('admin_status', None) == 'up' and
-                          re.match(split_port_alias_pattern, v['alias'])]
+                          re.match(split_port_alias_pattern, v['alias']) and v.get('role', None) != 'Dpc']
     return split_up_ports + non_split_up_ports
 
 
@@ -488,15 +488,14 @@ def add_ptf_bond(ptfhost, port, bond_id, ip_addr):
     :param bond_id: bond id
     :param ip_addr: ip address
     """
-    try:
-        bond_port = 'bond{}'.format(bond_id)
-        ptfhost.shell("teamd -t {} -d -c '{{\"runner\": {{\"name\": \"lacp\"}}}}'".format(bond_port))
-        ptfhost.shell("ip link set {} down".format(port))
-        ptfhost.shell("ip link set {} master {}".format(port, bond_port))
-        ptfhost.shell("ip link set dev {} up".format(bond_port))
-        ptfhost.shell("ifconfig {} mtu 9216 up".format(bond_port))
-    except Exception as e:
-        logger.error("Err when add bond on ptf host: {}".format(e))
+    bond_port = 'bond{}'.format(bond_id)
+    # Cloud PTF hosts may omit the team driver; Linux bonding still provides LACP.
+    ptfhost.shell("ip link add {} type bond mode 802.3ad miimon 100 lacp_rate fast".format(bond_port))
+    ptfhost.shell("ip link set {} down".format(port))
+    ptfhost.shell("ip link set {} master {}".format(port, bond_port))
+    ptfhost.shell("ip link set {} up".format(port))
+    ptfhost.shell("ip link set dev {} up".format(bond_port))
+    ptfhost.shell("ifconfig {} mtu 9216 up".format(bond_port))
 
 
 def remove_ptf_bond(ptfhost, port, bond_id, ip_addr):

@@ -1,4 +1,5 @@
 from ansible.module_utils.basic import AnsibleModule
+import ipaddress
 import os
 import yaml
 import traceback
@@ -15,7 +16,7 @@ except ImportError:
 
 def load_topo_file(topo_name):
     """Load topo definition yaml file."""
-    topo_file = "vars/topo_%s.yml" % topo_name
+    topo_file = "../ansible/vars/topo_%s.yml" % topo_name
     if not os.path.exists(topo_file):
         raise ValueError("Topo file %s not exists" % topo_file)
     with open(topo_file) as fd:
@@ -24,24 +25,36 @@ def load_topo_file(topo_name):
 
 class DualTorParser:
 
-    def __init__(self, hostname, testbed_facts, host_vars, vm_config, port_alias, vlan_intfs):
+    def __init__(self, hostname, testbed_facts, host_vars, vm_config, port_alias, vlan_intfs, vlan_config):
         self.hostname = hostname
         self.testbed_facts = testbed_facts
         self.host_vars = host_vars
         self.vm_config = vm_config
         self.port_alias = port_alias
         self.vlan_intfs = vlan_intfs
+        self.vlan_config = vlan_config
         self.dual_tor_facts = {}
 
     def parse_neighbor_tor(self):
         '''
         Parses information about the other ToR in a dual ToR pair
+        Management addresses use optional IPv4 ip and IPv6 ip_v6 fields.
         '''
         neighbor = {}
         neighbor['hostname'] = [
             dut for dut in self.testbed_facts['duts'] if dut != self.hostname][0]
-        neighbor['ip'] = self.host_vars[neighbor['hostname']]['ansible_host']
-        neighbor['hwsku'] = self.host_vars[neighbor['hostname']]['hwsku']
+        for host_var in ('ansible_host', 'ansible_hostv6'):
+            address = self.host_vars[neighbor['hostname']].get(host_var)
+            if not address:
+                continue
+            field = 'ip' if ipaddress.ip_address(address).version == 4 else 'ip_v6'
+            # Prefer the alternate for IPv6, but keep the primary for IPv4.
+            if field == 'ip_v6' or field not in neighbor:
+                neighbor[field] = address
+        if 'hwsku' in self.host_vars[neighbor['hostname']]:
+            neighbor['hwsku'] = self.host_vars[neighbor['hostname']]['hwsku']
+        else:
+            neighbor['hwsku'] = self.host_vars[neighbor['hostname']]['sonic_hwsku']
 
         self.dual_tor_facts['neighbor'] = neighbor
 
@@ -94,7 +107,7 @@ class DualTorParser:
         topo_name = self.testbed_facts["topo"]
 
         topology = load_topo_file(topo_name)["topology"]
-        mux_cable_facts = generate_mux_cable_facts(topology=topology)
+        mux_cable_facts = generate_mux_cable_facts(topology=topology, vlan_config=self.vlan_config)
         self.dual_tor_facts["mux_cable_facts"] = mux_cable_facts
 
     def get_dual_tor_facts(self):
@@ -119,7 +132,8 @@ def main():
             hostvars=dict(required=True, default=None, type='dict'),
             vm_config=dict(required=True, default=None, type='dict'),
             port_alias=dict(required=True, default=None, type='list'),
-            vlan_intfs=dict(required=True, default=None, type='list')
+            vlan_intfs=dict(required=True, default=None, type='list'),
+            vlan_config=dict(required=False, default=None, type='str'),
         ),
         supports_check_mode=True
     )
@@ -135,9 +149,10 @@ def main():
     vm_config = m_args['vm_config']
     port_alias = m_args['port_alias']
     vlan_intfs = m_args['vlan_intfs']
+    vlan_config = m_args['vlan_config']
     try:
         dual_tor_parser = DualTorParser(
-            hostname, testbed_facts, host_vars, vm_config, port_alias, vlan_intfs)
+            hostname, testbed_facts, host_vars, vm_config, port_alias, vlan_intfs, vlan_config)
         module.exit_json(
             ansible_facts={'dual_tor_facts': dual_tor_parser.get_dual_tor_facts()})
     except Exception:

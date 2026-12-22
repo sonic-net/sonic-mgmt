@@ -1073,15 +1073,6 @@
             "auto_restart": "enabled",
             "high_mem_alert": "disabled"
         },
-        "telemetry": {
-            "state": "enabled",
-            "has_timer": "True",
-            "has_global_scope": "True",
-            "has_per_asic_scope": "False",
-            "auto_restart": "enabled",
-            "high_mem_alert": "disabled",
-            "status": "enabled"
-        },
         "dhcp_relay": {
             "state": "enabled",
             "has_timer": "False",
@@ -1720,18 +1711,6 @@
             "pfc_asym": "off"
         }
     },
-    "TELEMETRY": {
-        "certs": {
-            "server_crt": "/etc/sonic/telemetry/streamingtelemetryserver.cer",
-            "server_key": "/etc/sonic/telemetry/streamingtelemetryserver.key",
-            "ca_crt": "/etc/sonic/telemetry/dsmsroot.cer"
-        },
-        "gnmi": {
-            "client_auth": "true",
-            "port": "50051",
-            "log_level": "2"
-        }
-    },
     "MAP_PFC_PRIORITY_TO_QUEUE": {
         "AZURE": {
             "0": "0",
@@ -1896,8 +1875,8 @@
         }
     },
     "SYSLOG_SERVER": {
-        "10.0.0.5": {},
-        "10.0.0.6": {}
+        "10.11.0.5": {},
+        "10.11.0.6": {}
     },
     "SNMP_COMMUNITY": {
         "public": {
@@ -1915,8 +1894,8 @@
         }
     },
     "NTP_SERVER": {
-        "10.0.0.2": {},
-        "10.0.0.1": {}
+        "10.11.0.2": {},
+        "10.11.0.1": {}
     },
     "DEVICE_METADATA": {
         "localhost": {

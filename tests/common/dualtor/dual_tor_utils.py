@@ -13,6 +13,7 @@ import string
 import sys
 import six
 import tabulate
+import warnings
 
 from collections import defaultdict
 from datetime import datetime
@@ -26,17 +27,18 @@ from scapy.layers.inet6 import IPv6
 from tests.common import constants
 from tests.common.config_reload import config_reload
 from tests.common.helpers.assertions import pytest_assert as pt_assert
+from tests.common.helpers.constants import ARP_RESPONDER_DEFAULT_CONFIG
 from tests.common.helpers.dut_ports import encode_dut_port_name
 from tests.common.dualtor.constants import UPPER_TOR, LOWER_TOR
-from tests.common.dualtor.nic_simulator_control import restart_nic_simulator                            # noqa F401
-from tests.common.dualtor.nic_simulator_control import nic_simulator_flap_counter                       # noqa F401
-from tests.common.dualtor.mux_simulator_control import simulator_flap_counter                           # noqa F401
+from tests.common.dualtor.nic_simulator_control import restart_nic_simulator                            # noqa: F401
+from tests.common.dualtor.nic_simulator_control import nic_simulator_flap_counter                       # noqa: F401
+from tests.common.dualtor.mux_simulator_control import simulator_flap_counter                           # noqa: F401
 from tests.common.dualtor.dual_tor_common import ActiveActivePortID
 from tests.common.dualtor.dual_tor_common import CableType
-from tests.common.dualtor.dual_tor_common import cable_type                                             # noqa F401
-from tests.common.dualtor.dual_tor_common import active_standby_ports                                   # noqa F401
-from tests.common.dualtor.dual_tor_common import active_active_ports                                    # noqa F401
-from tests.common.dualtor.dual_tor_common import mux_config                                             # noqa F401
+from tests.common.dualtor.dual_tor_common import cable_type                                             # noqa: F401
+from tests.common.dualtor.dual_tor_common import active_standby_ports                                   # noqa: F401
+from tests.common.dualtor.dual_tor_common import active_active_ports                                    # noqa: F401
+from tests.common.dualtor.dual_tor_common import mux_config                                             # noqa: F401
 from tests.common.helpers.generators import generate_ip_through_default_route
 from tests.common.utilities import dump_scapy_packet_show_output, get_intf_by_sub_intf, is_ipv4_address, wait_until
 from tests.ptf_runner import ptf_runner
@@ -44,11 +46,14 @@ from tests.ptf_runner import ptf_runner
 
 __all__ = ['tor_mux_intf', 'tor_mux_intfs', 'ptf_server_intf', 't1_upper_tor_intfs', 't1_lower_tor_intfs',
            'upper_tor_host', 'lower_tor_host', 'force_active_tor', 'force_standby_tor',
-           'config_active_active_dualtor_active_standby', 'validate_active_active_dualtor_setup',
+           'config_active_active_dualtor_active_standby', 'config_active_active_dualtor_active_standby_module',
+           'validate_active_active_dualtor_setup',
            'setup_standby_ports_on_rand_selected_tor',
            'setup_standby_ports_on_rand_unselected_tor',
            'setup_standby_ports_on_non_enum_rand_one_per_hwsku_frontend_host_m',
+           'setup_standby_ports_on_non_enum_rand_one_per_hwsku_host_m',
            'setup_standby_ports_on_rand_unselected_tor_unconditionally',
+           'setup_standby_ports_on_rand_unselected_tor_unconditionally_module',
            'setup_standby_ports_on_non_enum_rand_one_per_hwsku_frontend_host_m_unconditionally',
            ]
 
@@ -307,7 +312,7 @@ def force_active_tor():
 
     def force_active_tor_fn(dut, intf):
         logger.info('Setting {} as active for intfs {}'.format(dut, intf))
-        if type(intf) == str:
+        if isinstance(intf, str):
             cmds = ["config muxcable mode active {}; true".format(intf)]
             forced_intfs.append((dut, intf))
         else:
@@ -334,7 +339,7 @@ def force_standby_tor():
 
     def force_standby_tor_fn(dut, intf):
         logger.info('Setting {} as standby for intfs {}'.format(dut, intf))
-        if type(intf) == str:
+        if isinstance(intf, str):
             cmds = ["config muxcable mode standby {}; true".format(intf)]
             forced_intfs.append((dut, intf))
         else:
@@ -498,7 +503,7 @@ def _oper_up_dut_intfs(tor_host, dut_intfs):
 
 @pytest.fixture
 def shutdown_fanout_upper_tor_intfs(upper_tor_host, upper_tor_fanouthosts, tbinfo,
-                                    cable_type, active_active_ports, active_standby_ports):     # noqa F811
+                                    cable_type, active_active_ports, active_standby_ports):     # noqa: F811
     """
     Fixture for shutting down fanout interfaces connected to specified upper_tor interfaces.
 
@@ -532,7 +537,7 @@ def shutdown_fanout_upper_tor_intfs(upper_tor_host, upper_tor_fanouthosts, tbinf
 
 @pytest.fixture
 def shutdown_fanout_lower_tor_intfs(lower_tor_host, lower_tor_fanouthosts, tbinfo,
-                                    cable_type, active_active_ports, active_standby_ports):     # noqa F811
+                                    cable_type, active_active_ports, active_standby_ports):     # noqa: F811
     """
     Fixture for shutting down fanout interfaces connected to specified lower_tor interfaces.
 
@@ -565,8 +570,60 @@ def shutdown_fanout_lower_tor_intfs(lower_tor_host, lower_tor_fanouthosts, tbinf
 
 
 @pytest.fixture
+def fanout_upper_tor_port_control(upper_tor_host, upper_tor_fanouthosts, tbinfo,
+                                  cable_type, active_active_ports, active_standby_ports):     # noqa: F811
+    """
+    Fixture returns methods to shutdown and restart all fanout ports connected to
+    the upper_tor_host.
+    """
+    shut_fanouts = []
+    fanout_intfs_to_recover.clear()
+
+    mux_ports = active_active_ports if cable_type == CableType.active_active else active_standby_ports
+
+    def shutdown(dut_intfs=None):
+        logger.info('Shutdown fanout ports connected to upper_tor')
+        if dut_intfs is None:
+            dut_intfs = mux_ports
+        shut_fanouts.append(_shutdown_fanout_tor_intfs(upper_tor_host, upper_tor_fanouthosts, tbinfo, dut_intfs))
+
+    def restart():
+        for fanout_host, intf_list in list(fanout_intfs_to_recover.items()):
+            fanout_host.no_shutdown(intf_list)
+        fanout_intfs_to_recover.clear()
+
+    yield shutdown, restart
+
+
+@pytest.fixture
+def fanout_lower_tor_port_control(lower_tor_host, lower_tor_fanouthosts, tbinfo,
+                                  cable_type, active_active_ports, active_standby_ports):     # noqa: F811
+    """
+    Fixture returns methods to shutdown and restart all fanout ports connected to
+    the upper_tor_host.
+    """
+    shut_fanouts = []
+    fanout_intfs_to_recover.clear()
+
+    mux_ports = active_active_ports if cable_type == CableType.active_active else active_standby_ports
+
+    def shutdown(dut_intfs=None):
+        logger.info('Shutdown fanout ports connected to lower_tor')
+        if dut_intfs is None:
+            dut_intfs = mux_ports
+        shut_fanouts.append(_shutdown_fanout_tor_intfs(lower_tor_host, lower_tor_fanouthosts, tbinfo, dut_intfs))
+
+    def restart():
+        for fanout_host, intf_list in list(fanout_intfs_to_recover.items()):
+            fanout_host.no_shutdown(intf_list)
+        fanout_intfs_to_recover.clear()
+
+    yield shutdown, restart
+
+
+@pytest.fixture
 def shutdown_fanout_tor_intfs(upper_tor_host, upper_tor_fanouthosts, lower_tor_host, lower_tor_fanouthosts,
-                              tbinfo, cable_type, active_active_ports, active_standby_ports):       # noqa F811
+                              tbinfo, cable_type, active_active_ports, active_standby_ports):       # noqa: F811
     """Fixture for shutting down fanout interfaces connected to specified lower_tor interfaces.
 
     Args:
@@ -831,7 +888,7 @@ def mux_cable_server_ip(dut):
 def check_tunnel_balance(ptfhost, standby_tor_mac, vlan_mac, active_tor_ip,
                          standby_tor_ip, selected_port, target_server_ip,
                          target_server_ipv6, target_server_port, ptf_portchannel_indices,
-                         completeness_level, check_ipv6=False, skip_traffic_test=False):
+                         completeness_level, check_ipv6=False):
     """
     Function for testing traffic distribution among all avtive T1.
     A test script will be running on ptf to generate traffic to standby interface, and the traffic will be forwarded to
@@ -849,9 +906,6 @@ def check_tunnel_balance(ptfhost, standby_tor_mac, vlan_mac, active_tor_ip,
     Returns:
         None.
     """
-    if skip_traffic_test is True:
-        logging.info("Skip checking tunnel balance due to traffic test was skipped")
-        return
     HASH_KEYS = ["src-port", "dst-port", "src-ip"]
     params = {
         "server_ip": target_server_ip,
@@ -975,7 +1029,7 @@ def generate_hashed_packet_to_server(ptfadapter, duthost, hash_key, target_serve
 
         return send_pkt, exp_pkt, exp_tunnel_pkt
 
-    src_mac = ptfadapter.dataplane.get_mac(0, 0)
+    src_mac = ptfadapter.dataplane.get_mac(*list(ptfadapter.dataplane.ports.keys())[0])
     dst_mac = duthost.facts["router_mac"]
 
     # initialize the packets cache
@@ -1106,7 +1160,7 @@ def check_nexthops_balance(rand_selected_dut, ptfadapter, dst_server_addr,
                     pc))
 
 
-def check_nexthops_single_uplink(portchannel_ports, port_packet_count, expect_packet_num, skip_traffic_test=False):
+def check_nexthops_single_uplink(portchannel_ports, port_packet_count, expect_packet_num):
     for pc, intfs in portchannel_ports.items():
         count = 0
         # Collect the packets count within a single portchannel
@@ -1115,16 +1169,14 @@ def check_nexthops_single_uplink(portchannel_ports, port_packet_count, expect_pa
             count = count + port_packet_count.get(uplink_int, 0)
         logging.info("Packets received on portchannel {}: {}".format(pc, count))
 
-        if skip_traffic_test is True:
-            logging.info("Skip checking single uplink balance due to traffic test was skipped")
-            continue
         if count > 0 and count != expect_packet_num:
             pytest.fail("Packets not sent up single standby port {}".format(pc))
 
 
 # verify nexthops are only sent to single active or standby mux
 def check_nexthops_single_downlink(rand_selected_dut, ptfadapter, dst_server_addr,
-                                   tbinfo, downlink_ints, skip_traffic_test=False):
+                                   tbinfo, downlink_ints):
+    asic_type = rand_selected_dut.facts["asic_type"]
     HASH_KEYS = ["src-port", "dst-port", "src-ip"]
     expect_packet_num = 1000
     expect_packet_num_high = expect_packet_num * (0.90)
@@ -1137,11 +1189,13 @@ def check_nexthops_single_downlink(rand_selected_dut, ptfadapter, dst_server_add
 
     ptf_t1_intf = random.choice(get_t1_ptf_ports(rand_selected_dut, tbinfo))
     port_packet_count = dict()
+
+    if asic_type == "vs":
+        logging.info("Skipping validation on VS platform")
+        return
     packets_to_send = generate_hashed_packet_to_server(ptfadapter, rand_selected_dut, HASH_KEYS, dst_server_addr,
                                                        expect_packet_num)
-    if skip_traffic_test is True:
-        logging.info("Skip checking single downlink balance due to traffic test was skipped")
-        return
+
     for send_packet, exp_pkt, exp_tunnel_pkt in packets_to_send:
         testutils.send(ptfadapter, int(ptf_t1_intf.strip("eth")), send_packet, count=1)
         # expect multi-mux nexthops to focus packets to one downlink
@@ -1163,11 +1217,11 @@ def check_nexthops_single_downlink(rand_selected_dut, ptfadapter, dst_server_add
     if len(downlink_ints) == 0:
         # All nexthops are now connected to standby mux, and the packets will be sent towards a single portchanel int
         # Check if uplink distribution is towards a single portchannel
-        check_nexthops_single_uplink(portchannel_ports, port_packet_count, expect_packet_num, skip_traffic_test)
+        check_nexthops_single_uplink(portchannel_ports, port_packet_count, expect_packet_num)
 
 
 def verify_upstream_traffic(host, ptfadapter, tbinfo, itfs, server_ip,
-                            pkt_num=100, drop=False, skip_traffic_test=False):
+                            pkt_num=100, drop=False):
     """
     @summary: Helper function for verifying upstream packets
     @param host: The dut host
@@ -1220,9 +1274,7 @@ def verify_upstream_traffic(host, ptfadapter, tbinfo, itfs, server_ip,
 
     logger.info("Verifying upstream traffic. packet number = {} interface = {} \
                 server_ip = {} expect_drop = {}".format(pkt_num, itfs, server_ip, drop))
-    if skip_traffic_test is True:
-        logger.info("Skip verifying upstream traffic due to traffic test was skipped")
-        return
+
     for i in range(0, pkt_num):
         ptfadapter.dataplane.flush()
         testutils.send(ptfadapter, tx_port, pkt, count=1)
@@ -1353,7 +1405,12 @@ def show_muxcable_status(duthost):
 
     ret = {}
     for port, muxcable in list(output['MUX_CABLE'].items()):
-        ret[port] = {'status': muxcable['STATUS'], 'health': muxcable['HEALTH']}
+        ret[port] = {
+            'status': muxcable['STATUS'],
+            'serverstatus': muxcable['SERVER_STATUS'],
+            'health': muxcable['HEALTH'],
+            'hwstatus': muxcable['HWSTATUS']
+        }
 
     return ret
 
@@ -1373,7 +1430,7 @@ def build_ipv4_packet_to_server(duthost, ptfadapter, target_server_ip):
     pkt_ttl = random.choice(list(range(3, 65)))
     pkt = testutils.simple_ip_packet(
         eth_dst=duthost.facts["router_mac"],
-        eth_src=ptfadapter.dataplane.get_mac(0, 0),
+        eth_src=ptfadapter.dataplane.get_mac(*list(ptfadapter.dataplane.ports.keys())[0]),
         ip_src="1.1.1.1",
         ip_dst=target_server_ip,
         ip_dscp=pkt_dscp,
@@ -1399,7 +1456,12 @@ def build_ipv6_packet_to_server(duthost, ptfadapter, target_server_ip):
     pkt_hl = random.choice(list(range(3, 65)))
     pktlen = 100
     pkt_tc = testutils.ip_make_tos(0, 0, pkt_dscp)
-    pkt = Ether(src=ptfadapter.dataplane.get_mac(0, 0), dst=duthost.facts["router_mac"])
+    pkt = Ether(
+        src=ptfadapter.dataplane.get_mac(
+            *list(ptfadapter.dataplane.ports.keys())[0]
+        ),
+        dst=duthost.facts["router_mac"]
+    )
     pkt /= IPv6(src="fc02:1200::1", dst=target_server_ip, fl=0, tc=pkt_tc, hlim=pkt_hl)
     pkt /= "".join(random.choice(string.ascii_lowercase) for _ in range(pktlen - len(pkt)))
     logging.info(
@@ -1493,25 +1555,30 @@ def remove_static_routes(duthost, route_dst):
     duthost.shell('ip route del {}/{}'.format(str(route_dst), subnet_mask_len), module_ignore_errors=True)
 
 
-def recover_linkmgrd_probe_interval(duthosts, tbinfo):
+def recover_linkmgrd_probe_interval(duthosts, tbinfo, ipv6=False):
     '''
-    Recover the linkmgrd probe interval to default value
+    Recover IPv4 and, when selected, IPv6 probe intervals to their defaults
     '''
     default_probe_interval_ms = 100
     update_linkmgrd_probe_interval(duthosts, tbinfo, default_probe_interval_ms)
-    duthosts.shell('sonic-db-cli CONFIG_DB DEL "MUX_LINKMGR|LINK_PROBER"')
+    if ipv6 and 'dualtor' in tbinfo['topo']['name']:
+        duthosts.shell('sonic-db-cli -s --authenticate CONFIG_DB HSET "MUX_LINKMGR|LINK_PROBER" "interval_v6" "1000"')
+    duthosts.shell('sonic-db-cli -s --authenticate CONFIG_DB DEL "MUX_LINKMGR|LINK_PROBER"')
 
 
-def update_linkmgrd_probe_interval(duthosts, tbinfo, probe_interval_ms):
+def update_linkmgrd_probe_interval(duthosts, tbinfo, probe_interval_ms, ipv6=False):
     '''
-    Update the linkmgrd probe interval
+    Update the IPv4 probe interval and IPv6 interval when selected
     '''
     if 'dualtor' not in tbinfo['topo']['name']:
         return
 
     logger.info("Update linkmgrd probe interval on {} to {}ms".format(duthosts, probe_interval_ms))
-    duthosts.shell('sonic-db-cli CONFIG_DB HSET "MUX_LINKMGR|LINK_PROBER" "interval_v4" "{}"'
-                   .format(probe_interval_ms))
+    command = 'sonic-db-cli -s --authenticate CONFIG_DB HSET "MUX_LINKMGR|LINK_PROBER" "interval_v4" "{}"'.format(
+        probe_interval_ms)
+    if ipv6:
+        command += ' "interval_v6" "{}"'.format(probe_interval_ms)
+    duthosts.shell(command)
 
 
 @pytest.fixture(scope='module')
@@ -1557,7 +1624,7 @@ def dualtor_ports(request, duthosts, enum_rand_one_per_hwsku_frontend_hostname):
     "
 
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-    dualtor_ports_str = duthost.run_redis_cmd(argv=["sonic-db-cli", "CONFIG_DB", "eval",
+    dualtor_ports_str = duthost.run_redis_cmd(argv=["sonic-db-cli", "-s", "CONFIG_DB", "eval",
                                                     fetch_dual_tor_ports_script, "0"])
     if dualtor_ports_str:
         dualtor_ports_set = set(dualtor_ports_str)
@@ -1582,7 +1649,7 @@ def is_tunnel_qos_remap_enabled(duthost):
 
 
 @pytest.fixture(scope="session")
-def config_dualtor_arp_responder(tbinfo, duthost, mux_config, ptfhost):     # noqa F811
+def config_dualtor_arp_responder(tbinfo, duthost, mux_config, ptfhost):     # noqa: F811
     """
     Apply standard ARP responder for dualtor testbeds
 
@@ -1599,7 +1666,8 @@ def config_dualtor_arp_responder(tbinfo, duthost, mux_config, ptfhost):     # no
             str(ipaddress.ip_interface(config_vals["SERVER"]["IPv4"]).ip),
             str(ipaddress.ip_interface(config_vals["SERVER"]["IPv6"]).ip)]
 
-    ptfhost.copy(content=json.dumps(arp_responder_conf, indent=4, sort_keys=True), dest="/tmp/from_t1.json")
+    ptfhost.copy(content=json.dumps(arp_responder_conf, indent=4, sort_keys=True),
+                 dest=ARP_RESPONDER_DEFAULT_CONFIG)
     ptfhost.host.options["variable_manager"].extra_vars.update({"arp_responder_args": ""})
     ptfhost.template(src="templates/arp_responder.conf.j2", dest="/etc/supervisor/conf.d/arp_responder.conf")
 
@@ -1611,123 +1679,255 @@ def config_dualtor_arp_responder(tbinfo, duthost, mux_config, ptfhost):     # no
     ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
 
 
+def run_mux_config_command(tor, cmd, expected_output=None, forbidden_output=None):
+    cmds = []
+    cmds.append(cmd)
+    result = tor.shell_cmds(cmds=cmds)
+
+    if expected_output is None:
+        expected_output = []
+    if forbidden_output is None:
+        forbidden_output = []
+
+    for output in forbidden_output:
+        if output in result['results'][0]['stdout']:
+            logging.error("Unexpected output {} in when running command {}".format(output, cmd))
+            return False
+
+    for output in expected_output:
+        if output not in result['results'][0]['stdout']:
+            logging.error("Unexpected output {} in when running command {}".format(output, cmd))
+            return False
+
+    return True
+
+
+def check_active_active_port_status(duthost, ports, status):
+    """Validate the active-active mux ports status."""
+    logging.debug("Check mux status for ports {} is {}".format(ports, status))
+    show_mux_status_ret = show_muxcable_status(duthost)
+    logging.debug("show_mux_status_ret: {}".format(json.dumps(show_mux_status_ret, indent=4)))
+    if ports == "all":
+        ports = list(show_mux_status_ret.keys())
+    for port in ports:
+        if port not in show_mux_status_ret:
+            return False
+        elif show_mux_status_ret[port]['status'] != status or show_mux_status_ret[port]['serverstatus'] != status:
+            return False
+    return True
+
+
 @pytest.fixture
 def validate_active_active_dualtor_setup(
-    duthosts, active_active_ports, ptfhost, tbinfo, restart_nic_simulator):  # noqa F811
+        duthosts, active_active_ports, active_standby_ports, ptfhost, tbinfo, restart_nic_simulator):  # noqa: F811
     """Validate that both ToRs are active for active-active mux ports."""
-
-    def check_active_active_port_status(duthost, ports, status):
-        logging.debug("Check mux status for ports {} is {}".format(ports, status))
-        show_mux_status_ret = show_muxcable_status(duthost)
-        logging.debug("show_mux_status_ret: {}".format(json.dumps(show_mux_status_ret, indent=4)))
-        for port in ports:
-            if port not in show_mux_status_ret:
-                return False
-            elif show_mux_status_ret[port]['status'] != status:
-                return False
-        return True
-
     if not ('dualtor' in tbinfo['topo']['name'] and active_active_ports):
         return
 
-    if not all(check_active_active_port_status(duthost, active_active_ports, "active") for duthost in duthosts):
-        restart_nic_simulator()
-        ptfhost.shell("supervisorctl restart icmp_responder")
+    if all(check_active_active_port_status(duthost, active_active_ports, "active") for duthost in duthosts):
+        return
+
+    restart_nic_simulator()
+    ptfhost.shell("supervisorctl restart icmp_responder")
 
     # verify icmp_responder is running
     icmp_responder_status = ptfhost.shell("supervisorctl status icmp_responder", module_ignore_errors=True)["stdout"]
     pt_assert("RUNNING" in icmp_responder_status, "icmp_responder not running in ptf")
 
+    if active_standby_ports:
+        # The topology is a dualtor-mixed and has active-standby ports, let's
+        # config the mux mode one by one
+        for port in active_active_ports:
+            for duthost in duthosts:
+                cmd = "config mux mode active {}".format(port)
+                pt_assert(
+                    wait_until(
+                        90, 10, 0, run_mux_config_command, duthost, cmd,
+                        expected_output=["OK"],
+                        forbidden_output=["this is not a valid port present on mux_cable"]
+                    ),
+                    "Port was not present on mux cable after 90 seconds - '{}' failed".format(cmd)
+                )
+    else:
+        # All mux ports are active-active, let's config the
+        # mux mode all at once
+        cmd = "config mux mode active all"
+        for duthost in duthosts:
+            pt_assert(
+                wait_until(90, 10, 0, run_mux_config_command, duthost, cmd, expected_output=["OK"]),
+                "config mux mode active all failed on device {}".format(duthost.hostname)
+            )
+
+    # Clear a potentially exhausted systemd start budget before recovery.
+    duthosts.shell("systemctl reset-failed mux.service")
+    duthosts.shell("systemctl restart mux.service")
     # verify both ToRs are active
     for duthost in duthosts:
         pt_assert(
-            wait_until(30, 5, 0, check_active_active_port_status, duthost, active_active_ports, "active"),
-            "Not all active-active mux ports are active on device %s" % duthost.hostname
-        )
+            wait_until(90, 20, 0, check_active_active_port_status, duthost, active_active_ports, "active"),
+            "Not all active-active mux ports are active on device %s" % duthost.hostname)
 
     return
 
 
-@pytest.fixture
-def config_active_active_dualtor_active_standby(duthosts, active_active_ports, tbinfo):                         # noqa F811
-    """Config the active-active dualtor that one ToR as active and the other as standby."""
-    if not ('dualtor' in tbinfo['topo']['name'] and active_active_ports):
-        yield
-        return
+def config_active_active_dualtor(active_tor, standby_tor, ports, unconditionally=False):
+    """Toggle the active-active mux ports via CLI."""
+    active_side_commands = []
+    standby_side_commands = []
+    logging.info("Configuring {} as active".format(active_tor.hostname))
+    logging.info("Configuring {} as standby".format(standby_tor.hostname))
 
-    def check_active_active_port_status(duthost, ports, status):
-        logging.debug("Check mux status for ports {} is {}".format(ports, status))
-        show_mux_status_ret = show_muxcable_status(duthost)
-        logging.debug("show_mux_status_ret: {}".format(json.dumps(show_mux_status_ret, indent=4)))
+    # ports can be either string "all" or a list of mux ports
+    if ports == "all":
+        active_side_commands.append("config mux mode active all")
+        standby_side_commands.append("config mux mode standby all")
+    else:
         for port in ports:
-            if port not in show_mux_status_ret:
-                return False
-            elif show_mux_status_ret[port]['status'] != status:
-                return False
-        return True
-
-    def _config_the_active_active_dualtor(active_tor, standby_tor, ports, unconditionally=False):
-        active_side_commands = []
-        standby_side_commands = []
-        logging.info("Configuring {} as active".format(active_tor.hostname))
-        logging.info("Configuring {} as standby".format(standby_tor.hostname))
-        for port in ports:
-            if port not in active_active_ports:
-                raise ValueError("Port {} is not in the active-active ports".format(port))
             active_side_commands.append("config mux mode active {}".format(port))
             standby_side_commands.append("config mux mode standby {}".format(port))
 
-        if not check_active_active_port_status(active_tor, ports, 'active') or unconditionally:
-            active_tor.shell_cmds(cmds=active_side_commands)
-        standby_tor.shell_cmds(cmds=standby_side_commands)
+    if not check_active_active_port_status(active_tor, ports, 'active') or unconditionally:
+        for cmd in active_side_commands:
+            pt_assert(
+                wait_until(
+                    90, 10, 0, run_mux_config_command, active_tor, cmd, expected_output=[],
+                    forbidden_output=["this is not a valid port present on mux_cable"]
+                ),
+                "Port was not present on mux cable after 90 seconds - '{}' failed".format(cmd)
+            )
+    for cmd in standby_side_commands:
+        pt_assert(
+            wait_until(
+                90, 10, 0, run_mux_config_command, standby_tor, cmd, expected_output=[],
+                forbidden_output=["this is not a valid port present on mux_cable"]
+            ),
+            "Port was not present on mux cable after 90 seconds - '{}' failed".format(cmd)
+        )
 
-        pt_assert(wait_until(30, 5, 0, check_active_active_port_status, active_tor, ports, 'active'),
-                  "Could not config ports {} to active on {}".format(ports, active_tor.hostname))
-        pt_assert(wait_until(30, 5, 0, check_active_active_port_status, standby_tor, ports, 'standby'),
-                  "Could not config ports {} to standby on {}".format(ports, standby_tor.hostname))
+    pt_assert(wait_until(60, 5, 0, check_active_active_port_status, active_tor, ports, 'active'),
+              "Could not config ports {} to active on {}".format(ports, active_tor.hostname))
+    pt_assert(wait_until(60, 5, 0, check_active_active_port_status, standby_tor, ports, 'standby'),
+              "Could not config ports {} to standby on {}".format(ports, standby_tor.hostname))
 
-        ports_to_restore.extend(ports)
+
+def _check_docker_status(duthost):
+    """Check if all containers on the DUT are fully started."""
+    containers = duthost.get_all_containers()
+    for container in containers:
+        if not duthost.is_service_fully_started(container):
+            return False
+    return True
+
+
+def _restore_mux_ports(duthosts, ports_to_restore):
+    """Restore mux ports to auto mode."""
+    if not ports_to_restore:
+        return
+
+    restore_cmds = []
+    for port in ports_to_restore:
+        restore_cmds.append("config mux mode auto {}".format(port))
+
+    for duthost in duthosts:
+        duthost.shell_cmds(cmds=restore_cmds)
+
+
+def _create_config_active_active_dualtor_handler(active_active_ports, ports_to_restore):  # noqa: F811
+    """Create a handler function for configuring active-active dualtor."""
+    def _config_active_active_dualtor_active_standby(active_tor, standby_tor, ports, unconditionally=False):
+        wait_until(300, 10, 0, _check_docker_status, standby_tor)
+        if isinstance(ports, str):
+            if ports != "all":
+                raise ValueError("Invalid port string: {}".format(ports))
+        else:
+            for port in ports:
+                if port not in active_active_ports:
+                    raise ValueError("Port {} is not in the active-active ports".format(port))
+
+        ports_to_restore.extend(active_active_ports if ports == "all" else ports)
+        config_active_active_dualtor(active_tor, standby_tor, ports, unconditionally)
+
+    return _config_active_active_dualtor_active_standby
+
+
+@pytest.fixture(scope="module")
+def config_active_active_dualtor_active_standby_module(duthosts, active_active_ports, tbinfo):  # noqa: F811
+    """Module-level fixture: Config the active-active dualtor that one ToR as active and the other as standby."""
+    if not ('dualtor' in tbinfo['topo']['name'] and active_active_ports):
+        yield None
+        return
 
     ports_to_restore = []
+    handler = _create_config_active_active_dualtor_handler(active_active_ports, ports_to_restore)
 
-    yield _config_the_active_active_dualtor
+    warnings.warn("Deprecated mux port setup fixture, please use setup_dualtor_mux_ports "
+                  "(docs/tests/setup.dualtor.mux.ports.md).", DeprecationWarning)
 
-    if ports_to_restore:
-        restore_cmds = []
-        for port in ports_to_restore:
-            restore_cmds.append("config mux mode auto {}".format(port))
+    yield handler
 
-        for duthost in duthosts:
-            duthost.shell_cmds(cmds=restore_cmds)
+    _restore_mux_ports(duthosts, ports_to_restore)
 
 
 @pytest.fixture
-def toggle_all_aa_ports_to_lower_tor(config_active_active_dualtor_active_standby,
-                                     lower_tor_host, upper_tor_host, active_active_ports):  # noqa F811
+def config_active_active_dualtor_active_standby(duthosts, active_active_ports, tbinfo):     # noqa: F811
+    """Config the active-active dualtor that one ToR as active and the other as standby.
+
+    This fixture is kept for backward compatibility. It defaults to function scope.
+    For explicit scope control, use config_active_active_dualtor_active_standby_module or
+    config_active_active_dualtor_active_standby instead.
+    """
+    if not ('dualtor' in tbinfo['topo']['name'] and active_active_ports):
+        yield None
+        return
+
+    ports_to_restore = []
+    handler = _create_config_active_active_dualtor_handler(active_active_ports, ports_to_restore)
+
+    warnings.warn("Deprecated mux port setup fixture, please use setup_dualtor_mux_ports "
+                  "(docs/tests/setup.dualtor.mux.ports.md).", DeprecationWarning)
+
+    yield handler
+
+    _restore_mux_ports(duthosts, ports_to_restore)
+
+
+@pytest.fixture
+def toggle_all_aa_ports_to_lower_tor(
+    config_active_active_dualtor_active_standby,
+    lower_tor_host, upper_tor_host, active_active_ports, active_standby_ports  # noqa: F811
+):
     if active_active_ports:
-        config_active_active_dualtor_active_standby(lower_tor_host, upper_tor_host, active_active_ports)
+        ports_to_config = active_active_ports if active_standby_ports else "all"
+        config_active_active_dualtor_active_standby(lower_tor_host, upper_tor_host, ports_to_config)
     return
 
 
 @pytest.fixture
-def toggle_all_aa_ports_to_rand_selected_tor(config_active_active_dualtor_active_standby,
-                                             rand_selected_dut, rand_unselected_dut, active_active_ports):  # noqa F811
+def toggle_all_aa_ports_to_rand_selected_tor(
+    config_active_active_dualtor_active_standby, rand_selected_dut,
+    rand_unselected_dut, active_active_ports, active_standby_ports  # noqa: F811
+):
     if active_active_ports:
-        config_active_active_dualtor_active_standby(rand_selected_dut, rand_unselected_dut, active_active_ports)
+        ports_to_config = active_active_ports if active_standby_ports else "all"
+        config_active_active_dualtor_active_standby(rand_selected_dut, rand_unselected_dut, ports_to_config)
     return
 
 
 @pytest.fixture
-def toggle_all_aa_ports_to_rand_unselected_tor(config_active_active_dualtor_active_standby,
-                                               rand_selected_dut, rand_unselected_dut, active_active_ports):  # noqa F811
+def toggle_all_aa_ports_to_rand_unselected_tor(
+    config_active_active_dualtor_active_standby, rand_selected_dut,
+    rand_unselected_dut, active_active_ports, active_standby_ports  # noqa: F811
+):
     if active_active_ports:
-        config_active_active_dualtor_active_standby(rand_unselected_dut, rand_selected_dut, active_active_ports)
+        ports_to_config = active_active_ports if active_standby_ports else "all"
+        config_active_active_dualtor_active_standby(rand_unselected_dut, rand_selected_dut, ports_to_config)
     return
 
 
 @pytest.fixture(autouse=True)
 def check_simulator_flap_counter(
-    nic_simulator_flap_counter, simulator_flap_counter, active_active_ports, active_standby_ports, cable_type   # noqa F811
+    nic_simulator_flap_counter, simulator_flap_counter,     # noqa: F811
+    active_active_ports, active_standby_ports, cable_type   # noqa: F811
 ):
     """Check the flap count for mux ports."""
 
@@ -1819,65 +2019,110 @@ def check_simulator_flap_counter(
 
 
 @pytest.fixture
-def setup_standby_ports_on_rand_selected_tor(active_active_ports, rand_selected_dut, rand_unselected_dut,                  # noqa F811
-                                             config_active_active_dualtor_active_standby,                                  # noqa F811
-                                             validate_active_active_dualtor_setup):                                        # noqa F811
+def setup_standby_ports_on_rand_selected_tor(active_active_ports, rand_selected_dut, rand_unselected_dut,  # noqa: F811
+                                             config_active_active_dualtor_active_standby,                  # noqa: F811
+                                             validate_active_active_dualtor_setup,                         # noqa: F811
+                                             active_standby_ports):                                        # noqa: F811
     if active_active_ports:
-        config_active_active_dualtor_active_standby(rand_unselected_dut, rand_selected_dut, active_active_ports)
+        ports_to_config = active_active_ports if active_standby_ports else "all"
+        config_active_active_dualtor_active_standby(rand_unselected_dut, rand_selected_dut, ports_to_config)
     return
 
 
 @pytest.fixture
-def setup_standby_ports_on_rand_unselected_tor(active_active_ports, rand_selected_dut, rand_unselected_dut,                  # noqa F811
+def setup_standby_ports_on_rand_unselected_tor(active_active_ports, rand_selected_dut,      # noqa: F811
+                                               rand_unselected_dut,
                                                config_active_active_dualtor_active_standby,
-                                               validate_active_active_dualtor_setup):
+                                               validate_active_active_dualtor_setup,
+                                               active_standby_ports):                       # noqa: F811
     if active_active_ports:
-        config_active_active_dualtor_active_standby(rand_selected_dut, rand_unselected_dut, active_active_ports)
+        ports_to_config = active_active_ports if active_standby_ports else "all"
+        config_active_active_dualtor_active_standby(rand_selected_dut, rand_unselected_dut, ports_to_config)
     return
 
 
 @pytest.fixture
 def setup_standby_ports_on_non_enum_rand_one_per_hwsku_frontend_host_m(
-    active_active_ports,                                                   # noqa F811
+    active_active_ports,                                                   # noqa: F811
     enum_rand_one_per_hwsku_frontend_hostname,
     config_active_active_dualtor_active_standby,
     validate_active_active_dualtor_setup,
     upper_tor_host,
     lower_tor_host,
-    duthosts
+    duthosts,
+    active_standby_ports                                                   # noqa: F811
 ):
     if active_active_ports:
         active_tor = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
         standby_tor = upper_tor_host if active_tor == lower_tor_host else lower_tor_host
-        config_active_active_dualtor_active_standby(active_tor, standby_tor, active_active_ports)
+        ports_to_config = active_active_ports if active_standby_ports else "all"
+        config_active_active_dualtor_active_standby(active_tor, standby_tor, ports_to_config)
+    return
+
+
+@pytest.fixture
+def setup_standby_ports_on_non_enum_rand_one_per_hwsku_host_m(
+    active_active_ports,                                                   # noqa F811
+    enum_rand_one_per_hwsku_hostname,
+    config_active_active_dualtor_active_standby,
+    validate_active_active_dualtor_setup,
+    upper_tor_host,
+    lower_tor_host,
+    duthosts,
+    active_standby_ports                                                   # noqa F811
+):
+    if active_active_ports:
+        active_tor = duthosts[enum_rand_one_per_hwsku_hostname]
+        standby_tor = upper_tor_host if active_tor == lower_tor_host else lower_tor_host
+        ports_to_config = active_active_ports if active_standby_ports else "all"
+        config_active_active_dualtor_active_standby(active_tor, standby_tor, ports_to_config)
     return
 
 
 @pytest.fixture
 def setup_standby_ports_on_rand_unselected_tor_unconditionally(
-    active_active_ports,                                                   # noqa F811
+    active_active_ports,                                                   # noqa: F811
     rand_selected_dut,
     rand_unselected_dut,
-    config_active_active_dualtor_active_standby
+    config_active_active_dualtor_active_standby,
+    active_standby_ports                                                   # noqa: F811
 ):
     if active_active_ports:
-        config_active_active_dualtor_active_standby(rand_selected_dut, rand_unselected_dut, active_active_ports, True)
+        ports_to_config = active_active_ports if active_standby_ports else "all"
+        config_active_active_dualtor_active_standby(rand_selected_dut, rand_unselected_dut, ports_to_config, True)
+    return
+
+
+@pytest.fixture(scope='module')
+def setup_standby_ports_on_rand_unselected_tor_unconditionally_module(
+    active_active_ports,                                                   # noqa: F811
+    rand_selected_dut,
+    rand_unselected_dut,
+    config_active_active_dualtor_active_standby_module,
+    active_standby_ports                                                   # noqa: F811
+):
+    if active_active_ports:
+        ports_to_config = active_active_ports if active_standby_ports else "all"
+        config_active_active_dualtor_active_standby_module(rand_selected_dut, rand_unselected_dut,
+                                                           ports_to_config, True)
     return
 
 
 @pytest.fixture
 def setup_standby_ports_on_non_enum_rand_one_per_hwsku_frontend_host_m_unconditionally(
-    active_active_ports,                                                   # noqa F811
+    active_active_ports,                                                   # noqa: F811
     enum_rand_one_per_hwsku_frontend_hostname,
     config_active_active_dualtor_active_standby,
     upper_tor_host,
     lower_tor_host,
-    duthosts
+    duthosts,
+    active_standby_ports                                                   # noqa: F811
 ):
     if active_active_ports:
         active_tor = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
         standby_tor = upper_tor_host if active_tor == lower_tor_host else lower_tor_host
-        config_active_active_dualtor_active_standby(active_tor, standby_tor, active_active_ports, True)
+        ports_to_config = active_active_ports if active_standby_ports else "all"
+        config_active_active_dualtor_active_standby(active_tor, standby_tor, ports_to_config, True)
     return
 
 
@@ -1890,5 +2135,7 @@ def disable_timed_oscillation_active_standby(duthosts, tbinfo):
         return
 
     for duthost in duthosts:
-        duthost.shell('sonic-db-cli CONFIG_DB HSET "MUX_LINKMGR|TIMED_OSCILLATION" "oscillation_enabled" "false"')
+        duthost.shell(
+            'sonic-db-cli -s --authenticate CONFIG_DB HSET '
+            '"MUX_LINKMGR|TIMED_OSCILLATION" "oscillation_enabled" "false"')
         duthost.shell("config save -y")

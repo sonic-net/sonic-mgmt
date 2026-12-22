@@ -9,47 +9,124 @@
 
 - name: Set SONiC backplane port name
   set_fact: bp_ifname="Ethernet{{ fp_num.stdout|int + 1 }}"
+  when: '"hwsku" not in configuration[hostname]'
+
+- name: Set SONiC backplane port name for cisco-8101-p4-32x100-vs
+  set_fact: bp_ifname="Ethernet{{ fp_num.stdout|int *4 }}"
+  when: '"hwsku" in configuration[hostname] and  configuration[hostname]["hwsku"]=="cisco-8101-p4-32x100-vs"'
 
 - set_fact:
     mgmt_ip: "{{ ansible_host }}/{{ mgmt_prefixlen }}"
     mgmt_gw: "{{ vm_mgmt_gw | default(mgmt_gw) }}"
 
-- name: create mgmt config
-  template: src="configdb-mgmt.j2"
-            dest=config-mgmt.json
-  when: hostname in configuration
+- name: create config via mininet config
+  block:
+  - name: create mgmt config
+    template: src="configdb-mgmt.j2"
+              dest=config-mgmt.json
 
-- name: create device metadata config
-  shell: >
-          sonic-cfggen -H -k Force10-S6000 --preset empty
-          | jq '.DEVICE_METADATA.localhost.hostname="{{ hostname }}"'
-          | jq '.DEVICE_METADATA.localhost.bgp_asn="{{ configuration[hostname]['bgp']['asn'] }}"'
-          | jq '.DEVICE_METADATA.localhost.deployment_id="1"'
-          > config-metadata.json
-  when: hostname in configuration
+  - name: create device metadata config for {{ configuration[hostname]['hwsku'] }}
+    shell: >
+            sonic-cfggen -H -k  {{ configuration[hostname]['hwsku'] }} --preset empty
+            | jq '.DEVICE_METADATA.localhost.hostname="{{ hostname }}"'
+            | jq '.DEVICE_METADATA.localhost.bgp_asn="{{ configuration[hostname]['bgp']['asn'] }}"'
+            | jq '.DEVICE_METADATA.localhost.deployment_id="1"'
+            | jq '.DEVICE_METADATA.localhost.bgp_adv_lo_prefix_as_128="true"'
+            > config-metadata.json
+    when: '"hwsku" in configuration[hostname]'
 
-- name: create interface config
-  shell: >
-          sonic-cfggen -p /usr/share/sonic/device/x86_64-kvm_x86_64-r0/SONiC-VM/port_config.ini -k SONiC-VM --print-data
-          | jq '.PORT[].admin_status |= "up"'
-          > config-port.json
-  when: hostname in configuration
+  - name: create device metadata config
+    shell: >
+            sonic-cfggen -H -k Force10-S6000 --preset empty
+            | jq '.DEVICE_METADATA.localhost.hostname="{{ hostname }}"'
+            | jq '.DEVICE_METADATA.localhost.bgp_asn="{{ configuration[hostname]['bgp']['asn'] }}"'
+            | jq '.DEVICE_METADATA.localhost.deployment_id="1"'
+            | jq '.DEVICE_METADATA.localhost.bgp_adv_lo_prefix_as_128="true"'
+            > config-metadata.json
+    when: '"hwsku" not in configuration[hostname]'
 
-- name: create topo config
-  template: src="configdb.j2"
-            dest=config-topo.json
-  when: hostname in configuration
+  # frr_mgmt_framework_config decides whether frrcfgd or bgpcfgd reads CONFIG_DB
+  # on this image; configdb.j2 must write the BGP tables in that daemon's schema.
+  - name: read the FRR config mode this image will boot with
+    shell: jq -r '.DEVICE_METADATA.localhost.frr_mgmt_framework_config // "false"' /etc/sonic/init_cfg.json
+    register: neighbour_frr_mgmt_config
+    changed_when: false
 
-- name: create config db json
-  shell: |
-          set -e
-          sonic-cfggen -j config-mgmt.json -j config-metadata.json -j config-port.json -j config-topo.json --print-data > /etc/sonic/config_db.json
-          rm -f config-mgmt.json config-metadata.json config-port.json config-topo.json
-  become: yes
-  when: hostname in configuration
-  notify:
-    - Update config db
-    - wait for SONiC update config db to finish
+  - name: use the image's mode to pick the BGP schema written below
+    set_fact:
+      vsonic_frr_mgmt_config: "{{ neighbour_frr_mgmt_config.stdout | trim | lower == 'true' }}"
+
+  # bgpd.main.conf.j2 (bgpcfgd) only renders the confederation block for
+  # disaggregated-T2 device types; sonic-cfggen --preset empty leaves LeafRouter.
+  # LT2 neighbours are lower spine routers, so type confed members as such.
+  # Non-confed neighbours keep the default. frrcfgd has no such gate.
+  - name: mark confederation members as disaggregated-T2 for bgpd confed rendering
+    shell: >
+            jq '.DEVICE_METADATA.localhost.type="LowerSpineRouter"'
+            config-metadata.json > config-metadata.tmp
+            && mv config-metadata.tmp config-metadata.json
+    when: >
+            configuration[hostname]['bgp']['confed_asn'] is defined and
+            configuration[hostname]['bgp']['confed_peers'] is defined and
+            (configuration[hostname]['bgp']['confed_asn'] | string | length) > 0 and
+            (configuration[hostname]['bgp']['confed_peers'] | string | length) > 0
+
+  - name: create interface config for {{ configuration[hostname]['hwsku'] }}
+    shell: >
+            sonic-cfggen -p /usr/share/sonic/device/x86_64-kvm_x86_64-r0/{{ configuration[hostname]['hwsku'] }}/port_config.ini -k {{ configuration[hostname]['hwsku'] }} --print-data
+            | jq '.PORT[].admin_status |= "up"'
+            > config-port.json
+    when: '"hwsku" in configuration[hostname]'
+
+  - name: create interface config
+    shell: >
+            sonic-cfggen -p /usr/share/sonic/device/x86_64-kvm_x86_64-r0/SONiC-VM/port_config.ini -k SONiC-VM --print-data
+            | jq '.PORT[].admin_status |= "up"'
+            > config-port.json
+    when: '"hwsku" not in configuration[hostname]'
+
+  - name: create topo config
+    template: src="configdb.j2"
+              dest=config-topo.json
+
+  - name: create config db json
+    shell: |
+            set -e
+            sonic-cfggen -j config-mgmt.json -j config-metadata.json -j config-port.json -j config-topo.json --print-data > /etc/sonic/config_db.json
+            rm -f config-mgmt.json config-metadata.json config-port.json config-topo.json
+    become: yes
+    notify:
+      - Update config db
+      -  wait for SONiC update config db to finish
+  when: hostname in configuration and "init_cfg_profile" not in configuration[hostname]
+
+- name: Update config via provided json
+  block:
+    - name: Get playbook directory
+      debug:
+        msg: "The playbook dir {{ playbook_dir }}"
+    - name: Load variables from vars/init_cfg_profiles.yml
+      include_vars: "vars/init_cfg_profiles.yml"
+    - name: set cfg_profile to {{ configuration[hostname].init_cfg_profile }}
+      set_fact:
+        cfg_profile: "{{ configuration[hostname].init_cfg_profile }}"
+    - name: Set actual configuration value based on cfg_profile key
+      set_fact:
+        actual_config: "{{ lookup('vars', cfg_profile) }}"
+    - name: Debug actual configuration value
+      debug:
+        msg: "The actual configuration value is: {{ actual_config }}"
+    - name: Copy over config_db.json from file system
+      copy :
+        src: "{{ playbook_dir }}/{{ actual_config }}"
+        dest: /tmp/config_db.json
+    - name: Overwrite config_db.json
+      shell: cat /tmp/config_db.json > /etc/sonic/config_db.json
+      become: yes
+      notify:
+        - Update config db
+        - wait for SONiC update config db to finish
+  when: hostname in configuration and configuration[hostname]['init_cfg_profile'] is defined
 
 - name: Load PTF image
   block:

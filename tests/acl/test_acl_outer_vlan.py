@@ -10,14 +10,15 @@ import json
 import ptf.testutils as testutils
 from ptf import mask
 from scapy.all import Ether, IP
+from collections import defaultdict
 
 from tests.common.utilities import wait_until
 from tests.common.config_reload import config_reload
 from tests.common.helpers.assertions import pytest_assert, pytest_require
-from tests.common.fixtures.ptfhost_utils import change_mac_addresses, skip_traffic_test    # noqa F401
+from tests.common.fixtures.ptfhost_utils import change_mac_addresses    # noqa: F401
 from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer, LogAnalyzerError
 from abc import abstractmethod
-from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_rand_selected_tor_m    # noqa F401
+from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_rand_selected_tor_m    # noqa: F401
 from tests.common.utilities import check_skip_release
 from tests.common.utilities import get_neighbor_ptf_port_list
 from tests.common.helpers.constants import UPSTREAM_NEIGHBOR_MAP
@@ -130,7 +131,21 @@ def vlan_setup_info(rand_selected_dut, tbinfo):
     vlan_setup['default_vlan'] = minigraph_vlan['name']
     # 4 interfaces are required to cover all test scenarios
     pytest_require(len(minigraph_vlan['members']) >= 4, "There is no sufficient ports for testing")
-    ports_for_test = minigraph_vlan['members'][:4]
+
+    # Pick a pair of ports with the same speed for the PortChannel (LAG members must match speed),
+    # then pick 2 more ports for untagged Vlan members.
+    port_table = rand_selected_dut.config_facts(
+        host=rand_selected_dut.hostname, source="running")['ansible_facts'].get('PORT', {})
+    speed_groups = defaultdict(list)
+    for port in minigraph_vlan['members']:
+        speed = port_table.get(port, {}).get('speed')
+        if speed is not None:
+            speed_groups[speed].append(port)
+    lag_pair = next((ports[:2] for ports in speed_groups.values() if len(ports) >= 2), None)
+    pytest_require(lag_pair is not None,
+                   "No pair of Vlan members with matching speed found for PortChannel setup")
+    remaining_ports = [p for p in minigraph_vlan['members'] if p not in lag_pair]
+    ports_for_test = lag_pair + remaining_ports[:2]
 
     portchannel_setup = {
         DUT_LAG_NAME: {
@@ -258,7 +273,7 @@ def vlan_setup_teardown(rand_selected_dut, vlan_setup_info, ptfhost):
         ptfhost.ptf_nn_agent()
         # Wait for lag sync
         time.sleep(10)
-        config_reload(rand_selected_dut, safe_reload=True, check_intf_up_ports=True)
+        config_reload(rand_selected_dut, safe_reload=True, check_intf_up_ports=True, wait_for_bgp=True)
 
 
 def send_and_verify_traffic(ptfadapter, pkt, exp_pkt, src_port_list, dst_port_list, pkt_action=ACTION_FORWARD):
@@ -283,7 +298,7 @@ def send_and_verify_traffic(ptfadapter, pkt, exp_pkt, src_port_list, dst_port_li
         testutils.verify_no_packet_any(ptfadapter, exp_pkt, ports=dst_port_list)
 
 
-def get_acl_counter(duthost, table_name, rule_name, timeout=ACL_COUNTERS_UPDATE_INTERVAL):
+def get_acl_counter(duthost, table_name, rule_name, timeout=ACL_COUNTERS_UPDATE_INTERVAL, min_count=0):
     """
     Get Acl counter packets value
 
@@ -292,20 +307,28 @@ def get_acl_counter(duthost, table_name, rule_name, timeout=ACL_COUNTERS_UPDATE_
         table_name: Acl Table name
         rule_name: Acl rule name
         timeout: Timeout for Acl counters to update
+        min_count: Wait until the counter reaches at least this value (default 0 = read current value)
 
     Returns:
         Acl counter value for packets
     """
-    # Wait for orchagent to update the ACL counters
-    time.sleep(timeout)
-    result = duthost.show_and_parse('aclshow -a')
+    counter = {}
 
-    if len(result) == 0:
+    def _check_acl_counter():
+        for rule in duthost.show_and_parse('aclshow -a'):
+            if table_name == rule['table name'] and rule_name == rule['rule name']:
+                count = int(rule['packets count'])
+                if count >= min_count:
+                    counter['value'] = count
+                    return True
+                return False
+        return False
+
+    # Wait for orchagent to update the ACL counters
+    if not (_check_acl_counter() or wait_until(timeout, 2, 0, _check_acl_counter)):
         pytest.fail("Failed to retrieve acl counter for {}|{}".format(table_name, rule_name))
-    for rule in result:
-        if table_name == rule['table name'] and rule_name == rule['rule name']:
-            return int(rule['packets count'])
-    pytest.fail("Failed to retrieve acl counter for {}|{}".format(table_name, rule_name))
+
+    return counter['value']
 
 
 def craft_packet(src_mac, dst_mac, dst_ip, ip_version, stage, tagged_mode, vlan_id=10, outer_vlan_id=0, pkt_type=None):
@@ -515,7 +538,7 @@ class AclVlanOuterTest_Base(object):
             self.post_running_hook(rand_selected_dut, ptfhost, ip_version)
 
     def _do_verification(self, ptfadapter, duthost, tbinfo, vlan_setup_info,
-                         ip_version, tagged_mode, action, skip_traffic_test):   # noqa F811
+                         ip_version, tagged_mode, action):   # noqa: F811
         vlan_setup, _, _, _ = vlan_setup_info
         test_setup_config = self.setup_cfg(duthost, tbinfo, vlan_setup, tagged_mode, ip_version)
 
@@ -556,17 +579,21 @@ class AclVlanOuterTest_Base(object):
                 testutils.send(ptfadapter, port, mac_pkt)
 
         table_name = ACL_TABLE_NAME_TEMPLATE.format(stage, ip_version)
+        asic_type = duthost.facts['asic_type']
+        if asic_type == 'vs':
+            logger.info("Skip ACL verification on VS platform")
+            return
         try:
             self._setup_acl_rules(duthost, stage, ip_version, outer_vlan_id, action)
-            if not skip_traffic_test:
-                count_before = get_acl_counter(duthost, table_name, RULE_1, timeout=0)
-                send_and_verify_traffic(ptfadapter, pkt, exp_pkt, src_port, dst_port, pkt_action=action)
-                count_after = get_acl_counter(duthost, table_name, RULE_1)
 
-                logger.info("Verify Acl counter incremented {} > {}".format(count_after, count_before))
-                pytest_assert(count_after >= count_before + 1,
-                              "Unexpected results, counter_after {} > counter_before {}"
-                              .format(count_after, count_before))
+            count_before = get_acl_counter(duthost, table_name, RULE_1, timeout=0)
+            send_and_verify_traffic(ptfadapter, pkt, exp_pkt, src_port, dst_port, pkt_action=action)
+            count_after = get_acl_counter(duthost, table_name, RULE_1, min_count=count_before + 1)
+
+            logger.info("Verify Acl counter incremented {} > {}".format(count_after, count_before))
+            pytest_assert(count_after >= count_before + 1,
+                          "Unexpected results, counter_after {} > counter_before {}"
+                          .format(count_after, count_before))
         except Exception as e:
             raise (e)
         finally:
@@ -574,83 +601,75 @@ class AclVlanOuterTest_Base(object):
 
     @pytest.mark.po2vlan
     def test_tagged_forwarded(self, ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                              ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa F811
-                              skip_traffic_test):   # noqa F811
+                              ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m):  # noqa: F811
         """
         Verify packet is forwarded by ACL rule on tagged interface
         """
         self._do_verification(ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                              ip_version, TYPE_TAGGED, ACTION_FORWARD, skip_traffic_test)
+                              ip_version, TYPE_TAGGED, ACTION_FORWARD)
 
     @pytest.mark.po2vlan
     def test_tagged_dropped(self, ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                            ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa F811
-                            skip_traffic_test):   # noqa F811
+                            ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m):  # noqa: F811
         """
         Verify packet is dropped by ACL rule on tagged interface
         """
         self._do_verification(ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                              ip_version, TYPE_TAGGED, ACTION_DROP, skip_traffic_test)
+                              ip_version, TYPE_TAGGED, ACTION_DROP)
 
     @pytest.mark.po2vlan
     def test_untagged_forwarded(self, ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                                ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa F811
-                                skip_traffic_test):   # noqa F811
+                                ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m):  # noqa: F811
         """
         Verify packet is forwarded by ACL rule on untagged interface
         """
         self._do_verification(ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                              ip_version, TYPE_UNTAGGED, ACTION_FORWARD, skip_traffic_test)
+                              ip_version, TYPE_UNTAGGED, ACTION_FORWARD)
 
     @pytest.mark.po2vlan
     def test_untagged_dropped(self, ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                              ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa F811
-                              skip_traffic_test):   # noqa F811
+                              ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m):  # noqa: F811
         """
         Verify packet is dropped by ACL rule on untagged interface
         """
         self._do_verification(ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                              ip_version, TYPE_UNTAGGED, ACTION_DROP, skip_traffic_test)
+                              ip_version, TYPE_UNTAGGED, ACTION_DROP)
 
     @pytest.mark.po2vlan
     def test_combined_tagged_forwarded(self, ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                                       ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa F811
-                                       skip_traffic_test):   # noqa F811
+                                       ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m):  # noqa: F811
         """
         Verify packet is forwarded by ACL rule on tagged interface, and the interface belongs to two vlans
         """
         self._do_verification(ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                              ip_version, TYPE_COMBINE_TAGGED, ACTION_FORWARD, skip_traffic_test)
+                              ip_version, TYPE_COMBINE_TAGGED, ACTION_FORWARD)
 
     @pytest.mark.po2vlan
     def test_combined_tagged_dropped(self, ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                                     ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa F811
-                                     skip_traffic_test):   # noqa F811
+                                     ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m):  # noqa: F811
         """
         Verify packet is dropped by ACL rule on tagged interface, and the interface belongs to two vlans
         """
         self._do_verification(ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                              ip_version, TYPE_COMBINE_TAGGED, ACTION_DROP, skip_traffic_test)
+                              ip_version, TYPE_COMBINE_TAGGED, ACTION_DROP)
 
     @pytest.mark.po2vlan
     def test_combined_untagged_forwarded(self, ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                                         ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa F811
-                                         skip_traffic_test):   # noqa F811
+                                         ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m):  # noqa: F811
         """
         Verify packet is forwarded by ACL rule on untagged interface, and the interface belongs to two vlans
         """
         self._do_verification(ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                              ip_version, TYPE_COMBINE_UNTAGGED, ACTION_FORWARD, skip_traffic_test)
+                              ip_version, TYPE_COMBINE_UNTAGGED, ACTION_FORWARD)
 
     @pytest.mark.po2vlan
     def test_combined_untagged_dropped(self, ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                                       ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa F811
-                                       skip_traffic_test):   # noqa F811
+                                       ip_version, toggle_all_simulator_ports_to_rand_selected_tor_m):  # noqa: F811
         """
         Verify packet is dropped by ACL rule on untagged interface, and the interface belongs to two vlans
         """
         self._do_verification(ptfadapter, rand_selected_dut, tbinfo, vlan_setup_info,
-                              ip_version, TYPE_COMBINE_UNTAGGED, ACTION_DROP, skip_traffic_test)
+                              ip_version, TYPE_COMBINE_UNTAGGED, ACTION_DROP)
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -670,8 +689,11 @@ def skip_sonic_leaf_fanout(fanouthosts):
                 pytest.skip("OS Version of fanout is older than 202205, unsupported")
             asic_type = fanouthost.facts['asic_type']
             platform = fanouthost.facts["platform"]
-            if not (asic_type in ["broadcom"] or platform in ["armhf-nokia_ixs7215_52x-r0"]):
-                pytest.skip("Not supporteds on SONiC leaf-fanout platform")
+            if not (
+                asic_type in ["broadcom", "mellanox", "cisco", "cisco-8000", "marvell", "marvell-teralynx"]
+                or platform in ["armhf-nokia_ixs7215_52x-r0"]
+            ):
+                pytest.skip("Not supported on SONiC leaf-fanout platform")
 
 
 class TestAclVlanOuter_Ingress(AclVlanOuterTest_Base):

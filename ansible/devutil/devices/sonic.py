@@ -41,25 +41,10 @@ def upgrade_by_sonic(sonichosts, localhost, image_url, disk_used_percent):
             # Chassis DUT need to firstly upgrade and reboot supervisor cards.
             # Until supervisor cards back online, then upgrade and reboot line cards.
             rp_hostnames = get_chassis_hostnames(sonichosts, ChassisCardType.SUPERVISOR_CARD)
-            lc_hostnames = get_chassis_hostnames(sonichosts, ChassisCardType.LINE_CARD)
             sonichosts.shell("reboot", target_hosts=rp_hostnames,
                              module_attrs={"become": True, "async": 300, "poll": 0})
             logger.info("Sleep 900s to wait for supervisor card to be ready...")
             time.sleep(900)
-            for i in range(len(sonichosts.ips)):
-                localhost.wait_for(
-                    host=sonichosts.ips[i],
-                    port=22,
-                    state="started",
-                    search_regex="OpenSSH",
-                    delay=0,
-                    timeout=600,
-                    module_attrs={"changed_when": False}
-                )
-            sonichosts.shell("reboot", target_hosts=lc_hostnames,
-                             module_attrs={"become": True, "async": 300, "poll": 0})
-            logger.info("Sleep 300s to wait for line cards to be ready...")
-            time.sleep(300)
         else:
             sonichosts.shell("reboot", module_attrs={"become": True, "async": 300, "poll": 0})
 
@@ -187,16 +172,33 @@ def patch_rsyslog(sonichosts):
 def post_upgrade_actions(sonichosts, localhost, disk_used_percent):
     try:
         for i in range(len(sonichosts.ips)):
-            localhost.wait_for(
-                host=sonichosts.ips[i],
-                port=22,
-                state="started",
-                search_regex="OpenSSH",
-                delay=180 if i == 0 else 0,
-                timeout=600,
-                module_attrs={"changed_when": False}
-            )
+            hostname = sonichosts.hostnames[i]
+            ipv6 = sonichosts.get_host_visible_var(hostname, "ansible_hostv6")
+            # wait_for bypasses SSH's IPv6 fallback, so retry here if IPv4 is unavailable.
+            ips = [ip.strip() for ip in (sonichosts.ips[i], ipv6) if ip and ip.strip()]
+            if not ips:
+                raise RunAnsibleModuleFailed("No management address configured for {}".format(hostname))
+            for j, ip in enumerate(ips):
+                try:
+                    localhost.wait_for(
+                        host=ip,
+                        port=22,
+                        state="started",
+                        search_regex="OpenSSH",
+                        delay=180 if i == 0 and j == 0 else 0,
+                        timeout=600,
+                        module_attrs={"changed_when": False}
+                    )
+                    break
+                except RunAnsibleModuleFailed as e:
+                    if j == len(ips) - 1:
+                        raise
+                    logger.warning("SSH check failed for %s at %s; trying IPv6: %s", hostname, ip, e)
         localhost.pause(seconds=60, prompt="Wait for SONiC initialization")
+
+        # NOTE: Clear Ansible cached facts to avoid using stale data
+        # from old SONiC image before upgrade
+        sonichosts.meta("clear_facts")
 
         # PR https://github.com/sonic-net/sonic-buildimage/pull/12109 decreased the sshd timeout
         # This change may cause timeout when executing `generate_dump -s yesterday`.

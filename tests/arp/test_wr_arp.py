@@ -1,15 +1,13 @@
 import logging
 import pytest
 
-from tests.common.fixtures.ptfhost_utils import copy_ptftests_directory                             # noqa F401
-from tests.common.fixtures.ptfhost_utils import change_mac_addresses                                # noqa F401
-from tests.common.fixtures.ptfhost_utils import remove_ip_addresses                                 # noqa F401
-from tests.common.fixtures.ptfhost_utils import skip_traffic_test                                   # noqa F401
-from tests.common.storage_backend.backend_utils import skip_test_module_over_backend_topologies     # noqa F401
-from tests.ptf_runner import ptf_runner
+from tests.common.fixtures.ptfhost_utils import copy_ptftests_directory                             # noqa: F401
+from tests.common.fixtures.ptfhost_utils import change_mac_addresses                                # noqa: F401
+from tests.common.fixtures.ptfhost_utils import remove_ip_addresses                                 # noqa: F401
+from tests.common.storage_backend.backend_utils import skip_test_module_over_backend_topologies     # noqa: F401
 from tests.common.utilities import wait_until
 from tests.common.arp_utils import setupFerret, teardownRouteToPtfhost, setupRouteToPtfhost, \
-    PTFRUNNER_QLEN, VXLAN_CONFIG_FILE, DEFAULT_TEST_DURATION, testWrArp
+    run_wr_arp_test
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +20,7 @@ pytestmark = [
 @pytest.fixture(scope='class', autouse=True)
 def setupFerretFixture(duthosts, rand_one_dut_hostname, ptfhost, tbinfo):
     duthost = duthosts[rand_one_dut_hostname]
-    setupFerret(duthost, ptfhost, tbinfo)
+    return setupFerret(duthost, ptfhost, tbinfo)
 
 
 @pytest.fixture(scope='class', autouse=True)
@@ -68,7 +66,7 @@ def warmRebootSystemFlag(duthost):
         duthost.shell(cmd='sonic-db-cli STATE_DB hset "WARM_RESTART_ENABLE_TABLE|system" enable false')
 
 
-def test_wr_arp(request, duthost, ptfhost, creds, skip_traffic_test):   # noqa F811
+def test_wr_arp(request, duthost, ptfhost, creds):
     '''
         Control Plane Assistant test for Warm-Reboot.
 
@@ -85,36 +83,9 @@ def test_wr_arp(request, duthost, ptfhost, creds, skip_traffic_test):   # noqa F
         Returns:
             None
     '''
-    testWrArp(request, duthost, ptfhost, creds, skip_traffic_test)
+    run_wr_arp_test(request, duthost, ptfhost, creds, advance=False)
 
 
-def test_wr_arp_advance(request, duthost, ptfhost, creds, skip_traffic_test):    # noqa F811
-    testDuration = request.config.getoption('--test_duration', default=DEFAULT_TEST_DURATION)
-    ptfIp = ptfhost.host.options['inventory_manager'].get_host(ptfhost.hostname).vars['ansible_host']
-    dutIp = duthost.host.options['inventory_manager'].get_host(duthost.hostname).vars['ansible_host']
-
-    logger.info('Warm-Reboot Control-Plane assist feature')
-    sonicadmin_alt_password = duthost.host.options['variable_manager'].\
-        _hostvars[duthost.hostname]['sonic_default_passwords']
-    if skip_traffic_test is True:
-        return
-    ptf_runner(
-        ptfhost,
-        'ptftests',
-        'wr_arp.ArpTest',
-        qlen=PTFRUNNER_QLEN,
-        platform_dir='ptftests',
-        platform='remote',
-        params={
-            'ferret_ip': ptfIp,
-            'dut_ssh': dutIp,
-            'dut_username': creds['sonicadmin_user'],
-            'dut_password': creds['sonicadmin_password'],
-            "alt_password": sonicadmin_alt_password,
-            'config_file': VXLAN_CONFIG_FILE,
-            'how_long': testDuration,
-            'advance': True,
-        },
-        log_file='/tmp/wr_arp.ArpTest.Advance.log',
-        is_python3=True
-    )
+def test_wr_arp_advance(request, duthost, ptfhost, creds, setupFerretFixture):
+    """Verify Control Plane Assistant ARP replies during warm reboot in advanced mode."""
+    run_wr_arp_test(request, duthost, ptfhost, creds, advance=True, ferret_endpoint_ip=setupFerretFixture)

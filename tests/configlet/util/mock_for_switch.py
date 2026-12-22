@@ -11,7 +11,7 @@ import sys
 import time
 import traceback
 
-from helpers import log_error, log_info, log_debug
+from tests.common.configlet.helpers import log_error, log_info, log_debug
 
 
 class DutHost:
@@ -172,5 +172,5 @@ def wait_until(timeout, interval, delay, condition, *args, **kwargs):
             time.sleep(interval)
             elapsed_time = time.time() - start_time
 
-    log_debug("%s is still False after %d seconds, exit with False" % (condition.__name__, timeout))
+    log_debug("%s is still False after %d seconds, exit with False" % (condition.__name__, elapsed_time))
     return False

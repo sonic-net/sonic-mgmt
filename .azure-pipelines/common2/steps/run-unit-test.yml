@@ -1,0 +1,22 @@
+steps:
+  - script: |
+      # Install dependencies
+      pip install pytest pytest-cov coverage
+
+      # Ensure make is available (most Ubuntu agents have it, but just in case)
+      if ! command -v make &> /dev/null; then
+        echo "Installing make..."
+        sudo apt-get -o DPkg::Lock::Timeout=180 update && sudo apt-get -o DPkg::Lock::Timeout=180 install -y make
+      fi
+
+      # Include test and coverage configuration changes.
+      source .azure-pipelines/common2/scripts/get-changed-python-files.sh all
+
+      if [ "$HAS_CHANGED_FILES" = "false" ]; then
+        echo "Skipping Unit Tests with Coverage Check."
+      else
+        echo "Running Unit Tests with Coverage Enforcement for tests/common2..."
+        # Generate fresh coverage, then enforce 80% coverage for each module.
+        cd tests/common2 && make test-coverage-enforced && make coverage-enforce
+      fi
+    displayName: 'Run Unit Tests with Coverage Enforcement (conditional)'
