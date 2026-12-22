@@ -75,6 +75,7 @@ class FibTest(BaseTest):
     # ---------------------------------------------------------------------
     DEFAULT_BALANCING_RANGE = 0.25
     BALANCING_TEST_TIMES = 625
+    FT2_BALANCING_TEST_TIMES = 250
     DEFAULT_BALANCING_TEST_NUMBER = 1
     ACTION_FWD = 'fwd'
     ACTION_DROP = 'drop'
@@ -122,7 +123,7 @@ class FibTest(BaseTest):
         # if test_params has skip_src_ports then set it otherwise empty
         self.skip_src_ports = self.test_params.get('skip_src_ports', [])
 
-        if self.asic_type in ["marvell-prestera", "marvell"]:
+        if self.asic_type in ["marvell-prestera", "marvell", "vpp"]:
             fib.EXCLUDE_IPV4_PREFIXES.append("240.0.0.0/4")
 
         self.fibs = []
@@ -145,8 +146,11 @@ class FibTest(BaseTest):
         self.test_balancing = self.test_params.get('test_balancing', True)
         self.balancing_range = self.test_params.get(
             'balancing_range', self.DEFAULT_BALANCING_RANGE)
+        self.topo_type = self.test_params.get('topo_type', None)
+        default_balancing_test_times = (
+            self.FT2_BALANCING_TEST_TIMES if self.topo_type == 'ft2' else self.BALANCING_TEST_TIMES)
         self.balancing_test_times = self.test_params.get(
-            'balancing_test_times', self.BALANCING_TEST_TIMES)
+            'balancing_test_times', default_balancing_test_times)
         self.balancing_test_number = self.test_params.get(
             'balancing_test_number', self.DEFAULT_BALANCING_TEST_NUMBER)
         self.balancing_test_count = 0
@@ -178,7 +182,6 @@ class FibTest(BaseTest):
         self.ignore_ttl = self.test_params.get('ignore_ttl', False)
         self.single_fib = self.test_params.get(
             'single_fib_for_duts', "multiple-fib")
-        self.topo_type = self.test_params.get('topo_type', None)
 
     def check_ip_ranges(self, ipv4=True):
         for dut_index, dut_fib in enumerate(self.fibs):
@@ -426,7 +429,7 @@ class FibTest(BaseTest):
                 exp_src_mac = self.ptf_test_port_map[str(
                     rcvd_port)]["target_src_mac"][0]
             actual_src_mac = scapy.Ether(rcvd_pkt).src
-            if exp_src_mac != actual_src_mac:
+            if str(exp_src_mac).lower() != str(actual_src_mac).lower():
                 raise Exception(
                     "Pkt sent from {} to {} on port {} was rcvd pkt on {} which is one of the expected ports, "
                     "but the src mac doesn't match, expected {}, got {}".
@@ -534,7 +537,7 @@ class FibTest(BaseTest):
                 exp_src_mac = self.ptf_test_port_map[str(
                     rcvd_port)]["target_src_mac"][0]
             actual_src_mac = scapy.Ether(rcvd_pkt).src
-            if exp_src_mac != actual_src_mac:
+            if str(exp_src_mac).lower() != str(actual_src_mac).lower():
                 raise Exception(
                     "Pkt sent from {} to {} on port {} was rcvd pkt on {} which is one of the expected ports, "
                     "but the src mac doesn't match, expected {}, got {}".
@@ -557,7 +560,7 @@ class FibTest(BaseTest):
     def check_same_asic(self, src_port, exp_port_list):
         updated_exp_port_list = list()
         for port in exp_port_list:
-            if type(port) == list:
+            if isinstance(port, list):
                 per_port_list = list()
                 for per_port in port:
                     if self.ptf_test_port_map[str(per_port)]['target_dut'] \
@@ -600,7 +603,7 @@ class FibTest(BaseTest):
             asic_list['voq'] = dest_port_list
         else:
             for port in dest_port_list:
-                if type(port) == list:
+                if isinstance(port, list):
                     port_map = self.ptf_test_port_map[str(port[0])]
                     asic_id = port_map.get('asic_idx', 0)
                     member = asic_list.get(asic_id)

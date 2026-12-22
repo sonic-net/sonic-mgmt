@@ -40,6 +40,9 @@ pytestmark = [
 
 logger = logging.getLogger(__file__)
 
+MUX_STATUS_CHECK_INTERVAL = 10
+MUX_STATUS_CHECK_TIMEOUT = 120
+
 
 @pytest.fixture(params=['ipv4', 'ipv6'])
 def ip_version(request):
@@ -125,6 +128,25 @@ def startup_bgp_session(dut, bgp_to_up):
     if bgp_to_up:
         logger.info("Bring back bgp session with {}".format(bgp_to_up))
         dut.shell("config bgp startup neighbor {}".format(bgp_to_up))
+
+
+def check_mux_status(duthost, tor_mux_intfs, state):
+    """
+    Check mux state in APP_DB for the interfaces under test.
+
+    This module runs on mocked dual-ToR t0 testbeds only. ``set_mux_state`` writes
+    mux state via swssconfig to APP_DB MUX_CABLE_TABLE, so verify that directly
+    instead of ``dualtor_neighbor_check.py``, which requires a real dual-ToR peer.
+    """
+    for intf in tor_mux_intfs:
+        out = duthost.shell('redis-cli -n 0 HGET "MUX_CABLE_TABLE:{}" "state"'.format(intf))
+        if out['stdout_lines'][0] != state:
+            logger.info(
+                "Mux state for %s is %s, expected %s",
+                intf, out['stdout_lines'][0], state
+            )
+            return False
+    return True
 
 
 @pytest.fixture
@@ -269,6 +291,39 @@ def test_standby_tor_downstream_loopback_route_readded(
     check_tunnel_balance(**params)
 
 
+@contextlib.contextmanager
+def stop_neighbor_advertisers(ptfhost, ip_version):
+    """Pause the PTF advertisers used by the mocked neighbor-removal test."""
+    def is_running(service):
+        result = ptfhost.shell("supervisorctl status {}".format(service), module_ignore_errors=True)
+        fields = result["stdout"].split()
+        if len(fields) >= 2 and fields[0] == service:
+            if result["rc"] == 0 and fields[1] == "RUNNING":
+                return True
+            if result["rc"] == 3 and fields[1] in ("STOPPED", "EXITED", "FATAL"):
+                return False
+        raise RuntimeError("Unable to determine {} state: {}".format(service, result))
+
+    def resume(service):
+        if not is_running(service):
+            ptfhost.shell("supervisorctl start {}".format(service))
+
+    # GARP service also sends periodic IPv6 Neighbor Advertisements through L2 sockets.
+    services = ["garp_service"]
+    if ip_version == "ipv6":
+        services.append("arp_responder")
+
+    for service in services:
+        pt_assert(is_running(service), "{} must be running before neighbor removal".format(service))
+
+    with contextlib.ExitStack() as stack:
+        for service in services:
+            # A failed stop can still have stopped the service; register rollback first.
+            stack.callback(resume, service)
+            ptfhost.shell("supervisorctl stop {}".format(service))
+        yield
+
+
 def test_standby_tor_remove_neighbor_downstream_standby(
     conn_graph_facts, ptfadapter, ptfhost,
     rand_selected_dut, rand_unselected_dut, tbinfo,
@@ -280,19 +335,6 @@ def test_standby_tor_remove_neighbor_downstream_standby(
     ToR, the packets sent to the server will be dropped(neither passed to the server
     or redirected to the active ToR).
     """
-
-    @contextlib.contextmanager
-    def stop_neighbor_advertiser(ptfhost, ip_version):
-        """Temporarily stop garp_service or arp_responder."""
-        if ip_version == "ipv4":
-            ptfhost.shell("supervisorctl stop garp_service")
-        else:
-            ptfhost.shell("supervisorctl stop arp_responder", module_ignore_errors=True)
-        yield
-        if ip_version == "ipv4":
-            ptfhost.shell("supervisorctl start garp_service")
-        else:
-            ptfhost.shell("supervisorctl start arp_responder")
 
     tor = rand_selected_dut
     test_params = get_testbed_params()
@@ -315,14 +357,14 @@ def test_standby_tor_remove_neighbor_downstream_standby(
         existing=False, is_mocked=is_mocked_dualtor(tbinfo)
     )
     # for real dualtor testbed, leave the neighbor restoration to garp service
-    flush_neighbor_ct = flush_neighbor(tor, target_server, restore=is_t0_mocked_dualtor)
-    with crm_neighbor_checker(tor), stop_neighbor_advertiser(ptfhost, ip_version), \
+    flush_neighbor_ct = flush_neighbor(tor, target_server, restore=is_t0_mocked_dualtor(tbinfo))
+    with crm_neighbor_checker(tor, ip_version=ip_version), stop_neighbor_advertisers(ptfhost, ip_version), \
             flush_neighbor_ct, tunnel_monitor, server_traffic_monitor:
         testutils.send(ptfadapter, int(ptf_t1_intf.strip("eth")), pkt, count=10)
 
     logging.info("send traffic to server %s after neighbor entry is restored", target_server)
     tunnel_monitor.existing = True
-    with crm_neighbor_checker(tor), tunnel_monitor:
+    with crm_neighbor_checker(tor, ip_version=ip_version), tunnel_monitor:
         testutils.send(ptfadapter, int(ptf_t1_intf.strip("eth")), pkt, count=10)
 
 
@@ -362,7 +404,10 @@ def test_downstream_standby_mux_toggle_active(
     logger.info("Step 1.1: Add route to a nexthop which is a standby Neighbor")
     set_mux_state(rand_selected_dut, tbinfo, 'standby', tor_mux_intfs, toggle_all_simulator_ports)
     add_nexthop_routes(rand_selected_dut, random_dst_ip, nexthops=[target_server])
-    time.sleep(30)
+    pt_assert(
+        wait_until(MUX_STATUS_CHECK_TIMEOUT, MUX_STATUS_CHECK_INTERVAL, 0,
+                   lambda: check_mux_status(rand_selected_dut, tor_mux_intfs, "standby")),
+        "Mux status did not reach 'standby' within {}s".format(MUX_STATUS_CHECK_TIMEOUT))
     logger.info("Step 1.2: Verify traffic to this route dst is forwarded to Active ToR and equally distributed")
     check_tunnel_balance(**test_params)
     monitor_tunnel_and_server_traffic(rand_selected_dut, expect_server_traffic=False,
@@ -371,7 +416,10 @@ def test_downstream_standby_mux_toggle_active(
     logger.info("Stage 2: Verify Active Forwarding")
     logger.info("Step 2.1: Simulate Mux state change to active")
     set_mux_state(rand_selected_dut, tbinfo, 'active', tor_mux_intfs, toggle_all_simulator_ports)
-    time.sleep(30)
+    pt_assert(
+        wait_until(MUX_STATUS_CHECK_TIMEOUT, MUX_STATUS_CHECK_INTERVAL, 0,
+                   lambda: check_mux_status(rand_selected_dut, tor_mux_intfs, "active")),
+        "Mux status did not reach 'active' within {}s".format(MUX_STATUS_CHECK_TIMEOUT))
     logger.info("Step 2.2: Verify traffic to this route dst is forwarded directly to server")
     monitor_tunnel_and_server_traffic(rand_selected_dut, expect_server_traffic=True,
                                       expect_tunnel_traffic=False)
@@ -379,9 +427,12 @@ def test_downstream_standby_mux_toggle_active(
     logger.info("Stage 3: Verify Standby Forwarding Again")
     logger.info("Step 3.1: Simulate Mux state change to standby")
     set_mux_state(rand_selected_dut, tbinfo, 'standby', tor_mux_intfs, toggle_all_simulator_ports)
-    time.sleep(30)
-    logger.info("Step 3.2: Verify traffic to this route dst \
-                is now redirected back to Active ToR and equally distributed")
+    pt_assert(
+        wait_until(MUX_STATUS_CHECK_TIMEOUT, MUX_STATUS_CHECK_INTERVAL, 0,
+                   lambda: check_mux_status(rand_selected_dut, tor_mux_intfs, "standby")),
+        "Mux status did not reach 'standby' within {}s".format(MUX_STATUS_CHECK_TIMEOUT))
+    logger.info("Step 3.2: Verify traffic to this route dst "
+                "is now redirected back to Active ToR and equally distributed")
     monitor_tunnel_and_server_traffic(rand_selected_dut, expect_server_traffic=False,
                                       expect_tunnel_traffic=True)
     check_tunnel_balance(**test_params)

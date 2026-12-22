@@ -1,4 +1,6 @@
 import contextlib
+import ipaddress
+import json
 import logging
 import re
 import pytest
@@ -6,13 +8,28 @@ from tests.common.platform.interface_utils import get_dpu_npu_ports_from_hwsku
 from tests.common.utilities import wait_until
 from tests.common.config_reload import config_reload
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.dut_utils import is_virtual_platform
 
 logger = logging.getLogger(__name__)
 
 pytestmark = [
-    pytest.mark.topology('t0', 't1', 't2', 'm0', 'mx', 'm1', 'c0'),
+    pytest.mark.topology('t0', 't1', 't2', 'lrh', 'urh', 'm0', 'mx', 'm1', 'uma', 'lma', 'c0', 'lt2'),
     pytest.mark.device_type('vs')
 ]
+
+
+def _is_csonic_neighbor(request, tbinfo):
+    neighbor_type = request.config.getoption("--neighbor_type")
+    overridden = any(
+        arg == "--neighbor_type" or arg.startswith("--neighbor_type=")
+        for arg in request.config.invocation_params.args
+    )
+    return neighbor_type == 'csonic' or (
+        not overridden
+        and tbinfo.get('vm_type') == 'csonic'
+        and tbinfo.get('topo', {}).get('properties', {}).get(
+            'topo_is_multi_vrf', False)
+    )
 
 
 @pytest.fixture(scope="module", autouse="True")
@@ -101,7 +118,10 @@ def test_lldp(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost,
             primary = rev_vrf_map[vrf]
             new_intf = convergence_info['converged_peers'][primary]['intf_mapping'][vrf]['orig_intf_map'][exp_intf]
             assert v['chassis']['name'] == primary
-            assert v['port']['ifname'] == new_intf
+            if _is_csonic_neighbor(request, duthosts.tbinfo):
+                assert v['port']['descr'] == new_intf
+            else:
+                assert v['port']['ifname'] == new_intf
         else:
             # Compare the LLDP neighbor name with minigraph neigbhor name (exclude the management port)
             assert v['chassis']['name'] == config_facts['DEVICE_NEIGHBOR'][k]['name']
@@ -129,10 +149,54 @@ def test_lldp(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost,
                 )
 
 
-def check_lldp_neighbor(duthost, localhost, eos, sonic, collect_techsupport_all_duts,
+def _neighbor_lldp_facts(localhost, hostip, snmp_community, neighbor_interface,
+                         dut_hostname, eos_host=None):
+    """Converged EOS peers need not expose SNMP; reuse their established CLI.
+
+    Normalize CLI output to retain the same LLDP field assertions as SNMP.
+    """
+    if eos_host is None:
+        return localhost.lldp_facts(
+            host=hostip, version='v2c', community=snmp_community)['ansible_facts']
+
+    pytest_assert(re.fullmatch(r'Ethernet\d+(?:/\d+)*', neighbor_interface),
+                  "Unexpected EOS LLDP interface name")
+    output = eos_host.eos_command(
+        commands=["show lldp neighbors {} detail | json".format(neighbor_interface)],
+        verbose=False)['stdout'][0]
+    if isinstance(output, str):
+        output = json.loads(output)
+    entries = output.get('lldpNeighbors', {}).get(
+        neighbor_interface, {}).get('lldpNeighborInfo', [])
+    neighbor = next((entry for entry in entries if entry.get('systemName') == dut_hostname), None)
+    if neighbor is None:
+        return {'ansible_lldp_facts': {}}
+    port = neighbor['neighborInterfaceInfo']
+    return {'ansible_lldp_facts': {
+        neighbor_interface: {
+            'neighbor_sys_name': neighbor['systemName'],
+            'neighbor_sys_desc': neighbor['systemDescription'],
+            'neighbor_chassis_id': '0x' + neighbor['chassisId'].replace('.', '').replace(':', '').lower(),
+            'neighbor_port_id': port.get('interfaceId_v2') or port['interfaceId'].strip('"'),
+            'neighbor_port_desc': port['interfaceDescription'],
+        },
+    }}
+
+
+def _neighbor_has_lldp_entry(localhost, hostip, snmp_community, neighbor_interface,
+                             dut_hostname, dut_port_alias, eos_host=None):
+    """Return True if the neighbor's LLDP table has an entry for the DUT link."""
+    nei_lldp_facts = _neighbor_lldp_facts(
+        localhost, hostip, snmp_community, neighbor_interface, dut_hostname, eos_host)
+    return neighbor_interface in nei_lldp_facts.get('ansible_lldp_facts', {})
+
+
+def check_lldp_neighbor(duthost, localhost, nbrhosts, eos, sonic,
+                        collect_techsupport_all_duts,
                         enum_rand_one_frontend_asic_index, tbinfo, request):
     """ verify LLDP information on neighbors """
     asic = enum_rand_one_frontend_asic_index
+    is_csonic = _is_csonic_neighbor(request, tbinfo)
 
     res = duthost.shell(
         "docker exec -i lldp{} lldpcli show chassis | grep \"SysDescr:\" | sed -e 's/^\\s*SysDescr:\\s*//g'".format(
@@ -150,29 +214,94 @@ def check_lldp_neighbor(duthost, localhost, eos, sonic, collect_techsupport_all_
     switch_mac = ""
     if tbinfo["topo"]["type"] != "t2":
         mgmt_alias = duthost.get_extended_minigraph_facts(tbinfo)["minigraph_mgmt_interface"]["alias"]
-        switch_mac = duthost.get_dut_iface_mac(mgmt_alias)
+        # The management interface belongs to the host namespace, not an ASIC.
+        switch_mac = duthost.sonichost.get_dut_iface_mac(mgmt_alias)
     elif tbinfo["topo"]["type"] == "t2":
         switch_mac = config_facts['DEVICE_METADATA']['localhost']['mac'].lower()
     else:
         switch_mac = duthost.facts['router_mac']
 
     nei_meta = config_facts.get('DEVICE_NEIGHBOR_METADATA', {})
+    use_eos_cli = (request.config.getoption("--neighbor_type") == 'eos' and not is_csonic
+                   and tbinfo['topo']['properties'].get('topo_is_multi_vrf', False))
 
     for k, v in list(lldpctl_facts['lldpctl'].items()):
+        eos_host = None
+        if use_eos_cli:
+            neighbor_name = config_facts['DEVICE_NEIGHBOR'][k]['name']
+            eos_host = nbrhosts[neighbor_name]['host']
         try:
             hostip = v['chassis']['mgmt-ip']
         except Exception:
             logger.info("Neighbor device {} does not sent management IP via lldp".format(v['chassis']['name']))
             hostip = nei_meta[v['chassis']['name']]['mgmt_addr']
 
-        if request.config.getoption("--neighbor_type") == 'eos':
-            nei_lldp_facts = localhost.lldp_facts(host=hostip, version='v2c', community=eos['snmp_rocommunity'])[
-                'ansible_facts']
+        # The lldp_facts SNMP module only supports IPv4 UDP transport. A SONiC
+        # neighbor may advertise an IPv6 management address via LLDP, which the
+        # module cannot query ([Errno -9] Address family for hostname not
+        # supported). When the advertised mgmt-ip is not usable for IPv4 SNMP,
+        # fall back to the IPv4 mgmt_addr from DEVICE_NEIGHBOR_METADATA.
+        def _is_ipv4(addr):
+            try:
+                return isinstance(ipaddress.ip_address(str(addr)), ipaddress.IPv4Address)
+            except ValueError:
+                return False
+
+        if not _is_ipv4(hostip) and not use_eos_cli:
+            nei_name = v['chassis'].get('name')
+            fallback = nei_meta.get(nei_name, {}).get('mgmt_addr')
+            if _is_ipv4(fallback):
+                logger.info(
+                    "Neighbor {} advertised non-IPv4 LLDP mgmt-ip '{}'; using IPv4 "
+                    "mgmt_addr '{}' from DEVICE_NEIGHBOR_METADATA for SNMP".format(
+                        nei_name, hostip, fallback))
+                hostip = fallback
+            else:
+                pytest.fail(
+                    "Neighbor {} has no IPv4 management address usable for SNMP: "
+                    "LLDP mgmt-ip='{}', DEVICE_NEIGHBOR_METADATA mgmt_addr='{}'".format(
+                        nei_name, hostip, fallback))
+
+        if request.config.getoption("--neighbor_type") == 'eos' and not is_csonic:
             neighbor_interface = v['port']['ifname']
+            snmp_community = None if use_eos_cli else eos['snmp_rocommunity']
         else:
-            nei_lldp_facts = localhost.lldp_facts(host=hostip, version='v2c', community=sonic['snmp_rocommunity'])[
-                'ansible_facts']
-            neighbor_interface = v['port']['local']
+            # A SONiC (cSONiC/docker-sonic-vs) neighbor advertises its LLDP
+            # port-id with the MAC subtype, so the DUT-side lldpctl 'port' dict
+            # carries neither 'local' (EOS ifname subtype) nor 'ifname'. In that
+            # case the neighbor's own local interface name is exposed via the
+            # port description ('descr', e.g. 'Ethernet1'), which is what indexes
+            # its SNMP LLDP local-port table below. Fall back local -> ifname ->
+            # descr so both EOS-style and MAC-subtype (cSONiC) neighbors resolve.
+            port = v['port']
+            neighbor_interface = (
+                port.get('local') or port.get('ifname') or port.get('descr')
+            )
+            if not neighbor_interface:
+                pytest.fail(
+                    "Neighbor LLDP 'port' dict for DUT iface '{}' exposes no "
+                    "local/ifname/descr port identifier: keys={}".format(
+                        k, sorted(port.keys())))
+            neighbor_name = v['chassis'].get('name')
+            snmp_community = sonic(
+                nbrhosts, neighbor_name)['snmp_rocommunity']
+
+        # After swss restart, the DUT's LLDP entry on the neighbor may have aged out
+        # during the restart window. Wait until the neighbor re-learns DUT's LLDP info.
+        dut_port_alias = config_facts.get('PORT', {}).get(k, {}).get('alias')
+        if (request.config.getoption("--neighbor_type") != 'eos' or is_csonic) and not dut_port_alias:
+            pytest.fail(
+                "DUT iface '{}' has no PORT alias in CONFIG_DB; cannot resolve SONiC "
+                "neighbor SNMP LLDP local-port key".format(k))
+        assert wait_until(30, 5, 0, _neighbor_has_lldp_entry,
+                          localhost, hostip, snmp_community, neighbor_interface,
+                          duthost.hostname, dut_port_alias, eos_host), \
+            "Neighbor {} did not learn LLDP on interface '{}' within 30s".format(
+                hostip, neighbor_interface)
+
+        nei_lldp_facts = _neighbor_lldp_facts(
+            localhost, hostip, snmp_community, neighbor_interface, duthost.hostname, eos_host)
+
         # Verify the published DUT system name field is correct
         assert nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_sys_name'] == duthost.hostname, (
             "LLDP neighbor system name mismatch for interface '{}'. "
@@ -184,7 +313,7 @@ def check_lldp_neighbor(duthost, localhost, eos, sonic, collect_techsupport_all_
         )
 
         # Verify the published DUT chassis id field is not empty
-        if request.config.getoption("--neighbor_type") == 'eos':
+        if request.config.getoption("--neighbor_type") == 'eos' and not is_csonic:
             assert nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_chassis_id'] == \
                 "0x%s" % (switch_mac.replace(':', '')), (
                 "LLDP neighbor chassis ID mismatch for interface '{}'. "
@@ -206,43 +335,45 @@ def check_lldp_neighbor(duthost, localhost, eos, sonic, collect_techsupport_all_
             )
 
         # Verify the published DUT system description field is correct
-            assert (
-                nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_sys_desc']
-                == dut_system_description
-            ), (
-                "LLDP neighbor system description mismatch for interface '{}'. "
-                "Expected system description: '{}', but got: '{}'."
-            ).format(
-                neighbor_interface,
-                dut_system_description,
-                nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_sys_desc']
-            )
+        assert (
+            nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_sys_desc']
+            == dut_system_description
+        ), (
+            "LLDP neighbor system description mismatch for interface '{}'. "
+            "Expected system description: '{}', but got: '{}'."
+        ).format(
+            neighbor_interface,
+            dut_system_description,
+            nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_sys_desc']
+        )
 
         # Verify the published DUT port id field is correct
-            assert nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_port_id'] == \
-                config_facts['PORT'][k]['alias'], (
-                "LLDP neighbor port ID mismatch for interface '{}'. "
-                "Expected port ID (alias) from config_facts: '{}', but got from LLDP: '{}'."
-            ).format(
-                neighbor_interface,
-                config_facts['PORT'][k]['alias'],
-                nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_port_id']
-            )
+        assert nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_port_id'] == \
+            config_facts['PORT'][k]['alias'], (
+            "LLDP neighbor port ID mismatch for interface '{}'. "
+            "Expected port ID (alias) from config_facts: '{}', but got from LLDP: '{}'."
+        ).format(
+            neighbor_interface,
+            config_facts['PORT'][k]['alias'],
+            nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_port_id']
+        )
 
         # Verify the published DUT port description field is correct
-            assert nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_port_desc'] == \
-                config_facts['PORT'][k]['description'], (
-                "LLDP neighbor port description mismatch for interface '{}'. "
-                "Expected port description from config_facts: '{}', but got from LLDP: '{}'."
-            ).format(
-                neighbor_interface,
-                config_facts['PORT'][k]['description'],
-                nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_port_desc']
-            )
+        assert nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_port_desc'] == \
+            config_facts['PORT'][k]['description'], (
+            "LLDP neighbor port description mismatch for interface '{}'. "
+            "Expected port description from config_facts: '{}', but got from LLDP: '{}'."
+        ).format(
+            neighbor_interface,
+            config_facts['PORT'][k]['description'],
+            nei_lldp_facts['ansible_lldp_facts'][neighbor_interface]['neighbor_port_desc']
+        )
 
 
-def test_lldp_neighbor(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost, eos, sonic,
-                       collect_techsupport_all_duts, loganalyzer, enum_frontend_asic_index, tbinfo, request):
+def test_lldp_neighbor(duthosts, enum_rand_one_per_hwsku_frontend_hostname,
+                       localhost, nbrhosts, eos, sonic,
+                       collect_techsupport_all_duts, loganalyzer,
+                       enum_frontend_asic_index, tbinfo, request):
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     if loganalyzer:
@@ -253,16 +384,19 @@ def test_lldp_neighbor(duthosts, enum_rand_one_per_hwsku_frontend_hostname, loca
             ".*ERR syncd#syncd: :- process_on_fdb_event: FDB notification was \
                 not sent since it contain invalid OIDs, bug.*",
         ])
-    check_lldp_neighbor(duthost, localhost, eos, sonic, collect_techsupport_all_duts,
+    check_lldp_neighbor(duthost, localhost, nbrhosts, eos, sonic,
+                        collect_techsupport_all_duts,
                         enum_frontend_asic_index, tbinfo, request)
 
 
 @pytest.mark.disable_loganalyzer
-def test_lldp_neighbor_post_swss_reboot(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost, eos,
-                                        sonic, collect_techsupport_all_duts, enum_frontend_asic_index,
-                                        tbinfo, request, restart_swss_container):
+def test_lldp_neighbor_post_swss_reboot(
+        duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost,
+        nbrhosts, eos, sonic, collect_techsupport_all_duts,
+        enum_frontend_asic_index, tbinfo, request, restart_swss_container):
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-    check_lldp_neighbor(duthost, localhost, eos, sonic, collect_techsupport_all_duts,
+    check_lldp_neighbor(duthost, localhost, nbrhosts, eos, sonic,
+                        collect_techsupport_all_duts,
                         enum_frontend_asic_index, tbinfo, request)
 
 
@@ -291,7 +425,8 @@ def get_expected_chassis_mac(duthost, asic, tbinfo):
             return config_facts['DEVICE_METADATA']['localhost']['mac'].lower()
     else:
         mgmt_alias = duthost.get_extended_minigraph_facts(tbinfo)["minigraph_mgmt_interface"]["alias"]
-        return duthost.get_dut_iface_mac(mgmt_alias).lower()
+        # The management interface belongs to the host namespace, not an ASIC.
+        return duthost.sonichost.get_dut_iface_mac(mgmt_alias).lower()
 
 
 def verify_lldp_table(duthost, intf_status_output, test_name=""):
@@ -309,27 +444,36 @@ def verify_lldp_table(duthost, intf_status_output, test_name=""):
     context = " {}".format(test_name) if test_name else ""
     logger.info("Verifying LLDP table{}".format(context))
 
-    # Get LLDP table output using show_and_parse for robust parsing
-    lldp_table_parsed = duthost.show_and_parse("show lldp table")
-    lldp_table_interfaces = set()
-    for entry in lldp_table_parsed:
-        interface = entry.get('localport', '')
-        # Filter out separator/footer lines that show_and_parse may include
-        if interface and not interface.startswith('-') and not interface.startswith('Total'):
-            lldp_table_interfaces.add(interface)
+    def _parse_lldp_table():
+        # Get LLDP table output using show_and_parse for robust parsing
+        lldp_table_parsed = duthost.show_and_parse("show lldp table")
+        ifaces = set()
+        for entry in lldp_table_parsed:
+            interface = entry.get('localport', '')
+            # Filter out separator/footer lines that show_and_parse may include
+            if interface and not interface.startswith('-') and not interface.startswith('Total'):
+                ifaces.add(interface)
+        return ifaces
 
-    logger.info("LLDP table interfaces{}: {}".format(context, sorted(lldp_table_interfaces)))
-    logger.info("LLDP table interfaces in total: {}".format(len(lldp_table_interfaces)))
+    lldp_table_interfaces = set()
+
+    def _eth0_in_lldp_table():
+        nonlocal lldp_table_interfaces
+        lldp_table_interfaces = _parse_lldp_table()
+        return 'eth0' in lldp_table_interfaces
 
     # On virtual/KVM testbeds, eth0 has no LLDP neighbor so it won't appear in the LLDP table
-    is_virtual = duthost.facts.get('asic_type', '') == 'vs'
-    if is_virtual:
+    if is_virtual_platform(duthost):
+        lldp_table_interfaces = _parse_lldp_table()
         if 'eth0' not in lldp_table_interfaces:
             logger.info("eth0 not in LLDP table (expected on virtual/KVM testbed){}"
                         .format(context))
     else:
-        pytest_assert('eth0' in lldp_table_interfaces,
+        pytest_assert(wait_until(10, 1, 0, _eth0_in_lldp_table),
                       "eth0 is missing from LLDP table{}".format(context))
+
+    logger.info("LLDP table interfaces{}: {}".format(context, sorted(lldp_table_interfaces)))
+    logger.info("LLDP table interfaces in total: {}".format(len(lldp_table_interfaces)))
 
     # For LLDP table comparison: exclude eth0 from lldp_table, exclude PortChannels and admin down from intf_status
     lldp_table_interfaces_no_eth0 = lldp_table_interfaces - {'eth0'}
@@ -337,7 +481,9 @@ def verify_lldp_table(duthost, intf_status_output, test_name=""):
     # Filter intf_status_output: exclude PortChannel interfaces and admin down interfaces
     intf_status_filtered_for_lldp = {
         intf['interface'] for intf in intf_status_output
-        if not intf['interface'].startswith('PortChannel') and intf['admin'].lower() == 'up'
+        if not intf['interface'].startswith('PortChannel') and
+        not intf['alias'].startswith('Recirc') and
+        intf['admin'].lower() == 'up'
     }
 
     missing_in_lldp_table = intf_status_filtered_for_lldp - lldp_table_interfaces_no_eth0
@@ -399,8 +545,7 @@ def verify_lldpcli_interfaces(duthost, asic, intf_status_output, test_name=""):
     logger.info("lldpcli interfaces in total: {}".format(len(lldpcli_interfaces)))
 
     # On virtual/KVM testbeds, eth0 may not appear in lldpcli
-    is_virtual = duthost.facts.get('asic_type', '') == 'vs'
-    if is_virtual:
+    if is_virtual_platform(duthost):
         if 'eth0' not in lldpcli_interfaces:
             logger.info("eth0 not in lldpcli interfaces (expected on virtual/KVM testbed){}"
                         .format(context))
@@ -421,12 +566,15 @@ def verify_lldpcli_interfaces(duthost, asic, intf_status_output, test_name=""):
             asic.asic_index, len(asic_ports)))
         intf_status_filtered_for_lldpcli = {
             intf['interface'] for intf in intf_status_output
-            if not intf['interface'].startswith('PortChannel') and intf['interface'] in asic_ports
+            if not intf['interface'].startswith('PortChannel') and
+            not intf['alias'].startswith('Recirc') and
+            intf['interface'] in asic_ports
         }
     else:
         intf_status_filtered_for_lldpcli = {
             intf['interface'] for intf in intf_status_output
-            if not intf['interface'].startswith('PortChannel')
+            if not intf['interface'].startswith('PortChannel') and
+            not intf['alias'].startswith('Recirc')
         }
 
     missing_in_lldpcli = intf_status_filtered_for_lldpcli - lldpcli_interfaces_no_eth0
@@ -475,8 +623,7 @@ def verify_lldpctl_facts(duthost, enum_frontend_asic_index, intf_status_output, 
     )['ansible_facts']
 
     # Verify eth0 is in lldpctl_facts (only on physical testbeds)
-    is_virtual = duthost.facts.get('asic_type', '') == 'vs'
-    if is_virtual:
+    if is_virtual_platform(duthost):
         if 'eth0' not in lldpctl_facts.get('lldpctl', {}):
             logger.info("eth0 not in lldpctl_facts (expected on virtual/KVM testbed){}"
                         .format(context))
@@ -493,7 +640,9 @@ def verify_lldpctl_facts(duthost, enum_frontend_asic_index, intf_status_output, 
     # Compare intf_status_output with lldpctl_facts interfaces (exclude PortChannels and admin down from intf_status)
     intf_status_filtered_for_lldpctl = {
         intf['interface'] for intf in intf_status_output
-        if not intf['interface'].startswith('PortChannel') and intf['admin'].lower() == 'up'
+        if not intf['interface'].startswith('PortChannel') and
+        not intf['alias'].startswith('Recirc') and
+        intf['admin'].lower() == 'up'
     }
 
     missing_in_lldpctl_facts = intf_status_filtered_for_lldpctl - lldpctl_facts_interfaces
@@ -682,7 +831,7 @@ def test_lldp_interfaces_config_reload(duthosts, enum_rand_one_per_hwsku_fronten
                       "No LLDP neighbors found before config reload")
 
         logger.info("Step 2: Performing config reload")
-        config_reload(duthost, safe_reload=True, check_intf_up_ports=True)
+        config_reload(duthost, safe_reload=True, check_intf_up_ports=True, wait_for_bgp=True)
 
         logger.info("Step 3: Waiting for system to stabilize after config reload")
         # Wait for LLDP to converge

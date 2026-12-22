@@ -2,6 +2,8 @@ import pytest
 import logging
 import random
 
+from tests.common.platform.interface_utils import check_interface_status_of_up_ports
+from tests.common.platform.processes_utils import wait_critical_processes
 from tests.common.utilities import wait_until
 from tests.common.helpers.assertions import pytest_assert
 
@@ -40,10 +42,28 @@ def save_reload_config(duthost):
                   "The telemetry not start after change subtype")
 
 
+def _wait_for_dut_stabilized(duthost):
+    duthost.critical_services_tracking_list()
+    pytest_assert(wait_until(360, 10, 0, duthost.critical_services_fully_started),
+                  "Not all critical services are fully started")
+    wait_critical_processes(duthost)
+    pytest_assert(wait_until(360, 10, 0, check_interface_status_of_up_ports, duthost),
+                  "Not all ports that are admin up are operationally up")
+
+    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+    bgp_neighbors = config_facts.get('BGP_NEIGHBOR', {})
+    if bgp_neighbors:
+        pytest_assert(
+            wait_until(360, 10, 0, duthost.check_bgp_session_state, bgp_neighbors),
+            "bgp sessions {} are not up".format(bgp_neighbors)
+        )
+
+
 @pytest.fixture
-def enable_zmq(duthost):
+def enable_zmq(duthosts, rand_one_dut_hostname):
+    duthost = duthosts[rand_one_dut_hostname]
     command = 'sonic-db-cli CONFIG_DB hget "DEVICE_METADATA|localhost" subtype'
-    subtype = duthost.shell(command, module_ignore_errors=True)["stdout"]
+    subtype = duthost.shell(command, module_ignore_errors=True)["stdout"].strip()
     logger.debug("subtype: {}".format(subtype))
 
     # the device already enable SmartSwitch
@@ -55,33 +75,28 @@ def enable_zmq(duthost):
     command = 'sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" subtype SmartSwitch'
     result = duthost.shell(command, module_ignore_errors=True)
     logger.debug("set subtype subtype: {}".format(result))
-    save_reload_config(duthost)
-
-    pytest_assert(wait_until(360, 10, 120, duthost.critical_services_fully_started),
-                  "Not all critical services are fully started")
-
-    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
-    bgp_neighbors = config_facts.get('BGP_NEIGHBOR', {})
-    pytest_assert(
-        wait_until(360, 10, 0, duthost.check_bgp_session_state, bgp_neighbors),
-        "bgp sessions {} are not up".format(bgp_neighbors)
-    )
-
-    yield
-
-    # revert change
-    command = 'sonic-db-cli CONFIG_DB hdel "DEVICE_METADATA|localhost" subtype'
-    result = duthost.shell(command, module_ignore_errors=True)
-    logger.debug("revert subtype subtype: {}".format(result))
-    save_reload_config(duthost)
+    try:
+        save_reload_config(duthost)
+        _wait_for_dut_stabilized(duthost)
+        yield
+    finally:
+        # revert change
+        if subtype:
+            command = 'sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" subtype {}'.format(subtype)
+        else:
+            command = 'sonic-db-cli CONFIG_DB hdel "DEVICE_METADATA|localhost" subtype'
+        result = duthost.shell(command, module_ignore_errors=True)
+        logger.debug("revert subtype subtype: {}".format(result))
+        save_reload_config(duthost)
+        _wait_for_dut_stabilized(duthost)
 
 
 def gnmi_set(duthost, ptfhost, delete_list, update_list, replace_list):
     ip = duthost.mgmt_ip
     port = 8080
-    cmd = '/root/env-python3/bin/python /root/gnxi/gnmi_cli_py/py_gnmicli.py '
-    cmd += '--timeout 30 --notls '
-    cmd += '--notls '
+    cmd = ('timeout --kill-after=5s 60s /root/env-python3/bin/python '
+           '/root/gnxi/gnmi_cli_py/py_gnmicli.py ')
+    cmd += '--timeout 30 -g -o example.com '
     cmd += '-t %s -p %u ' % (ip, port)
     cmd += '-xo sonic-db '
     cmd += '-m set-update '
@@ -108,6 +123,8 @@ def gnmi_set(duthost, ptfhost, delete_list, update_list, replace_list):
     cmd += ' '
     cmd += '--value ' + xvalue
     output = ptfhost.shell(cmd, module_ignore_errors=True)
+    pytest_assert(output.get('rc') == 0,
+                  "gNMI command failed: {}".format(output))
     error = "GRPC error\n"
     if error in output['stdout']:
         result = output['stdout'].split(error, 1)
@@ -118,10 +135,11 @@ def gnmi_set(duthost, ptfhost, delete_list, update_list, replace_list):
 def test_gnmi_zmq(duthosts,
                   rand_one_dut_hostname,
                   ptfhost,
+                  setup_gnmi_tls,
                   enable_zmq):
     duthost = duthosts[rand_one_dut_hostname]
 
-    command = 'ps -auxww | grep "/usr/sbin/telemetry -logtostderr --noTLS --port 8080"'
+    command = 'ps -auxww | grep "/usr/sbin/telemetry.*--port 8080"'
     gnmi_process = duthost.shell(command, module_ignore_errors=True)["stdout"]
     logger.debug("gnmi_process: {}".format(gnmi_process))
 

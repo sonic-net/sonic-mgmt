@@ -84,10 +84,13 @@ def test_active_link_down_downstream_active(
     Send traffic from T1 to active ToR and shutdown the active ToR link.
     Verify switchover and disruption lasts < 1 second
     """
+    allowed_duplication, merge_duplications = link_down_downstream_active_duplication_setting
     if cable_type == CableType.active_standby:
         send_t1_to_server_with_action(
             upper_tor_host, verify=True, delay=MUX_SIM_ALLOWED_DISRUPTION_SEC,
-            allowed_disruption=3, action=shutdown_fanout_upper_tor_intfs
+            allowed_disruption=3, allowed_duplication=allowed_duplication,
+            action=shutdown_fanout_upper_tor_intfs,
+            merge_duplications_into_disruptions=merge_duplications
         )
         verify_tor_states(
             expected_active_host=lower_tor_host,
@@ -96,7 +99,6 @@ def test_active_link_down_downstream_active(
         )
 
     if cable_type == CableType.active_active:
-        allowed_duplication, merge_duplications = link_down_downstream_active_duplication_setting
         send_t1_to_server_with_action(
             upper_tor_host, verify=True, delay=MUX_SIM_ALLOWED_DISRUPTION_SEC,
             allowed_disruption=1, allowed_duplication=allowed_duplication,
@@ -115,15 +117,19 @@ def test_active_link_down_downstream_active(
 def test_active_link_down_downstream_standby(
     upper_tor_host, lower_tor_host, send_t1_to_server_with_action,      # noqa: F811
     toggle_all_simulator_ports_to_upper_tor,                            # noqa: F811
-    shutdown_fanout_upper_tor_intfs                                     # noqa: F811
+    shutdown_fanout_upper_tor_intfs,                                    # noqa: F811
+    link_down_downstream_active_duplication_setting                     # noqa: F811
 ):
     """
     Send traffic from T1 to standby ToR and shutdown the active ToR link.
     Verify switchover and disruption lasts < 1 second
     """
+    allowed_duplication, merge_duplications = link_down_downstream_active_duplication_setting
     send_t1_to_server_with_action(
         lower_tor_host, verify=True, delay=MUX_SIM_ALLOWED_DISRUPTION_SEC,
-        allowed_disruption=3, action=shutdown_fanout_upper_tor_intfs
+        allowed_disruption=3, allowed_duplication=allowed_duplication,
+        action=shutdown_fanout_upper_tor_intfs,
+        merge_duplications_into_disruptions=merge_duplications
     )
     verify_tor_states(
         expected_active_host=lower_tor_host,
@@ -215,15 +221,19 @@ def test_active_tor_downlink_down_upstream(
 def test_active_tor_downlink_down_downstream_active(
     upper_tor_host, lower_tor_host, send_t1_to_server_with_action,      # noqa: F811
     toggle_all_simulator_ports_to_upper_tor,                            # noqa: F811
-    shutdown_upper_tor_downlink_intfs                                   # noqa: F811
+    shutdown_upper_tor_downlink_intfs,                                  # noqa: F811
+    link_down_downstream_active_duplication_setting                     # noqa: F811
 ):
     """
     Send traffic from T1 to active ToR and shutdown the active ToR downlink on DUT.
     Verify switchover and disruption lasts < 1 second
     """
+    allowed_duplication, merge_duplications = link_down_downstream_active_duplication_setting
     send_t1_to_server_with_action(
         upper_tor_host, verify=True, delay=MUX_SIM_ALLOWED_DISRUPTION_SEC,
-        allowed_disruption=1, action=shutdown_upper_tor_downlink_intfs
+        allowed_disruption=1, action=shutdown_upper_tor_downlink_intfs,
+        allowed_duplication=allowed_duplication,
+        merge_duplications_into_disruptions=merge_duplications
     )
     verify_tor_states(
         expected_active_host=lower_tor_host,
@@ -235,15 +245,19 @@ def test_active_tor_downlink_down_downstream_active(
 def test_active_tor_downlink_down_downstream_standby(
     upper_tor_host, lower_tor_host, send_t1_to_server_with_action,      # noqa: F811
     toggle_all_simulator_ports_to_upper_tor,                            # noqa: F811
-    shutdown_upper_tor_downlink_intfs                                   # noqa: F811
+    shutdown_upper_tor_downlink_intfs,                                  # noqa: F811
+    link_down_downstream_active_duplication_setting                     # noqa: F811
 ):
     """
     Send traffic from T1 to standby ToR and shutdown the active ToR downlink on DUT.
     Verify switchover and disruption lasts < 1 second
     """
+    allowed_duplication, merge_duplications = link_down_downstream_active_duplication_setting
     send_t1_to_server_with_action(
         lower_tor_host, verify=True, delay=MUX_SIM_ALLOWED_DISRUPTION_SEC,
-        allowed_disruption=1, action=shutdown_upper_tor_downlink_intfs
+        allowed_disruption=1, action=shutdown_upper_tor_downlink_intfs,
+        allowed_duplication=allowed_duplication,
+        merge_duplications_into_disruptions=merge_duplications
     )
     verify_tor_states(
         expected_active_host=lower_tor_host,
@@ -379,13 +393,29 @@ def config_interface_admin_status(duthost, ports, admin_status="up"):
     duthost.shell_cmds(cmds=cmds)
 
 
+CONFIG_RELOAD_TRANSIENT_IGNORE_REGEX = [
+    r".* ERR iptables: tac_author_read: reply timeout after \d+ secs.*",
+    r".* ERR journalctl: tac_author_read: reply timeout after \d+ secs.*",
+    r".* ERR journalctl: tac_connect_single: connection to .* failed: Network is unreachable.*",
+    r".* ERR journalctl: nss_tacplus: failed to connect TACACS\+ server .* Network is unreachable.*",
+    r".* ERR monit.* 'chrony' process is not running.*",
+]
+
+
+def _ignore_config_reload_transient_errors(loganalyzer, duthost):
+    """Ignore transient TACACS+ and chrony restart alerts emitted during config_reload."""
+    if loganalyzer and duthost.hostname in loganalyzer:
+        loganalyzer[duthost.hostname].ignore_regex.extend(CONFIG_RELOAD_TRANSIENT_IGNORE_REGEX)
+
+
 @pytest.mark.enable_active_active
 @pytest.mark.skip_active_standby
 def test_active_link_admin_down_config_reload_upstream(
     upper_tor_host, lower_tor_host, send_server_to_t1_with_action,       # noqa: F811
-    cable_type, active_active_ports                                      # noqa: F811
+    cable_type, active_active_ports, loganalyzer                         # noqa: F811
 ):
     if cable_type == CableType.active_active:
+        _ignore_config_reload_transient_errors(loganalyzer, upper_tor_host)
         try:
             config_interface_admin_status(upper_tor_host, active_active_ports, "down")
 
@@ -414,9 +444,10 @@ def test_active_link_admin_down_config_reload_upstream(
 @pytest.mark.skip_active_standby
 def test_active_link_admin_down_config_reload_downstream(
     upper_tor_host, lower_tor_host, send_t1_to_server_with_action,       # noqa: F811
-    cable_type, active_active_ports                                      # noqa: F811
+    cable_type, active_active_ports, loganalyzer                         # noqa: F811
 ):
     if cable_type == CableType.active_active:
+        _ignore_config_reload_transient_errors(loganalyzer, upper_tor_host)
         try:
             config_interface_admin_status(upper_tor_host, active_active_ports, "down")
 

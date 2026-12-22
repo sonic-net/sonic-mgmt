@@ -3,6 +3,7 @@ import time
 import threading
 import yaml
 import json
+import ipaddress
 import random
 import logging
 import os
@@ -16,12 +17,14 @@ from six.moves import queue
 
 import pytest
 
+from tests.common.platform.interface_utils import check_interface_status_of_up_ports
 from tests.common.fixtures.ptfhost_utils import copy_ptftests_directory  # noqa: F401
 from tests.common.fixtures.ptfhost_utils import change_mac_addresses  # noqa: F401
 from tests.ptf_runner import ptf_runner
 from tests.common.utilities import wait_until
 from tests.common.reboot import reboot
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.storage_backend.backend_utils import skip_test_module_over_backend_topologies  # noqa: F401
 
 """
     During vrf testing, a vrf basic configuration need to be setup before any tests,
@@ -240,7 +243,12 @@ def check_bgp_facts(duthost, cfg_facts):
     return all(result.values())
 
 
-def setup_vrf_cfg(duthost, localhost, cfg_facts):
+def check_bgp_vrf_removed(duthost, dut_asn, vrf):
+    running_cfg = duthost.shell("vtysh -c 'show running-config'")['stdout']
+    return "router bgp {} vrf {}".format(dut_asn, vrf) not in running_cfg
+
+
+def setup_vrf_cfg(duthost, localhost, cfg_facts, tbinfo):
     """
     setup vrf configuration on dut before test suite
     """
@@ -259,6 +267,37 @@ def setup_vrf_cfg(duthost, localhost, cfg_facts):
 
     cfg_t0.pop("config_port_indices", None)
 
+    # Align BGP tables with sonic-bgp-global / sonic-bgp-neighbor YANG on the DUT image.
+    router_id = None
+    for loopback in cfg_t0.get("LOOPBACK_INTERFACE", {}):
+        loopback_items = loopback.split("|")
+        if len(loopback_items) == 2 and loopback_items[0] == "Loopback0":
+            ipaddr = ipaddress.ip_address(loopback_items[1].split("/")[0])
+            if isinstance(ipaddr, ipaddress.IPv4Address):
+                router_id = str(ipaddr)
+                break
+
+    if router_id is None:
+        pytest.fail(
+            "Loopback0 IPv4 not found in LOOPBACK_INTERFACE; "
+            "cannot set BGP_GLOBALS router_id from cfg_facts"
+        )
+
+    dut_asn = tbinfo["topo"]["properties"]["configuration_properties"]["common"]["dut_asn"]
+
+    for bgp_neighbor in cfg_t0.get("BGP_NEIGHBOR", {}):
+        cfg_t0["BGP_NEIGHBOR"][bgp_neighbor].pop("nhopself", None)
+        cfg_t0["BGP_NEIGHBOR"][bgp_neighbor].pop("rrclient", None)
+        cfg_t0["BGP_NEIGHBOR"][bgp_neighbor]["neighbor"] = bgp_neighbor
+
+    if "BGP_GLOBALS" not in cfg_t0:
+        cfg_t0["BGP_GLOBALS"] = {}
+    for vrf_name in ("Vrf1", "Vrf2"):
+        if vrf_name not in cfg_t0["BGP_GLOBALS"]:
+            cfg_t0["BGP_GLOBALS"][vrf_name] = {}
+        cfg_t0["BGP_GLOBALS"][vrf_name]["router_id"] = router_id
+        cfg_t0["BGP_GLOBALS"][vrf_name]["local_asn"] = dut_asn
+
     # get members from Vlan1000, and move half of them to Vlan2000 in vrf basic cfg
     ports = get_vlan_members("Vlan1000", cfg_facts)
 
@@ -273,6 +312,10 @@ def setup_vrf_cfg(duthost, localhost, cfg_facts):
     duthost.shell("cp /tmp/config_db_vrf.json /etc/sonic/config_db.json")
 
     reboot(duthost, localhost)
+    pytest_assert(wait_until(180, 20, 0, duthost.critical_services_fully_started),
+                  ("Not all critical services started within the allotted time after reboot.\n"))
+    pytest_assert(wait_until(180, 20, 0, check_interface_status_of_up_ports, duthost),
+                  ("Not all admin-up ports are operationally up after reboot.\n"))
 
 
 def setup_vlan_peer(duthost, ptfhost, cfg_facts):
@@ -288,6 +331,11 @@ def setup_vlan_peer(duthost, ptfhost, cfg_facts):
     """
     vlan_peer_ips = {}
     vlan_peer_vrf2ns_map = {}
+
+    # Defensive: wipe any residue from a previously crashed run so that the
+    # macvlan/netns add commands below cannot fail with EEXIST and leave half
+    # the state behind (which is what produces leaks across runs).
+    cleanup_vlan_peer(ptfhost)
 
     for vlan in list(cfg_facts["VLAN"].keys()):
         ns = "ns" + vlan.strip("Vlan")
@@ -324,11 +372,73 @@ def setup_vlan_peer(duthost, ptfhost, cfg_facts):
     return vlan_peer_ips, vlan_peer_vrf2ns_map
 
 
-def cleanup_vlan_peer(ptfhost, vlan_peer_vrf2ns_map, vlan_peer_ips):
-    for _, vlan_peer_port in vlan_peer_ips.keys():
-        ptfhost.shell(f"ip link del e{vlan_peer_port}mv1 || true")
-    for vrf, ns in list(vlan_peer_vrf2ns_map.items()):
-        ptfhost.shell(f"ip netns del {ns}")
+def cleanup_vlan_peer(ptfhost, vlan_peer_vrf2ns_map=None, vlan_peer_ips=None):
+    """Tear down VRF VLAN-peer state that setup_vlan_peer / gen_vrf_*_file create
+    on the PTF host.
+
+    Failure to clean up macvlan children (e<N>mv1) and their namespaces (ns<vid>)
+    leaks an extra L3 endpoint that holds the same IP as the VLAN SVI's first
+    neighbor (e.g. 192.168.0.2/21 on Vlan1000). Because macvlan-bridge mode
+    forwards ARP requests for that IP to the child interface, the in-namespace
+    kernel answers with the macvlan's auto-assigned locally-administered MAC.
+    Any later test on the same testbed that legitimately uses the same neighbor
+    IP (e.g. tests/bgp/test_bgp_update_replication.py's route_injector pinned to
+    192.168.0.2) will then race two ARP answerers on every DUT probe and see
+    intermittent BGP flaps when the DUT's neighbor entry is overwritten.
+
+    This function is intentionally defensive:
+      * idempotent: missing interfaces/namespaces/files are not errors;
+      * discovery-based: it sweeps any e<N>mv<N>/ns<N> residue that this run
+        didn't track (e.g. left over from a previously killed run), so leaks
+        cannot accumulate across runs;
+      * file-aware: it removes the rendered /tmp/vrf*_neigh.txt and
+        /tmp/vrf*_fib.txt artifacts so they cannot be misread as live state by
+        the next test or by an operator triaging the PTF.
+    """
+    # 1) Remove tracked macvlan children + namespaces from this run.
+    if vlan_peer_ips:
+        for _, vlan_peer_port in vlan_peer_ips.keys():
+            ptfhost.shell("ip link del e{}mv1 || true".format(vlan_peer_port),
+                          module_ignore_errors=True)
+    if vlan_peer_vrf2ns_map:
+        for _, ns in list(vlan_peer_vrf2ns_map.items()):
+            ptfhost.shell("ip netns del {} || true".format(ns),
+                          module_ignore_errors=True)
+
+    # 2) Defensive sweep: any residue from a previously crashed/killed run.
+    ptfhost.shell(
+        "for d in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' "
+        "| awk -F'@' '{print $1}' | grep -E '^e[0-9]+mv[0-9]+$'); do "
+        "ip link del \"$d\" || true; done",
+        module_ignore_errors=True,
+    )
+    ptfhost.shell(
+        "for n in $(ip -o netns list 2>/dev/null | awk '{print $1}' "
+        "| grep -E '^ns[0-9]+$'); do ip netns del \"$n\" || true; done",
+        module_ignore_errors=True,
+    )
+
+    # 3) Remove generated PTF state files so stale neigh files cannot poison
+    # the next test's IP plan or mislead diagnostics. This list is the union of
+    # everything any class in tests/vrf/* writes under /tmp via gen_vrf_neigh_file,
+    # gen_vrf_fib_file, gen_specific_neigh_file, and the per-class shell scripts.
+    ptfhost.shell(
+        "rm -f "
+        # gen_vrf_neigh_file / gen_vrf_fib_file (test_vrf.py + test_vrf_attr.py)
+        "/tmp/vrf1_neigh.txt /tmp/vrf2_neigh.txt "
+        "/tmp/vrf1_fib.txt /tmp/vrf2_fib.txt "
+        # vrf_capacity tests
+        "/tmp/vrf_capability_fwd.txt "
+        # TestVrfAclRedirect (test_vrf.py)
+        "/tmp/pc01_neigh_ipv4.txt /tmp/pc01_neigh_ipv6.txt "
+        "/tmp/redirect_pc01_neigh_ipv4.txt /tmp/redirect_pc01_neigh_ipv6.txt "
+        # TestVrfUnbindIntf (test_vrf.py)
+        "/tmp/unbindvrf_neigh_1.txt /tmp/unbindvrf_neigh_2.txt "
+        "/tmp/unbindvrf_fib_1.txt /tmp/unbindvrf_fib_2.txt "
+        # TestVrfRebindIntf (test_vrf.py)
+        "/tmp/rebindvrf_vrf1_fib.txt",
+        module_ignore_errors=True,
+    )
 
 
 def gen_vrf_fib_file(
@@ -479,6 +589,18 @@ def cfg_facts(duthosts, rand_one_dut_hostname):
 
 
 def restore_config_db(localhost, duthost, ptfhost):
+    # PTF-side cleanup is independent of the DUT and is the source of cross-test
+    # ARP/MAC pollution if it leaks (see cleanup_vlan_peer docstring). Run it in
+    # a try/finally so a slow or failing DUT reboot below cannot skip it.
+    try:
+        cleanup_vlan_peer(
+            ptfhost,
+            g_vars.get('vlan_peer_vrf2ns_map', {}),
+            g_vars.get('vlan_peer_ips', {}),
+        )
+    except Exception as e:
+        logger.warning("PTF VRF cleanup raised an exception (continuing to DUT restore): %s", e)
+
     # In case something went wrong in previous reboot, wait until the DUT is accessible to ensure that
     # the `mv /etc/sonic/config_db.json.bak /etc/sonic/config_db.json` is executed on DUT.
     # If the DUT is still inaccessible after timeout, we may have already lose the DUT. Something sad happened.
@@ -488,17 +610,12 @@ def restore_config_db(localhost, duthost, ptfhost):
     duthost.shell("mv /etc/sonic/config_db.json.bak /etc/sonic/config_db.json")
     reboot(duthost, localhost)
 
-    cleanup_vlan_peer(
-        ptfhost,
-        g_vars["vlan_peer_vrf2ns_map"] if "vlan_peer_vrf2ns_map" in g_vars else {},
-        g_vars["vlan_peer_ips"] if "vlan_peer_ips" in g_vars else {},
-    )
-
 
 @pytest.fixture(scope="module", autouse=True)
 def setup_vrf(
-    tbinfo, duthosts, rand_one_dut_hostname, ptfhost, localhost, skip_test_module_over_backend_topologies
-):  # noqa: F811
+    tbinfo, duthosts, rand_one_dut_hostname, ptfhost, localhost,
+    skip_test_module_over_backend_topologies  # noqa: F811
+):
     duthost = duthosts[rand_one_dut_hostname]
 
     # backup config_db.json
@@ -514,7 +631,7 @@ def setup_vrf(
         duthost.critical_services = ["swss", "syncd", "database", "teamd", "bgp"]
         cfg_t0 = get_cfg_facts(duthost)  # generate cfg_facts for t0 topo
 
-        setup_vrf_cfg(duthost, localhost, cfg_t0)
+        setup_vrf_cfg(duthost, localhost, cfg_t0, tbinfo)
 
         # Generate cfg_facts for t0-vrf topo, should not use cfg_facts fixture here. Otherwise, the cfg_facts
         # fixture will be executed before setup_vrf and will have the original non-VRF config facts.
@@ -1049,7 +1166,11 @@ class TestVrfLoopbackIntf:
         duthost.shell("vtysh -c 'config terminal' -c 'router bgp {}'".format(dut_asn))
 
         # vrf1 args, vrf2 use the same as vrf1
-        peer_range = IPNetwork(cfg_facts["BGP_PEER_RANGE"]["BGPSLBPassive"]["ip_range"][0])
+        # BGP_PEER_RANGE keys in VRF topology config_db are stored as "<VRF>|<name>"
+        # e.g. "Vrf1|BGPSLBPassive". Derive the VRF name from VLAN_INTERFACE to avoid
+        # hardcoding and to stay consistent with how all other VRF-prefixed keys are handled.
+        vrf1 = cfg_facts["VLAN_INTERFACE"]["Vlan1000"]["vrf_name"]
+        peer_range = IPNetwork(cfg_facts["BGP_PEER_RANGE"]["{0}|BGPSLBPassive".format(vrf1)]["ip_range"][0])
         ptf_speaker_ip = IPNetwork("{}/{}".format(peer_range[1], peer_range.prefixlen))
         vlan_port = get_vlan_members("Vlan1000", cfg_facts)[0]
         vlan_peer_port = cfg_facts["config_port_indices"][vlan_port]
@@ -1137,10 +1258,13 @@ class TestVrfLoopbackIntf:
     @pytest.mark.usefixtures("setup_bgp_with_loopback")
     def test_bgp_with_loopback(self, duthosts, rand_one_dut_hostname, cfg_facts):
         duthost = duthosts[rand_one_dut_hostname]
-        peer_range = IPNetwork(cfg_facts["BGP_PEER_RANGE"]["BGPSLBPassive"]["ip_range"][0])
+        vrf1 = cfg_facts["VLAN_INTERFACE"]["Vlan1000"]["vrf_name"]
+        peer_range = IPNetwork(cfg_facts["BGP_PEER_RANGE"]["{0}|BGPSLBPassive".format(vrf1)]["ip_range"][0])
         ptf_speaker_ip = IPNetwork("{}/{}".format(peer_range[1], peer_range.prefixlen))
 
         for vrf in cfg_facts["VRF"]:
+            if vrf == "default":
+                continue
             bgp_info = json.loads(duthost.shell("vtysh -c 'show bgp vrf {} summary json'".format(vrf))["stdout"])
             # Verify bgp sessions are established
             assert (
@@ -1655,6 +1779,18 @@ class TestVrfDeletion:
                 for ip in ips:
                     duthost.shell("config interface ip add {} {}".format(intf, ip))
 
+        time.sleep(5)
+
+        for intf, ip_facts in list(g_vars["vrf_intfs"]["Vrf1"].items()):
+            if 'Vlan' not in intf:
+                continue
+            for ver, ips in list(ip_facts.items()):
+                for ip in ips:
+                    neigh_ip = ip.ip + 1
+                    ping_cmd = 'ping' if ip.version == 4 else 'ping6'
+                    duthost.shell("{} -I Vrf1 {} -c 1 -f -W1".format(ping_cmd,
+                                  neigh_ip), module_ignore_errors=True)
+
     @pytest.fixture(scope="class", autouse=True)
     def setup_vrf_deletion(self, duthosts, rand_one_dut_hostname, ptfhost, tbinfo, cfg_facts):
         duthost = duthosts[rand_one_dut_hostname]
@@ -1666,6 +1802,19 @@ class TestVrfDeletion:
         gen_vrf_neigh_file("Vrf1", ptfhost, render_file="/tmp/vrf1_neigh.txt")
 
         gen_vrf_neigh_file("Vrf2", ptfhost, render_file="/tmp/vrf2_neigh.txt")
+
+        # BGP must be deconfigured from Vrf1 before the VRF can be deleted.
+        # The SONiC CLI rejects 'config vrf del' while FRR still has
+        # 'router bgp <asn> vrf Vrf1' in its running config.
+        # BGP_NEIGHBOR entries remain in config_db so bgpcfgd will restore
+        # BGP automatically when Vrf1 is re-added in restore_vrf().
+        dut_asn = cfg_facts["DEVICE_METADATA"]["localhost"]["bgp_asn"]
+        duthost.shell(
+            "vtysh -c 'configure terminal' -c 'no router bgp {} vrf Vrf1'".format(dut_asn)
+        )
+
+        assert wait_until(30, 2, 0, check_bgp_vrf_removed, duthost, dut_asn, "Vrf1"), \
+            "BGP instance for Vrf1 was not removed from FRR running config within the expected time"
 
         duthost.shell("config vrf del Vrf1")
 

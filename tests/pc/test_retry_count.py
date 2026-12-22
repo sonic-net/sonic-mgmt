@@ -75,12 +75,20 @@ def verify_retry_count(hosts, expected_retry_count):
 
 
 @pytest.fixture(scope="function")
-def higher_retry_count_on_peers(request, duthost, nbrhosts, team_mode):
-    if request.config.getoption("neighbor_type") != "sonic":
+def higher_retry_count_on_peers(request, duthost, nbrhosts):
+    if request.config.getoption("neighbor_type") not in ("sonic", "csonic"):
         pytest.skip("Only supported with SONiC neighbor")
 
-    if teamd_mode == "unified":
-        config_and_delete_unified_process(duthost, True)
+    testcase = None
+    if hasattr(request, 'param'):
+        testcase = request.param
+    elif hasattr(request.node, "callspec"):
+        testcase = request.node.callspec.params.get("testcase", None)
+    elif hasattr(request.cls, "testcase"):
+        testcase = request.cls.testcase
+
+    if testcase == "multi_process":
+        config_and_delete_multip_process(duthost, True)
 
     featureCheckResult = nbrhosts[list(nbrhosts.keys())[0]]['host'].command(
             "sudo config portchannel retry-count get PortChannel1", module_ignore_errors=True)
@@ -103,13 +111,13 @@ def higher_retry_count_on_peers(request, duthost, nbrhosts, team_mode):
     pytest_assert(wait_until(90, 5, 0, verify_retry_count, [duthost], 3),
                   "Retry count on DUT has not been changed to 3.")
 
-    if teamd_mode == "unified":
-        config_and_delete_unified_process(duthost, False)
+    if testcase == "multi_process":
+        config_and_delete_multip_process(duthost, False)
 
 
 @pytest.fixture(scope="function")
 def higher_retry_count_on_dut(request, duthost, nbrhosts):
-    if request.config.getoption("neighbor_type") != "sonic":
+    if request.config.getoption("neighbor_type") not in ("sonic", "csonic"):
         pytest.skip("Only supported with SONiC neighbor")
 
     testcase = None
@@ -122,6 +130,12 @@ def higher_retry_count_on_dut(request, duthost, nbrhosts):
 
     if testcase == "multi_process":
         config_and_delete_multip_process(duthost, True)
+
+    # The neighbors must also support the retry count feature, since the test reads it back from them.
+    featureCheckResult = nbrhosts[list(nbrhosts.keys())[0]]['host'].command(
+            "sudo config portchannel retry-count get PortChannel1", module_ignore_errors=True)
+    if featureCheckResult["rc"] != 0:
+        pytest.skip("SONiC neighbor isn't running supported version of SONiC")
 
     cfg_facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
 
@@ -150,7 +164,7 @@ def higher_retry_count_on_dut(request, duthost, nbrhosts):
         config_and_delete_multip_process(duthost, False)
 
 @pytest.fixture(scope="function")
-def config_reload_on_cleanup(request, nbrhosts, duthost):
+def config_reload_on_cleanup(request, nbrhosts, duthost, loganalyzer):
     if request.config.getoption("enable_macsec"):
         pytest.skip("Skip for now, since config reload will disable macsec for future test cases")
 
@@ -158,7 +172,7 @@ def config_reload_on_cleanup(request, nbrhosts, duthost):
 
     for nbr in list(nbrhosts.keys()):
         nbrhosts[nbr]['host'].command("sudo config reload -y")
-    config_reload(duthost, safe_reload=True)
+    config_reload(duthost, safe_reload=True, ignore_loganalyzer=loganalyzer)
 
 
 def log_lacpdu_packets(duthost, save_path):

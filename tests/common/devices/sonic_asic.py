@@ -8,6 +8,7 @@ from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.cache_utils import sonic_asic_zone_getter
 from tests.common.helpers.constants import DEFAULT_NAMESPACE, NAMESPACE_PREFIX
 from tests.common.errors import RunAnsibleModuleFail
+from pytest_ansible.results import ModuleResult
 from tests.common.platform.ssh_utils import ssh_authorize_local_user
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,7 @@ class SonicAsic(object):
         self.ports = None
         self.queue_oid = set()
 
-        self.sonic_db_cli = "sonic-db-cli {}".format(self.cli_ns_option)
+        self.sonic_db_cli = "sonic-db-cli {}".format(self.cli_ns_option or "-s")
         self.ip_cmd = "sudo ip {}".format(self.cli_ns_option)
 
     def __str__(self):
@@ -143,6 +144,14 @@ class SonicAsic(object):
         Returns:
             [dict]: [the output of show interface status command]
         """
+        if self.sonichost.is_supervisor_node():
+            logger.debug("Skipping show_interface on supervisor node %s asic %s",
+                         self.sonichost.hostname, self.namespace)
+            return ModuleResult(ansible_facts={
+                "int_status": {},
+                "int_counter": {},
+                "ansible_interface_link_down_ports": [],
+            }, changed=False)
         complex_args['namespace'] = self.namespace
         return self.sonichost.show_interface(*module_args, **complex_args)
 
@@ -172,8 +181,9 @@ class SonicAsic(object):
         complex_args['namespace'] = self.namespace
         return self.sonichost.show_ipv6_interface(*module_args, **complex_args)
 
-    def run_sonic_db_cli_cmd(self, sonic_db_cmd):
-        cmd = "{} {}".format(self.sonic_db_cli, sonic_db_cmd)
+    def run_sonic_db_cli_cmd(self, sonic_db_cmd, authenticate=False):
+        auth_option = " --authenticate" if authenticate else ""
+        cmd = "{}{} {}".format(self.sonic_db_cli, auth_option, sonic_db_cmd)
         return self.sonichost.command(cmd, verbose=False)
 
     def run_redis_cli_cmd(self, redis_cmd):
@@ -285,7 +295,7 @@ class SonicAsic(object):
             ))
         except RunAnsibleModuleFail:
             return False
-        return not rc['failed']
+        return not rc.get('failed', False)
 
     def ping_v6(self, ipv6, count=1):
         """
@@ -307,7 +317,7 @@ class SonicAsic(object):
             ))
         except RunAnsibleModuleFail:
             return False
-        return not rc['failed']
+        return not rc.get('failed', False)
 
     def is_backend_portchannel(self, port_channel):
         mg_facts = self.sonichost.minigraph_facts(host=self.sonichost.hostname)['ansible_facts']
@@ -533,7 +543,7 @@ class SonicAsic(object):
             Queue OID
         """
         redis_cmd = [
-            "redis-cli", "-n", "2", "HGET", "COUNTERS_QUEUE_NAME_MAP",
+            "sonic-db-cli", '-s', "COUNTERS_DB", "HGET", "COUNTERS_QUEUE_NAME_MAP",
             "{}:{}".format(port, queue_num)
         ]
         queue_oid = next(iter(self.run_redis_cmd(redis_cmd)), None)
@@ -567,18 +577,22 @@ class SonicAsic(object):
                                             intf=interface_name,
                                             ip=ip_address))
 
-    def config_portchannel(self, pc_name, op):
-        return self.sonichost.shell("sudo config portchannel {ns} {op} {pc}"
-                                    .format(ns=self.cli_ns_option,
-                                            op=op,
-                                            pc=pc_name))
+    def config_portchannel(self, pc_name, op, fast_mode=False, fallback=False, min_links=1):
+        if op == "add":
+            return self.sonichost.command(f"sudo config portchannel {self.cli_ns_option} {op} "
+                                          f"--fast-rate {"true" if fast_mode else "false"} "
+                                          f"{"--fallback true" if fallback else ""} "
+                                          f"--min-links {min_links} "
+                                          f"{pc_name}")
+        else:
+            return self.sonichost.command(f"sudo config portchannel {self.cli_ns_option} {op} {pc_name}")
 
     def config_portchannel_member(self, pc_name, interface_name, op):
-        return self.sonichost.shell("sudo config portchannel {ns} member {op} {pc} {intf}"
-                                    .format(ns=self.cli_ns_option,
-                                            op=op,
-                                            pc=pc_name,
-                                            intf=interface_name))
+        return self.sonichost.command("sudo config portchannel {ns} member {op} {pc} {intf}"
+                                      .format(ns=self.cli_ns_option,
+                                              op=op,
+                                              pc=pc_name,
+                                              intf=interface_name))
 
     def get_portchannel_members(self, pc_name):
         """
@@ -699,9 +713,9 @@ class SonicAsic(object):
         else:
             def_rt_str = 'ROUTE_TABLE:::/0'
 
+        dump_cmd = self.sonichost.get_sonic_db_dump_command("APPL_DB", self.namespace)
         def_rt_entry = self.sonichost.shell(
-            "{} redis-dump -y -k \"{}\" --pretty".format(
-                self.ns_arg, def_rt_str))['stdout']
+            "{} -y -k \"{}\" --pretty".format(dump_cmd, def_rt_str))['stdout']
         if def_rt_entry is not None:
             def_rt_json = json.loads(def_rt_entry)
         return def_rt_json
@@ -744,20 +758,14 @@ class SonicAsic(object):
         return mapping.get(resource_type).get(route_tag, {}).get(count_type)
 
     def count_routes(self, ROUTE_TABLE_NAME):
-        ns_prefix = ""
-        if self.sonichost.is_multi_asic:
-            ns_prefix = '-n ' + str(self.namespace)
         return int(self.shell(
-            'sonic-db-cli {} ASIC_DB eval "return #redis.call(\'keys\', \'{}*\')" 0'
-            .format(ns_prefix, ROUTE_TABLE_NAME),
+            '{} ASIC_DB eval "return #redis.call(\'keys\', \'{}*\')" 0'
+            .format(self.sonic_db_cli, ROUTE_TABLE_NAME),
             module_ignore_errors=True, verbose=True)['stdout'])
 
     def get_route_key(self, ROUTE_TABLE_NAME):
-        ns_prefix = ""
-        if self.sonichost.is_multi_asic:
-            ns_prefix = '-n ' + str(self.namespace)
-        return self.shell('sonic-db-cli {} ASIC_DB eval "return redis.call(\'keys\', \'{}*\')" 0'
-                          .format(ns_prefix, ROUTE_TABLE_NAME), verbose=False)['stdout_lines']
+        return self.shell('{} ASIC_DB eval "return redis.call(\'keys\', \'{}*\')" 0'
+                          .format(self.sonic_db_cli, ROUTE_TABLE_NAME), verbose=False)['stdout_lines']
 
     def show_and_parse(self, show_cmd, **kwargs):
         return self.sonichost.show_and_parse("{}{}".format(self.ns_arg, show_cmd), **kwargs)

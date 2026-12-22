@@ -122,7 +122,7 @@ def is_route_flow_counter_supported(duthosts, tbinfo, enum_rand_one_per_hwsku_ho
     rand_selected_dut = duthosts[enum_rand_one_per_hwsku_hostname]
     if "t2" in tbinfo["topo"]["type"] or rand_selected_dut.is_multi_asic:
         pytest.skip("Skip test for T2 and multi-asic")
-    if rand_selected_dut.facts['asic_type'] == 'vs':
+    if rand_selected_dut.facts['asic_type'] in ['vs', 'nokia-vs']:
         # vs platform always set SAI capability to enabled, however, it does not really support all SAI atrributes.
         # Currently, vs platform does not support route flow counter.
         logger.info('Route flow counter is not supported on vs platform')
@@ -151,7 +151,7 @@ def get_route_flow_counter_capability(dut, route_flow_counter_capability):
         bool: True if capability is successfully retrieved from STATE DB
     """
     support = dut.shell(
-        'sudo sonic-db-cli STATE_DB HGET "FLOW_COUNTER_CAPABILITY_TABLE|route" support')['stdout'].strip()
+        'sudo sonic-db-cli -s STATE_DB HGET "FLOW_COUNTER_CAPABILITY_TABLE|route" support')['stdout'].strip()
     if support == 'true':
         route_flow_counter_capability.append(True)
     elif support == 'false':
