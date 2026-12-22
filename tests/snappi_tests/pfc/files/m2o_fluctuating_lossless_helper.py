@@ -304,12 +304,13 @@ def run_m2o_fluctuating_lossless_test(api,
         ingress_dut2, ingress_port2)[ingress_dut2.hostname][ingress_port2]
     total_rx_pkts = ingress_stats_1['rx_ok'] + ingress_stats_2['rx_ok']
 
-    if egress_duthost.facts['switch_type'] == "voq":
-        total_pkt_drop = ingress_stats_1['rx_drp'] + ingress_stats_2['rx_drp']
-    else:
+    # Lossy congestion drops may be counted at ingress (RX_DRP) or egress (TX_DRP)
+    # depending on the ASIC; a dropped packet is counted only once, so sum both.
+    total_pkt_drop = ingress_stats_1['rx_drp'] + ingress_stats_2['rx_drp']
+    if egress_duthost.facts['switch_type'] != "voq":
         egress_stats = get_interface_stats(
             egress_duthost, dut_tx_port)[egress_duthost.hostname][dut_tx_port]
-        total_pkt_drop = egress_stats['tx_drp']
+        total_pkt_drop += egress_stats['tx_drp']
     drop_percentage = 100.0 * total_pkt_drop / total_rx_pkts
 
     expected_bg_loss_percent = get_expected_bg_loss_percent(
@@ -633,15 +634,9 @@ def __gen_data_flow(testbed_config,
     elif '4 Background Flow 2 -> 0' in flow.name:
         ipv4.priority.dscp.phb.values = prio_dscp_map[flow_prio[3]]
     elif 'Test Flow 1 -> 0' in flow.name:
-        if ptype:
-            ipv4.priority.dscp.phb.values = prio_dscp_map[flow_prio[0]]
-        else:
-            ipv4.priority.dscp.phb.values = [flow_prio[0]]
+        ipv4.priority.dscp.phb.values = prio_dscp_map[flow_prio[0]]
     elif 'Test Flow 2 -> 0' in flow.name:
-        if ptype:
-            ipv4.priority.dscp.phb.values = prio_dscp_map[flow_prio[1]]
-        else:
-            ipv4.priority.dscp.phb.values = [flow_prio[1]]
+        ipv4.priority.dscp.phb.values = prio_dscp_map[flow_prio[1]]
     if ptype and len(ipv4.priority.dscp.phb.values) > 1:
         ipv4.priority.dscp.phb.values = ipv4.priority.dscp.phb.values[:1]
     ipv4.priority.dscp.ecn.value = ipv4.priority.dscp.ecn.CAPABLE_TRANSPORT_1

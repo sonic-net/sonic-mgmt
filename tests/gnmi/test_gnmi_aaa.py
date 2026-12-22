@@ -6,6 +6,13 @@ import time
 import pytest
 from pygnmi.client import gNMIException
 
+from tests.common.fixtures.gnmi_aaa import (  # noqa: F401
+    gnmi_aaa_case_boundary as _gnmi_aaa_case_boundary,
+)
+from tests.common.fixtures.gnmi_aaa import (  # noqa: F401
+    gnmi_aaa_role_tls,
+    gnmi_aaa_tls_owner,
+)
 from tests.common.fixtures.grpc_fixtures import (  # noqa: F401
     _restart_gnoi_server,
     gnmi_tls,
@@ -56,6 +63,14 @@ CONFIG_DB_GET_PATH = "sonic-db:CONFIG_DB/localhost/DEVICE_METADATA/localhost"
 CONFIG_DB_SET_PATH = "{}/cloudtype".format(CONFIG_DB_GET_PATH)
 AUDIT_GET_PATH = "/CONFIG_DB/localhost/DEVICE_METADATA/localhost"
 AUDIT_SET_PATH = "{}/cloudtype".format(AUDIT_GET_PATH)
+
+
+@pytest.fixture(autouse=True)
+def gnmi_aaa_case_boundary(request, gnmi_aaa_tls_owner, loganalyzer):  # noqa: F811
+    # Start the function log window before closing shared TLS at a transition.
+    # Autouse runs before other function fixtures, including fresh gnmi_tls.
+    # A usefixtures mark alone does not establish that dependency ordering.
+    _gnmi_aaa_case_boundary(request, gnmi_aaa_tls_owner)
 
 
 def _set_configdb(client):
@@ -199,8 +214,11 @@ def test_gnmi_audit_rate_limit(gnmi_tls):  # noqa: F811
         SET_METHOD,
         CLIENT_PRINCIPAL,
         expected_count=RATE_LIMIT_BURST + 1,
-        code="Unknown",
         path=AUDIT_SET_PATH,
+    )
+    pytest_assert(
+        all(record["code"] in ("PermissionDenied", "Unknown") for record in set_records),
+        "Expected role-denied Set records (Unknown on legacy servers), got: {}".format(set_records),
     )
     pytest_assert(
         all(record["suppressed"] == 0 for record in set_records),
@@ -234,14 +252,20 @@ def test_gnmi_audit_log_remote_forwarding(gnmi_tls, ptfhost, operation, method):
     duthost = gnmi_tls.duthost
     syslog_vrf = "mgmt" if is_mgmt_vrf_enabled(duthost) else None
 
-    with capture_remote_syslog(duthost, ptfhost.mgmt_ip, vrf=syslog_vrf) as (capture_result, capture_file):
+    use_ipv6 = duthost.get_mgmt_ip()["version"] == "v6"
+    destination = ptfhost.mgmt_ipv6 if use_ipv6 else ptfhost.mgmt_ip
+    pytest_assert(
+        destination,
+        "PTF has no {} management address for remote syslog".format("IPv6" if use_ipv6 else "IPv4"),
+    )
+    with capture_remote_syslog(duthost, ptfhost, destination, vrf=syslog_vrf) as (capture_result, capture_file):
         offset = get_audit_log_offset(duthost)
         with allure.step("Generate a {} audit record".format(method)):
             operation(gnmi_tls.pygnmi_client)
 
         with allure.step("Verify the remotely forwarded audit record"):
             local_records = wait_for_audit_record(duthost, offset, method, CLIENT_PRINCIPAL)
-            forwarded_payloads = read_syslog_payloads(duthost, capture_result, capture_file)
+            forwarded_payloads = read_syslog_payloads(ptfhost, capture_result, capture_file)
             pytest_assert(
                 any(RPC_COMPLETION_PREFIX in payload for payload in forwarded_payloads),
                 "No RPC_COMPLETION marker found in forwarded UDP packets",
@@ -373,18 +397,14 @@ UNMAPPED_CN_ROLE_CASES = [
     "role,operation,error_pattern",
     CAPABILITIES_ROLE_CASES + CONFIG_DB_ROLE_CASES + UNMAPPED_CN_ROLE_CASES,
 )
-def test_cn_role_access(gnmi_tls, role, operation, error_pattern):  # noqa: F811
+def test_cn_role_access(gnmi_aaa_role_tls, role, operation, error_pattern):  # noqa: F811
     """Verify generic and target-specific role authorization."""
-    duthost = gnmi_tls.duthost
-    role_key = "GNMI_CLIENT_CERT|{}".format(CLIENT_PRINCIPAL)
-    original_role = redis_hget(duthost, CONFIG_DB, role_key, "role@")
-    pytest_assert(original_role, "Client certificate role is not configured")
-    try:
-        _set_client_cert_role(duthost, role)
-        if error_pattern:
-            with pytest.raises(PygnmiClientError, match=error_pattern):
-                operation(gnmi_tls.pygnmi_client)
-        else:
-            operation(gnmi_tls.pygnmi_client)
-    finally:
-        _set_client_cert_role(duthost, original_role)
+    # Only role cases share TLS. Audit/rate-limit/default-auth cases keep the
+    # original fresh server lifecycle and observation windows.
+    duthost = gnmi_aaa_role_tls.duthost
+    _set_client_cert_role(duthost, role)
+    if error_pattern:
+        with pytest.raises(PygnmiClientError, match=error_pattern):
+            operation(gnmi_aaa_role_tls.pygnmi_client)
+    else:
+        operation(gnmi_aaa_role_tls.pygnmi_client)

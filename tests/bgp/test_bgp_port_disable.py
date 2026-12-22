@@ -26,31 +26,54 @@ def generate_iptables_rule():
     return iptables_rules
 
 
-def restart_caclmgrd(duthost):
-    def _check_caclmgrd_running():
-        command = 'pgrep -f -c caclmgrd'
-        return int(duthost.shell(command, module_ignore_errors=True)['stdout']) >= 1
+def restart_caclmgrd(duthost, asic=None):
+    expected_rules = generate_iptables_rule()
+    ns_prefix = asic.ns_arg.strip() if asic and asic.ns_arg else "sudo"
+    stable_checks = [0]
+
+    def _check_caclmgrd_ready():
+        # Wait until caclmgrd is running with no active child processes and the
+        # expected rules are present on two consecutive checks, covering both the
+        # startup and initial ConfigDB ACL update passes across namespaces.
+        cmd = (
+            'pid=$(systemctl show -p MainPID --value caclmgrd); '
+            '[ -n "$pid" ] && [ "$pid" -gt 0 ] && [ -z "$(pgrep -P "$pid")" ]'
+        )
+        if duthost.shell(cmd, module_ignore_errors=True)['rc'] != 0:
+            stable_checks[0] = 0
+            return False
+
+        res = duthost.command("{} iptables -S".format(ns_prefix), module_ignore_errors=True)
+        iptables_output = res.get("stdout_lines", []) if res.get("rc") == 0 else []
+        if all("-A OUTPUT {}".format(rule) in iptables_output for rule in expected_rules):
+            stable_checks[0] += 1
+            return stable_checks[0] >= 2
+        stable_checks[0] = 0
+        return False
 
     duthost.shell('sudo systemctl restart caclmgrd')
-    time.sleep(10)
-    pytest_assert(wait_until(20, 1, 0, _check_caclmgrd_running), "caclmgrd not running")
+    pytest_assert(wait_until(120, 3, 5, _check_caclmgrd_ready), "caclmgrd not ready")
 
 
-def setup_iptables_rule(duthost, action="add"):
+def setup_iptables_rule(duthost, action="add", asic=None):
     if action == "add":
-        restart_caclmgrd(duthost)
+        restart_caclmgrd(duthost, asic=asic)
     else:
         iptables_rules = generate_iptables_rule()
+        ns_prefix = asic.ns_arg.strip() if asic and asic.ns_arg else "sudo"
 
         # Dynamically construct and execute iptables deletion commands
         for rule in iptables_rules:
-            command = "sudo iptables -D OUTPUT {}".format(rule)
+            command = "{} iptables -D OUTPUT {}".format(ns_prefix, rule)
             duthost.shell(command)
 
 
-def verify_daemon_tcp_ports(duthost):
+def verify_daemon_tcp_ports(duthost, asic=None):
     # Capture local address/port to verify restrictions
-    netstat_outputs = duthost.shell("sudo netstat -tlnp |  awk '{print $4}'", module_ignore_errors=True)["stdout"]
+    ns_prefix = asic.ns_arg.strip() if asic and asic.ns_arg else "sudo"
+    netstat_outputs = duthost.shell(
+        "{} netstat -tlnp | awk '{{print $4}}'".format(ns_prefix), module_ignore_errors=True
+    )["stdout"]
     listening_ports = set()
     for address in netstat_outputs.splitlines():
         # Split at the last colon to separate the port from an IPv4 or IPv6 address.
@@ -66,9 +89,10 @@ def verify_daemon_tcp_ports(duthost):
         pytest_assert(port in listening_ports, "port {} is not accessable".format(port))
 
 
-def verify_iptables_rules_exist(duthost):
+def verify_iptables_rules_exist(duthost, asic=None):
     expected_rules = generate_iptables_rule()
-    iptables_output = duthost.command("sudo iptables -S")["stdout_lines"]
+    ns_prefix = asic.ns_arg.strip() if asic and asic.ns_arg else "sudo"
+    iptables_output = duthost.command("{} iptables -S".format(ns_prefix))["stdout_lines"]
 
     logger.info('iptables_output = {}'.format(iptables_output))
 
@@ -77,9 +101,11 @@ def verify_iptables_rules_exist(duthost):
         pytest_assert(command in iptables_output, "'{}' is missing".format(rule))
 
 
-def verify_port_accessibility_for_other_users(duthost, port, restrict=True):
+def verify_port_accessibility_for_other_users(duthost, port, restrict=True, asic=None):
     command = ('timeout 5s bash -c "until </dev/tcp/localhost/{}; do sleep 0.1; done" '
                '&& echo "success" || echo "fail"'.format(port))
+    if asic and asic.ns_arg:
+        command = '{} {}'.format(asic.ns_arg.strip(), command)
     output = duthost.shell(command)["stdout"]
     if restrict:
         pytest_assert("fail" in output, "Port {} is accessible by users other than FRR_USER_UID".format(port))
@@ -87,58 +113,79 @@ def verify_port_accessibility_for_other_users(duthost, port, restrict=True):
         pytest_assert("success" in output, "Port {} is not accessible".format(port))
 
 
-def verify_port_accessibility_fpmsyncd(duthost):
-    cmd = "docker exec -it bgp bash -c 'supervisorctl restart fpmsyncd'"
+def verify_port_accessibility_fpmsyncd(duthost, asic=None):
+    container = asic.get_docker_name("bgp") if asic else "bgp"
+    cmd = "docker exec {} supervisorctl restart fpmsyncd".format(container)
 
     duthost.command(cmd, module_ignore_errors=True)
     time.sleep(5)
 
     # verify the connection between fpmsyncd and zebra
-    cmd = 'sudo ss -tupn | grep 2620'
-    output = duthost.shell(cmd)['stdout']
+    ns_prefix = asic.ns_arg.strip() if asic and asic.ns_arg else "sudo"
+    cmd = '{} ss -tupn | grep 2620'.format(ns_prefix)
+    output = duthost.shell(cmd, module_ignore_errors=True)['stdout']
     logger.info("cmd = {}, output = {}".format(cmd, output))
     pytest_assert("fpmsyncd" in output and "zebra" in output, "Connection issue detected")
 
 
-def test_zebra_uid(duthost):
+def test_zebra_uid(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     uid_command = "ps -ef | grep /usr/lib/frr/zebra | grep -v grep | awk '{print $1}'"
     uid_output = duthost.shell(uid_command)["stdout"].strip()
     if not uid_output:
         pytest.fail("Failed to get zebra uid")
-    pytest_assert(uid_output == FRR_USER_UID, "uid output = {} are not equal to expected zebra uid = {}"
-                  .format(uid_output, FRR_USER_UID))
+    uids = uid_output.splitlines()
+    pytest_assert(all(uid == FRR_USER_UID for uid in uids),
+                  "uid output = {} are not equal to expected zebra uid = {}".format(uids, FRR_USER_UID))
 
 
-def test_daemon_tcp_port_access_restrictions(duthost):
-    verify_daemon_tcp_ports(duthost)
-    verify_iptables_rules_exist(duthost)
+def test_daemon_tcp_port_access_restrictions(
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index
+):
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+    asic = duthost.asic_instance(enum_rand_one_frontend_asic_index)
+    verify_daemon_tcp_ports(duthost, asic)
+    verify_iptables_rules_exist(duthost, asic)
     for port in UID_RESTRICTED_PORTS:
-        verify_port_accessibility_for_other_users(duthost, port)
-    verify_port_accessibility_fpmsyncd(duthost)
+        verify_port_accessibility_for_other_users(duthost, port, asic=asic)
+    verify_port_accessibility_fpmsyncd(duthost, asic)
 
 
-def test_iptables_rule_persistence(duthost):
-    restart_caclmgrd(duthost)
-    verify_daemon_tcp_ports(duthost)
-    verify_iptables_rules_exist(duthost)
+def test_iptables_rule_persistence(
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index
+):
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+    asic = duthost.asic_instance(enum_rand_one_frontend_asic_index)
+    restart_caclmgrd(duthost, asic=asic)
+    verify_daemon_tcp_ports(duthost, asic)
+    verify_iptables_rules_exist(duthost, asic)
     for port in UID_RESTRICTED_PORTS:
-        verify_port_accessibility_for_other_users(duthost, port)
-    verify_port_accessibility_fpmsyncd(duthost)
+        verify_port_accessibility_for_other_users(duthost, port, asic=asic)
+    verify_port_accessibility_fpmsyncd(duthost, asic)
 
 
-def test_add_remove_stress(duthost, restart_caclmgrd_after_stress_test):
+def test_add_remove_stress(
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index,
+    restart_caclmgrd_after_stress_test
+):
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+    asic = duthost.asic_instance(enum_rand_one_frontend_asic_index)
     for _ in range(10):  # Repeat the add/remove cycle
-        setup_iptables_rule(duthost, "remove")
-        verify_port_accessibility_fpmsyncd(duthost)
+        setup_iptables_rule(duthost, "remove", asic=asic)
+        verify_port_accessibility_fpmsyncd(duthost, asic)
 
-        setup_iptables_rule(duthost, "add")
+        setup_iptables_rule(duthost, "add", asic=asic)
         for port in UID_RESTRICTED_PORTS:
-            verify_port_accessibility_for_other_users(duthost, port)
-        verify_port_accessibility_fpmsyncd(duthost)
+            verify_port_accessibility_for_other_users(duthost, port, asic=asic)
+        verify_port_accessibility_fpmsyncd(duthost, asic)
 
 
 @pytest.fixture(scope="function")
-def restart_caclmgrd_after_stress_test(duthost):
+def restart_caclmgrd_after_stress_test(
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_rand_one_frontend_asic_index
+):
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+    asic = duthost.asic_instance(enum_rand_one_frontend_asic_index)
     yield
     # Ensure recovery action is always performed
-    duthost.shell('sudo systemctl restart caclmgrd')
+    restart_caclmgrd(duthost, asic=asic)

@@ -1,4 +1,5 @@
 import datetime
+import json
 import logging
 import pytest
 import time
@@ -8,7 +9,8 @@ from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.pfc_storm import PFCStorm
 from tests.common.helpers.pfcwd_helper import start_wd_on_ports, send_tx_egress, \
     shutdown_lag_members, restore_original_config
-from tests.common.helpers.pfcwd_helper import has_neighbor_device
+from tests.common.helpers.pfcwd_helper import has_neighbor_device, is_pfcwd_hw_recovery_enabled, \
+    get_pfcwd_hw_timers
 from tests.ptf_runner import ptf_runner
 from tests.common import constants
 from tests.common.dualtor.dual_tor_utils import is_tunnel_qos_remap_enabled, dualtor_ports  # noqa: F401
@@ -22,6 +24,36 @@ pytestmark = [
 ]
 
 logger = logging.getLogger(__name__)
+
+PFCWD_POLL_INTERVAL = 600
+
+
+def _read_pfcwd_config(duthost):
+    """Return the complete PFC_WD CONFIG_DB table for each ASIC namespace."""
+    config = {}
+    for asic in duthost.asics:
+        output = asic.command('redis-dump -d 4 --pretty -k "PFC_WD|*"')
+        table = json.loads(output['stdout'])
+        config[asic.namespace] = {key: entry.get('value', {}) for key, entry in table.items()}
+    return config
+
+
+@pytest.fixture
+def restore_pfcwd_poll_interval(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
+    """Restore the polling interval before stop_pfcwd restarts defaults."""
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+    if any(is_pfcwd_hw_recovery_enabled(asic) for asic in duthost.asics):
+        pytest.skip("Polling interval does not apply to hardware PFC watchdog")
+    original_config = _read_pfcwd_config(duthost)
+    yield duthost
+
+    duthost.command("pfcwd stop")
+    for asic in duthost.asics:
+        original_interval = original_config[asic.namespace].get('PFC_WD|GLOBAL', {}).get('POLL_INTERVAL')
+        if original_interval:
+            asic.run_sonic_db_cli_cmd('CONFIG_DB hset "PFC_WD|GLOBAL" POLL_INTERVAL {}'.format(original_interval))
+        else:
+            asic.run_sonic_db_cli_cmd('CONFIG_DB hdel "PFC_WD|GLOBAL" POLL_INTERVAL')
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -67,7 +99,7 @@ def ignore_expected_loganalyzer_exceptions(duthosts, rand_one_dut_hostname, loga
         loganalyzer[duthost.hostname].ignore_regex.extend(TacacsIgnoreRegex)
         if duthost.facts["asic_type"] == "vs":
             loganalyzer[duthost.hostname].ignore_regex.extend(KVMIgnoreRegex)
-        if duthost.facts["asic_type"] == "cisco-8000":
+        if duthost.facts["asic_type"] in ("cisco", "cisco-8000"):
             loganalyzer[duthost.hostname].ignore_regex.extend(Cisco8000IgnoreRegex)
 
 
@@ -328,7 +360,7 @@ def manage_lag_config(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinf
     port = list(ports.keys())[0]
 
     vm_host, neigh_port_channel, min_links = shutdown_lag_members(
-        duthost, port, tbinfo, nbrhosts, ports)
+        duthost, port, tbinfo, nbrhosts, ports, loganalyzer=loganalyzer)
 
     yield
 
@@ -352,6 +384,8 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         """
         restore_time = self.timers['pfc_wd_restore_time_large']
         detect_time = self.timers['pfc_wd_detect_time']
+        if self.is_hw_recovery:
+            detect_time, restore_time = get_pfcwd_hw_timers(dut, detect_time, restore_time, port)
 
         selected_test_ports = [self.pfc_wd['rx_port'][0]]
         test_ports_info = {self.pfc_wd['rx_port'][0]: self.pfc_wd}
@@ -450,7 +484,8 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         time.sleep(10)  # wait for the traffic to be processed
         pfcwd_stat_after_rx = parser_show_pfcwd_stat(dut, port, self.pfc_wd['queue_index'])
         logger.debug("pfcwd_stat_after_rx {}".format(pfcwd_stat_after_rx))
-        if asic_type != 'vs':
+        # Hardware recovery acts on the egress queue only: no RX counters.
+        if asic_type != 'vs' and not self.is_hw_recovery:
             # check count, drop: rx_drop_count; forward: rx_ok_count
             if self.rx_action == "drop":
                 rx_drop_count_init = int(pfcwd_stat_init[0]['rx_drop_count'])
@@ -474,8 +509,10 @@ class TestPfcwdFunc(SetupPfcwdFunc):
 
     def set_traffic_action(self, duthost, action):
         action = action if action != "dontcare" else "drop"
-        if duthost.facts["asic_type"] in ["mellanox", "cisco-8000", "marvell-teralynx"] \
-                or is_tunnel_qos_remap_enabled(duthost):
+        if duthost.facts["asic_type"] in ["mellanox", "cisco", "cisco-8000", "marvell-teralynx"] \
+                or is_tunnel_qos_remap_enabled(duthost) \
+                or self.is_hw_recovery:
+            # HW recovery is egress-only
             self.rx_action = "forward"
         else:
             self.rx_action = action
@@ -518,6 +555,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         self.rx_action = None
         self.tx_action = None
         self.is_dualtor = setup_dut_info['basicParams']['is_dualtor']
+        self.is_hw_recovery = is_pfcwd_hw_recovery_enabled(duthost)
 
         # skip the pytest when the device does not have neighbors
         # 'rx_port' being None indicates there are no ports available to receive frames for pfc storm
@@ -562,3 +600,39 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                 # Reset global ARP settings modified by resolve_arp
                 self.ptf.command("sysctl -w net.ipv4.conf.all.arp_ignore=0",
                                  module_ignore_errors=True)
+
+
+@pytest.mark.parametrize(
+    "detection_time,restoration_time,error_field",
+    [
+        (PFCWD_POLL_INTERVAL - 1, PFCWD_POLL_INTERVAL, "detection"),
+        (PFCWD_POLL_INTERVAL, PFCWD_POLL_INTERVAL - 1, "restoration"),
+        (PFCWD_POLL_INTERVAL, PFCWD_POLL_INTERVAL, None),
+    ],
+)
+def test_pfcwd_start_timer_validation(restore_pfcwd_poll_interval, detection_time, restoration_time, error_field):
+    """Verify pfcwd start enforces the configured polling interval (sonic-net/sonic-utilities#4898)."""
+    duthost = restore_pfcwd_poll_interval
+    duthost.command("pfcwd interval {}".format(PFCWD_POLL_INTERVAL))
+    original_config = _read_pfcwd_config(duthost)
+
+    command = "pfcwd start --action drop --restoration-time {} all {}".format(restoration_time, detection_time)
+    result = duthost.command(command, module_ignore_errors=True)
+
+    if error_field:
+        pytest_assert(result['rc'] != 0, "PFCWD accepted {} time below polling interval".format(error_field))
+        output = result['stdout'] + result['stderr']
+        expected_errors = [
+            "{} time = {}ms".format(error_field, PFCWD_POLL_INTERVAL - 1),
+            "smaller than the configured polling interval ({}ms)".format(PFCWD_POLL_INTERVAL),
+        ]
+        pytest_assert(all(error in output for error in expected_errors),
+                      "Expected validation error was not reported")
+        pytest_assert(_read_pfcwd_config(duthost) == original_config, "Rejected PFCWD start changed CONFIG_DB")
+        return
+
+    pytest_assert(not result['rc'], "PFCWD rejected timers equal to polling interval")
+    timers = {(entry.get("detection_time"), entry.get("restoration_time"))
+              for table in _read_pfcwd_config(duthost).values()
+              for key, entry in table.items() if key.startswith("PFC_WD|Ethernet")}
+    pytest_assert(timers == {(str(detection_time), str(restoration_time))}, "PFCWD start did not update CONFIG_DB")

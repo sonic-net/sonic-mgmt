@@ -10,7 +10,6 @@ from random import randint
 from collections import defaultdict
 from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.helpers.platform_api import bmc
-from tests.common.platform.device_utils import platform_api_conn, start_platform_api_service    # noqa: F401
 from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer, LogAnalyzerError, get_bughandler_instance
 from tests.common.utilities import is_ipv6_only_topology, wait_until, check_msg_in_syslog
 from log_messages import LOG_EXPECT_ACL_RULE_CREATE_RE, LOG_EXPECT_ACL_RULE_REMOVE_RE, LOG_EXCEPT_MIRROR_SESSION_REMOVE
@@ -208,9 +207,7 @@ def gre_version(duthosts, enum_rand_one_per_hwsku_hostname):
     asic_type = duthost.facts['asic_type']
     if asic_type in ["mellanox"]:
         SESSION_INFO['gre'] = 0x8949  # Mellanox specific
-    elif asic_type in ["barefoot"]:
-        SESSION_INFO['gre'] = 0x22EB  # barefoot specific
-    elif asic_type in ["cisco-8000", "marvell-teralynx"]:
+    elif asic_type in ["cisco", "cisco-8000", "marvell-teralynx"]:
         SESSION_INFO['gre'] = 0x88BE  # ERSPAN type-2
     else:
         SESSION_INFO['gre'] = 0x6558
@@ -238,7 +235,8 @@ def mirroring(duthosts, enum_rand_one_per_hwsku_hostname, neighbor_ip, mirror_se
     if is_ipv6_only_topology(tbinfo):
         SESSION_INFO['src_ip'] = IPV6_IPS['src_ip']
         SESSION_INFO['dst_ip'] = IPV6_IPS['dst_ip']
-        cmd = "redis-cli -n 4 hset \"MIRROR_SESSION|{}\" src_ip {} dst_ip {} dscp {} ttl {} type {} queue {}"
+        cmd = ("sonic-db-cli -s --authenticate CONFIG_DB hset "
+               "\"MIRROR_SESSION|{}\" src_ip {} dst_ip {} dscp {} ttl {} type {} queue {}")
 
     cmd = cmd.format(
         SESSION_INFO['name'],
@@ -373,8 +371,7 @@ def gen_dump_file(duthost, since):
     return tar_file
 
 
-def test_techsupport(request, config, duthosts, enum_rand_one_per_hwsku_hostname, skip_on_dpu,  # noqa F811
-                     platform_api_conn):     # noqa F811
+def test_techsupport(request, config, duthosts, enum_rand_one_per_hwsku_hostname, skip_on_dpu):  # noqa F811
     """
     test the "show techsupport" command in a loop
     :param config: fixture to configure additional setups_list on dut.
@@ -503,10 +500,13 @@ def commands_to_check(duthosts, enum_rand_one_per_hwsku_hostname):
         "evpn_cmds": add_asic_arg(" -n {}", cmds.evpn_cmds, num),
         "nat_cmds": cmds.nat_cmds,
         "bfd_cmds": add_asic_arg(" -n {}", cmds.bfd_cmds, num),
-        "redis_db_cmds": add_asic_arg("asic{} ", cmds.redis_db_cmds, num),
+        "redis_db_cmds": add_asic_arg("--netns asic{} ", cmds.redis_db_cmds, num),
         "misc_show_cmds": add_asic_arg("asic{} ", cmds.misc_show_cmds, num),
         "misc_cmds": cmds.misc_cmds,
     }
+
+    if re.match(r'.*(mlnx|nvidia).*simx.*', duthost.facts["platform"]):
+        cmds_to_check["show_platform_cmds"] = cmds.show_platform_cmds_simx
 
     if '201911' in duthost.os_version:
         docker_cmds = cmds.docker_cmds_201911
@@ -688,7 +688,9 @@ def test_techsupport_on_dpu(duthosts, enum_rand_one_per_hwsku_hostname):
 
     # amd elba dpu specific check; if not, default will be executed in else
     if duthost.facts['platform'] in ('arm64-elba-asic-flash128-r0'):
-        cmd_output = duthost.shell('redis-dump -d 6 -k "EEPROM_INFO|0x24" -y | grep Value')['stdout_lines'][0]
+        cmd_output = duthost.shell(
+            'sonic-db-dump -t unix_socket -n STATE_DB -k "EEPROM_INFO|0x24" -y | grep Value'
+        )['stdout_lines'][0]
         router_mac = cmd_output.split('"')[3]
         mac = '.'.join(re.findall('.{4}', router_mac.replace(':', '').lower()))
 
