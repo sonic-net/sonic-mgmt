@@ -144,6 +144,7 @@ ASIC_ENUM_FIXTURES = frozenset({
 
 pytest_plugins = ('tests.common.plugins.nasa_debug',
                   'tests.common.plugins.ptfadapter',
+                  'tests.common.plugins.redis_protection',
                   'tests.common.plugins.ansible_fixtures',
                   'tests.common.plugins.dut_monitor',
                   'tests.common.plugins.loganalyzer',
