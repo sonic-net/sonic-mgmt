@@ -83,37 +83,6 @@ def verify_all_routes_announce_to_neighs(dut_host, neigh_hosts, routes_dut, ip_v
     return True
 
 
-def get_settled_routes_on_neighbors(duthost, neigh_hosts, ip_ver, traffic_shift_community,
-                                    timeout=600, interval=10):
-    """
-    Return the routes announced to the neighbors once they have settled.
-
-    A TSB issued by the previous test may still be propagating, so the neighbors can hold
-    a partial route set or routes still tagged with the TSA community. Wait until every
-    neighbor has routes, none carry the TSA community, and two consecutive snapshots match.
-    If that does not happen in time, fall back to the latest snapshot.
-    """
-    snapshots = {"prev": None, "cur": None}
-
-    def _routes_settled():
-        snapshots["prev"] = snapshots["cur"]
-        snapshots["cur"] = parse_routes_on_neighbors(duthost, neigh_hosts, ip_ver)
-        for hostname, routes in snapshots["cur"].items():
-            if not routes:
-                logger.info("No ipv{} routes on {} yet".format(ip_ver, hostname))
-                return False
-            if traffic_shift_community and \
-                    any(traffic_shift_community in community for community in routes.values()):
-                logger.info("ipv{} routes on {} still carry the TSA community".format(ip_ver, hostname))
-                return False
-        return snapshots["prev"] == snapshots["cur"]
-
-    if not wait_until(timeout, interval, 0, _routes_settled):
-        logger.warning("ipv{} routes on neighbors did not settle in {}s, using the latest snapshot"
-                       .format(ip_ver, timeout))
-    return snapshots["cur"]
-
-
 def run_traffic_shift_cmd_on_dut(duthost, cmd, should_config_save=False):
     duthost.shell(cmd)
     if should_config_save:
@@ -149,6 +118,13 @@ def test_tsa(request, duthosts, nbrhosts, traffic_shift_community, tbinfo):
 
     # Initially make sure line cards are in BGP operational normal state
     initial_tsa_check_before_and_after_test(duthosts)
+
+    orig_v4_routes, orig_v6_routes = dict(), dict()
+    for duthost in frontend_nodes_per_hwsku:
+        # Get all routes on neighbors before doing TSA
+        orig_v4_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 4)
+        orig_v6_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 6)
+
     try:
         # Issue TSA on DUT
         with SafeThreadPoolExecutor(max_workers=8) as executor:
@@ -173,11 +149,18 @@ def test_tsa(request, duthosts, nbrhosts, traffic_shift_community, tbinfo):
             for duthost in frontend_nodes_per_hwsku:
                 executor.submit(run_traffic_shift_cmd_on_dut, duthost, "TSB")
 
+        for duthost in frontend_nodes_per_hwsku:
+            # Verify DUT is in normal state.
+            pytest_assert(wait_until(30, 5, 0, lambda: TS_NORMAL == get_traffic_shift_state(duthost, 'TSC no-stats')),
+                          "DUT is not in normal state")
+
+        # Wait until all routes are announced to neighbors so the next test starts from a clean state
+        verify_route_on_neighbors(frontend_nodes_per_hwsku, dut_nbrhosts, orig_v4_routes, orig_v6_routes)
         # Bring back line cards to the BGP operational normal state
         initial_tsa_check_before_and_after_test(duthosts)
 
 
-def test_tsb(request, duthosts, nbrhosts, traffic_shift_community, tbinfo):
+def test_tsb(request, duthosts, nbrhosts, tbinfo):
     """
     Test TSB.
     Establish BGP session between PTF and DUT, and verify all routes are announced to bgp monitor,
@@ -198,10 +181,8 @@ def test_tsb(request, duthosts, nbrhosts, traffic_shift_community, tbinfo):
         pytest_assert(wait_until(30, 5, 0, lambda: TS_NORMAL == get_traffic_shift_state(duthost, 'TSC no-stats')),
                       "DUT is not in normal state")
         # Get all routes on neighbors before doing TSA
-        orig_v4_routes[duthost] = get_settled_routes_on_neighbors(
-            duthost, dut_nbrhosts[duthost], 4, traffic_shift_community)
-        orig_v6_routes[duthost] = get_settled_routes_on_neighbors(
-            duthost, dut_nbrhosts[duthost], 6, traffic_shift_community)
+        orig_v4_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 4)
+        orig_v6_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 6)
 
     # Shift traffic away using TSA
     with SafeThreadPoolExecutor(max_workers=8) as executor:
@@ -229,8 +210,7 @@ def test_tsb(request, duthosts, nbrhosts, traffic_shift_community, tbinfo):
     initial_tsa_check_before_and_after_test(duthosts)
 
 
-def test_tsa_b_c_with_no_neighbors(request, duthosts, nbrhosts, core_dump_and_config_check,
-                                   traffic_shift_community, tbinfo):
+def test_tsa_b_c_with_no_neighbors(request, duthosts, nbrhosts, core_dump_and_config_check, tbinfo):
     """
     Test TSA, TSB, TSC with no neighbors on ASIC0 in case of multi-asic and single-asic.
     """
@@ -255,10 +235,8 @@ def test_tsa_b_c_with_no_neighbors(request, duthosts, nbrhosts, core_dump_and_co
     try:
         for duthost in frontend_nodes_per_hwsku:
             # Get all routes on neighbors before doing TSA
-            orig_v4_routes[duthost] = get_settled_routes_on_neighbors(
-                duthost, dut_nbrhosts[duthost], 4, traffic_shift_community)
-            orig_v6_routes[duthost] = get_settled_routes_on_neighbors(
-                duthost, dut_nbrhosts[duthost], 6, traffic_shift_community)
+            orig_v4_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 4)
+            orig_v6_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 6)
 
         for duthost in frontend_nodes_per_hwsku:
             # Remove the Neighbors for the particular BGP instance
@@ -335,10 +313,8 @@ def test_tsa_tsb_with_config_reload(request, duthosts, nbrhosts, traffic_shift_c
     try:
         for duthost in frontend_nodes_per_hwsku:
             # Get all routes on neighbors before doing TSA
-            orig_v4_routes[duthost] = get_settled_routes_on_neighbors(
-                duthost, dut_nbrhosts[duthost], 4, traffic_shift_community)
-            orig_v6_routes[duthost] = get_settled_routes_on_neighbors(
-                duthost, dut_nbrhosts[duthost], 6, traffic_shift_community)
+            orig_v4_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 4)
+            orig_v6_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 6)
 
         # Issue TSA on DUT
         with SafeThreadPoolExecutor(max_workers=8) as executor:
@@ -390,6 +366,9 @@ def test_tsa_tsb_with_config_reload(request, duthosts, nbrhosts, traffic_shift_c
 def test_load_minigraph_with_traffic_shift_away(request, duthosts, nbrhosts, traffic_shift_community, tbinfo):
     """
     Test load_minigraph --traffic-shift-away
+    This covers the combined minigraph+golden config path: load_minigraph runs with -t and with -o, so
+    golden_config_db.json (tsa_enabled=true, plus any golden-only config such as BGP confederation) is
+    applied on top of the minigraph.
     Verify all routes are announced to bgp monitor, and only loopback routes are announced to neighs
     """
     frontend_nodes_per_hwsku = get_frontend_nodes_per_hwsku(duthosts, request)
@@ -414,31 +393,27 @@ def test_load_minigraph_with_traffic_shift_away(request, duthosts, nbrhosts, tra
         if not check_tsa_persistence_support(duthost):
             pytest.skip("TSA persistence not supported in the image")
 
-    # The BGP confederation config (e.g. on UT2) only comes from golden_config_db.json, so
-    # load_minigraph must apply the golden config (-o) to keep it. DUTs without a
-    # confederation keep the plain load_minigraph.
+    # BGP confederation config (e.g. on UT2) only comes from golden_config_db.json
     confed_asn = {duthost: duthost.get_bgp_confed_asn() for duthost in frontend_nodes_per_hwsku}
 
     orig_v4_routes, orig_v6_routes = dict(), dict()
     try:
         for duthost in frontend_nodes_per_hwsku:
             # Get all routes on neighbors before doing TSA
-            orig_v4_routes[duthost] = get_settled_routes_on_neighbors(
-                duthost, dut_nbrhosts[duthost], 4, traffic_shift_community)
-            orig_v6_routes[duthost] = get_settled_routes_on_neighbors(
-                duthost, dut_nbrhosts[duthost], 6, traffic_shift_community)
+            orig_v4_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 4)
+            orig_v6_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 6)
 
+        # Apply the golden config (-o) so the golden-only config is kept by load_minigraph
         with SafeThreadPoolExecutor(max_workers=8) as executor:
             for duthost in frontend_nodes_per_hwsku:
                 executor.submit(config_reload, duthost, config_source='minigraph', safe_reload=True,
-                                check_intf_up_ports=True, traffic_shift_away=True,
-                                override_config=confed_asn[duthost] is not None)
+                                check_intf_up_ports=True, traffic_shift_away=True, override_config=True)
 
         for duthost in frontend_nodes_per_hwsku:
             if confed_asn[duthost] is not None:
                 pytest_assert(duthost.get_bgp_confed_asn() == confed_asn[duthost],
-                              "BGP confederation config was lost after load_minigraph on {}; check that "
-                              "golden_config_db.json has BGP_DEVICE_GLOBAL|CONFED".format(duthost.hostname))
+                              "BGP confederation config was lost after load_minigraph on {}"
+                              .format(duthost.hostname))
             # Verify DUT is in maintenance state.
             pytest_assert(wait_until(60, 5, 0,
                                      lambda: TS_MAINTENANCE == get_traffic_shift_state(duthost, 'TSC no-stats')),
