@@ -1096,6 +1096,7 @@ onboarding_t1_multi_asic:
 dualtor-aa-vpp:
   - arp/test_arp_dualtor.py
   - arp/test_arp_extended.py
+  - decap/test_decap.py
   - dualtor/test_bgp_block_loopback1.py
   - dualtor/test_ipinip.py
   - dualtor/test_mux_port_iptables_entries.py
