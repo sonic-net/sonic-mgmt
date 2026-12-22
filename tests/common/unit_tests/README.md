@@ -28,21 +28,6 @@ python3 -m pytest --noconftest \
 
 If your environment has the full sonic-mgmt test dependencies installed and you intentionally want global fixtures, you can remove `--noconftest`.
 
-### DHCP relay cleanup regression
-
-`unit_test_dhcp_relay_cleanup.py` exercises both DHCP relay cleanup blocks with
-independent selected/standby relay modes, single/dual-ToR topologies, and config,
-readiness, and socket failures. It extracts the cleanup code via `ast` to avoid
-testbed dependencies; physical packet forwarding still requires a dual-ToR run.
-
-```bash
-python3 -m pytest --noconftest --confcutdir=tests/common/unit_tests \
-  tests/common/unit_tests/unit_test_dhcp_relay_cleanup.py -v
-```
-
-The `--confcutdir` option also prevents collection of parent package setup that
-imports Linux-only testbed utilities.
-
 ## Requirements
 
 - Python 3
@@ -146,6 +131,15 @@ command checks without a DUT or chassis runtime.
 python3 -m pytest --noconftest --confcutdir=tests/common/unit_tests \
   tests/common/unit_tests/unit_test_local_cli_transport.py -q
 ```
+
+## Platform Redis callers
+
+`unit_test_platform_redis_callers.py` checks the host-local module status query
+with native and named CLI reply formats. `unit_test_redis_benchmark_cleanup.py`
+executes the generated DUT Python cleanup command with mocked Redis and
+authentication modules. It checks that cleanup uses available local credentials,
+preserves unrelated routes and reports authentication or command failures. These
+checks do not run the platform or gNMI feature suites on a switch.
 
 ## Redis write-protection acceptance checks
 
