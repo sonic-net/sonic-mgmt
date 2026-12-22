@@ -1,6 +1,7 @@
 """MATCH mode address assignment tests (F01-F14 of the IPv4 match condition test plan)."""
 import binascii
 import logging
+import time
 
 import pytest
 import ptf.packet as scapy
@@ -24,6 +25,7 @@ pytestmark = [
 ]
 
 TEST_PORTCHANNEL = "PortChannel0999"
+CAPTURE_WARMUP_SECONDS = 2
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -70,8 +72,10 @@ def test_match_circuit_id_on_wire(duthost, ptfadapter, match_env, relay_agent): 
                                          pkts_filter="udp dst port 67 and not dst host 255.255.255.255",
                                          pkts_validator=_validate_relayed_circuit_ids,
                                          pkts_validator_args=[expected], wait_time=2):
+        # The helper only checks that tcpdump exists; give it time to attach to docker0 before the first DISCOVER.
+        time.sleep(CAPTURE_WARMUP_SECONDS)
         for client in clients:
-            client.discover()
+            pytest_assert(client.discover() is not None, "No OFFER for the client on {}".format(client.port.name))
 
     class_tests = " ".join(_kea_class_tests(duthost)).lower()
     for client in clients:

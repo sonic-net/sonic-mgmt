@@ -85,7 +85,16 @@ def _wait_container_restarted(duthost, started_at, timeout=180):
         state = duthost.shell("docker inspect -f '{{{{.State.StartedAt}}}} {{{{.State.Running}}}}' {}".format(
             DHCP_SERVER_CONTAINER), module_ignore_errors=True)["stdout"].split()
         return len(state) == 2 and state[0] != started_at and state[1] == "true"
-    pytest_assert(wait_until(timeout, 3, 0, _restarted), "dhcp_server container did not restart")
+    if wait_until(timeout, 3, 0, _restarted):
+        return
+    # Report which step of kill -> exit listener -> supervisord exit -> systemd restart did not happen.
+    diag = duthost.shell(
+        "systemctl show dhcp_server -p ActiveState,SubState,Result,NRestarts --no-pager; "
+        "docker exec {} supervisorctl status; "
+        "sudo grep -hE 'dhcp_server.service|dhcp_server#.*(proc-exit|exited unexpectedly|features table|"
+        "Unable to retrieve feature)' /var/log/syslog | tail -20".format(DHCP_SERVER_CONTAINER),
+        module_ignore_errors=True)["stdout"]
+    pytest_assert(False, "dhcp_server container did not restart:\n{}".format(diag))
 
 
 def _container_started_at(duthost):
