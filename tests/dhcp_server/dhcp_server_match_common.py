@@ -23,6 +23,7 @@ import pytest
 import ptf.packet as scapy
 import ptf.testutils as testutils
 
+from tests.common.dhcp_relay_utils import sonic_dhcpv4_flag_config_and_unconfig
 from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.utilities import wait_until
 from dhcp_server_test_common import DHCP_MESSAGE_TYPE_DISCOVER_NUM, DHCP_MESSAGE_TYPE_OFFER_NUM, \
@@ -116,11 +117,14 @@ def discover_match_env(duthost, tbinfo, vlan_name=None):
     def make_port(name, ptf_index=None):
         return Port(name, port_table.get(name, {}).get("alias", name), ptf_index)
 
+    vlan_member_table = config.get("VLAN_MEMBER", {})
+    # Test clients send untagged frames and cleanup re-adds members with -u, so tagged members are excluded.
     members = sorted([make_port(m, ptf_indices[m]) for m in vlan_info["members"]
-                      if m in ptf_indices and ptf_indices[m] in connected_idx],
+                      if m in ptf_indices and ptf_indices[m] in connected_idx and
+                      vlan_member_table.get("{}|{}".format(vlan_name, m), {}).get("tagging_mode") == "untagged"],
                      key=lambda port: port.ptf_index)
-    pytest_require(len(members) >= 2, "Test requires at least two PTF-connected VLAN members")
-    vlan_member_names = set(key.split("|")[1] for key in config.get("VLAN_MEMBER", {}))
+    pytest_require(len(members) >= 2, "Test requires at least two untagged PTF-connected VLAN members")
+    vlan_member_names = set(key.split("|")[1] for key in vlan_member_table)
     lag_members = set(key.split("|")[1] for key in config.get("PORTCHANNEL_MEMBER", {}))
     non_members = sorted(name for name in port_table if name not in vlan_member_names)
     # A non-member port that still receives PTF traffic: prefer PortChannel members (they are up).
@@ -227,6 +231,11 @@ def write_config_tables(duthost, tables):
             duthost.file(path=tmpfile, state="absent")
 
 
+def get_sonic_relay_flag(duthost):
+    return duthost.shell("sonic-db-cli CONFIG_DB HGET 'DEVICE_METADATA|localhost' has_sonic_dhcpv4_relay",
+                         module_ignore_errors=True)["stdout"].strip() == "True"
+
+
 @pytest.fixture(scope="module")
 def match_config_snapshot(duthost):
     """Back up and restore the DHCP server tables and the saved configuration file.
@@ -240,8 +249,13 @@ def match_config_snapshot(duthost):
     local_dir = tempfile.mkdtemp(prefix="dhcp_match_")
     saved_path = _fetch_saved_config(duthost, local_dir)
     original_pools = get_kea_pools_by_subnet(duthost)
+    original_relay_flag = get_sonic_relay_flag(duthost)
     yield
     try:
+        # The SONiC relay fixture deletes the flag on teardown, so put back a flag that was originally set.
+        if get_sonic_relay_flag(duthost) != original_relay_flag:
+            logger.info("Restoring has_sonic_dhcpv4_relay=%s", original_relay_flag)
+            sonic_dhcpv4_flag_config_and_unconfig(duthost, original_relay_flag)
         clean_match_server_config(duthost)
         write_config_tables(duthost, dhcp_tables)
         cleanup_test_leases(duthost)
@@ -603,8 +617,7 @@ def wait_for_dhcrelay_settled(duthost, timeout=60):
     the existing worker instead, so an old worker is accepted once it is stable. The SONiC relay agent is not
     restarted this way.
     """
-    if duthost.shell("sonic-db-cli CONFIG_DB HGET 'DEVICE_METADATA|localhost' has_sonic_dhcpv4_relay",
-                     module_ignore_errors=True)["stdout"].strip() == "True":
+    if get_sonic_relay_flag(duthost):
         return
     expected = expected_dhcrelay_interfaces(duthost)
     observed = {"pid": None, "since": 0}
