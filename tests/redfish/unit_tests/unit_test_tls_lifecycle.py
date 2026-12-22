@@ -80,11 +80,14 @@ class Device:
 
     def shell(self, command, **kwargs):
         self.events.append(command)
-        if command == self.fail_command:
+        if self.fail_command and command.endswith(self.fail_command):
             raise RuntimeError("injected failure: " + command)
         words = shlex.split(command)
         output = ""
         if words[0] == "sonic-db-cli":
+            if words[1] == "-s":
+                # Local socket instead of TCP. Optional, as not every branch's shared helpers pass it.
+                words.pop(1)
             _, db, action, key, *args = words
             assert db == "CONFIG_DB"
             action = action.lower()
@@ -549,7 +552,7 @@ def test_all_redfish_fixture_dependents_have_compatible_scopes():
 def test_config_read_failure_does_not_become_missing_state():
     ns = utility_namespace()
     device = Device()
-    device.fail_command = "sonic-db-cli CONFIG_DB HEXISTS 'REDFISH|certs' server_crt"
+    device.fail_command = "CONFIG_DB HEXISTS 'REDFISH|certs' server_crt"
     with pytest.raises(RuntimeError, match="injected failure"):
         ns["snapshot_redfish_config"](device)
 

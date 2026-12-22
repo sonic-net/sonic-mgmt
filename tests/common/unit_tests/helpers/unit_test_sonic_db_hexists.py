@@ -44,7 +44,9 @@ class Host:
 def test_reads_sonic_db_cli_output(redis_hexists, stdout, expected):
     host = Host(stdout)
     assert redis_hexists(host, "CONFIG_DB", "REDFISH|config", "port") is expected
-    assert host.commands == ["sonic-db-cli CONFIG_DB HEXISTS 'REDFISH|config' port"]
+    # -s is the local socket instead of TCP. Not every branch's _run_sonic_db_cli passes it.
+    assert host.commands in (["sonic-db-cli CONFIG_DB HEXISTS 'REDFISH|config' port"],
+                             ["sonic-db-cli -s CONFIG_DB HEXISTS 'REDFISH|config' port"])
 
 
 @pytest.mark.parametrize("stdout", ["1", "0", "true", "false", "", "WRONGTYPE Operation against a key"])
