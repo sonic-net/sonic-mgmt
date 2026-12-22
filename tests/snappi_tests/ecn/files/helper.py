@@ -19,6 +19,7 @@ from tests.common.snappi_tests.traffic_generation import setup_base_traffic_conf
     generate_pause_flows, run_traffic                                       # noqa: F401
 import json
 from tests.snappi_tests.files.helper import get_fabric_mapping
+from tests.common.broadcom_data import is_broadcom_dnx_device
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +302,7 @@ def verify_ecn_counters_for_flow_percent(
 
 
 PAUSE_GAP_DOMINANCE = 3  # the gap must be at least this many times the typical packet spacing
+CAPTURE_TS_RESOLUTION = 1.0 / 4096  # tgen capture timestamp granularity, in seconds
 
 
 def find_pause_boundary(timestamps):
@@ -313,8 +315,9 @@ def find_pause_boundary(timestamps):
     is no such gap.
 
     The tgen quantizes capture timestamps (1/4096 s), so a gap counts as large when it is
-    at least PAUSE_GAP_DOMINANCE times the typical packet spacing (the median non-zero gap)
-    rather than by absolute seconds. Scanning from the head of the capture means a later
+    at least PAUSE_GAP_DOMINANCE times the typical packet spacing rather than by absolute
+    seconds. The spacing is the median non-zero gap without the largest one, so the pause
+    is never measured against itself. Scanning from the head of the capture means a later
     stall during the drain cannot be taken for the boundary.
 
     Args:
@@ -329,7 +332,10 @@ def find_pause_boundary(timestamps):
     nonzero = [g for g in gaps if g > 0]
     if not nonzero:
         return 0, 0.0, 0.0
-    spacing = statistics.median(nonzero)
+    # Packets of a burst can share a timestamp, leaving the pause as one of very few non-zero gaps.
+    # Leave the largest gap out of the median; with nothing else left, use one timestamp tick.
+    others = sorted(nonzero)[:-1]
+    spacing = statistics.median(others) if others else CAPTURE_TS_RESOLUTION
     for idx, gap in enumerate(gaps, start=1):
         if gap >= PAUSE_GAP_DOMINANCE * spacing:
             return idx, gap, gap / spacing
@@ -527,14 +533,16 @@ def run_ecn_test(api,
         ts_pkts = get_ipv4_pkts(snappi_extra_params.packet_capture_file + ".pcapng", protocol_num=17, with_ts=True)
         result.append([pkt for _, pkt in ts_pkts])
 
-        # Under PFC a VOQ fills from the egress side first. Packets buffered in the egress port before
-        # congestion backs up into the ingress VOQ leave during the pause and are never ECN-marked
-        # (marking is decided at dequeue from the VOQ), so they are skipped before verification.
-        boundary, gap, margin = find_pause_boundary([ts for ts, _ in ts_pkts])
-        if boundary:
-            logger.info("Egress-buffered packets = %d (first large gap %.6fs, %.1fx the typical spacing)",
-                        boundary, gap, margin)
-            snappi_extra_params.egress_offset = max(snappi_extra_params.egress_offset, boundary)
+        # Under PFC a Broadcom DNX VOQ fills from the egress side first. Packets buffered in the egress
+        # port before congestion backs up into the ingress VOQ leave during the pause and are never
+        # ECN-marked (marking is decided at dequeue from the VOQ), so they are skipped before
+        # verification. Other platforms keep egress_offset = 0, so a capture stall cannot hide packets.
+        if is_broadcom_dnx_device(egress_duthost):
+            boundary, gap, margin = find_pause_boundary([ts for ts, _ in ts_pkts])
+            if boundary:
+                logger.info("Egress-buffered packets = %d (first large gap %.6fs, %.1fx the typical spacing)",
+                            boundary, gap, margin)
+                snappi_extra_params.egress_offset = max(snappi_extra_params.egress_offset, boundary)
 
     return result
 

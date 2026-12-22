@@ -29,7 +29,9 @@ pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
 # Data flow per platform. The histogram places each packet at queue depth = packets left x frame size,
 # so the frame must match what the packet really occupies in the queue. On Broadcom DNX a 3950 B frame
 # fills about one 4096 B DRAM cell; a 1024 B frame takes more buffer than its size and the histogram
-# then over-reports marking near kmax. pkt_count fills the queue past kmax (ceil(kmax / frame_size))
+# then over-reports marking near kmax. A platform whose buffer cells do not divide the default frame
+# evenly (e.g. 1024 B = 5 x 208 B cells on TH2) can get an entry here with a cell-aligned frame.
+# pkt_count fills the queue past kmax (ceil(kmax / frame_size))
 # with room for the egress-buffered packets skipped from the deep end and ~20 packets above kmax.
 RED_FLOW_BY_PLATFORM = {
     'default': {'frame_size': 1024, 'pkt_count': 910},
