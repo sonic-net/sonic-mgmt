@@ -755,7 +755,7 @@ def common_setup_and_teardown(tbinfo, duthosts, rand_one_dut_hostname, ptfhost, 
 
         # Check have enough T1 ports to run tests
         pytest_assert(len(t1_ptf_port_nums) > 0, "No T1 side portchannel member ports found in PTF topo.")
-    except Exception as e:
+    except (Exception, pytest.fail.Exception) as e:
         # Cleanup on failure during setup
         logger.error(f"Exception during setup: {repr(e)}.")
         cleanup(duthost, ptfhost, localhost, wl_portchannel_info, subintfs_info)

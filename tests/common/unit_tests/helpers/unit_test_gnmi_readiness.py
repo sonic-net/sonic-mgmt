@@ -157,3 +157,37 @@ def test_session_setup_waits_with_cert_path_and_restores_on_teardown(session_fix
     with pytest.raises(StopIteration):
         next(fixture)
     session_fixture.gnmi_setup.remove_certs.assert_called_once_with(dut, "before-applying-gnmi-certs")
+
+
+def test_vxlan_setup_cleans_up_when_readiness_fails():
+    """A pytest failure during setup must still restore the DUT and testbed."""
+    cleanup = Mock()
+    duthost = SimpleNamespace(
+        hostname="dut-1",
+        shell=Mock(),
+        config_facts=Mock(return_value={"ansible_facts": {"port_index_map": {}}}),
+    )
+    ptfhost = Mock()
+    localhost = Mock()
+    namespace = {
+        "CONFIG_DB_PATH": "/etc/sonic/config_db.json",
+        "ecmp_utils": SimpleNamespace(Constants={}),
+        "logger": Mock(),
+        "cleanup": cleanup,
+        "setup_gnmi_server": Mock(side_effect=pytest.fail.Exception("readiness timeout")),
+        "pytest": pytest,
+    }
+    _load_functions(
+        TESTS_DIR / "vxlan" / "test_vxlan_vnet_bgp_subintf.py",
+        ["common_setup_and_teardown"],
+        namespace,
+    )
+    tbinfo = {"duts_map": {"dut-1": 0}, "topo": {"ptf_map": {"0": {}}}}
+    fixture = namespace["common_setup_and_teardown"](
+        tbinfo, {"dut-1": duthost}, "dut-1", ptfhost, Mock(), localhost
+    )
+
+    with pytest.raises(pytest.fail.Exception, match="Setup failed"):
+        next(fixture)
+
+    cleanup.assert_called_once_with(duthost, ptfhost, localhost, None, None)
