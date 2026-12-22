@@ -53,11 +53,6 @@ bgp/test_bgp_gr_helper.py:
     conditions:
     - asic_type in ['vs'] and 't2' in topo_name
     reason: This test case either cannot pass or should be skipped on virtual chassis
-bgp/test_bgp_port_disable.py:
-  skip:
-    conditions:
-    - asic_type in ['vs'] and 't2' in topo_name
-    reason: This test case either cannot pass or should be skipped on virtual chassis
 bgp/test_bgp_suppress_fib.py:
   skip:
     conditions:
@@ -295,17 +290,7 @@ gnmi/test_events.py:
     conditions:
     - asic_type in ['vs'] and 't2' in topo_name
     reason: This test case either cannot pass or should be skipped on virtual chassis
-gnmi/test_fr.py:
-  skip:
-    conditions:
-    - asic_type in ['vs'] and 't2' in topo_name
-    reason: This test case either cannot pass or should be skipped on virtual chassis
 gnmi/test_gnmi.py:
-  skip:
-    conditions:
-    - asic_type in ['vs'] and 't2' in topo_name
-    reason: This test case either cannot pass or should be skipped on virtual chassis
-gnmi/test_gnmi_appldb.py:
   skip:
     conditions:
     - asic_type in ['vs'] and 't2' in topo_name
@@ -315,17 +300,7 @@ gnmi/test_gnmi_configdb.py:
     conditions:
     - asic_type in ['vs'] and 't2' in topo_name
     reason: This test case either cannot pass or should be skipped on virtual chassis
-gnmi/test_gnmi_countersdb.py:
-  skip:
-    conditions:
-    - asic_type in ['vs'] and 't2' in topo_name
-    reason: This test case either cannot pass or should be skipped on virtual chassis
 gnmi/test_gnmi_smartswitch.py:
-  skip:
-    conditions:
-    - asic_type in ['vs'] and 't2' in topo_name
-    reason: This test case either cannot pass or should be skipped on virtual chassis
-gnmi/test_gnoi_file.py:
   skip:
     conditions:
     - asic_type in ['vs'] and 't2' in topo_name
@@ -336,11 +311,6 @@ gnmi/test_gnoi_fr.py:
     - asic_type in ['vs'] and 't2' in topo_name
     reason: This test case either cannot pass or should be skipped on virtual chassis
 gnmi/test_gnoi_killprocess.py:
-  skip:
-    conditions:
-    - asic_type in ['vs'] and 't2' in topo_name
-    reason: This test case either cannot pass or should be skipped on virtual chassis
-gnmi/test_gnoi_os.py:
   skip:
     conditions:
     - asic_type in ['vs'] and 't2' in topo_name
@@ -406,11 +376,6 @@ k8s/test_join_available_master.py:
     - asic_type in ['vs'] and 't2' in topo_name
     reason: This test case either cannot pass or should be skipped on virtual chassis
 kubesonic/test_k8s_join_disjoin.py:
-  skip:
-    conditions:
-    - asic_type in ['vs'] and 't2' in topo_name
-    reason: This test case either cannot pass or should be skipped on virtual chassis
-layer1/test_port_error.py:
   skip:
     conditions:
     - asic_type in ['vs'] and 't2' in topo_name

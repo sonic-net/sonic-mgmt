@@ -63,6 +63,11 @@
     fail: msg="Define duts_name variable with -e duts_name=something"
     when: duts_name is not defined
 
+  - name: Default unused VM base for Generic topology
+    set_fact:
+      VM_base: ""
+    when: topo | default('') == 'generic' and VM_base is not defined
+
   - name: Check that variable VM_base is defined
     fail: msg="Define VM_base variable with -e VM_base=something"
     when: VM_base is not defined
@@ -100,7 +105,7 @@
 
   - name: Check that topo is a known topology
     fail: msg="Unknown topology {{ topo }}"
-    when: base_topo not in topologies
+    when: base_topo not in topologies and topo != 'generic'
 
   - name: Check that variable ptf_imagename is defined
     fail: msg="Define ptf_imagename variable with -e ptf_imagename=something"
@@ -111,6 +116,7 @@
 
   - name: Load topo variables
     include_vars: "vars/topo_{{ topo }}.yml"
+    when: topo != 'generic'
 
   - name: Read duts minigraph
     conn_graph_facts:
@@ -123,6 +129,60 @@
       hosts: "{{ duts_name.split(',') }}"
     delegate_to: localhost
     when: duts_name.split(',')|length > 1
+
+  - name: Generate DUT ports and PTF mapping for Generic topology
+    block:
+    - name: Require a single-ASIC DUT and physical PTF transport
+      assert:
+        that:
+          - duts_name.split(',') | length == 1
+          - hostvars[duts_name].num_asics | default(1) | int == 1
+          - hostvars[duts_name].card_type | default('fixed') != 'supervisor'
+          - external_port is defined
+        fail_msg: "Generic requires one single-ASIC DUT and a server transport port"
+
+    - name: Read complete physical wiring for the DUT and its peers
+      conn_graph_facts:
+        anchor: ["{{ duts_name }}"]
+        group: "{{ conn_graph_group | default(omit) }}"
+      delegate_to: localhost
+      register: fanout_layout_graph
+
+    - name: Read local native SONiC fanout capabilities from installed metadata
+      port_alias:
+        hwsku: "{{ hostvars[duts_name].hwsku }}"
+        collect_local_fanouts: true
+        dut_name: "{{ duts_name }}"
+        device_conn: "{{ fanout_layout_graph.ansible_facts.device_conn }}"
+        device_info: "{{ fanout_layout_graph.ansible_facts.device_info }}"
+        device_port_vlans: "{{ fanout_layout_graph.ansible_facts.device_port_vlans }}"
+        inventory_hosts: "{{ groups['all'] }}"
+        device_root: "{{ generic_device_root | default(omit) }}"
+      delegate_to: localhost
+
+    - name: Calculate canonical port configuration using existing lab connections
+      port_alias:
+        hwsku: "{{ hostvars[duts_name].hwsku }}"
+        generate_config: true
+        device_conn: "{{ fanout_layout_graph.ansible_facts.device_conn[duts_name] }}"
+        vlan_map: "{{ device_vlan_map_list[duts_name] }}"
+        dhcp_servers: "{{ hostvars[duts_name].dhcp_servers | default([]) }}"
+        dhcpv6_servers: "{{ hostvars[duts_name].dhcpv6_servers | default([]) }}"
+        min_subports: "{{ generic_min_subports | default(0) }}"
+        fanout_facts: "{{ fanout_port_config_facts }}"
+        dut_name: "{{ duts_name }}"
+      delegate_to: "{{ duts_name.split(',')[0] }}"
+      become: true
+
+    - name: Use calculated PTF interfaces in the standard vm_set role
+      set_fact:
+        topology:
+          VMs: {}
+          DUT: {}
+          host_interfaces: "{{ port_config.port_vlan_map.keys() | map('int') | sort | list }}"
+        device_vlan_map_list: "{{ device_vlan_map_list | combine({duts_name: port_config.port_vlan_map}) }}"
+
+    when: topo == 'generic'
 
   - name: Determine if the testbed is a VS testbed
     set_fact:
@@ -146,6 +206,10 @@
   gather_facts: no
   serial: "{{ eos_batch_size | default(0) | int }}"
   pre_tasks:
+    - name: Skip neighbor configuration for Generic topology
+      meta: end_play
+      when: topo | default('') == 'generic'
+
     - block:
         - name: Check that variable topo is defined
           fail: msg="Define topo variable with -e topo=something"
