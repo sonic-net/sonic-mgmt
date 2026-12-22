@@ -124,8 +124,8 @@ def _change_ntp_servers(duthost, commands):
     """Run 'config ntp' commands on the DUT, waiting for the NTP service to restart after each one.
 
     hostcfgd restarts the NTP service in the background after every change. If the next change, or a
-    restart done by the test, overlaps with that restart, chrony can hit its start rate limit, get
-    killed while starting, or be left running without any server.
+    restart done by the test, overlaps with that restart, chrony can get killed while starting, or be
+    left running without any server.
     """
     ntp_service = "chrony" if get_ntp_daemon_in_use(duthost) == NtpDaemon.CHRONY else "ntp"
 
@@ -138,6 +138,8 @@ def _change_ntp_servers(duthost, commands):
         return state["ActiveState"] == "active" and state["InvocationID"] != old_invocation_id
 
     for command in commands:
+        # Clear systemd's start counter, so that these restarts can't add up to the start rate limit.
+        duthost.command("systemctl reset-failed %s" % ntp_service, module_ignore_errors=True)
         invocation_id = get_service_state()["InvocationID"]
         duthost.command(command)
         if not wait_until(30, 1, 0, is_restarted, invocation_id):
