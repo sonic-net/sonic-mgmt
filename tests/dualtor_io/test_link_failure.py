@@ -400,8 +400,8 @@ CONFIG_RELOAD_TRANSIENT_IGNORE_REGEX = [
     r".* ERR journalctl: nss_tacplus: failed to connect TACACS\+ server .* Network is unreachable.*",
     r".* ERR monit.* 'chrony' process is not running.*",
     r".* ERR monit.* 'chrony' failed to get (?:process|service) data.*",
-    r".* ERR .*#rsyslogd: omrelp\[[^]]+:2514\]: error "
-    r"'(?:server closed relp session|error waiting on required session state), session broken'.*",
+    (r".* ERR .*#rsyslogd: omrelp\[[^]]+:2514\]: error "
+     r"'(?:server closed relp session|error waiting on required session state), session broken'.*"),
     r".* ERR .*#rsyslogd: omrelp: could not connect to remote server, librelp error 10007.*",
 ]
 
