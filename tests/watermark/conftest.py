@@ -506,20 +506,10 @@ def check_watermarks(duthost, ports, container_id, watermark_type, container, su
 def clear_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix):
     watermark_str = "user-watermark" if watermark_type == "watermark" else watermark_type
     logger.info(f"Clearing {container} {watermark_str}s...")
-    clear_cmd = f"sudo sonic-clear {container} {watermark_type} {subtype} {get_namespace_option()}"
-    duthost.shell(clear_cmd)
-    check_args = (duthost, ports, container_id, watermark_type, container, subtype, column_prefix)
-    cleared = wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks, *check_args, expected_value=0)
-    if not cleared and container == "queue" and duthost.facts["asic_type"] == "cisco-8000":
-        # On cisco-8000 the DUT's own control traffic on its queue reads as the lowest watermark level, and a
-        # periodic watermark poll between the clear and the read (about 2 s of a 60 s poll) writes it back
-        # although the clear worked. There, clear and check a queue once more before failing (a clear that fails
-        # once and works the second time then passes); PGs and other platforms keep the single clear.
-        logger.info(f"{watermark_str}s for {column_prefix}{container_id} are not 0 after the clear; "
-                    f"clearing them once more.")
-        duthost.shell(clear_cmd)
-        cleared = wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks, *check_args, expected_value=0)
-    py_assert(cleared,
+    duthost.shell(f"sudo sonic-clear {container} {watermark_type} {subtype} {get_namespace_option()}")
+    py_assert(wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks,
+                         duthost, ports, container_id, watermark_type, container, subtype, column_prefix,
+                         expected_value=0),
               f"{watermark_str}s for {column_prefix}{container_id} across ports {ports} were not " +
               f"cleared after {WATERMARK_CLEAR_WAIT_TIME} seconds.")
 
