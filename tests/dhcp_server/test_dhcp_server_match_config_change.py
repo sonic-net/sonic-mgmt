@@ -101,10 +101,14 @@ def _container_started_at(duthost):
     return duthost.shell("docker inspect -f '{{{{.State.StartedAt}}}}' {}".format(DHCP_SERVER_CONTAINER))["stdout"]
 
 
-def _wait_kea_running(duthost, timeout=180):
-    pytest_assert(wait_until(timeout, 3, 0, lambda: "RUNNING" in duthost.shell(
+def _kea_running(duthost):
+    return "RUNNING" in duthost.shell(
         "docker exec {} supervisorctl status dhcp-server-ipv4:kea-dhcp4".format(DHCP_SERVER_CONTAINER),
-        module_ignore_errors=True)["stdout"]), "kea-dhcp4 is not running")
+        module_ignore_errors=True)["stdout"]
+
+
+def _wait_kea_running(duthost, timeout=180):
+    pytest_assert(wait_until(timeout, 3, 0, _kea_running, duthost), "kea-dhcp4 is not running")
 
 
 def test_match_binding_add_update_del(duthost, ptfadapter, match_env, relay_agent):  # noqa: F811
@@ -530,4 +534,10 @@ def test_match_critical_process(duthost, ptfadapter, match_env, program, ignore_
         _assert_baseline_served(env, ptfadapter)
     finally:
         duthost.shell("sudo systemctl reset-failed dhcp_server", module_ignore_errors=True)
+        # If recovery failed, bring the service back for later cases without hiding the original failure.
+        if not _kea_running(duthost):
+            logger.warning("dhcp_server did not recover after killing %s; restarting it", program)
+            duthost.shell("sudo systemctl restart dhcp_server", module_ignore_errors=True)
+            if not wait_until(180, 3, 0, _kea_running, duthost):
+                logger.error("kea-dhcp4 is still not running after restarting dhcp_server")
     pytest_assert(get_kea_pools(duthost, env) is not None, "Kea is not reachable after recovery")
