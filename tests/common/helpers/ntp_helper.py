@@ -1,5 +1,5 @@
 from enum import Enum
-import ipaddress
+import json
 import logging
 import pytest
 import time
@@ -109,61 +109,48 @@ def setup_ntp_context(ptfhost, duthost, ptf_use_ipv6):
     ntp_servers = config_facts.get('NTP_SERVER', {})
     ptf_ntp_server = ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip
 
-    # The testbed deployment may already have the PTF configured as an NTP server. Keep that entry
-    # instead of deleting and re-adding it. hostcfgd skips restarting chrony when NTP_SERVER matches
-    # the table it last applied, while chrony renders chrony.conf from CONFIG_DB when it starts. A
-    # restart for an earlier deletion can render the transient table without the PTF; the re-add then
-    # restores the table hostcfgd last applied, so chrony is left without any source. Keeping the
-    # entry also avoids two chrony restarts, which can hit the chrony.service start rate limit.
-    kept_ntp_server = _find_ntp_server(ntp_servers, ptf_ntp_server)
-    if kept_ntp_server is not None and \
-            ntp_servers[kept_ntp_server] != ({"iburst": "on"} if ntp_add_iburst_present else {}):
-        kept_ntp_server = None
-
-    for ntp_server in ntp_servers:
-        if ntp_server != kept_ntp_server:
-            duthost.command("config ntp del %s" % ntp_server)
-
-    if kept_ntp_server is None:
-        duthost.command("config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "", ptf_ntp_server))
-    else:
-        logger.info("Keep the PTF NTP server %s already configured on %s", kept_ntp_server, duthost.hostname)
+    # Remove the existing servers with one command, so that the NTP service restarts only once.
+    if ntp_servers:
+        _change_ntp_servers(duthost, "sonic-db-cli CONFIG_DB DEL %s" % " ".join(
+            "'NTP_SERVER|%s'" % ntp_server for ntp_server in ntp_servers))
+    _change_ntp_servers(duthost, "config ntp add %s %s" % (
+        "--iburst" if ntp_add_iburst_present else "", ptf_ntp_server))
 
     try:
         yield
     finally:
         restore_ntp_context(
-            ptfhost, duthost, ptf_use_ipv6, ntp_conf_path, ntp_service_name,
-            ntp_servers, ntp_add_iburst_present, ntp_conf_backup_path, kept_ntp_server)
+            ptfhost, duthost, ptf_ntp_server, ntp_conf_path, ntp_service_name,
+            ntp_servers, ntp_conf_backup_path)
 
 
-def _find_ntp_server(ntp_servers, address):
-    """Return the NTP_SERVER key that refers to address, comparing IP addresses in canonical form."""
-    try:
-        address_ip = ipaddress.ip_address(address)
-    except ValueError:
-        address_ip = None
-    for ntp_server in ntp_servers:
-        if ntp_server == address:
-            return ntp_server
-        if address_ip is None:
-            continue
-        try:
-            if ipaddress.ip_address(ntp_server) == address_ip:
-                return ntp_server
-        except ValueError:
-            continue
-    return None
+def _change_ntp_servers(duthost, command):
+    """Run a command that changes NTP_SERVER on the DUT and wait for the NTP service to restart.
+
+    hostcfgd restarts the NTP service in the background after every change. If the next change, or a
+    restart done by the test, overlaps with that restart, chrony can hit its start rate limit, get
+    killed while starting, or be left running without any server.
+    """
+    ntp_service = "chrony" if get_ntp_daemon_in_use(duthost) == NtpDaemon.CHRONY else "ntp"
+
+    def get_service_state():
+        output = duthost.command("systemctl show %s -p ActiveState -p InvocationID" % ntp_service)
+        return dict(line.split("=", 1) for line in output["stdout_lines"])
+
+    def is_restarted(old_invocation_id):
+        state = get_service_state()
+        return state["ActiveState"] == "active" and state["InvocationID"] != old_invocation_id
+
+    invocation_id = get_service_state()["InvocationID"]
+    duthost.command(command)
+    if not wait_until(30, 1, 0, is_restarted, invocation_id):
+        logger.warning("%s on %s did not restart within 30 seconds of '%s'", ntp_service, duthost.hostname, command)
 
 
 def restore_ntp_context(
-        ptfhost, duthost, ptf_use_ipv6, ntp_conf_path, ntp_service_name,
-        ntp_servers, ntp_add_iburst_present, ntp_conf_backup_path, kept_ntp_server=None):
-    """Restore PTF and DUT NTP configuration after setup_ntp_context.
-
-    kept_ntp_server is the original NTP_SERVER entry that setup_ntp_context kept as the PTF NTP server;
-    it is left in place and only the other original servers are added back.
-    """
+        ptfhost, duthost, ptf_ntp_server, ntp_conf_path, ntp_service_name,
+        ntp_servers, ntp_conf_backup_path):
+    """Restore PTF and DUT NTP configuration after setup_ntp_context."""
     # stop ntp server
     ptfhost.service(name=ntp_service_name, state="stopped")
 
@@ -174,11 +161,9 @@ def restore_ntp_context(
     ptfhost.command("mv -f {} {}".format(ntp_conf_backup_path, ntp_conf_path))
 
     # reset ntp client configuration
-    if kept_ntp_server is None:
-        duthost.command("config ntp del %s" % (ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip))
-    for ntp_server in ntp_servers:
-        if ntp_server != kept_ntp_server:
-            duthost.command("config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "", ntp_server))
+    _change_ntp_servers(duthost, "config ntp del %s" % ptf_ntp_server)
+    if ntp_servers:
+        _change_ntp_servers(duthost, "sonic-cfggen -a '%s' --write-to-db" % json.dumps({"NTP_SERVER": ntp_servers}))
     # The time jump leads to exception in lldp_syncd. The exception has been handled by lldp_syncd,
     # but it will leave error messages in syslog, which will cause subsequent test cases to fail.
     # So we need to wait for a while to make sure the error messages are flushed.
