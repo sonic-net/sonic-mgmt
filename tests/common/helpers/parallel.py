@@ -11,6 +11,7 @@ import threading
 import time
 import traceback
 from multiprocessing import Process, Manager, Pipe, TimeoutError
+from multiprocessing.connection import wait as wait_for_connections
 from multiprocessing.pool import ThreadPool
 from ansible.executor.process.worker import WorkerProcess
 
@@ -170,6 +171,24 @@ def parallel_run(
             worker.name, worker.exitcode)
         )
 
+    def wait_for_workers(workers):
+        """Drain reports while waiting so a full pipe cannot prevent a child from exiting."""
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        gone, alive = [], list(workers)
+        while alive:
+            remaining = max(0, deadline - time.monotonic()) if deadline is not None else None
+            readers = [worker._pconn for worker in alive if not worker._exception_read]
+            ready = wait_for_connections(readers + [worker.sentinel for worker in alive], timeout=remaining)
+            for worker in alive:
+                if worker._pconn in ready:
+                    # The property reads and caches the report for the failure handling below.
+                    worker.exception
+            finished, alive = wait_procs(alive, timeout=0, callback=on_terminate)
+            gone.extend(finished)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+        return gone, alive
+
     def force_terminate(workers, init_result):
         # Some processes cannot be terminated. Try to kill them and raise flag.
         running_processes = [worker for worker in workers if worker.is_alive()]
@@ -243,19 +262,16 @@ def parallel_run(
             ))
             workers.append(worker)
 
-        gone, alive = wait_procs(workers, timeout=timeout, callback=on_terminate)
+        gone, alive = wait_for_workers(workers)
         workers = alive
 
         logger.debug("task completed {}, running {}".format(
             len(gone), len(alive)
         ))
 
-        # Sometimes the child processes finished run but still alive, causing exception hidden.
-        # It mainly caused by child processes hang on send() if parent doesn't read from the pipe.
-        # Therefore, explicitly check the processes exception to prevent any error miss.
-        logger.info("Force read exception regardless of whether the process exited normally.")
+        # Collect reports cached while waiting and check workers that exited without a message.
         for worker in gone + alive:
-            worker_exception = worker.exception  # Force-read to prevent pipe hangs
+            worker_exception = worker.exception
             if worker_exception is not None:
                 logger.info(f"Process {worker.name} has exception, is_alive={worker.is_running()}, record the error.")
                 failed_processes[worker.name] = {
