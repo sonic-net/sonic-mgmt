@@ -66,11 +66,12 @@ def test_format_snmp_cli_target_preserves_ipv4_and_hostname():
     assert format_snmp_cli_target("dut.example.test") == "dut.example.test"
 
 
-@pytest.mark.parametrize("ipv6_only, target", [
-    (False, "192.0.2.10"),
-    (True, "udp6:[2001:db8::10]"),
+@pytest.mark.parametrize("ipv6_only, has_ansible_host, target", [
+    (False, True, "192.0.2.10"),
+    (True, True, "udp6:[2001:db8::10]"),
+    (True, False, "udp6:[2001:db8::10]"),
 ])
-def test_memory_load_queries_active_management_address(ipv6_only, target):
+def test_memory_load_queries_active_management_address(ipv6_only, has_ansible_host, target):
     """Apply the shared address and transport helpers to the actual snmpget command."""
     path = Path(__file__).resolve().parents[3] / "snmp/test_snmp_memory.py"
     functions = [node for node in ast.parse(path.read_text()).body
@@ -80,6 +81,8 @@ def test_memory_load_queries_active_management_address(ipv6_only, target):
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
 
     duthost = _make_duthost(ipv6_only)
+    if not has_ansible_host:
+        del duthost.host.options["inventory_manager"].get_host("dut").vars["ansible_host"]
     duthost.shell_cmds = MagicMock(return_value={"results": [
         {"stdout": "1024"}, {"stdout": "1024"}, {"stdout": "8388608"},
     ]})

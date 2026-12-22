@@ -139,7 +139,7 @@ def test_snmp_memory_load(duthosts, enum_rand_one_per_hwsku_hostname, localhost,
     # Start memory stress generation
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     host_ip = duthost.host.options['inventory_manager'].get_host(
-        duthost.hostname).vars['ansible_host']
+        duthost.hostname).vars.get('ansible_host')
     host_ip = format_snmp_cli_target(resolve_snmp_host(duthost, host_ip))
     sysTotalFreeMemory_OID = "1.3.6.1.4.1.2021.4.11.0"
     cmds = [

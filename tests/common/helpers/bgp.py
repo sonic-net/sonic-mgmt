@@ -220,7 +220,7 @@ class BGPNeighbor(object):
 
         self.duthost = duthost
         self.ptfhost = ptfhost
-        self.ptfip = ptfhost.mgmt_ip
+        self.ptfip = ptfhost.mgmt_ip.split("/", 1)[0]
         self.name = name
         self.ip = neighbor_ip
         self.asn = neighbor_asn
