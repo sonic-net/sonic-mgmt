@@ -1,4 +1,4 @@
-"""Offline checks for the 400G GCU member-add baseline and restore flow."""
+"""Offline GCU checks for 400G member-add and PFCWD patch handling."""
 
 import ast
 from contextlib import nullcontext
@@ -416,3 +416,26 @@ def test_peer_restore_can_remove_a_setting_that_was_originally_absent(peer_harne
     harness["restore_peer_portchannel_min_links"](context)
     assert state["min_links"] is None
     peer.eos_config.assert_called_once_with(lines=["no port-channel min-links"], parents=["interface Port-Channel1"])
+
+
+@pytest.mark.parametrize("lookup, expectation", [
+    pytest.param({"rc": 1, "stderr": "validator import failed"},
+                 pytest.raises(pytest.fail.Exception, match="validator import failed"), id="lookup-failed"),
+    pytest.param({"rc": 0, "stdout": "unknown"}, nullcontext(), id="unknown-asic"),
+])
+def test_start_pfcwd_failed_patch(harness, lookup, expectation):
+    """Accept a failed PFCWD patch for an explicit unknown ASIC, not a failed lookup."""
+    tests = Path(__file__).parents[2]
+    _load_functions(tests / "common/gu_utils.py", {
+        "generate_tmpfile", "delete_tmpfile", "get_asic_name", "is_valid_platform_and_version",
+        "expect_op_success", "expect_op_failure",
+    }, harness)
+    _load_functions(tests / "generic_config_updater/test_pfcwd_status.py", {"test_start_pfcwd"}, harness)
+    harness.update(GET_ASIC_NAME_CMD="lookup", FLEXDB_COUNTERS_PER_PORT=3,
+                   apply_patch=Mock(return_value={"rc": 1, "stderr": "patch failed"}))
+    dut = Mock(is_multi_asic=False)
+    dut.shell.side_effect = [{"stdout": "patch.json"}, lookup]
+    config = {"Ethernet0": {"action": "drop", "detect_time": "100", "restore_time": "100"}}
+    with expectation:
+        harness["test_start_pfcwd"](dut, None, config, None, None, "single")
+    harness["apply_patch"].assert_called_once()

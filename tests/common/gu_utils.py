@@ -418,13 +418,14 @@ def get_gcu_field_operations_conf(duthost):
 
 
 def get_asic_name(duthost):
-    """Return the ASIC name as resolved by GCU on the DUT, or "unknown" if it cannot be resolved."""
+    """Return GCU's ASIC name, including an explicit "unknown", or fail if the lookup fails."""
     output = duthost.shell(GET_ASIC_NAME_CMD, module_ignore_errors=True)
     if output.get('rc', 1) != 0:
-        logger.warning(f"Failed to resolve ASIC name on {duthost.hostname}: "
-                       f"{output.get('stderr') or output.get('msg', '')}")
-        return "unknown"
-    asic = output['stdout'].strip() or "unknown"
+        error = output.get('stderr') or output.get('msg') or f"rc={output.get('rc', 'missing')}"
+        pytest.fail(f"Failed to resolve ASIC name on {duthost.hostname}: {error}")
+    asic = (output.get('stdout') or '').strip()
+    if not asic:
+        pytest.fail(f"Empty ASIC lookup output on {duthost.hostname}")
     logger.info(f"GCU resolved ASIC name on {duthost.hostname}: {asic}")
     return asic
 
