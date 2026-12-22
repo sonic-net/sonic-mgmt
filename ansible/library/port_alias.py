@@ -131,16 +131,15 @@ class SonicPortAliasMap():
         }
 
     def generate_config(self, connections, vlan_map, min_subports, current_ports=None, fanouts=None, dut_name=None,
-                        vlan_config=None):
+                        vlan_config=None, buffer_pools=None):
+        from ansible.module_utils.generic_config_db import has_only_lossy_pools, read_generic_lookup
         from ansible.module_utils.port_layout import generate_port_config
 
         inputs = self.get_config_inputs(current_ports)
         hwsku_dir = os.path.join(FILE_PATH, inputs["platform"], self.hwsku)
-        lookup_path = os.path.join(hwsku_dir, "pg_profile_lookup.ini")
-        lookup = ""
-        if os.path.isfile(lookup_path):
-            with open(lookup_path) as source:
-                lookup = source.read()
+        lookup = read_generic_lookup(hwsku_dir)
+        if lookup is None and not has_only_lossy_pools(buffer_pools or {}):
+            raise ValueError("pg_profile_lookup contains no speed/cable entries")
         result = generate_port_config(
             inputs["cages"], lookup, inputs["base_ports"], connections, vlan_map, min_subports,
             current_ports=current_ports, fanouts=fanouts, dut_name=dut_name, vlan_config=vlan_config)
@@ -602,7 +601,8 @@ def main():
             }}
             result = SonicPortAliasMap(m_args['hwsku']).generate_config(
                 m_args['device_conn'], m_args['vlan_map'], m_args['min_subports'],
-                current_ports=current_ports, vlan_config=vlan_config, **options)
+                current_ports=current_ports, vlan_config=vlan_config,
+                buffer_pools=running.get("BUFFER_POOL"), **options)
             if not result["routed_port_indices"]:
                 module.fail_json(msg="Generic needs two compatible PTF data ports for routed and VLAN interfaces")
             if "fanout_config" in result and not module.check_mode:

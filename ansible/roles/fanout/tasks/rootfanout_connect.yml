@@ -18,7 +18,6 @@
     host: "{{ dut if ',' not in dut else omit }}"
     hosts: "{{ dut.split(',') if ',' in dut else omit }}"
   delegate_to: localhost
-  no_log: true
   tags: always
   register: devinfo
 
@@ -26,7 +25,6 @@
   conn_graph_facts:
     anchor: "{{ dut.split(',') | list }}"
   delegate_to: localhost
-  no_log: true
   tags: always
   register: lab
 

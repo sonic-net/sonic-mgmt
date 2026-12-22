@@ -1223,7 +1223,7 @@ def nbrhosts(enhance_inventory, ansible_adhoc, tbinfo, creds, request):
     devices = {}
     topo_name = tbinfo['topo']['name']
     if ('vm_base' in tbinfo and not tbinfo['vm_base'] and 'tgen' in topo_name) or \
-            'ptf' in topo_name or 'ixia' in topo_name or topo_name == 'generic':
+            'ptf' in topo_name or 'ixia' in topo_name:
         logger.info("No VMs exist for this topology: {}".format(tbinfo['topo']['name']))
         return devices
 
@@ -1250,7 +1250,7 @@ def nbrhosts(enhance_inventory, ansible_adhoc, tbinfo, creds, request):
             logger.warning(
                 "nbrhosts: testbed vm_type='%s' is not a recognized neighbor type; "
                 "falling back to neighbor_type='%s'", tb_vm_type, neighbor_type)
-    if not tbinfo['topo']['properties']['topology'].get('VMs'):
+    if 'VMs' not in tbinfo['topo']['properties']['topology']:
         logger.info("No VMs exist for this topology: {}".format(
             tbinfo['topo']['properties']['topology']))
         return devices

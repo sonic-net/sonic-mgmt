@@ -40,6 +40,8 @@ def read_lookup(text):
         if len(fields) < 2 or not fields[0].isdigit() or int(fields[0]) <= 0:
             raise ValueError("Invalid pg_profile_lookup row {}".format(number))
         cables[int(fields[0])].add(fields[1])
+    if not cables:
+        raise ValueError("pg_profile_lookup contains no speed/cable entries")
     return {speed: sorted(lengths, key=natural_key) for speed, lengths in cables.items()}
 
 
@@ -319,11 +321,10 @@ def select_modes(cages, cables, connections, base_ports, vlans, min_subports=0, 
             counts = Counter(int(row["speed"]) for row in choice["ports"].values())
             if cage in data_cages:
                 for speed, count in counts.items():
-                    if cables and speed not in cables:
+                    if speed not in cables:
                         raise ValueError("No buffer lookup for advertised speed {}".format(speed))
                     demand = (choice["mode"], speed)
-                    cable_count = len(cables[speed]) if cables else 1
-                    required[demand] = max(required[demand], count, cable_count, min_subports)
+                    required[demand] = max(required[demand], count, len(cables[speed]), min_subports)
             if wiring:
                 paired = _pair_fanout_choice(choice, wiring, connections, fanouts)
                 if paired is None:
@@ -386,7 +387,12 @@ def select_modes(cages, cables, connections, base_ports, vlans, min_subports=0, 
 def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_subports=0, current_ports=None,
                          fanouts=None, dut_name=None, vlan_config=None):
     """Return ordinary PORT/CABLE_LENGTH/BREAKOUT_CFG data and PTF VLAN indices."""
-    cables = read_lookup(lookup)
+    if lookup is None:
+        # Full-lossy ports need no headroom, but the native templates still expect a cable length.
+        cables = {int(port["speed"]): ["0m"] for choices in cages.values()
+                  for choice in choices for port in choice["ports"].values()}
+    else:
+        cables = read_lookup(lookup)
     vlans = {int(index): vlan for index, vlan in vlan_map.items()}
     base_indices = {name: index for index, name in enumerate(sorted(base_ports, key=natural_key))}
     selected = select_modes(cages, cables, connections, base_ports, vlans, min_subports,
@@ -431,11 +437,10 @@ def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_s
         by_mode_speed[(port_modes[name], int(row["speed"]))].append((not connected, name))
     lengths = {}
     for (_, speed), names in by_mode_speed.items():
-        if cables and speed not in cables:
+        if speed not in cables:
             raise ValueError("No buffer lookup for selected speed {}".format(speed))
-        speed_cables = cables[speed] if cables else ["0m"]
         for index, (_, name) in enumerate(sorted(names, key=lambda item: (item[0], natural_key(item[1])))):
-            lengths[name] = speed_cables[index % len(speed_cables)]
+            lengths[name] = cables[speed][index % len(cables[speed])]
 
     mapped_data = [index for index in port_vlans if port_names[index] not in service_ports]
     routed_indices = mapped_data[-min(2, len(mapped_data) - 1):] if len(mapped_data) > 1 else []
