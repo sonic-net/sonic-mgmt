@@ -889,6 +889,8 @@ t0-vpp:
   - lldp/test_lldp.py
   - lldp/test_lldp_syncd.py
   - mvrf/test_mgmtvrf.py
+  - ospf/test_ospf.py
+  - ospf/test_ospf_bfd.py
   # Keep deferred modules visible as skips; only symmetric core cases run on VPP.
   - packet_trimming/test_packet_trimming_asymmetric.py
   - packet_trimming/test_packet_trimming_config_asymmetric.py
