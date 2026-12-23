@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import threading
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -67,7 +68,7 @@ class Channel:
     more once the reader drains it, as sshd does when Paramiko stops reading.
     """
 
-    def __init__(self, clock, events, fail_recv=None):
+    def __init__(self, clock, events, fail_recv=None, fail_close=None):
         self.clock = clock
         self.events = sorted(events, key=lambda event: event[0])
         self.pending = {"out": [], "err": []}
@@ -76,6 +77,7 @@ class Channel:
         self.eof_received = False
         self.closed = False
         self.fail_recv = fail_recv
+        self.fail_close = fail_close
 
     def _advance(self):
         while self.events and self.events[0][0] <= self.clock.now:
@@ -123,6 +125,8 @@ class Channel:
 
     def close(self):
         self.closed = True
+        if self.fail_close is not None:
+            raise self.fail_close
 
     def settimeout(self, timeout):
         self.timeout = timeout
@@ -255,6 +259,34 @@ def test_channel_error_propagates_without_waiting_for_timeout(utils, clock):
         utils.ssh_run_command(Client(channel), "show drop")
 
     assert clock.now == 0
+
+
+@pytest.mark.parametrize(
+    "fail_recv, expected_error, message",
+    [
+        pytest.param(None, pytest.fail.Exception, "Command timed out after 5s: show failure", id="timeout"),
+        pytest.param(EOFError("connection dropped"), EOFError, "connection dropped", id="receive-error"),
+    ],
+)
+def test_close_error_preserves_command_failure(utils, clock, monkeypatch, fail_recv, expected_error, message):
+    logger = Mock()
+    monkeypatch.setattr(utils, "logger", logger)
+    close_error = utils.paramiko.SSHException("close failed")
+    channel = Channel(clock, [(0., "out", b"partial\n")], fail_recv=fail_recv, fail_close=close_error)
+
+    with pytest.raises(expected_error, match=message):
+        utils.ssh_run_command(Client(channel), "show failure", timeout=5)
+
+    assert channel.closed
+    logger.warning.assert_called_once_with("Failed to close SSH channel after command failure: %s", close_error)
+
+
+def test_close_error_propagates_after_command_completion(utils, clock):
+    channel = Channel(clock, [(0., "exit", 0), (0., "eof", None)],
+                      fail_close=utils.paramiko.SSHException("close failed"))
+
+    with pytest.raises(utils.paramiko.SSHException, match="close failed"):
+        utils.ssh_run_command(Client(channel), "show complete")
 
 
 def test_verify_reports_exit_code_and_output(utils, clock):

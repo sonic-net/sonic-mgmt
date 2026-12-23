@@ -129,6 +129,7 @@ def ssh_run_command(ssh_client, command, expect_exit_code=0, verify=False, timeo
 
     out_chunks = []
     err_chunks = []
+    command_completed = False
     try:
         check_deadline()
         remaining = deadline - time.monotonic()
@@ -191,8 +192,14 @@ def ssh_run_command(ssh_client, command, expect_exit_code=0, verify=False, timeo
         out_text = b"".join(out_chunks).decode('utf-8', errors='replace')
         err_text = b"".join(err_chunks).decode('utf-8', errors='replace')
         check_deadline()
+        command_completed = True
     finally:
-        channel.close()
+        try:
+            channel.close()
+        except Exception as error:
+            if command_completed:
+                raise
+            logger.warning("Failed to close SSH channel after command failure: %s", error)
 
     if verify is True:
         pytest_assert(
