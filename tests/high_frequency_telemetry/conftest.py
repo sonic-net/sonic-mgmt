@@ -182,7 +182,7 @@ def _remove_hft_container(duthost):
     if ids:
         # Stop first: an interrupted docker run may still be registering hft in STATE_DB.
         duthost.command(argv=["docker", "stop", *ids])
-    owner = duthost.command(argv=["sonic-db-cli", "STATE_DB", "HGET", "FEATURE|hft", "current_owner"])["stdout"]
+    owner = duthost.command(argv=["sonic-db-cli", "-s", "STATE_DB", "HGET", "FEATURE|hft", "current_owner"])["stdout"]
     if owner.strip() == "local":
         duthost.command("/usr/local/bin/container stop hft")  # Clear the local container-manager registration.
         if duthost.command("/usr/local/bin/container id hft")["stdout"].strip():
@@ -193,7 +193,8 @@ def _remove_hft_container(duthost):
 
 def _wait_hft_state(duthost, *states):
     def acknowledged():
-        return duthost.command(argv=["sonic-db-cli", "STATE_DB", "HGET", "FEATURE|hft", "state"])["stdout"] in states
+        return duthost.command(
+            argv=["sonic-db-cli", "-s", "STATE_DB", "HGET", "FEATURE|hft", "state"])["stdout"] in states
 
     if not wait_until(60, 2, 0, acknowledged):
         pytest.fail(f"hft feature did not reach {states}")

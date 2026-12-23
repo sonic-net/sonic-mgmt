@@ -75,37 +75,32 @@ TEST_DATA = [
 
 
 @pytest.fixture(scope="module", autouse=True)
-def remove_data_everflow_acl_table(rand_selected_dut, duthosts):
+def remove_data_everflow_acl_table(rand_selected_dut):
     """
-    Remove DATAACL and EVERFLOWV6 to free TCAM resources.
-    The change is written to configdb as we don't want DATAACL recovered after reboot
+    Remove DATAACL, EVERFLOW and EVERFLOWV6 to free TCAM resources, and restore them at teardown.
+    EVERFLOW is removed and restored together with EVERFLOWV6: on platforms where orchagent combines the
+    v4 and v6 mirror tables into one SAI table (e.g. Broadcom XGS, VS, VPP), removing EVERFLOWV6 also deletes
+    the SAI table backing EVERFLOW, and restoring only EVERFLOWV6 leaves EVERFLOW unprogrammed.
+    The tables are removed in reverse order and restored in order, so EVERFLOW is re-created before EVERFLOWV6.
+    The tables are removed from CONFIG_DB only, without saving /etc/sonic/config_db.json, and are re-created
+    at teardown from the CONFIG_DB entries read at setup.
     """
-    table_names = {'DATAACL': 'False', 'EVERFLOWV6': 'False'}
+    output = rand_selected_dut.shell(cmd="sonic-cfggen -d --var-json \"ACL_TABLE\"")['stdout']
+    acl_tables = json.loads(output.strip() or "{}") or {}
+    table_names = [name for name in ('DATAACL', 'EVERFLOW', 'EVERFLOWV6') if name in acl_tables]
 
-    for duthost in duthosts:
-        lines = duthost.shell(cmd="show acl table")['stdout_lines']
-        for table_name in table_names.keys():
-            for line in lines:
-                if table_name in line:
-                    table_names[table_name] = True
-                    logger.info("Removing ACL table {}".format(table_name))
-                    rand_selected_dut.shell(cmd="config acl remove table {}".format(table_name))
-
-    if True not in table_names.values():
-        yield
-        return
+    for table_name in reversed(table_names):
+        logger.info("Removing ACL table {}".format(table_name))
+        rand_selected_dut.shell(cmd="config acl remove table {}".format(table_name))
 
     yield
-    config_db_json = "/etc/sonic/config_db.json"
-    output = rand_selected_dut.shell("sonic-cfggen -j {} --var-json \"ACL_TABLE\"".format(config_db_json))['stdout']
-    entry_json = json.loads(output)
-    for table_name in table_names.keys():
-        if table_names[table_name]:
-            entry = entry_json[table_name]
-            cmd_create_table = "config acl add table {} {} -p {} -s {}"\
-                .format(table_name, entry['type'], ",".join(entry['ports']), entry['stage'])
-            logger.info("Restoring ACL table {}".format(table_name))
-            rand_selected_dut.shell(cmd_create_table)
+
+    for table_name in table_names:
+        entry = acl_tables[table_name]
+        cmd_create_table = "config acl add table {} {} -p {} -s {}"\
+            .format(table_name, entry['type'], ",".join(entry['ports']), entry['stage'])
+        logger.info("Restoring ACL table {}".format(table_name))
+        rand_selected_dut.shell(cmd_create_table)
 
 
 def remove_acl_table(duthost):

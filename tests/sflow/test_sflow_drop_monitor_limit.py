@@ -132,7 +132,7 @@ def preserve_sflow_drop_limit(duthost):
         "sonic-db-cli -s CONFIG_DB hget '{}' {}".format(SFLOW_TABLE, DROP_LIMIT_FIELD),
         module_ignore_errors=True,
     )
-    # A redis-cli failure must not be mistaken for an absent field.
+    # A sonic-db-cli failure must not be mistaken for an absent field.
     assert original["rc"] == 0, (
         "Failed to snapshot {} from CONFIG_DB: stdout={!r}, stderr={!r}".format(
             DROP_LIMIT_FIELD,

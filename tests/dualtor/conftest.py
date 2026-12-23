@@ -277,8 +277,8 @@ def setup_interfaces(ptfhost, upper_tor_host, lower_tor_host, tbinfo, test_devic
             )
         yield connections
     finally:
-        upper_tor_host.shell("show arp")
-        lower_tor_host.shell("show arp")
+        upper_tor_host.shell("show arp", module_ignore_errors=True)
+        lower_tor_host.shell("show arp", module_ignore_errors=True)
         ptfhost.shell("ip route show")
         for conn in list(connections.values()):
             ptfhost.shell("ifconfig %s 0.0.0.0" % conn["neighbor_intf"], module_ignore_errors=True)

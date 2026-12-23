@@ -5,7 +5,7 @@ import time
 
 from sonic_py_common import logger as log
 from swsscommon.swsscommon import DBConnector, FieldValuePairs, ProducerStateTable, Table
-from swsscommon.swsscommon import APPL_DB, STATE_DB
+from swsscommon.swsscommon import STATE_DB
 from tabulate import tabulate
 
 logger = log.Logger('write_standby')
@@ -15,7 +15,7 @@ REDIS_SOCK_PATH = '/var/run/redis/redis.sock'
 
 class ICMPOrchUtil:
     def __init__(self, verbose):
-        self.adb = DBConnector(APPL_DB, REDIS_SOCK_PATH, True)
+        self.adb = DBConnector("APPL_DB", 1, False, "", True)
         self.ptbl = ProducerStateTable(self.adb, "ICMP_ECHO_SESSION_TABLE")
         self.sdb = DBConnector(STATE_DB, REDIS_SOCK_PATH, True)
         self.stbl = Table(self.sdb, "ICMP_ECHO_SESSION_TABLE")
@@ -143,7 +143,7 @@ class ICMPOrchUtil:
                         if self.verbose:
                             print("Removing from APP_DB: {}".format(key))
                         # Delete the key directly
-                        subprocess.run(['sonic-db-cli', '-s', 'APPL_DB', 'DEL', key],
+                        subprocess.run(['sonic-db-cli', '-s', '--authenticate', 'APPL_DB', 'DEL', key],
                                        capture_output=True, text=True)
                         app_count += 1
         except Exception as e:
@@ -165,7 +165,7 @@ class ICMPOrchUtil:
                         if self.verbose:
                             print("Removing from STATE_DB: {}".format(key))
                         # Delete the key directly
-                        subprocess.run(['sonic-db-cli', '-s', 'STATE_DB', 'DEL', key],
+                        subprocess.run(['sonic-db-cli', '-s', '--authenticate', 'STATE_DB', 'DEL', key],
                                        capture_output=True, text=True)
                         state_count += 1
         except Exception as e:

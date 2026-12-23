@@ -500,7 +500,7 @@ def commands_to_check(duthosts, enum_rand_one_per_hwsku_hostname):
         "evpn_cmds": add_asic_arg(" -n {}", cmds.evpn_cmds, num),
         "nat_cmds": cmds.nat_cmds,
         "bfd_cmds": add_asic_arg(" -n {}", cmds.bfd_cmds, num),
-        "redis_db_cmds": add_asic_arg("asic{} ", cmds.redis_db_cmds, num),
+        "redis_db_cmds": add_asic_arg("--netns asic{} ", cmds.redis_db_cmds, num),
         "misc_show_cmds": add_asic_arg("asic{} ", cmds.misc_show_cmds, num),
         "misc_cmds": cmds.misc_cmds,
     }
