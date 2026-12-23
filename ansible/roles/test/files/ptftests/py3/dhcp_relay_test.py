@@ -188,6 +188,9 @@ class DHCPTest(DataplaneBaseTest):
         self.portchannels_ip_list = self.test_params.get('portchannels_ip_list', None)
         self.agent_relay_mode = self.test_params.get('agent_relay_mode', None)
         self.max_hop_count = self.test_params.get('max_hop_count', None)
+        # Hop count of the relayed request as received, and whether the relay should forward it.
+        self.incoming_hop_count = self.test_params.get('incoming_hop_count', None)
+        self.expected_forward = self.test_params.get('expected_forward', None)
         self.client_vrf = self.test_params.get('client_vrf', None)
         self.dhcpv4_disable_flag = self.test_params.get('dhcpv4_disable_flag', None)
 
@@ -358,7 +361,12 @@ class DHCPTest(DataplaneBaseTest):
             discover_packet[scapy.Ether].dst = self.relay_iface_mac if self.dual_tor else self.uplink_mac
             discover_packet[scapy.IP].src = self.client_ip
             discover_packet[scapy.IP].dst = self.switch_loopback_ip
-            discover_packet[scapy.BOOTP].hops = self.max_hop_count if self.max_hop_count == self.MAX_HOP_COUNT else 1
+            if self.incoming_hop_count is not None:
+                discover_packet[scapy.BOOTP].hops = self.incoming_hop_count
+            elif self.max_hop_count == self.MAX_HOP_COUNT:
+                discover_packet[scapy.BOOTP].hops = self.max_hop_count
+            else:
+                discover_packet[scapy.BOOTP].hops = 1
             discover_packet[scapy.BOOTP].giaddr = self.downstream_relay_giaddr
             discover_packet[scapy.DHCP].options.insert(
                 discover_packet[scapy.DHCP].options.index("end"),
@@ -433,7 +441,9 @@ class DHCPTest(DataplaneBaseTest):
                             (82, self.option82),
                             ('end')]
 
-        if self.max_hop_count == self.MAX_HOP_COUNT:
+        if self.incoming_hop_count is not None:
+            hops = self.incoming_hop_count + 1
+        elif self.max_hop_count == self.MAX_HOP_COUNT:
             hops = 17
         elif self.agent_relay_mode:
             hops = 2
@@ -1203,7 +1213,10 @@ class DHCPTest(DataplaneBaseTest):
         logger.info("Expect receiving {} packets from port [{}]".format(packet_type, self.server_port_indices))
         log_dhcp_packet_info(pkt)
         num_expected_packets = self.num_dhcp_servers
-        if self.agent_relay_mode == "discard" or self.dhcpv4_disable_flag or self.max_hop_count == self.MAX_HOP_COUNT:
+        if self.expected_forward is False or (
+                self.expected_forward is None and
+                (self.agent_relay_mode == "discard" or self.dhcpv4_disable_flag or
+                 self.max_hop_count == self.MAX_HOP_COUNT)):
             # Expected result: No packet sent
             num_expected_packets = 0
         # Classify both port sets in a single drain: dp_poll consumes every packet it
