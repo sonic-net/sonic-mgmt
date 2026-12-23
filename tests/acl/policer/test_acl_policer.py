@@ -114,7 +114,7 @@ RATE_CIR_HIGH = 2.0
 RATE_NO_POLICER_FACTOR = 2.0
 RATE_POLICED_FRACTION = 0.5
 
-LOG_EXPECT_ACL_TABLE_CREATE_RE = ".*Created ACL table.*"
+LOG_EXPECT_ACL_TABLE_CREATE_RE = ".*Created ACL table {} oid.*".format(TABLE_NAME)
 
 
 def _config_duts(rand_selected_dut, rand_unselected_dut, tbinfo):
@@ -169,11 +169,23 @@ def get_asic_acl_rule_count(dut):
 
 def _acl_ingress_action_list(dut):
     """Advertised ingress ACL actions (STATE_DB ACL_STAGE_CAPABILITY_TABLE), for capability-driven
-    gating. Empty list when the platform publishes no capability (then callers fall through to a
-    runtime probe instead of gating on the static list)."""
+    gating. Empty list when the platform publishes no capability."""
     out = dut.shell("sonic-db-cli STATE_DB hget 'ACL_STAGE_CAPABILITY_TABLE|INGRESS' action_list",
                     module_ignore_errors=True)["stdout"].strip()
     return [a.strip() for a in out.split(",") if a.strip()]
+
+
+def _yang_has_policer_action(dut):
+    """True if the image's sonic-acl YANG has the ACL_RULE POLICER_ACTION leaf (sonic-buildimage#27859)."""
+    out = dut.shell("grep -c 'leaf POLICER_ACTION' /usr/local/yang-models/sonic-acl.yang",
+                    module_ignore_errors=True)["stdout"].strip()
+    return out not in ("", "0")
+
+
+def _mirror_session_status(dut, session):
+    """STATE_DB MIRROR_SESSION_TABLE status of a mirror session ('' when absent)."""
+    return dut.shell("sonic-db-cli STATE_DB hget 'MIRROR_SESSION_TABLE|{}' status".format(session),
+                     module_ignore_errors=True)["stdout"].strip()
 
 
 def _switch_mirror_capable(dut):
@@ -252,7 +264,19 @@ def setup_counterpoll_interval(rand_selected_dut, rand_unselected_dut, tbinfo):
 
 
 @pytest.fixture(scope="module", autouse=True)
-def remove_dataacl_table(rand_selected_dut, rand_unselected_dut, tbinfo):
+def check_policer_action_support(rand_selected_dut, tbinfo):
+    """Skip the module where POLICER_ACTION can't be exercised: the platform doesn't advertise it,
+    or an active-standby dualtor where traffic isn't steered to the configured ToR."""
+    topo = tbinfo["topo"]["name"]
+    if "dualtor" in topo and "dualtor-aa" not in topo:
+        pytest.skip("Active-standby dualtor is not supported: only the selected ToR is configured")
+    actions = _acl_ingress_action_list(rand_selected_dut)
+    if "POLICER_ACTION" not in actions:
+        pytest.skip("Platform does not advertise POLICER_ACTION at ingress: {}".format(actions))
+
+
+@pytest.fixture(scope="module", autouse=True)
+def remove_dataacl_table(rand_selected_dut, rand_unselected_dut, tbinfo, check_policer_action_support):
     """Remove DATAACL to free TCAM for the custom policer table, then restore it."""
     duts = _config_duts(rand_selected_dut, rand_unselected_dut, tbinfo)
     table = "DATAACL"
@@ -324,6 +348,10 @@ def setup_meter_rules(rand_selected_dut, rand_unselected_dut, tbinfo, setup_poli
         dut.copy(src=RULES_SRC, dest=RULES_DST)
         dut.shell("sonic-cfggen -j {} -w".format(POLICER_DST))
         dut.shell("sonic-cfggen -j {} -w".format(RULES_DST))
+    with open(RULES_SRC) as f:
+        rules = [key.split("|", 1)[1] for key in json.load(f)["ACL_RULE"]]
+    for dut in duts:
+        _wait_rules_active(dut, rules)
     yield
     for dut in duts:
         dut.shell("acl-loader delete {}".format(TABLE_NAME))
@@ -763,6 +791,9 @@ def test_policer_release_on_removal(rand_selected_dut, rand_unselected_dut, tbin
         # test_policer_bound_cannot_delete for the OID-lifetime proof.
         for d in duts:
             _del_rule(d, "RULE_RELEASE")
+        # Wait for removal so the old Active status can't satisfy the wait below.
+        _wait_rules_removed(dut, ["RULE_RELEASE"])
+        for d in duts:
             key = "ACL_RULE|{}|RULE_RELEASE".format(TABLE_NAME)
             d.shell("sonic-db-cli CONFIG_DB hset '{}' PRIORITY 9990 DST_IP {}/32 IP_PROTOCOL 6 "
                     "PACKET_ACTION FORWARD".format(key, RELEASE_DST_IP))
@@ -821,10 +852,9 @@ def test_policer_compose_redirect(rand_selected_dut, rand_unselected_dut, tbinfo
                                   setup_policer_table, setup_counterpoll_interval):
     """A REDIRECT + POLICER rule sends the matched flow to a chosen next hop and rate-limits it.
 
-    Gating is by capability query only -- no behaviour-based masking. The test is skipped solely
-    when the platform does not advertise the required ingress ACL actions (REDIRECT_ACTION and
-    POLICER_ACTION) in STATE_DB ACL_STAGE_CAPABILITY_TABLE, or when no uplink next hop is resolved
-    to redirect to. Where the actions are advertised the test asserts real behaviour: a plain
+    Besides the module-level POLICER_ACTION gate, the test is skipped only when the platform does
+    not advertise REDIRECT_ACTION at ingress, or when no uplink next hop is resolved to redirect to.
+    Where the action is advertised the test asserts real behaviour: a plain
     redirect to the next hop must egress an uplink (precondition), and the composed REDIRECT+POLICER
     rule must both redirect (pre-policer ACL counter ~= offered) and police (egress < offered). Any
     functional failure is surfaced (never skipped) so a genuine redirect or compose bug is caught.
@@ -837,8 +867,8 @@ def test_policer_compose_redirect(rand_selected_dut, rand_unselected_dut, tbinfo
     if dut.facts["asic_type"] == "vs":
         pytest.skip("Dataplane policing is not modeled on the vs platform")
     actions = _acl_ingress_action_list(dut)
-    if actions and not {"REDIRECT_ACTION", "POLICER_ACTION"}.issubset(actions):
-        pytest.skip("Platform does not advertise REDIRECT_ACTION+POLICER_ACTION at ingress: {}".format(actions))
+    if "REDIRECT_ACTION" not in actions:
+        pytest.skip("Platform does not advertise REDIRECT_ACTION at ingress: {}".format(actions))
     duts = _config_duts(rand_selected_dut, rand_unselected_dut, tbinfo)
     mg_facts, router_mac, src_idx, dst_indices = _endpoints(dut, rand_unselected_dut, tbinfo)
     nexthop = _uplink_nexthop(dut, mg_facts)
@@ -905,17 +935,13 @@ def test_policer_shared_with_mirror_session(rand_selected_dut, setup_policer_tab
     when the POLICER config itself is removed. Refcount is a per-ASIC property, so this runs on the
     selected DUT.
 
-    Capability-gated (no masking): skipped unless the platform advertises mirroring
-    (SWITCH_CAPABILITY MIRROR) and the ingress POLICER_ACTION ACL action.
+    Skipped unless the platform advertises mirroring (SWITCH_CAPABILITY MIRROR).
     """
     dut = rand_selected_dut
     if dut.facts["asic_type"] == "vs":
         pytest.skip("Policer OID lifecycle is not modeled on the vs platform")
     if not _switch_mirror_capable(dut):
         pytest.skip("Platform does not advertise mirroring (SWITCH_CAPABILITY MIRROR)")
-    actions = _acl_ingress_action_list(dut)
-    if actions and "POLICER_ACTION" not in actions:
-        pytest.skip("Platform does not advertise POLICER_ACTION at ingress: {}".format(actions))
 
     def add_mirror():
         dut.shell("sonic-db-cli CONFIG_DB hset 'MIRROR_SESSION|{}' src_ip 10.1.0.32 dst_ip {} "
@@ -946,7 +972,8 @@ def test_policer_shared_with_mirror_session(rand_selected_dut, setup_policer_tab
 
         # A MIRROR_SESSION referencing the SAME policer must share the object, not create a new OID.
         add_mirror()
-        time.sleep(3)
+        pytest_assert(wait_until(20, 2, 0, lambda: _mirror_session_status(dut, MIRROR_SHARE_SESSION) != ""),
+                      "mirror session {} did not appear in STATE_DB".format(MIRROR_SHARE_SESSION))
         pytest_assert(_policer_oids(dut) - before == {pol_oid},
                       "a MIRROR_SESSION referencing the policer must not create a second policer OID")
 
@@ -964,7 +991,8 @@ def test_policer_shared_with_mirror_session(rand_selected_dut, setup_policer_tab
 
         # Remove the mirror binding -> config still present, so the OID stays.
         del_mirror()
-        time.sleep(3)
+        pytest_assert(wait_until(20, 2, 0, lambda: _mirror_session_status(dut, MIRROR_SHARE_SESSION) == ""),
+                      "mirror session {} was not removed from STATE_DB".format(MIRROR_SHARE_SESSION))
         pytest_assert(pol_oid in _policer_oids(dut),
                       "policer OID lifetime follows its config, not its bindings")
 
@@ -996,6 +1024,7 @@ def test_policer_cir_update(rand_selected_dut, rand_unselected_dut, tbinfo, ptfa
             _add_forward_policer_rule(d, "RULE_UPDATE", 9990, UPDATE_DST_IP, UPDATE_POLICER)
         _wait_rules_active(dut, ["RULE_UPDATE"])
         pol_key = next(iter(_policer_oids(dut) - before_keys), None)
+        pytest_assert(pol_key, "the POLICER config did not create a new SAI policer object")
         old_cir = _policer_cir(dut, pol_key)
         low = _forwarded(ptfadapter, pkt, exp, src_idx, dst_indices)
         pytest_assert(low < OFFERED_PKTS * 0.5,
@@ -1006,11 +1035,8 @@ def test_policer_cir_update(rand_selected_dut, rand_unselected_dut, tbinfo, ptfa
                 UPDATE_POLICER))
         # The update is an in-place SAI attribute set (no new object); poll until the ASIC CIR
         # attribute reflects the raised value before re-measuring.
-        if pol_key:
-            pytest_assert(wait_until(30, 2, 0, lambda: _policer_cir(dut, pol_key) != old_cir),
-                          "raising the policer CIR must update the ASIC policer attribute")
-        else:
-            time.sleep(5)
+        pytest_assert(wait_until(30, 2, 0, lambda: _policer_cir(dut, pol_key) != old_cir),
+                      "raising the policer CIR must update the ASIC policer attribute")
         high = _forwarded(ptfadapter, pkt, exp, src_idx, dst_indices)
         pytest_assert(high > low * 1.5,
                       "raising the bound policer's CIR must raise the forwarded rate: "
@@ -1088,6 +1114,9 @@ def test_policer_survives_config_reload(rand_selected_dut, rand_unselected_dut, 
     dut = rand_selected_dut
     if dut.facts["asic_type"] == "vs":
         pytest.skip("Dataplane policing is not modeled on the vs platform")
+    if not _yang_has_policer_action(dut):
+        pytest.skip("Image YANG has no ACL_RULE POLICER_ACTION leaf (sonic-buildimage#27859), "
+                    "so the post-reload YANG check would reject the rule")
     duts = _config_duts(rand_selected_dut, rand_unselected_dut, tbinfo)
     _, router_mac, src_idx, dst_indices = _endpoints(dut, rand_unselected_dut, tbinfo)
     pytest_assert(dst_indices, "Could not resolve any uplink PTF port for verification")
@@ -1113,10 +1142,6 @@ def test_policer_survives_config_reload(rand_selected_dut, rand_unselected_dut, 
         for d in duts:
             d.shell("config save -y")
             config_reload(d, config_source="config_db", safe_reload=True, wait_for_bgp=True)
-        # counterpoll interval is not part of config_db.json; re-apply the fast interval.
-        for d in duts:
-            d.shell("counterpoll acl interval 1000")
-        time.sleep(10)
         # The persisted POLICER and rule must be re-programmed after the reload...
         pytest_assert(
             wait_until(60, 3, 0,
