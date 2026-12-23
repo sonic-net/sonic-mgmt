@@ -73,6 +73,19 @@ def test_bgp_session_flap_keeps_classic_topology_selection():
 
 class TestVppImpactedArea:
 
+    def test_erspan_configuration_selected_only_for_t1_lag_vpp(self):
+        tests_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "tests")
+        )
+        script = "span/test_erspan_sampling_truncation.py"
+
+        result = collect_scripts_by_topology_type("span", tests_dir)
+
+        assert script in result["t1-lag-vpp_checker"]
+        for topology, checker in VPP_TOPOLOGY_CHECKERS.items():
+            if topology != "t1-lag-vpp":
+                assert script not in result.get(checker, [])
+
     @pytest.mark.parametrize("features", ["packet_trimming", ""])
     @pytest.mark.parametrize("with_future_module", [False, True])
     def test_packet_trimming_modules_selected_for_t1_lag_vpp(
