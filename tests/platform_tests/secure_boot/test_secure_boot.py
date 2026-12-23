@@ -3,9 +3,6 @@ import shlex
 import pytest
 
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.helpers.secure_boot import require_secure_boot
-
-
 pytestmark = [
     pytest.mark.topology("t0"),
     pytest.mark.disable_loganalyzer,
@@ -89,10 +86,8 @@ PY
 
 
 # Verify that the running Secure Boot kernel refuses the unsigned module.
-def test_unsigned_kernel_module_is_rejected(duthost):
+def test_unsigned_kernel_module_is_rejected(duthost, require_secure_boot):
     """Verify that Secure Boot prevents an unsigned kernel module from loading."""
-    require_secure_boot(duthost)
-
     source_path = _find_unloaded_kernel_module(duthost)
     pytest_assert(source_path, "No unloaded kernel module is available for the Secure Boot test")
     module_name = duthost.command(
