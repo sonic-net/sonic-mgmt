@@ -14,13 +14,14 @@ from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
 
 
-pytestmark = [pytest.mark.topology("m1", "lma", "lt2", "ft2")]
+pytestmark = [pytest.mark.topology("m1", "lma", "uma", "lt2", "ft2")]
 PROFILES = {
     "m1-128_unnumber": ("plain", ((("ma", True), ("m0", False)),)),
     "lma_unnumber": ("confed_boundary", tuple(
         (("core", upstream), (role, downstream))
         for role in ("m2", "m3") for upstream, downstream in ((True, False), (False, True), (True, True))
     )),
+    "uma_unnumber": ("confed_boundary", ((("lma", True), ("m1", False)), (("lma", False), ("m1", False)))),
     "lt2-p32o64_unnumber": ("confed_internal", tuple(
         (("FT2", downstream), ("UT2", upstream))
         for upstream, downstream in ((True, False), (False, True), (True, True))

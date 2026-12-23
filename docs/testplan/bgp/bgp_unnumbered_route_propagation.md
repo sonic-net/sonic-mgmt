@@ -254,6 +254,7 @@ topologies and all unselected links are unchanged.
 | --- | --- | --- |
 | `m1-128_unnumber` | First 2 MA | Last 2 MA; MB, M0, C0 |
 | `lma_unnumber` | First UMA, first M2, first M3 | Second UMA, second M2, second M3 |
+| `uma_unnumber` | First 2 LMA (`VM02LMA`, `VM03LMA`) | Last 2 LMA; M1, RWA, MB |
 | `lt2-p32o64_unnumber` | First 4 UT2 and first 12 FT2 | Last 4 UT2 and last 12 FT2; T1 |
 | `ft2-64_unnumber` | First 31 LT2 | Last 32 LT2 |
 
@@ -288,7 +289,7 @@ Use serial execution on an exclusive testbed. From `tests/`, for cEOS Docker:
   -e "--bgp-unnumbered-ceos-docker -n 0"
 ```
 
-Use the base topology marker (`m1`, `lma`, `lt2`, or `ft2`) for `TOPOLOGY`.
+Use the base topology marker (`m1`, `lma`, `uma`, `lt2`, or `ft2`) for `TOPOLOGY`.
 No conversion or rollback flags are needed. The test checks each expected
 interface session, its actual peer link-local next hop and scope, and the
 IPv4/IPv6 neighbor query CLI. It runs bidirectional IPv4/IPv6 Loopback pings
@@ -298,6 +299,7 @@ and checks the expected routing path for these representative cases:
 | --- | --- | --- |
 | M1 | MA to M0 | Unnumbered / numbered |
 | LMA | UMA to M2 and UMA to M3 | Unnumbered / numbered, numbered / unnumbered, unnumbered / unnumbered |
+| UMA | LMA to M1 | Unnumbered / numbered and numbered / numbered; M1 stays numbered |
 | LT2 | FT2 to UT2 | Unnumbered / numbered, numbered / unnumbered, unnumbered / unnumbered |
 | FT2 | DUT to LT2 | One unnumbered LT2 and one numbered LT2, tested separately |
 

@@ -20,6 +20,7 @@ render_sonic = run_path(str(ANSIBLE / "module_utils" / "bgp_unnumbered.py"))["un
         ("ft2-64", ("LT2",), (31,)),
         ("lt2-p32o64", ("UT2", "FT2"), (4, 12)),
         ("lma", ("UMA", "M2", "M3"), (1, 1, 1)),
+        ("uma", ("LMA",), (2,)),
         ("m1-128", ("MA",), (2,)),
     ],
 )
@@ -146,6 +147,7 @@ def test_unnumbered_override_preserves_existing_ports_and_rejects_missing_refere
     ("m1-128", {("MA", "M0"): {(True, False)}}),
     ("lma", {("UMA", "M2"): {(True, False), (False, True), (True, True)},
              ("UMA", "M3"): {(True, False), (False, True), (True, True)}}),
+    ("uma", {("LMA", "M1"): {(True, False), (False, False)}}),
     ("lt2-p32o64", {("FT2", "UT2"): {(True, False), (False, True), (True, True)}}),
     ("ft2-64", {("LT2",): {(True,), (False,)}}),
 ])
