@@ -1,5 +1,6 @@
 import functools
 import logging
+import re
 
 
 logger = logging.getLogger(__name__)
@@ -1427,6 +1428,18 @@ def get_platform_data(dut):
 def get_chip_type(dut):
     platform_data = get_platform_data(dut)
     return platform_data.get("chip_type")
+
+
+def is_fast_reboot_supported(dut):
+    """Return False for Mellanox Spectrum-4 and newer platforms."""
+    if dut.facts["asic_type"] != "mellanox":
+        return True
+
+    platform_data = SWITCH_MODELS.get(dut.facts["platform"], {})
+    chip_type = platform_data.get("chip_type") or ""
+    match = re.fullmatch(r"spectrum(\d+)", chip_type)
+
+    return match is None or int(match.group(1)) < 4
 
 
 @read_only_cache()
