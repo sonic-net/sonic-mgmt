@@ -28,7 +28,7 @@ import pytest
 
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.assertions import pytest_require as pyrequire
-from tests.common.helpers.sonic_db import STATE_DB, redis_hgetall, redis_keys
+from tests.common.helpers.sonic_db import CONFIG_DB, STATE_DB, redis_hgetall, redis_keys
 from tests.common.utilities import wait_until
 from tests.redfish.redfish_utils import (
     HOST_FINAL_POWER_STATES,
@@ -72,6 +72,18 @@ TRANSITIONAL_POWER_STATES = {
 }
 DEVICE_STATUS_POWER_STATES = {"ONLINE": "On", "OFFLINE": "Off"}
 VALID_POWER_STATES = set(TRANSITIONAL_POWER_STATES.values()) | set(DEVICE_STATUS_POWER_STATES.values())
+
+DEVICE_METADATA_KEY = "DEVICE_METADATA|localhost"
+# Redfish identity field -> the DEVICE_METADATA field sonic-dbus-bridge falls
+# back to when the FRU EEPROM does not provide it (inventory_model.cpp,
+# buildSystemInfo). Model falls back to platform, not model.
+SYSTEM_IDENTITY_FALLBACKS = {
+    "SerialNumber": "serial_number",
+    "Manufacturer": "manufacturer",
+    "Model": "platform",
+}
+# What the bridge serves when neither the FRU nor CONFIG_DB has the field.
+IDENTITY_DEFAULT = "Unknown"
 
 AGREEMENT_TIMEOUT = 30
 AGREEMENT_POLL = 2
@@ -149,6 +161,47 @@ class TestRedfishComputerSystem:
         assert_field_equals(reset, "@Redfish.ActionInfo", RESET_ACTION_INFO_PATH)
         logger.info("Verified %s: PowerState=%s, %s target=%s ActionInfo=%s", SYSTEM_PATH, body["PowerState"],
                     RESET_ACTION, reset["target"], reset["@Redfish.ActionInfo"])
+
+    def test_system_identity_has_a_source(self, redfish_client, bmc_duthost):
+        """
+        SerialNumber, Manufacturer and Model come from the FRU EEPROM or CONFIG_DB, never the default.
+
+        sonic-redfish design section 7.9: each field is taken from the FRU
+        EEPROM first and from DEVICE_METADATA|localhost second (serial_number,
+        manufacturer, platform), and reads "Unknown" only when neither has it.
+        The FRU cannot be read from here, so the check is one-sided: where
+        CONFIG_DB carries the fallback field, the Redfish field must be a
+        real value, and it is reported whether it is the CONFIG_DB one or
+        differs from it (FRU). A field with no CONFIG_DB fallback is logged
+        only, since "Unknown" is then the designed answer on a unit whose
+        FRU is not readable.
+        """
+        response = redfish_client.get(SYSTEM_PATH)
+        assert_status_ok(response, SYSTEM_PATH)
+        body = response.json()
+        metadata = redis_hgetall(bmc_duthost, CONFIG_DB, DEVICE_METADATA_KEY)
+        pytest_assert(
+            metadata.get("platform"),
+            "{} has no platform field, cannot check the Model fallback: {}".format(DEVICE_METADATA_KEY, metadata)
+        )
+
+        for field, source in SYSTEM_IDENTITY_FALLBACKS.items():
+            value = body.get(field)
+            pytest_assert(
+                isinstance(value, str) and value.strip(),
+                "{} {} must be a non-empty string, got: {!r}".format(SYSTEM_PATH, field, value)
+            )
+            fallback = metadata.get(source)
+            if not fallback:
+                logger.info("%s=%r (no %s %s to fall back to)", field, value, DEVICE_METADATA_KEY, source)
+                continue
+            pytest_assert(
+                value != IDENTITY_DEFAULT,
+                "{} {} must not be {!r} while {} {}={!r} is available".format(
+                    SYSTEM_PATH, field, IDENTITY_DEFAULT, DEVICE_METADATA_KEY, source, fallback)
+            )
+            logger.info("%s=%r (%s %s=%r, %s)", field, value, DEVICE_METADATA_KEY, source, fallback,
+                        "CONFIG_DB value" if value == fallback else "differs, served from the FRU EEPROM")
 
     def test_system_power_state_follows_host_state(self, redfish_client, bmc_duthost):
         """
