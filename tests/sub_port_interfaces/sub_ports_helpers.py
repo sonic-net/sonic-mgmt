@@ -4,6 +4,7 @@ import time
 import random
 import ipaddress
 import logging
+import shlex
 
 from collections import OrderedDict
 
@@ -18,6 +19,7 @@ from scapy.layers.l2 import Dot1Q
 from scapy.all import Ether
 
 from tests.common.helpers.assertions import pytest_assert, pytest_require
+from tests.common.helpers.sonic_db import redis_cli_command
 from tests.common.utilities import wait_until
 from tests.common.pkt_filter.filter_pkt_in_buffer import FilterPktBuffer
 from tests.common import constants
@@ -516,12 +518,12 @@ def __check_vlan_member(duthost, vlan_id, vlan_member, removed=False):
 
 
 def __check_fdb_entries_removed(duthost, vlan_id, vlan_member):
-    keys = duthost.shell(
-        'redis-cli -n 6 --scan --pattern "FDB_TABLE|Vlan{}:*"'.format(vlan_id)
-    )["stdout_lines"]
+    redis_cli = redis_cli_command(duthost, "STATE_DB", use_tcp=False)
+    pattern = "FDB_TABLE|Vlan{}:*".format(vlan_id)
+    keys = duthost.shell("{} --scan --pattern {}".format(redis_cli, shlex.quote(pattern)))["stdout_lines"]
 
     for key in keys:
-        port = duthost.shell('redis-cli -n 6 hget "{}" port'.format(key))["stdout"]
+        port = duthost.shell("{} hget {} port".format(redis_cli, shlex.quote(key)))["stdout"]
         if port == vlan_member:
             return False
 

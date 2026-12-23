@@ -562,7 +562,7 @@ def _config_db_hget(duthost, cli_namespace_prefix, key, field):
     """
     Read one CONFIG_DB hash field from Redis.
     """
-    cmd = "sonic-db-cli {} CONFIG_DB HGET {} {}".format(
+    cmd = "sonic-db-cli -s {} CONFIG_DB HGET {} {}".format(
         cli_namespace_prefix,
         shlex.quote(key),
         shlex.quote(field),
@@ -574,7 +574,7 @@ def _config_db_hgetall_value(duthost, cli_namespace_prefix, key):
     """
     Return one CONFIG_DB hash as a dictionary, or None on query/parse failure.
     """
-    cmd = "sonic-db-cli {} CONFIG_DB HGETALL {}".format(
+    cmd = "sonic-db-cli -s {} CONFIG_DB HGETALL {}".format(
         cli_namespace_prefix,
         shlex.quote(key),
     )
@@ -615,7 +615,7 @@ def _config_db_hexists_value(duthost, cli_namespace_prefix, key, field):
     """
     Return True/False for CONFIG_DB hash field existence, or None on failure.
     """
-    cmd = "sonic-db-cli {} CONFIG_DB HEXISTS {} {}".format(
+    cmd = "sonic-db-cli -s {} CONFIG_DB HEXISTS {} {}".format(
         cli_namespace_prefix,
         shlex.quote(key),
         shlex.quote(field),
@@ -672,7 +672,7 @@ def _config_db_key_exists_value(duthost, cli_namespace_prefix, key):
     """
     Return True/False for CONFIG_DB key existence, or None on query failure.
     """
-    cmd = "sonic-db-cli {} CONFIG_DB EXISTS {}".format(
+    cmd = "sonic-db-cli -s {} CONFIG_DB EXISTS {}".format(
         cli_namespace_prefix,
         shlex.quote(key),
     )
@@ -1053,7 +1053,7 @@ def _db_key_exists(duthost, cli_namespace_prefix, db_name, key):
     """
     Return True/False for Redis DB key existence, or None on failure.
     """
-    cmd = "sonic-db-cli {} {} EXISTS {}".format(
+    cmd = "sonic-db-cli -s {} {} EXISTS {}".format(
         cli_namespace_prefix,
         db_name,
         shlex.quote(key),

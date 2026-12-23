@@ -164,13 +164,13 @@ def _run(duthost, cmd, timeout=CMD_TIMEOUT):
 
 
 def _asic_keys(duthost, pattern):
-    out = duthost.shell("sonic-db-cli ASIC_DB KEYS '{}'".format(pattern),
+    out = duthost.shell("sonic-db-cli -s ASIC_DB KEYS '{}'".format(pattern),
                         module_ignore_errors=True)
     return [ln for ln in out.get("stdout_lines") or [] if ln.startswith("ASIC_STATE:")]
 
 
 def _hget(duthost, key, field):
-    return _shell(duthost, "sonic-db-cli ASIC_DB HGET '{}' {}".format(key, field))
+    return _shell(duthost, "sonic-db-cli -s ASIC_DB HGET '{}' {}".format(key, field))
 
 
 def _vr_oids(duthost):
@@ -191,10 +191,10 @@ def _find_route_key(duthost, vr_oid, prefix):
 
 def _rif_map(duthost):
     # </dev/null keeps the inner sonic-db-cli calls from draining the while-read loop's stdin.
-    cmd = ("sonic-db-cli ASIC_DB KEYS 'ASIC_STATE:SAI_OBJECT_TYPE_ROUTER_INTERFACE:*' | "
+    cmd = ("sonic-db-cli -s ASIC_DB KEYS 'ASIC_STATE:SAI_OBJECT_TYPE_ROUTER_INTERFACE:*' | "
            "while read k; do "
-           "echo \"$k|$(sonic-db-cli ASIC_DB HGET \"$k\" SAI_ROUTER_INTERFACE_ATTR_PORT_ID "
-           "</dev/null)|$(sonic-db-cli ASIC_DB HGET \"$k\" "
+           "echo \"$k|$(sonic-db-cli -s ASIC_DB HGET \"$k\" SAI_ROUTER_INTERFACE_ATTR_PORT_ID "
+           "</dev/null)|$(sonic-db-cli -s ASIC_DB HGET \"$k\" "
            "SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID </dev/null)\"; "
            "done")
     out = duthost.shell(cmd, module_ignore_errors=True)
@@ -214,7 +214,7 @@ def _port_rif(duthost, port_oid):
 
 
 def _port_oid(duthost, port):
-    return _shell(duthost, "sonic-db-cli COUNTERS_DB HGET COUNTERS_PORT_NAME_MAP {}".format(port))
+    return _shell(duthost, "sonic-db-cli -s COUNTERS_DB HGET COUNTERS_PORT_NAME_MAP {}".format(port))
 
 
 def _route_consistent(duthost, vr_oid, prefix):
@@ -257,7 +257,7 @@ def _dut_health(duthost, expected_orch_pid):
     out = _shell(duthost,
                  "timeout 20 bash -c 'pgrep -x orchagent | head -n 1; "
                  "docker inspect -f {{.State.Running}} swss 2>/dev/null; "
-                 "sonic-db-cli APPL_DB PING 2>/dev/null'")
+                 "sonic-db-cli -s APPL_DB PING 2>/dev/null'")
     lines = [ln.strip() for ln in out.splitlines()]
     if len(lines) < 3:
         return False, "health probe returned {!r}".format(out)
@@ -328,7 +328,7 @@ def _ensure_l3_port(duthost, port):
     # Addressless on purpose: no connected route, so the only rehome ROUTE_TABLE
     # traffic is the standing route the kernel VRF move activates.
     return duthost.shell(
-        "sonic-db-cli CONFIG_DB HSET 'INTERFACE|{}' NULL NULL".format(port),
+        "sonic-db-cli -s --authenticate CONFIG_DB HSET 'INTERFACE|{}' NULL NULL".format(port),
         module_ignore_errors=True)
 
 
@@ -337,7 +337,7 @@ def _enable_link_local_only(duthost, port):
 
 
 def _ll_neighbor_count(duthost, port):
-    out = _shell(duthost, "sonic-db-cli APPL_DB KEYS 'NEIGH_TABLE:{}:{}*' | grep -c '^NEIGH_TABLE:'".format(
+    out = _shell(duthost, "sonic-db-cli -s APPL_DB KEYS 'NEIGH_TABLE:{}:{}*' | grep -c '^NEIGH_TABLE:'".format(
         port, LL_NEIGH_PREFIX))
     try:
         return int(out)
@@ -401,7 +401,7 @@ def rehome_env(rehome_duthost):
         pytest_assert(not _route_keys_by_dest(duthost, prefix),
                       "Prefix {} already present in ASIC_DB".format(prefix))
     pytest_assert(
-        _shell(duthost, "sonic-db-cli CONFIG_DB EXISTS 'VRF|{}'".format(VRF_A)) == "0",
+        _shell(duthost, "sonic-db-cli -s CONFIG_DB EXISTS 'VRF|{}'".format(VRF_A)) == "0",
         "VRF {} already exists on the DUT".format(VRF_A))
 
     if _shell(duthost, "test -f {} && echo yes".format(SWSS_REC)) != "yes":
@@ -507,7 +507,7 @@ def _teardown(duthost, env):
         duthost.shell("ip -6 neigh del {} dev {} 2>/dev/null; true".format(ip, port),
                       module_ignore_errors=True)
     _run(duthost, "config interface vrf unbind {}".format(port), timeout=120)
-    _shell(duthost, "sonic-db-cli CONFIG_DB DEL 'INTERFACE|{}'".format(port))
+    _shell(duthost, "sonic-db-cli -s --authenticate CONFIG_DB DEL 'INTERFACE|{}'".format(port))
     _run(duthost, "config vrf del {}".format(VRF_A))
 
     def _converged():
@@ -526,7 +526,7 @@ def _teardown(duthost, env):
         vlan_id, member = env["restore_vlan"]
         _run(duthost, "config vlan member add {} {} -u".format(vlan_id, member))
         if not wait_until(30, 3, 0, lambda: _shell(
-                duthost, "sonic-db-cli CONFIG_DB EXISTS 'VLAN_MEMBER|Vlan{}|{}'".format(
+                duthost, "sonic-db-cli -s CONFIG_DB EXISTS 'VLAN_MEMBER|Vlan{}|{}'".format(
                     vlan_id, member)) == "1"):
             logger.error("VLAN member %s was not restored to Vlan%s; the testbed "
                          "needs manual attention", member, vlan_id)
@@ -680,7 +680,7 @@ def test_vrf_rehome_bounded_stress_keeps_route_rif_vr_consistent(
                 iterations, MAX_ITERATIONS)
 
     cycle = [VRF_A, DEFAULT_VRF]
-    bound = _shell(duthost, "sonic-db-cli CONFIG_DB HGET 'INTERFACE|{}' vrf_name".format(env["port"]))
+    bound = _shell(duthost, "sonic-db-cli -s CONFIG_DB HGET 'INTERFACE|{}' vrf_name".format(env["port"]))
     if bound == cycle[0]:
         cycle = cycle[1:] + cycle[:1]
     all_stats = []

@@ -124,11 +124,11 @@ def hwsflow(request, duthosts, rand_one_dut_hostname, skip_if_vs_platform, skip_
         state_key = 'MIRROR_SESSION_TABLE|{}'.format(session_name)
 
         def _session_active():
-            return duthost.shell("sonic-db-cli STATE_DB HGET '{}' status".format(state_key),
+            return duthost.shell("sonic-db-cli -s STATE_DB HGET '{}' status".format(state_key),
                                  module_ignore_errors=True)['stdout'].strip() == 'active'
 
         ready = wait_until(30, 2, 0, _session_active)
-        state_dump = duthost.shell("sonic-db-cli STATE_DB HGETALL '{}'".format(state_key),
+        state_dump = duthost.shell("sonic-db-cli -s STATE_DB HGETALL '{}'".format(state_key),
                                    module_ignore_errors=True)['stdout']
         pytest_assert(ready, "Mirror session {} not active; STATE_DB: {}".format(session_name, state_dump))
         return session_name

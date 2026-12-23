@@ -70,7 +70,8 @@ def log_hash_state(duthosts, phase):
     output_limit = 65536
     for dut in duthosts:
         for namespace in dut.get_asic_namespace_list():
-            cli = "sonic-db-cli {} ASIC_DB".format("-n {}".format(shlex.quote(namespace)) if namespace else "")
+            namespace_option = " -n {}".format(shlex.quote(namespace)) if namespace else ""
+            cli = "sonic-db-cli -s{} ASIC_DB".format(namespace_option)
             for object_type in ('SWITCH', 'HASH', 'NEXT_HOP_GROUP', 'NEXT_HOP_GROUP_MEMBER'):
                 pattern = "ASIC_STATE:SAI_OBJECT_TYPE_{}:*".format(object_type)
                 script = ('{} KEYS {} | while IFS= read -r key; do '
