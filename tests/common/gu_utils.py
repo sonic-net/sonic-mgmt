@@ -32,9 +32,9 @@ ASIC_PREFIX = "asic"
 
 
 def generate_tmpfile(duthost):
-    """Generate temp file
+    """Generate a temp file that cannot match LogAnalyzer's .ERR pattern.
     """
-    return duthost.shell('mktemp')['stdout']
+    return duthost.shell('mktemp /tmp/gcu-XXXXXXXXXX')['stdout']
 
 
 def delete_tmpfile(duthost, tmpfile):
