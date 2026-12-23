@@ -18,6 +18,7 @@ from tests.smartswitch.common.device_utils_dpu import (  # noqa: F401
     dpus_shutdown_and_check, dpus_startup_and_check, check_dpus_module_status,
     check_dpu_module_status, num_dpu_modules, check_dpus_are_not_pingable,
     check_dpus_reboot_cause, get_dpuhost_for_dpu, get_all_dpu_uptimes,
+    filter_dpus_in_dpuhosts,
 )
 from tests.common.platform.device_utils import platform_api_conn, start_platform_api_service  # noqa: F401,F403
 from tests.smartswitch.common.reboot import perform_reboot
@@ -260,24 +261,21 @@ def test_dpu_status_post_dpu_kernel_panic(duthosts, dpuhosts,
                                                  platform_api_conn,
                                                  num_dpu_modules)
 
-    logging.info("Recording DPU boot times before DPU kernel panic")
-    pre_boot_times = get_all_dpu_uptimes(dpuhosts, dpu_on_list)
+    triggered_dpu_on_list, triggered_ip_list = filter_dpus_in_dpuhosts(
+        dpu_on_list, ip_address_list, dpuhosts)
+    pytest_assert(triggered_dpu_on_list, "No online DPUs found in dpuhosts")
+    missing_dpus = sorted(set(dpu_on_list) - set(triggered_dpu_on_list))
+    if missing_dpus:
+        logging.warning("Online DPUs not in dpuhosts: %s", missing_dpus)
 
-    triggered_dpu_on_list = []
-    triggered_ip_list = []
-    for index in range(len(dpu_on_list)):
-        logging.info("Triggering Kernel Panic on %s" % (dpu_on_list[index]))
-        dpu_on = dpu_on_list[index]
+    logging.info("Recording DPU boot times before DPU kernel panic")
+    pre_boot_times = get_all_dpu_uptimes(dpuhosts, triggered_dpu_on_list)
+
+    for dpu_on in triggered_dpu_on_list:
         dpu_id = int(re.search(r'\d+', dpu_on).group())
         dpuhost = get_dpuhost_for_dpu(dpuhosts, dpu_id)
-        if dpuhost is None:
-            logging.warning("DPU%d not in dpuhosts (len=%d); skipping kernel panic trigger", dpu_id, len(dpuhosts))
-            continue
+        logging.info("Triggering Kernel Panic on %s", dpu_on)
         dpuhost.shell(kernel_panic_cmd, executable="/bin/bash")
-        triggered_dpu_on_list.append(dpu_on)
-        triggered_ip_list.append(ip_address_list[index])
-
-    pytest_assert(triggered_dpu_on_list, "No DPUs were triggered; all skipped due to missing dpuhosts")
 
     logging.info("Checking DPUs are not pingable")
     check_dpus_are_not_pingable(duthost, triggered_ip_list)
