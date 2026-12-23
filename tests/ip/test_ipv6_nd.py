@@ -187,15 +187,18 @@ def _iface_mac(asichost, ifname):
 def _link_local(asichost, ifname):
     """Return the interface link-local IPv6 address from ``ip -6 addr show``."""
     stdout = asichost.command("ip -6 addr show dev {}".format(ifname))["stdout"]
+    link_local = None
     for line in stdout.splitlines():
         if "inet6" not in line or "scope link" not in line:
             continue
         tokens = line.split()
         try:
-            return tokens[tokens.index("inet6") + 1].split("/")[0].split("%")[0]
+            link_local = tokens[tokens.index("inet6") + 1].split("/")[0].split("%")[0]
+            break
         except (ValueError, IndexError):
             continue
-    pytest.fail("No IPv6 link-local address on {}".format(ifname))
+    pytest_assert(link_local, "No IPv6 link-local address on {}".format(ifname))
+    return link_local
 
 
 def _config_nd(asichost, commands, ignore_errors=False):
@@ -556,14 +559,18 @@ def _select_vlan_interface(duthost, tbinfo):
     mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
     ptf_indices = mg_facts["minigraph_ptf_indices"]
     vlans = mg_facts.get("minigraph_vlans", {})
+    selected = None
     for vlan_intf in mg_facts.get("minigraph_vlan_interfaces", []):
         if ipaddress.ip_address(vlan_intf["addr"]).version != 6:
             continue
         name = vlan_intf["attachto"]
         members = [m for m in vlans.get(name, {}).get("members", []) if m in ptf_indices]
         if members:
-            return name, [ptf_indices[m] for m in members[:VLAN_CAPTURE_PORTS]]
-    pytest.skip("No IPv6 VLAN interface with PTF-facing members")
+            selected = (name, [ptf_indices[m] for m in members[:VLAN_CAPTURE_PORTS]])
+            break
+    if selected is None:
+        pytest.skip("No IPv6 VLAN interface with PTF-facing members")
+    return selected
 
 
 @pytest.fixture
