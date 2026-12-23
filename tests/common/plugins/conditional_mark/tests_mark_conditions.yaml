@@ -4490,6 +4490,12 @@ platform_tests/counterpoll/test_counterpoll_watermark.py:
     conditions:
     - "https://github.com/sonic-net/sonic-mgmt/issues/24900 and 'ptf' in topo_name and 'sn5640' in platform"
 
+platform_tests/test_intf_fec.py::test_verify_fec_histogram:
+  skip:
+    reason: "FEC histogram counters are not supported on Spectrum-1 hardware"
+    conditions:
+      - "asic_gen == 'spc1'"
+
 platform_tests/test_intf_fec.py::test_verify_fec_stats_counters:
   skip:
     reason: "Broadcom TH does not support FEC_SYMBOL_ERR at 50G"
