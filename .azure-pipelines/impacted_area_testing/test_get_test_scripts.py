@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for get_test_scripts.py dedup and data-plane detection."""
 
+import ast
+import importlib.util
 import os
 import re
 import subprocess
@@ -10,6 +12,8 @@ import json
 import tempfile
 import shutil
 import builtins
+from types import SimpleNamespace
+from unittest.mock import patch
 
 # Ensure the module under test is importable
 sys.path.insert(0, os.path.dirname(__file__))
@@ -67,6 +71,91 @@ def test_bgp_session_flap_keeps_classic_topology_selection():
     script = "bgp/test_bgp_session_flap.py"
     assert script in result["t1_checker"]
     assert script in result["t2_checker"]
+
+
+@pytest.mark.parametrize("feature,script", [
+    ("decap", "decap/test_subnet_decap.py"),
+    ("drop_packets", "drop_packets/test_configurable_drop_counters.py"),
+    ("fdb", "fdb/test_fdb_churn.py"),
+])
+def test_vlan_modules_preserve_classic_checker_selection(feature, script):
+    tests_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "tests")
+    )
+
+    result = collect_scripts_by_topology_type(feature, tests_dir)
+
+    assert script in result["t0_checker"]
+    assert script in result["dualtor_checker"]
+    assert script not in result.get("t1_checker", [])
+    assert script not in result.get("t2_checker", [])
+
+
+@pytest.fixture(scope="module")
+def topology_collection():
+    """Load the real marker plugin without unrelated DUT fixture dependencies."""
+    tests_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "tests")
+    )
+    plugin = os.path.join(tests_dir, "common", "plugins", "custom_markers", "__init__.py")
+    spec = importlib.util.spec_from_file_location("custom_markers_under_test", plugin)
+    custom_markers = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {"tests.common.plugins": SimpleNamespace(test_completeness=None)}):
+        spec.loader.exec_module(custom_markers)
+
+    def collect(script, topology):
+        with open(os.path.join(tests_dir, script)) as stream:
+            tree = ast.parse(stream.read())
+        marks = next(
+            node.value for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets)
+        )
+        marker = next(
+            node for node in marks.elts
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "topology"
+        )
+        item = SimpleNamespace(iter_markers=lambda name: [
+            SimpleNamespace(args=tuple(ast.literal_eval(arg) for arg in marker.args))
+        ])
+        options = {"--topology": f"{topology},any", "--collectonly": True}
+        session = SimpleNamespace(items=[item], config=SimpleNamespace(
+            getoption=options.get,
+            hook=SimpleNamespace(pytest_deselected=lambda items: None),
+        ))
+        custom_markers.check_topology(session, item)
+        return bool(session.items)
+
+    return collect
+
+
+@pytest.mark.parametrize("script,topologies", [
+    ("drop_packets/test_configurable_drop_counters.py", ("t0", "dualtor", "mgmttor")),
+    ("fdb/test_fdb_churn.py", ("t0", "dualtor", "m0", "mx")),
+    ("decap/test_subnet_decap.py", ("t0", "dualtor")),
+])
+def test_vlan_modules_preserve_supported_topology_collection(topology_collection, script, topologies):
+    """Keep retained literal topology filters eligible after narrowing any."""
+    for topology in topologies:
+        assert topology_collection(script, topology), (script, topology)
+
+
+@pytest.mark.parametrize("topology", ["mgmttor", "mc0", "ciscovs", "force10-7nodes", "tgen"])
+def test_fdb_churn_excludes_unqualified_topology_collection(topology_collection, topology):
+    """Do not advertise additional FDB topology families without runtime validation."""
+    assert not topology_collection("fdb/test_fdb_churn.py", topology)
+
+
+@pytest.mark.parametrize("script", [
+    "drop_packets/test_configurable_drop_counters.py",
+    "fdb/test_fdb_churn.py",
+    "decap/test_subnet_decap.py",
+])
+def test_vlan_modules_exclude_routed_topology_collection(topology_collection, script):
+    """Do not advertise VLAN-dependent suites on routed T1 or T2 testbeds."""
+    for topology in ("t1", "t2"):
+        assert not topology_collection(script, topology), (script, topology)
 
 
 # ── VPP allowlist intersection ────────────────────────────
