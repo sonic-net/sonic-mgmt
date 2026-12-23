@@ -28,6 +28,21 @@ python3 -m pytest --noconftest \
 
 If your environment has the full sonic-mgmt test dependencies installed and you intentionally want global fixtures, you can remove `--noconftest`.
 
+## Parallel worker failure regression
+
+```bash
+python3 -m pytest --noconftest --confcutdir=tests/common/unit_tests \
+  tests/common/unit_tests/helpers/unit_test_parallel.py -v
+```
+
+`--confcutdir` also excludes parent package setup, so this run does not import
+the integration dependencies in `tests/common/__init__.py`.
+This regression requires `psutil`. It covers early pipe checks, preserved
+pytest control-flow exceptions, and the full `parallel_run()` API with
+reports larger than the pipe capacity, successful workers and a silent
+worker that times out. Each API case runs in an isolated process group with
+a ten-second test guard so a regression cannot leave the test run hanging.
+
 ## Requirements
 
 - Python 3
