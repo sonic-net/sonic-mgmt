@@ -8,10 +8,6 @@ import pexpect
 import pytest
 
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.helpers.secure_boot import (
-    require_secure_boot,
-    restore_active_efi_bundle,
-)
 from tests.common.helpers.upgrade_helpers import (
     get_inactive_images,
     install_sonic,
@@ -286,6 +282,8 @@ def _recover_kvm(vmhost, duthost, localhost):
 def test_tampered_kernel_is_rejected(
     duthost,
     kvm_serial_console,
+    require_secure_boot,
+    restore_active_efi_bundle,
     localhost,
     vmhost,
     request,
@@ -294,8 +292,6 @@ def test_tampered_kernel_is_rejected(
     """Verify that Secure Boot prevents a tampered kernel from booting."""
     if duthost.facts["asic_type"] != "vs":
         pytest.skip("The initial tampered kernel test supports KVM only")
-
-    require_secure_boot(duthost)
 
     if not vmhost:
         pytest.skip("The KVM host is unavailable")
@@ -376,7 +372,7 @@ def test_tampered_kernel_is_rejected(
         set_default_and_next_image(duthost, original_image)
 
         if target_version and installed_by_test:
-            restore_active_efi_bundle(duthost, original_image)
+            restore_active_efi_bundle(original_image)
             remove_result = duthost.command(
                 "sudo sonic-installer remove {} -y".format(shlex.quote(target_version)),
                 module_ignore_errors=True,

@@ -7,6 +7,7 @@ import pytest
 EFI_MOUNTPOINT = "/mnt/secure_boot_esp"
 
 
+@pytest.fixture
 def require_secure_boot(duthost):
     """Skip the test unless UEFI Secure Boot is enabled."""
     secure_boot_state = duthost.command(
@@ -51,17 +52,19 @@ sudo rmdir "$mountpoint" 2>/dev/null || true
     duthost.shell(command)
 
 
-def restore_active_efi_bundle(duthost, image_name):
-    """Restore the active and fallback EFI binaries from an installed image."""
-    version = (
-        image_name[len("SONiC-OS-"):]
-        if image_name.startswith("SONiC-OS-")
-        else image_name
-    )
-    source_dir = "/host/image-{}/boot".format(version)
-    sonic_dir = mount_efi_system_partition(duthost)
-    esp_dir = os.path.dirname(sonic_dir)
-    command = r"""
+@pytest.fixture
+def restore_active_efi_bundle(duthost):
+    """Return a helper that restores the active and fallback EFI binaries from an image."""
+    def restore(image_name):
+        version = (
+            image_name[len("SONiC-OS-"):]
+            if image_name.startswith("SONiC-OS-")
+            else image_name
+        )
+        source_dir = "/host/image-{}/boot".format(version)
+        sonic_dir = mount_efi_system_partition(duthost)
+        esp_dir = os.path.dirname(sonic_dir)
+        command = r"""
 set -eu
 source_dir={source_dir}
 sonic_dir={sonic_dir}
@@ -80,11 +83,13 @@ sudo install -m 0644 "$source_dir/mmx64.efi" "$fallback_dir/mmx64.efi"
 sudo install -m 0644 "$source_dir/grubx64.efi" "$fallback_dir/grubx64.efi"
 sync
 """.format(
-        source_dir=shlex.quote(source_dir),
-        sonic_dir=shlex.quote(sonic_dir),
-        fallback_dir=shlex.quote(os.path.join(esp_dir, "BOOT")),
-    )
-    try:
-        duthost.shell(command)
-    finally:
-        unmount_efi_system_partition(duthost)
+            source_dir=shlex.quote(source_dir),
+            sonic_dir=shlex.quote(sonic_dir),
+            fallback_dir=shlex.quote(os.path.join(esp_dir, "BOOT")),
+        )
+        try:
+            duthost.shell(command)
+        finally:
+            unmount_efi_system_partition(duthost)
+
+    return restore

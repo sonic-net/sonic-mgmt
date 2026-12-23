@@ -14,8 +14,6 @@ from tests.common import reboot
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.secure_boot import (
     mount_efi_system_partition,
-    require_secure_boot,
-    restore_active_efi_bundle,
     unmount_efi_system_partition,
 )
 from tests.common.helpers.upgrade_helpers import set_default_and_next_image
@@ -349,10 +347,10 @@ def _verify_sbat_bundle_selection(
     tbinfo,
     image_url_option,
     incoming_is_newer,
+    restore_active_efi_bundle,
 ):
     if duthost.facts["asic_type"] != "vs":
         pytest.skip("The initial SBAT bundle tests support KVM only")
-    require_secure_boot(duthost)
     _require_valid_firmware_db(duthost)
 
     image_url = request.config.getoption(image_url_option)
@@ -511,7 +509,7 @@ def _verify_sbat_bundle_selection(
 
         if install_started and original_image_active:
             try:
-                restore_active_efi_bundle(duthost, original_image)
+                restore_active_efi_bundle(original_image)
                 restored_hashes = _get_active_bundle_hashes(duthost)
                 if restored_hashes != original_bundle_hashes:
                     cleanup_errors.append(
@@ -586,6 +584,8 @@ def test_newer_sbat_bundle_replaces_installed_bundle(
     localhost,
     request,
     tbinfo,
+    require_secure_boot,
+    restore_active_efi_bundle,
 ):
     """Verify a newer shim SBAT level replaces the complete EFI bundle."""
     _verify_sbat_bundle_selection(
@@ -595,6 +595,7 @@ def test_newer_sbat_bundle_replaces_installed_bundle(
         tbinfo,
         "secure_boot_sbat_upgrade_image_url",
         True,
+        restore_active_efi_bundle,
     )
 
 
@@ -603,6 +604,8 @@ def test_older_sbat_bundle_preserves_installed_bundle(
     localhost,
     request,
     tbinfo,
+    require_secure_boot,
+    restore_active_efi_bundle,
 ):
     """Verify an older shim SBAT level preserves the complete newer bundle."""
     _verify_sbat_bundle_selection(
@@ -612,4 +615,5 @@ def test_older_sbat_bundle_preserves_installed_bundle(
         tbinfo,
         "secure_boot_sbat_downgrade_image_url",
         False,
+        restore_active_efi_bundle,
     )
