@@ -2350,6 +2350,16 @@ def get_interface_peer_addresses(mg_facts, interface_name):
     return ipv4_peer_addr, ipv6_peer_addr
 
 
+def verify_srv6_tables(duthost):
+    logger.info('Validate SRv6 table in APPL DB')
+    pytest_assert(wait_until(60, 5, 0, validate_srv6_in_appl_db, duthost, SRV6_MY_SID_LIST),
+                  "SRv6 table in APPL DB is not as expected")
+
+    logger.info('Validate SRv6 table in ASIC DB')
+    pytest_assert(wait_until(60, 5, 0, validate_srv6_in_asic_db, duthost, SRV6_MY_SID_LIST),
+                  "SRv6 table in ASIC DB is not as expected")
+
+
 def validate_srv6_function(duthost, ptfadapter, dscp_mode, ingress_port, egress_port, send_pkt_size, send_pkt_dscp,
                            recv_pkt_size, recv_pkt_dscp):
     """
@@ -2366,14 +2376,6 @@ def validate_srv6_function(duthost, ptfadapter, dscp_mode, ingress_port, egress_
         recv_pkt_size (int): Expected size of the received packet after trimming
         recv_pkt_dscp (int): Expected DSCP value in the received packet
     """
-    logger.info('Validate SRv6 table in APPL DB')
-    pytest_assert(wait_until(60, 5, 0, validate_srv6_in_appl_db, duthost, SRV6_MY_SID_LIST),
-                  "SRv6 table in APPL DB is not as expected")
-
-    logger.info('Validate SRv6 table in ASIC DB')
-    pytest_assert(wait_until(60, 5, 0, validate_srv6_in_asic_db, duthost, SRV6_MY_SID_LIST),
-                  "SRv6 table in ASIC DB is not as expected")
-
     router_mac = duthost.facts["router_mac"]
 
     packet_count = PacketTrimmingConfig.get_verify_packet_count(duthost)
