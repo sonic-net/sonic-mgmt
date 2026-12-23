@@ -7,6 +7,7 @@ t0:
   - arp/test_arp_extended.py
   - arp/test_arp_update.py
   - arp/test_neighbor_mac_noptf.py
+  - arp/test_static_neighbor.py
   - arp/test_stress_arp.py
   - arp/test_tagged_arp.py
   - arp/test_unknown_mac.py
@@ -371,6 +372,7 @@ t1-lag:
   - arp/test_arpall.py
   - arp/test_neighbor_mac.py
   - arp/test_neighbor_mac_noptf.py
+  - arp/test_static_neighbor.py
   - autorestart/test_container_autorestart.py
   - bfd/test_bfd.py
   - bfd/test_bfd_bgp.py
