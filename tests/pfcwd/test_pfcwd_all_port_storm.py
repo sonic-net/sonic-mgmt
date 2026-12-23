@@ -186,7 +186,7 @@ def resolve_arp(duthost, ptfhost, test_ports_info, vlan, ip_version):
     For Cisco-8000: assign a unique IP to each PTF port within the vlan subnet
     so that background traffic creates independent egress flows on each server port.
 
-    For other platforms: uses the single test_neighbor_addr from the first VLAN port
+    For other platforms: uses the test_neighbor_addr of the VLAN ports, once per distinct address
 
     Args:
         duthost: DUT host instance
@@ -236,18 +236,30 @@ def resolve_arp(duthost, ptfhost, test_ports_info, vlan, ip_version):
                 if port_info['test_port_type'] == 'vlan':
                     duthost.command(f"docker exec -i swss ping -6 -c 3 {port_info['test_neighbor_addr']}")
     else:
-        # Original behavior: resolve ARP for the first VLAN port only
-        for port, port_info in test_ports_info.items():
+        # VLAN ports share one neighbor address on single-ToR, but each port has its own server
+        # address on dual-ToR. Resolve every distinct address so that background traffic reaches
+        # all the ports, instead of relying on entries left behind by a previous test.
+        ptf_port_by_neighbor = {}
+        for port_info in test_ports_info.values():
             if port_info['test_port_type'] == 'vlan':
-                neighbor_ip = port_info['test_neighbor_addr']
-                ptf_port = f"eth{port_info['test_port_id']}"
-                if ip_version == "IPv4":
-                    ptfhost.command(f"ifconfig {ptf_port} {neighbor_ip}")
-                    duthost.command(f"docker exec -i swss arping {neighbor_ip} -c 5")
-                else:
-                    ptfhost.command(f"ip -6 addr add {neighbor_ip}/{vlan['prefix']} dev {ptf_port}")
-                    duthost.command(f"docker exec -i swss ping -6 -c 5 {neighbor_ip}")
-                break
+                ptf_port_by_neighbor.setdefault(port_info['test_neighbor_addr'], f"eth{port_info['test_port_id']}")
+
+        if ip_version == "IPv4" and len(ptf_port_by_neighbor) > 1:
+            # Each PTF interface must only answer ARP for its own IP, see the Cisco-8000 case above.
+            ptfhost.command("sysctl -w net.ipv4.conf.all.arp_ignore=1")
+            ptfhost.command("sysctl -w net.ipv4.conf.all.arp_announce=2")
+
+        for neighbor_ip, ptf_port in ptf_port_by_neighbor.items():
+            if ip_version == "IPv4":
+                ptfhost.command(f"ifconfig {ptf_port} {neighbor_ip}")
+            else:
+                ptfhost.command(f"ip -6 addr add {neighbor_ip}/{vlan['prefix']} dev {ptf_port}")
+
+        for neighbor_ip in ptf_port_by_neighbor:
+            if ip_version == "IPv4":
+                duthost.command(f"docker exec -i swss arping {neighbor_ip} -c 5")
+            else:
+                duthost.command(f"docker exec -i swss ping -6 -c 5 {neighbor_ip}")
 
 
 def cleanup_ptf_ips(ptfhost, test_ports_info, vlan, ip_version):
