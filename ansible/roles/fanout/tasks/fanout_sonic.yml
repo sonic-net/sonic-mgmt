@@ -42,18 +42,31 @@
         )
       }}
 
+- name: get the number of ASICs of the fanout
+  shell: python3 -c "from sonic_py_common import multi_asic; print(multi_asic.get_num_asics())"
+  register: fanout_num_asic_output
+  failed_when: false
+  changed_when: false
+
+- name: set the number of ASICs of the fanout (1 if it cannot be read)
+  set_fact:
+    fanout_num_asic: "{{ fanout_num_asic_output.stdout | int if fanout_num_asic_output.rc == 0 else 1 }}"
+
+- fail: msg="multi-ASIC SONiC fanout does not support incremental update and dry run"
+  when: fanout_num_asic | int > 1 and (incremental is defined or dry_run is defined)
+
 - fail: msg="sonic version other than 202205 does not support incremental update and dry run"
   when: "'20220531' not in fanout_sonic_version['build_version'] and (incremental is defined or dry_run is defined)"
 
 - name: deploy SONiC fanout with image version 201811
   include_tasks:
     sonic/fanout_sonic_201811.yml
-  when: "'20181130' in fanout_sonic_version['build_version']"
+  when: "'20181130' in fanout_sonic_version['build_version'] and fanout_num_asic | int == 1"
 
 - name: deploy SONiC fanout with image version 202012
   include_tasks:
     sonic/fanout_sonic_202012.yml
-  when: "'20201231' in fanout_sonic_version['build_version']"
+  when: "'20201231' in fanout_sonic_version['build_version'] and fanout_num_asic | int == 1"
 
 - name: deploy SONiC fanout with image version 202205
   block:
@@ -73,7 +86,7 @@
       when: dry_run is defined
   when: >
     ('20220531' in fanout_sonic_version['build_version'] or 'internal' in fanout_sonic_version['build_version']) and
-    not is_cisco_env
+    not is_cisco_env and fanout_num_asic | int == 1
 
 - name: deploy SONiC fanout with image version 202311
   block:
@@ -83,7 +96,7 @@
       when: dry_run is not defined and incremental is not defined
   when: >
     '2023' in fanout_sonic_version['build_version'] and
-    not is_cisco_env
+    not is_cisco_env and fanout_num_asic | int == 1
 
 - name: deploy SONiC fanout with image version 202405 or 202411
   block:
@@ -93,7 +106,7 @@
       when: dry_run is not defined and incremental is not defined
   when: >
     '2024' in fanout_sonic_version['build_version'] and
-    not is_cisco_env
+    not is_cisco_env and fanout_num_asic | int == 1
 
 - name: deploy SONiC fanout with image version 202505
   block:
@@ -103,7 +116,7 @@
       when: dry_run is not defined and incremental is not defined
   when: >
     '202505' in fanout_sonic_version['build_version'] and
-    not is_cisco_env
+    not is_cisco_env and fanout_num_asic | int == 1
 
 - name: deploy SONiC fanout CISCO minimal (Multi-SKU)
   block:
@@ -121,7 +134,12 @@
       when: dry_run is not defined and incremental is not defined
   when: >
     '202511' in fanout_sonic_version['build_version']  and
-    not is_cisco_env
+    not is_cisco_env and fanout_num_asic | int == 1
+
+- name: deploy multi-ASIC SONiC fanout
+  include_tasks:
+    sonic/fanout_sonic_multi_asic.yml
+  when: fanout_num_asic | int > 1 and not is_cisco_env
 
 - name: provision console switch on SONiC console fanout (from serial links)
   include_tasks:
