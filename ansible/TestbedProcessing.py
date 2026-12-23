@@ -5,6 +5,7 @@ from shutil import copyfile
 import yaml
 import datetime
 import os
+import sys
 import argparse
 from collections import OrderedDict
 import copy
@@ -60,6 +61,8 @@ devices_file = "files/sonic_lab_devices.csv"
 console_links_file = "files/sonic_lab_console_links.csv"
 eosCred_file = "group_vars/eos/creds.yml"
 fanoutSecrets_file = "group_vars/fanout/secrets.yml"
+labYml_file = "group_vars/lab/lab.yml"
+labPduLinks_file = "files/sonic_lab_pdu_links.csv"
 labSecrets_file = "group_vars/lab/secrets.yml"
 lab_file = "lab"
 inventory_file = "inventory"
@@ -82,6 +85,8 @@ backupList.append(console_links_file)
 backupList.append(eosCred_file)
 backupList.append(fanoutSecrets_file)
 backupList.append(labSecrets_file)
+backupList.append(labYml_file)
+backupList.append(labPduLinks_file)
 backupList.append(lab_file)
 backupList.append(inventory_file)
 backupList.append(dockerRegistry_file)
@@ -201,13 +206,14 @@ def makeVMHostCreds(data, outfile):
 makeSonicLabDevices(data, outfile)
 @:parameter data - the dictionary to look through (devices dictionary)
 @:parameter outfile - the file to write to
-generates files/sonic_lab_devices.csv by pulling hostname, managementIP, hwsku, and type
+generates files/sonic_lab_devices.csv by pulling hostname, managementIP, hwsku, type,
+protocol, os and auth_type
 error handling: checks if attribute values are None type or string "None"
 """
 
 
 def makeSonicLabDevices(data, outfile):
-    csv_columns = "Hostname,ManagementIp,HwSku,Type,CardType"
+    csv_columns = "Hostname,ManagementIp,HwSku,Type,Protocol,Os,AuthType"
     topology = data
     csv_file = outfile
 
@@ -221,8 +227,12 @@ def makeSonicLabDevices(data, outfile):
                 hwsku = deviceDetails.get("hwsku")
                 # DevSonic, server, FanoutRoot etc
                 devType = deviceDetails.get("device_type")
-                # supervisor, Linecard etc
-                cardType = deviceDetails.get("card_type")
+                # ssh, snmp, telnet etc
+                protocol = deviceDetails.get("protocol")
+                # sonic, eos, ubuntu etc
+                deviceOs = deviceDetails.get("os")
+                # tacacs etc
+                authType = deviceDetails.get("auth_type")
                 # catch empty values
                 if not managementIP:
                     managementIP = ""
@@ -230,11 +240,15 @@ def makeSonicLabDevices(data, outfile):
                     hwsku = ""
                 if not devType:
                     devType = ""
-                if not cardType:
-                    cardType = ""
+                if not protocol:
+                    protocol = ""
+                if not deviceOs:
+                    deviceOs = ""
+                if not authType:
+                    authType = ""
 
-                row = hostname + "," + managementIP + "," + \
-                    hwsku + "," + devType + "," + cardType
+                row = hostname + "," + managementIP + "," + hwsku + "," + \
+                    devType + "," + protocol + "," + deviceOs + "," + authType
                 f.write(row + "\n")
     except IOError:
         print("I/O error: makeSonicLabDevices")
@@ -1123,6 +1137,181 @@ def updateDockerRegistry(docker_registry, outfile):
             toWrite.write("\n\n")
 
 
+"""
+validatePduLinks(data)
+@:parameter data - the pdu_links dictionary
+Checks pdu_links before sonic_lab_pdu_links.csv is written. An outlet is one link or a list
+of links, and every link must have EndDevice and EndPort. A PDU with no value or no
+interfaces is allowed (it is skipped).
+Returns a list of error messages; the list is empty when pdu_links is valid.
+"""
+
+
+def validatePduLinks(data):
+    errors = []
+    for startDevice, item in data.items():
+        if item is None:
+            continue
+        if not isinstance(item, dict):
+            errors.append("pdu_links.%s: must be a mapping with an 'interfaces' key" % startDevice)
+            continue
+        interfacesDetails = item.get("interfaces")
+        if not interfacesDetails:
+            continue
+        if not isinstance(interfacesDetails, dict):
+            errors.append("pdu_links.%s.interfaces: must be a mapping of outlet to EndDevice/EndPort" % startDevice)
+            continue
+
+        for startPort, element in interfacesDetails.items():
+            links = element if isinstance(element, list) else [element]
+            if not links:
+                errors.append("pdu_links.%s.interfaces.%s: missing EndDevice, EndPort" % (startDevice, startPort))
+            for link in links:
+                if not isinstance(link, dict):
+                    errors.append("pdu_links.%s.interfaces.%s: missing EndDevice, EndPort" % (startDevice, startPort))
+                    continue
+                missing = [key for key in ("EndDevice", "EndPort") if not link.get(key)]
+                if missing:
+                    errors.append("pdu_links.%s.interfaces.%s: missing %s" % (
+                        startDevice, startPort, ", ".join(missing)))
+    return errors
+
+
+"""
+makeSonicLabPduLinks(data, outfile)
+@:parameter data - reads from pdu_links dictionary
+@:parameter outfile - the file to write to
+generates /files/sonic_lab_pdu_links.csv by pulling EndDevice, EndPort, EndFeed
+an outlet with a list of links gets one row per link
+error handling: skips PDUs that declare no interfaces, writes a missing EndFeed as an empty field.
+If validatePduLinks finds errors, prints them and exits before outfile is opened.
+"""
+
+
+def makeSonicLabPduLinks(data, outfile):
+    csv_columns = "StartDevice,StartPort,EndDevice,EndPort,EndFeed"
+
+    errors = validatePduLinks(data)
+    if errors:
+        for error in errors:
+            print("ERROR: " + error)
+        sys.exit("pdu_links is not valid, %s was not modified" % outfile)
+
+    try:
+        with open(outfile, "w") as f:
+            f.write(csv_columns + "\n")
+            for startDevice, item in data.items():
+                interfacesDetails = (item or {}).get("interfaces")
+                if not interfacesDetails:
+                    continue
+
+                for startPort, element in interfacesDetails.items():
+                    # an outlet can power more than one device, e.g. a switch and its BMC
+                    links = element if isinstance(element, list) else [element]
+                    for link in links:
+                        endDevice = link["EndDevice"]
+                        endPort = link["EndPort"]
+                        endFeed = link.get("EndFeed")
+
+                        # EndFeed is optional
+                        if not endFeed:
+                            endFeed = ""
+
+                        row = str(startDevice) + "," + str(startPort) + "," + \
+                            str(endDevice) + "," + str(endPort) + "," + str(endFeed)
+                        f.write(row + "\n")
+    except IOError:
+        print("I/O error: issue creating sonic_lab_pdu_links.csv")
+
+
+"""
+formatLabYmlValue(value)
+@:parameter value - a single lab_config value
+Renders one value as YAML (flow style for lists and dicts) to be written after
+"key: " in group_vars/lab/lab.yml. The value stays on one line unless it is a
+string that contains a newline. Quotes are added only where YAML needs them, so
+the value is read back unchanged.
+Raises yaml.representer.RepresenterError for types YAML cannot represent.
+"""
+
+
+def formatLabYmlValue(value):
+    out = yaml.safe_dump(value, default_flow_style=True, width=float("inf")).strip()
+    # safe_dump closes a plain top-level scalar with a "..." document end marker
+    if out.endswith("\n..."):
+        out = out[:-4].rstrip()
+    return out
+
+
+"""
+makeLabYml(data, outfile)
+@:parameter data - the dictionary to look through (lab_config dictionary)
+@:parameter outfile - the file to write to
+Updates lab-wide (testlab group) variables in /group_vars/lab/lab.yml IN PLACE.
+Only the keys present in lab_config are updated; all other keys, comments, and
+formatting in the existing file are preserved. Keys not already present are
+appended at the end. If the file does not exist, it is created with the keys.
+Before writing, the new content is parsed; if it is not valid YAML, ValueError
+is raised and the file is left untouched.
+"""
+
+
+def makeLabYml(data, outfile):
+    lab_config = data
+    if not lab_config:
+        return
+
+    # Read the existing file so we can preserve comments and untouched keys
+    try:
+        with open(outfile, "r") as f:
+            lines = f.readlines()
+    except IOError:
+        lines = []
+
+    remaining = dict(lab_config)
+    updated_lines = []
+    dropping_old_value = False
+    for line in lines:
+        stripped = line.strip()
+
+        if dropping_old_value:
+            if line[:1] in (" ", "\t") or stripped.startswith("-"):
+                continue
+            dropping_old_value = False
+
+        matched_key = None
+
+        if line[:1] not in (" ", "\t"):
+            for key in remaining:
+                if stripped.startswith(key + ":"):
+                    matched_key = key
+                    break
+        if matched_key is not None:
+            updated_lines.append(
+                matched_key + ": " +
+                formatLabYmlValue(remaining[matched_key]) + "\n")
+            del remaining[matched_key]
+            dropping_old_value = True
+        else:
+            updated_lines.append(line)
+
+    # Append any requested keys that were not already present in the file
+    if remaining and updated_lines and not updated_lines[-1].endswith("\n"):
+        updated_lines[-1] += "\n"
+    for key, value in remaining.items():
+        updated_lines.append(key + ": " + formatLabYmlValue(value) + "\n")
+
+    # The line-based edit above does not understand all of YAML, so make sure the
+    # result still parses before overwriting the file.
+    try:
+        yaml.safe_load("".join(updated_lines))
+    except yaml.YAMLError as e:
+        raise ValueError("Updating %s would produce invalid YAML, file was not modified: %s" % (outfile, e))
+
+    with open(outfile, "w") as toWrite:
+        toWrite.writelines(updated_lines)
+
+
 def main():
     print("PROCESS STARTED")
     ##############################################################
@@ -1172,6 +1361,11 @@ def main():
     docker_registry = dict()
     # load docker_registry
     generateDictionary(doc, docker_registry, "docker_registry")
+    # dictionary contains information about pdu_links (optional)
+    # a bare "pdu_links:" key loads as None, so treat it as empty
+    pdu_links = dict(doc.get("pdu_links") or {})
+    # dictionary contains lab-wide group variables (optional)
+    lab_config = dict(doc.get("lab_config") or {})
     print("LOADING PROCESS COMPLETED")
 
     ##############################################################
@@ -1186,6 +1380,10 @@ def main():
     print("\tCREATING SONIC LAB CONSOLE LINKS: " + args.basedir + console_links_file)
     # Generate sonic_lab_console_links.csv (DEVICES)
     makeSonicLabConsoleLinks(devices, args.basedir + console_links_file)
+    if pdu_links:
+        print("\tCREATING SONIC LAB PDU LINKS: " + args.basedir + labPduLinks_file)
+        # Generate sonic_lab_pdu_links.csv (PDU_LINKS)
+        makeSonicLabPduLinks(pdu_links, args.basedir + labPduLinks_file)
     print("\tCREATING TEST BED: " + args.basedir + testbed_file)
     # Generate testbed.yaml (TESTBED)
     makeTestbed(testbed, args.basedir + testbed_file)
@@ -1201,6 +1399,10 @@ def main():
     print("\tCREATING LAB SECRETS: " + args.basedir + labSecrets_file)
     # Generate lab\secrets.yml (SECRETS)
     makeLabSecrets(devices, args.basedir + labSecrets_file)
+    if lab_config:
+        print("\tCREATING LAB VARS: " + args.basedir + labYml_file)
+        # Generate lab\lab.yml (LAB GROUP VARS)
+        makeLabYml(lab_config, args.basedir + labYml_file)
     print("\tCREATING MAIN.YML: " + args.basedir + main_file)
     makeMain(veos, args.basedir + main_file)  # Generate main.yml (MAIN)
     print("\tCREATING LAB FILE: " + args.basedir + lab_file)
