@@ -144,6 +144,7 @@ ASIC_ENUM_FIXTURES = frozenset({
 
 pytest_plugins = ('tests.common.plugins.nasa_debug',
                   'tests.common.plugins.ptfadapter',
+                  'tests.common.plugins.redis_protection',
                   'tests.common.plugins.ansible_fixtures',
                   'tests.common.plugins.dut_monitor',
                   'tests.common.plugins.loganalyzer',
@@ -3291,7 +3292,7 @@ def collect_db_dump_on_duts(request, duthosts):
         db_names_by_id = {}
         for db_name in db_names:
             # Skip STATE_DB dump on release 201911.
-            # JINJA2_CACHE can't be dumped by "redis-dump", and it is stored in STATE_DB on 201911 release.
+            # JINJA2_CACHE can't be dumped by "sonic-db-dump", and it is stored in STATE_DB on 201911 release.
             # Please refer to issue: https://github.com/sonic-net/sonic-buildimage/issues/5587.
             # The issue has been fixed in https://github.com/sonic-net/sonic-buildimage/pull/5646.
             # However, the fix is not included in 201911 release. So we have to skip STATE_DB on release 201911
@@ -3304,15 +3305,16 @@ def collect_db_dump_on_duts(request, duthosts):
 
         namespace_list = duthosts[0].get_asic_namespace_list() if duthosts[0].is_multi_asic else []
         if namespace_list:
-            for namespace in namespace_list:
-                # Collect DB dump
-                dump_dest_path = os.path.join(db_dump_path, namespace)
-                dump_cmds = ["mkdir -p {}".format(dump_dest_path)]
-                for db_id, db_name in db_names_by_id.items():
-                    dump_cmd = "{} -y -o {}/{}".format(
-                        duthosts[0].get_sonic_db_dump_command(db_name, namespace), dump_dest_path, db_id)
-                    dump_cmds.append(dump_cmd)
-                duthosts.shell_cmds(cmds=dump_cmds)
+            for duthost in duthosts:
+                for namespace in namespace_list:
+                    # Collect DB dump
+                    dump_dest_path = os.path.join(db_dump_path, namespace)
+                    dump_cmds = ["mkdir -p {}".format(dump_dest_path)]
+                    for db_id, db_name in db_names_by_id.items():
+                        dump_cmd = "{} -y -o {}/{}".format(
+                            duthost.get_sonic_db_dump_command(db_name, namespace), dump_dest_path, db_id)
+                        dump_cmds.append(dump_cmd)
+                    duthost.shell_cmds(cmds=dump_cmds)
         else:
             # Collect DB dump
             dump_dest_path = db_dump_path
@@ -3463,11 +3465,14 @@ def core_dump_and_config_check(duthosts, tbinfo, parallel_run_context, request,
                 duts_data[dut.hostname]["pre_running_config"] = {}
                 if use_running_config_baseline:
                     duts_data[dut.hostname]["pre_running_config"][None] = \
-                        json.loads(dut.shell("sonic-cfggen -d --print-data", verbose=False)['stdout'])
+                        json.loads(dut.shell(
+                            "sonic-cfggen -d --redis-unix-socket --print-data", verbose=False
+                        )['stdout'])
                 else:
                     if not dut.stat(path="/etc/sonic/running_golden_config.json")['stat']['exists']:
                         logger.info("Collecting running golden config before test on {}".format(dut.hostname))
-                        dut.shell("sonic-cfggen -d --print-data > /etc/sonic/running_golden_config.json")
+                        dut.shell("sonic-cfggen -d --redis-unix-socket --print-data > "
+                                  "/etc/sonic/running_golden_config.json")
                     duts_data[dut.hostname]["pre_running_config"][None] = \
                         json.loads(dut.shell("cat /etc/sonic/running_golden_config.json", verbose=False)['stdout'])
 
@@ -3476,14 +3481,16 @@ def core_dump_and_config_check(duthosts, tbinfo, parallel_run_context, request,
                         asic_ns = "asic{}".format(asic_index)
                         if use_running_config_baseline:
                             duts_data[dut.hostname]['pre_running_config'][asic_ns] = \
-                                json.loads(dut.shell("sonic-cfggen -n {} -d --print-data".format(asic_ns),
-                                                     verbose=False)['stdout'])
+                                json.loads(dut.shell(
+                                    "sonic-cfggen -n {} -d --redis-unix-socket --print-data".format(asic_ns),
+                                    verbose=False
+                                )['stdout'])
                         else:
                             if not dut.stat(
                                     path="/etc/sonic/running_golden_config{}.json".format(asic_index)
                             )['stat']['exists']:
                                 dut.shell(
-                                    "sonic-cfggen -n {} -d --print-data > "
+                                    "sonic-cfggen -n {} -d --redis-unix-socket --print-data > "
                                     "/etc/sonic/running_golden_config{}.json".format(
                                         asic_ns,
                                         asic_index,
@@ -3535,14 +3542,16 @@ def core_dump_and_config_check(duthosts, tbinfo, parallel_run_context, request,
 
             def collect_running_config(dut):
                 running_config = {
-                    None: json.loads(dut.shell("sonic-cfggen -d --print-data", verbose=False)['stdout'])
+                    None: json.loads(
+                        dut.shell("sonic-cfggen -d --redis-unix-socket --print-data", verbose=False)['stdout']
+                    )
                 }
                 if dut.is_multi_asic:
                     for asic_index in range(0, dut.facts.get('num_asic')):
                         asic_ns = "asic{}".format(asic_index)
                         running_config[asic_ns] = json.loads(
                             dut.shell(
-                                "sonic-cfggen -n {} -d --print-data".format(asic_ns),
+                                "sonic-cfggen -n {} -d --redis-unix-socket --print-data".format(asic_ns),
                                 verbose=False,
                             )['stdout']
                         )
@@ -4183,7 +4192,7 @@ def setup_pfc_test(
 
     # set bulk counter chunk size
     logger.info("--- Setting bulk counter polling chunk size ---")
-    duthost.command('redis-cli -n 4 hset "FLEX_COUNTER_TABLE|PORT" BULK_CHUNK_SIZE 64'
+    duthost.command('sonic-db-cli -s --authenticate CONFIG_DB hset "FLEX_COUNTER_TABLE|PORT" BULK_CHUNK_SIZE 64'
                     ' BULK_CHUNK_SIZE_PER_PREFIX "SAI_PORT_STAT_IF_OUT_QLEN:0;SAI_PORT_STAT_IF_IN_FEC:32"')
 
     logger.info("setup_info : {}".format(setup_info))

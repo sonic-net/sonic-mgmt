@@ -246,10 +246,10 @@ def test_snmp_queue_counters(duthosts,
         ORIG_CFG_DB = "/etc/sonic/orig_config_db{}.json".format(
             asic.asic_index)
         CFG_DB_PATH = "/etc/sonic/config_db{}.json".format(asic.asic_index)
-        cmd = "sonic-cfggen -n {} -d --print-data > {}".format(
+        cmd = "sonic-cfggen -n {} -d --redis-unix-socket --print-data > {}".format(
             asic.namespace, ORIG_CFG_DB)
     else:
-        cmd = "sonic-cfggen -d --print-data > {}".format(ORIG_CFG_DB)
+        cmd = "sonic-cfggen -d --redis-unix-socket --print-data > {}".format(ORIG_CFG_DB)
 
     duthost.shell(cmd)
     data = json.loads(duthost.shell("cat {}".format(ORIG_CFG_DB),

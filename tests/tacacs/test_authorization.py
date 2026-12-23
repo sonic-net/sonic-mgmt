@@ -170,9 +170,11 @@ def test_authorization_tacacs_only(
                                     tacacs_creds,
                                     remote_user_client)
 
+    # TACACS users outside the redis group use TCP in legacy mode. The
+    # protected local instance exposes a Unix socket for ordinary readers.
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-    use_tcp = request.config.getoption("--redis-protection-mode", default=None) != "enforce"
-    redis_cli = "sonic-db-cli" if use_tcp else "sonic-db-cli -s"
+    protected_local_redis = duthost.stat(path='/run/redis-auth/local.json')['stat']['exists']
+    redis_cli = 'sonic-db-cli -s' if protected_local_redis else 'sonic-db-cli'
 
     # check commands used by scripts
     commands = [
@@ -218,7 +220,7 @@ def test_authorization_tacacs_only(
         "sudo dmesg -D",
         "sudo sonic-cfggen --print-data",
         "sudo config list-checkpoints",
-        "{} CONFIG_DB keys \\*".format(redis_cli)
+        f"{redis_cli} CONFIG_DB keys \\*"
     ]
 
     for subcommand in rw_commands:

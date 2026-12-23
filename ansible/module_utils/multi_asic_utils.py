@@ -1,3 +1,16 @@
+import os
+
+
+def redis_uses_unix_socket(db_name, namespace=""):
+    """Select the local socket when the specified database is protected."""
+    if not os.path.isfile("/run/redis-auth/local.json"):
+        return False
+
+    from utilities_common.redis_protection import redis_socket_is_protected
+
+    return redis_socket_is_protected(db_name, namespace)
+
+
 def load_db_config():
     '''
     Load the correct database config file:

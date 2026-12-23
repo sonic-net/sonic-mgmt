@@ -47,7 +47,7 @@ class SonicAsic(object):
         self.ports = None
         self.queue_oid = set()
 
-        self.sonic_db_cli = "sonic-db-cli {}".format(self.cli_ns_option or "-s")
+        self.sonic_db_cli = "sonic-db-cli -s {}".format(self.cli_ns_option)
         self.ip_cmd = "sudo ip {}".format(self.cli_ns_option)
 
     def __str__(self):
@@ -74,7 +74,11 @@ class SonicAsic(object):
     @cached(name='is_frontend_asic', zone_getter=sonic_asic_zone_getter)
     def is_it_frontend(self):
         if self.sonichost.is_multi_asic:
-            sub_role_cmd = 'sudo sonic-cfggen -d  -v DEVICE_METADATA.localhost.sub_role -n {}'.format(self.namespace)
+            sub_role_cmd = (
+                'sudo sonic-cfggen -d --redis-unix-socket  -v DEVICE_METADATA.localhost.sub_role -n {}'.format(
+                    self.namespace
+                )
+            )
             sub_role = self.sonichost.shell(sub_role_cmd)["stdout_lines"][0]
             if sub_role is not None and sub_role.lower() == 'frontend':
                 return True
@@ -83,7 +87,11 @@ class SonicAsic(object):
     @cached(name='is_backend_asic', zone_getter=sonic_asic_zone_getter)
     def is_it_backend(self):
         if self.sonichost.is_multi_asic:
-            sub_role_cmd = 'sudo sonic-cfggen -d  -v DEVICE_METADATA.localhost.sub_role -n {}'.format(self.namespace)
+            sub_role_cmd = (
+                'sudo sonic-cfggen -d --redis-unix-socket  -v DEVICE_METADATA.localhost.sub_role -n {}'.format(
+                    self.namespace
+                )
+            )
             sub_role = self.sonichost.shell(sub_role_cmd)["stdout_lines"][0]
             if sub_role is not None and sub_role.lower() == 'backend':
                 return True
@@ -181,9 +189,10 @@ class SonicAsic(object):
         complex_args['namespace'] = self.namespace
         return self.sonichost.show_ipv6_interface(*module_args, **complex_args)
 
-    def run_sonic_db_cli_cmd(self, sonic_db_cmd, authenticate=False):
+    def run_sonic_db_cli_cmd(self, sonic_db_cmd, use_tcp=False, authenticate=False):
+        cli = "sonic-db-cli {}".format(self.cli_ns_option) if use_tcp else self.sonic_db_cli
         auth_option = " --authenticate" if authenticate else ""
-        cmd = "{}{} {}".format(self.sonic_db_cli, auth_option, sonic_db_cmd)
+        cmd = "{}{} {}".format(cli, auth_option, sonic_db_cmd)
         return self.sonichost.command(cmd, verbose=False)
 
     def run_redis_cli_cmd(self, redis_cmd):
@@ -613,7 +622,7 @@ class SonicAsic(object):
         return self.sonichost.shell(*module_args, **complex_args)
 
     def port_on_asic(self, portname):
-        cmd = 'sudo sonic-cfggen {} -v "PORT.keys()" -d'.format(self.cli_ns_option)
+        cmd = 'sudo sonic-cfggen {} -v "PORT.keys()" -d --redis-unix-socket'.format(self.cli_ns_option)
         ports = self.shell(cmd)["stdout_lines"][0]
         # The variable 'ports' is a string in format below
         # u"dict_keys(['Ethernet144', 'Ethernet152', 'Ethernet160', 'Ethernet280'])"
@@ -625,7 +634,7 @@ class SonicAsic(object):
         return False
 
     def portchannel_on_asic(self, portchannel):
-        cmd = 'sudo sonic-cfggen {} -v "PORTCHANNEL.keys()" -d'.format(self.cli_ns_option)
+        cmd = 'sudo sonic-cfggen {} -v "PORTCHANNEL.keys()" -d --redis-unix-socket'.format(self.cli_ns_option)
         # Need to compare every portchannel in pcs split by single quote, with the target portchannel
         # And cannot do 'if portchannel in pcs', reason is that string/unicode comparison could be misleading
         # e.g. 'Portchanne101 in ['portchannel1011']' -> returns True
@@ -702,7 +711,7 @@ class SonicAsic(object):
         return val == value
 
     def get_router_mac(self):
-        return (self.sonichost.command("sonic-cfggen -d -v 'DEVICE_METADATA.localhost.mac' {}"
+        return (self.sonichost.command("sonic-cfggen -d --redis-unix-socket -v 'DEVICE_METADATA.localhost.mac' {}"
                                        .format(self.cli_ns_option))["stdout_lines"][0]
                     .encode().decode("utf-8").lower())
 

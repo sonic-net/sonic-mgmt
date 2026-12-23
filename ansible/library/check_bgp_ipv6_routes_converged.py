@@ -48,7 +48,7 @@ def toggle_bgp_neighbors_in_parallel(module, ip_addrs, state, parallelism=100):
         "ip=\"$1\"\n"
         "key=\"BGP_NEIGHBOR|$ip\"\n"
         "exists=$(sonic-db-cli -s CONFIG_DB EXISTS \"$key\")\n"
-        "if [ \"$exists\" = 1 ]; then\n"
+        "if [ \"$exists\" = 1 ] || [ \"$exists\" = True ]; then\n"
         "sonic-db-cli -s --authenticate CONFIG_DB HSET \"$key\" admin_status {state} >/dev/null\n"
         "echo \"{state} $key\"\n"
         "else\n"

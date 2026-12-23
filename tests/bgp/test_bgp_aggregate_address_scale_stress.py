@@ -350,7 +350,7 @@ class TestGroup7CapacityStress:
             # bgpcfgd does not have to process thousands of entries on restart,
             # which can overwhelm the system and trigger a reboot.
             duthost.shell(
-                "sonic-db-cli CONFIG_DB eval "
+                "sonic-db-cli -s --authenticate CONFIG_DB eval "
                 "\"local keys = redis.call('keys','BGP_AGGREGATE_ADDRESS|*') "
                 "for _,k in ipairs(keys) do redis.call('del',k) end "
                 "return #keys\" 0",

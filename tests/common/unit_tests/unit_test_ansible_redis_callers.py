@@ -47,14 +47,14 @@ def test_ecn_native_lua_reader_keeps_endpoint_file_and_argument(port):
     if port is not None:
         instance['port'] = port
     command = render(template, ecn_asic_redis=instance, ecn_asic_db={'id': 71},
-                     tmp_dir='/tmp', item='491520')
+                     tmp_dir='/tmp/redis task', item='491520')
     endpoint = ['-s', instance['unix_socket_path']]
     assert shlex.split(command) == ['docker', 'exec', 'database', 'redis-cli'] + endpoint + [
-        '-n', '71', '--eval', '/tmp/get_red_min.lua', ',', '491520', '|', 'grep', '491520']
+        '-n', '71', '--eval', '/tmp/redis task/get_red_min.lua', ',', '491520', '|', 'grep', '491520']
 
 
 @pytest.mark.parametrize('exists,failed_operation', [
-    ('1', ''), ('0', ''), ('1', 'EXISTS'), ('1', 'HSET'),
+    ('1', ''), ('True', ''), ('0', ''), ('False', ''), ('1', 'EXISTS'), ('1', 'HSET'),
 ])
 def test_parallel_bgp_updates_check_presence_and_propagate_errors(tmp_path, exists, failed_operation):
     source = ROOT / 'ansible/library/check_bgp_ipv6_routes_converged.py'
@@ -90,7 +90,7 @@ def test_parallel_bgp_updates_check_presence_and_propagate_errors(tmp_path, exis
         with pytest.raises(ValueError, match=f'Command failed: Redis {failed_operation} denied'):
             function(module, ['2001:db8::1'], 'down', parallelism=1)
         assert calls[0].stdout == ''
-    elif exists == '1':
+    elif exists in ('1', 'True'):
         function(module, ['2001:db8::1'], 'down', parallelism=1)
     else:
         with pytest.raises(ValueError, match='No BGP neighbor keys were toggled'):
@@ -98,7 +98,7 @@ def test_parallel_bgp_updates_check_presence_and_propagate_errors(tmp_path, exis
     command_calls = (tmp_path / 'calls').read_text().splitlines()
     assert command_calls[0] == '-s CONFIG_DB EXISTS BGP_NEIGHBOR|2001:db8::1'
     expected_updates = []
-    if exists == '1' and failed_operation != 'EXISTS':
+    if exists in ('1', 'True') and failed_operation != 'EXISTS':
         expected_updates.append('-s --authenticate CONFIG_DB HSET BGP_NEIGHBOR|2001:db8::1 admin_status down')
     assert command_calls[1:] == expected_updates
     assert len(calls) == 1
