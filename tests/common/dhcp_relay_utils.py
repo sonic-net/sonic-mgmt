@@ -603,6 +603,26 @@ def _relay_types_after_sonic_disable(duthost):
     return ['isc']
 
 
+def get_dhcpv4_relay_types(duthost):
+    """Return IPv4 readiness modes for the DUT's running configuration."""
+    config = duthost.get_running_config_facts()
+    metadata = config.get('DEVICE_METADATA', {}).get('localhost', {})
+    if metadata.get('has_sonic_dhcpv4_relay') == 'True':
+        return ['sonic']
+
+    relay_types = _relay_types_after_sonic_disable(duthost)
+    if relay_types == ['orchestrator']:
+        vlans = config.get('VLAN', {})
+        midplane = config.get('MID_PLANE_BRIDGE', {}).get('GLOBAL', {}).get('bridge')
+        # dhcprelayd starts internal ISC only for enabled VLANs or the midplane bridge.
+        if any(
+            entry.get('state') == 'enabled' and (interface in vlans or interface == midplane)
+            for interface, entry in config.get('DHCP_SERVER_IPV4', {}).items()
+        ):
+            return ['isc-internal']
+    return relay_types
+
+
 def sonic_dhcpv4_flag_config_and_unconfig(duthost, dhcpv4_config_flag=False):
     """
     Enable or disable the SONiC DHCPv4 feature flag and restart the DHCP service on the DUT.
