@@ -1,4 +1,4 @@
-"""Verify the real IPinIP packet-generation chain without a DUT or testbed imports."""
+"""Verify hash packet generation and FIB expectations without a DUT or testbed imports."""
 
 import ast
 import hashlib
@@ -34,6 +34,41 @@ def load_definitions(path, names, namespace):
     tree = ast.parse(path.read_text())
     definitions = [node for node in tree.body if getattr(node, "name", None) in names]
     exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), "exec"), namespace)
+
+
+@pytest.mark.parametrize("ipver", ["ipv4-ipv4", "ipv4-ipv6", "ipv6-ipv4", "ipv6-ipv6"])
+def test_nvgre_expected_ports_follow_outer_address_family(ipver):
+    """Keep distinct IPv4 and IPv6 ECMP groups aligned with the routed packet."""
+    namespace = {"BaseTest": TestCase, "logging": logging, "itertools": itertools, "random": random,
+                 "time": SimpleNamespace(sleep=lambda _: None),
+                 "test_params_get": lambda: {"fib_info_files": [], "ptf_test_port_map": ""}}
+    load_definitions(PTF_PATH / "py3" / "hash_test.py", {"HashTest", "NvgreHashTest"}, namespace)
+    test = namespace["NvgreHashTest"]()
+    ports_by_destination = {"80.1.0.32": [512, 513], "80::32": [96, 120, 384]}
+    test.fibs = [{destination: SimpleNamespace(
+        get_next_hop_list=lambda ports=ports: ports, get_next_hop=lambda ports=ports: [ports])
+        for destination, ports in ports_by_destination.items()}]
+    test.ipver = ipver
+    test.src_ports = [0]
+    test.rng = random.Random(0)
+    test.single_fib = "single-fib"
+    test.topo_type = "t0"
+    test.topo_name = "t0-isolated-d32u32s2"
+    test.switch_type = "npu"
+    test.balancing_test_times = 1
+    test.check_balancing = Mock()
+    destination = "80.1.0.32" if ipver.startswith("ipv4-") else "80::32"
+    expected_ports = ports_by_destination[destination]
+
+    def receive(**kwargs):
+        assert kwargs["outer_dst_ip"] == destination
+        assert kwargs["dst_port_lists"] == [expected_ports]
+        return expected_ports[0], True
+
+    test.check_ipv4_route = receive
+    test.check_ipv6_route = receive
+    test.check_hash("src-ip")
+    test.check_balancing.assert_called_once()
 
 
 @pytest.fixture
