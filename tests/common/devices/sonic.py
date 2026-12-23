@@ -3,7 +3,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import socket
 import time
 import sys
@@ -1109,12 +1108,11 @@ class SonicHost(AnsibleHostBase):
 
     def set_image_selection(self, image):
         """Set an image as both the default and next boot selection."""
-        quoted_image = shlex.quote(image)
         self.command(
-            "sudo sonic-installer set-default {}".format(quoted_image)
+            argv=["sudo", "sonic-installer", "set-default", image]
         )
         self.command(
-            "sudo sonic-installer set-next-boot {}".format(quoted_image)
+            argv=["sudo", "sonic-installer", "set-next-boot", image]
         )
 
     def shutdown(self, ifname):

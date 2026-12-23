@@ -3,6 +3,8 @@ import logging
 import ipaddress
 import json
 import re
+import shlex
+from contextlib import contextmanager
 from dataclasses import dataclass
 from six.moves.urllib.parse import urlparse
 import tests.common.fixtures.grpc_fixtures  # noqa: F401
@@ -109,23 +111,84 @@ def set_default_and_next_image(duthost, image):
     duthost.command(argv=["sudo", "sonic-installer", "set-next-boot", image])
 
 
+@contextmanager
+def _management_route_for_image_download(duthost, tbinfo):
+    mgmt_gateway = duthost.get_extended_minigraph_facts(tbinfo).get(
+        "minigraph_mgmt_interface", {}
+    ).get("gwaddr")
+    pytest_assert(mgmt_gateway, "The DUT does not have a management gateway")
+
+    mgmt_gateway = ipaddress.IPv4Address(mgmt_gateway)
+    route_info = duthost.get_ip_route_info(ipaddress.ip_network("0.0.0.0/0"))
+    route_added = not any(mgmt_gateway == nexthop[0] for nexthop in route_info["nexthops"])
+
+    if not route_added:
+        yield
+        return
+
+    route_backup_path = duthost.command(
+        argv=["sudo", "mktemp", "/tmp/sonic-mgmt-default-route.XXXXXX"]
+    )["stdout"].strip()
+    pytest_assert(route_backup_path, "Failed to create a default-route backup file")
+    route_snapshot_saved = False
+    route_update_attempted = False
+    try:
+        duthost.command(
+            argv=[
+                "sudo",
+                "sh",
+                "-c",
+                "ip -4 route save default > {}".format(shlex.quote(route_backup_path)),
+            ]
+        )
+        route_snapshot_saved = True
+        logger.info("Add default mgmt-gateway-route to the device via {}".format(mgmt_gateway))
+        route_update_attempted = True
+        duthost.command(
+            argv=["sudo", "ip", "route", "replace", "default", "via", str(mgmt_gateway)]
+        )
+        yield
+    finally:
+        try:
+            if route_update_attempted:
+                logger.info("Restore default route after image download")
+                duthost.command(
+                    argv=["sudo", "ip", "route", "del", "default", "via", str(mgmt_gateway)],
+                    module_ignore_errors=True,
+                )
+            if route_snapshot_saved:
+                duthost.command(
+                    argv=[
+                        "sudo",
+                        "sh",
+                        "-c",
+                        "ip -4 route restore < {}".format(shlex.quote(route_backup_path)),
+                    ]
+                )
+        finally:
+            duthost.command(
+                argv=["sudo", "rm", "-f", route_backup_path],
+                module_ignore_errors=True,
+            )
+
+
+def download_sonic_image(duthost, image_url, tbinfo, save_as):
+    """Download a remote SONiC image to the DUT without installing it."""
+    pytest_assert(
+        urlparse(image_url).scheme in ("http", "https"),
+        "The SONiC image URL must use HTTP or HTTPS",
+    )
+    with _management_route_for_image_download(duthost, tbinfo):
+        duthost.command(
+            argv=["sudo", "curl", "--fail", "--location", "--output", save_as, image_url]
+        )
+
+
 def install_sonic(duthost, image_url, tbinfo, skip_platform_check=False):
-    new_route_added = False
     if urlparse(image_url).scheme in ('http', 'https',):
-        mg_gwaddr = duthost.get_extended_minigraph_facts(tbinfo).get("minigraph_mgmt_interface", {}).get("gwaddr")
-        mg_gwaddr = ipaddress.IPv4Address(mg_gwaddr)
-        rtinfo_v4 = duthost.get_ip_route_info(ipaddress.ip_network('0.0.0.0/0'))
-        for nexthop in rtinfo_v4['nexthops']:
-            if mg_gwaddr == nexthop[0]:
-                break
-        else:
-            # Temporarily change the default route to mgmt-gateway address. This is done so that
-            # DUT can download an image from a remote host over the mgmt network.
-            logger.info("Add default mgmt-gateway-route to the device via {}".format(mg_gwaddr))
-            duthost.shell("ip route replace default via {}".format(mg_gwaddr), module_ignore_errors=True)
-            new_route_added = True
-        res = duthost.reduce_and_add_sonic_images(
-            new_image_url=image_url, skip_platform_check=skip_platform_check)
+        with _management_route_for_image_download(duthost, tbinfo):
+            res = duthost.reduce_and_add_sonic_images(
+                new_image_url=image_url, skip_platform_check=skip_platform_check)
     else:
         out = duthost.command("df -BM --output=avail /host", module_ignore_errors=True)["stdout"]
         avail = int(out.split('\n')[1][:-1])
@@ -143,11 +206,6 @@ def install_sonic(duthost, image_url, tbinfo, skip_platform_check=False):
         res = duthost.reduce_and_add_sonic_images(
             save_as=save_as, skip_platform_check=skip_platform_check)
 
-    # if the new default mgmt-gateway route was added, remove it. This is done so that
-    # default route src address matches Loopback0 address
-    if new_route_added:
-        logger.info("Remove default mgmt-gateway-route earlier added")
-        duthost.shell("ip route del default via {}".format(mg_gwaddr), module_ignore_errors=True)
     return res['ansible_facts']['downloaded_image_version']
 
 
