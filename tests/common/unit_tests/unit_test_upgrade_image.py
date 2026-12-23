@@ -1,4 +1,4 @@
-"""Mock-based pre-upgrade reboot tests without Ansible/SNMP dependencies.
+"""Mock-based upgrade and clock synchronization tests without Ansible/SNMP dependencies.
 
 Run with::
 
@@ -10,6 +10,7 @@ import ast
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -47,6 +48,7 @@ def environment():
         "logger": logging.getLogger("upgrade_image_test"),
         "sys": sys,
         "os": os,
+        "time": time,
         "ansible_path": str(ROOT / "ansible"),
         "init_localhost": Mock(return_value=localhost),
         "init_testbed_sonichosts": Mock(return_value=hosts),
@@ -59,6 +61,8 @@ def environment():
         namespace, {"HostsUnreachable", "RunAnsibleModuleFailed"}
     )
     load_definitions(ROOT / ".azure-pipelines" / "upgrade_image.py", namespace)
+    sync_dut_time = namespace["sync_dut_time"]
+    namespace["sync_dut_time"] = Mock()
     namespace["validate_args"] = Mock()
     args = SimpleNamespace(
         inventory=["inventory"], testbed_name="mock", tbfile="testbed.yaml", verbosity=0,
@@ -67,7 +71,79 @@ def environment():
         dpu_image_url=None, enable_fips=False, docker_folder_size=""
     )
     localhost.conn_graph_facts.return_value = {"ansible_facts": {}}
-    return SimpleNamespace(ns=namespace, localhost=localhost, hosts=hosts, pdu=pdu, args=args)
+    return SimpleNamespace(
+        ns=namespace, localhost=localhost, hosts=hosts, pdu=pdu, args=args, sync_dut_time=sync_dut_time
+    )
+
+
+def test_sync_dut_time_uses_fresh_container_utc_for_each_host(environment, monkeypatch):
+    """Wait for SSH and set every DUT clock with privilege escalation and fresh UTC time."""
+    env = environment
+    timestamps = [1796241600, 1796241605]
+    monkeypatch.setitem(env.ns, "time", SimpleNamespace(
+        strftime=time.strftime,
+        gmtime=Mock(side_effect=[time.gmtime(value) for value in timestamps])
+    ))
+    events = Mock()
+    events.attach_mock(env.hosts.wait_for_connection, "ready")
+    events.attach_mock(env.hosts.command, "set_time")
+
+    env.sync_dut_time(env.hosts)
+
+    assert events.mock_calls == [
+        call.ready(timeout=300),
+        call.set_time('date -u -s "2026-12-02 20:00:00"',
+                      target_hosts=["dut-pdu"], module_attrs={"become": True}),
+        call.set_time('date -u -s "2026-12-02 20:00:05"',
+                      target_hosts=["dut-no-pdu"], module_attrs={"become": True}),
+    ]
+
+
+@pytest.mark.parametrize("force_reboot", [False, True])
+def test_sync_runs_after_upgrade_and_optional_reboot(environment, force_reboot):
+    """Synchronize clocks only after the target upgrade and final reboot complete."""
+    env = environment
+    env.args.always_power_cycle = False
+    env.args.enable_fips = force_reboot
+    events = Mock()
+    events.attach_mock(env.ns["upgrade_image"], "upgrade")
+    events.attach_mock(env.localhost.pause, "pause")
+    events.attach_mock(env.ns["sync_dut_time"], "sync")
+
+    env.ns["main"](env.args)
+
+    assert events.mock_calls[0][0] == "upgrade"
+    assert events.mock_calls[-1] == call.sync(env.hosts)
+    if force_reboot:
+        assert events.mock_calls[-2] == call.pause(seconds=180, prompt="Pause after force reboot")
+
+
+@pytest.mark.parametrize("error", ["HostsUnreachable", "RunAnsibleModuleFailed"])
+@pytest.mark.parametrize("operation", ["wait_for_connection", "command"])
+def test_sync_failure_aborts_upgrade(environment, error, operation, caplog):
+    """Do not report upgrade success if SSH readiness or the date command fails."""
+    env = environment
+    env.args.always_power_cycle = False
+    env.ns["sync_dut_time"] = env.sync_dut_time
+    getattr(env.hosts, operation).side_effect = env.ns[error]("clock synchronization failed")
+
+    with pytest.raises(SystemExit) as exc:
+        env.ns["main"](env.args)
+
+    assert exc.value.code == env.ns["RC_TIME_SYNC_FAILED"]
+    assert "Failed to synchronize DUT clocks" in caplog.text
+
+
+def test_failed_upgrade_does_not_sync_time(environment):
+    """Leave clocks untouched when the image upgrade itself fails."""
+    env = environment
+    env.ns["upgrade_image"].return_value = False
+
+    with pytest.raises(SystemExit) as exc:
+        env.ns["main"](env.args)
+
+    assert exc.value.code == env.ns["RC_UPGRADE_FAILED"]
+    env.ns["sync_dut_time"].assert_not_called()
 
 
 def assert_targeted_reboot(hosts):
