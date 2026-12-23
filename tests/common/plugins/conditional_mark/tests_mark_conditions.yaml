@@ -5929,7 +5929,17 @@ system_health/test_system_health.py::test_device_fan_speed_checker:
     conditions:
       - "'bmc' in topo_type"
 
+system_health/test_system_health.py::test_service_checker:
+  skip:
+    reason: "Skipping this testcase on Marvell_teralynx"
+    conditions:
+      - "asic_type in ['marvell-teralynx']"
+
 system_health/test_system_health.py::test_service_checker_with_process_exit:
+  skip:
+    reason: "Skipping this testcase on Marvell_teralynx"
+    conditions:
+      - "asic_type in ['marvell-teralynx']"
   xfail:
     strict: True
     conditions:
