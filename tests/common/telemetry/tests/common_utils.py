@@ -24,6 +24,17 @@ class MockReporter(Reporter):
         self.report_called = True
 
 
+def _drop_key(data, key):
+    """Remove key from every dict nested in data."""
+    if isinstance(data, dict):
+        data.pop(key, None)
+        for value in data.values():
+            _drop_key(value, key)
+    elif isinstance(data, list):
+        for item in data:
+            _drop_key(item, key)
+
+
 def validate_recorded_metrics(reporter: Reporter, collection_name: str):
     """
     Common validation function to compare mock reporter results with expected records from JSON baseline.
@@ -231,6 +242,8 @@ def validate_ts_reporter_output(ts_reporter, exported_metrics_list):
         return sorted_data
 
     sorted_actual = sort_ts_data(actual_data)
+    # The SDK reports its own version, which depends on the installed package.
+    _drop_key(sorted_actual, "telemetry.sdk.version")
 
     # Extract test file name from reporter's test context to determine baseline path
     test_file = ts_reporter.test_context.get('test.file', 'unknown')
