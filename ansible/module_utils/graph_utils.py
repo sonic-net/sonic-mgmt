@@ -449,7 +449,7 @@ class LabGraph(object):
         logging.debug("Found serial links: {}".format(serial_links))
         self.graph_facts["serial_links"] = serial_links
 
-    def build_results(self, hostnames, ignore_error=False):
+    def build_results(self, hostnames, ignore_error=False, skip_vlan_mapping=False):
         device_info = {}
         device_conn = {}
         device_linked_ports = {}
@@ -496,7 +496,7 @@ class LabGraph(object):
 
             if device["Type"].lower() != "devsonic":
                 device_vlan_map_list[hostname] = vlan_list
-            else:
+            elif not skip_vlan_mapping:
                 device_vlan_map_list[hostname] = {}
 
                 sorted_port_name_list = self._get_sorted_port_name_list(device["HwSku"])
