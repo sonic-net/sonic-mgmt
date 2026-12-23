@@ -142,7 +142,7 @@ ICMP_GUID_DUMMY = "0x55555557"  # RX session ID (different)
 
 
 pytestmark = [
-    pytest.mark.topology('t0'),
+    pytest.mark.topology('tgen'),
     pytest.mark.usefixtures('apply_mock_dual_tor_tables',
                             'apply_mock_dual_tor_kernel_configs')
 ]
