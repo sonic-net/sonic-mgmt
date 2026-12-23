@@ -20,17 +20,16 @@ def pytest_addoption(parser):
         "--enable_monit_refresh",
         action="store_true",
         default=False,
-        help="Enable the monit cache refresh in the memory_utilization fixture. "
-             "When NOT set (default), the fixture does NOT issue `sudo monit "
-             "validate` before collection and does NOT retry the `sudo monit "
-             "status` read for freshness; the first read is returned as-is "
-             "(faster, may contain stale monit cache data). When set, the fixture "
-             "issues `sudo monit validate` to refresh the cache and retries the "
-             "`sudo monit status` read for freshness, costing up to "
-             "~MONIT_STATUS_FRESHNESS_WAIT_SECONDS * "
-             "MONIT_STATUS_FRESHNESS_MAX_RETRIES seconds per setup/teardown when "
-             "the cache is stale. Refresh can also be enabled per-test via "
-             "`@pytest.mark.enable_monit_refresh`."
+        help="Use only a fresh Monit System memory sample in the memory_utilization fixture. "
+             "When NOT set (default), the first `sudo monit status` read is used as-is "
+             "and may hold a sample from up to one Monit cycle (about 60s) earlier. When set, "
+             "the fixture records the switch time and wakes Monit with `sudo monit validate`; "
+             "this does not force an immediate re-measurement. It then waits "
+             "MONIT_STATUS_POLL_INTERVAL_SECONDS before each `sudo monit status` read until "
+             "the System sample was measured after that time, up to "
+             "MONIT_STATUS_FRESHNESS_TIMEOUT_SECONDS per setup/teardown. If none appears, the "
+             "Monit value is left empty and its comparison is skipped. Can also be enabled "
+             "per-test via `@pytest.mark.enable_monit_refresh`."
     )
 
 
@@ -74,10 +73,8 @@ def pytest_runtest_setup(item):
             continue
 
         if enable_monit_refresh:
-            # Trigger monit to refresh its cache so subsequent collection reads fresh data
-            logger.info("Triggering monit refresh on {} before collecting memory data".format(duthost.hostname))
-            validate_output = memory_monitors[duthost.hostname].execute_command("sudo monit validate")
-            memory_monitors[duthost.hostname].record_monit_baseline_from_validate_output(validate_output)
+            # Note the switch time and wake Monit; the Monit read below waits for a sample measured after it
+            memory_monitors[duthost.hostname].request_monit_refresh()
         else:
             logger.info(
                 "enable_monit_refresh=False; bypassing 'sudo monit validate' pre-trigger on {}".format(
@@ -132,10 +129,8 @@ def pytest_runtest_teardown(item, nextitem):
             continue
 
         if enable_monit_refresh:
-            # Trigger monit to refresh its cache so subsequent collection reads fresh data
-            logger.info("Triggering monit refresh on {} before collecting memory data".format(duthost.hostname))
-            validate_output = memory_monitors[duthost.hostname].execute_command("sudo monit validate")
-            memory_monitors[duthost.hostname].record_monit_baseline_from_validate_output(validate_output)
+            # Note the switch time and wake Monit; the Monit read below waits for a sample measured after it
+            memory_monitors[duthost.hostname].request_monit_refresh()
         else:
             logger.info(
                 "enable_monit_refresh=False; bypassing 'sudo monit validate' pre-trigger on {}".format(
