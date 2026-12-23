@@ -1,0 +1,143 @@
+{
+    "COPP_GROUP": {
+        "default": {
+            "cbs": "600",
+            "cir": "600",
+            "meter_type": "packets",
+            "mode": "sr_tcm",
+            "queue": "0",
+            "red_action": "drop"
+        },
+        "queue1_group1": {
+            "cbs": "6000",
+            "cir": "6000",
+            "meter_type": "packets",
+            "mode": "sr_tcm",
+            "queue": "1",
+            "red_action": "drop",
+            "trap_action": "trap",
+            "trap_priority": "1"
+        },
+        "queue1_group2": {
+            "cbs": "600",
+            "cir": "600",
+            "meter_type": "packets",
+            "mode": "sr_tcm",
+            "queue": "1",
+            "red_action": "drop",
+            "trap_action": "trap",
+            "trap_priority": "1"
+        },
+        "queue1_group3": {
+            "cbs": "200",
+            "cir": "200",
+            "meter_type": "packets",
+            "mode": "sr_tcm",
+            "queue": "1",
+            "red_action": "drop",
+            "trap_action": "trap",
+            "trap_priority": "1"
+        },
+        "queue2_group1": {
+            "cbs": "1000",
+            "cir": "1000",
+            "genetlink_mcgrp_name": "packets",
+            "genetlink_name": "psample",
+            "meter_type": "packets",
+            "mode": "sr_tcm",
+            "queue": "2",
+            "red_action": "drop",
+            "trap_action": "trap",
+            "trap_priority": "1"
+        },
+        "queue4_group1": {
+            "cbs": "6000",
+            "cir": "6000",
+            "meter_type": "packets",
+            "mode": "sr_tcm",
+            "queue": "4",
+            "red_action": "drop",
+            "trap_action": "trap",
+            "trap_priority": "4"
+        },
+        "queue4_group2": {
+            "cbs": "600",
+            "cir": "600",
+            "meter_type": "packets",
+            "mode": "sr_tcm",
+            "queue": "4",
+            "red_action": "drop",
+            "trap_action": "copy",
+            "trap_priority": "4"
+        },
+        "queue4_group3": {
+            "cbs": "100",
+            "cir": "100",
+            "meter_type": "packets",
+            "mode": "sr_tcm",
+            "queue": "4",
+            "red_action": "drop",
+            "trap_action": "trap",
+            "trap_priority": "4"
+        }
+    },
+    "COPP_TRAP": {
+        "arp": {
+            "always_enabled": "true",
+            "trap_group": "queue4_group2",
+            "trap_ids": "arp_req,arp_resp,neigh_discovery"
+        },
+        "bgp": {
+            "trap_group": "queue4_group1",
+            "trap_ids": "bgp,bgpv6"
+        },
+        "dhcp_relay": {
+            "trap_group": "queue4_group3",
+            "trap_ids": "dhcp,dhcpv6"
+        },
+        "inband_dhcp": {
+            "trap_group": "queue4_group3",
+            "trap_ids": "dhcp_l2,dhcpv6_l2"
+        },
+        "ip2me": {
+            "always_enabled": "true",
+            "trap_group": "queue1_group1",
+            "trap_ids": "ip2me"
+        },
+        "lacp": {
+            "always_enabled": "true",
+            "trap_group": "queue4_group1",
+            "trap_ids": "lacp"
+        },
+        "lldp": {
+            "trap_group": "queue4_group3",
+            "trap_ids": "lldp"
+        },
+        "macsec": {
+            "trap_group": "queue4_group1",
+            "trap_ids": "eapol"
+        },
+        "nat": {
+            "trap_group": "queue1_group2",
+            "trap_ids": "src_nat_miss,dest_nat_miss"
+        },
+        "neighbor_miss": {
+            "always_enabled": "true",
+            "trap_group": "queue1_group3",
+            "trap_ids": "neighbor_miss"
+        },
+        "sflow": {
+            "trap_group": "queue2_group1",
+            "trap_ids": "sample_packet"
+        },
+        "stp": {
+            "trap_group": "queue4_group3",
+            "trap_ids": "stp,pvrst"
+        },
+        "udld": {
+            "always_enabled": "true",
+            "trap_group": "queue4_group3",
+            "trap_ids": "udld"
+        }
+    }
+}

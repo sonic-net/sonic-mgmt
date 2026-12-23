@@ -18,6 +18,15 @@ from tests.common.helpers.pfcwd_recovery import SOFTWARE_STATE, RecoveryModeUnsu
     available_recovery_modes, native_recovery_mode, recovery_state, restore_recovery_mode, set_recovery_mode
 from tests.common.helpers.sonic_db import redis_hdel
 
+
+@pytest.fixture(scope="module", autouse=True)
+def prime_ptf_macsec(ptfhost):
+    """Load the PTF MACsec keys before any storm starts: a storm runs for a
+    fixed time, so the key setup must not happen inside one."""
+    if ptfhost and getattr(ptfhost, "macsec_enabled", False):
+        ptfhost.create_macsec_info()
+
+
 logger = logging.getLogger(__name__)
 
 SET_PFC_TIME_SUCCESS_MSG = "PFC bit time set successful"

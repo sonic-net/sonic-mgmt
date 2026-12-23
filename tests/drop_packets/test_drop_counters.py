@@ -575,8 +575,14 @@ def test_ip_pkt_with_exceeded_mtu(do_test, duthosts, enum_rand_one_per_hwsku_fro
     # Set temporal MTU. This will be restored by 'mtu' fixture
     mtu_config.set_mtu(tmp_port_mtu, mtu_iface, asic_index)
 
+    # Cap at the original L3 MTU + Ethernet header so MACsec SecTAG/ICV headroom still fits the fanout MTU.
+    pktlen = min(9100, int(mtu_config.mtu) + 14)
+    pytest_assert(pktlen > tmp_port_mtu + 14, "Probe frame {} does not exceed temp MTU {}".format(
+        pktlen, tmp_port_mtu))
+    logger.info("Sending %d B frame on %s (original MTU %s, temp MTU %d)", pktlen,
+                tx_dut_ports[ports_info["dut_iface"]], mtu_config.mtu, tmp_port_mtu)
     pkt = testutils.simple_tcp_packet(
-        pktlen=9100,
+        pktlen=pktlen,
         eth_dst=ports_info["dst_mac"],  # DUT port
         eth_src=ports_info["src_mac"],  # PTF port
         ip_src=pkt_fields["ipv4_src"],  # PTF source

@@ -3938,11 +3938,12 @@ log_fidelity/:
 #######################################
 macsec:
   skip:
-    reason: "Skip running on dualtor and lossy topologies"
+    reason: "Skip on dualtor and lossy topologies, and on always-on MACsec topologies (the topology declares macsec_links, so deploy-mg configures MACsec and the per-test reconfiguration of this suite conflicts with it)"
     conditions_logical_operator: or
     conditions:
       - "'dualtor' in topo_name"
       - *lossyTopos
+      - "macsec_topo"
 
 macsec/test_dataplane.py::TestDataPlane::test_server_to_neighbor:
   skip:
