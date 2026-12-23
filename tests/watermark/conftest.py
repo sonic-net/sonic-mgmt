@@ -18,6 +18,16 @@ logger = logging.getLogger(__name__)
 ASIC_DB_SYNC_TIME = 10
 WATERMARK_CLEAR_WAIT_TIME = 5  # Clearing watermarks is relatively fast
 WATERMARK_UPDATE_WAIT_TIME = 120  # Updating watermarks can take much longer
+# The COUNTERS_DB tables that `sonic-clear queue watermark` and `sonic-clear queue persistent-watermark` set to 0.
+STORED_QUEUE_WATERMARK_TABLES = {"watermark": "USER_WATERMARKS", "persistent-watermark": "PERSISTENT_WATERMARKS"}
+# Lines "<port> <value>": the stored value of unicast queue ARGV[1] on every port in table ARGV[2], read in one call
+# (the key and field that `show queue watermark|persistent-watermark unicast` shows in column UC<ARGV[1]>).
+STORED_QUEUE_WATERMARKS_LUA = (
+    "local r = {} local m = redis.call('HGETALL', 'COUNTERS_QUEUE_NAME_MAP') for i = 1, #m, 2 do "
+    "local p, q = string.match(m[i], '^(.+):(%d+)') local o = m[i + 1] if q == ARGV[1] and "
+    "redis.call('HGET', 'COUNTERS_QUEUE_TYPE_MAP', o) == 'SAI_QUEUE_TYPE_UNICAST' and "
+    "redis.call('HGET', 'COUNTERS_QUEUE_INDEX_MAP', o) == ARGV[1] then table.insert(r, p .. ' ' .. "
+    "(redis.call('HGET', ARGV[2] .. ':' .. o, 'SAI_QUEUE_STAT_SHARED_WATERMARK_BYTES') or '')) end end return r")
 
 # ASIC DB key patterns
 SCHEDULER_PATTERN = "ASIC_STATE:SAI_OBJECT_TYPE_SCHEDULER:oid:*"
@@ -484,8 +494,12 @@ def get_watermarks(duthost, watermark_type, container, subtype):
 
 
 def check_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix,
-                     expected_value):
+                     expected_value, reads=None):
+    if reads is not None:
+        reads.append(None)  # replaced by the watermarks read; stays None if the read fails
     watermarks = get_watermarks(duthost, watermark_type, container, subtype)
+    if reads is not None:
+        reads[-1] = watermarks
     count = 0
     for port in ports:
         watermark_val_str = watermarks[port].get(f"{column_prefix}{container_id}", "N/A").replace(",", "")
@@ -504,8 +518,99 @@ def check_watermarks(duthost, ports, container_id, watermark_type, container, su
         return count >= expected_value
 
 
-def clear_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix, verify=True):
+def clear_and_check_queue_watermarks(duthost, ports, queue_id, watermark_type, subtype, column_prefix,
+                                     burst_threshold):
+    """
+    The clear check of a queue on cisco-8000 (see clear_watermarks()). It clears and checks a second time only when
+    every read of the check shows what a watermark poll wrote back after a clear that took effect.
+
+    `sonic-clear` sets the stored user or persistent watermark to 0. The watermark counters are polled read-and-clear
+    (every 60 s by default), and each poll writes the larger of the stored value and what the queue held since the
+    previous poll. On cisco-8000 any packet that a queue transmitted since the previous poll reads as at least the
+    lowest quantized level (see QSharedWatermarkQuantizedTest in tests/saitests/py3/sai_qos_tests.py), and the DUT's
+    own control traffic does that on its queue on every port that is up. A check that reads across a poll then reads
+    that level although the clear worked.
+
+    So the clear command also reads the stored value of this queue on every port, in one call right after the clear
+    (if that read fails, there is no evidence). The clear and the check are repeated once only if that value was 0 on
+    every tested port, and every read of the check gave on each tested port a number that is 0 or exactly the lowest
+    non-zero value of the same queue on the other ports whose stored value was 0 right after the clear too, at least
+    one tested port above 0, the sum below burst_threshold (the level that the test's own burst must reach), the
+    same level in every read, and no tested value lower than in the read before (one write-back at one level). Every
+    read of the second check must give numbers. Otherwise the check fails with its usual message. Not told apart: a
+    tested port written after the clear at exactly the level that the poll wrote on those other ports; the second
+    check must still read 0.
+    """
+    watermark_str = WATERMARK_TYPE_TO_STR[watermark_type]
+    column = f"{column_prefix}{queue_id}"
+    clear_cmd = f"sudo sonic-clear queue {watermark_type} {subtype} {get_namespace_option()}"
+    probe = (f'{sonic_db_cli} COUNTERS_DB EVAL "{STORED_QUEUE_WATERMARKS_LUA}" 0 {queue_id} '
+             f'{STORED_QUEUE_WATERMARK_TABLES[watermark_type]}')
+    # Only a failing clear fails this command, as upstream's clear does; the probe's lines are kept only if it worked.
+    result = duthost.shell(f'{clear_cmd} && {{ w=$({probe}) && echo "$w"; true; }}')
+    stored = {}
+    for line in result.get("stdout_lines", []):
+        fields = line.split() if isinstance(line, str) else []
+        if fields:
+            stored[fields[0]] = fields[1] if len(fields) == 2 else ""
+
+    def number(read, port):
+        # The queue's value on a port in one read if it is a plain number (commas allowed, as the CLI prints them).
+        row = read.get(port) if isinstance(read, dict) else None
+        value = row.get(column) if isinstance(row, dict) else None
+        value = value.replace(",", "") if isinstance(value, str) else ""
+        return int(value) if value.isascii() and value.isdigit() else None
+
+    def level(read):
+        # The lowest non-zero value of the queue on the other ports whose stored value was 0 right after the clear.
+        found = [number(read, port) for port in (read if isinstance(read, dict) else {})
+                 if port not in ports and stored.get(port) == "0"]
+        return min([value for value in found if value], default=None)
+
+    def written_back(reads):
+        before = None
+        for read in reads:
+            found, written = [number(read, port) for port in ports], level(read)
+            if written is None or None in found or not set(found) <= {0, written}:
+                return False
+            if not 0 < sum(found) < burst_threshold:
+                return False
+            if before and (written != before[1] or any(now < then for now, then in zip(found, before[0]))):
+                return False
+            before = found, written
+        return before is not None
+
+    check_args = (duthost, ports, queue_id, watermark_type, "queue", subtype, column_prefix)
+    reads = []
+    cleared = wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks, *check_args, expected_value=0,
+                         reads=reads)
+    if not cleared:
+        tested_stored = [stored.get(port) for port in ports]
+        retry = tested_stored == ["0"] * len(ports) and written_back(reads)
+        logger.info(f"{watermark_str}s for {column} right after the clear: {tested_stored}; in each read since: "
+                    f"{[[number(read, port) for port in ports] for read in reads]}, the lowest non-zero value on the "
+                    f"other ports that were 0 right after the clear: {[level(read) for read in reads]}; written back "
+                    f"by a watermark poll: {retry}." + (" Clearing them once more." if retry else ""))
+        if retry and duthost.shell(clear_cmd, module_ignore_errors=True).get("rc") == 0:
+            reads = []
+            cleared = wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks, *check_args, expected_value=0,
+                                 reads=reads) and all(None not in [number(read, port) for port in ports]
+                                                      for read in reads)
+    py_assert(cleared,
+              f"{watermark_str}s for {column_prefix}{queue_id} across ports {ports} were not " +
+              f"cleared after {WATERMARK_CLEAR_WAIT_TIME} seconds.")
+
+
+def clear_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix, verify=True,
+                     burst_threshold=None):
     logger.info(f"Clearing {container} {WATERMARK_TYPE_TO_STR[watermark_type]}s...")
+    # On cisco-8000 a watermark poll can write a queue's value back between the clear and its check although the
+    # clear worked: clear_and_check_queue_watermarks() then clears once more, only on evidence (see there).
+    if verify and burst_threshold is not None and container == "queue" and \
+            duthost.facts["asic_type"] == "cisco-8000":
+        clear_and_check_queue_watermarks(duthost, ports, container_id, watermark_type, subtype, column_prefix,
+                                         burst_threshold)
+        return
     duthost.shell(f"sudo sonic-clear {container} {watermark_type} {subtype} {get_namespace_option()}")
     if verify:
         py_assert(wait_until(WATERMARK_CLEAR_WAIT_TIME, 1, 0, check_watermarks,

@@ -38,7 +38,8 @@ def fill_queues(duthost, ptfadapter, test_params):
 
     for watermark_type in WATERMARK_TYPES:
         for queue_id in queues:
-            clear_watermarks(duthost, ports, queue_id, watermark_type, "queue", "unicast", "UC")
+            clear_watermarks(duthost, ports, queue_id, watermark_type, "queue", "unicast", "UC",
+                             burst_threshold=PACKET_COUNT * PACKET_SIZE * (1 - TOLERANCE / 100))
 
     for queue_id, dscp in queue_to_dscp.items():
         logger.info(f"Creating congestion in UC{queue_id} with DSCP {dscp}.")
