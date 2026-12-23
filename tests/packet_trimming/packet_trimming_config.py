@@ -104,9 +104,20 @@ class PacketTrimmingConfig:
         return PacketTrimmingConfig.COUNTER_DSCP
 
     @staticmethod
+    def has_leaky_block_scheduler(duthost):
+        return duthost.get_asic_name() == 'th5'
+
+    @staticmethod
+    def counts_trims_as_queue_drops(duthost):
+        return duthost.facts['asic_type'] == 'broadcom'
+
+    @staticmethod
+    def counts_only_trims_as_queue_drops(duthost):
+        return duthost.get_asic_name() == 'th5'
+
+    @staticmethod
     def get_verify_packet_count(duthost):
-        if duthost.get_asic_name() == 'th5':
-            # Broadcom shaper will always leak some packets
+        if PacketTrimmingConfig.has_leaky_block_scheduler(duthost):
             # More verification packets are required to see trimming
             return 1000
         else:

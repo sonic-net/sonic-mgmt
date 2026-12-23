@@ -14,7 +14,7 @@ from tests.packet_trimming.constants import (
 from tests.packet_trimming.packet_trimming_config import PacketTrimmingConfig
 from tests.packet_trimming.packet_trimming_helper import (
     configure_trimming_action, configure_trimming_acl, verify_srv6_packet_with_trimming, cleanup_trimming_acl,
-    verify_trimmed_packet, reboot_dut, check_connected_route_ready, get_switch_trim_counters_json,
+    verify_srv6_tables, verify_trimmed_packet, reboot_dut, check_connected_route_ready, get_switch_trim_counters_json,
     get_port_trim_counters_json, disable_egress_data_plane, enable_egress_data_plane,
     verify_queue_and_port_trim_counter_consistency, get_queue_trim_counters_json, compare_counters,
     has_non_zero_trim_counters, configure_port_mirror_session, remove_port_mirror_session,
@@ -184,20 +184,24 @@ class BasePacketTrimming:
             for buffer_profile in test_params['trim_buffer_profiles']:
                 configure_trimming_action(duthost, test_params['trim_buffer_profiles'][buffer_profile], "on")
 
-        with allure.step(f"Verify SRv6 packets after trimming in {self.trimming_mode} mode"):
-            recv_pkt_dscp = self.get_srv6_recv_pkt_dscp()
-            verify_srv6_packet_with_trimming(
-                duthost=duthost,
-                ptfadapter=ptfadapter,
-                config_setup=setup_srv6,
-                ingress_port=test_params['ingress_port'],
-                egress_port=test_params['egress_ports'][0],
-                block_queue=test_params['block_queue'],
-                send_pkt_size=DEFAULT_PACKET_SIZE,
-                send_pkt_dscp=DEFAULT_DSCP,
-                recv_pkt_size=PacketTrimmingConfig.get_trim_size(duthost),
-                recv_pkt_dscp=recv_pkt_dscp
-            )
+        with allure.step("Verify SRv6 tables in APPL DB and ASIC DB"):
+            verify_srv6_tables(duthost)
+
+        recv_pkt_dscp = self.get_srv6_recv_pkt_dscp()
+        for send_pkt_size in [DEFAULT_PACKET_SIZE, JUMBO_PACKET_SIZE]:
+            with allure.step(f"Verify {send_pkt_size}B SRv6 packets after trimming in {self.trimming_mode} mode"):
+                verify_srv6_packet_with_trimming(
+                    duthost=duthost,
+                    ptfadapter=ptfadapter,
+                    config_setup=setup_srv6,
+                    ingress_port=test_params['ingress_port'],
+                    egress_port=test_params['egress_ports'][0],
+                    block_queue=test_params['block_queue'],
+                    send_pkt_size=send_pkt_size,
+                    send_pkt_dscp=DEFAULT_DSCP,
+                    recv_pkt_size=PacketTrimmingConfig.get_trim_size(duthost),
+                    recv_pkt_dscp=recv_pkt_dscp
+                )
 
     def test_stability_during_feature_toggles(self, duthost, ptfadapter, test_params):
         """
@@ -486,7 +490,7 @@ class BasePacketTrimming:
                 counter_kwargs = self.get_verify_trimmed_counter_packet_kwargs(duthost, ptfadapter,
                                                                                {**trim_counter_params})
                 # TH5 cannot completely block egress queues, so trimmed packets will leak out of the trim queues.
-                if duthost.get_asic_name() == "th5":
+                if PacketTrimmingConfig.has_leaky_block_scheduler(duthost):
                     counter_kwargs.update({'expect_packets': "skip"})
                 else:
                     counter_kwargs.update({'expect_packets': False})
