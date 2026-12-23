@@ -118,6 +118,13 @@ def test_tsa(request, duthosts, nbrhosts, traffic_shift_community, tbinfo):
 
     # Initially make sure line cards are in BGP operational normal state
     initial_tsa_check_before_and_after_test(duthosts)
+
+    orig_v4_routes, orig_v6_routes = dict(), dict()
+    for duthost in frontend_nodes_per_hwsku:
+        # Get all routes on neighbors before doing TSA
+        orig_v4_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 4)
+        orig_v6_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 6)
+
     try:
         # Issue TSA on DUT
         with SafeThreadPoolExecutor(max_workers=8) as executor:
@@ -142,6 +149,13 @@ def test_tsa(request, duthosts, nbrhosts, traffic_shift_community, tbinfo):
             for duthost in frontend_nodes_per_hwsku:
                 executor.submit(run_traffic_shift_cmd_on_dut, duthost, "TSB")
 
+        for duthost in frontend_nodes_per_hwsku:
+            # Verify DUT is in normal state.
+            pytest_assert(wait_until(30, 5, 0, lambda: TS_NORMAL == get_traffic_shift_state(duthost, 'TSC no-stats')),
+                          "DUT is not in normal state")
+
+        # Wait until all routes are announced to neighbors so the next test starts from a clean state
+        verify_route_on_neighbors(frontend_nodes_per_hwsku, dut_nbrhosts, orig_v4_routes, orig_v6_routes)
         # Bring back line cards to the BGP operational normal state
         initial_tsa_check_before_and_after_test(duthosts)
 
@@ -352,6 +366,9 @@ def test_tsa_tsb_with_config_reload(request, duthosts, nbrhosts, traffic_shift_c
 def test_load_minigraph_with_traffic_shift_away(request, duthosts, nbrhosts, traffic_shift_community, tbinfo):
     """
     Test load_minigraph --traffic-shift-away
+    This covers the combined minigraph+golden config path: load_minigraph runs with -t and with -o, so
+    golden_config_db.json (tsa_enabled=true, plus any golden-only config such as BGP confederation) is
+    applied on top of the minigraph.
     Verify all routes are announced to bgp monitor, and only loopback routes are announced to neighs
     """
     frontend_nodes_per_hwsku = get_frontend_nodes_per_hwsku(duthosts, request)
@@ -376,6 +393,9 @@ def test_load_minigraph_with_traffic_shift_away(request, duthosts, nbrhosts, tra
         if not check_tsa_persistence_support(duthost):
             pytest.skip("TSA persistence not supported in the image")
 
+    # BGP confederation config (e.g. on UT2) only comes from golden_config_db.json
+    confed_asn = {duthost: duthost.get_bgp_confed_asn() for duthost in frontend_nodes_per_hwsku}
+
     orig_v4_routes, orig_v6_routes = dict(), dict()
     try:
         for duthost in frontend_nodes_per_hwsku:
@@ -383,12 +403,17 @@ def test_load_minigraph_with_traffic_shift_away(request, duthosts, nbrhosts, tra
             orig_v4_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 4)
             orig_v6_routes[duthost] = parse_routes_on_neighbors(duthost, dut_nbrhosts[duthost], 6)
 
+        # Apply the golden config (-o) so the golden-only config is kept by load_minigraph
         with SafeThreadPoolExecutor(max_workers=8) as executor:
             for duthost in frontend_nodes_per_hwsku:
                 executor.submit(config_reload, duthost, config_source='minigraph', safe_reload=True,
-                                check_intf_up_ports=True, traffic_shift_away=True)
+                                check_intf_up_ports=True, traffic_shift_away=True, override_config=True)
 
         for duthost in frontend_nodes_per_hwsku:
+            if confed_asn[duthost] is not None:
+                pytest_assert(duthost.get_bgp_confed_asn() == confed_asn[duthost],
+                              "BGP confederation config was lost after load_minigraph on {}"
+                              .format(duthost.hostname))
             # Verify DUT is in maintenance state.
             pytest_assert(wait_until(60, 5, 0,
                                      lambda: TS_MAINTENANCE == get_traffic_shift_state(duthost, 'TSC no-stats')),
