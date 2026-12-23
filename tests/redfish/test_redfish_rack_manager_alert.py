@@ -17,10 +17,11 @@ schema in section 2.1.2.1: a measurement alert stores severity + timestamp,
 the leak alert stores leak + timestamp.
 
 Unlike telemetry, RACK_MANAGER_ALERT is consumed by bmcctld: a CRITICAL entry
-blocks POWER_ON and dispatches rack_mgr_critical_alert_action from
-LEAK_CONTROL_POLICY (default syslog_only). The tests therefore only inject
-CRITICAL when that action cannot power the switch host off, and always clear
-the table and restore its previous contents afterwards.
+blocks POWER_ON, and bmcctld dispatches rack_mgr_<severity>_alert_action from
+LEAK_CONTROL_POLICY|policy (default syslog_only) for a CRITICAL, MAJOR or MINOR
+entry. The tests therefore only send an alert when the action of every
+severity in it leaves the switch host alone, and always clear the table and
+restore its previous contents afterwards.
 """
 import json
 import logging
@@ -32,7 +33,6 @@ import pytest
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.assertions import pytest_require as pyrequire
 from tests.common.helpers.sonic_db import (
-    CONFIG_DB,
     STATE_DB,
     redis_del,
     redis_hgetall,
@@ -44,6 +44,7 @@ from tests.redfish.redfish_utils import (
     assert_no_content,
     assert_redfish_error,
     assert_status_ok,
+    require_host_safe_rack_mgr_alerts,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,12 +61,6 @@ TEMPERATURE_KEY = "{}|Inlet_liquid_temperature".format(ALERT_TABLE)
 FLOW_RATE_KEY = "{}|Inlet_liquid_flow_rate".format(ALERT_TABLE)
 PRESSURE_KEY = "{}|Inlet_liquid_pressure".format(ALERT_TABLE)
 LEAK_KEY = "{}|Rack_level_leak".format(ALERT_TABLE)
-
-LEAK_CONTROL_POLICY_KEY = "LEAK_CONTROL_POLICY"
-# bmcctld defaults when LEAK_CONTROL_POLICY is absent (pmon-bmc-design.md 2.3.1).
-DEFAULT_RACK_MGR_LEAK_POLICY = "enabled"
-DEFAULT_RACK_MGR_CRITICAL_ALERT_ACTION = "syslog_only"
-DEFAULT_RACK_MGR_MINOR_ALERT_ACTION = "syslog_only"
 
 PERSIST_TIMEOUT = 20
 PERSIST_POLL = 1
@@ -124,7 +119,7 @@ CLEARED_ALERT_EXPECTED = {
     LEAK_KEY: {"leak": "NORMAL"},
 }
 
-# Payloads that never carry CRITICAL, so they are safe under any policy.
+# A payload without CRITICAL. bmcctld still dispatches the MINOR action for it.
 MINOR_ONLY_PAYLOAD = {
     "redfish_alert_data": {"FlowRateDeviation": {"FlowRate": 40, "Severity": "Minor"}}
 }
@@ -224,17 +219,6 @@ def _assert_nothing_persisted(bmc_duthost):
     pytest_assert(not keys, "{} must stay empty, found: {}".format(ALERT_TABLE, sorted(keys)))
 
 
-def _rack_mgr_policy(bmc_duthost):
-    """Effective rack manager alert policy: CONFIG_DB LEAK_CONTROL_POLICY over bmcctld defaults."""
-    policy = {
-        "rack_mgr_leak_policy": DEFAULT_RACK_MGR_LEAK_POLICY,
-        "rack_mgr_critical_alert_action": DEFAULT_RACK_MGR_CRITICAL_ALERT_ACTION,
-        "rack_mgr_minor_alert_action": DEFAULT_RACK_MGR_MINOR_ALERT_ACTION,
-    }
-    policy.update(redis_hgetall(bmc_duthost, CONFIG_DB, LEAK_CONTROL_POLICY_KEY))
-    return policy
-
-
 @pytest.fixture(scope="module")
 def alert_target(redfish_client):
     """Resolve the SubmitAlert action target from the Manager resource, as a rack manager would."""
@@ -271,26 +255,10 @@ def clean_rack_manager_alerts(bmc_duthost):
             redis_hset(bmc_duthost, STATE_DB, key, **fields)
 
 
-@pytest.fixture(scope="function")
-def critical_alert_is_safe(bmc_duthost):
-    """Skip unless a CRITICAL rack manager alert cannot power the switch host off.
-
-    bmcctld dispatches rack_mgr_critical_alert_action on a CRITICAL alert when
-    rack_mgr_leak_policy is enabled. Only syslog_only leaves the host running.
-    """
-    policy = _rack_mgr_policy(bmc_duthost)
-    logger.info("Effective rack manager alert policy: {}".format(policy))
-    pyrequire(
-        policy["rack_mgr_leak_policy"] == "disabled" or policy["rack_mgr_critical_alert_action"] == "syslog_only",
-        "LEAK_CONTROL_POLICY rack_mgr_critical_alert_action={!r} would act on the switch host; "
-        "refusing to inject a CRITICAL rack manager alert".format(policy["rack_mgr_critical_alert_action"])
-    )
-
-
 class TestRedfishRackManagerAlert:
 
     def test_submit_alert_persists_to_state_db(self, redfish_client, bmc_duthost, alert_target,
-                                               clean_rack_manager_alerts, critical_alert_is_safe):
+                                               clean_rack_manager_alerts):
         """
         A flat-form alert is accepted and persisted per the platform DB schema.
 
@@ -300,6 +268,7 @@ class TestRedfishRackManagerAlert:
         measurements, leak + timestamp for the rack-level leak. Measurement
         leaves inherit Severity from their wrapper. No other keys may be written.
         """
+        require_host_safe_rack_mgr_alerts(bmc_duthost, FLAT_ALERT_PAYLOAD)
         response = redfish_client.post(alert_target, json=FLAT_ALERT_PAYLOAD)
         logger.info("POST {} -> {}".format(alert_target, response.status_code))
         assert_no_content(response, alert_target)
@@ -307,7 +276,7 @@ class TestRedfishRackManagerAlert:
         _assert_records(bmc_duthost, FLAT_ALERT_EXPECTED)
 
     def test_submit_alert_wrapped_form_inherits_severity(self, redfish_client, bmc_duthost, alert_target,
-                                                         clean_rack_manager_alerts, critical_alert_is_safe):
+                                                         clean_rack_manager_alerts):
         """
         The ShutdownAlert wrapped form resolves to the same canonical records.
 
@@ -315,19 +284,21 @@ class TestRedfishRackManagerAlert:
         LeakDetected leaf keeps its own Critical, and the wrapper name is not
         encoded in the STATE_DB key.
         """
+        require_host_safe_rack_mgr_alerts(bmc_duthost, WRAPPED_ALERT_PAYLOAD)
         response = redfish_client.post(alert_target, json=WRAPPED_ALERT_PAYLOAD)
         assert_no_content(response, alert_target)
 
         _assert_records(bmc_duthost, WRAPPED_ALERT_EXPECTED)
 
     def test_submit_alert_clear_overwrites_critical(self, redfish_client, bmc_duthost, alert_target,
-                                                    clean_rack_manager_alerts, critical_alert_is_safe):
+                                                    clean_rack_manager_alerts):
         """
         A follow-up Normal alert clears an earlier Critical in place.
 
         bmcctld keys its power-on gate on RACK_MANAGER_ALERT severity, so the
         clear must land on the same keys with NORMAL and a later timestamp.
         """
+        require_host_safe_rack_mgr_alerts(bmc_duthost, FLAT_ALERT_PAYLOAD)
         response = redfish_client.post(alert_target, json=FLAT_ALERT_PAYLOAD)
         assert_no_content(response, alert_target)
         first = _assert_records(bmc_duthost, FLAT_ALERT_EXPECTED)
@@ -344,8 +315,10 @@ class TestRedfishRackManagerAlert:
         """
         A single Minor measurement alert writes only that sensor's record.
 
-        Runs under any LEAK_CONTROL_POLICY since nothing CRITICAL is injected.
+        bmcctld dispatches rack_mgr_minor_alert_action for it, so the test is
+        skipped unless that action is syslog_only or the policy is disabled.
         """
+        require_host_safe_rack_mgr_alerts(bmc_duthost, MINOR_ONLY_PAYLOAD)
         response = redfish_client.post(alert_target, json=MINOR_ONLY_PAYLOAD)
         assert_no_content(response, alert_target)
 

@@ -149,7 +149,7 @@ sonic-mgmt/tests/redfish/
 
 The tests run on the `bmc` topology, where the testbed DUT is the BMC itself and the switch host is a separate inventory device. Each test module carries its own in-file `pytest.mark.topology("bmc")` marker (the offline test-info pipeline greps for it statically, so it is kept in the test file rather than in `conftest.py`). The `bmc_duthost` fixture skips the suite on a DUT that is not a BMC.
 
-Tests whose prerequisites are absent skip rather than fail: no OEM Rack Manager extension, no rmc-events leak monitor, no PTF host, bmcctld not running, the switch host not settled on, or a `LEAK_CONTROL_POLICY` under which a CRITICAL alert would power the host off.
+Tests whose prerequisites are absent skip rather than fail: no OEM Rack Manager extension, no rmc-events leak monitor, no PTF host, bmcctld not running, the switch host not settled on, or a `LEAK_CONTROL_POLICY` under which an alert the test sends would make bmcctld act on the switch host, or which cannot be read.
 
 # Redfish Endpoints Under Test
 
@@ -201,7 +201,7 @@ All of these are owned by sonic-dbus-bridge. `busctl` addresses an object by the
 | STATE_DB  | `RACK_MANAGER_ALERT\|<sensor>`     | sonic-dbus-bridge               | Alert records; CRITICAL gates bmcctld POWER_ON     |
 | STATE_DB  | `RACK_MANAGER_DATA\|<sensor>`      | sonic-dbus-bridge               | Telemetry records                                  |
 | STATE_DB  | `LIQUID_COOLING_INFO\|<sensor>`    | thermalctld (seeded by suite)   | Leak and fault state (`leaking`, `leak_severity`, `leak_sensor_status`) mirrored to D-Bus, for rows present at bridge start and rows added later |
-| CONFIG_DB | `LEAK_CONTROL_POLICY`              | platform                        | Whether a CRITICAL alert is enforced and what it does; unset fields take the bmcctld defaults |
+| CONFIG_DB | `LEAK_CONTROL_POLICY\|policy`      | platform                        | Whether rack manager alerts are enforced and the action for each severity; unset fields take the bmcctld defaults |
 | CONFIG_DB | `REDFISH\|certs`                   | suite (`bmc_tls_certs`)         | Delivery paths (`server_crt`, `server_key`, `ca_crt`) and trusted common names (`client_crt_cname`) |
 | CONFIG_DB | `REDFISH\|config`                  | suite (port cases)              | Listening `port` |
 | STATE_DB  | `REDFISH_CERT_STATUS\|global`      | `stage-credentials.sh` watcher  | `in_sync`, `mtls_enforced`, `served_serial`, `last_error`, `last_update` |
@@ -649,7 +649,9 @@ The bridge keeps one host power command in flight and queues at most 10 behind i
 
 Module: `test_redfish_rack_manager_alert.py` — `POST /redfish/v1/Managers/bmc/Oem/SONiC/RackManager/Actions/SONiC.SubmitAlert`
 
-bmcweb validates auth, manager id, the 64 KiB body cap, JSON and the `redfish*` envelope, then forwards to the bridge, which writes `RACK_MANAGER_ALERT|<sensor>`. bmcctld consumes this table: a CRITICAL entry blocks POWER_ON, so CRITICAL is only injected when `LEAK_CONTROL_POLICY` cannot power the host off, and the table is restored after every test.
+bmcweb validates auth, manager id, the 64 KiB body cap, JSON and the `redfish*` envelope, then forwards to the bridge, which writes `RACK_MANAGER_ALERT|<sensor>`. bmcctld consumes this table: a CRITICAL entry blocks POWER_ON, and a CRITICAL, MAJOR or MINOR entry runs `rack_mgr_<severity>_alert_action`. An alert is therefore only sent when the action of every severity in its payload leaves the switch host alone, and the table is restored after every test.
+
+The policy gate reads CONFIG_DB `LEAK_CONTROL_POLICY|policy`, the row the CLI writes and bmcctld reads first (then the legacy rows `LEAK_CONTROL_POLICY|LEAK_CONTROL_POLICY` and `LEAK_CONTROL_POLICY|`), over the defaults `rack_mgr_leak_policy=enabled` and `syslog_only` for the three actions. A test passes the gate when `rack_mgr_leak_policy=disabled`, or when `rack_mgr_<severity>_alert_action=syslog_only` for each of Critical, Major and Minor that its payload carries. It skips otherwise, and also when the policy cannot be read.
 
 ### Test Case \#24: A flat-form alert is accepted and persisted per the platform DB schema
 
@@ -661,7 +663,7 @@ bmcweb validates auth, manager id, the 64 KiB body cap, JSON and the `redfish*` 
 
 **Steps:**
 
-1. Resolve the `#SONiC.SubmitAlert` target from `GET /redfish/v1/Managers/bmc` (`Oem.SONiC.RackManager.Actions`), skip if absent; skip unless `LEAK_CONTROL_POLICY` has `rack_mgr_leak_policy=disabled` or `rack_mgr_critical_alert_action=syslog_only` (defaults: enabled, syslog_only); snapshot and clear all `RACK_MANAGER_ALERT|*` keys in STATE_DB.
+1. Resolve the `#SONiC.SubmitAlert` target from `GET /redfish/v1/Managers/bmc` (`Oem.SONiC.RackManager.Actions`), skip if absent; skip unless the policy gate passes for the Minor, Major and Critical severities of the payload; snapshot and clear all `RACK_MANAGER_ALERT|*` keys in STATE_DB.
 2. Send `POST .../SONiC.SubmitAlert` with the flat form `redfish_alert_data`: `Alerts` {`InletTemperature` 18, `FlowRate` 58, `Severity` Minor}, `LiquidPressureDeviation` {`LiquidPressure` 68, `Severity` Major}, `LeakDetected` {`Severity` Critical}.
 3. Validate HTTP 204 with an empty body.
 4. Validate within 20s that STATE_DB has `RACK_MANAGER_ALERT|Inlet_liquid_temperature` and `|Inlet_liquid_flow_rate` with `severity=MINOR`, `|Inlet_liquid_pressure` with `severity=MAJOR`, and `|Rack_level_leak` with `leak=CRITICAL`, each holding exactly those fields plus a `timestamp` in `%Y-%m-%dT%H:%M:%S.%fZ` format.
@@ -677,7 +679,7 @@ bmcweb validates auth, manager id, the 64 KiB body cap, JSON and the `redfish*` 
 
 **Steps:**
 
-1. Resolve the `SubmitAlert` target, require the CRITICAL-safe policy and start from an empty `RACK_MANAGER_ALERT` table (as in #24).
+1. Resolve the `SubmitAlert` target, require the policy gate for the Major and Critical severities of the payload and start from an empty `RACK_MANAGER_ALERT` table (as in #24).
 2. Send `POST .../SONiC.SubmitAlert` with `redfish_alert_data.ShutdownAlert` {`Severity` Major, `FlowRateDeviation` {`FlowRate` 58}, `TempDeviation` {`InletTemperature` 17}, `LiquidPressureDeviation` {`LiquidPressure` 68}, `LeakDetected` {`Severity` Critical}}.
 3. Validate HTTP 204 with an empty body.
 4. Validate within 20s that temperature, flow rate and pressure records have `severity=MAJOR` (inherited from the wrapper) and `Rack_level_leak` has `leak=CRITICAL`, each with exactly those fields plus a well-formed `timestamp`, and no other `RACK_MANAGER_ALERT|*` key exists.
@@ -692,7 +694,7 @@ bmcweb validates auth, manager id, the 64 KiB body cap, JSON and the `redfish*` 
 
 **Steps:**
 
-1. Resolve the `SubmitAlert` target, require the CRITICAL-safe policy and start from an empty `RACK_MANAGER_ALERT` table.
+1. Resolve the `SubmitAlert` target, require the policy gate for the Minor, Major and Critical severities of the first payload and start from an empty `RACK_MANAGER_ALERT` table.
 2. Send `POST .../SONiC.SubmitAlert` with the flat payload from #24; validate HTTP 204 and the same four records (MINOR, MINOR, MAJOR, leak CRITICAL).
 3. Send `POST .../SONiC.SubmitAlert` with the cleared payload: `Alerts` {`InletTemperature` 20, `FlowRate` 60, `Severity` Normal}, `LiquidPressureDeviation` {`LiquidPressure` 70, `Severity` Normal}, `LeakDetected` {`Severity` Normal}; validate HTTP 204 with an empty body.
 4. Validate within 20s that every one of the four keys has a `timestamp` lexically later than after the first POST.
@@ -708,7 +710,7 @@ bmcweb validates auth, manager id, the 64 KiB body cap, JSON and the `redfish*` 
 
 **Steps:**
 
-1. Resolve the `SubmitAlert` target and start from an empty `RACK_MANAGER_ALERT` table (no policy gate, nothing CRITICAL is sent).
+1. Resolve the `SubmitAlert` target and require the policy gate for the Minor severity (bmcctld runs `rack_mgr_minor_alert_action` for it) and start from an empty `RACK_MANAGER_ALERT` table.
 2. Send `POST .../SONiC.SubmitAlert` with `redfish_alert_data.FlowRateDeviation` {`FlowRate` 40, `Severity` Minor}.
 3. Validate HTTP 204 with an empty body.
 4. Validate within 20s that only `RACK_MANAGER_ALERT|Inlet_liquid_flow_rate` exists, holding exactly `severity=MINOR` and a well-formed `timestamp`.
@@ -1176,7 +1178,7 @@ bmcweb never touches the switch host itself: a reset becomes a `RACK_MANAGER_COM
 
 **Steps:**
 
-1. Require the host settled on and `bmcctld` RUNNING; resolve the `#SONiC.SubmitAlert` target from `GET /redfish/v1/Managers/bmc` (`Oem.SONiC.RackManager.Actions`); skip unless CONFIG_DB `LEAK_CONTROL_POLICY` (defaults `enabled`/`syslog_only`) has `rack_mgr_leak_policy` not `disabled` and `rack_mgr_critical_alert_action=syslog_only`; snapshot and clear all STATE_DB `RACK_MANAGER_ALERT|*` keys (restored after the test).
+1. Require the host settled on and `bmcctld` RUNNING; resolve the `#SONiC.SubmitAlert` target from `GET /redfish/v1/Managers/bmc` (`Oem.SONiC.RackManager.Actions`); skip unless CONFIG_DB `LEAK_CONTROL_POLICY|policy` (defaults `enabled`/`syslog_only`) can be read and has `rack_mgr_leak_policy` not `disabled` and `rack_mgr_critical_alert_action=syslog_only`; snapshot and clear all STATE_DB `RACK_MANAGER_ALERT|*` keys (restored after the test).
 2. Send `POST <SubmitAlert target>` with `{"redfish_alert_data": {"LeakDetected": {"Severity": "Critical"}}}`, validate HTTP 204 with empty body, and validate `RACK_MANAGER_ALERT|Rack_level_leak` `leak=CRITICAL` within 20s.
 3. Send `POST .../ComputerSystem.Reset` `{"ResetType": "On"}` (HTTP 204), validate one new `RACK_MANAGER_COMMAND` row within 30s and that it reaches a terminal status within 60s with `command=POWER_ON`, `status=FAILED`, `result=POWER_DOWN_POLICY_CONFIGURED_EVENT_ACTIVE` and a `last_change_timestamp`.
 4. Validate `HOST_STATE|switch-host` `device_power_state` is unchanged while the alert is active.
