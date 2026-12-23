@@ -13,8 +13,10 @@ from tests.common.helpers.assertions import pytest_assert
 from tests.common.snappi_tests.common_helpers import get_pfcwd_stats
 from tests.snappi_tests.pfcwd.files.pfcwd_actions_helper import run_pfcwd_test
 from tests.snappi_tests.pfc.files.pfc_congestion_helper import get_test_subtype_from_ports
+from tests.common.config_reload import config_reload
 from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
-from tests.snappi_tests.cisco.helper import modify_voq_watchdog_cisco_8000                          # noqa: F401
+from tests.snappi_tests.cisco.helper import modify_voq_watchdog_cisco_8000              # noqa: F401
+from tests.common.helpers.parallel import parallel_run
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +110,19 @@ def number_of_tx_rx_ports(request):
         yield (1, 1)
 
 
+def pfcwd_actions_cleanup(duthosts, get_snappi_ports, tgen_port_info):  # noqa: F811
+    cleanup_config(duthosts, get_snappi_ports)
+
+    def do_config_reload(node, results):
+        return (config_reload(sonic_host=node))
+    parallel_run(do_config_reload, [], {}, list(set([get_snappi_ports[0]['duthost'], get_snappi_ports[1]['duthost']])))
+
+
 @pytest.fixture(autouse=False)
 def disable_voq_wd_cisco_8000(duthosts):
+    for dut in duthosts:
+        if dut.facts.get('asic_type') == "cisco-8000":
+            modify_voq_watchdog_cisco_8000(dut, False)
     yield
     for dut in duthosts:
         if dut.facts.get('asic_type') == "cisco-8000":
@@ -118,7 +131,7 @@ def disable_voq_wd_cisco_8000(duthosts):
 
 # This is a single-tx-single-rx test.
 @pytest.mark.parametrize("number_of_tx_rx_ports", [False], indirect=True)
-def test_pfcwd_drop_90_10(snappi_api,                  # noqa: F811
+def test_pfcwd_drop_90_10(snappi_api,                   # noqa: F811
                           conn_graph_facts,             # noqa: F811
                           fanout_graph_facts_multidut,  # noqa: F811
                           duthosts,
@@ -655,8 +668,8 @@ def test_pfcwd_disable_pause_cngtn(snappi_api,                  # noqa: F811
                                    lossless_prio_list,           # noqa: F811
                                    lossy_prio_list,              # noqa: F811
                                    tbinfo,
-                                   tgen_port_info,               # noqa: F811
-                                   disable_voq_wd_cisco_8000):   # noqa: F811
+                                   disable_voq_wd_cisco_8000,
+                                   tgen_port_info):              # noqa: F811
 
     """
     Purpose of the test case is to exercise pause congestion with PFCWD and credit watchdog
@@ -730,8 +743,6 @@ def test_pfcwd_disable_pause_cngtn(snappi_api,                  # noqa: F811
 
     for dut in duthosts:
         clear_fabric_counters(dut)
-        if dut.facts.get('asic_type') == "cisco-8000":
-            modify_voq_watchdog_cisco_8000(dut, False)
 
     try:
         run_pfcwd_test(api=snappi_api,
