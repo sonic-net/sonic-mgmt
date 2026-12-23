@@ -6076,6 +6076,12 @@ vlan/:
     conditions:
       - "'bmc' in topo_type"
 
+vlan/test_static_l2_forwarding.py:
+  skip:
+    reason: "Requires per-VLAN mac_learning, BUM flood control and static FDB (sonic-swss PR 4780, sonic-buildimage PR 28545) from 202705/master onward."
+    conditions:
+      - "release != 'master' and release < '202705'"
+
 vlan/test_vlan.py::test_vlan_tc5_untagged_unicast:
   xfail:
     reason: "xfail for scale topology, PTF is not stable at the scale testbed"
