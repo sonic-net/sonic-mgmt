@@ -749,13 +749,18 @@ def disable_swss_warm_boot_flag(duthosts, rand_one_dut_hostname):
 # tests
 
 
+def get_non_default_vrfs(cfg_facts):
+    """Return configured VRFs other than the implicit default instance."""
+    return (vrf for vrf in cfg_facts["VRF"] if vrf != "default")
+
+
 class TestVrfCreateAndBind:
     def test_vrf_in_kernel(self, duthosts, rand_one_dut_hostname, cfg_facts):
         duthost = duthosts[rand_one_dut_hostname]
         # verify vrf in kernel
         res = duthost.shell("ip link show type vrf | grep Vrf")
 
-        for vrf in list(cfg_facts["VRF"].keys()):
+        for vrf in get_non_default_vrfs(cfg_facts):
             assert vrf in res["stdout"], "%s should be created in kernel!" % vrf
 
         for vrf, intfs in list(g_vars["vrf_intfs"].items()):
@@ -777,7 +782,7 @@ class TestVrfCreateAndBind:
     def test_vrf_in_appl_db(self, duthosts, rand_one_dut_hostname, cfg_facts):
         duthost = duthosts[rand_one_dut_hostname]
         # verify vrf in app_db
-        for vrf in list(cfg_facts["VRF"].keys()):
+        for vrf in cfg_facts["VRF"]:
             res = duthost.shell("redis-cli -n 0 keys VRF_TABLE:%s" % vrf)
             assert vrf in res["stdout"], "%s should be added in APPL_DB!" % vrf
 
@@ -789,8 +794,9 @@ class TestVrfCreateAndBind:
     def test_vrf_in_asic_db(self, duthosts, rand_one_dut_hostname, cfg_facts):
         duthost = duthosts[rand_one_dut_hostname]
         # verify vrf in asic_db
-        # plus default virtual router
-        vrf_count = len(list(cfg_facts["VRF"].keys())) + 1
+        # ASIC_DB contains the implicit default virtual router. Count it once,
+        # whether or not default is present in CONFIG_DB's VRF table.
+        vrf_count = len(cfg_facts["VRF"]) + (0 if "default" in cfg_facts["VRF"] else 1)
         res = duthost.shell("redis-cli -n 1 keys *VIRTUAL_ROUTER*")
         assert len(res["stdout_lines"]) == vrf_count
 
@@ -852,7 +858,7 @@ class TestVrfFib:
         props = g_vars["props"]
         route_count = props["podset_number"] * props["tor_number"] * props["tor_subnet_number"]
 
-        for vrf in cfg_facts["VRF"]:
+        for vrf in get_non_default_vrfs(cfg_facts):
 
             bgp_summary_string = duthost.shell("vtysh -c 'show bgp vrf {} summary json'".format(vrf))["stdout"]
             bgp_summary = json.loads(bgp_summary_string)
@@ -1262,9 +1268,7 @@ class TestVrfLoopbackIntf:
         peer_range = IPNetwork(cfg_facts["BGP_PEER_RANGE"]["{0}|BGPSLBPassive".format(vrf1)]["ip_range"][0])
         ptf_speaker_ip = IPNetwork("{}/{}".format(peer_range[1], peer_range.prefixlen))
 
-        for vrf in cfg_facts["VRF"]:
-            if vrf == "default":
-                continue
+        for vrf in get_non_default_vrfs(cfg_facts):
             bgp_info = json.loads(duthost.shell("vtysh -c 'show bgp vrf {} summary json'".format(vrf))["stdout"])
             # Verify bgp sessions are established
             assert (
