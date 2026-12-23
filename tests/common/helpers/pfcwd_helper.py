@@ -13,7 +13,7 @@ from tests.common import config_reload
 from tests.common.cisco_data import is_cisco_device
 from tests.common.devices.eos import EosHost
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.helpers.sonic_db import redis_hgetall
+from tests.common.helpers.sonic_db import redis_hget, redis_hgetall
 from tests.common.mellanox_data import is_mellanox_device
 from tests.common.utilities import wait_until
 
@@ -1179,3 +1179,177 @@ def manage_lag_config(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinf
         yield vm_host, neigh_port_channel, min_links
     finally:
         restore_original_config(duthost, port, vm_host, neigh_port_channel, min_links, ports)
+
+
+def get_pfc_poll_interval(duthost):
+    """The PFC_WD|GLOBAL POLL_INTERVAL in CONFIG_DB in ms, or None if unset; single-ASIC DUTs only."""
+    value = redis_hget(duthost, "CONFIG_DB", "PFC_WD|GLOBAL", "POLL_INTERVAL")
+    return int(value) if value else None
+
+
+# The timer ranges sonic-pfcwd.yang allows.
+PFCWD_YANG_RANGES = {"detection_time": (100, 5000), "restoration_time": (100, 60000)}
+
+
+def usable_timer_ranges(duthost, hardware):
+    """
+    {"detection_time": (lo, hi), "restoration_time": (lo, hi)} ms: the sonic-pfcwd.yang range, narrowed in hardware
+    mode by the range STATE_DB publishes; with none published, the YANG range.
+    """
+    ranges = dict(PFCWD_YANG_RANGES)
+    limits = get_pfcwd_hw_timer_limits(duthost) if hardware else None
+    for field, name in (("detection_time", "detection"), ("restoration_time", "restoration")):
+        if limits:
+            low, high = ranges[field]
+            ranges[field] = (max(low, limits[name + "_min"]), min(high, limits[name + "_max"]))
+    return ranges
+
+
+def timers_outside_message(ranges, **timers):
+    """For timers such as detection_time=[ms, ...], a skip message naming the usable range one is outside, or None."""
+    for field, values in sorted(timers.items()):
+        low, high = ranges[field]
+        outside = [ms for ms in values if not low <= ms <= high]
+        if outside:
+            return "{} {} ms is outside the usable range {}-{} ms".format(field, outside, low, high)
+    return None
+
+
+PFCWD_PROGRAM_TIMEOUT = 60
+
+
+# orchagent's poll interval when PFC_WD|GLOBAL has none (PFC_WD_POLL_MSECS).
+ORCH_DEFAULT_POLL_MS = 100
+
+
+def pfcwd_cli(duthost, cmd):
+    """Run a command; return its exit code and its stdout and stderr together."""
+    result = duthost.shell(cmd, module_ignore_errors=True)
+    return result["rc"], result["stdout"] + result["stderr"]
+
+
+def set_pfcwd_poll_interval_or_default(duthost, interval):
+    """
+    'pfcwd interval' with interval, or orchagent's default when it is None: the software watchdog keeps the last
+    interval it was given even after the field goes. Returns the CLI's exit code and output.
+    """
+    return pfcwd_cli(duthost, "pfcwd interval {}".format(interval or ORCH_DEFAULT_POLL_MS))
+
+
+def port_qos_map(duthost, port):
+    """The port's CONFIG_DB PORT_QOS_MAP row, or None when it has none. A failed read fails the case."""
+    key = "PORT_QOS_MAP|{}".format(port)
+    exists = duthost.shell("sonic-db-cli CONFIG_DB EXISTS '{}'".format(key), module_ignore_errors=True)
+    pytest_assert(exists["rc"] == 0 and exists["stdout"].strip() in ("0", "1"), "could not read CONFIG_DB {}: rc {}, "
+                  "{}".format(key, exists["rc"], exists["stderr"] or exists["stdout"]))
+    if exists["stdout"].strip() == "0":
+        return None
+    fields = redis_hgetall(duthost, "CONFIG_DB", key)
+    pytest_assert(fields, "CONFIG_DB {} exists but could not be read".format(key))
+    return fields
+
+
+def watched_priorities(qos_map):
+    """The priorities the watchdog watches and PFC pauses: in both pfc_enable and pfcwd_sw_enable."""
+    def tcs(value):
+        return {tc.strip() for tc in (value or "").split(",") if tc.strip()}
+    if not qos_map:
+        return []
+    return sorted(tcs(qos_map.get("pfc_enable")) & tcs(qos_map.get("pfcwd_sw_enable")), key=int)
+
+
+def watched_ports(duthost):
+    """Front-panel ports with a watched priority, in port order."""
+    qos_maps = json.loads(duthost.shell("sonic-cfggen -d --var-json PORT_QOS_MAP")["stdout"] or "{}")
+    return sorted((port for port, fields in qos_maps.items()
+                   if watched_priorities(fields) and port.startswith("Ethernet") and port[8:].isdigit()),
+                  key=lambda port: int(port[8:]))
+
+
+def pfcwd_hw_state(duthost, port):
+    return redis_hgetall(duthost, "STATE_DB", "PFC_WD_HW_STATE|{}".format(port))
+
+
+def wait_pfcwd_hw_programmed(duthost, port, timeout=PFCWD_PROGRAM_TIMEOUT, **expected):
+    """Wait for the hardware watchdog to report the port configured with the expected fields."""
+    def programmed():
+        state = pfcwd_hw_state(duthost, port)
+        return state.get("status") == "configured" and all(state.get(k) == str(v) for k, v in expected.items())
+    pytest_assert(wait_until(timeout, 2, 0, programmed), "{} is not configured with {} by the hardware watchdog: "
+                  "{}".format(port, expected, pfcwd_hw_state(duthost, port)))
+
+
+def start_pfcwd(duthost, port, detection_ms, restoration_ms, hardware=None, action="drop", platform=None,
+                timeout=PFCWD_PROGRAM_TIMEOUT):
+    """'pfcwd start' on the port; with hardware True or False, also wait until that watchdog watches it."""
+    start_wd_on_ports(duthost, port, restoration_ms, detection_ms, action)
+    if hardware is None:
+        return
+    queues = ["COUNTERS:{}".format(duthost.get_queue_oid(port, tc))
+              for tc in watched_priorities(port_qos_map(duthost, port))]
+    pytest_assert(queues, "{} has no priority in both pfc_enable and pfcwd_sw_enable to watch".format(port))
+    if hardware:
+        reported = platform.reported_detection_time(detection_ms) if platform is not None else None
+        expected = {} if reported is None else {"hw_detection_time": reported}
+        wait_pfcwd_hw_programmed(duthost, port, timeout, **expected)
+        # sonic-swss#4854 marks each watched queue operational at start; without it the storm counts stay empty.
+        if not wait_until(10, 1, 0, lambda: all(redis_hget(duthost, "COUNTERS_DB", queue, "PFC_WD_STATUS") ==
+                                                "operational" for queue in queues)):
+            pytest.skip("the hardware watchdog publishes no queue counters on {}: needs "
+                        "https://github.com/sonic-net/sonic-swss/pull/4854".format(duthost.hostname))
+        return
+    pytest_assert(wait_until(timeout, 2, 0, lambda: all(
+        redis_hget(duthost, "COUNTERS_DB", queue, "PFC_WD_STATUS") for queue in queues)),
+        "the software watchdog does not watch every queue of {} after pfcwd start".format(port))
+
+
+def get_stormed_queues(dut):
+    """
+    Return the list of queues currently in the 'stormed' state per 'show pfcwd stats'.
+    """
+    stats = dut.show_and_parse("show pfcwd stats")
+    return [entry["queue"] for entry in stats
+            if str(entry.get("status", "")).strip().lower() == "stormed"]
+
+
+def get_hw_pfcwd_ports(dut):
+    """
+    Return the STATE_DB PFC_WD_HW_STATE keys, one per port orchagent still runs the hardware watchdog on.
+    """
+    keys = []
+    for asic in dut.asics:
+        output = asic.run_sonic_db_cli_cmd("STATE_DB KEYS 'PFC_WD_HW_STATE|*'")["stdout_lines"]
+        keys.extend(line.strip() for line in output if line.strip())
+    return keys
+
+
+def stop_pfcwd_safely(dut, timeout=30, poll_interval=2):
+    """
+    Stop PFC watchdog after waiting for all queues to leave the stormed state.
+
+    This helper waits for the storm to clear, stops PFCWD, then waits for orchagent
+    to remove the hardware watchdog from every port when it is the running mechanism.
+    """
+    def _no_storms():
+        stormed = get_stormed_queues(dut)
+        if stormed:
+            logger.info("Waiting for PFCWD queues to leave stormed state: {}".format(stormed))
+        return not stormed
+
+    if not wait_until(timeout, poll_interval, 0, _no_storms):
+        logger.warning("PFCWD queues still stormed after {}s: {}; stopping anyway"
+                       .format(timeout, get_stormed_queues(dut)))
+    result = dut.shell("pfcwd stop", module_ignore_errors=True)
+    # A refused stop leaves every port watched with its old action, so the next start fails far
+    # from the cause. A queue that never restores usually means a fanout storm was left running.
+    pytest_assert(result["rc"] == 0 and "stormed state" not in result["stderr"],
+                  "pfcwd stop failed (rc {}), queues stormed after {}s: {}".format(
+                      result["rc"], timeout, (result["stderr"] or result["stdout"]).strip()))
+
+    # The hardware watchdog keeps one switch-wide action until its last port is gone, so a start before
+    # the stop drains is refused. Software mode never clears PFC_WD_HW_STATE, so it is not waited on.
+    if get_pfcwd_recovery_mode(dut) != HARDWARE:
+        return
+    if not wait_until(timeout, poll_interval, 0, lambda: not get_hw_pfcwd_ports(dut)):
+        logger.warning("Hardware PFCWD still configured {}s after stop: {}"
+                       .format(timeout, get_hw_pfcwd_ports(dut)))
