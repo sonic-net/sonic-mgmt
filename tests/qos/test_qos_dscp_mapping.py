@@ -64,18 +64,6 @@ def check_tunnel_dscp_mode(duthost, dscp_mode):
     pytest_assert(dscp_mode == real_dscp_mode, "Wrong DSCP mode configured")
 
 
-def check_ip_route(duthost, dst_ip_list, is_ipv6_only):
-    prefix_len = 128 if is_ipv6_only else 32
-    show_cmd_tmpl = f"show ip{'v6' if is_ipv6_only else ''} route {{}}"
-
-    for dst_ip in dst_ip_list:
-        prefix = f"{dst_ip}/{prefix_len}"
-        route = duthost.shell(show_cmd_tmpl.format(prefix))["stdout"]
-        if prefix not in route:
-            return False
-    return True
-
-
 def pytest_generate_tests(metafunc):
     if "dscp_mode" in metafunc.fixturenames:
         metafunc.parametrize("dscp_mode", ["uniform", "pipe"])
@@ -480,14 +468,17 @@ def find_queue_count_and_value(duthost, queue_val_list, dut_egress_port_list):
     return egress_queue_count_list, egress_queue_val_list
 
 
-def _check_ip_routes_programmed(duthost, inner_dst_ip_list):
+def _check_ip_routes_programmed(duthost, inner_dst_ip_list, is_ipv6_only=False):
     """Verify all test routes exist in both FRR RIB and ASIC_DB."""
-    ip_route_list = [f"{ip}/32" for ip in inner_dst_ip_list]
+    prefix_len = 128 if is_ipv6_only else 32
+    show_route_cmd = "show ipv6 route" if is_ipv6_only else "show ip route"
+    inner_dst_ip_prefix = INNER_DST_IP_PREFIX_V6 if is_ipv6_only else INNER_DST_IP_PREFIX
+    ip_route_list = [f"{ip}/{prefix_len}" for ip in inner_dst_ip_list]
     if not ip_route_list:
         return False
 
     for route in ip_route_list:
-        output = duthost.shell(f"show ip route {route}")["stdout"]
+        output = duthost.shell(f"{show_route_cmd} {route}")["stdout"]
         if route not in output:
             logger.info("Route %s not yet present in FRR RIB", route)
             return False
@@ -495,7 +486,7 @@ def _check_ip_routes_programmed(duthost, inner_dst_ip_list):
     asics = getattr(duthost, "frontend_asics", None) or [duthost.asic_instance()]
     for asic in asics:
         keys = asic.run_sonic_db_cli_cmd(
-            f"ASIC_DB KEYS 'ASIC_STATE:SAI_OBJECT_TYPE_ROUTE_ENTRY:*{INNER_DST_IP_PREFIX}*'"
+            f"ASIC_DB KEYS 'ASIC_STATE:SAI_OBJECT_TYPE_ROUTE_ENTRY:*{inner_dst_ip_prefix}*'"
         )["stdout_lines"]
         programmed_dests = set()
         for key in keys:
@@ -521,47 +512,46 @@ def _check_ip_routes_programmed(duthost, inner_dst_ip_list):
 
 
 def _wait_for_routes_forwarding(ptfadapter,
-                                ptf_src_port_id,
-                                ptf_dst_port_ids,
+                                test_params,
                                 ptf_src_mac,
-                                dst_mac,
-                                outer_src_pkt_ip,
-                                outer_dst_pkt_ip,
-                                inner_src_pkt_ip,
                                 inner_dst_ip_list,
                                 decap_mode,
+                                is_ipv6_only=False,
                                 timeout=60):
     """Poll a DSCP-agnostic forwarding probe per test route to confirm hardware FIB readiness.
 
     In Redis-async mode, syncd writes ASIC_DB keys when popping events before
     completing the underlying SAI route create, so ASIC_DB key presence alone
-    does not guarantee hardware programming. Probing with TOS masked out
-    verifies hardware forwarding readiness without masking DSCP mismatches in
-    the measured test loop.
+    does not guarantee hardware programming. Probing with TOS (IPv6 traffic class)
+    masked out verifies hardware forwarding readiness without masking DSCP
+    mismatches in the measured test loop.
     """
+    ptf_src_port_id = test_params['ptf_src_port_id']
+    ptf_dst_port_ids = test_params['ptf_dst_port_ids']
     remaining = list(inner_dst_ip_list)
 
     def _probe_remaining():
         for dst_ip in list(remaining):
             pkt, exp_pkt = create_ipip_packet(
+                test_params=test_params,
                 outer_src_mac=ptf_src_mac,
-                outer_dst_mac=dst_mac,
-                outer_src_pkt_ip=outer_src_pkt_ip,
-                outer_dst_pkt_ip=outer_dst_pkt_ip,
                 outer_dscp=DEFAULT_DSCP,
-                inner_src_pkt_ip=inner_src_pkt_ip,
                 inner_dst_pkt_ip=dst_ip,
                 inner_dscp=DEFAULT_DSCP,
                 decap_mode=decap_mode,
+                is_ipv6_only=is_ipv6_only,
             )
-            exp_pkt.set_do_not_care_scapy(IP, 'tos')
+            if is_ipv6_only:
+                exp_pkt.set_do_not_care_scapy(IPv6, 'tc')
+            else:
+                exp_pkt.set_do_not_care_scapy(IP, 'tos')
             ptfadapter.dataplane.flush()
             testutils.send(ptfadapter, ptf_src_port_id, pkt, count=1)
             try:
                 testutils.verify_packet_any_port(ptfadapter, exp_pkt, ports=ptf_dst_port_ids, timeout=1)
                 remaining.remove(dst_ip)
             except AssertionError:
-                logger.info("Route %s/32 not yet forwarding in hardware; will retry", dst_ip)
+                logger.info("Route to %s not yet forwarding in hardware; will retry", dst_ip)
         return not remaining
 
     pytest_assert(
@@ -696,31 +686,23 @@ class TestQoSSaiDSCPQueueMapping_IPIP_Base():
                 dut_test_ports.append(dut_port)
             pytest_assert(wait_until(30, 10, 0, duthost.links_status_up, dut_test_ports), "Test ports are not up")
 
-
-        def check_tunnel_dscp_mode(duthost, dscp_mode):
-            real_dscp_mode = duthost.shell('redis-cli hget "TUNNEL_DECAP_TABLE:IPINIP_TUNNEL" "dscp_mode"')["stdout"]
-            pytest_assert(dscp_mode == real_dscp_mode, "Wrong DSCP mode configured")
-
         logger.info("Checking dscp mode")
         check_tunnel_dscp_mode(duthost, decap_mode)
         logger.info("Checking test ports status")
         _check_test_port_status(duthost, tbinfo, ptf_dst_port_ids[:] + [ptf_src_port_id])
         logger.info("Checking ip routes")
-        pytest_assert(wait_until(180, 10, 0, _check_ip_routes_programmed, duthost, inner_dst_pkt_ip_list),
+        pytest_assert(wait_until(180, 10, 0, _check_ip_routes_programmed, duthost, inner_dst_pkt_ip_list,
+                                 is_ipv6_only),
                       "IP routes are not configured in FRR RIB and ASIC_DB")
         if asic_type != 'vs':
             logger.info("Probing hardware forwarding readiness for test routes")
             _wait_for_routes_forwarding(
                 ptfadapter=ptfadapter,
-                ptf_src_port_id=ptf_src_port_id,
-                ptf_dst_port_ids=ptf_dst_port_ids,
+                test_params=test_params,
                 ptf_src_mac=ptf_src_mac,
-                dst_mac=dst_mac,
-                outer_src_pkt_ip=outer_src_pkt_ip,
-                outer_dst_pkt_ip=outer_dst_pkt_ip,
-                inner_src_pkt_ip=inner_src_pkt_ip,
                 inner_dst_ip_list=inner_dst_pkt_ip_list,
                 decap_mode=decap_mode,
+                is_ipv6_only=is_ipv6_only,
             )
 
         # Log packet information
@@ -939,27 +921,19 @@ class TestQoSSaiDSCPQueueMapping_IPIP_Base():
         # Fresh on-failure-diagnostics budget per test run (module-global counter).
         reset_qos_drop_diag_budget()
 
-        def check_tunnel_dscp_mode(duthost, dscp_mode):
-            real_dscp_mode = duthost.shell('redis-cli hget "TUNNEL_DECAP_TABLE:IPINIP_TUNNEL" "dscp_mode"')["stdout"]
-            pytest_assert(dscp_mode == real_dscp_mode, "Wrong DSCP mode configured")
-
         logger.info("Checking pipe mode is active on tunnel")
         check_tunnel_dscp_mode(duthost, "pipe")
         logger.info("Checking ip routes")
-        pytest_assert(wait_until(180, 10, 0, _check_ip_routes_programmed, duthost, inner_dst_ip_list),
+        pytest_assert(wait_until(180, 10, 0, _check_ip_routes_programmed, duthost, inner_dst_ip_list, is_ipv6_only),
                       "IP routes are not configured in FRR RIB and ASIC_DB")
         logger.info("Probing hardware forwarding readiness for test routes")
         _wait_for_routes_forwarding(
             ptfadapter=ptfadapter,
-            ptf_src_port_id=ptf_src_port_id,
-            ptf_dst_port_ids=ptf_dst_port_ids,
+            test_params=test_params,
             ptf_src_mac=ptf_src_mac,
-            dst_mac=dst_mac,
-            outer_src_pkt_ip=outer_src_pkt_ip,
-            outer_dst_pkt_ip=outer_dst_pkt_ip,
-            inner_src_pkt_ip=inner_src_pkt_ip,
             inner_dst_ip_list=inner_dst_ip_list,
             decap_mode="pipe",
+            is_ipv6_only=is_ipv6_only,
         )
 
         with allure.step("Run DSCP preservation test"):
