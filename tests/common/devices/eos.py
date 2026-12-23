@@ -972,8 +972,9 @@ class EosHost(AnsibleHostBase):
         try:
             command = 'show mac security interface {} | json'.format(interface_name)
             output = self.eos_command(commands=[command])['stdout'][0]
-            if interface_name in output["interfaces"]:
-                return output["interfaces"][interface_name]["controlledPort"]
+            physical_interface = (self.intf_map or {}).get(interface_name, interface_name)
+            if physical_interface in output["interfaces"]:
+                return output["interfaces"][physical_interface]["controlledPort"]
             return False
         except Exception as e:
             logger.error('Failed to get macsec status for interface "{}", exception: {}'
