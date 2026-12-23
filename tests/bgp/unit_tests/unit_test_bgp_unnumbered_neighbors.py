@@ -325,12 +325,28 @@ def role_selection(role_workflow):
 @pytest.fixture
 def nightly_checks():
     source = MODULE.with_name("test_bgp_unnumbered_nightly.py")
-    names = {"_admin_cycle", "_uses_link_local", "_show_neighbor"}
+    names = {"_admin_cycle", "_eos_link_local", "_uses_link_local", "_show_neighbor"}
     nodes = [node for node in ast.parse(source.read_text()).body
              if isinstance(node, ast.FunctionDef) and node.name in names]
     namespace = {"json": json, "re": re, "_address": ipaddress.ip_address, "pytest_assert": _assert}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
     return namespace
+
+
+@pytest.mark.parametrize("line", [
+    "IPv6 is enabled, link-local is fe80::2/64",
+    "IPv6 is enabled, link-local address is fe80::2/64",
+    "Link-local address is FE80::2",
+])
+def test_nightly_parses_eos_link_local_output(nightly_checks, line):
+    output = f"Ethernet1 is up, line protocol is up (connected)\n  {line}\n"
+    assert nightly_checks["_eos_link_local"](output, "peer") == ipaddress.ip_address("fe80::2")
+
+
+def test_nightly_rejects_output_without_an_eos_link_local_field(nightly_checks):
+    output = "  Global unicast address: 2001:db8::2/64\n  ND neighbor: fe80::2\n"
+    with pytest.raises(pytest.fail.Exception, match="no EOS link-local address"):
+        nightly_checks["_eos_link_local"](output, "peer")
 
 
 @pytest.mark.parametrize("address, interface, expected", [

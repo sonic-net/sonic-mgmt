@@ -61,6 +61,16 @@ def _established(dut):
     }
 
 
+def _eos_link_local(output, name):
+    match = re.search(
+        r"^[ \t]*(?:IPv6 is enabled,[ \t]*)?link-local(?: address)? is[ \t]+"
+        r"(fe80:[0-9a-f:]+)(?:/\d+)?[ \t]*\r?$",
+        output, re.IGNORECASE | re.MULTILINE,
+    )
+    pytest_assert(match, f"{name}: no EOS link-local address on Ethernet1")
+    return _address(match[1])
+
+
 def _uses_link_local(path, interface, address):
     peer_interface = path.get("peer", {}).get("interface")
     return peer_interface in (None, interface) and any(
@@ -161,9 +171,8 @@ def test_bgp_unnumbered_nightly(request):
         host = neighbors[name]["host"]
         result = host.eos_command(commands=["show ipv6 interface Ethernet1"])
         pytest_assert(not result.get("failed"), f"{name}: cannot read peer IPv6 interface")
-        match = re.search(r"link-local address is\s+(fe80:[0-9a-f:]+)", result["stdout"][0], re.IGNORECASE)
-        pytest_assert(match, f"{name}: no EOS link-local address on Ethernet1")
-        peers.append((name, interface, int(entry["asn"]), _address(match[1]),
+        address = _eos_link_local(result["stdout"][0], name)
+        peers.append((name, interface, int(entry["asn"]), address,
                       {version: _loopback(neighbors[name], version)[1] for version in (4, 6)}))
 
     # Check all topology-backed numbered sessions as well, not just the transit sample.
