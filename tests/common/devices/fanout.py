@@ -8,6 +8,7 @@ from tests.common.devices.onyx import OnyxHost
 from tests.common.devices.ixia import IxiaHost
 from tests.common.devices.eos import EosHost
 from tests.common.devices.aos import AosHost
+from tests.common.devices.juniper import JuniperHost
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,9 @@ class FanoutHost(object):
         elif os == 'aos':
             self.os = os
             self.host = AosHost(ansible_adhoc, hostname, user, passwd)
+        elif os == 'junos':
+            self.os = os
+            self.host = JuniperHost(ansible_adhoc, hostname, user, passwd)
         else:
             # Use eos host if the os type is unknown
             self.os = 'eos'
@@ -89,6 +93,8 @@ class FanoutHost(object):
         if self.os == 'sonic':
             if interface_name in list(self.fanout_port_alias_to_name.keys()):
                 return self.host.shutdown(self.fanout_port_alias_to_name[interface_name])
+        if self.os == 'junos':
+            return self.host.shutdown(interface_name)
 
         return self.host.shutdown(interface_name)
 
@@ -114,6 +120,8 @@ class FanoutHost(object):
         if self.os == 'sonic':
             if interface_name in list(self.fanout_port_alias_to_name.keys()):
                 return self.host.no_shutdown(self.fanout_port_alias_to_name[interface_name])
+        if self.os == 'junos':
+            return self.host.no_shutdown(interface_name)
 
         return self.host.no_shutdown(interface_name)
 
