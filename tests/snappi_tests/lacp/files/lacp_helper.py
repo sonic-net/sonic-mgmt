@@ -145,6 +145,36 @@ def run_lacp_add_remove_link_from_dut(snappi_api,
                                       number_of_routes,)
 
 
+def detach_acl_bindings(duthost, ports):
+    """
+    Removes the given ports from the port list of every ACL table they are bound to.
+
+    SONiC rejects adding a port to a port channel while the port is bound to an ACL table
+    (e.g. EVERFLOW/EVERFLOWV6). Only the given ports are removed from the ACL_TABLE port lists;
+    ACL tables, rules and other bindings are kept. The original bindings are restored by the
+    setup_bgp_testbed fixture, which reloads the backed up config during teardown.
+
+    Args:
+        duthost (pytest fixture): duthost fixture
+        ports (list): DUT ports to detach from ACL tables
+    """
+    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
+    for table_name, table in config_facts.get('ACL_TABLE', {}).items():
+        bound_ports = table.get('ports', [])
+        if isinstance(bound_ports, str):
+            bound_ports = [p.strip() for p in bound_ports.split(',') if p.strip()]
+        detached_ports = [p for p in bound_ports if p in ports]
+        if not detached_ports:
+            continue
+        remaining_ports = [p for p in bound_ports if p not in ports]
+        logger.info('Detaching %s from ACL table %s' % (','.join(detached_ports), table_name))
+        if remaining_ports:
+            duthost.shell("sonic-db-cli CONFIG_DB HSET 'ACL_TABLE|%s' 'ports@' '%s'" %
+                          (table_name, ','.join(remaining_ports)))
+        else:
+            duthost.shell("sonic-db-cli CONFIG_DB HDEL 'ACL_TABLE|%s' 'ports@'" % table_name)
+
+
 def duthost_bgp_config(duthost,
                        tgen_ports,
                        port_count,):
@@ -174,6 +204,8 @@ def duthost_bgp_config(duthost,
         logger.info('Removing configured IP and IPv6 Address from %s' %
                     (tgen_ports[i]['peer_port']))
         duthost.shell(intf_config)
+
+    detach_acl_bindings(duthost, [tgen_ports[i]['peer_port'] for i in range(0, port_count)])
 
     tx_portchannel_config = (
         "sudo config portchannel add PortChannel1 \n"
