@@ -1102,7 +1102,11 @@ def check_neighbors_are_gone(duthosts, all_cfg_facts, per_host, asic, neighbors)
 
     asicdb_neigh_table = asicdb.dump_neighbor_table()
     app_neigh_table = appdb.dump_neighbor_table()
-    voqdb = VoqDbCli(duthosts.supervisor_nodes[0])
+    if len(duthosts.supervisor_nodes) > 0:
+        voqdb = VoqDbCli(duthosts.supervisor_nodes[0])
+    else:
+        # Query local CHASSIS_APP_DB on supervisorless (e.g., pizza-box multi-ASIC) VoQ setups
+        voqdb = VoqDbCli(per_host)
     voq_dump = voqdb.dump_neighbor_table()
 
     for neighbor in neighbors:
