@@ -1405,9 +1405,12 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                            dut, port, queue, "restored"),
                 "PFC storm was not restored on port {} queue {}".format(port, queue))
 
-    def test_pfcwd_storm_during_traffic(self, request, setup_pfc_test, manage_lag_config,    # noqa: F811
-                                        setup_dut_test_params, enum_fanout_graph_facts, ptfhost,  # noqa: F811
-                                        duthosts, enum_rand_one_per_hwsku_frontend_hostname, fanouthosts):
+    def test_pfcwd_storm_during_traffic(
+            self, request, setup_pfc_test, manage_lag_config,    # noqa: F811
+            setup_dut_test_params, enum_fanout_graph_facts, ptfhost,  # noqa: F811
+            duthosts, enum_rand_one_per_hwsku_frontend_hostname, fanouthosts,
+            setup_standby_ports_on_non_enum_rand_one_per_hwsku_frontend_host_m_unconditionally,  # noqa: F811
+            toggle_all_simulator_ports_to_enum_rand_one_per_hwsku_frontend_host_m):  # noqa: F811
         """
         Test pfcwd action when PFC storm is induced while traffic is already
         flowing through the queue. Verifies via PTF dataplane checks that:
