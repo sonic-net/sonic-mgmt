@@ -342,9 +342,9 @@ def sign_server_certificate(duthost, localhost, days, dut_ip=None):
     ca_key = _load_pem_private_key("gnmiCA.key")
     csr = _load_pem_csr("gnmiserver.csr")
     not_before, not_after = _cert_validity_period(days)
-    san_entries = [
-        x509.DNSName("hostname.com"),
-        x509.IPAddress(ipaddress.ip_address(dut_ip or duthost.mgmt_ip)),
+    san_ips = {dut_ip or duthost.mgmt_ip, duthost.mgmt_ip}
+    san_entries = [x509.DNSName("hostname.com")] + [
+        x509.IPAddress(ipaddress.ip_address(ip)) for ip in sorted(san_ips)
     ]
     cert = (
         x509.CertificateBuilder()

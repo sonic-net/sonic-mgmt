@@ -30,15 +30,15 @@ SERVER_CERT_DAYS = 4800
 CLIENT_CERT_DAYS = 4800
 
 
-def test_gnmi_capabilities_2038(duthosts, rand_one_dut_hostname, localhost, ptfhost, gnmi_tls):  # noqa: F811
+def test_gnmi_capabilities_2038(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost, ptfhost):  # noqa: F811
     """
     Verify certificate after 2038 year problem
     """
-    duthost = duthosts[rand_one_dut_hostname]
-
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+    dut_ip = duthost.mgmt_ip
     try:
         prepare_root_cert(localhost, days=ROOT_CERT_DAYS)
-        prepare_server_cert(duthost, localhost, days=SERVER_CERT_DAYS)
+        prepare_server_cert(duthost, localhost, days=SERVER_CERT_DAYS, dut_ip=dut_ip)
         prepare_client_cert(localhost, days=CLIENT_CERT_DAYS)
 
         copy_certificate_to_dut(duthost)
