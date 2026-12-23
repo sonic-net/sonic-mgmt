@@ -787,6 +787,50 @@ def get_port_alias_to_name_map(hwsku, asic_name=None):
         elif hwsku == "Arista-7060DX5-32":
             for i in range(1, 33):
                 port_alias_to_name_map["Ethernet%d/1" % i] = "Ethernet%d" % ((i - 1) * 8)
+        elif hwsku in ["Juniper-QFX5250-64-OE-L", "Juniper-QFX5250-64-OE", "Juniper-QFX5241-64-OD",
+                       "Juniper-QFX5230-64CD"]:
+            for i in range(1, 65):
+                alias = "et-0/0/{}".format(i-1)
+                eth_name = "Ethernet{}".format((i - 1) * 8)
+                port_alias_to_name_map[alias] = eth_name
+        elif hwsku in ["Juniper-QFX5220-32CD", "Juniper-QFX5130-32CD"]:
+            for i in range(1, 33):
+                alias = "et-0/0/{}".format(i-1)
+                eth_name = "Ethernet{}".format((i - 1) * 8)
+                port_alias_to_name_map[alias] = eth_name
+        elif hwsku == "Juniper-QFX5220-128C":
+            for i in range(1, 129):
+                alias = "et-0/0/{}".format(i-1)
+                eth_name = "Ethernet{}".format((i - 1) * 4)
+                port_alias_to_name_map[alias] = eth_name
+        elif hwsku == "Juniper-QFX5210-64C":
+            for i in range(1, 65):
+                alias = "et-0/0/{}".format(i-1)
+                eth_name = "Ethernet{}".format((i - 1) * 4)
+                port_alias_to_name_map[alias] = eth_name
+        elif hwsku in ["Juniper-QFX5200-32C", "Juniper-QFX5200-32C-S"]:
+            for i in range(1, 33):
+                alias = "et-0/0/{}".format(i-1)
+                eth_name = "Ethernet{}".format((i - 1) * 4)
+                port_alias_to_name_map[alias] = eth_name
+        elif hwsku == "Juniper-QFX5120-48T-6C":
+            for i in range(1, 49):
+                alias = "et-0/0/{}".format(i-1)
+                eth_name = "Ethernet{}".format(i - 1)
+                port_alias_to_name_map[alias] = eth_name
+            for i in range(49, 55):
+                alias = "et-0/0/{}".format(i-1)
+                eth_name = "Ethernet{}".format(48 + (i - 49) * 4)
+                port_alias_to_name_map[alias] = eth_name
+        elif hwsku == "Juniper-QFX5120-48Y-8C":
+            for i in range(1, 49):
+                alias = "et-0/0/{}".format(i-1)
+                eth_name = "Ethernet{}".format(i - 1)
+                port_alias_to_name_map[alias] = eth_name
+            for i in range(49, 57):
+                alias = "et-0/0/{}".format(i-1)
+                eth_name = "Ethernet{}".format(48 + (i - 49) * 4)
+                port_alias_to_name_map[alias] = eth_name
         elif hwsku == "cisco-8101-p4-32x100-vs":
             # this device simulates 32 ports, with 4 as the step for port naming.
             for i in range(0, 32, 4):
