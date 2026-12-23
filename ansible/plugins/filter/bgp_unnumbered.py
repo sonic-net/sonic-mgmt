@@ -28,6 +28,10 @@ def render_unnumbered_eos(config, host):
         interface.remove(matching[0])
     if not any(line.strip() == "ipv6 enable" for line in interface):
         interface.append(" ipv6 enable")
+    interface = [line for line in interface if line.strip() not in {
+        "ipv6 nd ra disabled", "ipv6 nd ra suppress", "no ipv6 nd ra disabled",
+    }]
+    interface.append(" no ipv6 nd ra disabled")
     lines[port_start + 1:port_end] = interface
 
     router = f"router bgp {host['bgp']['asn']}"

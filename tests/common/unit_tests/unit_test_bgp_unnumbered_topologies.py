@@ -65,6 +65,7 @@ def test_unnumbered_profile_renders_both_endpoints(base, suffixes, counts):
         asn, = host["bgp"]["peers"]
         result = render_eos(stock, host)
         assert f"neighbor interface Ethernet1 peer-group SONIC_UNNUMBERED remote-as {asn}" in result
+        assert result.splitlines().count(" no ipv6 nd ra disabled") == 1
         assert result.count("neighbor SONIC_UNNUMBERED activate") == 2
         assert "neighbor SONIC_UNNUMBERED next-hop address-family ipv6 originate" in result
         for addr in host["bgp"]["peers"][asn]:
@@ -101,6 +102,23 @@ def test_unnumbered_profile_renders_both_endpoints(base, suffixes, counts):
         }
         assert result["INTERFACE"][dut_port] == {"ipv6_use_link_local_only": "enable"}
         assert not any(key.startswith(f"{dut_port}|") for key in result["INTERFACE"])
+
+
+@pytest.mark.parametrize("ra_config", ["ipv6 nd ra disabled", "ipv6 nd ra suppress", "no ipv6 nd ra disabled"])
+def test_cEOS_enables_ra_only_on_the_selected_interface(ra_config):
+    host = {
+        "bgp": {"asn": 65001, "peers": {65000: ["192.0.2.0", "2001:db8::"]}},
+        "interfaces": {"Ethernet1": {"ipv4": "192.0.2.1/31", "ipv6": "2001:db8::1/127"}},
+    }
+    backplane = "interface Ethernet2\n ipv6 enable\n ipv6 nd ra suppress\n!\n"
+    stock = (
+        "interface Ethernet1\n ip address 192.0.2.1/31\n ipv6 address 2001:db8::1/127\n"
+        f" ipv6 enable\n {ra_config}\n!\n{backplane}"
+        "router bgp 65001\n neighbor 192.0.2.0 remote-as 65000\n"
+        " neighbor 2001:db8:: remote-as 65000\n!\n"
+    )
+    result = render_eos(stock, host)
+    assert result.startswith("interface Ethernet1\n ipv6 enable\n no ipv6 nd ra disabled\n!\n" + backplane)
 
 
 def test_reject_inconsistent_numbered_neighbor_attributes():

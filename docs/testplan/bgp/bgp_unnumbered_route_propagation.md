@@ -271,7 +271,10 @@ override, including the complete `PORT` table required to validate interface
 references. If the golden config already supplies a `PORT` table, its values
 are preserved. The minigraph still describes the original physical topology and
 must be loaded with the override. cEOS renders the selected links into its
-startup configuration. The role-based runtime conversion below is not
+startup configuration, explicitly enabling IPv6 Router Advertisements on
+the selected DUT-facing interface with `no ipv6 nd ra disabled`. Other
+interfaces and numbered peers keep their original RA settings. The
+role-based runtime conversion below is not
 required to provision these testbeds.
 
 ### Nightly verification
