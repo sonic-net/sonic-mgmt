@@ -18,6 +18,8 @@ PACKET_SIZE = 128  # total size of each packet in bytes
 # Percentage tolerance for watermark values (meaning that watermark values after sending all of the
 # congestion packets should be at most TOLERANCE% less than the number of bytes sent).
 TOLERANCE = 5
+# The watermark that each burst must reach: the rise check's bound and the clear check's burst threshold.
+MIN_WATERMARK_VALUE = PACKET_COUNT * PACKET_SIZE * (1 - TOLERANCE / 100)
 
 
 def create_congestion(ptfadapter, dest_mac, ip_version, neigh_ip, dscp, ingress_port_index):
@@ -39,7 +41,7 @@ def fill_queues(duthost, ptfadapter, test_params):
     for watermark_type in WATERMARK_TYPES:
         for queue_id in queues:
             clear_watermarks(duthost, ports, queue_id, watermark_type, "queue", "unicast", "UC",
-                             burst_threshold=PACKET_COUNT * PACKET_SIZE * (1 - TOLERANCE / 100))
+                             burst_threshold=MIN_WATERMARK_VALUE)
 
     for queue_id, dscp in queue_to_dscp.items():
         logger.info(f"Creating congestion in UC{queue_id} with DSCP {dscp}.")
@@ -53,12 +55,11 @@ def check_queue_watermarks(duthost, test_params):
     """
     ports = test_params["watermark_ports"]
     queues = list(test_params["container_to_dscp"].keys())
-    min_watermark_value = PACKET_COUNT * PACKET_SIZE * (1 - TOLERANCE / 100)
     for watermark_type in WATERMARK_TYPES:
         for queue_id in queues:
             pytest_assert(wait_until(WATERMARK_UPDATE_WAIT_TIME, 10, 0, check_watermarks,
                                      duthost, ports, queue_id, watermark_type, "queue", "unicast",
-                                     "UC", expected_value=min_watermark_value),
+                                     "UC", expected_value=MIN_WATERMARK_VALUE),
                           f"{WATERMARK_TYPE_TO_STR[watermark_type]}s for UC{queue_id} across ports "
                           f"{ports} were not updated correctly after "
                           f"{WATERMARK_UPDATE_WAIT_TIME} seconds.")
