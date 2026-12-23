@@ -70,7 +70,8 @@ def log_hash_state(duthosts, phase):
     output_limit = 65536
     for dut in duthosts:
         for namespace in dut.get_asic_namespace_list():
-            cli = "sonic-db-cli {} ASIC_DB".format("-n {}".format(shlex.quote(namespace)) if namespace else "")
+            namespace_option = " -n {}".format(shlex.quote(namespace)) if namespace else ""
+            cli = "sonic-db-cli -s{} ASIC_DB".format(namespace_option)
             for object_type in ('SWITCH', 'HASH', 'NEXT_HOP_GROUP', 'NEXT_HOP_GROUP_MEMBER'):
                 pattern = "ASIC_STATE:SAI_OBJECT_TYPE_{}:*".format(object_type)
                 script = ('{} KEYS {} | while IFS= read -r key; do '
@@ -833,7 +834,7 @@ def test_vxlan_hash(add_default_route_to_dut, duthost, duthosts,                
     skip_if_no_ecmp_to_hash_over(ptfhost, fib_files, outer_ipver)
 
     # Query the default VxLAN UDP port from switch's APPL_DB
-    vxlan_dport_check = duthost.shell('redis-cli -n 0 hget "SWITCH_TABLE:switch" "vxlan_port"')
+    vxlan_dport_check = duthost.shell('sonic-db-cli -s APPL_DB hget "SWITCH_TABLE:switch" "vxlan_port"')
     if 'stdout' in vxlan_dport_check and vxlan_dport_check['stdout'].isdigit():
         vxlan_dest_port = int(vxlan_dport_check['stdout'])
     else:

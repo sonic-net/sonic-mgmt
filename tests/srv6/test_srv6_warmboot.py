@@ -196,7 +196,7 @@ def test_srv6_uN_hitless_warmboot(setup_uN, ptfadapter, ptfhost, localhost, requ
     dut_mac = setup_uN['dut_mac']
     ptf_src_ports = setup_uN['ptf_src_ports']
     neighbor_ip = setup_uN['neighbor_ip']
-    sonic_db_cli = "sonic-db-cli" + setup_uN['cli_options']
+    sonic_db_cli = "sonic-db-cli -s" + setup_uN['cli_options']
     ptf_src_port = ptf_src_ports[0] if isinstance(ptf_src_ports, list) else ptf_src_ports
 
     with allure.step('Validate the SRv6 forwarding state before the warm reboot'):
@@ -266,7 +266,7 @@ def test_srv6_no_sid_blackhole_after_warmboot(setup_uN, ptfadapter, ptfhost, loc
     verified explicitly.
     """
     duthost = setup_uN['duthost']
-    sonic_db_cli = "sonic-db-cli" + setup_uN['cli_options']
+    sonic_db_cli = "sonic-db-cli -s" + setup_uN['cli_options']
 
     with allure.step('Validate that the unprogrammed SID is blackholed before the warm reboot'):
         run_srv6_no_sid_blackhole_test(setup_uN, ptfadapter, ptfhost, with_srh=False)

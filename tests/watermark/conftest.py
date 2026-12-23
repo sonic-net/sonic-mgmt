@@ -36,7 +36,7 @@ WATERMARK_TYPE_TO_STR = {
     "watermark": "user-watermark"
 }
 
-sonic_db_cli = "sonic-db-cli"
+sonic_db_cli = "sonic-db-cli -s"
 namespace = ""
 
 
@@ -74,13 +74,13 @@ def get_namespace():
 
 def get_sonic_db_cli():
     """Return the namespaced 'sonic-db-cli' command prefix for the current ASIC."""
-    return f"sonic-db-cli {get_namespace_option()}"
+    return f"sonic-db-cli -s {get_namespace_option()}".rstrip()
 
 
 @pytest.fixture(scope="module", autouse=True)
 def set_sonic_db_cli(set_namespace):  # noqa F811
     global sonic_db_cli
-    sonic_db_cli = f"sonic-db-cli {get_namespace_option()}"
+    sonic_db_cli = get_sonic_db_cli()
 
 
 @pytest.fixture(scope="module")
@@ -121,8 +121,8 @@ def create_blocking_scheduler(duthost, config_facts):
         return
     old_scheduler_count = count_keys(duthost, "ASIC_DB", SCHEDULER_PATTERN)
     logger.info(f"Creating the blocking scheduler '{BLOCKING_SCHEDULER}' on the DUT.")
-    cmd = f"{sonic_db_cli} CONFIG_DB HSET 'SCHEDULER|{BLOCKING_SCHEDULER}' 'type' 'DWRR' 'weight' '15'" + \
-        " 'pir' '1' 'cir' '1'"
+    cmd = (f"{sonic_db_cli} --authenticate CONFIG_DB HSET 'SCHEDULER|{BLOCKING_SCHEDULER}' "
+           "'type' 'DWRR' 'weight' '15' 'pir' '1' 'cir' '1'")
     if duthost.facts["asic_type"] == "broadcom":
         cmd += " 'meter_type' 'packets'"
     duthost.shell(cmd)
@@ -390,7 +390,7 @@ def apply_blocking_scheduler(duthost, egress_ports, queues):
                 logger.info(f"Setting the scheduler of {queue_key} to '{BLOCKING_SCHEDULER}'...")
                 orig_schedulers[queue_key] = orig
                 duthost.shell(
-                    f"{db_cli} CONFIG_DB HSET '{queue_key}' 'scheduler' '{BLOCKING_SCHEDULER}'"
+                    f"{db_cli} --authenticate CONFIG_DB HSET '{queue_key}' 'scheduler' '{BLOCKING_SCHEDULER}'"
                 )
     except Exception:
         if orig_schedulers:
@@ -416,10 +416,10 @@ def restore_schedulers(duthost, orig_schedulers):
         try:
             if orig:
                 logger.info(f"Restoring the scheduler of {queue_key} to '{orig}'...")
-                duthost.shell(f"{db_cli} CONFIG_DB HSET '{queue_key}' 'scheduler' '{orig}'")
+                duthost.shell(f"{db_cli} --authenticate CONFIG_DB HSET '{queue_key}' 'scheduler' '{orig}'")
             else:
                 logger.info(f"Removing blocking scheduler from {queue_key}...")
-                duthost.shell(f"{db_cli} CONFIG_DB HDEL '{queue_key}' 'scheduler'")
+                duthost.shell(f"{db_cli} --authenticate CONFIG_DB HDEL '{queue_key}' 'scheduler'")
         except Exception as e:
             logger.error(f"Failed to restore scheduler for {queue_key}: {e}")
             errors.append((queue_key, e))

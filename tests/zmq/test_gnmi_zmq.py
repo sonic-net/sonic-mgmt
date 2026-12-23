@@ -1,6 +1,7 @@
 import pytest
 import logging
 import random
+import shlex
 
 from tests.common.platform.interface_utils import check_interface_status_of_up_ports
 from tests.common.platform.processes_utils import wait_critical_processes
@@ -62,7 +63,7 @@ def _wait_for_dut_stabilized(duthost):
 @pytest.fixture
 def enable_zmq(duthosts, rand_one_dut_hostname):
     duthost = duthosts[rand_one_dut_hostname]
-    command = 'sonic-db-cli CONFIG_DB hget "DEVICE_METADATA|localhost" subtype'
+    command = 'sonic-db-cli -s CONFIG_DB hget "DEVICE_METADATA|localhost" subtype'
     subtype = duthost.shell(command, module_ignore_errors=True)["stdout"].strip()
     logger.debug("subtype: {}".format(subtype))
 
@@ -72,7 +73,7 @@ def enable_zmq(duthosts, rand_one_dut_hostname):
         return
 
     # enable ZMQ
-    command = 'sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" subtype SmartSwitch'
+    command = 'sonic-db-cli -s --authenticate CONFIG_DB hset "DEVICE_METADATA|localhost" subtype SmartSwitch'
     result = duthost.shell(command, module_ignore_errors=True)
     logger.debug("set subtype subtype: {}".format(result))
     try:
@@ -82,9 +83,10 @@ def enable_zmq(duthosts, rand_one_dut_hostname):
     finally:
         # revert change
         if subtype:
-            command = 'sonic-db-cli CONFIG_DB hset "DEVICE_METADATA|localhost" subtype {}'.format(subtype)
+            command = ('sonic-db-cli -s --authenticate CONFIG_DB hset "DEVICE_METADATA|localhost" subtype '
+                       + shlex.quote(subtype))
         else:
-            command = 'sonic-db-cli CONFIG_DB hdel "DEVICE_METADATA|localhost" subtype'
+            command = 'sonic-db-cli -s --authenticate CONFIG_DB hdel "DEVICE_METADATA|localhost" subtype'
         result = duthost.shell(command, module_ignore_errors=True)
         logger.debug("revert subtype subtype: {}".format(result))
         save_reload_config(duthost)
@@ -153,7 +155,7 @@ def test_gnmi_zmq(duthosts,
     update_list = ["/sonic-db:APPL_DB/localhost/DASH_VNET_TABLE:@/root/%s" % (file_name)]
     gnmi_set(duthost, ptfhost, [], update_list, [])
 
-    command = 'sonic-db-cli APPL_DB keys "*" | grep "DASH_VNET_TABLE:{}"'.format(vnet_key)
+    command = 'sonic-db-cli -s APPL_DB keys "*" | grep "DASH_VNET_TABLE:{}"'.format(vnet_key)
     appl_db_key = duthost.shell(command, module_ignore_errors=True)["stdout"]
     logger.debug("appl_db_key: {}".format(appl_db_key))
     assert appl_db_key == "DASH_VNET_TABLE:{}".format(vnet_key)

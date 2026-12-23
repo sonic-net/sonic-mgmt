@@ -27,16 +27,16 @@ def find_lag_member_key(duthost, port_name):
     """
     ns = getns_prefix(duthost, port_name)
     port_oid = duthost.shell(
-        "sonic-db-cli {} COUNTERS_DB HGET COUNTERS_PORT_NAME_MAP {}".format(ns, port_name),
+        "sonic-db-cli -s {} COUNTERS_DB HGET COUNTERS_PORT_NAME_MAP {}".format(ns, port_name),
         module_ignore_errors=True)["stdout"].strip()
     if not port_oid:
         return ns, None
     member_keys = duthost.shell(
-        "sonic-db-cli {} ASIC_DB KEYS 'ASIC_STATE:SAI_OBJECT_TYPE_LAG_MEMBER:*'".format(ns),
+        "sonic-db-cli -s {} ASIC_DB KEYS 'ASIC_STATE:SAI_OBJECT_TYPE_LAG_MEMBER:*'".format(ns),
         module_ignore_errors=True)["stdout_lines"]
     for key in member_keys:
         pid = duthost.shell(
-            "sonic-db-cli {} ASIC_DB HGET '{}' SAI_LAG_MEMBER_ATTR_PORT_ID".format(ns, key),
+            "sonic-db-cli -s {} ASIC_DB HGET '{}' SAI_LAG_MEMBER_ATTR_PORT_ID".format(ns, key),
             module_ignore_errors=True)["stdout"].strip()
         if pid == port_oid:
             return ns, key
@@ -53,14 +53,14 @@ def read_lag_member_disable(duthost, ns, key):
     attribute and a deleted key both read as empty.
     """
     if not duthost.shell(
-            "sonic-db-cli {} ASIC_DB HGET '{}' SAI_LAG_MEMBER_ATTR_PORT_ID".format(ns, key),
+            "sonic-db-cli -s {} ASIC_DB HGET '{}' SAI_LAG_MEMBER_ATTR_PORT_ID".format(ns, key),
             module_ignore_errors=True)["stdout"].strip():
         return None
     egress = duthost.shell(
-        "sonic-db-cli {} ASIC_DB HGET '{}' SAI_LAG_MEMBER_ATTR_EGRESS_DISABLE".format(ns, key),
+        "sonic-db-cli -s {} ASIC_DB HGET '{}' SAI_LAG_MEMBER_ATTR_EGRESS_DISABLE".format(ns, key),
         module_ignore_errors=True)["stdout"].strip()
     ingress = duthost.shell(
-        "sonic-db-cli {} ASIC_DB HGET '{}' SAI_LAG_MEMBER_ATTR_INGRESS_DISABLE".format(ns, key),
+        "sonic-db-cli -s {} ASIC_DB HGET '{}' SAI_LAG_MEMBER_ATTR_INGRESS_DISABLE".format(ns, key),
         module_ignore_errors=True)["stdout"].strip()
     return (egress == "true", ingress == "true")
 
@@ -72,7 +72,7 @@ def appl_lag_member_status(duthost, pc_name, port_name):
     """
     ns = getns_prefix(duthost, port_name)
     return duthost.shell(
-        "sonic-db-cli {} APPL_DB HGET 'LAG_MEMBER_TABLE:{}:{}' status".format(
+        "sonic-db-cli -s {} APPL_DB HGET 'LAG_MEMBER_TABLE:{}:{}' status".format(
             ns, pc_name, port_name),
         module_ignore_errors=True)["stdout"].strip()
 
@@ -159,7 +159,7 @@ def portchannel_status(duthost, port_name):
 def portchannel_min_links(duthost, pc_name, port_name):
     """CONFIG_DB min_links for `pc_name` (default 1 if unset/unreadable)."""
     raw = duthost.shell(
-        "sonic-db-cli {} CONFIG_DB HGET 'PORTCHANNEL|{}' min_links".format(
+        "sonic-db-cli -s {} CONFIG_DB HGET 'PORTCHANNEL|{}' min_links".format(
             getns_prefix(duthost, port_name), pc_name),
         module_ignore_errors=True)["stdout"].strip()
     return int(raw) if raw.isdigit() else 1
@@ -174,7 +174,7 @@ def bgp_session_established(duthost, port_name, upstream_links):
     up_link = upstream_links.get(port_name)
     if not up_link:
         return None
-    cmd = ("sonic-db-cli {} STATE_DB HGET 'NEIGH_STATE_TABLE|{}' state"
+    cmd = ("sonic-db-cli -s {} STATE_DB HGET 'NEIGH_STATE_TABLE|{}' state"
            .format(getns_prefix(duthost, port_name), up_link["local_ipv4_addr"]))
     return duthost.shell(cmd)["stdout"].strip() == "Established"
 

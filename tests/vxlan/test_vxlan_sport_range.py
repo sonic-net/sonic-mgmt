@@ -10,6 +10,7 @@ from tests.ptf_runner import ptf_runner
 from tests.common.fixtures.ptfhost_utils import copy_ptftests_directory     # noqa:F401
 from tests.common.vxlan_ecmp_utils import Ecmp_Utils
 from tests.common.helpers.assertions import pytest_assert, pytest_require
+from tests.common.helpers.sonic_db import redis_cli_command
 
 logger = logging.getLogger(__name__)
 ecmp_utils = Ecmp_Utils()
@@ -99,8 +100,8 @@ def vxlan_setup_with_sport_range(duthost, ptfhost, tbinfo, cfg_facts,
         duthost, vxlan_port=vxlan_port, dutmac=VXLAN_ROUTER_MAC,
         vxlan_sport=source_port, vxlan_mask=source_port_mask)
 
-    switch_table = duthost.shell(
-        'redis-cli -n 0 hgetall "SWITCH_TABLE:switch"')["stdout"]
+    redis_cli = redis_cli_command(duthost, "APPL_DB", use_tcp=False)
+    switch_table = duthost.shell('{} hgetall "SWITCH_TABLE:switch"'.format(redis_cli))["stdout"]
     logger.info(f"SWITCH_TABLE:switch after config:\n{switch_table}")
 
     tunnel_entry = {"src_ip": dut_vtep}
