@@ -1,3 +1,9 @@
+from tests.common.helpers.secure_boot import (  # noqa: F401
+    require_secure_boot,
+    restore_active_efi_bundle,
+)
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--secure_boot_second_image_url",
