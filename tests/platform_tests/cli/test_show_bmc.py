@@ -205,8 +205,21 @@ class TestBmcCliCommands:
 
         host = get_switch_host_or_skip_test(self.duthost)
         pre_boot = get_host_uptime(host)
+        module_key = 'CHASSIS_MODULE|SWITCH-HOST'
+        timeout_field = 'graceful_shutdown_timeout'
+        orig_shutdown_timeout = redis_hget(self.duthost, CONFIG_DB, module_key, timeout_field)
+        pytest_assert(not orig_shutdown_timeout or orig_shutdown_timeout.isdigit(),
+                      f"Invalid original {timeout_field}: {orig_shutdown_timeout!r}")
+        test_shutdown_timeout = '120'
 
         try:
+            # A zero timeout skips graceful shutdown and immediately cuts power.
+            self.duthost.shell(
+                f"config chassis modules shutdown-timeout SWITCH-HOST {test_shutdown_timeout}")
+            readback = redis_hget(self.duthost, CONFIG_DB, module_key, timeout_field)
+            pytest_assert(readback == test_shutdown_timeout,
+                          f"CONFIG_DB {timeout_field} expected {test_shutdown_timeout}, got {readback!r}")
+
             oper_before, admin_before = get_switch_host_status()
             pytest_assert(is_admin_on(admin_before),
                           f"Expected SWITCH-HOST admin-status on/up before shutdown, got {admin_before!r}")
@@ -262,15 +275,20 @@ class TestBmcCliCommands:
                 "SWITCH-HOST did not return to Online/on (or Online/up) after startup"
             )
 
-            # CLI config shutdown takes the graceful path, which always falls back to
-            # power_off() if GNOI times out/fails, so accept either the graceful or the
-            # hard power-down cause.
+            # With a non-zero timeout, CLI config shutdown takes the graceful path, which
+            # falls back to power_off() if GNOI times out/fails, so accept either the
+            # graceful or the hard power-down cause.
             verify_bmc_initiated_reboot(
                 host, pre_boot,
                 (CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC, CAUSE_POWER_DOWN_FROM_BMC))
         finally:
             self.duthost.shell("config chassis modules startup SWITCH-HOST",
                                module_ignore_errors=True)
+            if not orig_shutdown_timeout:
+                self.duthost.shell(f"sonic-db-cli CONFIG_DB HDEL '{module_key}' {timeout_field}")
+            else:
+                self.duthost.shell(
+                    f"config chassis modules shutdown-timeout SWITCH-HOST {orig_shutdown_timeout}")
 
     def test_liquid_cool_config_commands(self):
         """
