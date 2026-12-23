@@ -378,14 +378,14 @@ class TestIPPacket(object):
 
         duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
         asic_type = duthost.facts["asic_type"]
-        if is_mellanox_fanout(duthost, localhost):
-            pytest.skip("Not supported at Mellanox fanout")
         (_, _, rif_support, _,
          pc_ports_map, ptf_indices, _) = common_param
 
         mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
         ptf_port_idx, ingress_iface, ingress_router_mac, rif_rx_ifaces, unsupported_ptf_ports = \
             self._select_checksum_safe_ingress(duthost, localhost, common_param, mg_facts)
+        if is_mellanox_fanout(duthost, localhost, port=ingress_iface):
+            pytest.skip("Not supported at Mellanox fanout")
 
         rx_port = ingress_iface
 
