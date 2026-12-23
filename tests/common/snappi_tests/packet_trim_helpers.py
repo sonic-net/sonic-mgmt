@@ -147,7 +147,7 @@ def apply_trim_mode(
                 f"'{tc_map_key}' '{TRIM_TC_DEFAULT}' '{ASYM_MAP_DSCP_VALUE}'",
             )
         current_map = _run_cmd(
-            duthost, f"sonic-db-cli -s CONFIG_DB HGET 'PORT_QOS_MAP|{egress_port}''tc_to_dscp_map'"
+            duthost, f"sonic-db-cli -s CONFIG_DB HGET 'PORT_QOS_MAP|{egress_port}' 'tc_to_dscp_map'"
         )["stdout"].strip()
         if current_map != ASYM_MAP_NAME:
             _run_cmd(

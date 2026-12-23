@@ -161,7 +161,8 @@ def duthost_bgp_config(duthost,
     # The DUT config does not depend on any test parameter (only the TGEN LACP timers change), and
     # setup_bgp_testbed is module scoped, so reuse the config left by a previous parametrized run.
     # The fixture restores the initial config once the last test of the module is done.
-    if duthost.shell("redis-cli -n 4 exists 'PORTCHANNEL|PortChannel2'")['stdout'].strip() == '1':
+    portchannel_exists = duthost.shell("sonic-db-cli -s CONFIG_DB exists 'PORTCHANNEL|PortChannel2'")['stdout'].strip()
+    if portchannel_exists == '1':
         logger.info('PortChannel2 already configured by a previous run, keeping the DUT config')
         return
     for i in range(0, port_count):

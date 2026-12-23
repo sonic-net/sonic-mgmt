@@ -1119,7 +1119,9 @@ def test_change_speed_cable(duthosts, rand_one_dut_hostname, conn_graph_facts,  
                 'Speed, MTU and cable length matches the default value, nothing to test, skip')
         expected_profile = make_expected_profile_name(
             speed_to_test, cable_len_to_test)
-        if duthost.shell('sonic-db-cli -s APPL_DB hget BUFFER_PROFILE_TABLE:{}'.format(expected_profile))['stdout']:
+        profile_exists = duthost.shell(
+            f"sonic-db-cli -s APPL_DB exists 'BUFFER_PROFILE_TABLE:{expected_profile}'")['stdout'].strip()
+        if profile_exists == '1':
             pytest.skip(
                 'The buffer profile has existed, most of the checks can not be performed, skip')
 
