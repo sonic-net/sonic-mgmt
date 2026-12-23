@@ -41,11 +41,11 @@ resources:
       endpoint: sonic-net
 
 
-# Leave this empty until the refreshed integration build publishes its VS image.
+# Use the verified VS image from sonic-buildimage #30501 in both Redis modes.
 parameters:
 - name: INTEGRATION_IMAGE_BUILD_ID
   type: string
-  default: ''
+  default: '1316780'
 
 # The image PR already runs the topology matrix. Enable this to repeat it here.
 - name: RUN_INTEGRATION_TOPOLOGY_MATRIX
