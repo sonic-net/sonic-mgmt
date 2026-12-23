@@ -267,7 +267,9 @@ silently substituting a different path.
 
 Both ends use interface neighbors for the selected links. SONiC applies
 complete `BGP_NEIGHBOR` and `INTERFACE` tables through the golden CONFIG_DB
-override; the minigraph still describes the original physical topology and
+override, including the complete `PORT` table required to validate interface
+references. If the golden config already supplies a `PORT` table, its values
+are preserved. The minigraph still describes the original physical topology and
 must be loaded with the override. cEOS renders the selected links into its
 startup configuration. The role-based runtime conversion below is not
 required to provision these testbeds.

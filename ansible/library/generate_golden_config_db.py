@@ -1633,7 +1633,8 @@ class GenerateGoldenConfigDBModule(object):
                 self.module.fail_json(msg=f"Cannot render unnumbered topology from minigraph: {err}")
             try:
                 golden = json.loads(config)
-                config = json.dumps({**golden, **unnumbered_tables(json.loads(baseline), unnumbered_peers)}, indent=4)
+                golden.update(unnumbered_tables(json.loads(baseline), unnumbered_peers, golden.get("PORT")))
+                config = json.dumps(golden, indent=4)
             except (KeyError, ValueError, TypeError) as error:
                 self.module.fail_json(msg=f"Cannot build unnumbered topology: {error}")
 

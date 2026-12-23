@@ -88,7 +88,9 @@ def test_unnumbered_profile_renders_both_endpoints(base, suffixes, counts):
     neighbor = {"name": "unselected", "asn": "65000", "local_addr": "192.0.2.0"}
     sonic["BGP_NEIGHBOR"]["192.0.2.1"] = neighbor
     sonic["INTERFACE"]["Ethernet1000|192.0.2.0/31"] = {}
+    sonic["PORT"]["Ethernet1000"] = {"admin_status": "up"}
     result = render_sonic(sonic, peers)
+    assert result["PORT"] == sonic["PORT"]
     assert len(result["BGP_NEIGHBOR"]) == len(peers) + 1
     assert result["BGP_NEIGHBOR"]["192.0.2.1"] == neighbor
     assert result["INTERFACE"]["Ethernet1000|192.0.2.0/31"] == {}
@@ -105,9 +107,21 @@ def test_reject_inconsistent_numbered_neighbor_attributes():
     sonic = {"BGP_NEIGHBOR": {
         "192.0.2.1": {"name": "peer", "local_addr": "192.0.2.0", "asn": "65000"},
         "2001:db8::1": {"name": "peer", "local_addr": "2001:db8::", "asn": "65001"},
-    }, "INTERFACE": {}}
+    }, "INTERFACE": {}, "PORT": {}}
     with pytest.raises(ValueError, match="incompatible IPv4 and IPv6"):
         render_sonic(sonic, ["peer"])
+
+
+def test_unnumbered_override_preserves_existing_ports_and_rejects_missing_references():
+    sonic = {
+        "BGP_NEIGHBOR": {},
+        "INTERFACE": {"Ethernet0": {}, "Ethernet0|192.0.2.0/31": {}},
+        "PORT": {"Ethernet0": {"admin_status": "down"}},
+    }
+    configured_ports = {"Ethernet0": {"admin_status": "up"}}
+    assert render_sonic(sonic, [], configured_ports)["PORT"] == configured_ports
+    with pytest.raises(ValueError, match="missing PORT entries: Ethernet0"):
+        render_sonic(sonic, [], {})
 
 
 @pytest.mark.parametrize("base, expected", [
