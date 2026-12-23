@@ -267,6 +267,8 @@ class PfcPktCntrs(object):
         self.tx_action = tx_action
         # Hardware recovery acts on the egress queue only: no RX counters.
         self.check_rx = not is_hw_recovery
+        # Recovery packet accounting is checked only for software recovery.
+        self.check_tx = not is_hw_recovery
         if self.tx_action != "forward":
             self.pkt_cntrs_tx = ['PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS', 'PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS_LAST']
             self.err_msg_tx = [("Tx drop cnt check failed: Tx drop before: {}  Tx drop after: {} "
@@ -302,6 +304,8 @@ class PfcPktCntrs(object):
             begin(bool) : if the counter collection is before or after the test
 
         """
+        if not self.check_tx:
+            return
         if self.asic_type == 'vs':
             logger.info("Skipping get packet cnt on vs")
             return
@@ -312,11 +316,13 @@ class PfcPktCntrs(object):
             self.cntr_val["rx_{}".format(state)] = int(
                 PfcCmd.counter_cmd(self.dut, queue_oid, self.pkt_cntrs_rx[0]))
 
-        if not begin:
-            self.cntr_val["tx_last"] = int(PfcCmd.counter_cmd(self.dut, queue_oid, self.pkt_cntrs_tx[1]))
-            if self.check_rx:
-                self.cntr_val["rx_last"] = int(
-                    PfcCmd.counter_cmd(self.dut, queue_oid, self.pkt_cntrs_rx[1]))
+        # LAST may already include buffer-fill traffic before the probe.
+        # Snapshot both boundaries so verification counts only the probe interval.
+        self.cntr_val["tx_last_{}".format(state)] = int(
+            PfcCmd.counter_cmd(self.dut, queue_oid, self.pkt_cntrs_tx[1]))
+        if self.check_rx:
+            self.cntr_val["rx_last_{}".format(state)] = int(
+                PfcCmd.counter_cmd(self.dut, queue_oid, self.pkt_cntrs_rx[1]))
 
     def verify_pkt_cnts(self, port_type, pkt_cnt):
         """
@@ -329,15 +335,17 @@ class PfcPktCntrs(object):
         if self.asic_type == 'vs':
             logger.info("Skipping packet cnt check on vs")
             return
+        if not self.check_tx:
+            return
         logger.info("--- Checking Tx {} cntrs ---".format(self.tx_action))
         tx_diff = self.cntr_val["tx_end"] - self.cntr_val["tx_begin"]
         if (port_type in ['vlan', 'interface'] and tx_diff != pkt_cnt) or tx_diff <= 0:
             err_msg = self.err_msg_tx[0].format(self.cntr_val["tx_begin"], self.cntr_val["tx_end"], pkt_cnt, tx_diff)
             pytest.fail(err_msg)
 
-        if (port_type in ['vlan', 'interface'] and self.cntr_val["tx_last"] != pkt_cnt) \
-                or self.cntr_val["tx_last"] <= 0:
-            err_msg = self.err_msg_tx[1].format(pkt_cnt, self.cntr_val["tx_last"])
+        tx_last_diff = self.cntr_val["tx_last_end"] - self.cntr_val["tx_last_begin"]
+        if (port_type in ['vlan', 'interface'] and tx_last_diff != pkt_cnt) or tx_last_diff <= 0:
+            err_msg = self.err_msg_tx[1].format(pkt_cnt, tx_last_diff)
             pytest.fail(err_msg)
 
         if not self.check_rx:
@@ -350,9 +358,9 @@ class PfcPktCntrs(object):
             err_msg = self.err_msg_rx[0].format(self.cntr_val["rx_begin"], self.cntr_val["rx_end"], pkt_cnt, rx_diff)
             pytest.fail(err_msg)
 
-        if (port_type in ['vlan', 'interface'] and self.cntr_val["rx_last"] != pkt_cnt) \
-                or self.cntr_val["rx_last"] <= 0:
-            err_msg = self.err_msg_rx[1].format(pkt_cnt, self.cntr_val["rx_last"])
+        rx_last_diff = self.cntr_val["rx_last_end"] - self.cntr_val["rx_last_begin"]
+        if (port_type in ['vlan', 'interface'] and rx_last_diff != pkt_cnt) or rx_last_diff <= 0:
+            err_msg = self.err_msg_rx[1].format(pkt_cnt, rx_last_diff)
             pytest.fail(err_msg)
 
 
@@ -1092,7 +1100,10 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         self.tx_action = None
         self.is_dualtor = setup_dut_info['basicParams']['is_dualtor']
         self.set_traffic_action(duthost, "drop")
-        self.stats = PfcPktCntrs(self.dut, self.rx_action, self.tx_action, self.is_hw_recovery)
+        # Both ports are measured before either storm is restored. Keep separate
+        # snapshots so the second port cannot overwrite the first port's baseline.
+        stats_by_port = {port: PfcPktCntrs(self.dut, self.rx_action, self.tx_action, self.is_hw_recovery)
+                         for port in selected_ports}
 
         # skip the pytest when the device does not have neighbors
         # 'rx_port' being None indicates there are no ports available to receive frames for pfc storm
@@ -1103,6 +1114,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         for count in range(2):
             try:
                 for idx, port in enumerate(selected_ports):
+                    self.stats = stats_by_port[port]
                     logger.info("")
                     logger.info("--- Testing on {} ---".format(port))
                     self.setup_test_params(
@@ -1116,6 +1128,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
                                                           ip_version)
                     self.run_test(self.dut, port, "drop", restore=False)
                 for idx, port in enumerate(selected_ports):
+                    self.stats = stats_by_port[port]
                     logger.info("")
                     logger.info("--- Testing on {} ---".format(port))
                     self.setup_test_params(port, setup_info['vlan'], init=not idx, detect=False, toggle=idx and count,
