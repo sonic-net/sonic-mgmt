@@ -15,6 +15,7 @@ This is the restorative counterpart to
 port startup through :mod:`tests.transceiver.common.cli_helpers`. The caller
 performs final link verification after all post-session checks.
 """
+import json
 import logging
 
 from tests.common.platform.interface_utils import get_dut_interfaces_status
@@ -127,3 +128,128 @@ def post_state_restoration(duthost, port_attributes_dict):
     )
 
     return summary
+
+
+def _pmon_daemon_control_path(duthost):
+    """Return the ``pmon_daemon_control.json`` pmon reads: the hwsku copy if present,
+    otherwise the platform copy.
+
+    Args:
+        duthost: DUT host object.
+
+    Returns:
+        str: the file's path on the DUT.
+    """
+    platform_dir = "/usr/share/sonic/device/{}".format(duthost.facts["platform"])
+    hwsku_path = "{}/{}/pmon_daemon_control.json".format(platform_dir, duthost.facts["hwsku"])
+    if duthost.stat(path=hwsku_path)["stat"]["exists"]:
+        return hwsku_path
+    return "{}/pmon_daemon_control.json".format(platform_dir)
+
+
+def enable_pmon_skip_xcvrd(duthost):
+    """Set ``"skip_xcvrd": true`` in ``pmon_daemon_control.json``.
+
+    Lets a CMIS module's boot-up power state be observed before xcvrd initializes
+    it. The original contents are returned rather than backed up on the DUT, because
+    the reboot wipes ``/tmp``.
+
+    Args:
+        duthost: DUT host object.
+
+    Returns:
+        tuple: ``(original_text, written, error)``.
+            original_text: the file's contents before the write, or ``None`` if the
+                file did not exist (or could not be read).
+            written: ``True`` once a write was attempted, so the file may differ from
+                ``original_text`` and must be reverted with
+                :func:`restore_pmon_daemon_control`. ``False`` means the file was not
+                touched; do not call restore then, because ``original_text=None``
+                would delete it.
+            error: error string, or ``None`` on success.
+    """
+    config_path = _pmon_daemon_control_path(duthost)
+    if duthost.stat(path=config_path)["stat"]["exists"]:
+        read_result = duthost.shell(f"cat {config_path}", module_ignore_errors=True)
+        if read_result.get("rc", 1) != 0:
+            return None, False, "failed to read {}: {}".format(
+                config_path, (read_result.get("stderr") or "").strip()
+            )
+        original_text = read_result["stdout"]
+    else:
+        original_text = None
+
+    try:
+        daemon_dict = json.loads(original_text or "{}")
+    except ValueError:
+        daemon_dict = {}
+    daemon_dict["skip_xcvrd"] = True
+
+    write_result = duthost.copy(
+        content=json.dumps(daemon_dict, indent=4) + "\n", dest=config_path, module_ignore_errors=True,
+    )
+    if write_result.get("failed"):
+        return original_text, True, "failed to write {} with skip_xcvrd=true: {}".format(
+            config_path, write_result.get("msg", "")
+        )
+    return original_text, True, None
+
+
+def restore_pmon_daemon_control(duthost, original_text):
+    """Revert ``pmon_daemon_control.json`` to what :func:`enable_pmon_skip_xcvrd` found.
+
+    Args:
+        duthost: DUT host object.
+        original_text: that function's ``original_text``; ``None`` removes the file.
+
+    Returns:
+        str or None: error string, or ``None`` on success.
+    """
+    config_path = _pmon_daemon_control_path(duthost)
+    if original_text is None:
+        result = duthost.file(path=config_path, state="absent", module_ignore_errors=True)
+    else:
+        result = duthost.copy(
+            content=original_text + "\n", dest=config_path, module_ignore_errors=True,
+        )
+    if result.get("failed"):
+        return "failed to restore {}: {}".format(config_path, result.get("msg", ""))
+    return None
+
+
+def verify_pmon_daemon_control_restored(duthost, original_text):
+    """Check ``pmon_daemon_control.json`` and xcvrd are back to their pre-test state.
+
+    xcvrd must be RUNNING unless the original file already set ``skip_xcvrd``.
+
+    Args:
+        duthost: DUT host object.
+        original_text: :func:`enable_pmon_skip_xcvrd`'s ``original_text``; ``None``
+            means the file must be absent.
+
+    Returns:
+        str or None: what differs, or ``None`` if restored.
+    """
+    config_path = _pmon_daemon_control_path(duthost)
+    read_result = duthost.shell(f"cat {config_path}", module_ignore_errors=True)
+    current_text = read_result["stdout"] if read_result.get("rc", 1) == 0 else None
+    if original_text is None:
+        if current_text is not None:
+            return f"{config_path} still exists but did not exist before the test"
+    elif current_text is None:
+        return f"{config_path} is missing but existed before the test"
+    elif current_text.strip() != original_text.strip():
+        return f"{config_path} does not match its pre-test contents"
+
+    try:
+        xcvrd_skipped = bool(json.loads(original_text or "{}").get("skip_xcvrd"))
+    except ValueError:
+        xcvrd_skipped = False
+    if xcvrd_skipped:
+        logger.info("skip_xcvrd was set before the test; leaving xcvrd disabled")
+        return None
+
+    status, _ = duthost.get_pmon_daemon_status("xcvrd")
+    if status != "RUNNING":
+        return f"xcvrd is {status or 'missing'} in pmon, expected RUNNING"
+    return None
