@@ -126,8 +126,10 @@ which provides insights into execution times for similar scenarios.
 We now have a Kusto table that logs details about the execution of test cases,
 including the running time, date, results, and more.
 To determine the preset running time for each test script,
-we will calculate the average running time of the latest five run times.
-If no relevant records are found in Kusto, a default value(1800s per script) will be used for the preset running time.
+we will calculate the average running time over the latest five baseline test plans of the checker that ran the script.
+If no relevant records are found in Kusto, for example when a script is newly added to a checker,
+we will use the longest of its average running times in the latest five baseline test plans of each other checker.
+Only a script that has no records on any checker will use the default value(1800s per script).
 This approach allows us to estimate the total execution time for our scripts accurately.
 
 Using this information, we will evenly distribute the scripts across instances,

@@ -11,6 +11,7 @@ from tests.common.utilities import wait_until
 from tests.common.reboot import SONIC_SSH_REGEX
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.firmware_helper import show_firmware, resolve_bmc_flavor, load_bmc_creds, get_bmc_ip
+from tests.common.helpers.platform_api.bmc import is_sonic_bmc_os
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +194,10 @@ def _resolve_flavor_components(component, defined_fw, chassis, duthost):
     """Resolve any flavor-dict entries (e.g. BMC) into revision lists."""
     for comp, revs in list(component.items()):
         if comp == "BMC" and isinstance(revs, dict):
+            if is_sonic_bmc_os(duthost):
+                # A SONiC BMC is updated from the BMC itself, so the switch host has no BMC firmware to install.
+                del component[comp]
+                continue
             bmc_ip = bmc_user = bmc_password = None
             if len(revs) > 1:
                 bmc_ip = get_bmc_ip(duthost)
