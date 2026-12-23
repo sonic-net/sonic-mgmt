@@ -3,8 +3,7 @@ import pytest
 import logging
 import time
 from tests.common.reboot import reboot, REBOOT_TYPE_COLD
-
-test_report = dict()
+from tests.common.platform import device_utils
 
 
 def wait_until_uptime(duthost, post_reboot_delay):
@@ -14,9 +13,9 @@ def wait_until_uptime(duthost, post_reboot_delay):
 
 
 def get_test_report():
-    global test_report
-    result = copy.deepcopy(test_report)
-    test_report = dict()
+    """Return and reset the health-check results recorded by handle_test_error."""
+    result = copy.deepcopy(device_utils.test_report)
+    device_utils.test_report = dict()
     return result
 
 
