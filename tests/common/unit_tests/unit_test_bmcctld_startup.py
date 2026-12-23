@@ -873,6 +873,7 @@ def _event_context(namespace, present, major_supported=False):
     bmc.shell.side_effect = shell
     bmc.get_pmon_daemon_status.return_value = ("RUNNING", 10)
     analyzer.analyze.side_effect = analyze
+    BOOT_ID_BEFORE = "11111111-1111-4111-8111-111111111111"
     namespace.update(
         CONFIG_DB="CONFIG_DB", STATE_DB="STATE_DB", SYSTEM_LEAK_STATUS_TABLE="SYSTEM_LEAK_STATUS",
         RACK_MANAGER_ALERT_TABLE="RACK_MANAGER_ALERT", BMC_EVENT_LOG="/host/bmc/event.log",
@@ -881,30 +882,45 @@ def _event_context(namespace, present, major_supported=False):
             "admin_status": "up", "device_leak_status": "None"}[field]),
         redis_hset=Mock(return_value={"rc": 0}), redis_hdel=Mock(return_value={"rc": 0}), redis_del=Mock(),
         make_bmc_loganalyzer=Mock(return_value=analyzer),
-        get_switch_host_or_skip_test=Mock(return_value=host), get_host_uptime=Mock(return_value="before"),
+        get_switch_host_or_skip_test=Mock(return_value=host),
+        get_host_boot_id=Mock(return_value=BOOT_ID_BEFORE),
         is_major_leak_supported=Mock(return_value=major_supported), action_is_syslog_only=Mock(return_value=True),
         pause_pmon_daemon=Mock(side_effect=lambda *args: nullcontext()),
         wait_host_off=Mock(return_value=True), recover_switch_host_after_power_off=Mock(),
-        verify_bmc_initiated_reboot=Mock(), time=Mock(),
+        verify_bmc_initiated_reboot=Mock(), verify_host_no_reboot=Mock(), time=Mock(),
     )
     return Mock(duthost=bmc), host, original
 
 
-def _power_action_context(namespace, scenario, cause, post_boot="after"):
+def _power_action_context(namespace, scenario, cause,
+                          post_boot="22222222-2222-4222-8222-222222222222"):
+    from collections import namedtuple
+    from collections.abc import Mapping
     instance, host, _ = _event_context(namespace, present=True)
     helper_path = MODULE_PATH.parents[2] / "common" / "platform" / "bmc_utils.py"
     tree = ast.parse(helper_path.read_text(encoding="utf-8"))
-    cause_names = ("CAUSE_POWER_DOWN_FROM_BMC", "CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC",
-                   "CAUSE_POWER_LOSS", "BMC_INITIATED_REBOOT_CAUSES")
+    const_names = ("CAUSE_POWER_DOWN_FROM_BMC", "CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC",
+                   "CAUSE_POWER_LOSS", "BMC_INITIATED_REBOOT_CAUSES",
+                   "BOOT_ID_REGEX", "RebootVerificationResult")
+    func_names = ("is_valid_boot_id", "_normalize_expected_causes",
+                  "check_host_reboot", "verify_host_reboot",
+                  "verify_host_no_reboot", "verify_bmc_initiated_reboot")
     constants = [node for node in tree.body if isinstance(node, ast.Assign)
-                 and any(isinstance(target, ast.Name) and target.id in cause_names for target in node.targets)]
-    verifier = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
-                    and node.name == "verify_bmc_initiated_reboot")
-    helper_namespace = dict(pytest_assert=_assert, get_host_uptime=Mock(return_value=post_boot))
-    exec(compile(ast.Module(body=constants + [verifier], type_ignores=[]), str(helper_path), "exec"),
+                 and any(isinstance(target, ast.Name) and target.id in const_names for target in node.targets)]
+    verifiers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name in func_names]
+    helper_namespace = dict(
+        pytest_assert=_assert,
+        re=re,
+        Mapping=Mapping,
+        namedtuple=namedtuple,
+        logger=Mock(),
+        get_host_boot_id=Mock(return_value=post_boot),
+    )
+    exec(compile(ast.Module(body=constants + verifiers, type_ignores=[]), str(helper_path), "exec"),
          helper_namespace)
-    namespace.update({name: helper_namespace[name] for name in cause_names})
-    host.shell.return_value = {"stdout": cause}
+    namespace.update({name: helper_namespace[name] for name in const_names[:4]})
+    host.shell.return_value = {"rc": 0, "stdout": cause}
     namespace["verify_bmc_initiated_reboot"] = Mock(
         side_effect=helper_namespace["verify_bmc_initiated_reboot"])
     if scenario == "rack_manager_command":
@@ -935,10 +951,14 @@ def _power_action_context(namespace, scenario, cause, post_boot="after"):
 
 @pytest.mark.parametrize("scenario", ["event_trigger", "rack_manager_command"])
 @pytest.mark.parametrize("cause,post_boot,error", [
-    ("Power Loss (PowerLoss, Description: system lost power - busbar)", "after", None),
-    ("Power down request from BMC", "after", None),
-    ("Watchdog", "after", "reboot-cause"),
-    ("Power Loss", "before", "uptime did not advance"),
+    ("Power Loss (PowerLoss, Description: system lost power - busbar)",
+     "22222222-2222-4222-8222-222222222222", None),
+    ("Power down request from BMC",
+     "22222222-2222-4222-8222-222222222222", None),
+    ("Watchdog",
+     "22222222-2222-4222-8222-222222222222", "reboot-cause"),
+    ("Power Loss",
+     "11111111-1111-4111-8111-111111111111", "boot_id did not change"),
 ])
 def test_power_actions_require_reboot_with_supported_cause(startup_namespace, scenario, cause, post_boot, error):
     """Accept platform hard-power-loss reporting without accepting other causes or stale boots."""
@@ -1072,7 +1092,10 @@ def test_event_trigger_preserves_cleanup_order(production_assert_namespace, pres
         call.recover(instance.duthost, host, context="after Trigger 2b"),
     ]
     if not failure:
-        expected.append(call.verify(host, "before", ("power down request from bmc", "power loss")))
+        expected.append(call.verify(
+            host, "11111111-1111-4111-8111-111111111111",
+            ("power down request from bmc", "power loss"),
+        ))
     expected.append(restored)
     assert calls[calls.index(injected) + 1:calls.index(restored) + 1] == expected
     if major_supported:
