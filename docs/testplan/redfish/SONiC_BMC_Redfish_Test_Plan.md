@@ -9,6 +9,7 @@
 | 3   | 8th October 2026 | Chinmoy Dey    | Align with the sonic-mgmt test code: ComputerSystem, Chassis leak detection, event subscriptions, Rack Manager alert, pmon interaction, concurrency and restart recovery |
 | 4   | 28th October 2026 | Shreyansh Jain | Align the certificate section with `test_redfish_certificates.py` and the Redfish certificate provisioning HLD |
 | 5   | 18th November 2026 | Chinmoy Dey   | Add leak sensor fault, late leak sensor, unknown switch-host power state, reset queue limit and bridge-unavailable reset cases (\#93 to \#100); four-field MessageIds; `Retry-After` on 503; service root Chassis link; owning D-Bus bus names (sonic-mgmt issue 28186); inventory source precedence; fixture scopes and `LEAK_CONTROL_POLICY` database corrected |
+| 6   | 15th December 2026 | Chinmoy Dey   | Add cases \#101 to \#117: Chassis PowerState, LeakDetectorType, ComputerSystem identity, bmc version source, `Updateable` false, command rows of GracefulShutdown and PowerCycle, leak fault that keeps the leak, delivery retry budget, exempt resources and password refusal; planned cases for repeated leak writes, delivery retries, a killed critical process and a new Section 13 (reliability, endurance and lifecycle) |
 
 # Related documents
 
@@ -72,7 +73,7 @@ This test plan validates the Redfish API exposed by sonic-redfish on SONiC BMC p
 
 This test plan covers:
 
-- Authentication (certificate-based mTLS with common name validation; the service root answers without a certificate, every other resource requires one)
+- Authentication (certificate-based mTLS with common name validation; the service root, `/redfish`, `$metadata` and `odata` answer without a certificate, every other resource requires one)
 - Redfish service root discovery (`/redfish/v1`)
 - Chassis inventory and the leak detection tree (`/redfish/v1/Chassis/chassis`, `LeakDetectors`, `ThermalSubsystem/LeakDetection`)
 - Computer system inventory, power state and `ResetActionInfo` (`/redfish/v1/Systems/system`)
@@ -88,9 +89,9 @@ This test plan covers:
 
 # Scale and Performance
 
-This test plan is functional. Each Redfish endpoint is tested with a single BMC DUT. The concurrency tests (Section 10) issue a handful of parallel requests and the restart tests (Section 11) restart one service at a time; both prove functional correctness, not throughput or endurance. The reset queue case (\#93) checks the one documented limit, 10 queued commands.
+The automated cases of this test plan are functional. Each Redfish endpoint is tested with a single BMC DUT. The concurrency tests (Section 10) issue a handful of parallel requests and the restart tests (Section 11) restart one service at a time; both prove functional correctness, not throughput or endurance. Section 13 plans the endurance and lifecycle cases (sustained polling, a 24 hour run, repeated PowerCycle, the feature toggle and a BMC reboot); they are not automated yet. The reset queue case (\#93) checks the one documented limit, 10 queued commands.
 
-Not measured here, and listed under Open Items: response time of the read endpoints, the propagation latency from STATE_DB to Redfish, and the maximum number of concurrent EventService subscriptions or HTTPS sessions.
+Not measured here, and listed under Open Items because the design states no figure for them: response time of the read endpoints, the propagation latency from STATE_DB to Redfish, and the maximum number of concurrent EventService subscriptions or HTTPS sessions.
 
 # Test Infrastructure
 
@@ -357,6 +358,35 @@ The single Chassis is the switch, built from the chassis object sonic-dbus-bridg
 2. Validate the status is `404` with an `@Message.ExtendedInfo` entry whose `MessageId` ends in `.ResourceNotFound`.
 3. Validate `MessageArgs` is `["Chassis", "nochassis"]` for the three unknown chassis cases and `["LeakDetector", "DoesNotExist"]` for the two unknown detector cases.
 
+### Test Case \#101: The Chassis PowerState agrees with bmcctld's `HOST_STATE|switch-host` row
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_chassis_power_state_follows_host_state` |
+| **Priority** | P0 |
+| **Endpoint** | `GET /redfish/v1/Chassis/chassis` |
+
+**Steps:**
+
+1. Skip unless STATE_DB `HOST_STATE|switch-host` exists (bmcctld running). The case does not change the power state.
+2. Poll for up to 30s (every 2s): read `HOST_STATE|switch-host` and `GET /redfish/v1/Chassis/chassis` until the row is settled and `PowerState` matches it.
+3. Derive the expected value from a settled row only (`device_power_state` `POWERED_ON`, `POWER_CYCLE`, `POWERED_OFF` or `GRACEFUL_SHUTDOWN`): `On` or `Off` from `device_status` `ONLINE` or `OFFLINE`. The bridge derives the `State.Chassis` `CurrentPowerState` from the same row as the ComputerSystem `PowerState` (sonic-redfish design, section 7.9); the transitional states are covered on `Systems/system` by Test Case \#11.
+4. Validate the row settled within the window and the last Chassis `PowerState` equals the expected value.
+
+### Test Case \#102: LeakDetectorType follows the type of the leak sensor
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_leak_detector_type_follows_sensor_type` |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1/Chassis/chassis/LeakDetectors/{id}` |
+
+**Steps:**
+
+1. Read the STATE_DB `LIQUID_COOLING_INFO|*` keys; skip when the platform publishes no leak sensor.
+2. For each row, read its `type` field and send `GET /redfish/v1/Chassis/chassis/LeakDetectors/<sensor>`; validate the status is `200`.
+3. Validate `LeakDetectorType` is `FloatSwitch` when `type` contains `float` and `Moisture` otherwise (sonic-redfish design, section 7.6: Redfish defines only these two types).
+
 ---
 
 ## Section 3: Computer System
@@ -444,6 +474,22 @@ The ComputerSystem is the switch host, built from the `State.Host` object the br
 4. Validate the status is `400` with `MessageId` ending in `.ActionParameterNotSupported` and `MessageArgs` `["ResetType", "Reset"]`.
 5. Wait 5s, then validate no new `RACK_MANAGER_COMMAND|*` key appeared and `HOST_STATE|switch-host` `device_power_state` is unchanged.
 
+### Test Case \#103: The ComputerSystem identity fields come from the FRU EEPROM or CONFIG_DB
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_system_identity_has_a_source` |
+| **Priority** | P0 |
+| **Endpoint** | `GET /redfish/v1/Systems/system` |
+
+**Steps:**
+
+1. Send `GET /redfish/v1/Systems/system` and validate the status is `200`.
+2. Read CONFIG_DB `DEVICE_METADATA|localhost` and validate it has a `platform` field.
+3. Validate `SerialNumber`, `Manufacturer` and `Model` are each a non-empty string.
+4. For each field whose CONFIG_DB fallback is present (`serial_number`, `manufacturer`, `platform`), validate the Redfish value is not `Unknown`: the bridge takes the FRU EEPROM value first and the CONFIG_DB value second (sonic-redfish design, section 7.9), so the default must not be served while a source exists.
+5. Log whether each value equals the CONFIG_DB one or differs from it (served from the FRU EEPROM). The FRU EEPROM is not read by the test, so a field with no CONFIG_DB fallback is logged and not asserted.
+
 ---
 
 ## Section 4: Firmware Inventory
@@ -509,6 +555,34 @@ Module: `test_redfish_firmware_inventory.py` — `GET /redfish/v1/UpdateService/
 3. Validate `Status.State` is `Enabled`, `Status.Health` and `Status.HealthRollup` are `OK`, `Updateable` is a boolean, and `Version` is a non-empty string.
 4. Validate `RelatedItem` includes `/redfish/v1/Systems/system/Bios`.
 
+### Test Case \#104: The BMC firmware version is the build version of the running image
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_firmware_bmc_version_matches_build_version` |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1/UpdateService/FirmwareInventory/bmc` |
+
+**Steps:**
+
+1. Read `build_version` from `/etc/sonic/sonic_version.yml` on the BMC (`sonic-cfggen -y /etc/sonic/sonic_version.yml -v build_version`) and validate it is not empty.
+2. Send `GET /redfish/v1/UpdateService/FirmwareInventory/bmc` and validate the status is `200`.
+3. Validate `Version` equals `build_version` (sonic-redfish design, sections 2.1 and 7.9).
+
+### Test Case \#105: The inventory holds exactly three entries and none is updateable
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_firmware_entries_are_not_updateable` |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1/UpdateService/FirmwareInventory[/{id}]` |
+
+**Steps:**
+
+1. Send `GET /redfish/v1/UpdateService/FirmwareInventory` and validate the status is `200`.
+2. Validate the member ids are exactly `bmc`, `bios` and `switch`.
+3. Send a GET for each member and validate the status is `200` and `Updateable` is `false` (sonic-redfish design, section 2.1: three read-only members, `Updateable` is always `false`).
+
 ---
 
 ## Section 5: Computer System Reset
@@ -562,8 +636,9 @@ The bridge keeps one host power command in flight and queues at most 10 behind i
 1. Ensure the switch host CPU is running (send `ResetType=On` and wait up to 120s if not).
 2. Send `POST /redfish/v1/Systems/system/Actions/ComputerSystem.Reset` with `{"ResetType": "GracefulShutdown"}`.
 3. Validate the status is `204` with an empty body.
-4. Validate the CPU is held in reset within 120s (polled every 5s).
-5. Restore the CPU to running with `ResetType=On` and validate it comes up within 120s.
+4. Validate exactly one new `RACK_MANAGER_COMMAND|*` key appears within 30s and its `command` is `GRACEFUL_SHUT`, not the `POWER_OFF` of ForceOff (sonic-redfish design, section 7.4).
+5. Validate the CPU is held in reset within 120s (polled every 5s).
+6. Restore the CPU to running with `ResetType=On` and validate it comes up within 120s.
 
 ### Test Case \#21: Reset with valid ResetType "ForceOff"
 
@@ -594,7 +669,8 @@ The bridge keeps one host power command in flight and queues at most 10 behind i
 1. Ensure the switch host CPU is running, resolve the switch host over SSH (retrying up to 300s), and read its `/proc/sys/kernel/random/boot_id`.
 2. Send `POST /redfish/v1/Systems/system/Actions/ComputerSystem.Reset` with `{"ResetType": "PowerCycle"}`.
 3. Validate the status is `204` with an empty body.
-4. Validate the switch host becomes reachable again with a different `boot_id` within 600s (polled every 10s).
+4. Validate exactly one new `RACK_MANAGER_COMMAND|*` key appears within 30s and its `command` is `POWER_CYCLE` (sonic-redfish design, section 7.4).
+5. Validate the switch host becomes reachable again with a different `boot_id` within 600s (polled every 10s).
 
 ### Test Case \#23: Reset with a ResetType outside the Redfish enum is rejected
 
@@ -837,7 +913,7 @@ Telemetry is persisted to `RACK_MANAGER_DATA|<sensor>` and consumed by nothing o
 
 Module: `test_redfish_event_subscription.py` — `GET /redfish/v1/EventService`, `GET/POST/DELETE /redfish/v1/EventService/Subscriptions[/{id}]`
 
-The test plays the rack manager: it subscribes with the PTF webhook URL, raises events on the BMC and checks what the webhook received. Leak events come from a synthetic `LIQUID_COOLING_INFO|<sensor>` row the test flips (standing in for thermalctld), mirrored by the bridge as a `LeakDetector` and turned into `Environmental.1.1.LeakDetected*` events by bmcweb. Switch-host power events come from real `ComputerSystem.Reset` transitions and bmcctld's `HOST_STATE` row, turned into `ResourceEvent.1.3.ResourcePower*` events. `SubmitTestEvent`, SSE, PATCH and retry policies are out of scope.
+The test plays the rack manager: it subscribes with the PTF webhook URL, raises events on the BMC and checks what the webhook received. Leak events come from a synthetic `LIQUID_COOLING_INFO|<sensor>` row the test flips (standing in for thermalctld), mirrored by the bridge as a `LeakDetector` and turned into `Environmental.1.1.LeakDetected*` events by bmcweb. Switch-host power events come from real `ComputerSystem.Reset` transitions and bmcctld's `HOST_STATE` row, turned into `ResourceEvent.1.3.ResourcePower*` events. `SubmitTestEvent`, SSE and PATCH are out of scope; the delivery retry budget is read in Test Case \#107 and the retries themselves are planned in Test Case \#109.
 
 A `MessageId` has the Redfish form `<Registry>.<Major>.<Minor>.<Key>`, for example `ResourceEvent.1.3.ResourcePoweredOn`. A subscription can be unfiltered, or filtered on `RegistryPrefixes` (`Environmental`, `ResourceEvent`) or `ResourceTypes` (`LeakDetector`, `ComputerSystem`). bmcweb also accepts `MessageIds` and `OriginResources` filters, but no SONiC event matches them, so the tests subscribe without them and match on `MessageId`.
 
@@ -1128,6 +1204,69 @@ A `MessageId` has the Redfish form `<Registry>.<Major>.<Minor>.<Key>`, for examp
 6. Start `bmcctld`, validate it republishes `HOST_STATE|switch-host` within 120s and the host settles on, then validate both resources report `PowerState` `On` with `Status.State` `Enabled` and the subscriber receives `ResourceEvent.1.3.ResourcePoweredOn`.
 7. Teardown removes any command row bmcctld did not consume, starts `bmcctld` if the test did not, and powers the host back on if it is not settled on.
 
+### Test Case \#106: A sensor that faults while it reports a leak keeps reporting the leak
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_leaking_detector_fault_keeps_the_leak` (2 cases) |
+| **Priority** | P0 |
+| **Endpoint** | `POST /redfish/v1/EventService/Subscriptions`<br>`GET /redfish/v1/Chassis/chassis/LeakDetectors/{id}`<br>`GET /redfish/v1/Chassis/chassis/ThermalSubsystem/LeakDetection/LeakDetectors/{id}` |
+
+**Steps:**
+
+1. Use the seeded sensor reset to OK, the PTF webhook listener and no existing subscriptions. Run once for a CRITICAL leak and once for a MINOR leak.
+2. Create an unfiltered subscription (201), write the leak to the sensor row and wait for the first delivery.
+3. Validate both LeakDetector URIs report `DetectorState` `Critical` (or `Warning`) with `Status.State` `Enabled` and the matching `Status.Health` within 30s.
+4. Write the same leak with `leak_sensor_status=Fault` and validate both URIs keep the `DetectorState` and `Status.Health` and report `Status.State` `UnavailableOffline`.
+5. Write the leak with a good sensor again and validate both URIs return to `Status.State` `Enabled` with the same `DetectorState`.
+6. After an 8s settle, validate the first delivery is `Environmental.1.1.LeakDetectedCritical` (or `LeakDetectedWarning`) and that no `LeakDetectedNormal` and no `ResourceStatusChangedOK` was delivered: the leak never cleared.
+
+### Test Case \#107: EventService reports the documented delivery retry budget
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_event_service_delivery_retry_settings` |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1/EventService` |
+
+**Steps:**
+
+1. Send `GET /redfish/v1/EventService` and validate the status is `200`.
+2. Validate `DeliveryRetryAttempts` is `3` and `DeliveryRetryIntervalSeconds` is `30`, the defaults a rack manager is told to plan with (sonic-redfish design, section 7.6 step 5). No case changes them.
+
+### Test Case \#108: A repeated identical leak write raises no second event
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P1 |
+| **Endpoint** | `POST /redfish/v1/EventService/Subscriptions` |
+
+**Steps:**
+
+1. Use the seeded sensor reset to OK, the PTF webhook listener and no existing subscriptions; create an unfiltered subscription (201).
+2. Write a CRITICAL leak to the sensor row and validate one `Environmental.1.1.LeakDetectedCritical` is delivered.
+3. Write the same fields with the same values to the row again, three times, one second apart.
+4. After an 8s settle, validate the listener still holds exactly one delivery: the bridge updates the D-Bus object only on a real change (sonic-redfish design, section 7.6 step 3).
+5. Reset the sensor to OK and validate exactly one `LeakDetectedNormal` follows.
+
+### Test Case \#109: A failed delivery is retried within the advertised budget
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P1 |
+| **Endpoint** | `POST /redfish/v1/EventService/Subscriptions` |
+
+This case takes several minutes because of the 30s retry interval. It pushes to the rack manager stand-in on the PTF host, as the other cases of this section do.
+
+**Steps:**
+
+1. Create a subscription to the PTF webhook listener with `DeliveryRetryPolicy` `SuspendRetries` (201), then stop the listener so the destination refuses connections.
+2. Write a CRITICAL leak to the sensor row and start the listener again within `DeliveryRetryAttempts` x `DeliveryRetryIntervalSeconds` (90s with the defaults of Test Case \#107).
+3. Validate the `LeakDetectedCritical` event is delivered by a retry, no later than one retry interval after the listener is back.
+4. Repeat with the listener kept down beyond the budget and validate the subscription is still listed (`SuspendRetries`), and that `GET /redfish/v1/Chassis/chassis/LeakDetectors/<sensor>` reports `DetectorState` `Critical`: a lost event does not lose the state (sonic-redfish design, section 7.6 step 5).
+
 ---
 
 ## Section 9: Redfish to pmon (bmcctld) Interaction
@@ -1259,7 +1398,7 @@ Module: `test_redfish_concurrency.py` — inventory GETs, `ComputerSystem.Reset`
 
 Module: `test_redfish_restart_recovery.py` — `supervisorctl restart sonic-dbus-bridge` inside the `redfish` container, `systemctl restart redfish` on the host
 
-bmcweb owns no inventory; everything is assembled per request from the bridge's D-Bus objects and ObjectMapper. Each test snapshots the Redfish view and the ObjectMapper view, restarts, and checks both come back identical.
+bmcweb owns no inventory; everything is assembled per request from the bridge's D-Bus objects and ObjectMapper. Each test snapshots the Redfish view and the ObjectMapper view, restarts, and checks both come back identical. Cases \#54 and \#55 restart in an orderly way; Test Case \#110 covers the unplanned exit of a critical process.
 
 ### Test Case \#54: A running bmcweb rediscovers a restarted sonic-dbus-bridge
 
@@ -1293,13 +1432,31 @@ bmcweb owns no inventory; everything is assembled per request from the bridge's 
 4. Validate within 90s the ObjectMapper tree and the Redfish inventory snapshot match the baselines.
 5. Send `GET <Location>` and validate HTTP 200 with the original `Destination` and `Context`; the subscription is deleted afterwards.
 
+### Test Case \#110: Redfish recovers by itself after a critical process is killed
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet (2 cases: `bmcweb`, `sonic-dbus-bridge`) |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1`<br>`GET /redfish/v1/Chassis`<br>`GET /redfish/v1/UpdateService/FirmwareInventory` |
+
+**Disruptive:** the Redfish API is down until the recovery completes. The switch host power state must not change; validate `HOST_STATE|switch-host` is the same before and after.
+
+**Steps:**
+
+1. Take the Redfish inventory and ObjectMapper baselines as in \#54, and create one subscription as in \#55.
+2. Send `SIGKILL` to the process under test inside the `redfish` container (`docker exec redfish pkill -9 -x <process>`). No other action is taken: the orderly `supervisorctl` and `systemctl` restarts are cases \#54 and \#55.
+3. Validate that, with no operator action, both `bmcweb` and `sonic-dbus-bridge` are `RUNNING` and `GET /redfish/v1` with the client certificate returns HTTP 200 within 180s. Both are critical processes of the container (sonic-redfish design, section 6.2.2), so the exit is recovered by supervisord or by the feature auto-restart.
+4. Validate within 90s the ObjectMapper tree and the Redfish inventory snapshot match the baselines.
+5. Validate the subscription is still served with its `Destination` and `Context`, then delete it.
+
 ---
 
 ## Section 12: Certificates and Client Authentication (mTLS)
 
 Module: `test_redfish_certificates.py`. It covers certificate staging, rotation, fail-closed behaviour, client certificate authentication and common name validation.
 
-The design is in the [Redfish Certificate Provisioning HLD](https://github.com/sonic-net/SONiC/pull/2461). Certificates are not copied into the container: a provisioning agent delivers them on the host at the paths named in CONFIG_DB `REDFISH|certs` (`server_crt`, `server_key`, `ca_crt`), and `stage-credentials.sh` in the `redfish` container stages them into what bmcweb reads (`server.pem` and the CA truststore), bounces bmcweb, and publishes its state to STATE_DB `REDFISH_CERT_STATUS|global`. Once provisioned, the device fails closed rather than fall back to a self-signed certificate. bmcweb runs with `TLS` on and `TLSStrict` off: every client is asked for a certificate, the service root answers without one, and every other resource needs a certificate issued by the staged CA whose common name is in `client_crt_cname`. There are no local users or passwords.
+The design is in the [Redfish Certificate Provisioning HLD](https://github.com/sonic-net/SONiC/pull/2461). Certificates are not copied into the container: a provisioning agent delivers them on the host at the paths named in CONFIG_DB `REDFISH|certs` (`server_crt`, `server_key`, `ca_crt`), and `stage-credentials.sh` in the `redfish` container stages them into what bmcweb reads (`server.pem` and the CA truststore), bounces bmcweb, and publishes its state to STATE_DB `REDFISH_CERT_STATUS|global`. Once provisioned, the device fails closed rather than fall back to a self-signed certificate. bmcweb runs with `TLS` on and `TLSStrict` off: every client is asked for a certificate, the service root and the other resources DSP0266 exempts (`/redfish`, `$metadata` and `odata`) answer without one, and every other resource needs a certificate issued by the staged CA whose common name is in `client_crt_cname`. There are no local users or passwords.
 
 The `bmc_tls_certs` fixture plays the provisioning agent. It records the `REDFISH|config` and `REDFISH|certs` fields and sets aside the device files it will overwrite (the delivered certificates, the provisioned marker and the staging stamp), generates a CA, server and client chain in the sonic-mgmt container, writes the delivery paths and `client_crt_cname`, delivers the files to `/etc/sonic/credentials`, and waits for `in_sync`. Its teardown restores the recorded fields and files and recreates the container, so the device returns to the state it was in. Cases that unprovision, corrupt or rotate certificates return the device to the provisioned state after themselves.
 
@@ -1878,6 +2035,128 @@ The `bmc_tls_certs` fixture plays the provisioning agent. It records the `REDFIS
 4. Send the same request with the original client certificate (verifying against the new CA) and validate either HTTP 401/403 or a TLS handshake failure.
 5. Redeliver the original trio, validate `in_sync` is `true` with `applied_fingerprint` changed within 150s, and validate the original client certificate gets HTTP 200 on `/redfish/v1/Managers`.
 
+### Test Case \#111: The version, metadata and OData documents answer without a certificate
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_exempt_resources_readable_without_a_certificate` (3 cases) |
+| **Priority** | P0 |
+| **Endpoint** | `GET /redfish`<br>`GET /redfish/v1/$metadata`<br>`GET /redfish/v1/odata` |
+
+**Steps:**
+
+1. With certificates staged and mTLS enforced, send a GET for the path with the CA for server verification and no client certificate.
+2. Validate HTTP 200 with a non-empty body. With the service root (Test Case \#65) these are the resources DSP0266 13.3.2 exempts from authentication and the certificate provisioning HLD keeps reachable.
+
+### Test Case \#112: A user name and password do not authenticate
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_password_refused_without_a_certificate` |
+| **Priority** | P0 |
+| **Endpoint** | `GET /redfish/v1/Managers` |
+
+**Steps:**
+
+1. Send `GET /redfish/v1/Managers` with HTTP Basic credentials, the CA for server verification and no client certificate.
+2. Validate HTTP 401: the container has no local accounts, so password authentication cannot succeed (certificate provisioning HLD, client authentication).
+
+---
+
+## Section 13: Reliability, Endurance and Lifecycle
+
+No module yet: the cases of this section are planned and not automated. They are kept apart from Sections 1 to 12 because each one runs long, or stops the Redfish service, power cycles the switch host or reboots the BMC, so they are meant for a scheduled run and not for the per-change run. Each case states what it disturbs.
+
+The sonic-redfish design gives no number for memory, file descriptors or response time (sections 5.2, 6.2.3 and 7.8 describe a small bounded object set, no large caches and event-driven updates). The thresholds below are therefore proposed values to be agreed in review; a case fails on growth, not on an absolute figure.
+
+### Test Case \#113: Sustained polling does not degrade the service
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1`<br>`GET /redfish/v1/Chassis/chassis`<br>`GET /redfish/v1/Chassis/chassis/LeakDetectors`<br>`GET /redfish/v1/Systems/system`<br>`GET /redfish/v1/UpdateService/FirmwareInventory` |
+
+**Non-destructive.** Read-only; adds about 10 minutes of run time.
+
+**Steps:**
+
+1. Take the Redfish inventory baseline as in \#54 and record the `bmcweb` and `sonic-dbus-bridge` pids.
+2. For 10 minutes, send the five GETs in turn once per second over one mTLS session, the read pattern the design asks a rack manager to keep as a safety net (sonic-redfish design, section 7.6 step 5).
+3. Validate every response is HTTP 200 and no request raised a connection or TLS error.
+4. Validate the inventory snapshot at the end equals the baseline and both pids are unchanged.
+5. Validate the syslog holds no `ERR` line from `redfish#bmcweb` or `redfish#sonic-dbus-bridge` for the polling window.
+
+### Test Case \#114: A long run under periodic polling shows no memory or file descriptor growth
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P2 |
+| **Endpoint** | `GET /redfish/v1`<br>`GET /redfish/v1/Chassis/chassis`<br>`GET /redfish/v1/Chassis/chassis/LeakDetectors`<br>`GET /redfish/v1/Systems/system`<br>`GET /redfish/v1/UpdateService/FirmwareInventory` |
+
+**Long run (24 hours).** Read-only, but it holds the testbed for a day, so it is not part of the regular run.
+
+**Steps:**
+
+1. With the `redfish` container up, poll the five GETs once every 10s for 24 hours.
+2. After the first hour, and then every hour, record for `bmcweb` and `sonic-dbus-bridge`: the resident set size (`VmRSS` in `/proc/<pid>/status`), the number of open file descriptors (`/proc/<pid>/fd`) and the pid.
+3. Validate both pids are unchanged for the whole run and every poll returned HTTP 200.
+4. Validate, per process, the last resident set size is within 10% of the first-hour value and the open file descriptor count is not above the first-hour count by more than 5 (proposed thresholds).
+
+### Test Case \#115: Repeated PowerCycle requests each cycle the switch host once
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P2 |
+| **Endpoint** | `POST /redfish/v1/Systems/system/Actions/ComputerSystem.Reset` |
+
+**Destructive for the switch host:** it is power cycled 10 times (about one hour). Requests are sent one at a time, so the command queue limit of Test Case \#93 is not reached.
+
+**Steps:**
+
+1. Ensure the switch host is settled on, as in \#22.
+2. Repeat 10 times: read the switch host `boot_id`, send `{"ResetType": "PowerCycle"}` (HTTP 204), validate exactly one new `RACK_MANAGER_COMMAND|*` row with `command=POWER_CYCLE` that ends `status=DONE`, and validate the host is reachable again with a different `boot_id` within 600s.
+3. Validate after each iteration that `GET /redfish/v1/Systems/system` reports `PowerState` `On` and `HOST_STATE|switch-host` is settled on before the next request is sent.
+4. Validate the `sonic-dbus-bridge` and `bmcweb` pids are the same after the last iteration as before the first.
+
+### Test Case \#116: Disabling the redfish feature stops the container and enabling it brings the API back
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1` |
+
+**Disruptive:** the Redfish API is down between the two commands. The case needs its own teardown that re-enables the feature, because the certificate fixtures expect the container to be up.
+
+**Steps:**
+
+1. With the feature enabled and certificates staged, validate `GET /redfish/v1` returns HTTP 200 and record `HOST_STATE|switch-host`.
+2. Run `sudo config feature state redfish disabled` and validate within 60s that the `redfish` container is not running and nothing answers on the Redfish port.
+3. Run `sudo config feature state redfish enabled` (the documented way to turn the service on, sonic-redfish design section 6.2) and validate the service is fully started within 180s.
+4. Validate `REDFISH_CERT_STATUS|global` reports `in_sync` `true` and `mtls_enforced` `true`, and that `GET /redfish/v1/Managers` with the client certificate returns HTTP 200: the provisioned state is back, with no self-signed phase.
+5. Validate `HOST_STATE|switch-host` is unchanged: the toggle must not touch the switch host.
+
+### Test Case \#117: A reboot of a provisioned BMC returns to the secured state
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | Not automated yet |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1`<br>`GET /redfish/v1/Managers` |
+
+**Reboots the BMC.** Check before the run whether a BMC reboot affects the switch host on the platform under test; validate after the run that the switch host is in the state it was in before.
+
+**Steps:**
+
+1. With certificates staged and `in_sync` `true`, record the served certificate serial, the staging stamp and `applied_fingerprint`.
+2. Reboot the BMC and wait until the `redfish` container is up and `REDFISH_CERT_STATUS|global` reports `in_sync` `true`.
+3. Validate the served certificate serial equals the recorded one and `mtls_enforced` is `true`; while waiting, validate no handshake was answered with a self-signed certificate (certificate provisioning HLD, boot and restart behaviour, Test Case 3).
+4. Validate the provisioned marker exists and the staging stamp equals the recorded one.
+5. Validate `GET /redfish/v1/Managers` returns HTTP 200 with the client certificate and 401 or 403 without one.
+
 ---
 
 # Test Execution Summary
@@ -1887,29 +2166,35 @@ Counts are test functions; parametrized cases expand to the collected total in t
 | Section                              | \# Tests | Collected | Priority | Status |
 | :----------------------------------- | :------- | :-------- | :------- | :----- |
 | Service Root Discovery               | 2        | 2         | P0       | NA     |
-| Chassis Inventory and Leak Detection | 6        | 10        | P0/P1    | NA     |
-| Computer System                      | 5        | 8         | P0/P1    | NA     |
-| Firmware Inventory                   | 4        | 4         | P1       | NA     |
+| Chassis Inventory and Leak Detection | 8        | 12        | P0/P1    | NA     |
+| Computer System                      | 6        | 9         | P0/P1    | NA     |
+| Firmware Inventory                   | 6        | 6         | P1       | NA     |
 | Computer System Reset                | 8        | 8         | P0/P1    | NA     |
 | Rack Manager Alert                   | 5        | 10        | P0/P1    | NA     |
 | Rack Manager Telemetry               | 6        | 16        | P0/P1    | NA     |
-| Event Service and Subscriptions      | 18       | 29        | P0/P1    | NA     |
+| Event Service and Subscriptions      | 20       | 32        | P0/P1    | NA     |
 | Redfish to pmon Interaction          | 4        | 4         | P0/P1    | NA     |
 | Concurrency                          | 3        | 3         | P1       | NA     |
 | Restart Recovery                     | 2        | 2         | P1       | NA     |
-| Certificates and Client Authentication | 37     | 37        | P0/P1    | NA     |
-| **Total**                            | **100**  | **133**   |          |        |
+| Certificates and Client Authentication | 39     | 41        | P0/P1    | NA     |
+| Reliability, Endurance and Lifecycle | 0        | 0         | P1/P2    | Planned |
+| **Total**                            | **109**  | **145**   |          |        |
+
+The counts are the automated tests. Eight more cases are planned and not automated yet, so they are not counted: \#108 and \#109 (Section 8), \#110 (Section 11) and \#113 to \#117 (Section 13).
 
 # Open Items
 
 1. Graceful degradation (Section 10 of revision 2: Redis unavailable, FRU EEPROM unreadable) has no case in this plan. The restart recovery cases restart a healthy bridge against a populated Redis and the bridge-unavailable cases stop the bridge entirely, so neither runs the bridge against a degraded data source. The robust-startup behaviour of the sonic-redfish design (sections 5.2 and 7.7: precedence fallback, firmware `N/A`, empty `LeakDetectors`, `Product=SONiCBMC`) is delegated to the sonic-redfish gtests in `tests/unit-tests/inventory_model_test.cpp` (`DefaultsWhenAllSourcesAbsent`, `BaseMacEmptyWhenConfigDbMissing` and the precedence tests named in Sections 2 and 3), because FRU and platform.json cannot be safely manipulated on a live BMC. The missing `HOST_STATE` source is covered on hardware by Test Case \#100.
 2. Standalone D-Bus health tests from revision 2 are not implemented. ObjectMapper and the bridge's objects are checked through the restart recovery cases (\#54, \#55) and the concurrency cases.
 3. Standalone error handling tests (404 on an unknown resource, 405 on an unsupported method) are covered inside the leak detection unknown-id cases and the alert/telemetry bad-request cases rather than as separate tests.
-4. `SubmitTestEvent`, SSE, subscription PATCH and delivery retry policies of the EventService are not exercised.
+4. `SubmitTestEvent`, SSE and subscription PATCH of the EventService are not exercised. The delivery retry budget is read (Test Case \#107); the retries and the `DeliveryRetryPolicy` are planned in Test Case \#109 and not automated.
 5. The `bios` firmware entry reports `Version: N/A` in the current BMC build, so only its schema shape is asserted.
 6. The sub-second propagation latency of the sonic-redfish design (section 5.2) is not asserted; every timing check here is a settling upper bound. No read endpoint has a response-time bound, and the maximum number of concurrent subscriptions or HTTPS sessions is neither stated nor tested (sonic-mgmt issues 29009, 27291).
 7. Test Case \#46 waits for `ResourcePoweredOff` straight after the `ForceOff` `204`, without checking the `RACK_MANAGER_COMMAND` row or `HOST_STATE` in between as \#21 does, so a failure cannot be localised to command execution, state publication or event delivery (sonic-mgmt issue 29198).
-8. No case disables and re-enables `FEATURE|redfish` to prove the toggle stops and starts the container; the `redfish_feature_enabled` fixture only enables it.
-9. No case proves the provisioned certificate state survives `config reload` or a BMC reboot; Section 12 restarts bmcweb or recreates the container only.
+8. Disabling and re-enabling `FEATURE|redfish` is planned in Test Case \#116 and not automated; the `redfish_feature_enabled` fixture only enables it.
+9. A BMC reboot of a provisioned unit is planned in Test Case \#117 and not automated; Section 12 restarts bmcweb or recreates the container only. `config reload` has no case: neither design document states what it must preserve for the Redfish service, so the expected result needs to be agreed first.
 10. `POST /redfish/v1/TelemetryService/MetricReports` is not covered; telemetry is tested through the OEM `SONiC.SubmitTelemetry` action only. Refusal of plaintext HTTP is not covered either.
 11. Removal of bmcweb MutualTLS sessions with their connection, and the 60 second idle timeout of HTTP/1 keep-alive and HTTP/2 connections (sonic-redfish issue 44), have no case. They need many short-lived mTLS connections and a view of bmcweb's session table or memory, which this suite does not have.
+12. The seven tests of `test_redfish_audit_log.py` have no section in this plan.
+13. Behaviour of the sonic-redfish design that still has no case, because it needs fault injection or a long wait on a live BMC: the order in which queued reset commands are published and the 600 s command timeout (section 7.4), a command pending across a bridge restart (section 10 lists it as open), `SubmitAlert` with the bridge off the bus and the `MINOR` alert action (section 7.5), the fatal and non-fatal startup failures and the data source health report (section 7.7), and the log levels of the command results. The certificate provisioning HLD cases for an expired or common-name-less client certificate, an expired server certificate, a partial or removed `REDFISH|certs` entry and a client certificate without the `clientAuth` EKU have no case either (sonic-mgmt issue 29904).
+14. Not planned, as outside a functional sonic-mgmt suite: first boot of a freshly installed image, a missing `platform.json` (see item 1), and the platform waiting for Redfish after a BMC firmware update. No Redfish firmware update action exists; `Updateable` is `false` (Test Case \#105).
