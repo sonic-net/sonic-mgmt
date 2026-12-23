@@ -5761,9 +5761,11 @@ srv6/test_srv6_dataplane.py::TestSRv6DataPlaneBase::test_srv6_full_func:
 
 srv6/test_srv6_qos.py:
   skip:
-    reason: "SONiC-VPP lacks QoS queues required by these tests."
+    reason: "SONiC-VPP lacks QoS queues required by these tests. SRv6 is not supported on Mellanox SPC1-3."
+    conditions_logical_operator: or
     conditions:
       - "asic_type in ['vpp']"
+      - "asic_type == 'mellanox' and asic_gen in ['spc1', 'spc2', 'spc3']"
 
 srv6/test_srv6_static_config.py:
   skip:
