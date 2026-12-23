@@ -17,6 +17,7 @@ validators:
       # Exclude TGEN related topologies
       - .*tgen.*
       - .*ixia.*
+      - .*_crpd$  # cRPD uses Juniper templates rather than EOS role templates
 
       # Topologies that current failing the validation
       - ciscovs-5nodes              # https://github.com/sonic-net/sonic-mgmt/issues/20007
