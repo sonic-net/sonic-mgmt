@@ -123,11 +123,28 @@ def verify_show_aaa(remote_user_client):
         return False
 
 
+def check_cat_rejected_by_tacacs(remote_user_client, retry_timeout):
+    rejected = '/usr/bin/cat authorize failed by TACACS+ with given arguments, not executing'
+    no_server = '/usr/bin/cat not authorized by TACACS+ with given arguments, not executing'
+    retry_interval = 1
+    deadline = time.monotonic() + retry_timeout
+    while True:
+        _, stdout, _ = ssh_run_command(remote_user_client, "cat /etc/passwd", expect_exit_code=1, verify=True)
+        output = "".join(stdout.readlines())
+        if rejected in output:
+            return
+        if no_server not in output or time.monotonic() + retry_interval >= deadline:
+            pytest.fail(f"Expected a TACACS+ server to reject cat; stdout: {output!r}")
+        logger.info("No TACACS+ server reached for cat; retrying the authorization check")
+        time.sleep(retry_interval)
+
+
 def check_authorization_tacacs_only(
                                     duthosts,
                                     enum_rand_one_per_hwsku_hostname,
                                     tacacs_creds,
-                                    remote_user_client):
+                                    remote_user_client,
+                                    cat_retry_timeout=0):
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
     """
         Verify TACACS+ user run command in server side whitelist:
@@ -142,9 +159,7 @@ def check_authorization_tacacs_only(
     exit_code, stdout, stderr = ssh_run_command(remote_user_client, "config aaa", expect_exit_code=1, verify=True)
     check_ssh_output_any_of(stderr, ['Root privileges are required for this operation'])
 
-    # Verify TACACS+ user can't run command not in server side whitelist.
-    exit_code, stdout, stderr = ssh_run_command(remote_user_client, "cat /etc/passwd", expect_exit_code=1, verify=True)
-    check_ssh_output_any_of(stdout, ['/usr/bin/cat authorize failed by TACACS+ with given arguments, not executing'])
+    check_cat_rejected_by_tacacs(remote_user_client, cat_retry_timeout)
 
     # Verify Local user can't login.
     dutip = duthost.mgmt_ip
@@ -255,11 +270,13 @@ def test_authorization_tacacs_only_some_server_down(
         Verify TACACS+ user can't run command not in server side whitelist.
         Verify Local user can't login.
     """
+    # Allow temporary unreachability after reconfiguring the server list, but require a server rejection.
     check_authorization_tacacs_only(
                                 duthosts,
                                 enum_rand_one_per_hwsku_hostname,
                                 tacacs_creds,
-                                remote_user_client)
+                                remote_user_client,
+                                cat_retry_timeout=10)
 
     # Cleanup
     duthost.shell("sudo config tacacs delete %s" % invalid_tacacs_server_ip)
