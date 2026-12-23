@@ -48,10 +48,8 @@ def snappi_port_dut_info(snappi_ports):
         input_ports_same_dut = True
 
     def check_dut_short_link(dut_asic, dut, dut_port):
-        cmd_part = f"-n {dut_asic}"
-        if dut_asic is None:
-            cmd_part = ""
-        cmd = 'sonic-db-cli ' + f'{cmd_part}' + ' CONFIG_DB hget "CABLE_LENGTH|AZURE" ' + dut_port
+        selector = "-s" if dut_asic is None else f"-n {dut_asic}"
+        cmd = f'sonic-db-cli {selector} CONFIG_DB hget "CABLE_LENGTH|AZURE" {dut_port}'
 
         len_str = dut.shell(cmd)['stdout_lines']
         cable_len = int(len_str[0][:-1])
