@@ -37,8 +37,8 @@
       capabilities:
         - net_admin
       privileged: yes
-      memory: 2G
-      memory_swap: 2G
+      memory: "{{ ceos_size_limits.memory }}"
+      memory_swap: "{{ ceos_size_limits.memory_swap }}"
       env:
         CEOS=1
         container=docker
