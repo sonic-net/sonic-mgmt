@@ -79,4 +79,4 @@ def setup_env(duthosts, enum_downstream_dut_hostname):
         rollback_or_reload(duthost)
     finally:
         delete_checkpoint(duthost)
-    ensure_traffic_shift_normal(duthost)
+        ensure_traffic_shift_normal(duthost)
