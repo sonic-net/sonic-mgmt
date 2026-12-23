@@ -1,10 +1,11 @@
 import re
 import shlex
 
+import pexpect
 import pytest
+from netmiko.exceptions import ReadTimeout
 
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.helpers.secure_boot import require_secure_boot
 from tests.common.utilities import wait_until
 
 
@@ -38,6 +39,20 @@ MOK_TEST_KEY_PATH = "/tmp/secure_boot_mok_test.key"
 MOK_TEST_CERT_PATH = "/tmp/secure_boot_mok_test.crt"
 MOK_TEST_DER_PATH = "/tmp/secure_boot_mok_test.der"
 MOK_TEST_HASH_PATH = "/tmp/secure_boot_mok_test.hash"
+
+
+def _read_efi_rejection(duthost_console):
+    try:
+        output = duthost_console.read_until_pattern(
+            EFI_REJECTION_PATTERN,
+            read_timeout=CONSOLE_CAPTURE_TIMEOUT,
+        )
+        return output or "", True
+    except (pexpect.EOF, pexpect.TIMEOUT, ReadTimeout) as error:
+        output = getattr(error, "before", "")
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        return output or str(error), False
 
 
 def _validate_offline_recovery(vmhost, duthost):
@@ -475,7 +490,7 @@ test "$restored" -eq 1
 
 def _verify_efi_component_is_rejected(
     duthost,
-    kvm_serial_console,
+    duthost_console,
     localhost,
     vmhost,
     component_paths,
@@ -485,7 +500,6 @@ def _verify_efi_component_is_rejected(
     if duthost.facts["asic_type"] != "vs":
         pytest.skip("The initial {} test supports KVM only".format(component_description))
 
-    require_secure_boot(duthost)
     if not vmhost:
         pytest.skip("The KVM host is unavailable")
 
@@ -523,10 +537,7 @@ def _verify_efi_component_is_rejected(
             "KVM did not shut down for the {} test".format(component_description),
         )
 
-        console_output, rejection_seen = kvm_serial_console.read_until_pattern_or_timeout(
-            EFI_REJECTION_PATTERN,
-            CONSOLE_CAPTURE_TIMEOUT,
-        )
+        console_output, rejection_seen = _read_efi_rejection(duthost_console)
     finally:
         if reboot_attempted:
             _restore_efi_components_and_restart(
@@ -554,11 +565,11 @@ def _verify_efi_component_is_rejected(
     )
 
 
-def test_tampered_grub_is_rejected(duthost, kvm_serial_console, localhost, vmhost):
+def test_tampered_grub_is_rejected(duthost, duthost_console, localhost, vmhost, require_secure_boot):
     """Verify that shim rejects a GRUB binary modified after signing."""
     _verify_efi_component_is_rejected(
         duthost,
-        kvm_serial_console,
+        duthost_console,
         localhost,
         vmhost,
         ACTIVE_GRUB_PATHS,
@@ -567,11 +578,11 @@ def test_tampered_grub_is_rejected(duthost, kvm_serial_console, localhost, vmhos
     )
 
 
-def test_unsigned_grub_is_rejected(duthost, kvm_serial_console, localhost, vmhost):
+def test_unsigned_grub_is_rejected(duthost, duthost_console, localhost, vmhost, require_secure_boot):
     """Verify that shim rejects a GRUB binary with no Authenticode signature."""
     _verify_efi_component_is_rejected(
         duthost,
-        kvm_serial_console,
+        duthost_console,
         localhost,
         vmhost,
         ACTIVE_GRUB_PATHS,
@@ -580,11 +591,11 @@ def test_unsigned_grub_is_rejected(duthost, kvm_serial_console, localhost, vmhos
     )
 
 
-def test_tampered_shim_is_rejected(duthost, kvm_serial_console, localhost, vmhost):
+def test_tampered_shim_is_rejected(duthost, duthost_console, localhost, vmhost, require_secure_boot):
     """Verify that firmware rejects a shim binary modified after signing."""
     _verify_efi_component_is_rejected(
         duthost,
-        kvm_serial_console,
+        duthost_console,
         localhost,
         vmhost,
         ACTIVE_SHIM_PATHS,
@@ -593,11 +604,11 @@ def test_tampered_shim_is_rejected(duthost, kvm_serial_console, localhost, vmhos
     )
 
 
-def test_unsigned_shim_is_rejected(duthost, kvm_serial_console, localhost, vmhost):
+def test_unsigned_shim_is_rejected(duthost, duthost_console, localhost, vmhost, require_secure_boot):
     """Verify that firmware rejects a shim binary with no Authenticode signature."""
     _verify_efi_component_is_rejected(
         duthost,
-        kvm_serial_console,
+        duthost_console,
         localhost,
         vmhost,
         ACTIVE_SHIM_PATHS,
@@ -608,15 +619,15 @@ def test_unsigned_shim_is_rejected(duthost, kvm_serial_console, localhost, vmhos
 
 def test_unsigned_mok_manager_is_rejected(
     duthost,
-    kvm_serial_console,
+    duthost_console,
     localhost,
     vmhost,
+    require_secure_boot,
 ):
     """Verify that shim rejects unsigned MokManager when a MOK request invokes it."""
     if duthost.facts["asic_type"] != "vs":
         pytest.skip("The initial unsigned MokManager test supports KVM only")
 
-    require_secure_boot(duthost)
     if not vmhost:
         pytest.skip("The KVM host is unavailable")
 
@@ -661,10 +672,7 @@ def test_unsigned_mok_manager_is_rejected(
             "KVM did not shut down for the unsigned MokManager test",
         )
 
-        console_output, rejection_seen = kvm_serial_console.read_until_pattern_or_timeout(
-            EFI_REJECTION_PATTERN,
-            CONSOLE_CAPTURE_TIMEOUT,
-        )
+        console_output, rejection_seen = _read_efi_rejection(duthost_console)
     finally:
         try:
             if reboot_attempted:
