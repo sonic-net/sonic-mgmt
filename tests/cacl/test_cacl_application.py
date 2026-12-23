@@ -2,7 +2,6 @@ import ipaddress
 import json
 import logging
 import pytest
-import re
 
 from tests.common.config_reload import config_reload
 from tests.common.utilities import wait_until
@@ -1426,6 +1425,103 @@ def test_cacl_acl_loader(duthosts, enum_rand_one_per_hwsku_hostname, dummy_acl_r
     verify_cacl_show_acl_rule(duthost, dummy_acl_rules)
 
 
+def _get_caclmgrd_service_props(duthost):
+    """Return key=value properties from `systemctl show caclmgrd`."""
+    res = duthost.command(
+        "systemctl show caclmgrd -p ActiveState -p SubState -p MainPID -p ExecMainStartTimestampMonotonic",
+        module_ignore_errors=True,
+    )
+    props = {}
+    for line in res.get("stdout", "").splitlines():
+        if "=" in line:
+            key, val = line.split("=", 1)
+            props[key.strip()] = val.strip()
+    return props
+
+
+def _get_caclmgrd_startup_messages(duthost, main_pid, syslog_start_line):
+    """Return caclmgrd messages from its startup in the post-restart syslog."""
+    lines = duthost.command(f"sudo tail -n +{syslog_start_line} /var/log/syslog")["stdout_lines"]
+    # The SONiC Logger can omit the PID; those tags are still scoped by the post-restart line offset.
+    tags = {"caclmgrd", f"caclmgrd[{main_pid}]"}
+    messages = []
+    started = False
+    for line in lines:
+        prefix, _, message = line.partition(": ")
+        if prefix.rsplit(" ", 1)[-1] not in tags:
+            continue
+        message = message.strip()
+        if message == "Starting up ...":
+            started = True
+            messages.clear()
+        elif started:
+            messages.append(message)
+    return messages
+
+
+def _caclmgrd_rules_quiescent(duthost, pre_start_mono=None, syslog_start_line=1):
+    """Return True once the restarted caclmgrd has finished applying rules in all managed namespaces."""
+    props = _get_caclmgrd_service_props(duthost)
+    if props.get("ActiveState") != "active" or props.get("SubState") != "running":
+        return False
+
+    main_pid = props.get("MainPID", "0")
+    start_mono = props.get("ExecMainStartTimestampMonotonic", "0")
+    if not main_pid.isdigit() or int(main_pid) <= 0:
+        return False
+    if not start_mono.isdigit() or int(start_mono) <= 0:
+        return False
+    if pre_start_mono and start_mono == pre_start_mono:
+        return False
+
+    # caclmgrd's main thread enters swsscommon.Select only after the synchronous filter and NAT
+    # batches (IPv4 and IPv6) have returned for every managed namespace.
+    wchan = duthost.command(f"sudo cat /proc/{main_pid}/wchan")["stdout"].strip()
+    if wchan.split(".", 1)[0] not in {"ep_poll", "do_epoll_wait", "epoll_wait"}:
+        return False
+
+    asic_ids = [None]
+    frontend_namespaces = []
+    if duthost.is_multi_asic:
+        asic_ids.extend(duthost.get_frontend_asic_ids())
+        frontend_namespaces = [ns for ns in duthost.get_frontend_asic_namespace_list() if ns]
+
+    current_run_syslog = _get_caclmgrd_startup_messages(duthost, main_pid, syslog_start_line)
+    # Do not require a 2*N raw header count: on multi-ASIC DUTs an empty host NAT batch followed
+    # by the first ASIC filter batch emits consecutive identical headers that rsyslog collapses.
+    if "Issuing the following iptables commands:" not in current_run_syslog:
+        return False
+    if "iptables -P INPUT ACCEPT" not in current_run_syslog:
+        return False
+    for ns in frontend_namespaces:
+        if "ip netns exec {} iptables -P INPUT ACCEPT".format(ns) not in current_run_syslog:
+            return False
+
+    if duthost.command(f"pgrep -P {main_pid}", module_ignore_errors=True)["rc"] != 1:
+        return False
+
+    final_ipv4_rule = "-A INPUT -p tcp -m ttl --ttl-lt 2 -m tcp --dport 1025:65535 -j ACCEPT"
+    final_ipv6_rule = "-A INPUT -p tcp -m hl --hl-lt 2 -m tcp --dport 1025:65535 -j ACCEPT"
+    for asic_id in asic_ids:
+        host_or_asic = duthost.get_asic_or_sonic_host(asic_id)
+        iptables_rules = host_or_asic.command("iptables -S")["stdout_lines"]
+        if final_ipv4_rule not in iptables_rules:
+            return False
+        ip6tables_rules = host_or_asic.command("ip6tables -S")["stdout_lines"]
+        if final_ipv6_rule not in ip6tables_rules:
+            return False
+        if asic_id is not None:
+            for table in ("iptables", "ip6tables"):
+                nat_rules = host_or_asic.command(f"{table} -t nat -S")["stdout_lines"]
+                if not any(" -j SNAT " in rule for rule in nat_rules):
+                    return False
+
+    if duthost.command(f"pgrep -P {main_pid}", module_ignore_errors=True)["rc"] != 1:
+        return False
+
+    return _get_caclmgrd_service_props(duthost) == props
+
+
 def test_caclmgrd_syslog(duthosts, enum_rand_one_per_hwsku_hostname,):
     """
     Test case to verify that caclmgrd is logging iptables rules to syslog.
@@ -1433,25 +1529,46 @@ def test_caclmgrd_syslog(duthosts, enum_rand_one_per_hwsku_hostname,):
     """
     duthost = duthosts[enum_rand_one_per_hwsku_hostname]
 
+    pre_start_mono = _get_caclmgrd_service_props(duthost).get("ExecMainStartTimestampMonotonic")
+
     # rotate the syslog
     duthost.command("sudo logrotate -f /etc/logrotate.conf")
+    syslog_start_line = int(duthost.shell("sudo wc -l < /var/log/syslog")["stdout"]) + 1
 
     # Restart caclmgrd service
     duthost.command("sudo systemctl restart caclmgrd")
 
-    # Wait for caclmgrd to be active
-    wait_until(30, 5, 0, lambda: "active (running)" in duthost.command("sudo systemctl status caclmgrd")["stdout"])
+    # Wait for caclmgrd to finish programming iptables/ip6tables rules across host and frontend
+    # ASIC namespaces so it does not race with subsequent CACL verification tests.
+    pytest_assert(
+        wait_until(
+            CACL_RULE_SYNC_TIMEOUT,
+            CACL_RULE_SYNC_INTERVAL,
+            0,
+            _caclmgrd_rules_quiescent,
+            duthost,
+            pre_start_mono,
+            syslog_start_line,
+        ),
+        "caclmgrd did not finish programming iptables/ip6tables rules across managed namespaces after restart"
+    )
 
-    # Check the syslog for the presence of "iptables"
-    syslog_output = duthost.command("sudo grep 'Issuing the following iptables commands:' /var/log/syslog")["stdout"]
+    # Check the post-restart syslog for the presence of caclmgrd iptables commands
+    props = _get_caclmgrd_service_props(duthost)
+    syslog_messages = _get_caclmgrd_startup_messages(duthost, props["MainPID"], syslog_start_line)
 
-    pytest_assert("Issuing the following iptables commands:" in syslog_output,
+    pytest_assert("Issuing the following iptables commands:" in syslog_messages,
                   "Syslog does not contain 'Issuing the following iptables commands' after restarting caclmgrd")
-    syslog_output = duthost.command("sudo grep 'iptables -P INPUT ACCEPT' /var/log/syslog")["stdout"]
-
-    pytest_assert("iptables -P INPUT ACCEPT" in syslog_output,
-                  "Syslog does not contain 'iptables -P INPUT ACCEPT' after restarting caclmgrd")
-    systemctl_output = duthost.command("sudo systemctl status caclmgrd")["stdout"]
-    match = re.search(r'(caclmgrd.*?iptables)', systemctl_output)
-    mux_match = re.search(r'(caclmgrd.*?mux)', systemctl_output)
-    pytest_assert(match or mux_match, "iptables rules are not applied after restarting caclmgrd")
+    pytest_assert(
+        "iptables -P INPUT ACCEPT" in syslog_messages,
+        "Syslog does not contain 'iptables -P INPUT ACCEPT' after restarting caclmgrd",
+    )
+    if duthost.is_multi_asic:
+        for ns in duthost.get_frontend_asic_namespace_list():
+            if not ns:
+                continue
+            expected_ns_cmd = "ip netns exec {} iptables -P INPUT ACCEPT".format(ns)
+            pytest_assert(expected_ns_cmd in syslog_messages,
+                          "Syslog does not contain '{}' after restarting caclmgrd".format(expected_ns_cmd))
+    pytest_assert(props.get("ActiveState") == "active" and props.get("SubState") == "running",
+                  "caclmgrd is not active (running) after restart")
