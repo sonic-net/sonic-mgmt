@@ -298,28 +298,36 @@ def redis_hget(duthost, db, key, field):
     return (r.get('stdout', '') or '').strip()
 
 
-def redis_hgetall(duthost, db, key):
-    """Return HGETALL as dict; empty dict on miss."""
+def redis_hgetall(duthost, db, key, strict=False):
+    """Return a hash as a dict. With strict=True, reject read and parsing failures."""
     r = _run_sonic_db_cli(
         duthost,
         "{db} HGETALL '{key}'".format(db=db, key=key)
     )
-    out = (r.get('stdout', '') or '').strip()
+    if strict and r.get("rc") != 0:
+        raise RuntimeError(f"Failed to read Redis hash {key}")
+    stdout = r.get("stdout", "") or ""
+    out = stdout.strip()
     if not out:
         return {}
     # sonic-db-cli HGETALL returns Python-dict repr; fall back to line pairs
     # for back-compat with raw redis-cli style output.
-    if out.startswith('{') and out.endswith('}'):
+    if out.startswith("{") and out.endswith("}"):
         try:
             parsed = ast.literal_eval(out)
             if isinstance(parsed, dict):
                 return {str(k): str(v) for k, v in parsed.items()}
         except (ValueError, SyntaxError):
-            # Not a Python literal — fall through to the line-pair parser below
-            # for raw redis-cli style output.
             pass
-    lines = out.split('\n')
-    return {lines[i]: lines[i + 1] for i in range(0, len(lines), 2) if i + 1 < len(lines)}
+    if strict and out.startswith("{"):
+        raise RuntimeError(f"Invalid Redis hash response for {key}")
+    lines = (stdout if strict else out).split("\n")
+    if strict and len(lines) % 2 and lines[-1] == "":
+        lines.pop()
+    pairs = dict(zip(lines[::2], lines[1::2]))
+    if strict and (len(lines) != 2 * len(pairs) or "" in pairs):
+        raise RuntimeError(f"Invalid Redis hash response for {key}")
+    return pairs
 
 
 def redis_hset(duthost, db, key, **fields):
