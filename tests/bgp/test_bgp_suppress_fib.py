@@ -3,6 +3,7 @@ import json
 import logging
 import random
 import ipaddress
+import itertools
 import pytest
 import allure
 import time
@@ -66,6 +67,7 @@ BULK_ROUTE_COUNT = 512  # 512 ipv4 route and 512 ipv6 route
 FUNCTION = "function"
 STRESS = "stress"
 TRAFFIC_WAIT_TIME = 0.1
+TRAFFIC_TAGS = itertools.count(1)  # one tag per pass of test packets, see prepare_traffic()
 BULK_TRAFFIC_WAIT_TIME = 0.01
 BGP_ROUTE_FLAP_TIMES = 5
 UPDATE_WITHDRAW_THRESHOLD = 5  # consider the switch with low power cpu and a lot of bgp neighbors
@@ -547,17 +549,18 @@ def announce_route(ptfip, route_list, port, action=ANNOUNCE):
     logger.info("\n--------------------------------------------------------------------------------")
 
 
-def generate_packet(src_ip, dst_ip, dst_mac):
+def generate_packet(src_ip, dst_ip, dst_mac, tag):
     """
     Build ipv4 and ipv6 packets/expected_packets for testing
     """
     if ipaddress.ip_network(src_ip.encode().decode(), False).version == 4:
-        pkt = testutils.simple_ip_packet(eth_dst=dst_mac, ip_src=src_ip, ip_dst=dst_ip)
+        pkt = testutils.simple_ip_packet(eth_dst=dst_mac, ip_src=src_ip, ip_dst=dst_ip, ip_id=tag)
         exp_pkt = Mask(pkt)
         exp_pkt.set_do_not_care_packet(scapy.IP, "ttl")
         exp_pkt.set_do_not_care_packet(scapy.IP, "chksum")
     else:
         pkt = testutils.simple_tcpv6_packet(eth_dst=dst_mac, ipv6_src=src_ip, ipv6_dst=dst_ip)
+        pkt[scapy.TCP].seq = tag
         exp_pkt = Mask(pkt)
         exp_pkt.set_do_not_care_packet(scapy.IPv6, "hlim")
 
@@ -576,7 +579,9 @@ def send_and_verify_packet(ptfadapter, pkt_list, exp_pkt_list, tx_port, rx_ports
         rx_port = rx_ports[ip_ver] if ip_ver else rx_ports
         testutils.send(ptfadapter, pkt=pkt, port_id=tx_port)
         if exp_action == FORWARD:
-            testutils.verify_packet_any_port(ptfadapter, pkt=exp_pkt, ports=rx_port, timeout=TRAFFIC_WAIT_TIME)
+            # Wait up to the PTF adapter's default positive timeout, not TRAFFIC_WAIT_TIME: the packet is sent and
+            # received over the test's TCP connection to the PTF agent, which can delay it by more than 0.1s.
+            testutils.verify_packet_any_port(ptfadapter, pkt=exp_pkt, ports=rx_port)
         else:
             testutils.verify_no_packet_any(ptfadapter, pkt=exp_pkt, ports=rx_port, timeout=TRAFFIC_WAIT_TIME)
 
@@ -769,12 +774,15 @@ def validate_route_process_perf(pcap_file, ipv4_route_list, ipv6_route_list):
 def prepare_traffic(traffic_data, router_mac, ptf_interfaces, recv_port):
     ip_ver_list, pkt_list, exp_pkt_list, exp_res_list = [], [], [], []
     tx_port = random.choice(ptf_interfaces)
+    # The packets of each pass carry a tag of their own (the IPv4 ID, the TCP sequence number of IPv6), so that a
+    # packet of an earlier pass that arrives late cannot meet a check of this pass.
+    tag = next(TRAFFIC_TAGS) % 0x10000
 
     for test_item in traffic_data:
         dst_ip = test_item[0]
         exp_res = test_item[1]
         ip_ver = ipaddress.ip_network(dst_ip.encode().decode(), False).version
-        pkt, exp_pkt = generate_packet(SRC_IP[ip_ver], dst_ip, router_mac)
+        pkt, exp_pkt = generate_packet(SRC_IP[ip_ver], dst_ip, router_mac, tag)
         if ptf_interfaces is recv_port:
             rx_port = ptf_interfaces
         else:
