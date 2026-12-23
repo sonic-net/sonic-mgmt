@@ -179,6 +179,9 @@ class ReloadTest(BaseTest):
     VLAN_BASE_MAC_PATTERN = '72060001{:04}'
     LAG_BASE_MAC_PATTERN = '5c010203{:04}'
     SOCKET_RECV_BUFFER_SIZE = 10 * 1024 * 1024
+    # Per-packet check for service-warm-restart: baseline traffic before, and hold after, the restart command
+    SERVICE_RESTART_PRE_TRAFFIC_SECS = 10
+    SERVICE_RESTART_POST_TRAFFIC_SECS = 30
 
     def __init__(self):
         BaseTest.__init__(self)
@@ -229,6 +232,7 @@ class ReloadTest(BaseTest):
         self.check_param('allow_vlan_flooding', False, required=False)
         self.check_param('allow_mac_jumping', False, required=False)
         self.check_param('sniff_time_incr', 300, required=False)
+        self.check_param('service_warm_restart_dataplane_check', 'per_packet', required=False)
         self.check_param('vnet', False, required=False)
         self.check_param('vnet_pkts', None, required=False)
         self.check_param('target_version', '', required=False)
@@ -336,6 +340,8 @@ class ReloadTest(BaseTest):
         self.asic_vlan_reach = []  # Recording asic vlan reachability
         self.recording = False  # Knob for recording asic_vlan_reach
         self.finalizer_state = ''
+        # Set when the service-warm-restart command returns; stops the per-packet sender after a hold period
+        self.service_restart_done = None
         # light_probe:
         #    True : when one direction probe fails, don't probe another.
         #    False: when one direction probe fails, continue probe another.
@@ -1259,7 +1265,9 @@ class ReloadTest(BaseTest):
         self.log("Wait until sevice restart")
         self.reboot_start = datetime.datetime.now()
         service_set = set(self.test_params['service_list'])
-        wait_time = 120
+        # upgrade-docker loads the new image before restarting the service, and the per-packet
+        # check starts traffic first, so allow more than the original 120s
+        wait_time = 300
         while wait_time > 0:
             for service_name in self.test_params['service_list']:
                 if service_name not in service_set:
@@ -1673,7 +1681,7 @@ class ReloadTest(BaseTest):
                 thr.start()
                 self.warmboot_finalizer_thread = thr
 
-            if self.kvm_test:
+            if self.kvm_test or self.service_restart_uses_reachability_check():
                 self.handle_advanced_reboot_health_check_kvm()
                 self.handle_post_reboot_health_check_kvm()
             else:
@@ -1938,7 +1946,13 @@ class ReloadTest(BaseTest):
                 "sudo " + self.reboot_type + ignore_db_integrity_check, timeout=10)
 
         else:
-            self.restart_service()
+            if self.service_restart_uses_per_packet_check():
+                self.start_service_restart_io()
+            try:
+                self.restart_service()
+            finally:
+                self.service_restart_done = datetime.datetime.now()
+                self.log("Service restart command finished at %s" % str(self.service_restart_done))
             return
 
         if not self.kvm_test and\
@@ -1969,6 +1983,24 @@ class ReloadTest(BaseTest):
             thread.interrupt_main()
 
         return
+
+    def service_restart_uses_reachability_check(self):
+        return self.reboot_type == 'service-warm-restart' and \
+            self.test_params['service_warm_restart_dataplane_check'] == 'reachability'
+
+    def service_restart_uses_per_packet_check(self):
+        return self.reboot_type == 'service-warm-restart' and not self.kvm_test and \
+            not self.service_restart_uses_reachability_check()
+
+    def start_service_restart_io(self):
+        # Teamd stays up during a service restart, so start the IO threads without waiting for it
+        self.sniffer_started = threading.Event()
+        self.sniff_thr.start()
+        self.sender_thr.start()
+        if not self.sniffer_started.wait(timeout=self.start_sender_delay):
+            self.log("Sniffer did not report start within %s seconds" % self.start_sender_delay)
+        time.sleep(self.SERVICE_RESTART_PRE_TRAFFIC_SECS)
+        self.log("IO threads started, restarting services %s" % self.test_params['service_list'])
 
     def restart_service(self):
         for service_name in self.test_params['service_list']:
@@ -2140,7 +2172,13 @@ class ReloadTest(BaseTest):
 
             while True:
                 time.sleep(self.send_interval)
-                if self.reboot_start and self.finalizer_state == "inactive":
+                if self.reboot_type == 'service-warm-restart':
+                    # No warmboot-finalizer runs for a service restart: keep sending until the restart
+                    # command returns (reconciled or failed) plus a hold period
+                    if self.service_restart_done and (datetime.datetime.now() - self.service_restart_done) \
+                            > datetime.timedelta(seconds=self.SERVICE_RESTART_POST_TRAFFIC_SECS):
+                        break
+                elif self.reboot_start and self.finalizer_state == "inactive":
                     # keep sending packets until device reboots and finalizer enters inactive state
                     break
                 payload = '0' * 60 + str(self.sent_packet_count)
