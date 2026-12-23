@@ -1105,6 +1105,7 @@ dualtor-aa-vpp:
   - arp/test_stress_arp.py
   - arp/test_unknown_mac.py
   - decap/test_decap.py
+  - dhcp_relay/test_dhcp_relay.py
   - dualtor/test_bgp_block_loopback1.py
   - dualtor/test_ipinip.py
   - dualtor/test_mux_port_iptables_entries.py
