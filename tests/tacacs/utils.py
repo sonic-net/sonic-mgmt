@@ -1,7 +1,9 @@
 import binascii
+import io
 import logging
 import pytest
 import paramiko
+import threading
 import time
 from tests.common.errors import RunAnsibleModuleFail
 from tests.common.helpers.assertions import pytest_assert
@@ -100,21 +102,111 @@ def change_and_wait_aaa_config_update(duthost, command, last_timestamp=None, tim
     pytest_assert(exist, "Not found aaa config update log: {}".format(command))
 
 
-def ssh_run_command(ssh_client, command, expect_exit_code=0, verify=False):
-    stdin, stdout, stderr = ssh_client.exec_command(command, timeout=TIMEOUT_LIMIT)
-    exit_code = stdout.channel.recv_exit_status()
+def ssh_run_command(ssh_client, command, expect_exit_code=0, verify=False, timeout=TIMEOUT_LIMIT):
+    deadline = time.monotonic() + timeout
+
+    def check_deadline():
+        if time.monotonic() >= deadline:
+            pytest.fail("Command timed out after {}s: {}".format(timeout, command))
+
+    transport = ssh_client.get_transport()
+    check_deadline()
+    if transport is None:
+        raise paramiko.SSHException("SSH transport is not active")
+    if not transport.is_active():
+        check_deadline()
+        raise paramiko.SSHException("SSH transport is not active")
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        check_deadline()
+
+    try:
+        channel = transport.open_session(timeout=remaining)
+    except Exception:
+        check_deadline()
+        raise
+
+    out_chunks = []
+    err_chunks = []
+    command_completed = False
+    try:
+        check_deadline()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            check_deadline()
+        channel.settimeout(remaining)
+
+        # Paramiko's exec request waits for a server acknowledgement without
+        # applying the channel I/O timeout to that wait. Run it separately so
+        # the deadline loop can close the channel and release the waiter.
+        exec_request_done = threading.Event()
+        exec_request_errors = []
+
+        def request_exec():
+            try:
+                channel.exec_command(command)
+            except Exception as error:
+                exec_request_errors.append(error)
+            finally:
+                exec_request_done.set()
+
+        exec_thread = threading.Thread(target=request_exec, daemon=True)
+        exec_thread.start()
+        while not exec_request_done.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                check_deadline()
+            exec_request_done.wait(min(0.1, remaining))
+        check_deadline()
+        if exec_request_errors:
+            raise exec_request_errors[0]
+
+        def drain_streams():
+            for ready, receive, chunks in (
+                    (channel.recv_ready, channel.recv, out_chunks),
+                    (channel.recv_stderr_ready, channel.recv_stderr, err_chunks)):
+                while True:
+                    check_deadline()
+                    if not ready():
+                        break
+                    chunk = receive(65535)
+                    check_deadline()
+                    chunks.append(chunk)
+
+        # sshd may send the exit status before the trailing output, so the
+        # command is complete only after receive-side EOF (or close) and both
+        # buffers are drained.
+        while True:
+            drain_streams()
+            if (channel.exit_status_ready() and (channel.eof_received or channel.closed)
+                    and not channel.recv_ready() and not channel.recv_stderr_ready()):
+                check_deadline()
+                exit_code = channel.recv_exit_status()
+                check_deadline()
+                break
+            check_deadline()
+            remaining = max(0.0, deadline - time.monotonic())
+            time.sleep(min(0.1, remaining))
+
+        out_text = b"".join(out_chunks).decode('utf-8', errors='replace')
+        err_text = b"".join(err_chunks).decode('utf-8', errors='replace')
+        check_deadline()
+        command_completed = True
+    finally:
+        try:
+            channel.close()
+        except Exception as error:
+            if command_completed:
+                raise
+            logger.warning("Failed to close SSH channel after command failure: %s", error)
+
     if verify is True:
-        if exit_code != expect_exit_code:
-            # This if-block is here so that stdout.readlines() and
-            # stderr.readlines() get evaluated if and only if the exit code
-            # doesn't match the expected exit code. If they do match, and they
-            # do get evaluated, then the state of the object will be different,
-            # which will cause issues for other functions that use those
-            # objects.
-            pytest.fail(
-                f"Command: '{command}' failed with exit code: {exit_code}, "
-                f"stdout: {stdout.readlines()}, stderr: {stderr.readlines()}")
-    return exit_code, stdout, stderr
+        pytest_assert(
+            exit_code == expect_exit_code,
+            "Command: '{}' failed with exit code: {}, stdout: {}, stderr: {}".format(
+                command, exit_code, out_text, err_text))
+    return exit_code, io.StringIO(out_text), io.StringIO(err_text)
 
 
 def ssh_connect_remote_retry(remote_ip, remote_username, remote_password, duthost):
@@ -131,6 +223,9 @@ def ssh_connect_remote_retry(remote_ip, remote_username, remote_password, duthos
 
         time.sleep(1)
         retry_count -= 1
+
+    raise paramiko.ssh_exception.AuthenticationException(
+        "Failed to connect to {} as {} after retries".format(remote_ip, remote_username))
 
 
 def duthost_shell_with_unreachable_retry(duthost, command):
