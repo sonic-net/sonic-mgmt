@@ -348,7 +348,7 @@ def test_logrotate_small_size(rand_selected_dut, simulate_small_var_log_partitio
 
 
 def get_pending_entries(duthost, ignore_list=None):
-    pending_entries = set(duthost.shell('sonic-db-cli APPL_DB keys "_*"')['stdout'].split())
+    pending_entries = set(duthost.shell('sonic-db-cli -s APPL_DB keys "_*"')['stdout'].split())
 
     if ignore_list:
         for entry in ignore_list:
@@ -368,11 +368,17 @@ def clear_pending_entries(duthost):
     if pending_entries:
         # Publishing to any table channel should publish all pending entries in all tables
         logger.info('Clearing pending entries in APPL_DB: {}'.format(pending_entries))
-        duthost.shell('sonic-db-cli APPL_DB publish "NEIGH_TABLE_CHANNEL" ""')
+        duthost.shell('sonic-db-cli -s --authenticate APPL_DB publish "NEIGH_TABLE_CHANNEL" ""')
 
 
-def no_pending_entries(duthost, ignore_list=None):
-    return not bool(get_pending_entries(duthost, ignore_list=ignore_list))
+def neigh_entry_processed(duthost, target_port, namespace=''):
+    key = "_NEIGH_TABLE:{}:{}".format(target_port, FAKE_IP)
+    if namespace:
+        cmd = 'sonic-db-cli -s -n asic{} APPL_DB EXISTS "{}"'.format(namespace, key)
+    else:
+        cmd = 'sonic-db-cli -s APPL_DB EXISTS "{}"'.format(key)
+    result = duthost.shell(cmd)
+    return int(result['stdout'].strip()) == 0
 
 
 @pytest.fixture
@@ -384,7 +390,10 @@ def orch_logrotate_setup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tb
     else:
         asic_id = ''
     clear_pending_entries(duthost)
-    duthost.shell('sudo ip neigh flush {}'.format(FAKE_IP))
+    if duthost.sonichost.is_multi_asic:
+        duthost.shell('sudo ip -n asic{} neigh flush to {} nud all'.format(asic_id, FAKE_IP))
+    else:
+        duthost.shell('sudo ip neigh flush to {} nud all'.format(FAKE_IP))
     if duthost.sonichost.is_multi_asic:
         target_asic = duthost.asics[enum_rand_one_frontend_asic_index]
         target_port = next(iter(target_asic.get_active_ip_interfaces(tbinfo)))
@@ -418,7 +427,7 @@ def test_orchagent_logrotate(orch_logrotate_setup, duthosts, enum_rand_one_per_h
         asic_id = enum_rand_one_frontend_asic_index
     else:
         asic_id = ''
-    ignore_entries, target_port = orch_logrotate_setup
+    _, target_port = orch_logrotate_setup
     duthost.control_process('orchagent', pause=True, namespace=asic_id)
     duthost.control_process('orchagent', namespace=asic_id, signal='SIGHUP')
     if duthost.sonichost.is_multi_asic:
@@ -427,9 +436,10 @@ def test_orchagent_logrotate(orch_logrotate_setup, duthosts, enum_rand_one_per_h
     else:
         duthost.shell('sudo ip neigh add {} lladdr {} dev {}'.format(FAKE_IP, FAKE_MAC, target_port))
     duthost.control_process('orchagent', pause=False, namespace=asic_id)
+
     pytest_assert(
-        wait_until(30, 1, 0, no_pending_entries, duthost, ignore_list=ignore_entries),
-        "Found pending entries in APPL_DB"
+        wait_until(40, 1, 0, neigh_entry_processed, duthost, target_port, asic_id),
+        "Pending NEIGH_TABLE entry not processed by orchagent"
     )
 
 

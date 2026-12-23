@@ -41,6 +41,40 @@ def restore_config_db(duthost):
     config_reload(duthost, safe_reload=True, check_intf_up_ports=True)
 
 
+def get_local_table_rule_prefs(duthost):
+    """Return the priorities of the kernel 'lookup local' policy routing rules per IP family."""
+    prefs = {}
+    for family in ("-4", "-6"):
+        output = duthost.shell("ip {} rule show table local".format(family))["stdout"]
+        prefs[family] = re.findall(r"^(\d+):\s+from all lookup local\s*$", output, re.MULTILINE)
+    return prefs
+
+
+def restore_local_table_rule_prefs(duthost, expected_prefs):
+    """
+    Booting with the mgmt VRF configured (TestReboot) lets the ifupdown2 VRF addon move the
+    'lookup local' rule from priority 0 to 32765. vrfmgrd only moves that rule (to 1001) while it
+    is still at priority 0, so the rule stays at 32765 after the mgmt VRF is removed, behind the
+    priority 32764 forced management route rules. Local addresses covered by a forced management
+    route (e.g. Loopback0 in fc00:1::/64) are then routed to eth0 instead of being delivered
+    locally, which breaks later tests such as bgp/test_bgpmon.py::test_bgpmon_v6.
+    """
+    current_prefs = get_local_table_rule_prefs(duthost)
+    for family, prefs in expected_prefs.items():
+        if current_prefs[family] == prefs:
+            continue
+        logger.info("Restore the IP%s 'lookup local' rule priority from %s to %s",
+                    family, current_prefs[family], prefs)
+        for pref in prefs:
+            if pref not in current_prefs[family]:
+                duthost.shell("sudo ip {} rule add pref {} table local".format(family, pref))
+        for pref in current_prefs[family]:
+            if pref not in prefs:
+                duthost.shell("sudo ip {} rule del pref {} table local".format(family, pref))
+    pytest_assert(get_local_table_rule_prefs(duthost) == expected_prefs,
+                  "Failed to restore the 'lookup local' rule priorities to {}".format(expected_prefs))
+
+
 @pytest.fixture(scope="module")
 def check_ntp_sync(duthosts, rand_one_dut_hostname):
     duthost = duthosts[rand_one_dut_hostname]
@@ -99,6 +133,7 @@ def setup_mvrf(duthosts, rand_one_dut_hostname, localhost, check_ntp_sync,
     Setup Management vrf configs before the start of testsuite
     """
     duthost = duthosts[rand_one_dut_hostname]
+    local_table_rule_prefs = get_local_table_rule_prefs(duthost)
 
     try:
         logger.info("Configure mgmt vrf")
@@ -146,27 +181,7 @@ def setup_mvrf(duthosts, rand_one_dut_hostname, localhost, check_ntp_sync,
 
     finally:    # Always restore and reload the original config_db.
         restore_config_db(duthost)
-
-
-@pytest.fixture(scope='module')
-def ntp_servers(duthosts, rand_one_dut_hostname):
-    duthost = duthosts[rand_one_dut_hostname]
-    config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
-    ntp_servers = config_facts.get('NTP_SERVER', {})
-    return ntp_servers
-
-
-@pytest.fixture()
-def ntp_teardown(ptfhost, duthosts, rand_one_dut_hostname, ntp_servers):
-    yield
-
-    duthost = duthosts[rand_one_dut_hostname]
-    # stop ntp server
-    ptfhost.service(name="ntp", state="stopped")
-    # reset ntp client configuration
-    duthost.command("config ntp del %s" % ptfhost.mgmt_ip, module_ignore_errors=True)
-    for ntp_server in ntp_servers:
-        duthost.command("config ntp add %s" % ntp_server, module_ignore_errors=True)
+        restore_local_table_rule_prefs(duthost, local_table_rule_prefs)
 
 
 @pytest.fixture()
@@ -269,9 +284,8 @@ class TestMvrfOutbound():
 
 
 class TestServices():
-    @pytest.mark.usefixtures("ntp_teardown")
     def test_ntp(self, duthosts, rand_one_dut_hostname, ptfhost, check_ntp_sync,
-                 ntp_servers, ntp_daemon_in_use):  # noqa: F811
+                 ntp_daemon_in_use):  # noqa: F811
         duthost = duthosts[rand_one_dut_hostname]
         # Check if ntp was not in sync with ntp server before enabling mvrf, if yes then setup ntp server on ptf
         if check_ntp_sync:
@@ -322,17 +336,11 @@ class TestReboot():
                       "Not all critical services are fully started")
 
         # Change default critical services to check services that starts with bootOn timer
-        # In some images, we have gnmi container only
-        # In some images, we have telemetry container only
-        # And in some images, we have both gnmi and telemetry container
         critical_services = ['snmp', 'mgmt-framework']
         cmd = "docker ps | grep -w gnmi"
         if duthost.shell(cmd, module_ignore_errors=True)['rc'] == 0:
             critical_services.append('gnmi')
 
-        cmd = "docker ps | grep -w telemetry"
-        if duthost.shell(cmd, module_ignore_errors=True)['rc'] == 0:
-            critical_services.append('telemetry')
         duthost.reset_critical_services_tracking_list(critical_services)
 
         pytest_assert(wait_until(180, 20, 0, duthost.critical_services_fully_started),

@@ -3,6 +3,7 @@ import json
 import pytest
 from tests.common.helpers.assertions import pytest_assert
 from tests.platform_tests.cli.util import get_skip_mod_list
+from tests.common.helpers.sonic_db import get_chassis_db_address_from_dut
 
 pytestmark = [
     pytest.mark.topology('t2', 'lrh', 'urh')
@@ -10,12 +11,7 @@ pytestmark = [
 
 
 def get_chassis_db_ip(duthost):
-    out = duthost.command("cat /etc/sonic/chassisdb.conf")['stdout_lines']
-    for line in out:
-        if "chassis_db_address" in line.split("="):
-            chassis_db_ip = line.split("=")[1]
-            break
-    return chassis_db_ip
+    return get_chassis_db_address_from_dut(duthost)
 
 
 def get_expected_num_thermals(duts, dutname=None):
@@ -68,7 +64,7 @@ def test_thermal_state_db(duthosts, enum_rand_one_per_hwsku_hostname, tbinfo):
     if not duthost.facts['modular_chassis']:
         pytest.skip("Test skipped applicable to modular chassis only")
     num_thermals = get_expected_num_thermals(duthosts, enum_rand_one_per_hwsku_hostname)
-    thermal_out = duthost.command("redis-dump -d 6 -y -k \"TEMP*\"")
+    thermal_out = duthost.command("sonic-db-dump -t unix_socket -n STATE_DB -y -k \"TEMP*\"")
     out_dict = json.loads(thermal_out['stdout'])
     pytest_assert(len(list(out_dict.keys())) == num_thermals,
                   "num of thermal sensors incorrect expected {} but got {}"

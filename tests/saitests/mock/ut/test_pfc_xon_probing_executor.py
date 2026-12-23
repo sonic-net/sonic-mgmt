@@ -7,7 +7,7 @@ handling — all using mocked PTF dependencies.
 """
 
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 # sys.path injection is handled by conftest.py (probe_dir prepended);
 # no per-file hardcoded path needed.
@@ -551,3 +551,87 @@ class TestPfcXonExecutorDrainStopDetection:
         i_window = sleep_args.index(0.25)
         assert i_settle < i_window, \
             f"drain_settle_delay must precede observation window: {sleep_args}"
+
+
+class TestPfcXonExecutorCiscoLeakout:
+    """cisco-8000: a held port still lets a few packets out, so every fill
+    attempt primes each held port with fill_leakout_plus_one() before the
+    bulk sends, and then sends that port one packet less plus
+    pkts_num_leak_out (as PfcXoffProbingExecutor does)."""
+
+    def setup_method(self):
+        self.observer = _make_observer()
+        self.ptf = _make_ptftest()
+        self.ptf.asic_type = "cisco-8000"
+
+    def _executor(self, pfcxoff_point, leak_out, **kwargs):
+        """Executor whose priming and bulk sends are recorded in one call order."""
+        from pfc_xon_probing_executor import PfcXonProbingExecutor
+
+        self.ptf.pkts_num_leak_out = leak_out
+        ex = PfcXonProbingExecutor(
+            ptftest=self.ptf, observer=self.observer,
+            pfcxoff_point=pfcxoff_point, holder_port=29, **kwargs)
+        recorder = MagicMock()
+        ex._fill_leakout_plus_one = recorder.prime
+        self.ptf.buffer_ctrl.send_traffic = recorder.send
+        return ex, recorder
+
+    @staticmethod
+    def _reads(*pause_counts):
+        """sai_thrift_read_port_counters results with the PG pause counter (index 5) set."""
+        return [([count if i == 5 else 0 for i in range(20)], [0] * 10) for count in pause_counts]
+
+    @pytest.mark.order(8854)
+    @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
+    @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
+    @patch('pfc_xon_probing_executor.time.sleep')
+    def test_fill_primes_held_ports_before_bulk_sends(self, mock_sleep, mock_read):
+        """Both held ports are primed first; then drain gets 10 - 1 + 2 = 11
+        and holder (30 - 10) - 1 + 2 = 21 packets."""
+        mock_read.side_effect = self._reads(10, 11, 11, 11)  # xoff fires, then xon
+        ex, recorder = self._executor(pfcxoff_point=30, leak_out=2)
+
+        assert ex.check(24, 28, value=10, pg=3) == (True, True)
+        assert recorder.mock_calls == [
+            call.prime(24, 28, pg=3),
+            call.prime(24, 29, pg=3),
+            call.send(24, 28, 11, pg=3),
+            call.send(24, 29, 21, pg=3),
+        ]
+
+    @pytest.mark.order(8855)
+    @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
+    @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
+    @patch('pfc_xon_probing_executor.time.sleep')
+    def test_fill_retry_primes_again_without_compounding(self, mock_sleep, mock_read):
+        """A retry drains and holds both ports again, so it primes them again;
+        the - 1 applies once per attempt, on top of the retry margin."""
+        mock_read.side_effect = self._reads(10, 10, 10, 11, 11, 11)  # attempt 1 no xoff, attempt 2 xoff, xon
+        ex, recorder = self._executor(pfcxoff_point=30, leak_out=0, fill_retry_margin=2)
+
+        assert ex.check(24, 28, value=10, pg=3) == (True, True)
+        assert recorder.mock_calls == [
+            call.prime(24, 28, pg=3),
+            call.prime(24, 29, pg=3),
+            call.send(24, 28, 9, pg=3),
+            call.send(24, 29, 19, pg=3),
+            call.prime(24, 28, pg=3),
+            call.prime(24, 29, pg=3),
+            call.send(24, 28, 9, pg=3),
+            call.send(24, 29, 21, pg=3),
+        ]
+
+    @pytest.mark.order(8856)
+    @patch('pfc_xon_probing_executor.port_list', {"src": {24: "mock_port_24"}})
+    @patch('pfc_xon_probing_executor.sai_thrift_read_port_counters')
+    @patch('pfc_xon_probing_executor.time.sleep')
+    def test_one_packet_fill_with_no_holder_share(self, mock_sleep, mock_read):
+        """value == pfcxoff_point == 1: the priming packet is the whole drain
+        share (no bulk send), and the holder, which has nothing to hold, is
+        neither primed nor sent to."""
+        mock_read.side_effect = self._reads(10, 11, 11, 11)
+        ex, recorder = self._executor(pfcxoff_point=1, leak_out=0)
+
+        assert ex.check(24, 28, value=1, pg=3) == (True, True)
+        assert recorder.mock_calls == [call.prime(24, 28, pg=3)]

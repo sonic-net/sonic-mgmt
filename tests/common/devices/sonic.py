@@ -3,15 +3,22 @@ import json
 import logging
 import os
 import re
+import shlex
 import socket
 import time
 import sys
 
 from collections import defaultdict
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 
 from ansible import constants as ansible_constants
 from ansible.plugins.loader import connection_loader
+try:
+    from ansible.template import trust_as_template
+except ImportError:
+    def trust_as_template(data):
+        return data
 
 from tests.common.devices.base import AnsibleHostBase
 from tests.common.devices.constants import ACL_COUNTERS_UPDATE_INTERVAL_IN_SEC
@@ -44,6 +51,7 @@ class ConsoleLineStatus(TypedDict):
 
 logger = logging.getLogger(__name__)
 PROCESS_TO_CONTAINER_MAP = {
+    "nbrmgrd": "swss",
     "orchagent": "swss",
     "syncd": "syncd"
 }
@@ -108,8 +116,8 @@ class SonicHost(AnsibleHostBase):
 
         if ssh_user and ssh_passwd:
             evars = {
-                'ansible_ssh_user': ssh_user,
-                'ansible_ssh_pass': ssh_passwd,
+                'ansible_ssh_user': trust_as_template(ssh_user),
+                'ansible_ssh_pass': trust_as_template(ssh_passwd),
             }
             self.host.options['variable_manager'].extra_vars.update(evars)
 
@@ -316,7 +324,7 @@ class SonicHost(AnsibleHostBase):
         """
         try:
             result = self.shell(
-                'sonic-db-cli CONFIG_DB hget "CONSOLE_SWITCH|console_mgmt" enabled',
+                'sonic-db-cli -s CONFIG_DB hget "CONSOLE_SWITCH|console_mgmt" enabled',
                 module_ignore_errors=True
             )
             if result["rc"] == 0:
@@ -472,15 +480,23 @@ class SonicHost(AnsibleHostBase):
         pattern = r"OCI runtime exec failed:.*(starting setns process|fork/exec /proc/self/fd)"
 
         def _is_oci(res):
-            if not (isinstance(res, dict) and res.get("rc") == 127):
+            if not (isinstance(res, Mapping) and res.get("rc") == 127):
                 return False
             output = (res.get("stdout") or "") + "\n" + (res.get("stderr") or "")
             return bool(re.search(pattern, output, flags=re.DOTALL))
 
         if not _is_oci(result):
             return result
+
+        retry = result
         for attempt in range(1, attempts + 1):
             time.sleep(delay)
+            logging.info(
+                "Executing OCI race retry attempt %d/%d for cmd: %s",
+                attempt,
+                attempts,
+                cmd,
+            )
             retry = self.shell(cmd, module_ignore_errors=True)
             if not _is_oci(retry):
                 logging.info(
@@ -488,7 +504,8 @@ class SonicHost(AnsibleHostBase):
                     attempt, cmd,
                 )
                 return retry
-        return result
+        # Return the final retried result
+        return retry
 
     def get_critical_group_and_process_lists(self, container_name):
         """
@@ -557,7 +574,11 @@ class SonicHost(AnsibleHostBase):
                   ' && cat /etc/supervisor/critical_processes"'.format(service)
 
             cmds.append(cmd)
-        results = self.shell_cmds(cmds=cmds, continue_on_fail=True, module_ignore_errors=True, timeout=30)['results']
+        response = self.shell_cmds(cmds=cmds, continue_on_fail=True, module_ignore_errors=True, timeout=30)
+        if response.get('unreachable') or not isinstance(response.get('results'), list):
+            raise RuntimeError("Unable to read critical process definitions on {}: {}".format(
+                self.hostname, response.get('msg') or 'shell_cmds returned no valid results list'))
+        results = response['results']
 
         # Re-run any commands hit by the transient `docker exec` runc-setns race.
         # The target container is still running; only the new exec failed.
@@ -857,7 +878,7 @@ class SonicHost(AnsibleHostBase):
         @summary: get db value in state db to check the daemon expected status
         """
         ret_val = None
-        get_db_value_cmd = 'redis-cli -n 6 hget "{}" {}'.format(daemon_db_table_key, field)
+        get_db_value_cmd = 'sonic-db-cli -s STATE_DB hget "{}" {}'.format(daemon_db_table_key, field)
 
         cmd_output = self.shell(get_db_value_cmd, module_ignore_errors=True)
         if cmd_output['rc'] == 0:
@@ -1014,7 +1035,7 @@ class SonicHost(AnsibleHostBase):
         namespace_ids = []
 
         num_asics = int(self.facts["num_asic"])
-        command_config_entry = "sonic-db-cli CONFIG_DB hgetall \"FEATURE|{}\"".format(container_name)
+        command_config_entry = "sonic-db-cli -s CONFIG_DB hgetall \"FEATURE|{}\"".format(container_name)
         command_output = self.shell(command_config_entry)
         exit_code = command_output["rc"]
         if exit_code != 0:
@@ -1064,12 +1085,19 @@ class SonicHost(AnsibleHostBase):
         return timedelta(seconds=float(uptime_text))
 
     def get_networking_uptime(self):
-        start_time = self.get_service_props("networking", props=["ExecMainStartTimestamp", ])
+        # Use monotonic time instead of wall-clock timestamps to avoid timezone parsing and clock corrections.
+        service_props = self.get_service_props("networking", props=["ExecMainStartTimestampMonotonic"])
         try:
-            return self.get_now_time() - datetime.strptime(start_time["ExecMainStartTimestamp"],
-                                                           "%a %Y-%m-%d %H:%M:%S %Z")
+            start_time_us = int(service_props["ExecMainStartTimestampMonotonic"])
+            if start_time_us <= 0:
+                raise ValueError("Networking service has no monotonic start timestamp")
+            monotonic_now = float(self.command(
+                'python3 -c "import time; print(time.clock_gettime(time.CLOCK_MONOTONIC))"')["stdout"])
+            return max(timedelta(seconds=monotonic_now) - timedelta(microseconds=start_time_us), timedelta(0))
         except Exception as e:
             logging.error("Exception raised while getting networking restart time: %s" % repr(e))
+            # Preserve the None-on-error contract documented in
+            # docs/api_wiki/sonichost_methods/get_networking_uptime.md.
             return None
 
     def get_image_info(self):
@@ -1092,6 +1120,29 @@ class SonicHost(AnsibleHostBase):
 
         ret['installed_list'] = images
         return ret
+
+    def get_inactive_image(self) -> Optional[str]:
+        """Return an installed image other than the running image."""
+        image_info = self.get_image_info()
+        current_image = image_info.get("current")
+        return next(
+            (
+                image
+                for image in image_info["installed_list"]
+                if image != current_image
+            ),
+            None,
+        )
+
+    def set_image_selection(self, image):
+        """Set an image as both the default and next boot selection."""
+        quoted_image = shlex.quote(image)
+        self.command(
+            "sudo sonic-installer set-default {}".format(quoted_image)
+        )
+        self.command(
+            "sudo sonic-installer set-next-boot {}".format(quoted_image)
+        )
 
     def shutdown(self, ifname):
         """
@@ -1565,7 +1616,7 @@ Totals               6450                 6449
         Returns: True or False
         """
         try:
-            cmd = 'sonic-db-cli STATE_DB HGET \"MACSEC_PORT_TABLE|{}\" state'.format(interface_name)
+            cmd = 'sonic-db-cli -s STATE_DB HGET \"MACSEC_PORT_TABLE|{}\" state'.format(interface_name)
             state = self.shell(cmd)['stdout'].strip()
             return state == 'ok'
         except Exception as e:
@@ -1810,9 +1861,18 @@ Totals               6450                 6449
                 return True
         return False
 
-    def run_sonic_db_cli_cmd(self, sonic_db_cmd):
-        cmd = "sonic-db-cli {}".format(sonic_db_cmd)
+    def run_sonic_db_cli_cmd(self, sonic_db_cmd, use_tcp=False, authenticate=False):
+        socket_option = "" if use_tcp else "-s "
+        auth_option = "--authenticate " if authenticate else ""
+        cmd = "sonic-db-cli {}{}{}".format(socket_option, auth_option, sonic_db_cmd)
         return self.command(cmd, verbose=False)
+
+    def get_sonic_db_dump_command(self, db_name, namespace=None):
+        """Build a sonic-db-dump command for the selected Redis socket."""
+        command = "sonic-db-dump -t unix_socket -n {}".format(shlex.quote(db_name))
+        if namespace:
+            command += " --netns {}".format(shlex.quote(namespace))
+        return command
 
     def run_redis_cli_cmd(self, redis_cmd):
         cmd = "/usr/bin/redis-cli {}".format(redis_cmd)
@@ -1821,7 +1881,7 @@ Totals               6450                 6449
     def _try_get_brcm_asic_name(self, output):
         search_sets = {
             "td2": {"b85", "BCM5685"},
-            "td3": {"b87", "BCM5687"},
+            "td3": {"b87", "BCM5687", "b274", "BCM56274"},
             "td4": {"b78", "BCM5678"},
             "th":  {"b96", "BCM5696"},
             "th2": {"b97", "BCM5697"},
@@ -2270,7 +2330,7 @@ Totals               6450                 6449
         Returns:
             list: A list of supported speed strings or None
         """
-        cmd = 'sonic-db-cli STATE_DB HGET \"PORT_TABLE|{}\" \"{}\"'.format(interface_name, 'supported_speeds')
+        cmd = 'sonic-db-cli -s STATE_DB HGET \"PORT_TABLE|{}\" \"{}\"'.format(interface_name, 'supported_speeds')
         supported_speeds = self.shell(cmd)['stdout'].strip()
         return None if not supported_speeds else supported_speeds.split(',')
 
@@ -2298,7 +2358,7 @@ Totals               6450                 6449
             boolean: True if auto negotiation mode is enabled else False. Return None if
             the auto negotiation mode is unknown or unsupported.
         """
-        cmd = 'sonic-db-cli APPL_DB HGET \"PORT_TABLE:{}\" \"{}\"'.format(interface_name, 'autoneg')
+        cmd = 'sonic-db-cli -s APPL_DB HGET \"PORT_TABLE:{}\" \"{}\"'.format(interface_name, 'autoneg')
         try:
             mode = self.shell(cmd)['stdout'].strip()
         except RunAnsibleModuleFail:
@@ -2341,7 +2401,7 @@ Totals               6450                 6449
         Returns:
             str: SONiC style interface speed value. E.g, 1G=1000, 10G=10000, 100G=100000.
         """
-        cmd = 'sonic-db-cli STATE_DB HGET \"PORT_TABLE|{}\" \"{}\"'.format(interface_name, 'speed')
+        cmd = 'sonic-db-cli -s STATE_DB HGET \"PORT_TABLE|{}\" \"{}\"'.format(interface_name, 'speed')
         speed = self.shell(cmd)['stdout'].strip()
         return speed
 
@@ -2734,7 +2794,7 @@ Totals               6450                 6449
         return re.search('up +up', output['stdout_lines'][-1])
 
     def get_port_fec(self, portname):
-        out = self.shell('redis-cli -n 4 HGET "PORT|{}" "fec"'.format(portname))
+        out = self.shell('sonic-db-cli -s CONFIG_DB HGET "PORT|{}" "fec"'.format(portname))
         assert_exit_non_zero(out)
         if out["stdout_lines"] and out["stdout_lines"][0] != "(nil)":
             return out["stdout_lines"][0]
@@ -2748,13 +2808,13 @@ Totals               6450                 6449
         return res['rc'] == 0
 
     def count_portlanes(self, portname):
-        out = self.shell('redis-cli -n 4 HGET "PORT|{}" "lanes"'.format(portname))
+        out = self.shell('sonic-db-cli -s CONFIG_DB HGET "PORT|{}" "lanes"'.format(portname))
         assert_exit_non_zero(out)
         lanes = out["stdout_lines"][0].split(',')
         return len(lanes)
 
     def get_sfp_type(self, portname):
-        out = self.shell('redis-cli -n 6 HGET "TRANSCEIVER_INFO|{}" "type"'.format(portname))
+        out = self.shell('sonic-db-cli -s STATE_DB HGET "TRANSCEIVER_INFO|{}" "type"'.format(portname))
         assert_exit_non_zero(out)
         sfp_type = re.search(r'[QO]?SFP-?[\d\w]{0,3}', out["stdout_lines"][0]).group()
         return sfp_type
@@ -2910,7 +2970,7 @@ Totals               6450                 6449
 
     def get_frr_mgmt_framework_config(self):
         frr_config = self.shell(
-            'sudo sonic-db-cli CONFIG_DB HGET "DEVICE_METADATA|localhost" '
+            'sudo sonic-db-cli -s CONFIG_DB HGET "DEVICE_METADATA|localhost" '
             '"frr_mgmt_framework_config"'
         )['stdout'].strip()
         return frr_config == "true"

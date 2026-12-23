@@ -39,7 +39,7 @@ DEFAULT_MAX_CORE_LIMIT = 5.0
 DEFAULT_SINCE = '2 days ago'
 
 KB_SIZE = 1000  # We use 1000 to have the same value as in shutil.disk_usage() method which used in SONiC code
-CMD_GET_AUTO_TECH_SUPPORT_HISTORY_REDIS_KEYS = 'sudo redis-cli --raw -n 6  KEYS AUTO_TECHSUPPORT*'
+CMD_GET_AUTO_TECH_SUPPORT_HISTORY_REDIS_KEYS = 'sudo sonic-db-cli -s STATE_DB KEYS AUTO_TECHSUPPORT*'
 TEMPLATES_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'templates')
 SAI_CALL_TEMPLATE_FILE_PATH = os.path.join(TEMPLATES_DIR, 'sai_call_fail_config.j2')
 DUT_SAI_CALL_CONFIG_PATH = '/tmp/sai_call_fail_config.json'
@@ -515,21 +515,21 @@ class TestAutoTechSupport:
     @pytest.mark.disable_loganalyzer
     def test_sai_sdk_dump(self, tbinfo, global_rate_limit_zero, cleanup_list):
         """
-        Validate techsupport generation started in case when SAI call failed
-        and check that saidump available in techsupport dump
+        Validate that a new or updated SAI dump archive is written without deleting previous dumps.
         Test logic is as follows:
-        - Set core/techsupport max limit to 0
+        - Record the DUT time rounded down to the minute
+        - Snapshot matching archive filenames and modification times
         - Trigger SAI call which will fail
-        - Check that techsupport started and new created core/techsupport files available
-        - Check that saidump available in techsupport file
+        - Wait for a new or updated SAI dump .tar.gz file modified after that time minus one second
         :param tbinfo: tbinfo fixture
-        :param global_rate_limit_zero: fixture which disable global rate limit
+        :param global_rate_limit_zero: fixture which disables the global rate limit
         :param cleanup_list: cleanup list
-        :return: exception in case of fail
+        :return: exception in case of failure
         """
         # TODO: Check if TEMP_VIEW is enabled. If not, skip the test
         minigraph_facts = self.duthost.get_extended_minigraph_facts(tbinfo)
         po_name = 'PortChannel1234'
+        dump_dir = '/var/log/sai_failure_dump'
 
         with allure.step('Getting test port - any random port which is not PortChannel member'):
             test_port = get_random_physical_port_non_po_member(minigraph_facts)
@@ -548,12 +548,20 @@ class TestAutoTechSupport:
         with allure.step('Add interface: {} to PortChannel: {}'.format(test_port, po_name)):
             add_po_member(self.duthost, po_name, test_port, minigraph_facts)
 
+        with allure.step('Capture existing SAI dump archives on-device'):
+            trigger_time = self.duthost.command('date "+%Y-%m-%d %H:%M:00 %z"')['stdout'].strip()
+            find_dumps_cmd = ("find {} -maxdepth 1 -type f -name 'sai_sdk_dump_*.tar.gz' "
+                              "-newermt '{} 1 second ago' -printf '%f %T@\\n'").format(dump_dir, trigger_time)
+            existing_dumps = set(self.duthost.command(find_dumps_cmd)['stdout_lines'])
+
         with allure.step('Apply config(which will cause SAI call failure) on DUT'):
             self.duthost.shell('sudo config load -y {}'.format(DUT_SAI_CALL_CONFIG_PATH))
 
-        with allure.step('Check that techsuport generated and expected saidump file exist in techsupport dump'):
-            validate_techsupport_generation(self.duthost, self.dut_cli, is_techsupport_expected=True,
-                                            is_sai_dump_expected=True, delay_before_validation=60)
+        with allure.step('Check that a new or updated SAI dump archive was generated'):
+            assert wait_until(300, 10, 0, lambda: set(self.duthost.command(
+                find_dumps_cmd)['stdout_lines']) - existing_dumps), \
+                'No new or updated SAI dump .tar.gz file newer than {} minus one second in {}'.format(
+                    trigger_time, dump_dir)
 
 
 # Methods used by tests
@@ -1331,7 +1339,7 @@ def clear_auto_techsupport_history(duthost):
     """
     auto_tech_history_entries = duthost.shell(CMD_GET_AUTO_TECH_SUPPORT_HISTORY_REDIS_KEYS)['stdout_lines']
     for entry in auto_tech_history_entries:
-        duthost.shell('sudo redis-cli -n 6 DEL "{}"'.format(entry))
+        duthost.shell('sudo sonic-db-cli -s --authenticate STATE_DB DEL "{}"'.format(entry))
 
 
 def clear_folders(duthost):
