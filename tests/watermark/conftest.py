@@ -534,13 +534,16 @@ def clear_and_check_queue_watermarks(duthost, ports, queue_id, watermark_type, s
     returns (if that read fails, there is no evidence). The read shows the stored value at that moment, not that this
     clear was applied: if orchagent has not applied it yet, the read shows the old value and the check stays the
     single clear and check; a value that was 0 before the clear reads 0 as well. The clear and the check are repeated
-    once only if that value was 0 on every tested port, and every read of the check gave on each tested port a number
-    that is 0 or exactly the lowest non-zero value of the same queue on the other ports whose stored value read 0 in
-    the same probe, at least one tested port above 0, the sum below burst_threshold (the level that the test's own
-    burst must reach), the same level in every read, and no tested value lower than in the read before (one
-    write-back at one level). The second check must then read 0, with a number in every read: that shows a clear
-    taking the written-back value to 0. Otherwise the check fails with its usual message. Not told apart: a tested
-    port written after the clear at exactly the level that the poll wrote on those other ports.
+    once only if that value was 0 on every tested port and every read of the check shows one write-back at one level
+    on every written port: on the other ports whose stored value read 0 in the same probe, every value that is a
+    number is 0 or one and the same non-zero level, the level is the same in every read, and a port that showed it
+    shows it in every later read; on the tested ports, numbers that are 0 or that level, at least one at the level,
+    their sum below burst_threshold (the level that the test's own burst must reach), and none lower than in the read
+    before. The level is not compared with the hardware's quantized thresholds: this test has no reader for them that
+    works on every cisco-8000 platform and image (get_voq_quant_thresholds_cisco() in tests/common/cisco_data.py needs
+    the JSON output of s1-cli-sonic). The second check must then read 0, with a number in every read: that shows a
+    clear taking the written-back value to 0. Otherwise the check fails with its usual message. Not told apart: a
+    tested port written after the clear at exactly the level that the poll wrote on those other ports.
     """
     watermark_str = "user-watermark" if watermark_type == "watermark" else watermark_type
     column = f"{column_prefix}{queue_id}"
@@ -562,22 +565,29 @@ def clear_and_check_queue_watermarks(duthost, ports, queue_id, watermark_type, s
         value = value.replace(",", "") if isinstance(value, str) else ""
         return int(value) if value.isascii() and value.isdigit() else None
 
+    def references(read):
+        # The queue's values on the other ports whose stored value read 0 in the probe (None: not a number).
+        return {port: number(read, port) for port in (read if isinstance(read, dict) else {})
+                if port not in ports and stored.get(port) == "0"}
+
     def level(read):
-        # The lowest non-zero value of the queue on the other ports whose stored value read 0 in the probe.
-        found = [number(read, port) for port in (read if isinstance(read, dict) else {})
-                 if port not in ports and stored.get(port) == "0"]
-        return min([value for value in found if value], default=None)
+        # The one non-zero value on those ports, or None if there is none or more than one.
+        found = {value for value in references(read).values() if value}
+        return found.pop() if len(found) == 1 else None
 
     def written_back(reads):
-        before = None
+        before, shown = None, set()
         for read in reads:
-            found, written = [number(read, port) for port in ports], level(read)
+            found, written, refs = [number(read, port) for port in ports], level(read), references(read)
             if written is None or None in found or not set(found) <= {0, written}:
                 return False
             if not 0 < sum(found) < burst_threshold:
                 return False
             if before and (written != before[1] or any(now < then for now, then in zip(found, before[0]))):
                 return False
+            if any(refs.get(port) != written for port in shown):  # a port that showed the level keeps it
+                return False
+            shown |= {port for port, value in refs.items() if value == written}
             before = found, written
         return before is not None
 
@@ -589,7 +599,7 @@ def clear_and_check_queue_watermarks(duthost, ports, queue_id, watermark_type, s
         tested_stored = [stored.get(port) for port in ports]
         retry = tested_stored == ["0"] * len(ports) and written_back(reads)
         logger.info(f"{watermark_str}s for {column} right after the clear: {tested_stored}; in each read since: "
-                    f"{[[number(read, port) for port in ports] for read in reads]}, the lowest non-zero value on the "
+                    f"{[[number(read, port) for port in ports] for read in reads]}, the one non-zero value on the "
                     f"other ports that were 0 right after the clear: {[level(read) for read in reads]}; written back "
                     f"by a watermark poll: {retry}." + (" Clearing them once more." if retry else ""))
         if retry and duthost.shell(clear_cmd, module_ignore_errors=True).get("rc") == 0:
@@ -620,17 +630,21 @@ def clear_watermarks(duthost, ports, container_id, watermark_type, container, su
               f"cleared after {WATERMARK_CLEAR_WAIT_TIME} seconds.")
 
 
+def min_watermark_value(tolerance):
+    """The watermark that each burst must reach: the rise check's bound and the clear check's burst threshold."""
+    return PACKET_COUNT * PACKET_SIZE * (1 - tolerance / 100)
+
+
 def check_updated_watermarks(duthost, ports, containers, watermark_type, container, subtype, column_prefix,
                              tolerance):
     """
     Verifies that the persistent/user watermarks for the given containers (queues or priority groups) are
     increased as expected after the congestion packets were sent.
     """
-    min_watermark_value = PACKET_COUNT * PACKET_SIZE * (1 - tolerance / 100)
     for container_id in containers:
         py_assert(wait_until(WATERMARK_UPDATE_WAIT_TIME, 10, 0, check_watermarks,
                              duthost, ports, container_id, watermark_type, container, subtype,
-                             column_prefix, expected_value=min_watermark_value),
+                             column_prefix, expected_value=min_watermark_value(tolerance)),
                   f"{watermark_type}s for {column_prefix}{container_id} across ports " +
                   f"{ports} were not updated correctly after " +
                   f"{WATERMARK_UPDATE_WAIT_TIME} seconds.")
@@ -658,7 +672,7 @@ def run_watermark_test(duthost, ptfadapter, test_params, watermark_type, contain
     try:
         for container_id in containers:
             clear_watermarks(duthost, ports, container_id, watermark_type, container, subtype, column_prefix,
-                             burst_threshold=PACKET_COUNT * PACKET_SIZE * (1 - tolerance / 100))
+                             burst_threshold=min_watermark_value(tolerance))
 
         for container_id, dscp in container_to_dscp.items():
             logger.info(f"Creating congestion in {column_prefix}{container_id} with DSCP {dscp}.")
