@@ -4,8 +4,11 @@ import sys
 
 import pytest
 
+from tests.common.dualtor.dual_tor_utils import (  # noqa: F401
+    setup_standby_ports_on_rand_unselected_tor,
+)
 from tests.common.dualtor.mux_simulator_control import (  # noqa: F401
-    toggle_all_simulator_ports_to_enum_rand_one_per_hwsku_host_m,
+    toggle_all_simulator_ports_to_rand_selected_tor_m,
 )
 from tests.gnmi.events.event_utils import (
     event_publish_tool,
@@ -51,8 +54,8 @@ def test_events(
     ptfadapter,
     gnxi_path,
     test_eventd_healthy,
-    toggle_all_simulator_ports_to_enum_rand_one_per_hwsku_host_m,  # noqa: F811
-    setup_standby_ports_on_non_enum_rand_one_per_hwsku_host_m,
+    toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa: F811
+    setup_standby_ports_on_rand_unselected_tor,  # noqa: F811
 ):  # noqa: F811
     """Run series of events inside duthost and validate that output is correct
     and conforms to YANG schema"""
