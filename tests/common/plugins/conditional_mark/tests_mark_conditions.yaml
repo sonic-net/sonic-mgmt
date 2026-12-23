@@ -1420,6 +1420,18 @@ dhcp_relay/test_dhcpv6_relay.py::test_interface_binding:
     conditions:
       - "release in ['201911', '202106']"
 
+dhcp_relay/test_dhcpv6_relay_runtime_config.py:
+  skip:
+    reason: "Requires dhcp6relay runtime reconfiguration (sonic-dhcp-relay PR 116) from 202705/master onward."
+    conditions:
+      - "release != 'master' and release < '202705'"
+
+dhcp_relay/test_dhcpv6_relay_vrf.py:
+  skip:
+    reason: "Requires dhcp6relay VRF support (sonic-dhcp-relay PRs 116 and 117) from 202705/master onward."
+    conditions:
+      - "release != 'master' and release < '202705'"
+
 #######################################
 #####          dhcp_server        #####
 #######################################
