@@ -21,6 +21,13 @@ FEC_MAP = {
     'rs': 'reed-solomon'
 }
 
+# EOS 'show bfd peers' lastDiag values, in the terms of FRR bfdd ('show bfd peers json', RFC 5880 section 4.1).
+# Only values seen on cEOS are listed; get_bfd_session() returns any other value as EOS reports it. The status
+# values seen on cEOS ('up', 'down') are the same as in FRR bfdd.
+_EOS_BFD_DIAG = {
+    'diagNeighDown': 'neighbor signaled session down',
+}
+
 
 _INTF_TOKEN_RE = re.compile(r'(?<=\binterface\s)(\S+)|(?<=\binterfaces\s)(\S+)')
 
@@ -282,6 +289,8 @@ class EosHost(AnsibleHostBase):
         # ``{logical: converged}`` map so tests can keep using the per-logical
         # name reported by minigraph. Left as None on stock topologies.
         self.intf_map = None
+        # True when enable_bfd() started the BFD agent, so that restore_bfd() shuts it down again
+        self._bfd_agent_started = False
         AnsibleHostBase.__init__(self, ansible_adhoc, hostname)
         self.localhost = ansible_adhoc(inventory='localhost', connection='local',
                                        host_pattern="localhost")["localhost"]
@@ -663,6 +672,103 @@ class EosHost(AnsibleHostBase):
                 return True
 
         return False
+
+    def enable_bfd(self):
+        """
+        Start the BFD agent if the configuration shuts it down (the sonic-mgmt EOS templates have
+        'agent Bfd shutdown'). restore_bfd() shuts it down again.
+
+        Returns:
+            bool: True if the agent was started.
+        """
+        config = self.run_command('show running-config')['stdout'][0]
+        if 'agent Bfd shutdown' not in config:
+            return False
+        self.config(lines=['no agent Bfd shutdown'])
+        self._bfd_agent_started = True
+        return True
+
+    def restore_bfd(self):
+        """Shut down the BFD agent again if enable_bfd() started it."""
+        if self._bfd_agent_started:
+            self.config(lines=['agent Bfd shutdown'])
+            self._bfd_agent_started = False
+
+    def set_bgp_neighbor_bfd(self, asn, neighbors, enable=True):
+        """
+        Enable or disable BFD for BGP neighbors. On a converged host, eos_config() scopes 'router bgp' to the
+        VRF of the logical neighbor.
+
+        Args:
+            asn: local AS number of this neighbor device
+            neighbors: BGP neighbor addresses (the DUT addresses)
+            enable: True to enable BFD, False to disable it
+        """
+        line = 'neighbor {} bfd' if enable else 'no neighbor {} bfd'
+        return self.config(lines=[line.format(neighbor) for neighbor in neighbors],
+                           parents=['router bgp {}'.format(asn)])
+
+    def set_bfd_timers(self, interface, interval=None, min_rx=None, multiplier=None):
+        """
+        Set the BFD timers of an interface. Without values, remove them, so that the EOS defaults apply.
+
+        Args:
+            interface: interface name. On a converged host, the logical name (eos_config() translates it
+                through intf_map).
+            interval: transmit interval in ms
+            min_rx: minimum receive interval in ms
+            multiplier: detect multiplier
+        """
+        if interval is None:
+            line = 'no bfd interval'
+        else:
+            line = 'bfd interval {} min-rx {} multiplier {}'.format(interval, min_rx, multiplier)
+        return self.config(lines=[line], parents=['interface {}'.format(interface)])
+
+    def get_bfd_session(self, peer_ip, local_ip):
+        """
+        Get the single-hop BFD session to peer_ip from local_ip. On a converged host, the session is in the VRF
+        of the logical neighbor (bgp_vrf).
+
+        Args:
+            peer_ip: address of the BFD peer (the DUT address)
+            local_ip: local address of this neighbor device
+
+        Returns:
+            dict: {'status': ..., 'diagnostic': ...} in the terms of FRR bfdd ('show bfd peers json'), e.g.
+                {'status': 'down', 'diagnostic': 'neighbor signaled session down'}, or None if there is no
+                session. Values that are not known are returned as EOS reports them.
+        """
+        out = self.run_command_json('show bfd peers')
+        family = 'ipv{}Neighbors'.format(ipaddress.ip_address(peer_ip).version)
+        vrf = self.bgp_vrf or 'default'
+        for intfs in out.get('vrfs', {}).get(vrf, {}).get(family, {}).get(peer_ip, {}).get(
+                'peers', {}).values():
+            for types in intfs.get('types', {}).values():
+                stats = types.get('peerStats', {}).get(local_ip)
+                if stats:
+                    logger.debug('BFD session to {} from {} in VRF {}: {}'.format(peer_ip, local_ip, vrf, stats))
+                    status = stats.get('status')
+                    diag = stats.get('lastDiag')
+                    return {'status': status, 'diagnostic': _EOS_BFD_DIAG.get(diag, diag)}
+        return None
+
+    def get_interface_by_ip(self, ip):
+        """
+        Get the interface that has the IPv4 address ip as its primary address.
+
+        Returns:
+            str: the interface name, or None. On a converged host, the logical name of the neighbor (the key of
+                intf_map), so that it can be passed to the other methods.
+        """
+        logical_intfs = {v: k for k, v in (self.intf_map or {}).items()}
+        addrs = self.run_command_json('show ip interface')['interfaces']
+        for intf, data in addrs.items():
+            address = data.get('interfaceAddress', {})
+            address = address[0] if isinstance(address, list) and address else address
+            if address.get('primaryIp', {}).get('address') == ip:
+                return logical_intfs.get(intf, intf)
+        return None
 
     def exec_template(self, ansible_root, ansible_playbook, inventory, **kwargs):
         playbook_template = 'cd {ansible_path}; ansible-playbook {playbook} -i {inventory} \

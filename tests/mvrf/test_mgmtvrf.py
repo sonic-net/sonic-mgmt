@@ -41,6 +41,40 @@ def restore_config_db(duthost):
     config_reload(duthost, safe_reload=True, check_intf_up_ports=True)
 
 
+def get_local_table_rule_prefs(duthost):
+    """Return the priorities of the kernel 'lookup local' policy routing rules per IP family."""
+    prefs = {}
+    for family in ("-4", "-6"):
+        output = duthost.shell("ip {} rule show table local".format(family))["stdout"]
+        prefs[family] = re.findall(r"^(\d+):\s+from all lookup local\s*$", output, re.MULTILINE)
+    return prefs
+
+
+def restore_local_table_rule_prefs(duthost, expected_prefs):
+    """
+    Booting with the mgmt VRF configured (TestReboot) lets the ifupdown2 VRF addon move the
+    'lookup local' rule from priority 0 to 32765. vrfmgrd only moves that rule (to 1001) while it
+    is still at priority 0, so the rule stays at 32765 after the mgmt VRF is removed, behind the
+    priority 32764 forced management route rules. Local addresses covered by a forced management
+    route (e.g. Loopback0 in fc00:1::/64) are then routed to eth0 instead of being delivered
+    locally, which breaks later tests such as bgp/test_bgpmon.py::test_bgpmon_v6.
+    """
+    current_prefs = get_local_table_rule_prefs(duthost)
+    for family, prefs in expected_prefs.items():
+        if current_prefs[family] == prefs:
+            continue
+        logger.info("Restore the IP%s 'lookup local' rule priority from %s to %s",
+                    family, current_prefs[family], prefs)
+        for pref in prefs:
+            if pref not in current_prefs[family]:
+                duthost.shell("sudo ip {} rule add pref {} table local".format(family, pref))
+        for pref in current_prefs[family]:
+            if pref not in prefs:
+                duthost.shell("sudo ip {} rule del pref {} table local".format(family, pref))
+    pytest_assert(get_local_table_rule_prefs(duthost) == expected_prefs,
+                  "Failed to restore the 'lookup local' rule priorities to {}".format(expected_prefs))
+
+
 @pytest.fixture(scope="module")
 def check_ntp_sync(duthosts, rand_one_dut_hostname):
     duthost = duthosts[rand_one_dut_hostname]
@@ -99,6 +133,7 @@ def setup_mvrf(duthosts, rand_one_dut_hostname, localhost, check_ntp_sync,
     Setup Management vrf configs before the start of testsuite
     """
     duthost = duthosts[rand_one_dut_hostname]
+    local_table_rule_prefs = get_local_table_rule_prefs(duthost)
 
     try:
         logger.info("Configure mgmt vrf")
@@ -146,6 +181,7 @@ def setup_mvrf(duthosts, rand_one_dut_hostname, localhost, check_ntp_sync,
 
     finally:    # Always restore and reload the original config_db.
         restore_config_db(duthost)
+        restore_local_table_rule_prefs(duthost, local_table_rule_prefs)
 
 
 @pytest.fixture()

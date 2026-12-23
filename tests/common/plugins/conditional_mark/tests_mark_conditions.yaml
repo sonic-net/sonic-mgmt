@@ -356,6 +356,50 @@ bfd/test_bfd.py::test_bfd_scale:
       - "release in ['201811', '201911']"
       - "asic_type in ['vs']"
 
+bfd/test_bfd_bgp.py:
+  skip:
+    reason: "BFD for BGP tests run on single-ASIC t0 and t1 topologies. Dual ToR and multi-ASIC are not covered by
+             this module yet."
+    conditions_logical_operator: or
+    conditions:
+      - "is_multi_asic==True"
+      - "'dualtor' in topo_name"
+
+bfd/test_bfd_bgp.py::test_bfdd_restart_bgp_reset:
+  xfail:
+    reason: "bgpd keeps the cached BFD state Up while bfdd is down. When bfdd is back, the first Down of each new
+             session resets BGP once more for every neighbor that re-established BGP while bfdd was down.
+             See https://github.com/sonic-net/sonic-buildimage/issues/31848"
+    conditions:
+      - "https://github.com/sonic-net/sonic-buildimage/issues/31848"
+
+bfd/test_bfd_bgp.py::test_cacl_rule_kept_after_caclmgrd_restart:
+  xfail:
+    reason: "In the default FRR mode, caclmgrd allows BFD only after a HW BFD session is created, so a restart
+             removes the BFD rule. sonic-host-services PR 542 fixes only frrcfgd mode and software_bfd.
+             See https://github.com/sonic-net/sonic-host-services/issues/571"
+    conditions_logical_operator: or
+    conditions:
+      - "release in ['202511', '202605']"
+      - "https://github.com/sonic-net/sonic-host-services/issues/571"
+
+bfd/test_bfd_bgp.py::test_cacl_without_rule:
+  xfail:
+    reason: "In the default FRR mode, caclmgrd allows BFD only after a HW BFD session is created, so BFD to a DUT
+             address that matches an ip2me DROP rule is dropped. sonic-host-services PR 542 fixes only frrcfgd
+             mode and software_bfd. See https://github.com/sonic-net/sonic-host-services/issues/571"
+    conditions_logical_operator: or
+    conditions:
+      - "release in ['202511', '202605']"
+      - "https://github.com/sonic-net/sonic-host-services/issues/571"
+
+bfd/test_bfd_bgp.py::test_timer_change_packet_rate:
+  xfail:
+    reason: "FRR before 10.6 keeps the old transmit interval when the interval increases while the session is Up
+             (fixed in FRRouting/frr PR 20210). See https://github.com/sonic-net/sonic-buildimage/issues/31686"
+    conditions:
+      - "release in ['202511', '202605'] and https://github.com/sonic-net/sonic-buildimage/issues/31686"
+
 bfd/test_bfd_static_route.py:
   skip:
     reason: "Only supported on multi-asic system & Cisco LCs."
@@ -5507,9 +5551,9 @@ snappi_tests/gcu/test_gcu_port_speed_upgrade.py:
 
 snappi_tests/lacp:
   skip:
-    reason: "Skipping snappi lacp on 2025, 202605 and 202608 releases"
+    reason: "Skipping snappi lacp on 2025, 202605, 202608 and 202611 releases"
     conditions:
-      - "'2025' in release or '202605' in release or '202608' in release"
+      - "'2025' in release or '202605' in release or '202608' in release or '202611' in release"
 
 snappi_tests/packet_trimming:
   skip:
@@ -6532,8 +6576,16 @@ watermark:
     reason: "Watermark tests are only supported on certain physical testbeds."
     conditions_logical_operator: OR
     conditions:
-      - "asic_type in ['vs', 'cisco-8000']"
+      - "asic_type in ['vs']"
+      - "asic_type in ['cisco-8000'] and platform not in ['x86_64-8101_32fh_o-r0', 'x86_64-8102_64h_o-r0']"
+      - "asic_type in ['cisco-8000'] and topo_type not in ['t1']"
       - "asic_type in ['mellanox'] and 'sn5640' not in hwsku.lower()"
+
+watermark/test_pg_watermark.py:
+  skip:
+    reason: "The PG buffer size estimates of this test do not apply to the VOQ buffer allocation of Cisco-8000. PG shared watermarks on Cisco-8000 are covered by qos/test_qos_sai.py."
+    conditions:
+      - "asic_type in ['cisco-8000']"
 
 #######################################
 #####             wol            #####
