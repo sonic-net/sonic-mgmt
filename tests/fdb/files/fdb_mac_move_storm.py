@@ -2,8 +2,8 @@
 """Sustained MAC-move storm sender used by tests/fdb/test_fdb_mac_move.py.
 
 Sends ARP request packets with a rotating pool of source MAC addresses
-alternately on two PTF interfaces, generating a continuous stream of
-FDB MAC-move events on the DUT to drive syncd CPU load.
+round-robin across two or more PTF interfaces, generating a continuous stream
+of FDB MAC-move events on the DUT to drive syncd CPU load.
 
 Uses raw AF_PACKET sockets and pre-built byte buffers for performance.
 Exits cleanly on SIGTERM / SIGINT.
@@ -62,8 +62,9 @@ def _stop(_signum, _frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--iface-a", required=True)
-    parser.add_argument("--iface-b", required=True)
+    parser.add_argument("--ifaces", required=True,
+                        help="comma-separated list of at least two PTF interfaces; "
+                             "every source MAC is sent on each of them in turn")
     parser.add_argument("--router-mac", required=True,
                         help="DUT router MAC used as eth_dst on the ARP packets")
     parser.add_argument("--num-macs", type=int, default=1000,
@@ -75,7 +76,7 @@ def main():
     parser.add_argument("--vlan-tag", type=int, default=None,
                         help="if set, insert an 802.1Q tag with this VID on every frame")
     parser.add_argument("--pps", type=float, default=0.0,
-                        help="aggregate send rate limit in packets/second across both "
+                        help="aggregate send rate limit in packets/second across all "
                              "interfaces; 0 means unlimited. MAC_MOVE_GUARD only needs "
                              "threshold/detect_interval moves per second per MAC, and "
                              "pacing keeps the CPU-punted copies of the storm under the "
@@ -83,14 +84,17 @@ def main():
                              "swss container are not overrun.")
     parser.add_argument("--side-dwell", type=float, default=0.0,
                         help="minimum seconds each MAC remains on one interface before "
-                             "moving to the other")
+                             "moving to the next")
     args = parser.parse_args()
+
+    ifaces = [i.strip() for i in args.ifaces.split(",") if i.strip()]
+    if len(ifaces) < 2:
+        parser.error("--ifaces needs at least two interfaces to produce MAC moves")
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
-    sock_a = open_raw_socket(args.iface_a)
-    sock_b = open_raw_socket(args.iface_b)
+    socks = [open_raw_socket(i) for i in ifaces]
 
     base_int = int(args.mac_base.replace(":", ""), 16)
     pkts = [
@@ -101,13 +105,18 @@ def main():
     n = len(pkts)
 
     sys.stdout.write(
-        "storm started: iface_a={} iface_b={} num_macs={} router_mac={} vlan_tag={} "
-        "pps={} side_dwell={}\n".format(
-            args.iface_a, args.iface_b, n, args.router_mac, args.vlan_tag,
+        "storm started: ifaces={} num_macs={} router_mac={} vlan_tag={} pps={} "
+        "side_dwell={}\n".format(
+            ",".join(ifaces), n, args.router_mac, args.vlan_tag,
             args.pps if args.pps > 0 else "unlimited", args.side_dwell))
     sys.stdout.flush()
 
-    round_period = (2.0 * n / args.pps) if args.pps > 0 else 0.0
+    # One round sends every MAC on every interface (len(socks) * n frames) and,
+    # counting the wrap back to the first interface, produces len(socks) MAC
+    # moves per MAC on the DUT. The round period that yields the requested
+    # frame rate is (len(socks) * n) / pps. Pacing per round rather than per
+    # packet keeps the per-frame cost negligible.
+    round_period = (float(len(socks)) * n / args.pps) if args.pps > 0 else 0.0
     side_period = max((float(n) / args.pps) if args.pps > 0 else 0.0,
                       args.side_dwell)
 
@@ -116,7 +125,9 @@ def main():
     next_round = time.time()
     while _running:
         if args.side_dwell > 0:
-            for sock in (sock_a, sock_b):
+            # Send every MAC on one interface, then hold for side_period so the
+            # DUT sees each side before the MACs move to the next interface.
+            for sock in socks:
                 for i in range(n):
                     if not _running:
                         break
@@ -131,22 +142,26 @@ def main():
                     # cannot shorten the requested exposure time.
                     time.sleep(side_period)
         else:
+            # One round: each MAC is sent on every interface in turn, producing
+            # len(ifaces) FDB MAC-move events per MAC per round on the DUT.
             next_round += round_period
             for i in range(n):
                 if not _running:
                     break
-                try:
-                    sock_a.send(pkts[i])
-                    sock_b.send(pkts[i])
-                    sent += 2
-                except OSError as e:
-                    sys.stderr.write("send error on mac index {}: {}\n".format(i, e))
-                    time.sleep(0.01)
+                for sock in socks:
+                    try:
+                        sock.send(pkts[i])
+                        sent += 1
+                    except OSError as e:
+                        sys.stderr.write("send error on mac index {}: {}\n".format(i, e))
+                        time.sleep(0.01)
             if round_period:
                 delay = next_round - time.time()
                 if delay > 0:
                     time.sleep(delay)
                 elif delay < -round_period:
+                    # Fell behind by more than one full round; re-anchor instead of
+                    # bursting to catch up.
                     next_round = time.time()
         now = time.time()
         elapsed = now - last_report
@@ -156,8 +171,8 @@ def main():
             sent = 0
             last_report = now
 
-    sock_a.close()
-    sock_b.close()
+    for sock in socks:
+        sock.close()
     sys.stdout.write("storm stopped\n")
     sys.stdout.flush()
 
