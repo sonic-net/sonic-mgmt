@@ -534,6 +534,9 @@ r, ".* ERR syncd\d*#syncd: :- initAttrData: PORT_PHY_SERDES_ATTR: port_serdes_ri
 # Ignore loganalyzer add marker logs in case the test name matches an error pattern
 r, ".*INFO.*ansible.*loganalyzer.py.*--action add.*marker.*"
 
+# Ignore .ERR in mktemp and copy staging paths only in Ansible INFO invocation records.
+r, "^(?:\d{4} )?(?:[A-Z][a-z]{2} +\d+ )?\S+ \S+ INFO \S+: ansible-\S+ Invoked with .*/(?:tmp|\.source)\.ERR\w+"
+
 # ignore journalctl tac_connect_single and nss_tacplus errors during config reload
 # TACACS+ is temporarily unreachable while the SONiC network stack restarts
 r, ".* ERR journalctl: tac_connect_single: connection failed with .*Transport endpoint is not connected"
