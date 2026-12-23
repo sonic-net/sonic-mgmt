@@ -522,24 +522,26 @@ def clear_and_check_queue_watermarks(duthost, ports, queue_id, watermark_type, s
                                      burst_threshold):
     """
     The clear check of a queue on cisco-8000 (see clear_watermarks()). It clears and checks a second time only when
-    every read of the check shows what a watermark poll wrote back after a clear that took effect.
+    every read of the check shows what a watermark poll writes back.
 
-    `sonic-clear` sets the stored user or persistent watermark to 0. The watermark counters are polled read-and-clear
-    (every 60 s by default), and each poll writes the larger of the stored value and what the queue held since the
-    previous poll. On cisco-8000 any packet that a queue transmitted since the previous poll reads as at least the
-    lowest quantized level (see QSharedWatermarkQuantizedTest in tests/saitests/py3/sai_qos_tests.py), and the DUT's
-    own control traffic does that on its queue on every port that is up. A check that reads across a poll then reads
-    that level although the clear worked.
+    `sonic-clear` only publishes a request; orchagent then sets the stored user or persistent watermark to 0. The
+    watermark counters are polled read-and-clear (every 60 s by default), and each poll writes the larger of the
+    stored value and what the queue held since the previous poll. On cisco-8000 any packet that a queue transmitted
+    since the previous poll reads as at least the lowest quantized level (see QSharedWatermarkQuantizedTest in
+    tests/saitests/py3/sai_qos_tests.py), and the DUT's own control traffic does that on its queue on every port that
+    is up. A check that reads across a poll then reads that level although the clear worked.
 
-    So the clear command also reads the stored value of this queue on every port, in one call right after the clear
-    (if that read fails, there is no evidence). The clear and the check are repeated once only if that value was 0 on
-    every tested port, and every read of the check gave on each tested port a number that is 0 or exactly the lowest
-    non-zero value of the same queue on the other ports whose stored value was 0 right after the clear too, at least
-    one tested port above 0, the sum below burst_threshold (the level that the test's own burst must reach), the
-    same level in every read, and no tested value lower than in the read before (one write-back at one level). Every
-    read of the second check must give numbers. Otherwise the check fails with its usual message. Not told apart: a
-    tested port written after the clear at exactly the level that the poll wrote on those other ports; the second
-    check must still read 0.
+    So the clear command also reads the stored value of this queue on every port, in one call as soon as `sonic-clear`
+    returns (if that read fails, there is no evidence). The read shows the stored value at that moment, not that this
+    clear was applied: if orchagent has not applied it yet, the read shows the old value and the check stays the
+    single clear and check; a value that was 0 before the clear reads 0 as well. The clear and the check are repeated
+    once only if that value was 0 on every tested port, and every read of the check gave on each tested port a number
+    that is 0 or exactly the lowest non-zero value of the same queue on the other ports whose stored value read 0 in
+    the same probe, at least one tested port above 0, the sum below burst_threshold (the level that the test's own
+    burst must reach), the same level in every read, and no tested value lower than in the read before (one
+    write-back at one level). The second check must then read 0, with a number in every read: that shows a clear
+    taking the written-back value to 0. Otherwise the check fails with its usual message. Not told apart: a tested
+    port written after the clear at exactly the level that the poll wrote on those other ports.
     """
     watermark_str = WATERMARK_TYPE_TO_STR[watermark_type]
     column = f"{column_prefix}{queue_id}"
@@ -562,7 +564,7 @@ def clear_and_check_queue_watermarks(duthost, ports, queue_id, watermark_type, s
         return int(value) if value.isascii() and value.isdigit() else None
 
     def level(read):
-        # The lowest non-zero value of the queue on the other ports whose stored value was 0 right after the clear.
+        # The lowest non-zero value of the queue on the other ports whose stored value read 0 in the probe.
         found = [number(read, port) for port in (read if isinstance(read, dict) else {})
                  if port not in ports and stored.get(port) == "0"]
         return min([value for value in found if value], default=None)
