@@ -32,6 +32,8 @@ pytestmark = [
 
 logger = logging.getLogger(__name__)
 
+_CACL_STATE_DELIMITER = "__SONIC_MGMT_CACL_STATE_SPLIT__"
+
 
 def get_cacl_tables(duthost, ip_netns_namespace_prefix):
     """Get acl control plane tables
@@ -50,6 +52,108 @@ def get_iptable_rules(duthost, ip_netns_namespace_prefix):
     pytest_assert(not output['rc'], "'{}' failed with rc={}".format(cmds, output['rc']))
     rules_chain = output['stdout'].splitlines()
     return rules_chain
+
+
+def get_cacl_state(duthost, ip_netns_namespace_prefix):
+    """Fetch iptables rules and CTRLPLANE ACL table names in one remote call."""
+    cmds = (
+        "{prefix} iptables -S && printf '%s\\n' '{delim}' && "
+        "acl_out=$({prefix} show acl table) && "
+        "printf '%s\\n' \"$acl_out\" | grep -w CTRLPLANE | awk '{{print $1}}'"
+    ).format(prefix=ip_netns_namespace_prefix, delim=_CACL_STATE_DELIMITER)
+    output = duthost.shell(cmds)
+    pytest_assert(not output['rc'], "'{}' failed with rc={}".format(cmds, output['rc']))
+    stdout_lines = output['stdout'].splitlines()
+    pytest_assert(
+        _CACL_STATE_DELIMITER in stdout_lines,
+        "Missing CACL state delimiter in combined snapshot output",
+    )
+    split_idx = stdout_lines.index(_CACL_STATE_DELIMITER)
+    iptable_rules = stdout_lines[:split_idx]
+    cacl_tables = [line for line in stdout_lines[split_idx + 1:] if line]
+    return iptable_rules, cacl_tables
+
+
+class _CaclBaselineCache(object):
+    """Module-scoped cache for verified clean CACL baseline snapshots and checkpoint.
+
+    Reuses the GCU checkpoint and baseline (iptables, CACL tables) snapshot
+    across consecutive tests only when:
+    - the target (duthost, namespace prefix, BMC FEATURE.redfish state) is unchanged, AND
+    - the previous test's rollback and post-rollback verification succeeded cleanly.
+
+    Any key change, rollback/reload failure, or verification failure invalidates
+    the cache so the next test captures a fresh snapshot and checkpoint.
+    Module teardown always deletes any active checkpoint.
+    """
+
+    def __init__(self):
+        self.duthost = None
+        self.key = None
+        self.iptable_rules = None
+        self.cacl_tables = None
+        self.checkpoint_active = False
+        self.verified_clean = False
+
+    def _clear_state(self):
+        self.duthost = None
+        self.key = None
+        self.iptable_rules = None
+        self.cacl_tables = None
+        self.checkpoint_active = False
+        self.verified_clean = False
+
+    def invalidate(self, delete_remote=True, ignore_delete_errors=False):
+        duthost = self.duthost
+        active = self.checkpoint_active
+        self._clear_state()
+        if delete_remote and active and duthost is not None:
+            try:
+                delete_checkpoint(duthost)
+            except (Exception, pytest.fail.Exception) as exc:
+                if not ignore_delete_errors:
+                    raise
+                logger.warning("Ignoring checkpoint cleanup error during error path: %s", exc)
+
+    def ensure_baseline(self, duthost, ip_netns_namespace_prefix, baseline_key):
+        if (
+            self.verified_clean
+            and self.checkpoint_active
+            and self.duthost is duthost
+            and self.key == baseline_key
+        ):
+            # Mark unverified until this test's teardown completes rollback + verification.
+            self.verified_clean = False
+            logger.info("Reusing verified CACL baseline checkpoint and snapshot for key=%s", baseline_key)
+            return list(self.iptable_rules), list(self.cacl_tables)
+
+        if self.checkpoint_active:
+            self.invalidate(delete_remote=True)
+        else:
+            self._clear_state()
+
+        iptable_rules, cacl_tables = get_cacl_state(duthost, ip_netns_namespace_prefix)
+        create_checkpoint(duthost)
+        self.duthost = duthost
+        self.key = baseline_key
+        self.iptable_rules = tuple(iptable_rules)
+        self.cacl_tables = tuple(cacl_tables)
+        self.checkpoint_active = True
+        self.verified_clean = False
+        return iptable_rules, cacl_tables
+
+    def mark_verified_clean(self):
+        if self.checkpoint_active:
+            self.verified_clean = True
+
+
+@pytest.fixture(scope="module")
+def _cacl_baseline_cache(restore_test_env):
+    cache = _CaclBaselineCache()
+    try:
+        yield cache
+    finally:
+        cache.invalidate(delete_remote=True)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -95,7 +199,8 @@ def disable_port_toggle(duthosts, tbinfo, restore_test_env):
 
 @pytest.fixture(autouse=True)
 def setup_env(request, duthosts, rand_one_dut_front_end_hostname,
-              enum_rand_one_frontend_asic_index, ip_netns_namespace_prefix):
+              enum_rand_one_frontend_asic_index, ip_netns_namespace_prefix,
+              _cacl_baseline_cache):
     """
     Setup/teardown fixture for acl config
     Args:
@@ -110,10 +215,11 @@ def setup_env(request, duthosts, rand_one_dut_front_end_hostname,
     if request.node.originalname == "test_cacl_redfish_feature_gating" and not duthost.is_bmc():
         pytest.skip("REDFISH CACL gating test requires a BMC DUT")
 
-    original_iptable_rules = get_iptable_rules(duthost, ip_netns_namespace_prefix)
-    original_cacl_tables = get_cacl_tables(duthost, ip_netns_namespace_prefix)
-
-    create_checkpoint(duthost)
+    redfish_state = _get_redfish_feature_state(duthost) if duthost.is_bmc() else None
+    baseline_key = (duthost.hostname, ip_netns_namespace_prefix, redfish_state)
+    original_iptable_rules, original_cacl_tables = _cacl_baseline_cache.ensure_baseline(
+        duthost, ip_netns_namespace_prefix, baseline_key
+    )
 
     yield
 
@@ -121,25 +227,49 @@ def setup_env(request, duthosts, rand_one_dut_front_end_hostname,
         logger.info("Rolled back to original checkpoint")
         rollback_or_reload(duthost)
 
-        pytest_assert(wait_until(5, 1, 0, check_original_and_current_iptable_rule,
-                                 duthost, original_iptable_rules, ip_netns_namespace_prefix),
-                      "The current iptable rules doesn't match the original one")
-
-        current_cacl_tables = get_cacl_tables(duthost, ip_netns_namespace_prefix)
-        logger.info("original cacl tables: {}, current cacl tables: {}".format(
-            original_cacl_tables, current_cacl_tables)
-        )
-        cacl_tables_diff = [
-            li for li in difflib.ndiff(original_cacl_tables, current_cacl_tables) if li[0] != ' '
-        ]
-        logger.info("cacl_tables_diff {}".format(cacl_tables_diff))
         pytest_assert(
-            set(original_cacl_tables) == set(current_cacl_tables),
-            "cacl tables are not suppose to change after test. diff: {}".format(
-                cacl_tables_diff)
+            wait_until(
+                5, 1, 0,
+                check_original_and_current_cacl_state,
+                duthost, original_iptable_rules, original_cacl_tables, ip_netns_namespace_prefix,
+            ),
+            "The current iptable rules or cacl tables don't match the original ones",
         )
-    finally:
-        delete_checkpoint(duthost)
+    except BaseException:
+        _cacl_baseline_cache.invalidate(delete_remote=True, ignore_delete_errors=True)
+        raise
+    else:
+        _cacl_baseline_cache.mark_verified_clean()
+
+
+def check_original_and_current_cacl_state(duthost, original_iptable_rules, original_cacl_tables,
+                                          ip_netns_namespace_prefix):
+    current_iptable_rules, current_cacl_tables = get_cacl_state(duthost, ip_netns_namespace_prefix)
+    logger.info("original iptable rules: {}, current iptable rules: {}".format(
+        original_iptable_rules, current_iptable_rules)
+    )
+    iptable_rules_diff = [
+        li for li in difflib.ndiff(original_iptable_rules, current_iptable_rules) if li[0] != ' '
+    ]
+    logger.info("iptable_rules_diff {}".format(iptable_rules_diff))
+
+    logger.info("original cacl tables: {}, current cacl tables: {}".format(
+        original_cacl_tables, current_cacl_tables)
+    )
+    cacl_tables_diff = [
+        li for li in difflib.ndiff(original_cacl_tables, current_cacl_tables) if li[0] != ' '
+    ]
+    logger.info("cacl_tables_diff {}".format(cacl_tables_diff))
+
+    iptables_match = set(original_iptable_rules) == set(current_iptable_rules)
+    tables_match = set(original_cacl_tables) == set(current_cacl_tables)
+
+    if not iptables_match:
+        logger.error(f"iptable rules are not suppose to change after test. diff: {iptable_rules_diff}")
+    if not tables_match:
+        logger.error(f"cacl tables are not suppose to change after test. diff: {cacl_tables_diff}")
+
+    return iptables_match and tables_match
 
 
 def check_original_and_current_iptable_rule(duthost, original_iptable_rules, ip_netns_namespace_prefix):
@@ -1043,12 +1173,12 @@ def test_cacl_redfish_feature_gating(rand_selected_front_end_dut, enum_rand_one_
 
         # Runtime enable: the rule should appear once caclmgrd processes the FEATURE event.
         duthost.shell("config feature state redfish enabled")
-        pytest_assert(wait_until(30, 5, 0, redfish_rule_present),
+        pytest_assert(wait_until(30, 1, 0, redfish_rule_present),
                       "REDFISH tcp/443 rule was not programmed after enabling FEATURE.redfish")
 
         # Runtime disable: the rule should be removed again.
         duthost.shell("config feature state redfish disabled")
-        pytest_assert(wait_until(30, 5, 0, lambda: not redfish_rule_present()),
+        pytest_assert(wait_until(30, 1, 0, lambda: not redfish_rule_present()),
                       "REDFISH tcp/443 rule was not removed after disabling FEATURE.redfish")
     finally:
         # Restore the original feature state (setup_env rolls back the ACL config).
