@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import os
 import re
@@ -78,6 +79,17 @@ ACTION_STOP = "stop"
 WAIT_TIMEOUT = 120
 TCPDUMP_WAIT_TIMEOUT = 20
 LOCAL_PCAP_FILE_TEMPLATE = "%s_dump.pcap"
+
+
+def nhg_crm_headroom_percent(value):
+    """Validate the percentage supplied to the BGP scale command-line option."""
+    try:
+        headroom_percent = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("NHG CRM headroom must be an integer from 0 to 100")
+    if not 0 <= headroom_percent <= 100:
+        raise argparse.ArgumentTypeError("NHG CRM headroom must be from 0 to 100")
+    return headroom_percent
 
 
 def apply_bgp_config(duthost, template_name):
