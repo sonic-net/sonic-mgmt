@@ -168,7 +168,13 @@ def test_apply_certs_can_use_checkpoint_created_by_caller(apply_certs):
 @pytest.fixture
 def session_fixture():
     # The session-scoped setup_gnmi_server fixture from tests/conftest.py, undecorated.
-    gnmi_setup = Mock()
+    gnmi_setup = SimpleNamespace(
+        create_certificates=Mock(),
+        copy_certificates_to_dut=Mock(),
+        gu_utils=SimpleNamespace(create_checkpoint=Mock()),
+        apply_certs=Mock(),
+        remove_certs=Mock(),
+    )
     options = {"--disable_sai_validation": False, "--gnmi_insecure": False}
     request = SimpleNamespace(config=SimpleNamespace(getoption=options.get))
     namespace = {"gnmi_setup": gnmi_setup, "logger": Mock(), "pathlib": __import__("pathlib")}
@@ -186,7 +192,7 @@ def test_session_setup_restores_dut_when_apply_certs_fails(session_fixture):
 
     with pytest.raises(pytest.fail.Exception, match="not ready"):
         next(session_fixture.run())
-    session_fixture.gnmi_setup.create_checkpoint.assert_called_once_with(
+    session_fixture.gnmi_setup.gu_utils.create_checkpoint.assert_called_once_with(
         session_fixture.dut, "before-applying-gnmi-certs")
     session_fixture.gnmi_setup.remove_certs.assert_called_once_with(
         session_fixture.dut, "before-applying-gnmi-certs")
@@ -196,7 +202,7 @@ def test_session_setup_restores_dut_when_apply_certs_fails(session_fixture):
 
 
 def test_session_setup_does_not_rollback_when_checkpoint_creation_fails(session_fixture):
-    session_fixture.gnmi_setup.create_checkpoint.side_effect = pytest.fail.Exception("checkpoint failed")
+    session_fixture.gnmi_setup.gu_utils.create_checkpoint.side_effect = pytest.fail.Exception("checkpoint failed")
 
     with pytest.raises(pytest.fail.Exception, match="checkpoint failed"):
         next(session_fixture.run())
@@ -210,7 +216,7 @@ def test_session_setup_waits_with_cert_path_and_restores_on_teardown(session_fix
     dut, cert_path = next(fixture)
     session_fixture.gnmi_setup.apply_certs.assert_called_once_with(
         dut, "before-applying-gnmi-certs", cert_path, create_checkpoint=False)
-    session_fixture.gnmi_setup.create_checkpoint.assert_called_once_with(
+    session_fixture.gnmi_setup.gu_utils.create_checkpoint.assert_called_once_with(
         dut, "before-applying-gnmi-certs")
     session_fixture.gnmi_setup.remove_certs.assert_not_called()
     with pytest.raises(StopIteration):

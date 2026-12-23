@@ -4244,7 +4244,7 @@ def setup_gnmi_server(request, localhost, duthost, build_gnmi_stubs):
         gnmi_setup.copy_certificates_to_dut(cert_path, duthost)
         # Create the checkpoint before arming rollback cleanup. If checkpoint creation fails,
         # do not let cleanup roll back to a stale checkpoint with the same name.
-        gnmi_setup.create_checkpoint(duthost, checkpoint_name)
+        gnmi_setup.gu_utils.create_checkpoint(duthost, checkpoint_name)
         try:
             gnmi_setup.apply_certs(duthost, checkpoint_name, cert_path, create_checkpoint=False)
             yield duthost, cert_path
