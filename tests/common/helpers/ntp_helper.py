@@ -106,11 +106,11 @@ def setup_ntp_context(ptfhost, duthost, ptf_use_ipv6):
     # setup ntp on dut to sync with ntp server
     config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
     ntp_servers = config_facts.get('NTP_SERVER', {})
-    for ntp_server in ntp_servers:
-        duthost.command("config ntp del %s" % ntp_server)
-
-    duthost.command("config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "",
-                    ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip))
+    _change_ntp_servers(
+        duthost,
+        ["config ntp del %s" % ntp_server for ntp_server in ntp_servers] +
+        ["config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "",
+                                   ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip)])
 
     try:
         yield
@@ -118,6 +118,33 @@ def setup_ntp_context(ptfhost, duthost, ptf_use_ipv6):
         restore_ntp_context(
             ptfhost, duthost, ptf_use_ipv6, ntp_conf_path, ntp_service_name,
             ntp_servers, ntp_add_iburst_present, ntp_conf_backup_path)
+
+
+def _change_ntp_servers(duthost, commands):
+    """Run 'config ntp' commands on the DUT, waiting for the NTP service to restart after each one.
+
+    hostcfgd restarts the NTP service in the background after every change. If the next change, or a
+    restart done by the test, overlaps with that restart, chrony can get killed while starting, or be
+    left running without any server.
+    """
+    ntp_service = "chrony" if get_ntp_daemon_in_use(duthost) == NtpDaemon.CHRONY else "ntp"
+
+    def get_service_state():
+        output = duthost.command("systemctl show %s -p ActiveState -p InvocationID" % ntp_service)
+        return dict(line.split("=", 1) for line in output["stdout_lines"])
+
+    def is_restarted(old_invocation_id):
+        state = get_service_state()
+        return state["ActiveState"] == "active" and state["InvocationID"] != old_invocation_id
+
+    for command in commands:
+        # Clear systemd's start counter, so that these restarts can't add up to the start rate limit.
+        duthost.command("systemctl reset-failed %s" % ntp_service, module_ignore_errors=True)
+        invocation_id = get_service_state()["InvocationID"]
+        duthost.command(command)
+        if not wait_until(30, 1, 0, is_restarted, invocation_id):
+            logger.warning("%s on %s did not restart within 30 seconds of '%s'",
+                           ntp_service, duthost.hostname, command)
 
 
 def restore_ntp_context(
@@ -134,9 +161,11 @@ def restore_ntp_context(
     ptfhost.command("mv -f {} {}".format(ntp_conf_backup_path, ntp_conf_path))
 
     # reset ntp client configuration
-    duthost.command("config ntp del %s" % (ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip))
-    for ntp_server in ntp_servers:
-        duthost.command("config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "", ntp_server))
+    _change_ntp_servers(
+        duthost,
+        ["config ntp del %s" % (ptfhost.mgmt_ipv6 if ptf_use_ipv6 else ptfhost.mgmt_ip)] +
+        ["config ntp add %s %s" % ("--iburst" if ntp_add_iburst_present else "", ntp_server)
+         for ntp_server in ntp_servers])
     # The time jump leads to exception in lldp_syncd. The exception has been handled by lldp_syncd,
     # but it will leave error messages in syslog, which will cause subsequent test cases to fail.
     # So we need to wait for a while to make sure the error messages are flushed.
