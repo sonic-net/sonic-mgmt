@@ -32,51 +32,97 @@ pytest: tests/dhcp_relay/test_dhcp_relay_negative.py.
    IPv4 tot_len IHL+4, Invalid UDP syslog. Padded to 60 B min TX. L2 runt: pytest.skip
    test_dhcp_relay_negative_malformed_client_frame_l2_runt.
 
-Builds on dhcp_relay_test.DHCPTest.
+Builds on dhcp_relay_test.DHCPTest. Each scenario verifies valid traffic before and
+after its negative probe, using a separate transaction ID for each. No-relay masks identify that
+transaction without requiring the relay to preserve hops, giaddr, options or padding.
 """
 
 import binascii
+import random
 import struct
-import time
 
 import ptf.testutils as testutils
 import ptf.packet as scapy
 from ptf.mask import Mask
-from scapy.packet import Raw
 
 from dhcp_relay_test import DHCPTest
 
 
-class DHCPRelayHopLimitTest(DHCPTest):
-    """
-    Negative test: excessive BOOTP hops must not be relayed toward servers.
-    """
+class DHCPRelayNegativeTest(DHCPTest):
+    """Match a transaction regardless of the relay's header or Option 82 rewrites."""
+
+    server_reply = False
+
+    def setUp(self):
+        super().setUp()
+        self.transaction_id = random.getrandbits(32)
+        self.assertEqual(self.relay_agent, "sonic-relay-agent")
+        self.assertTrue(self.server_port_indices, "No server-facing PTF ports")
+        self._verify_forwarding()
+        # The valid control and negative probe must never share a transaction ID.
+        self.transaction_id = (self.transaction_id + 1) & 0xFFFFFFFF
+
+    def create_dhcp_discover_packet(self, *args, **kwargs):
+        pkt = super().create_dhcp_discover_packet(*args, **kwargs)
+        pkt[scapy.BOOTP].xid = self.transaction_id
+        return pkt
+
+    def _masked_relay(self, op, destination_port):
+        # Only identify the forwarded transaction. Requiring normal hops, giaddr,
+        # Option 82, packet length or padding could hide a wrongly forwarded probe.
+        pkt = (scapy.Ether(src=self.uplink_mac, dst=self.BROADCAST_MAC) / scapy.IP() /
+               scapy.UDP(sport=self.DHCP_SERVER_PORT, dport=destination_port) /
+               scapy.BOOTP(op=op, xid=self.transaction_id,
+                           chaddr=binascii.unhexlify(self.client_mac.replace(":", ""))))
+        pkt = scapy.Ether(bytes(pkt))
+        masked = Mask(pkt, ignore_extra_bytes=True)
+        cared_fields = {
+            scapy.Ether: {"type"},
+            scapy.IP: {"proto"},
+            scapy.UDP: {"sport", "dport"},
+            scapy.BOOTP: {"op", "xid", "chaddr"},
+        }
+        for layer, fields in cared_fields.items():
+            for field in pkt[layer].fields:
+                if field not in fields:
+                    masked.set_do_not_care_scapy(layer, field)
+        return masked
 
     def _masked_relayed_discover(self):
-        dhcp_discover_relayed = self.create_dhcp_discover_relayed_packet()
-        masked_discover = Mask(dhcp_discover_relayed)
-        masked_discover.set_do_not_care_scapy(scapy.Ether, "dst")
+        return self._masked_relay(1, self.DHCP_SERVER_PORT)
 
-        masked_discover.set_do_not_care_scapy(scapy.IP, "version")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "ihl")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "tos")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "len")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "id")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "flags")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "frag")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "ttl")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "proto")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "chksum")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "src")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "dst")
-        masked_discover.set_do_not_care_scapy(scapy.IP, "options")
+    def _masked_relayed_offer(self):
+        return self._masked_relay(2, self.DHCP_CLIENT_PORT)
 
-        masked_discover.set_do_not_care_scapy(scapy.UDP, "chksum")
-        masked_discover.set_do_not_care_scapy(scapy.UDP, "len")
+    def _verify_forwarding(self):
+        """A negative probe is meaningful only if valid traffic uses this path."""
+        self.dataplane.flush()
+        if self.server_reply:
+            pkt = self.create_dhcp_offer_packet()
+            pkt[scapy.BOOTP].xid = self.transaction_id
+            ingress = self.server_port_indices[0]
+            egress = [self.client_port_index]
+            expected = self._masked_relayed_offer()
+        else:
+            pkt = self.create_dhcp_discover_packet(self.dest_mac_address, self.client_udp_src_port)
+            ingress = self.client_port_index
+            egress = self.server_port_indices
+            expected = self._masked_relayed_discover()
+        testutils.send_packet(self, ingress, pkt)
+        count = testutils.count_matched_packets_all_ports(self, expected, egress, timeout=3)
+        self.assertGreater(count, 0, "Valid DHCP control packet was not relayed; cannot validate a drop")
 
-        masked_discover.set_do_not_care_scapy(scapy.BOOTP, "sname")
-        masked_discover.set_do_not_care_scapy(scapy.BOOTP, "file")
-        return masked_discover
+    def _verify_drop(self, expected, ports, wait_sec, description):
+        count = testutils.count_matched_packets_all_ports(self, expected, ports, timeout=wait_sec)
+        self.assertEqual(count, 0, "{}, saw {} packet(s)".format(description, count))
+        # A daemon crash must not satisfy a drop assertion. Use another transaction
+        # so a delayed control/probe packet cannot satisfy the recovery check.
+        self.transaction_id = (self.transaction_id + 1) & 0xFFFFFFFF
+        self._verify_forwarding()
+
+
+class DHCPRelayHopLimitTest(DHCPRelayNegativeTest):
+    """Excessive BOOTP hops must not be relayed toward servers."""
 
     def runTest(self):
         hops = int(self.test_params.get("bootp_hops", 255))
@@ -88,23 +134,20 @@ class DHCPRelayHopLimitTest(DHCPTest):
 
         self.dataplane.flush()
         testutils.send_packet(self, self.client_port_index, dhcp_discover)
-        time.sleep(wait_sec)
 
-        masked_discover = self._masked_relayed_discover()
-        discover_count = testutils.count_matched_packets_all_ports(
-            self, masked_discover, self.server_port_indices)
-
-        self.assertTrue(
-            discover_count == 0,
-            "Expected no relayed DISCOVER on server ports for hops=%s, saw %s packet(s)" % (
-                hops, discover_count))
+        self._verify_drop(
+            self._masked_relayed_discover(), self.server_port_indices, wait_sec,
+            "Expected no relayed DISCOVER on server ports for hops={}".format(hops),
+        )
 
 
-class DHCPRelayMissingCircuitIdTest(DHCPTest):
+class DHCPRelayMissingCircuitIdTest(DHCPRelayNegativeTest):
     """
     DHCPOFFER from server port with Option 82: remote-ID only, no circuit-ID sub-option.
     Expect no relayed OFFER on client PTF port.
     """
+
+    server_reply = True
 
     _VENDOR_CLS_ID = (
         "http://0.0.0.0/this_is_a_very_very_long_path/test.bin".encode("utf-8")
@@ -135,7 +178,7 @@ class DHCPRelayMissingCircuitIdTest(DHCPTest):
             htype=self.DHCP_BOOTP_HTYPE_ETHERNET,
             hlen=self.DHCP_BOOTP_HLEN_ETHERNET,
             hops=0,
-            xid=0,
+            xid=self.transaction_id,
             secs=0,
             flags=self.DHCP_BOOTP_FLAGS_BROADCAST_REPLY,
             ciaddr=self.DEFAULT_ROUTE_IP,
@@ -157,46 +200,16 @@ class DHCPRelayMissingCircuitIdTest(DHCPTest):
         )
         return pkt
 
-    def _masked_relayed_offer(self):
-        dhcp_offer = self.create_dhcp_offer_relayed_packet()
-        masked_offer = Mask(dhcp_offer)
-
-        masked_offer.set_do_not_care_scapy(scapy.IP, "version")
-        masked_offer.set_do_not_care_scapy(scapy.IP, "ihl")
-        masked_offer.set_do_not_care_scapy(scapy.IP, "tos")
-        masked_offer.set_do_not_care_scapy(scapy.IP, "len")
-        masked_offer.set_do_not_care_scapy(scapy.IP, "id")
-        masked_offer.set_do_not_care_scapy(scapy.IP, "flags")
-        masked_offer.set_do_not_care_scapy(scapy.IP, "frag")
-        masked_offer.set_do_not_care_scapy(scapy.IP, "ttl")
-        masked_offer.set_do_not_care_scapy(scapy.IP, "proto")
-        masked_offer.set_do_not_care_scapy(scapy.IP, "chksum")
-        masked_offer.set_do_not_care_scapy(scapy.IP, "options")
-
-        masked_offer.set_do_not_care_scapy(scapy.UDP, "len")
-        masked_offer.set_do_not_care_scapy(scapy.UDP, "chksum")
-
-        masked_offer.set_do_not_care_scapy(scapy.BOOTP, "sname")
-        masked_offer.set_do_not_care_scapy(scapy.BOOTP, "file")
-        return masked_offer
-
     def runTest(self):
         wait_sec = float(self.test_params.get("offer_wait_sec", 3))
 
         self.dataplane.flush()
         bad_offer = self.create_dhcp_offer_option82_no_circuit_id()
         testutils.send_packet(self, self.server_port_indices[0], bad_offer)
-        time.sleep(wait_sec)
 
-        masked_offer = self._masked_relayed_offer()
-        offer_count = testutils.count_matched_packets_all_ports(
-            self, masked_offer, [self.client_port_index]
-        )
-
-        self.assertTrue(
-            offer_count == 0,
-            "Expected no relayed OFFER on client port when Option 82 lacks "
-            "circuit ID; saw %s packet(s)" % offer_count,
+        self._verify_drop(
+            self._masked_relayed_offer(), [self.client_port_index], wait_sec,
+            "Expected no relayed OFFER when Option 82 lacks circuit ID",
         )
 
 
@@ -226,7 +239,7 @@ class DHCPRelayUnknownGiaddrFromServerTest(DHCPRelayMissingCircuitIdTest):
             htype=self.DHCP_BOOTP_HTYPE_ETHERNET,
             hlen=self.DHCP_BOOTP_HLEN_ETHERNET,
             hops=0,
-            xid=0,
+            xid=self.transaction_id,
             secs=0,
             flags=self.DHCP_BOOTP_FLAGS_BROADCAST_REPLY,
             ciaddr=self.DEFAULT_ROUTE_IP,
@@ -253,17 +266,10 @@ class DHCPRelayUnknownGiaddrFromServerTest(DHCPRelayMissingCircuitIdTest):
         self.dataplane.flush()
         offer = self.create_dhcp_offer_unknown_giaddr()
         testutils.send_packet(self, self.server_port_indices[0], offer)
-        time.sleep(wait_sec)
 
-        masked_offer = self._masked_relayed_offer()
-        offer_count = testutils.count_matched_packets_all_ports(
-            self, masked_offer, [self.client_port_index]
-        )
-
-        self.assertTrue(
-            offer_count == 0,
-            "Expected no relayed OFFER on client port for unknown giaddr from server; "
-            "saw %s packet(s)" % offer_count,
+        self._verify_drop(
+            self._masked_relayed_offer(), [self.client_port_index], wait_sec,
+            "Expected no relayed OFFER for unknown giaddr from server",
         )
 
 
@@ -296,7 +302,7 @@ class DHCPRelayMalformedOption82TlvTest(DHCPRelayMissingCircuitIdTest):
             htype=self.DHCP_BOOTP_HTYPE_ETHERNET,
             hlen=self.DHCP_BOOTP_HLEN_ETHERNET,
             hops=0,
-            xid=0,
+            xid=self.transaction_id,
             secs=0,
             flags=self.DHCP_BOOTP_FLAGS_BROADCAST_REPLY,
             ciaddr=self.DEFAULT_ROUTE_IP,
@@ -324,17 +330,10 @@ class DHCPRelayMalformedOption82TlvTest(DHCPRelayMissingCircuitIdTest):
         self.dataplane.flush()
         offer = self.create_dhcp_offer_malformed_option82_tlv()
         testutils.send_packet(self, self.server_port_indices[0], offer)
-        time.sleep(wait_sec)
 
-        masked_offer = self._masked_relayed_offer()
-        offer_count = testutils.count_matched_packets_all_ports(
-            self, masked_offer, [self.client_port_index]
-        )
-
-        self.assertTrue(
-            offer_count == 0,
-            "Expected no relayed OFFER on client port for malformed Option 82 TLV; "
-            "saw %s packet(s)" % offer_count,
+        self._verify_drop(
+            self._masked_relayed_offer(), [self.client_port_index], wait_sec,
+            "Expected no relayed OFFER for malformed Option 82 TLV",
         )
 
 
@@ -366,7 +365,7 @@ class DHCPRelayDiscardRelayFromRelayTest(DHCPRelayHopLimitTest):
             htype=self.DHCP_BOOTP_HTYPE_ETHERNET,
             hlen=self.DHCP_BOOTP_HLEN_ETHERNET,
             hops=hops,
-            xid=0xAABBCCDD,
+            xid=self.transaction_id,
             secs=0,
             flags=self.DHCP_BOOTP_FLAGS_BROADCAST_REPLY,
             ciaddr=self.DEFAULT_ROUTE_IP,
@@ -394,17 +393,10 @@ class DHCPRelayDiscardRelayFromRelayTest(DHCPRelayHopLimitTest):
         self.dataplane.flush()
         pkt = self.create_discover_relay_from_relay()
         testutils.send_packet(self, self.client_port_index, pkt)
-        time.sleep(wait_sec)
 
-        masked_discover = self._masked_relayed_discover()
-        discover_count = testutils.count_matched_packets_all_ports(
-            self, masked_discover, self.server_port_indices
-        )
-
-        self.assertTrue(
-            discover_count == 0,
-            "Expected no relayed DISCOVER on server ports for relay-from-relay "
-            "(giaddr + Option 82) in discard mode; saw %s packet(s)" % discover_count,
+        self._verify_drop(
+            self._masked_relayed_discover(), self.server_port_indices, wait_sec,
+            "Expected no relayed DISCOVER for relay-from-relay in discard mode",
         )
 
 
@@ -433,8 +425,11 @@ class DHCPRelayBadChecksumTest(DHCPRelayHopLimitTest):
         ip_start = eth_len
         ihl = (data[ip_start] & 0x0F) * 4
         udp_start = ip_start + ihl
-        data[udp_start + 6] ^= 0xAB
-        data[udp_start + 7] ^= 0xCD
+        checksum = struct.unpack_from("!H", data, udp_start + 6)[0]
+        corrupted = checksum ^ 0xFFFF
+        if corrupted == 0:
+            corrupted = 1
+        struct.pack_into("!H", data, udp_start + 6, corrupted)
         return bytes(data)
 
     def runTest(self):
@@ -452,19 +447,11 @@ class DHCPRelayBadChecksumTest(DHCPRelayHopLimitTest):
                 "bad_checksum_layer must be 'ip' or 'udp', got %r" % layer)
 
         self.dataplane.flush()
-        pkt = scapy.Ether(wire)
-        testutils.send_packet(self, self.client_port_index, pkt)
-        time.sleep(wait_sec)
+        testutils.send_packet(self, self.client_port_index, wire)
 
-        masked_discover = self._masked_relayed_discover()
-        discover_count = testutils.count_matched_packets_all_ports(
-            self, masked_discover, self.server_port_indices
-        )
-
-        self.assertTrue(
-            discover_count == 0,
-            "Expected no relayed DISCOVER on server ports for bad %s checksum; "
-            "saw %s packet(s)" % (layer.upper(), discover_count),
+        self._verify_drop(
+            self._masked_relayed_discover(), self.server_port_indices, wait_sec,
+            "Expected no relayed DISCOVER for bad {} checksum".format(layer.upper()),
         )
 
 
@@ -522,16 +509,9 @@ class DHCPRelayMalformedClientFrameTest(DHCPRelayBadChecksumTest):
                 "malformed_client_frame must be 'l2_only' or 'partial_udp', got %r" % case)
 
         self.dataplane.flush()
-        testutils.send_packet(self, self.client_port_index, Raw(load=wire))
-        time.sleep(wait_sec)
+        testutils.send_packet(self, self.client_port_index, wire)
 
-        masked_discover = self._masked_relayed_discover()
-        discover_count = testutils.count_matched_packets_all_ports(
-            self, masked_discover, self.server_port_indices
-        )
-
-        self.assertTrue(
-            discover_count == 0,
-            "Expected no relayed DISCOVER on server ports for malformed_client_frame=%s; "
-            "saw %s packet(s)" % (case, discover_count),
+        self._verify_drop(
+            self._masked_relayed_discover(), self.server_port_indices, wait_sec,
+            "Expected no relayed DISCOVER for malformed_client_frame={}".format(case),
         )

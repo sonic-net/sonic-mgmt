@@ -8,7 +8,7 @@ DHCPv4 relay negative tests (dhcp4relay). Pytest module: test_dhcp_relay_negativ
 - Bad IP/UDP checksums: corrupted DISCOVER; no relay + syslog (untagged L2, eth len 14).
 - Unknown giaddr from server: OFFER with giaddr 99.99.99.99, no Option 82; no relay + syslog.
 - Malformed Option 82 TLV: OFFER with truncated sub-option length; no relay + syslog
-  (decode_tlv logs with tag DHCPV4_INFO; source string has typo realy).
+  (decode_tlv logs with tag DHCPV4_INFO; older images spell relay as realy).
 - Malformed client frame — l2_only: L2-only DISCOVER; kernel BPF drop — no syslog; PTF no relay.
 - Malformed client frame — partial_udp: shortened IPv4 tot_len + partial UDP; Invalid UDP syslog.
 - Malformed client frame — l2_runt: pytest.skip (PTF cannot inject true <14 B L2; see PTF doc §7).
@@ -24,9 +24,11 @@ PTF: ansible/roles/test/files/ptftests/py3/dhcp_relay_negative_test.py
 """
 
 import logging
+import shlex
 
 import pytest
 
+from tests.common.dhcp_relay_utils import enable_sonic_dhcpv4_relay_agent  # noqa F401
 from tests.common.fixtures.ptfhost_utils import copy_ptftests_directory  # noqa F401
 from tests.common.dualtor.mux_simulator_control import toggle_all_simulator_ports_to_rand_selected_tor_m  # noqa F401
 from tests.ptf_runner import ptf_runner
@@ -44,6 +46,7 @@ from tests.dhcp_relay.test_dhcp_relay import (
 pytestmark = [
     pytest.mark.topology("t0", "m0"),
     pytest.mark.device_type("vs"),
+    pytest.mark.parametrize("relay_agent", ["sonic-relay-agent"]),
 ]
 
 logger = logging.getLogger(__name__)
@@ -53,7 +56,8 @@ _EXPECT_HOP_DROP_SYSLOG = (
 )
 
 _EXPECT_MISSING_CIRCUIT_SYSLOG = (
-    r".*\[DHCPV4_RELAY\].*Circuit id sub-option is missing in relay agent option from server.*"
+    r".*\[DHCPV4_RELAY\].*(?:Circuit id sub-option is missing|"
+    r"Missing Circuit id sub-option or malformed sub-option) in relay agent option from server.*"
 )
 
 # dhcp4relay.cpp from_client() syslogs at LOG_INFO when agent_relay_mode == discard:
@@ -66,18 +70,18 @@ _EXPECT_BAD_IP_CHKSUM_SYSLOG = (
     r".*\[DHCPV4_RELAY\].*Checksum failed for IP packet from interface.*"
 )
 
-# dhcp4relay.cpp typo: DHCPV4_REALY (not RELAY) in UDP checksum syslog string
+# Accept the legacy tag typo as well as the corrected tag.
 _EXPECT_BAD_UDP_CHKSUM_SYSLOG = (
-    r".*\[DHCPV4_REALY\].*UDP checksum validation is failing.*"
+    r".*\[DHCPV4_(?:RELAY|REALY)\].*UDP checksum validation is failing.*"
 )
 
 _EXPECT_UNKNOWN_GIADDR_SYSLOG = (
     r".*\[DHCPV4_RELAY\].*Failed to find interface attached to address.*"
 )
 
-# dhcp4relay.cpp decode_tlv(): LOG_ERR "[DHCPV4_INFO] Failed to decode realy agent sub-option" (typo: realy)
+# Accept the legacy spelling as well as the corrected decode_tlv() message.
 _EXPECT_MALFORMED_OPT82_TLV_SYSLOG = (
-    r".*Failed to decode realy agent sub-option.*exceeded total option len.*"
+    r".*\[DHCPV4_INFO\].*Failed to decode (?:relay|realy) agent sub-option.*exceeded total option len.*"
 )
 
 _EXPECT_MALFORMED_CLIENT_PARTIAL_UDP_SYSLOG = (
@@ -85,10 +89,52 @@ _EXPECT_MALFORMED_CLIENT_PARTIAL_UDP_SYSLOG = (
 )
 
 
+@pytest.fixture(autouse=True)
+def setup_negative_relay(loganalyzer, rand_one_dut_hostname, relay_agent,
+                         enable_sonic_dhcpv4_relay_agent, testing_config, dut_dhcp_relay_data):  # noqa F811
+    """Use the SONiC relay and allow only the deliberate error messages during teardown."""
+    _, duthost = testing_config
+    pytest_assert(dut_dhcp_relay_data, "No DHCP relay VLANs were found")
+    pytest_assert(
+        check_interface_status(duthost, relay_agent),
+        "dhcp4relay does not appear to be listening",
+    )
+    if loganalyzer:
+        loganalyzer[rand_one_dut_hostname].ignore_regex.extend([
+            _EXPECT_HOP_DROP_SYSLOG,
+            _EXPECT_MISSING_CIRCUIT_SYSLOG,
+            _EXPECT_DISCARD_RELAY_FROM_RELAY_SYSLOG,
+            _EXPECT_BAD_IP_CHKSUM_SYSLOG,
+            _EXPECT_BAD_UDP_CHKSUM_SYSLOG,
+            _EXPECT_UNKNOWN_GIADDR_SYSLOG,
+            _EXPECT_MALFORMED_OPT82_TLV_SYSLOG,
+            _EXPECT_MALFORMED_CLIENT_PARTIAL_UDP_SYSLOG,
+        ])
+
+
+@pytest.fixture
+def dhcp4relay_info_logging(testing_config, setup_negative_relay):
+    """The discard message is INFO; restore the daemon's previous level afterwards."""
+    _, duthost = testing_config
+    cmd = 'sonic-db-cli CONFIG_DB {} "LOGGER|dhcp4relay" LOGLEVEL'
+    previous = duthost.command(cmd.format("HGET"))["stdout"].strip()
+    try:
+        duthost.command(cmd.format("HSET") + " INFO")
+        yield
+    finally:
+        # Deleting the field does not reset an already-running logger's threshold.
+        duthost.command(cmd.format("HSET") + " " + shlex.quote(previous or "NOTICE"))
+        if not previous:
+            duthost.command(cmd.format("HDEL"))
+
+
 def _dhcp_relay_negative_ptf_params(duthost, dhcp_relay, testing_mode):
     """Shared PTF test params for dhcp_relay_negative_test module."""
     return {
         "hostname": duthost.hostname,
+        "relay_agent": "sonic-relay-agent",
+        "host_mac": str(duthost.facts["router_mac"]),
+        "kvm_support": True,
         "client_port_index": dhcp_relay["client_iface"]["port_idx"],
         "other_client_port": repr(dhcp_relay["other_client_ports"]),
         "client_iface_alias": str(dhcp_relay["client_iface"]["alias"]),
@@ -129,17 +175,12 @@ def test_dhcp_relay_negative_hop_limit_exceeded(
     if testing_mode == DUAL_TOR_MODE:
         skip_release(duthost, ["201811", "201911"])
 
-    pytest_assert(
-        check_interface_status(duthost),
-        "dhcp4relay does not appear to be listening; hop-limit check applies to dhcp4relay",
-    )
-
     loganalyzer = LogAnalyzer(ansible_host=duthost, marker_prefix="dhcp_relay_negative_hop_limit")
-    marker = loganalyzer.init()
     loganalyzer.expect_regex = [_EXPECT_HOP_DROP_SYSLOG]
 
     try:
         for dhcp_relay in dut_dhcp_relay_data:
+            marker = loganalyzer.init()
             params = _dhcp_relay_negative_ptf_params(duthost, dhcp_relay, testing_mode)
             params.update({"bootp_hops": 255, "relay_wait_sec": 3})
             ptf_runner(
@@ -148,10 +189,11 @@ def test_dhcp_relay_negative_hop_limit_exceeded(
                 "dhcp_relay_negative_test.DHCPRelayHopLimitTest",
                 platform_dir="ptftests",
                 params=params,
-                log_file="/tmp/dhcp_relay_negative_hop_limit.log",
+                log_file=("/tmp/dhcp_relay_negative_hop_limit.{}.log"
+                          .format(dhcp_relay["downlink_vlan_iface"]["name"])),
                 is_python3=True,
             )
-        loganalyzer.analyze(marker)
+            loganalyzer.analyze(marker)
     except LogAnalyzerError as err:
         logger.error("Syslog did not contain expected dhcp4relay hop-limit drop message")
         raise err
@@ -175,19 +217,14 @@ def test_dhcp_relay_negative_server_offer_missing_circuit_id(
     if testing_mode == DUAL_TOR_MODE:
         skip_release(duthost, ["201811", "201911"])
 
-    pytest_assert(
-        check_interface_status(duthost),
-        "dhcp4relay does not appear to be listening; Option 82 check applies to dhcp4relay",
-    )
-
     loganalyzer = LogAnalyzer(
         ansible_host=duthost, marker_prefix="dhcp_relay_negative_missing_circuit_id"
     )
-    marker = loganalyzer.init()
     loganalyzer.expect_regex = [_EXPECT_MISSING_CIRCUIT_SYSLOG]
 
     try:
         for dhcp_relay in dut_dhcp_relay_data:
+            marker = loganalyzer.init()
             params = _dhcp_relay_negative_ptf_params(duthost, dhcp_relay, testing_mode)
             params.update({"offer_wait_sec": 3})
             ptf_runner(
@@ -196,10 +233,11 @@ def test_dhcp_relay_negative_server_offer_missing_circuit_id(
                 "dhcp_relay_negative_test.DHCPRelayMissingCircuitIdTest",
                 platform_dir="ptftests",
                 params=params,
-                log_file="/tmp/dhcp_relay_negative_missing_circuit_id.log",
+                log_file=("/tmp/dhcp_relay_negative_missing_circuit_id.{}.log"
+                          .format(dhcp_relay["downlink_vlan_iface"]["name"])),
                 is_python3=True,
             )
-        loganalyzer.analyze(marker)
+            loganalyzer.analyze(marker)
     except LogAnalyzerError as err:
         logger.error(
             "Syslog did not contain expected dhcp4relay missing-circuit-id message"
@@ -225,19 +263,14 @@ def test_dhcp_relay_negative_unknown_giaddr_from_server(
     if testing_mode == DUAL_TOR_MODE:
         skip_release(duthost, ["201811", "201911"])
 
-    pytest_assert(
-        check_interface_status(duthost),
-        "dhcp4relay does not appear to be listening",
-    )
-
     loganalyzer = LogAnalyzer(
         ansible_host=duthost, marker_prefix="dhcp_relay_negative_unknown_giaddr"
     )
-    marker = loganalyzer.init()
     loganalyzer.expect_regex = [_EXPECT_UNKNOWN_GIADDR_SYSLOG]
 
     try:
         for dhcp_relay in dut_dhcp_relay_data:
+            marker = loganalyzer.init()
             params = _dhcp_relay_negative_ptf_params(duthost, dhcp_relay, testing_mode)
             params.update(
                 {
@@ -251,10 +284,11 @@ def test_dhcp_relay_negative_unknown_giaddr_from_server(
                 "dhcp_relay_negative_test.DHCPRelayUnknownGiaddrFromServerTest",
                 platform_dir="ptftests",
                 params=params,
-                log_file="/tmp/dhcp_relay_negative_unknown_giaddr.log",
+                log_file=("/tmp/dhcp_relay_negative_unknown_giaddr.{}.log"
+                          .format(dhcp_relay["downlink_vlan_iface"]["name"])),
                 is_python3=True,
             )
-        loganalyzer.analyze(marker)
+            loganalyzer.analyze(marker)
     except LogAnalyzerError as err:
         logger.error(
             "Syslog did not contain expected dhcp4relay unknown-giaddr message"
@@ -279,19 +313,14 @@ def test_dhcp_relay_negative_malformed_option82_tlv(
     if testing_mode == DUAL_TOR_MODE:
         skip_release(duthost, ["201811", "201911"])
 
-    pytest_assert(
-        check_interface_status(duthost),
-        "dhcp4relay does not appear to be listening",
-    )
-
     loganalyzer = LogAnalyzer(
         ansible_host=duthost, marker_prefix="dhcp_relay_negative_malformed_opt82_tlv"
     )
-    marker = loganalyzer.init()
-    loganalyzer.expect_regex = [_EXPECT_MALFORMED_OPT82_TLV_SYSLOG]
+    loganalyzer.expect_regex = [_EXPECT_MALFORMED_OPT82_TLV_SYSLOG, _EXPECT_MISSING_CIRCUIT_SYSLOG]
 
     try:
         for dhcp_relay in dut_dhcp_relay_data:
+            marker = loganalyzer.init()
             params = _dhcp_relay_negative_ptf_params(duthost, dhcp_relay, testing_mode)
             params.update(
                 {
@@ -305,10 +334,11 @@ def test_dhcp_relay_negative_malformed_option82_tlv(
                 "dhcp_relay_negative_test.DHCPRelayMalformedOption82TlvTest",
                 platform_dir="ptftests",
                 params=params,
-                log_file="/tmp/dhcp_relay_negative_malformed_opt82_tlv.log",
+                log_file=("/tmp/dhcp_relay_negative_malformed_opt82_tlv.{}.log"
+                          .format(dhcp_relay["downlink_vlan_iface"]["name"])),
                 is_python3=True,
             )
-        loganalyzer.analyze(marker)
+            loganalyzer.analyze(marker)
     except LogAnalyzerError as err:
         logger.error(
             "Syslog did not contain expected dhcp4relay malformed Option 82 TLV message"
@@ -324,30 +354,26 @@ def test_dhcp_relay_negative_discard_relay_from_relay(
     setup_standby_ports_on_rand_unselected_tor,  # noqa F811
     rand_unselected_dut,  # noqa F811
     toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa F811
+    dhcp4relay_info_logging,
 ):
     """
     Inject DISCOVER with non-zero giaddr and Option 82 (prior relay). With
     agent_relay_mode discard (default), assert no relay to servers and syslog.
-    Fails if relay mode is append or replace.
+    Requires the default discard relay policy.
     """
     testing_mode, duthost = testing_config
 
     if testing_mode == DUAL_TOR_MODE:
         skip_release(duthost, ["201811", "201911"])
 
-    pytest_assert(
-        check_interface_status(duthost),
-        "dhcp4relay does not appear to be listening",
-    )
-
     loganalyzer = LogAnalyzer(
         ansible_host=duthost, marker_prefix="dhcp_relay_negative_discard_relay_from_relay"
     )
-    marker = loganalyzer.init()
     loganalyzer.expect_regex = [_EXPECT_DISCARD_RELAY_FROM_RELAY_SYSLOG]
 
     try:
         for dhcp_relay in dut_dhcp_relay_data:
+            marker = loganalyzer.init()
             params = _dhcp_relay_negative_ptf_params(duthost, dhcp_relay, testing_mode)
             params.update({"relay_wait_sec": 3, "relay_from_relay_hops": 1})
             ptf_runner(
@@ -356,10 +382,11 @@ def test_dhcp_relay_negative_discard_relay_from_relay(
                 "dhcp_relay_negative_test.DHCPRelayDiscardRelayFromRelayTest",
                 platform_dir="ptftests",
                 params=params,
-                log_file="/tmp/dhcp_relay_negative_discard_relay_from_relay.log",
+                log_file=("/tmp/dhcp_relay_negative_discard_relay_from_relay.{}.log"
+                          .format(dhcp_relay["downlink_vlan_iface"]["name"])),
                 is_python3=True,
             )
-        loganalyzer.analyze(marker)
+            loganalyzer.analyze(marker)
     except LogAnalyzerError as err:
         logger.error(
             "Syslog did not contain expected dhcp4relay discard relay-from-relay message"
@@ -382,19 +409,14 @@ def test_dhcp_relay_negative_bad_ip_checksum(
     if testing_mode == DUAL_TOR_MODE:
         skip_release(duthost, ["201811", "201911"])
 
-    pytest_assert(
-        check_interface_status(duthost),
-        "dhcp4relay does not appear to be listening",
-    )
-
     loganalyzer = LogAnalyzer(
         ansible_host=duthost, marker_prefix="dhcp_relay_negative_bad_ip_checksum"
     )
-    marker = loganalyzer.init()
     loganalyzer.expect_regex = [_EXPECT_BAD_IP_CHKSUM_SYSLOG]
 
     try:
         for dhcp_relay in dut_dhcp_relay_data:
+            marker = loganalyzer.init()
             params = _dhcp_relay_negative_ptf_params(duthost, dhcp_relay, testing_mode)
             params.update(
                 {
@@ -409,10 +431,11 @@ def test_dhcp_relay_negative_bad_ip_checksum(
                 "dhcp_relay_negative_test.DHCPRelayBadChecksumTest",
                 platform_dir="ptftests",
                 params=params,
-                log_file="/tmp/dhcp_relay_negative_bad_checksum_ip.log",
+                log_file=("/tmp/dhcp_relay_negative_bad_checksum_ip.{}.log"
+                          .format(dhcp_relay["downlink_vlan_iface"]["name"])),
                 is_python3=True,
             )
-        loganalyzer.analyze(marker)
+            loganalyzer.analyze(marker)
     except LogAnalyzerError as err:
         logger.error(
             "Syslog did not contain expected dhcp4relay bad IP checksum message"
@@ -435,19 +458,14 @@ def test_dhcp_relay_negative_bad_udp_checksum(
     if testing_mode == DUAL_TOR_MODE:
         skip_release(duthost, ["201811", "201911"])
 
-    pytest_assert(
-        check_interface_status(duthost),
-        "dhcp4relay does not appear to be listening",
-    )
-
     loganalyzer = LogAnalyzer(
         ansible_host=duthost, marker_prefix="dhcp_relay_negative_bad_udp_checksum"
     )
-    marker = loganalyzer.init()
     loganalyzer.expect_regex = [_EXPECT_BAD_UDP_CHKSUM_SYSLOG]
 
     try:
         for dhcp_relay in dut_dhcp_relay_data:
+            marker = loganalyzer.init()
             params = _dhcp_relay_negative_ptf_params(duthost, dhcp_relay, testing_mode)
             params.update(
                 {
@@ -462,10 +480,11 @@ def test_dhcp_relay_negative_bad_udp_checksum(
                 "dhcp_relay_negative_test.DHCPRelayBadChecksumTest",
                 platform_dir="ptftests",
                 params=params,
-                log_file="/tmp/dhcp_relay_negative_bad_checksum_udp.log",
+                log_file=("/tmp/dhcp_relay_negative_bad_checksum_udp.{}.log"
+                          .format(dhcp_relay["downlink_vlan_iface"]["name"])),
                 is_python3=True,
             )
-        loganalyzer.analyze(marker)
+            loganalyzer.analyze(marker)
     except LogAnalyzerError as err:
         logger.error(
             "Syslog did not contain expected dhcp4relay bad UDP checksum message"
@@ -473,15 +492,8 @@ def test_dhcp_relay_negative_bad_udp_checksum(
         raise err
 
 
-def test_dhcp_relay_negative_malformed_client_frame_l2_runt(
-    ptfhost,
-    dut_dhcp_relay_data,
-    validate_dut_routes_exist,
-    testing_config,
-    setup_standby_ports_on_rand_unselected_tor,  # noqa F811
-    rand_unselected_dut,  # noqa F811
-    toggle_all_simulator_ports_to_rand_selected_tor_m,  # noqa F811
-):
+@pytest.mark.skip(reason="Linux PTF cannot inject a true Ethernet frame shorter than 14 bytes")
+def test_dhcp_relay_negative_malformed_client_frame_l2_runt():
     """True L2 runt (<14 B) would trigger Invalid Ethernet in dhcp4relay; not injectable on Linux PTF."""
     pytest.skip(
         "Linux PTF TAP rejects Ethernet frames shorter than ~60 B (OSError EINVAL). "
@@ -510,11 +522,6 @@ def test_dhcp_relay_negative_malformed_client_frame_l2_only(
     if testing_mode == DUAL_TOR_MODE:
         skip_release(duthost, ["201811", "201911"])
 
-    pytest_assert(
-        check_interface_status(duthost),
-        "dhcp4relay does not appear to be listening",
-    )
-
     for dhcp_relay in dut_dhcp_relay_data:
         params = _dhcp_relay_negative_ptf_params(duthost, dhcp_relay, testing_mode)
         params.update(
@@ -530,7 +537,8 @@ def test_dhcp_relay_negative_malformed_client_frame_l2_only(
             "dhcp_relay_negative_test.DHCPRelayMalformedClientFrameTest",
             platform_dir="ptftests",
             params=params,
-            log_file="/tmp/dhcp_relay_negative_malformed_client_l2_only.log",
+            log_file=("/tmp/dhcp_relay_negative_malformed_client_l2_only.{}.log"
+                      .format(dhcp_relay["downlink_vlan_iface"]["name"])),
             is_python3=True,
         )
 
@@ -550,19 +558,14 @@ def test_dhcp_relay_negative_malformed_client_frame_partial_udp(
     if testing_mode == DUAL_TOR_MODE:
         skip_release(duthost, ["201811", "201911"])
 
-    pytest_assert(
-        check_interface_status(duthost),
-        "dhcp4relay does not appear to be listening",
-    )
-
     loganalyzer = LogAnalyzer(
         ansible_host=duthost, marker_prefix="dhcp_relay_negative_malformed_partial_udp"
     )
-    marker = loganalyzer.init()
     loganalyzer.expect_regex = [_EXPECT_MALFORMED_CLIENT_PARTIAL_UDP_SYSLOG]
 
     try:
         for dhcp_relay in dut_dhcp_relay_data:
+            marker = loganalyzer.init()
             params = _dhcp_relay_negative_ptf_params(duthost, dhcp_relay, testing_mode)
             params.update(
                 {
@@ -577,10 +580,11 @@ def test_dhcp_relay_negative_malformed_client_frame_partial_udp(
                 "dhcp_relay_negative_test.DHCPRelayMalformedClientFrameTest",
                 platform_dir="ptftests",
                 params=params,
-                log_file="/tmp/dhcp_relay_negative_malformed_client_partial_udp.log",
+                log_file=("/tmp/dhcp_relay_negative_malformed_client_partial_udp.{}.log"
+                          .format(dhcp_relay["downlink_vlan_iface"]["name"])),
                 is_python3=True,
             )
-        loganalyzer.analyze(marker)
+            loganalyzer.analyze(marker)
     except LogAnalyzerError as err:
         logger.error(
             "Syslog did not contain expected dhcp4relay Invalid UDP (malformed partial_udp) message"
