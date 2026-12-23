@@ -272,6 +272,12 @@ arp/test_stress_arp.py::test_ipv4_arp:
       - "'-v6-' in topo_name"
       - "https://github.com/sonic-net/sonic-mgmt/issues/21571 and 't0-isolated-d256u256s2' in topo_name"
 
+arp/test_tagged_arp.py:
+  skip:
+    reason: "The test reads the VLAN config and router MAC from the host namespace, not supported on multi-ASIC DUTs yet"
+    conditions:
+      - "is_multi_asic==True"
+
 arp/test_unknown_mac.py:
   skip:
     reason: "Behavior on cisco-8000 platform for unknown MAC is flooding rather than DROP, hence skipping."
@@ -5624,6 +5630,12 @@ snmp/test_snmp_default_route.py::test_snmp_default_route:
     reason: "Skipping SNMP test because standalone topology has no default routes."
     conditions:
       - "'standalone' in topo_name"
+
+snmp/test_snmp_fdb.py:
+  skip:
+    reason: "The test reads the VLAN config from the host namespace, not supported on multi-ASIC DUTs yet"
+    conditions:
+      - "is_multi_asic==True"
 
 snmp/test_snmp_link_local.py:
   skip:
