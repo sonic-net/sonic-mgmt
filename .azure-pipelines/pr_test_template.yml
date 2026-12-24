@@ -57,6 +57,15 @@ parameters:
   type: string
   default: "sonic-mgmt"
 
+# Independent of SONIC_MGMT_NAME, which selects the job checkout, not the template.
+- name: TEST_PLAN_TEMPLATE_SOURCE
+  type: string
+  default: sonic-mgmt
+  values:
+  - sonic-mgmt
+  - self
+  - caller
+
 # Keys: "dpu_checker","dualtor_checker","dualtor-aa-vpp_checker","dualtor-vpp_checker","multi-asic-t1-lag_checker","t0-2vlans_checker","t0-sonic_checker","t0_checker","t0-vpp_checker","t1-lag-vpp_checker","t1-multi-asic_checker","t1_checker","t2_checker"
 # "multi-asic-t1-lag_checker" is optional; the multi-asic-t1 job uses "t1_checker" without it.
 # Example: {"t0_checker": ["bgp/test_bgp_command.py", "bgp/test_ping_bgp_neighbor.py"], "t1_checker": ["bgp/test_bgp_fact.py"]}
@@ -117,8 +126,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't0_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't0_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 't0_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: false
@@ -135,6 +149,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -161,8 +176,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't0_csonic_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't0_csonic_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 't0_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: true
@@ -179,6 +199,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -209,8 +230,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't0_2vlans_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't0_2vlans_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 't0-2vlans_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: false
@@ -227,6 +253,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -254,8 +281,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't1_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't1_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 't1_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: false
@@ -272,6 +304,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -298,8 +331,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 'dualtor_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 'dualtor_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 'dualtor_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: false
@@ -316,6 +354,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -342,8 +381,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't0_sonic_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't0_sonic_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 't0-sonic_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: false
@@ -360,6 +404,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -391,8 +436,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 'dpu_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 'dpu_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 'dpu_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: false
@@ -409,6 +459,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -441,8 +492,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't1_multi_asic_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't1_multi_asic_job')) }}
     condition: and(not(canceled()), succeeded(), or(contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 't1_checker'), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 'multi-asic-t1-lag_checker')), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: false
@@ -460,6 +516,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -487,8 +544,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't2_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't2_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 't2_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: false
@@ -506,6 +568,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -532,8 +595,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't1_lag_vpp_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't1_lag_vpp_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 't1-lag-vpp_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: false
@@ -550,6 +618,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -578,8 +647,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't0_vpp_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 't0_vpp_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 't0-vpp_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: false
@@ -596,6 +670,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -624,8 +699,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 'dualtor_aa_vpp_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 'dualtor_aa_vpp_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 'dualtor-aa-vpp_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: false
@@ -642,6 +722,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
@@ -671,8 +752,13 @@ jobs:
     - get_impacted_area
     - cancel_previous_test_plan_for_same_pr
     variables:
-      TEST_SCRIPTS: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
-      RUN_BY_INCLUDE_JOBS: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 'dualtor_vpp_job')) }}
+      - template: elastictest-template-source.yml
+        parameters:
+          SOURCE: ${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}
+      - name: TEST_SCRIPTS
+        value: $[ dependencies.get_impacted_area.outputs['SetVariableTask.TEST_SCRIPTS'] ]
+      - name: RUN_BY_INCLUDE_JOBS
+        value: ${{ or(eq(parameters.INCLUDE_JOBS, 'all'), contains(parameters.INCLUDE_JOBS, 'dualtor_vpp_job')) }}
     condition: and(not(canceled()), succeeded(), contains(dependencies.get_impacted_area.outputs['SetVariableTask.PR_CHECKERS'], 'dualtor-vpp_checker'), eq(variables['RUN_BY_INCLUDE_JOBS'], 'True'))
     timeoutInMinutes: ${{ parameters.TIMEOUT_IN_MINUTES_PR_TEST }}
     continueOnError: true
@@ -689,6 +775,7 @@ jobs:
 
       - template: run-test-elastictest-template.yml
         parameters:
+          TEST_PLAN_FROM_SELF: ${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}
           BUILD_REASON: ${{ parameters.BUILD_REASON }}
           RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
           STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}

@@ -24,6 +24,7 @@ stages:
   - stage: Test
     variables:
       - group: SONiC-Elastictest
+      - template: /.azure-pipelines/elastictest-template-source.yml
       - name: inventory
         value: veos_vtb
       - name: testbed_file

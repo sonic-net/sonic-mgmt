@@ -256,3 +256,5 @@ stages:
 
   jobs:
     - template: .azure-pipelines/pr_test_template.yml
+      parameters:
+        TEST_PLAN_TEMPLATE_SOURCE: self

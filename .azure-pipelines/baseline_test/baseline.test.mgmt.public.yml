@@ -52,6 +52,7 @@ stages:
   jobs:
   - template: ../pr_test_template.yml
     parameters:
+      TEST_PLAN_TEMPLATE_SOURCE: self
       BUILD_REASON: ${{ parameters.BUILD_REASON }}
       RETRY_TIMES: ${{ format('{0}', parameters.RETRY_TIMES) }}
       STOP_ON_FAILURE: ${{ format('{0}', parameters.TEST_PLAN_STOP_ON_FAILURE) }}
@@ -65,6 +66,7 @@ stages:
   jobs:
   - template: ../pr_test_template.yml
     parameters:
+      TEST_PLAN_TEMPLATE_SOURCE: self
       BUILD_REASON: ${{ parameters.BUILD_REASON }}
       RETRY_TIMES: ${{ format('{0}', parameters.RETRY_TIMES) }}
       STOP_ON_FAILURE: ${{ format('{0}', parameters.TEST_PLAN_STOP_ON_FAILURE) }}
@@ -78,6 +80,7 @@ stages:
   jobs:
   - template: ../pr_test_template.yml
     parameters:
+      TEST_PLAN_TEMPLATE_SOURCE: self
       BUILD_REASON: ${{ parameters.BUILD_REASON }}
       RETRY_TIMES: ${{ format('{0}', parameters.RETRY_TIMES) }}
       STOP_ON_FAILURE: ${{ format('{0}', parameters.TEST_PLAN_STOP_ON_FAILURE) }}
@@ -91,6 +94,7 @@ stages:
   jobs:
   - template: ../pr_test_template.yml
     parameters:
+      TEST_PLAN_TEMPLATE_SOURCE: self
       BUILD_REASON: ${{ parameters.BUILD_REASON }}
       RETRY_TIMES: ${{ format('{0}', parameters.RETRY_TIMES) }}
       STOP_ON_FAILURE: ${{ format('{0}', parameters.TEST_PLAN_STOP_ON_FAILURE) }}
