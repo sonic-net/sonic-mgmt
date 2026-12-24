@@ -154,6 +154,29 @@ def _git(root, *args):
                           + list(args), check=True, capture_output=True).stdout.decode().strip()
 
 
+# A template expression or macro, which ADO would substitute into the script text.
+STEP_MACRO = r"\$\{\{|\$\(\w+(?:\.\w+)+\)"
+
+
+def _impacted_area_step(display_name):
+    with open(os.path.join(os.path.dirname(__file__), "get-impacted-area.yml")) as f:
+        steps = yaml.safe_load(f)["steps"]
+    step = next(step for step in steps if step.get("displayName") == display_name)
+    assert not re.search(STEP_MACRO, step["script"])
+    return step
+
+
+def _step_env(step, parameters, variables):
+    """The environment of a script step: the variables, as ADO exports them, and the env of the step."""
+    env = dict(os.environ)
+    env.update((name.upper().replace(".", "_"), value) for name, value in variables.items())
+    for name, value in (step.get("env") or {}).items():
+        value = re.sub(r"\$\{\{ parameters\.(\w+) \}\}", lambda match: parameters[match.group(1)], str(value))
+        env[name] = re.sub(r"\$\((\w+(?:\.\w+)+)\)", lambda match: variables[match.group(1)], value)
+        assert not re.search(STEP_MACRO, env[name]), name
+    return env
+
+
 class _Repo(object):
 
     def __init__(self, root):
@@ -548,6 +571,7 @@ class TestOtherFiles:
         "ansible/devutil/devices/sonic.py",
         "azure-pipelines.yml",
         "setup-container.sh",
+        ".azure-pipelines/elastictest-template-source.yml",
         ".azure-pipelines/test_plan.py",
         ".azure-pipelines/impacted_area_testing/get_test_scripts.py",
     ])
@@ -587,13 +611,8 @@ def test_cli_prints_the_selection(repo):
 class TestDiffBase:
 
     @pytest.fixture
-    def script(self):
-        with open(os.path.join(os.path.dirname(__file__), "get-impacted-area.yml")) as f:
-            steps = yaml.safe_load(f)["steps"]
-        script = next(step["script"] for step in steps if step.get("displayName") == "Get diff base")
-        script = script.replace("${{ parameters.BUILD_BRANCH }}", "master")
-        assert "${{" not in script
-        return script
+    def step(self):
+        return _impacted_area_step("Get diff base")
 
     @pytest.fixture
     def commits(self, tmp_path):
@@ -617,18 +636,19 @@ class TestDiffBase:
         # sonic-buildimage runs the PR tests on a sonic-mgmt checkout, whatever its diff is.
         ("refs/pull/1/merge", "0" * 40, ""),
     ])
-    def test_diff_base(self, script, commits, source_branch, source_version, expected):
+    def test_diff_base(self, step, commits, source_branch, source_version, expected):
         root, commit = commits
-        macros = {
+        variables = {
             "VerifyParams.TEST_SCRIPTS": "",
             "VerifyParams.PR_CHECKERS": "",
             "Build.Repository.Name": "sonic-net/sonic-buildimage",
             "Build.SourceBranch": source_branch,
             "Build.SourceVersion": commit.get(source_version, source_version),
         }
-        script = re.sub(r"\$\((\w+(?:\.\w+)+)\)", lambda match: macros[match.group(1)], script)
+        env = _step_env(step, {"BUILD_BRANCH": "master"}, variables)
 
-        result = subprocess.run(["bash", "-c", script], cwd=root, check=True, capture_output=True, text=True)
+        result = subprocess.run(["bash", "-c", step["script"]], cwd=root, check=True, capture_output=True, text=True,
+                                env=env)
 
         assert re.findall(r"##vso\[task\.setvariable variable=DIFF_BASE\](.*)", result.stdout) == \
             [commit.get(expected, expected)]
@@ -640,13 +660,9 @@ class TestDiffBase:
 @pytest.mark.parametrize("build_reason", ["Manual", "PullRequest"])
 def test_impacted_area_step_passes_include_jobs(repo, build_reason):
     """Only the PR builds deduplicate, but INCLUDE_JOBS also reaches the rules in the others."""
-    with open(os.path.join(os.path.dirname(__file__), "get-impacted-area.yml")) as f:
-        steps = yaml.safe_load(f)["steps"]
-    script = next(step["script"] for step in steps if step.get("displayName") == "Get impacted area")
-    script = script.replace("${{ parameters.INCLUDE_JOBS }}", "t0_csonic_job,t1_job")
-    assert "${{" not in script
-    macros = {"VerifyParams.TEST_SCRIPTS": "", "VerifyParams.PR_CHECKERS": "", "Build.Reason": build_reason}
-    script = re.sub(r"\$\((\w+(?:\.\w+)+)\)", lambda match: macros[match.group(1)], script)
+    step = _impacted_area_step("Get impacted area")
+    variables = {"VerifyParams.TEST_SCRIPTS": "", "VerifyParams.PR_CHECKERS": "", "Build.Reason": build_reason}
+    env = _step_env(step, {"INCLUDE_JOBS": "t0_csonic_job,t1_job"}, variables)
     # Run get_test_scripts.py of this folder, without installing its packages.
     stubs = 'sudo() { :; }\npython3() { shift; "%s" "%s" "$@"; }\n' % (
         sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "get_test_scripts.py"))
@@ -654,19 +670,69 @@ def test_impacted_area_step_passes_include_jobs(repo, build_reason):
     repo.commit()
     repo.append("ansible/vars/topo_t0.yml")
     repo.commit()
+    env["DIFF_BASE"] = _git(repo.root, "rev-parse", "HEAD~1")
 
-    result = subprocess.run(["bash", "-c", stubs + script], cwd=repo.root, check=True, capture_output=True, text=True,
-                            env=dict(os.environ, DIFF_BASE=_git(repo.root, "rev-parse", "HEAD~1")))
+    result = subprocess.run(["bash", "-c", stubs + step["script"]], cwd=repo.root, check=True, capture_output=True,
+                            text=True, env=env)
 
+    assert "--include-jobs t0_csonic_job,t1_job" in result.stderr
     encoded = re.findall(r"##vso\[task\.setvariable variable=TEST_SCRIPTS;isOutput=true\](.*)", result.stdout)
     selected = json.loads(gzip.decompress(base64.b64decode(encoded[0])))
     # The cSONiC job, the only enabled job deploying t0, does not fail the build.
     assert "t1_checker" in selected
 
 
+@pytest.mark.parametrize("include_jobs, accepted", [
+    ("all", True),
+    ("ALL", True),
+    ("T0_CSONIC_JOB, T1_Job", True),
+    ("t0_job,t1_job,t2_job,t0_2vlans_job,t0_sonic_job,dualtor_job,dpu_job,t1_multi_asic_job,"
+     "t0_vpp_job,t1_lag_vpp_job,dualtor_aa_vpp_job,dualtor_vpp_job", True),
+    ("t0_job;t1_job", False),
+    ("t0_job,unknown_job", False),
+    ("", False),
+])
+def test_setup_step_checks_include_jobs(tmp_path, include_jobs, accepted):
+    """INCLUDE_JOBS ignores case, as the job conditions do, but only names the PR test jobs."""
+    step = _impacted_area_step("Setup environment")
+    env = _step_env(step, {"BUILD_BRANCH": "master", "INCLUDE_JOBS": include_jobs}, {})
+
+    result = subprocess.run(["bash", "-c", "sudo() { :; }\n" + step["script"]], cwd=str(tmp_path),
+                            capture_output=True, text=True, env=env)
+
+    assert (result.returncode == 0) == accepted, result.stderr
+
+
 # ── The rules match the pipelines ─────────────────────────
 
 class TestPipelines:
+
+    def test_test_plan_source_follows_job_template(self):
+        """Bind every test-plan helper to the template source, independently of the checkout toggle."""
+        with open(os.path.join(PIPELINES, "pr_test_template.yml")) as f:
+            pr_template = yaml.safe_load(f)
+        default = next(p["default"] for p in pr_template["parameters"] if p["name"] == "TEST_PLAN_TEMPLATE_SOURCE")
+        assert default == "sonic-mgmt"
+        self_binding = "${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}"
+        for job in pr_template["jobs"]:
+            for step in job["steps"]:
+                if step.get("template") != "run-test-elastictest-template.yml":
+                    continue
+                assert step["parameters"]["TEST_PLAN_FROM_SELF"] == self_binding
+                assert {
+                    "template": "elastictest-template-source.yml",
+                    "parameters": {"SOURCE": "${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}"},
+                } in job["variables"]
+
+    def test_test_plan_version_is_bound_to_resolved_resource(self):
+        """Use the resource's resolved version, not its ref or the branch under test."""
+        with open(os.path.join(PIPELINES, "elastictest-template-source.yml")) as f:
+            source = yaml.safe_load(f)
+        [binding] = source["variables"]
+        [variables] = binding.values()
+        version = next(v for v in variables if v["name"] == "ELASTICTEST_TEMPLATE_VERSION")
+        assert version["value"] == "$[ resources.repositories['sonic-mgmt'].version ]"
+        assert version["readonly"] is True
 
     @pytest.fixture
     def run_test_steps(self):

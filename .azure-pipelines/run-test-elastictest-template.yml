@@ -208,39 +208,85 @@ parameters:
     type: string
     default: ""
 
+  # True only for a relative include whose job checks out the pipeline's self revision.
+  # Otherwise bind ELASTICTEST_TEMPLATE_{REPO,VERSION} from the importing repository resource.
+  - name: TEST_PLAN_FROM_SELF
+    type: boolean
+    default: false
+
 steps:
+  - script: |
+      set -euo pipefail
+      helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
+      mkdir -m 700 -- "$helper_dir"
+      helper="$helper_dir/test_plan.py"
+
+      if [[ "${PLAN_FROM_SELF,,}" == true ]]; then
+        if [[ ! "${BUILD_SOURCEVERSION:-}" =~ ^[0-9a-fA-F]{40}$ ||
+              "$(git rev-parse --verify HEAD)" != "${BUILD_SOURCEVERSION,,}" ]]; then
+          echo 'TEST_PLAN_FROM_SELF requires a relative template include and the self checkout at Build.SourceVersion.' >&2
+          exit 1
+        fi
+        git show "${BUILD_SOURCEVERSION,,}:.azure-pipelines/test_plan.py" > "$helper.pending"
+      else
+        # A repository ref can move after YAML expansion; use the resolved version, not ref.
+        if [[ "${PLAN_TEMPLATE_REPO,,}" != 'github:sonic-net/sonic-mgmt' ||
+              ! "$PLAN_TEMPLATE_VERSION" =~ ^[0-9a-fA-F]{40}$ ]]; then
+          echo 'Bind ELASTICTEST_TEMPLATE_REPO and ELASTICTEST_TEMPLATE_VERSION to the GitHub resource that supplied this template.' >&2
+          exit 1
+        fi
+        curl --disable --fail --silent --show-error --globoff --location --max-redirs 0 \
+          --output "$helper.pending" -- \
+          "https://raw.githubusercontent.com/sonic-net/sonic-mgmt/$PLAN_TEMPLATE_VERSION/.azure-pipelines/test_plan.py"
+      fi
+
+      test -s "$helper.pending"
+      mv -- "$helper.pending" "$helper"
+    displayName: "Prepare Test Plan Script"
+    env:
+      PLAN_FROM_SELF: ${{ parameters.TEST_PLAN_FROM_SELF }}
+      PLAN_TEMPLATE_REPO: $(ELASTICTEST_TEMPLATE_REPO)
+      PLAN_TEMPLATE_VERSION: $(ELASTICTEST_TEMPLATE_VERSION)
+
   - ${{ if not(contains(variables['BUILD.REPOSITORY.NAME'], 'sonic-mgmt')) }}:
       - script: |
-          # If not sonic-mgmt/sonic-mgmt-int repo, need to download test_plan.py and pr_test_scripts.yaml
-          set -ex
-          curl "https://raw.githubusercontent.com/sonic-net/sonic-mgmt/master/.azure-pipelines/test_plan.py" -o ./.azure-pipelines/test_plan.py
-        displayName: "Download Test Plan Script"
-      - script: |
           # If not sonic-mgmt/sonic-mgmt-int repo, need to download pr_test_scripts.yaml
-          set -ex
+          set -e
+          helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
+          script_list="$helper_dir/pr_test_scripts.yaml"
+          if [[ -n "$PLAN_MGMT_BRANCH" ]] &&
+             { [[ ! "$PLAN_MGMT_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] ||
+               ! git check-ref-format "refs/heads/${PLAN_MGMT_BRANCH#refs/heads/}"; }; then
+            echo 'MGMT_BRANCH must be a Git branch name.' >&2
+            exit 1
+          fi
 
           # If public build image repo, download pr test scripts from public sonic-mgmt repo
-          if [[ "$(BUILD.REPOSITORY.NAME)" = "sonic-net/sonic-buildimage" || "$(BUILD.REPOSITORY.NAME)" = "Azure/sonic-buildimage-msft" ]]; then
-            curl "${{ parameters.MGMT_URL }}/${{ parameters.MGMT_BRANCH }}/.azure-pipelines/pr_test_scripts.yaml" -o ./.azure-pipelines/pr_test_scripts.yaml
+          if [[ "$BUILD_REPOSITORY_NAME" = "sonic-net/sonic-buildimage" || "$BUILD_REPOSITORY_NAME" = "Azure/sonic-buildimage-msft" ]]; then
+            curl --fail --globoff -o "$script_list" -- \
+              "$PLAN_MGMT_URL/$PLAN_MGMT_BRANCH/.azure-pipelines/pr_test_scripts.yaml"
 
           # Else, internal build image repo, download from internal sonic-mgmt repo
           else
-            curl -u :$(MSSONIC-TOKEN) "${{ parameters.MGMT_URL }}&commitOrBranch=${{ parameters.MGMT_BRANCH }}&api-version=5.0-preview.1&path=.azure-pipelines%2Fpr_test_scripts.yaml" -o ./.azure-pipelines/pr_test_scripts.yaml
+            curl --fail --globoff --get --user ":$PLAN_MGMT_TOKEN" \
+              --data-urlencode "commitOrBranch=$PLAN_MGMT_BRANCH" \
+              --data 'api-version=5.0-preview.1&path=.azure-pipelines%2Fpr_test_scripts.yaml' \
+              -o "$script_list" -- "$PLAN_MGMT_URL"
           fi
         displayName: "Download Pr Script"
+        env:
+          PLAN_MGMT_URL: ${{ parameters.MGMT_URL }}
+          PLAN_MGMT_BRANCH: ${{ parameters.MGMT_BRANCH }}
+          PLAN_MGMT_TOKEN: $(MSSONIC-TOKEN)
   - ${{ else }}:
-        - script: |
-            # Else, sonic-mgmt repo, if not master branch, need to download test_plan.py
-            set -ex
-            CURRENT_BRANCH=${{ parameters.MGMT_BRANCH }}
-            echo "Current branch: $CURRENT_BRANCH"
-            if [[ "$CURRENT_BRANCH" != "master" ]]; then
-              echo "Current mgmt branch is not master, need to download test_plan.py"
-              curl "https://raw.githubusercontent.com/sonic-net/sonic-mgmt/master/.azure-pipelines/test_plan.py" -o ./.azure-pipelines/test_plan.py
-            else
-              echo "Current mgmt branch is master, no need to download test_plan.py"
-            fi
-          displayName: "Download Test Plan Script"
+      - script: |
+          set -e
+          # Keep the existing checkout's script list; not every invocation needs it.
+          if [[ -f ./.azure-pipelines/pr_test_scripts.yaml ]]; then
+            helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
+            cp -- ./.azure-pipelines/pr_test_scripts.yaml "$helper_dir/"
+          fi
+        displayName: "Stage Checkout's PR Script List"
 
   - script: |
       # Check if azure cli is installed. If not, try to install it
@@ -278,72 +324,106 @@ steps:
       set -e
       echo "Step: Trigger Test"
 
+      boolean_arg() {
+        local value=${1,,}
+        case "$value" in
+          true|false) printf '%s' "${value^}" ;;
+          *) echo 'Expected a boolean test-plan parameter.' >&2; return 1 ;;
+        esac
+      }
+
+      if [[ ! "$PLAN_MAX_MINUTES" =~ ^[0-9]{1,6}$ ||
+            ! "${PLAN_RETRIES:-2}" =~ ^[0-9]{1,6}$ ||
+            ! "${PLAN_COUNT:-1}" =~ ^[1-9][0-9]{0,5}$ ]]; then
+        echo 'Test minutes and retry count must be nonnegative integers; test plan count must be positive.' >&2
+        exit 1
+      fi
+      if [[ -n "$PLAN_KVM_BUILD_ID" && ! "$PLAN_KVM_BUILD_ID" =~ ^[1-9][0-9]*$ ]]; then
+        echo 'KVM_BUILD_ID must be a positive numeric build ID or empty.' >&2
+        exit 1
+      fi
+      if [[ "$PLAN_MGMT_COMMIT" =~ ^[[:space:]]*$ ]]; then
+        PLAN_MGMT_COMMIT=
+      elif [[ ! "$PLAN_MGMT_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+        echo 'MGMT_COMMIT_HASH must be a Git commit hash or empty.' >&2
+        exit 1
+      fi
+      if [[ -n "$PLAN_MGMT_BRANCH" ]] &&
+         { [[ ! "$PLAN_MGMT_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] ||
+           ! git check-ref-format "refs/heads/${PLAN_MGMT_BRANCH#refs/heads/}"; }; then
+        echo 'MGMT_BRANCH must be a Git branch name.' >&2
+        exit 1
+      fi
+
+      optional_args=()
+      [[ -z "$PLAN_MIN_WORKER" ]] || optional_args+=("--min-worker=$PLAN_MIN_WORKER")
+      [[ -z "$PLAN_MAX_WORKER" ]] || optional_args+=("--max-worker=$PLAN_MAX_WORKER")
+      [[ -z "$PLAN_KVM_PIPELINE_ID" ]] || optional_args+=("--kvm-image-build-pipeline-id=$PLAN_KVM_PIPELINE_ID")
+      [[ -z "$PLAN_PTF_IMAGE" ]] || optional_args+=("--ptf_image_tag=$PLAN_PTF_IMAGE")
+      [[ -z "$PLAN_IMAGE_URL" ]] || optional_args+=("--image_url=$PLAN_IMAGE_URL")
+      [[ -z "$PLAN_DPU_IMAGE_URL" ]] || optional_args+=("--dpu_image_url=$PLAN_DPU_IMAGE_URL")
+      [[ -z "$PLAN_HWSKU" ]] || optional_args+=("--hwsku=$PLAN_HWSKU")
+      [[ -z "$PLAN_MGMT_COMMIT" ]] || optional_args+=("--mgmt-commit-hash=$PLAN_MGMT_COMMIT")
+      skip_remove=$(boolean_arg "${PLAN_SKIP_REMOVE:-True}")
+      skip_restart=$(boolean_arg "${PLAN_SKIP_RESTART:-False}")
+      ptf_modified=$(boolean_arg "${PLAN_PTF_MODIFIED:-False}")
+      stop_on_failure=$(boolean_arg "${PLAN_STOP_ON_FAILURE:-True}")
+      enable_parallel=$(boolean_arg "${PLAN_ENABLE_PARALLEL:-False}")
+
       sudo uv pip install --system PyYAML
 
       rm -f new_test_plan_id.txt
 
-      # Enable verbose debugging output for the creation call in test_plan.py
-      set -x
+      helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
+      python3 "$helper_dir/test_plan.py" create \
+        --topology="$PLAN_TOPOLOGY" \
+        --output new_test_plan_id.txt \
+        "${optional_args[@]}" \
+        --lock-wait-timeout-seconds="${PLAN_LOCK_WAIT:-0}" \
+        --test-set="$PLAN_TEST_SET" \
+        --kvm-build-id="$PLAN_KVM_BUILD_ID" \
+        --kvm-image-branch="$PLAN_KVM_IMAGE_BRANCH" \
+        --setup-container-params="$PLAN_SETUP_CONTAINER" \
+        --skip-remove-add-topo-for-nightly="$skip_remove" \
+        --add-topo-params="$PLAN_ADD_TOPO" \
+        --deploy-mg-extra-params="$PLAN_DEPLOY_MG" \
+        --skip-restart-ptf="$skip_restart" \
+        --common-extra-params="$PLAN_COMMON_PARAMS" \
+        --asic-type="$PLAN_ASIC_TYPE" \
+        --vm-type="$PLAN_VM_TYPE" \
+        --num-asic="$PLAN_NUM_ASIC" \
+        --ptf-modified="$ptf_modified" \
+        --upgrade-image-param="$PLAN_UPGRADE_IMAGE" \
+        --test-plan-type="${PLAN_TYPE:-PR}" \
+        --platform="${PLAN_PLATFORM:-kvm}" \
+        --testbed-name="$PLAN_TESTBED" \
+        --scripts="$PLAN_SCRIPTS" \
+        --features="$PLAN_FEATURES" \
+        --scripts-exclude="$PLAN_SCRIPTS_EXCLUDE" \
+        --features-exclude="$PLAN_FEATURES_EXCLUDE" \
+        --specific-param="$PLAN_SPECIFIC_PARAM" \
+        --affinity="$PLAN_AFFINITY" \
+        --build-reason="$PLAN_BUILD_REASON" \
+        --repo-name="$PLAN_REPO_NAME" \
+        --mgmt-branch="${PLAN_MGMT_BRANCH:-master}" \
+        --stop-on-failure="$stop_on_failure" \
+        --enable-parallel-run="$enable_parallel" \
+        --parallel-modes-file="${PLAN_PARALLEL_FILE:-default.json}" \
+        --retry-times="${PLAN_RETRIES:-2}" \
+        --retry-cases-include="$PLAN_RETRY_INCLUDE" \
+        --retry-cases-exclude="$PLAN_RETRY_EXCLUDE" \
+        --requester="$PLAN_REQUESTER" \
+        --max-execute-seconds="$((10#$PLAN_MAX_MINUTES * 60))" \
+        --test-plan-num="${PLAN_COUNT:-1}"
 
-      python3 ./.azure-pipelines/test_plan.py create \
-      -t ${{ parameters.TOPOLOGY }} \
-      -o new_test_plan_id.txt \
-      --min-worker ${{ parameters.MIN_WORKER }} \
-      --max-worker ${{ parameters.MAX_WORKER }} \
-      --lock-wait-timeout-seconds ${{ parameters.LOCK_WAIT_TIMEOUT_SECONDS }} \
-      --test-set ${{ parameters.TEST_SET }} \
-      --kvm-build-id ${{ parameters.KVM_BUILD_ID }} \
-      --kvm-image-branch ${{ parameters.KVM_IMAGE_BRANCH }} \
-      --setup-container-params "${{ parameters.SETUP_CONTAINER_PARAMS }}" \
-      --kvm-image-build-pipeline-id ${{ parameters.KVM_IMAGE_BUILD_PIPELINE_ID }} \
-      --skip-remove-add-topo-for-nightly ${{ parameters.SKIP_REMOVE_ADD_TOPO_FOR_NIGHTLY }} \
-      --add-topo-params "${{ parameters.ADD_TOPO_PARAMS }}" \
-      --deploy-mg-extra-params="${{ parameters.DEPLOY_MG_EXTRA_PARAMS }}" \
-      --skip-restart-ptf ${{ parameters.SKIP_RESTART_PTF }} \
-      --common-extra-params="${{ parameters.COMMON_EXTRA_PARAMS }}" \
-      --asic-type ${{ parameters.ASIC_TYPE }} \
-      --vm-type ${{ parameters.VM_TYPE }} \
-      --num-asic ${{ parameters.NUM_ASIC }} \
-      --ptf_image_tag ${{ parameters.PTF_IMAGE_TAG }} \
-      --ptf-modified ${{ parameters.PTF_MODIFIED }} \
-      --image_url ${{ parameters.IMAGE_URL }} \
-      --dpu_image_url ${{ parameters.DPU_IMAGE_URL }} \
-      --upgrade-image-param="${{ parameters.UPGRADE_IMAGE_PARAM }}" \
-      --hwsku ${{ parameters.HWSKU }} \
-      --test-plan-type ${{ parameters.TEST_PLAN_TYPE }} \
-      --platform ${{ parameters.PLATFORM }} \
-      --testbed-name "${{ parameters.TESTBED_NAME }}" \
-      --scripts "${{ parameters.SCRIPTS }}" \
-      --features "${{ parameters.FEATURES }}" \
-      --scripts-exclude "${{ parameters.SCRIPTS_EXCLUDE }}" \
-      --features-exclude "${{ parameters.FEATURES_EXCLUDE }}" \
-      --specific-param='${{ parameters.SPECIFIC_PARAM }}' \
-      --affinity='${{ parameters.AFFINITY }}' \
-      --build-reason ${{ parameters.BUILD_REASON }} \
-      --repo-name ${{ parameters.REPO_NAME }} \
-      --mgmt-branch ${{ parameters.MGMT_BRANCH }} \
-      --mgmt-commit-hash ${{ parameters.MGMT_COMMIT_HASH }} \
-      --stop-on-failure ${{ parameters.STOP_ON_FAILURE }} \
-      --enable-parallel-run ${{ parameters.ENABLE_PARALLEL_RUN }} \
-      --parallel-modes-file ${{ parameters.PARALLEL_MODES_FILE }} \
-      --retry-times ${{ parameters.RETRY_TIMES }} \
-      --retry-cases-include ${{ parameters.RETRY_CASES_INCLUDE }} \
-      --retry-cases-exclude ${{ parameters.RETRY_CASES_EXCLUDE }} \
-      --requester "${{ parameters.REQUESTER }}" \
-      --max-execute-seconds $((${{ parameters.MAX_RUN_TEST_MINUTES }} * 60)) \
-      --test-plan-num ${{ parameters.TEST_PLAN_NUM }}
-
-      # Disable verbose debugging output
-      set +x
-
-      TEST_PLAN_ID_LIST=( $(cat new_test_plan_id.txt) )
+      mapfile -t TEST_PLAN_ID_LIST < new_test_plan_id.txt
       echo "TEST_PLAN_ID_LIST: $TEST_PLAN_ID_LIST"
 
       for TEST_PLAN_ID in "${TEST_PLAN_ID_LIST[@]}"
       do
           echo "Created test plan $TEST_PLAN_ID"
           echo -e -n "\033[33mPlease visit Elastictest page \033[0m"
-          echo -n "$(ELASTICTEST_FRONTEND_URL)/scheduler/testplan/$TEST_PLAN_ID "
+          echo -n "$PLAN_FRONTEND_URL/scheduler/testplan/$TEST_PLAN_ID "
           echo -e "\033[33mfor detailed test plan progress \033[0m"
       done
       TEST_PLAN_ID_LIST_STRING=$(printf "%s," "${TEST_PLAN_ID_LIST[@]}")
@@ -354,6 +434,53 @@ steps:
       echo -e "\033[33mSONiC PR system-level test is powered by SONiC Elastictest, for any issue, please send email to sonicelastictest@microsoft.com \033[0m"
 
     displayName: "Trigger Test"
+    env:
+      PLAN_TOPOLOGY: ${{ parameters.TOPOLOGY }}
+      PLAN_MIN_WORKER: ${{ parameters.MIN_WORKER }}
+      PLAN_MAX_WORKER: ${{ parameters.MAX_WORKER }}
+      PLAN_LOCK_WAIT: ${{ parameters.LOCK_WAIT_TIMEOUT_SECONDS }}
+      PLAN_TEST_SET: ${{ parameters.TEST_SET }}
+      PLAN_KVM_BUILD_ID: ${{ parameters.KVM_BUILD_ID }}
+      PLAN_KVM_IMAGE_BRANCH: ${{ parameters.KVM_IMAGE_BRANCH }}
+      PLAN_SETUP_CONTAINER: ${{ parameters.SETUP_CONTAINER_PARAMS }}
+      PLAN_KVM_PIPELINE_ID: ${{ parameters.KVM_IMAGE_BUILD_PIPELINE_ID }}
+      PLAN_SKIP_REMOVE: ${{ parameters.SKIP_REMOVE_ADD_TOPO_FOR_NIGHTLY }}
+      PLAN_ADD_TOPO: ${{ parameters.ADD_TOPO_PARAMS }}
+      PLAN_DEPLOY_MG: ${{ parameters.DEPLOY_MG_EXTRA_PARAMS }}
+      PLAN_SKIP_RESTART: ${{ parameters.SKIP_RESTART_PTF }}
+      PLAN_COMMON_PARAMS: ${{ parameters.COMMON_EXTRA_PARAMS }}
+      PLAN_ASIC_TYPE: ${{ parameters.ASIC_TYPE }}
+      PLAN_VM_TYPE: ${{ parameters.VM_TYPE }}
+      PLAN_NUM_ASIC: ${{ parameters.NUM_ASIC }}
+      PLAN_PTF_IMAGE: ${{ parameters.PTF_IMAGE_TAG }}
+      PLAN_PTF_MODIFIED: ${{ parameters.PTF_MODIFIED }}
+      PLAN_IMAGE_URL: ${{ parameters.IMAGE_URL }}
+      PLAN_DPU_IMAGE_URL: ${{ parameters.DPU_IMAGE_URL }}
+      PLAN_UPGRADE_IMAGE: ${{ parameters.UPGRADE_IMAGE_PARAM }}
+      PLAN_HWSKU: ${{ parameters.HWSKU }}
+      PLAN_TYPE: ${{ parameters.TEST_PLAN_TYPE }}
+      PLAN_PLATFORM: ${{ parameters.PLATFORM }}
+      PLAN_TESTBED: ${{ parameters.TESTBED_NAME }}
+      PLAN_SCRIPTS: ${{ parameters.SCRIPTS }}
+      PLAN_FEATURES: ${{ parameters.FEATURES }}
+      PLAN_SCRIPTS_EXCLUDE: ${{ parameters.SCRIPTS_EXCLUDE }}
+      PLAN_FEATURES_EXCLUDE: ${{ parameters.FEATURES_EXCLUDE }}
+      PLAN_SPECIFIC_PARAM: ${{ parameters.SPECIFIC_PARAM }}
+      PLAN_AFFINITY: ${{ parameters.AFFINITY }}
+      PLAN_BUILD_REASON: ${{ parameters.BUILD_REASON }}
+      PLAN_REPO_NAME: ${{ parameters.REPO_NAME }}
+      PLAN_MGMT_BRANCH: ${{ parameters.MGMT_BRANCH }}
+      PLAN_MGMT_COMMIT: ${{ parameters.MGMT_COMMIT_HASH }}
+      PLAN_STOP_ON_FAILURE: ${{ parameters.STOP_ON_FAILURE }}
+      PLAN_ENABLE_PARALLEL: ${{ parameters.ENABLE_PARALLEL_RUN }}
+      PLAN_PARALLEL_FILE: ${{ parameters.PARALLEL_MODES_FILE }}
+      PLAN_RETRIES: ${{ parameters.RETRY_TIMES }}
+      PLAN_RETRY_INCLUDE: ${{ parameters.RETRY_CASES_INCLUDE }}
+      PLAN_RETRY_EXCLUDE: ${{ parameters.RETRY_CASES_EXCLUDE }}
+      PLAN_REQUESTER: ${{ parameters.REQUESTER }}
+      PLAN_MAX_MINUTES: ${{ parameters.MAX_RUN_TEST_MINUTES }}
+      PLAN_COUNT: ${{ parameters.TEST_PLAN_NUM }}
+      PLAN_FRONTEND_URL: $(ELASTICTEST_FRONTEND_URL)
 
   - script: |
       set -o
@@ -361,17 +488,19 @@ steps:
 
       IFS=',' read -ra TEST_PLAN_ID_LIST <<< "$TEST_PLAN_ID_LIST_STRING"
       failure_count=0
+      helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
 
       echo "TEST_PLAN_ID_LIST: $TEST_PLAN_ID_LIST"
 
       for TEST_PLAN_ID in "${TEST_PLAN_ID_LIST[@]}"
       do
           echo -e -n "\033[33mPlease visit Elastictest page \033[0m"
-          echo -n "$(ELASTICTEST_FRONTEND_URL)/scheduler/testplan/$TEST_PLAN_ID "
+          echo -n "$PLAN_FRONTEND_URL/scheduler/testplan/$TEST_PLAN_ID "
           echo -e "\033[33mfor detailed test plan progress \033[0m"
           # When "LOCK_TESTBED" finish, it changes into "PREPARE_TESTBED"
           echo "[test_plan.py] poll LOCK_TESTBED status"
-          python3 ./.azure-pipelines/test_plan.py poll -i $TEST_PLAN_ID --expected-state LOCK_TESTBED
+          python3 "$helper_dir/test_plan.py" poll \
+            --test-plan-id="$TEST_PLAN_ID" --expected-state LOCK_TESTBED
           RET=$?
           if [ $RET -ne 0 ]; then
               ((failure_count++))
@@ -387,6 +516,8 @@ steps:
       echo -e "\033[33mSONiC PR system-level test is powered by SONiC Elastictest, for any issue, please send email to sonicelastictest@microsoft.com \033[0m"
 
     displayName: "Lock Testbed"
+    env:
+      PLAN_FRONTEND_URL: $(ELASTICTEST_FRONTEND_URL)
 
   - script: |
       set -o
@@ -398,14 +529,16 @@ steps:
       echo "TEST_PLAN_ID_LIST: $TEST_PLAN_ID_LIST"
 
       failure_count=0
+      helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
       for TEST_PLAN_ID in "${TEST_PLAN_ID_LIST[@]}"
       do
           echo -e -n "\033[33mPlease visit Elastictest page \033[0m"
-          echo -n "$(ELASTICTEST_FRONTEND_URL)/scheduler/testplan/$TEST_PLAN_ID "
+          echo -n "$PLAN_FRONTEND_URL/scheduler/testplan/$TEST_PLAN_ID "
           echo -e "\033[33mfor detailed test plan progress \033[0m"
           # When "PREPARE_TESTBED" finish, it changes into "EXECUTING"
           echo "[test_plan.py] poll PREPARE_TESTBED status"
-          python3 ./.azure-pipelines/test_plan.py poll -i $TEST_PLAN_ID --expected-state PREPARE_TESTBED
+          python3 "$helper_dir/test_plan.py" poll \
+            --test-plan-id="$TEST_PLAN_ID" --expected-state PREPARE_TESTBED
           RET=$?
           if [ $RET -ne 0 ]; then
               ((failure_count++))
@@ -421,24 +554,35 @@ steps:
       echo -e "\033[33mSONiC PR system-level test is powered by SONiC Elastictest, for any issue, please send email to sonicelastictest@microsoft.com \033[0m"
 
     displayName: "Prepare Testbed"
+    env:
+      PLAN_FRONTEND_URL: $(ELASTICTEST_FRONTEND_URL)
 
   - script: |
       set -o
       echo "Step: Run Test"
 
       IFS=',' read -ra TEST_PLAN_ID_LIST <<< "$TEST_PLAN_ID_LIST_STRING"
+      expected_args=()
+      case "$PLAN_EXPECTED_RESULT" in
+        '') ;;
+        PENDING|EXECUTING|SUCCESS|FAILED|CANCELLED)
+          expected_args+=("--expected-result=$PLAN_EXPECTED_RESULT") ;;
+        *) echo 'EXPECTED_RESULT must be a supported test-plan result or empty.' >&2; exit 1 ;;
+      esac
 
       echo "TEST_PLAN_ID_LIST: $TEST_PLAN_ID_LIST"
 
       failure_count=0
+      helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
       for TEST_PLAN_ID in "${TEST_PLAN_ID_LIST[@]}"
       do
           echo -e -n "\033[33mPlease visit Elastictest page \033[0m"
-          echo -n "$(ELASTICTEST_FRONTEND_URL)/scheduler/testplan/$TEST_PLAN_ID "
+          echo -n "$PLAN_FRONTEND_URL/scheduler/testplan/$TEST_PLAN_ID "
           echo -e "\033[33mfor detailed test plan progress \033[0m"
           # When "EXECUTING" finish, it changes into "KVMDUMP", "FAILED", "CANCELLED" or "FINISHED"
           echo "[test_plan.py] poll EXECUTING status"
-          python3 ./.azure-pipelines/test_plan.py poll -i $TEST_PLAN_ID --expected-state EXECUTING --expected-result ${{ parameters.EXPECTED_RESULT }}
+          python3 "$helper_dir/test_plan.py" poll --test-plan-id="$TEST_PLAN_ID" \
+            --expected-state EXECUTING "${expected_args[@]}"
           RET=$?
           if [ $RET -ne 0 ]; then
               ((failure_count++))
@@ -455,14 +599,22 @@ steps:
 
     displayName: "Run test"
     timeoutInMinutes: ${{ parameters.MAX_RUN_TEST_MINUTES }}
+    env:
+      PLAN_EXPECTED_RESULT: ${{ parameters.EXPECTED_RESULT }}
+      PLAN_FRONTEND_URL: $(ELASTICTEST_FRONTEND_URL)
 
   - script: |
       set -o
+      helper_dir="${PIPELINE_WORKSPACE:?}/elastictest-helper-${SYSTEM_JOBID:?}-${SYSTEM_JOBATTEMPT:?}"
+      helper="$helper_dir/test_plan.py"
+      [[ -d "$helper_dir" ]] || exit 0
+      trap 'rm -f -- "$helper" "$helper.pending" "$helper_dir/pr_test_scripts.yaml"; rmdir -- "$helper_dir"' EXIT
+      [[ -s "$helper" ]] || exit 0
       echo "Try to cancel test plan $TEST_PLAN_ID, cancelling finished test plan has no effect."
       IFS=',' read -ra TEST_PLAN_ID_LIST <<< "$TEST_PLAN_ID_LIST_STRING"
       for TEST_PLAN_ID in "${TEST_PLAN_ID_LIST[@]}"
       do
-          python3 ./.azure-pipelines/test_plan.py cancel -i $TEST_PLAN_ID
+          python3 "$helper" cancel --test-plan-id="$TEST_PLAN_ID"
       done
     condition: always()
     displayName: "Finalize Running Test Plan"

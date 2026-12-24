@@ -107,16 +107,16 @@ Use another template (`.azure-pipelines/run-test-elastictest-template.yml`) to t
   + **MIN_WORKER & MAX_WORKER**: These are calculated and assigned in the first template, so no changes are required here.
   + **COMMON_EXTRA_PARAMS**: If you do not need additional command parameters, remove this field.
   + **KVM_IMAGE_BRANCH & MGMT_BRANCH**: These are system variables and do not need to be modified.
-+ **Handle Sonic-mgmt Master Branch vs. Other Branches**
-  + If the branch is sonic-mgmt master, you do not need to refer to the remote repository when calling the template. Simply use:
-    ```buildoutcfg
-    - template: .azure-pipelines/run-test-elastictest-template.yml
-    ```
-  + For other branches, you need to refer to the remote sonic-mgmt repository, as the template is maintained in the master branch. Use the following:
-    ```buildoutcfg
-    - template: .azure-pipelines/run-test-elastictest-template.yml@sonic-mgmt
-    ```
++ **Use the helper from the same revision as the template.** This does not change `MGMT_BRANCH`, which selects test content, or `CHECKOUT_SONIC_MGMT` and `SONIC_MGMT_NAME`, which control the working checkout.
+   + For a relative include running in the `self` checkout at `Build.SourceVersion`, set `TEST_PLAN_TEMPLATE_SOURCE: self` on `pr_test_template.yml`, or `TEST_PLAN_FROM_SELF: true` when including `run-test-elastictest-template.yml` directly.
+   + If `pr_test_template.yml` is included via the GitHub resource `@sonic-mgmt` for `sonic-net/sonic-mgmt`, its defaults bind the resolved version automatically. For a direct remote step include, add the binding to the containing job or stage:
+     ```yaml
+     variables:
+     - template: /.azure-pipelines/elastictest-template-source.yml@sonic-mgmt
+     # Use .azure-pipelines/run-test-elastictest-template.yml@sonic-mgmt in steps.
+     ```
+     To prepare a caller before the new variable template is available, define the equivalent read-only variables `ELASTICTEST_TEMPLATE_REPO` from `$[ format('{0}:{1}', resources.repositories['sonic-mgmt'].type, resources.repositories['sonic-mgmt'].name) ]` and `ELASTICTEST_TEMPLATE_VERSION` from `$[ resources.repositories['sonic-mgmt'].version ]`.
+   + If the same public repository is imported under another alias, bind those two variables from that alias instead; set `TEST_PLAN_TEMPLATE_SOURCE: caller` when using `pr_test_template.yml`. Do not pass an independent branch, tag, or queue-time hash. Unsupported repositories or missing revisions fail rather than falling back to public `master`.
 
 By following these steps, you can successfully add a new PR checker for your new topology and ensure it runs in the Impacted Area-based PR testing when relevant changes are made.
 If you have any questions or need further assistance, please feel free to contact `sonicelastictest@microsoft.com`.
-
