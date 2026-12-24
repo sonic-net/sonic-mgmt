@@ -18,9 +18,11 @@ steps:
       echo 'BUILD_BRANCH must be a Git branch name or empty.' >&2
       exit 1
     fi
+    # Case-insensitive, like eq() and contains() in pr_test_template.yml and job_enabled() in impact_rules.py.
+    include_jobs=${INPUT_INCLUDE_JOBS,,}
     valid_job='(t0|t0_csonic|t0_2vlans|t1|dualtor|t0_sonic|dpu|t1_multi_asic|t2|t1_lag_vpp|t0_vpp|dualtor_aa_vpp|dualtor_vpp)_job'
-    if [[ "$INPUT_INCLUDE_JOBS" != all &&
-          ! "$INPUT_INCLUDE_JOBS" =~ ^$valid_job([[:blank:]]*,[[:blank:]]*$valid_job)*$ ]]; then
+    if [[ "$include_jobs" != all &&
+          ! "$include_jobs" =~ ^[[:blank:]]*$valid_job([[:blank:]]*,[[:blank:]]*$valid_job)*[[:blank:]]*$ ]]; then
       echo 'INCLUDE_JOBS must be all or a comma-separated list of PR test job names.' >&2
       exit 1
     fi
