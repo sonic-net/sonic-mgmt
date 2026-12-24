@@ -571,6 +571,7 @@ class TestOtherFiles:
         "ansible/devutil/devices/sonic.py",
         "azure-pipelines.yml",
         "setup-container.sh",
+        ".azure-pipelines/elastictest-template-source.yml",
         ".azure-pipelines/test_plan.py",
         ".azure-pipelines/impacted_area_testing/get_test_scripts.py",
     ])
@@ -705,6 +706,33 @@ def test_setup_step_checks_include_jobs(tmp_path, include_jobs, accepted):
 # ── The rules match the pipelines ─────────────────────────
 
 class TestPipelines:
+
+    def test_test_plan_source_follows_job_template(self):
+        """Bind every test-plan helper to the template source, independently of the checkout toggle."""
+        with open(os.path.join(PIPELINES, "pr_test_template.yml")) as f:
+            pr_template = yaml.safe_load(f)
+        default = next(p["default"] for p in pr_template["parameters"] if p["name"] == "TEST_PLAN_TEMPLATE_SOURCE")
+        assert default == "sonic-mgmt"
+        self_binding = "${{ eq(parameters.TEST_PLAN_TEMPLATE_SOURCE, 'self') }}"
+        for job in pr_template["jobs"]:
+            for step in job["steps"]:
+                if step.get("template") != "run-test-elastictest-template.yml":
+                    continue
+                assert step["parameters"]["TEST_PLAN_FROM_SELF"] == self_binding
+                assert {
+                    "template": "elastictest-template-source.yml",
+                    "parameters": {"SOURCE": "${{ parameters.TEST_PLAN_TEMPLATE_SOURCE }}"},
+                } in job["variables"]
+
+    def test_test_plan_version_is_bound_to_resolved_resource(self):
+        """Use the resource's resolved version, not its ref or the branch under test."""
+        with open(os.path.join(PIPELINES, "elastictest-template-source.yml")) as f:
+            source = yaml.safe_load(f)
+        [binding] = source["variables"]
+        [variables] = binding.values()
+        version = next(v for v in variables if v["name"] == "ELASTICTEST_TEMPLATE_VERSION")
+        assert version["value"] == "$[ resources.repositories['sonic-mgmt'].version ]"
+        assert version["readonly"] is True
 
     @pytest.fixture
     def run_test_steps(self):

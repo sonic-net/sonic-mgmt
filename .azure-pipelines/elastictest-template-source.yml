@@ -1,0 +1,17 @@
+parameters:
+  - name: SOURCE
+    type: string
+    default: sonic-mgmt
+    values:
+      - sonic-mgmt
+      - self
+      - caller
+
+variables:
+  - ${{ if eq(parameters.SOURCE, 'sonic-mgmt') }}:
+      - name: ELASTICTEST_TEMPLATE_REPO
+        value: $[ format('{0}:{1}', resources.repositories['sonic-mgmt'].type, resources.repositories['sonic-mgmt'].name) ]
+        readonly: true
+      - name: ELASTICTEST_TEMPLATE_VERSION
+        value: $[ resources.repositories['sonic-mgmt'].version ]
+        readonly: true

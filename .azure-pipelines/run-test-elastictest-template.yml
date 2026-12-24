@@ -208,16 +208,52 @@ parameters:
     type: string
     default: ""
 
+  # True only for a relative include whose job checks out the pipeline's self revision.
+  # Otherwise bind ELASTICTEST_TEMPLATE_{REPO,VERSION} from the importing repository resource.
+  - name: TEST_PLAN_FROM_SELF
+    type: boolean
+    default: false
+
 steps:
+  - script: |
+      set -euo pipefail
+      helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
+      mkdir -m 700 -- "$helper_dir"
+      helper="$helper_dir/test_plan.py"
+
+      if [[ "${PLAN_FROM_SELF,,}" == true ]]; then
+        if [[ ! "${BUILD_SOURCEVERSION:-}" =~ ^[0-9a-fA-F]{40}$ ||
+              "$(git rev-parse --verify HEAD)" != "${BUILD_SOURCEVERSION,,}" ]]; then
+          echo 'TEST_PLAN_FROM_SELF requires a relative template include and the self checkout at Build.SourceVersion.' >&2
+          exit 1
+        fi
+        git show "${BUILD_SOURCEVERSION,,}:.azure-pipelines/test_plan.py" > "$helper.pending"
+      else
+        # A repository ref can move after YAML expansion; use the resolved version, not ref.
+        if [[ "${PLAN_TEMPLATE_REPO,,}" != 'github:sonic-net/sonic-mgmt' ||
+              ! "$PLAN_TEMPLATE_VERSION" =~ ^[0-9a-fA-F]{40}$ ]]; then
+          echo 'Bind ELASTICTEST_TEMPLATE_REPO and ELASTICTEST_TEMPLATE_VERSION to the GitHub resource that supplied this template.' >&2
+          exit 1
+        fi
+        curl --disable --fail --silent --show-error --globoff --location --max-redirs 0 \
+          --output "$helper.pending" -- \
+          "https://raw.githubusercontent.com/sonic-net/sonic-mgmt/$PLAN_TEMPLATE_VERSION/.azure-pipelines/test_plan.py"
+      fi
+
+      test -s "$helper.pending"
+      mv -- "$helper.pending" "$helper"
+    displayName: "Prepare Test Plan Script"
+    env:
+      PLAN_FROM_SELF: ${{ parameters.TEST_PLAN_FROM_SELF }}
+      PLAN_TEMPLATE_REPO: $(ELASTICTEST_TEMPLATE_REPO)
+      PLAN_TEMPLATE_VERSION: $(ELASTICTEST_TEMPLATE_VERSION)
+
   - ${{ if not(contains(variables['BUILD.REPOSITORY.NAME'], 'sonic-mgmt')) }}:
-      - script: |
-          # If not sonic-mgmt/sonic-mgmt-int repo, need to download test_plan.py and pr_test_scripts.yaml
-          set -e
-          curl "https://raw.githubusercontent.com/sonic-net/sonic-mgmt/master/.azure-pipelines/test_plan.py" -o ./.azure-pipelines/test_plan.py
-        displayName: "Download Test Plan Script"
       - script: |
           # If not sonic-mgmt/sonic-mgmt-int repo, need to download pr_test_scripts.yaml
           set -e
+          helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
+          script_list="$helper_dir/pr_test_scripts.yaml"
           if [[ -n "$PLAN_MGMT_BRANCH" ]] &&
              { [[ ! "$PLAN_MGMT_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] ||
                ! git check-ref-format "refs/heads/${PLAN_MGMT_BRANCH#refs/heads/}"; }; then
@@ -227,7 +263,7 @@ steps:
 
           # If public build image repo, download pr test scripts from public sonic-mgmt repo
           if [[ "$BUILD_REPOSITORY_NAME" = "sonic-net/sonic-buildimage" || "$BUILD_REPOSITORY_NAME" = "Azure/sonic-buildimage-msft" ]]; then
-            curl --fail --globoff -o ./.azure-pipelines/pr_test_scripts.yaml -- \
+            curl --fail --globoff -o "$script_list" -- \
               "$PLAN_MGMT_URL/$PLAN_MGMT_BRANCH/.azure-pipelines/pr_test_scripts.yaml"
 
           # Else, internal build image repo, download from internal sonic-mgmt repo
@@ -235,7 +271,7 @@ steps:
             curl --fail --globoff --get --user ":$PLAN_MGMT_TOKEN" \
               --data-urlencode "commitOrBranch=$PLAN_MGMT_BRANCH" \
               --data 'api-version=5.0-preview.1&path=.azure-pipelines%2Fpr_test_scripts.yaml' \
-              -o ./.azure-pipelines/pr_test_scripts.yaml -- "$PLAN_MGMT_URL"
+              -o "$script_list" -- "$PLAN_MGMT_URL"
           fi
         displayName: "Download Pr Script"
         env:
@@ -243,18 +279,14 @@ steps:
           PLAN_MGMT_BRANCH: ${{ parameters.MGMT_BRANCH }}
           PLAN_MGMT_TOKEN: $(MSSONIC-TOKEN)
   - ${{ else }}:
-        - script: |
-            # Else, sonic-mgmt repo, if not master branch, need to download test_plan.py
-            set -e
-            if [[ "$PLAN_MGMT_BRANCH" != "master" ]]; then
-              echo "Current mgmt branch is not master, need to download test_plan.py"
-              curl "https://raw.githubusercontent.com/sonic-net/sonic-mgmt/master/.azure-pipelines/test_plan.py" -o ./.azure-pipelines/test_plan.py
-            else
-              echo "Current mgmt branch is master, no need to download test_plan.py"
-            fi
-          displayName: "Download Test Plan Script"
-          env:
-            PLAN_MGMT_BRANCH: ${{ parameters.MGMT_BRANCH }}
+      - script: |
+          set -e
+          # Keep the existing checkout's script list; not every invocation needs it.
+          if [[ -f ./.azure-pipelines/pr_test_scripts.yaml ]]; then
+            helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
+            cp -- ./.azure-pipelines/pr_test_scripts.yaml "$helper_dir/"
+          fi
+        displayName: "Stage Checkout's PR Script List"
 
   - script: |
       # Check if azure cli is installed. If not, try to install it
@@ -342,7 +374,8 @@ steps:
 
       rm -f new_test_plan_id.txt
 
-      python3 ./.azure-pipelines/test_plan.py create \
+      helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
+      python3 "$helper_dir/test_plan.py" create \
         --topology="$PLAN_TOPOLOGY" \
         --output new_test_plan_id.txt \
         "${optional_args[@]}" \
@@ -455,6 +488,7 @@ steps:
 
       IFS=',' read -ra TEST_PLAN_ID_LIST <<< "$TEST_PLAN_ID_LIST_STRING"
       failure_count=0
+      helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
 
       echo "TEST_PLAN_ID_LIST: $TEST_PLAN_ID_LIST"
 
@@ -465,7 +499,8 @@ steps:
           echo -e "\033[33mfor detailed test plan progress \033[0m"
           # When "LOCK_TESTBED" finish, it changes into "PREPARE_TESTBED"
           echo "[test_plan.py] poll LOCK_TESTBED status"
-          python3 ./.azure-pipelines/test_plan.py poll --test-plan-id="$TEST_PLAN_ID" --expected-state LOCK_TESTBED
+          python3 "$helper_dir/test_plan.py" poll \
+            --test-plan-id="$TEST_PLAN_ID" --expected-state LOCK_TESTBED
           RET=$?
           if [ $RET -ne 0 ]; then
               ((failure_count++))
@@ -494,6 +529,7 @@ steps:
       echo "TEST_PLAN_ID_LIST: $TEST_PLAN_ID_LIST"
 
       failure_count=0
+      helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
       for TEST_PLAN_ID in "${TEST_PLAN_ID_LIST[@]}"
       do
           echo -e -n "\033[33mPlease visit Elastictest page \033[0m"
@@ -501,7 +537,8 @@ steps:
           echo -e "\033[33mfor detailed test plan progress \033[0m"
           # When "PREPARE_TESTBED" finish, it changes into "EXECUTING"
           echo "[test_plan.py] poll PREPARE_TESTBED status"
-          python3 ./.azure-pipelines/test_plan.py poll --test-plan-id="$TEST_PLAN_ID" --expected-state PREPARE_TESTBED
+          python3 "$helper_dir/test_plan.py" poll \
+            --test-plan-id="$TEST_PLAN_ID" --expected-state PREPARE_TESTBED
           RET=$?
           if [ $RET -ne 0 ]; then
               ((failure_count++))
@@ -536,6 +573,7 @@ steps:
       echo "TEST_PLAN_ID_LIST: $TEST_PLAN_ID_LIST"
 
       failure_count=0
+      helper_dir="$PIPELINE_WORKSPACE/elastictest-helper-$SYSTEM_JOBID-$SYSTEM_JOBATTEMPT"
       for TEST_PLAN_ID in "${TEST_PLAN_ID_LIST[@]}"
       do
           echo -e -n "\033[33mPlease visit Elastictest page \033[0m"
@@ -543,7 +581,7 @@ steps:
           echo -e "\033[33mfor detailed test plan progress \033[0m"
           # When "EXECUTING" finish, it changes into "KVMDUMP", "FAILED", "CANCELLED" or "FINISHED"
           echo "[test_plan.py] poll EXECUTING status"
-          python3 ./.azure-pipelines/test_plan.py poll --test-plan-id="$TEST_PLAN_ID" \
+          python3 "$helper_dir/test_plan.py" poll --test-plan-id="$TEST_PLAN_ID" \
             --expected-state EXECUTING "${expected_args[@]}"
           RET=$?
           if [ $RET -ne 0 ]; then
@@ -567,11 +605,16 @@ steps:
 
   - script: |
       set -o
+      helper_dir="${PIPELINE_WORKSPACE:?}/elastictest-helper-${SYSTEM_JOBID:?}-${SYSTEM_JOBATTEMPT:?}"
+      helper="$helper_dir/test_plan.py"
+      [[ -d "$helper_dir" ]] || exit 0
+      trap 'rm -f -- "$helper" "$helper.pending" "$helper_dir/pr_test_scripts.yaml"; rmdir -- "$helper_dir"' EXIT
+      [[ -s "$helper" ]] || exit 0
       echo "Try to cancel test plan $TEST_PLAN_ID, cancelling finished test plan has no effect."
       IFS=',' read -ra TEST_PLAN_ID_LIST <<< "$TEST_PLAN_ID_LIST_STRING"
       for TEST_PLAN_ID in "${TEST_PLAN_ID_LIST[@]}"
       do
-          python3 ./.azure-pipelines/test_plan.py cancel --test-plan-id="$TEST_PLAN_ID"
+          python3 "$helper" cancel --test-plan-id="$TEST_PLAN_ID"
       done
     condition: always()
     displayName: "Finalize Running Test Plan"

@@ -67,7 +67,7 @@ PIPELINE_TEST = re.compile(r"^\.azure-pipelines/(?!test_plan\.py$)(.+/)?(test_[^
 PIPELINE_RUNNER = re.compile(
     r"^(azure-pipelines\.yml|setup-container\.sh)$"
     r"|^\.azure-pipelines/(impacted_area_testing|recover_testbed)/"
-    r"|^\.azure-pipelines/(pr_test_template|run-test-elastictest-template)\.yml$"
+    r"|^\.azure-pipelines/(pr_test_template|run-test-elastictest-template|elastictest-template-source)\.yml$"
     r"|^\.azure-pipelines/cancel-previous-elastictest-testplan\.yml$"
     r"|^\.azure-pipelines/[^/]+\.py$")
 NO_IMPACT = re.compile(
