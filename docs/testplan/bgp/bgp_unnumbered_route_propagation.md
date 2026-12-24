@@ -248,7 +248,7 @@ observed route state, not line-rate performance.
 Set the testbed's `topo` to one of the following opt-in variants, then run
 the normal `add-topo` (cEOS) and `deploy-mg` (SONiC) steps. Use a single-ASIC
 DUT and images with dual-stack interface-based BGP support. The original
-topologies and all unselected links are unchanged.
+topologies are unchanged, and unselected links remain numbered.
 
 | Testbed `topo` | Links deployed as unnumbered | Links left unchanged |
 | --- | --- | --- |
@@ -274,9 +274,26 @@ are preserved. The minigraph still describes the original physical topology and
 must be loaded with the override. cEOS renders the selected links into its
 startup configuration, explicitly enabling IPv6 Router Advertisements on
 the selected DUT-facing interface with `no ipv6 nd ra disabled`. Other
-interfaces and numbered peers keep their original RA settings. The
-role-based runtime conversion below is not
-required to provision these testbeds.
+interfaces and numbered peers keep their original RA settings. In
+`lma_unnumber`, both simulated UMA peers tag their IPv4 and IPv6 Loopbacks
+with community `8075:316`, send communities on their LMA-facing BGP sessions,
+and advertise IPv4 and IPv6 defaults by redistributing static Null0 routes.
+The numbered UMA peer keeps its IP-based sessions. The role-based runtime
+conversion below is not required to provision these testbeds.
+
+### Hardware validation status
+
+- `m1-128_unnumber`: Mixed-topology nightly passed on hardware (`1 passed`).
+- `lma_unnumber`: Mixed-topology nightly passed on hardware (`1 passed`) after
+  configuring the UMA cEOS Loopback communities and default advertisements in
+  the lab. The startup template now generates those settings for both UMA peers.
+  Redeployment from the updated template and a follow-up nightly are pending.
+
+For the LMA redeployment check, verify that both UMA startup configurations
+include their own tagged dual-stack Loopbacks and both default routes. Confirm
+that LMA learns the Loopbacks and both defaults, and that each address family
+has three established interface neighbors and three established IP neighbors.
+Then run the nightly below.
 
 ### Nightly verification
 

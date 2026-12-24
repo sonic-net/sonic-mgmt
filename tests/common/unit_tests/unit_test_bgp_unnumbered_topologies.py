@@ -14,6 +14,32 @@ render_eos = run_path(str(ANSIBLE / "plugins" / "filter" / "bgp_unnumbered.py"))
 render_sonic = run_path(str(ANSIBLE / "module_utils" / "bgp_unnumbered.py"))["unnumbered_tables"]
 
 
+def _render_eos_template(base, profile, topology, name):
+    templates = ANSIBLE / "roles" / "eos" / "templates"
+    env = Environment(loader=FileSystemLoader(templates), trim_blocks=True, keep_trailing_newline=True)
+    env.filters.update({
+        "bool": bool,
+        "ansible.utils.ipaddr": lambda value, _: str(ipaddress.ip_interface(value).ip),
+        "ansible.utils.ipv6": lambda value: ipaddress.ip_interface(value).version == 6,
+        # This filter is referenced only in the inactive converged/VRF branch.
+        "get_first_loopback": lambda _: pytest.fail("Unexpected VRF template"),
+    })
+    host = topology["configuration"][name]
+    props = {}
+    for prop in host["properties"]:
+        props.update(topology["configuration_properties"][prop])
+    template = templates / f"{base}-{props['swrole']}.j2"
+    # Git for Windows can check out a symlink as a file containing its target.
+    while not template.is_symlink() and (target := template.read_text().strip()).endswith(".j2") \
+            and "\n" not in target:
+        template = templates / target
+    return env.get_template(template.name).render(
+        topo=profile, hostname=name, configuration=topology["configuration"], props=props,
+        vm_type="ceos", bp_ifname="Ethernet2", mgmt_ip="192.0.2.1",
+        mgmt_prefixlen=24, mgmt_if_index=0, snmp_rocommunity="test",
+    )
+
+
 @pytest.mark.parametrize(
     "base, suffixes, counts",
     [
@@ -38,31 +64,10 @@ def test_unnumbered_profile_renders_both_endpoints(base, suffixes, counts):
     assert peers == expected
     assert tuple(sum(name.endswith(suffix) for name in peers) for suffix in suffixes) == counts
 
-    templates = ANSIBLE / "roles" / "eos" / "templates"
-    env = Environment(loader=FileSystemLoader(templates), trim_blocks=True, keep_trailing_newline=True)
-    env.filters.update({
-        "bool": bool,
-        "ansible.utils.ipaddr": lambda value, _: str(ipaddress.ip_interface(value).ip),
-        "ansible.utils.ipv6": lambda value: ipaddress.ip_interface(value).version == 6,
-        # This filter is referenced only in the inactive converged/VRF branch.
-        "get_first_loopback": lambda _: pytest.fail("Unexpected VRF template"),
-    })
     sonic = {"BGP_NEIGHBOR": {}, "INTERFACE": {}, "PORT": {}}
     for index, name in enumerate(peers):
         host = variant["configuration"][name]
-        props = {}
-        for prop in host["properties"]:
-            props.update(variant["configuration_properties"][prop])
-        template = templates / f"{base}-{props['swrole']}.j2"
-        # Git for Windows can check out a symlink as a file containing its target.
-        while not template.is_symlink() and (target := template.read_text().strip()).endswith(".j2") \
-                and "\n" not in target:
-            template = templates / target
-        stock = env.get_template(template.name).render(
-            hostname=name, configuration=variant["configuration"], props=props,
-            vm_type="ceos", bp_ifname="Ethernet2", mgmt_ip="192.0.2.1",
-            mgmt_prefixlen=24, mgmt_if_index=0, snmp_rocommunity="test",
-        )
+        stock = _render_eos_template(base, f"{base}_unnumber", variant, name)
         asn, = host["bgp"]["peers"]
         result = render_eos(stock, host)
         assert f"neighbor interface Ethernet1 peer-group SONIC_UNNUMBERED remote-as {asn}" in result
@@ -103,6 +108,35 @@ def test_unnumbered_profile_renders_both_endpoints(base, suffixes, counts):
         }
         assert result["INTERFACE"][dut_port] == {"ipv6_use_link_local_only": "enable"}
         assert not any(key.startswith(f"{dut_port}|") for key in result["INTERFACE"])
+
+
+@pytest.mark.parametrize("name, prefixes, recipients", [
+    ("VM01UMA", ("100.1.0.1/32", "2064:100::1/128"), ("SONIC_UNNUMBERED",)),
+    ("VM02UMA", ("100.1.0.2/32", "2064:100::2/128"), ("10.0.0.2", "fc00::5")),
+])
+def test_mixed_lma_uma_advertises_tagged_loopbacks_and_defaults(name, prefixes, recipients):
+    variant = yaml.safe_load((ANSIBLE / "vars" / "topo_lma_unnumber.yml").read_text())
+    host = variant["configuration"][name]
+    config = _render_eos_template("lma", "lma_unnumber", variant, name)
+    if name in variant["bgp_unnumbered_peers"]:
+        config = render_eos(config, host)
+
+    assert "\nroute-map ADD_COMMUNITY permit 10\n set community 8075:316 additive\n" in config
+    assert "\nip route 0.0.0.0/0 Null0\nipv6 route ::/0 Null0\n" in config
+    assert re.search(r"^router bgp 64588\n(?: [^\n]*\n)* redistribute static$", config, re.MULTILINE)
+    assert set(re.findall(r"^ neighbor (\S+) send-community$", config, re.MULTILINE)) == set(recipients)
+    for family, prefix in zip(("ipv4", "ipv6"), prefixes):
+        assert f"\n address-family {family}\n  network {prefix} route-map ADD_COMMUNITY\n exit\n" in config
+    if name not in variant["bgp_unnumbered_peers"]:
+        assert "SONIC_UNNUMBERED" not in config
+        assert all(f"\n neighbor {address} remote-as 64589\n" in config for address in recipients)
+
+
+@pytest.mark.parametrize("profile, name", [("lma", "VM01UMA"), ("lma_unnumber", "VM03M2")])
+def test_uma_advertisement_policy_is_scoped_to_mixed_lma_core(profile, name):
+    topology = yaml.safe_load((ANSIBLE / "vars" / f"topo_{profile}.yml").read_text())
+    config = _render_eos_template("lma", profile, topology, name)
+    assert not any(token in config for token in ("ADD_COMMUNITY", "send-community", "Null0", "redistribute static"))
 
 
 @pytest.mark.parametrize("ra_config", ["ipv6 nd ra disabled", "ipv6 nd ra suppress", "no ipv6 nd ra disabled"])
