@@ -7,6 +7,24 @@ import re
 import tempfile
 
 GENERIC_PORT_CONFIG_FILES = ("/host/port_config_generic.json", "/etc/sonic/port_config_generic.json")
+# SAI guarantees every unicast queue of a port, including queues without a BUFFER_QUEUE entry.
+UNICAST_QUEUES_PER_PORT = 8
+
+
+def read_generic_lookup(hwsku_dir):
+    """Lossy-only HWSKUs may omit the PG lookup or ship just its header."""
+    try:
+        with open(os.path.join(hwsku_dir, "pg_profile_lookup.ini")) as source:
+            lookup = source.read()
+    except FileNotFoundError:
+        return None
+    return lookup if any(line.partition("#")[0].strip() for line in lookup.splitlines()) else None
+
+
+def has_only_lossy_pools(pools):
+    return ("ingress_lossless_pool" not in pools and "egress_lossless_pool" not in pools
+            and pools.get("ingress_lossy_pool", {}).get("type") == "ingress"
+            and pools.get("egress_lossy_pool", {}).get("type") == "egress")
 
 
 def generic_port_config_path():
@@ -101,6 +119,58 @@ class GenericConfigDB:
             self.module.fail_json(msg="Failed to get config from minigraph: {}".format(err))
         return json.loads(out)
 
+    def configure_generic_lossy(self, native_config, native_port_count=None):
+        """Validate native lossy QoS/buffers; native_port_count is set only for freshly rendered templates."""
+        initial_render = native_port_count is not None
+        configured = copy.deepcopy(native_config)
+        pools = configured.get("BUFFER_POOL", {})
+        if not has_only_lossy_pools(pools):
+            raise ValueError("Missing PG lookup requires native lossy-only buffer pools")
+        tables = (
+            "BUFFER_POOL", "BUFFER_PROFILE", "BUFFER_PG", "BUFFER_QUEUE",
+            "PORT_QOS_MAP", "TC_TO_PRIORITY_GROUP_MAP", "TC_TO_QUEUE_MAP",
+        )
+        missing = [table for table in tables if table not in configured]
+        if missing:
+            raise ValueError("Missing native QoS tables: " + ", ".join(missing))
+        data_ports = set(configured["PORT"]) - set(self.service_ports)
+        for name in sorted(data_ports):
+            if name not in configured["PORT_QOS_MAP"]:
+                raise ValueError("Native QoS templates omitted data port " + name)
+            qos = configured["PORT_QOS_MAP"][name]
+            # The shared QoS template defaults to PFC 3/4 even on SKUs with only lossy PG0.
+            if initial_render and qos.get("pfc_enable") == qos.get("pfcwd_sw_enable") == "3,4":
+                if name + "|0" not in configured["BUFFER_PG"]:
+                    raise ValueError("Missing native lossy PG0 on " + name)
+                pg = configured["BUFFER_PG"][name + "|0"]["profile"]
+                profile = configured["BUFFER_PROFILE"][pg]
+                if (profile["pool"] != "ingress_lossy_pool" or int(profile.get("xoff", "0"))
+                        or profile.get("headroom_type") == "dynamic"):
+                    raise ValueError("Missing native lossy PG0 on " + name)
+                # Preserve the native map for service ports sharing it with the data ports.
+                maps = configured["TC_TO_PRIORITY_GROUP_MAP"]
+                source = qos["tc_to_pg_map"]
+                target = "GENERIC_LOSSY_" + source
+                lossy_map = dict.fromkeys(maps[source], "0")
+                if not lossy_map or (target in maps and maps[target] != lossy_map):
+                    raise ValueError("Invalid or conflicting Generic lossy TC-to-PG map " + target)
+                maps[target] = lossy_map
+                qos["tc_to_pg_map"] = target
+                del qos["pfc_enable"], qos["pfcwd_sw_enable"]
+            if any(str(qos.get(field, "")).strip() for field in ("pfc_enable", "pfcwd_sw_enable")):
+                raise ValueError("Full-lossy Generic HWSKU cannot enable lossless PFC on " + name)
+        if initial_render:
+            # Native pool size = ASIC shared limit + queue guarantees of all native ports. SAI subtracts the
+            # guarantees of the ports that exist, so with fewer ports it would request more than that limit.
+            # Drop only the absent ports' guarantees; deducting the present ones would reserve them twice.
+            guarantee = max((int(profile.get("size", "0")) for profile in configured["BUFFER_PROFILE"].values()
+                             if profile["pool"] == "egress_lossy_pool"), default=0)
+            absent_ports = max(0, native_port_count - len(configured["PORT"]))
+            pool = pools["egress_lossy_pool"]
+            pool["size"] = str(int(pool["size"]) - absent_ports * UNICAST_QUEUES_PER_PORT * guarantee)
+        configured.setdefault("DEVICE_METADATA", {}).setdefault("localhost", {})["default_pfcwd_status"] = "disable"
+        return configured
+
     def generate_generic_qos_config(self, config):
         """Render native QoS/buffers using selected cables before loading the configuration."""
         from sonic_py_common import device_info
@@ -110,14 +180,37 @@ class GenericConfigDB:
             configured["PORT"][name] = copy.deepcopy(self.port_config["PORT"][name])
         platform_dir, _ = device_info.get_paths_to_platform_and_hwsku_dirs()
         hwsku_dir = os.path.join(platform_dir, self.hwsku)
+        lookup = read_generic_lookup(hwsku_dir)
         with tempfile.TemporaryDirectory(prefix="generic-qos-") as directory:
             config_path = os.path.join(directory, "config.json")
             template_path = os.path.join(directory, "buffers.j2")
             buffers_path = os.path.join(directory, "buffers.json")
             qos_path = os.path.join(directory, "qos.json")
             render_config = dict(configured)
-            # The physical graph must not restrict configured mode/PG coverage.
-            render_config.pop("DEVICE_NEIGHBOR", None)
+            if lookup is not None:
+                # The physical graph must not restrict configured mode/PG coverage.
+                render_config.pop("DEVICE_NEIGHBOR", None)
+            else:
+                # The native lossy template selects queue profiles by neighbor role.
+                routed_ports = {key.split("|", 1)[0] for key in self.port_config.get("INTERFACE", {})}
+                active_ports = [
+                    port for port in render_config.get("PORT", {})
+                    if not port.startswith(("Ethernet-Rec", "Ethernet-IB"))
+                ]
+                dut_type = render_config.get("DEVICE_METADATA", {}).get("localhost", {}).get("type", "ToRRouter")
+                uplink_type = "SpineRouter" if "LeafRouter" in dut_type else "LeafRouter"
+                downlink_type = "ToRRouter" if "LeafRouter" in dut_type else "Server"
+                render_config["DEVICE_NEIGHBOR"] = {
+                    port: {
+                        "name": "_generic_uplink" if port in routed_ports else "_generic_downlink",
+                        "port": "Ethernet1",
+                    }
+                    for port in active_ports
+                }
+                render_config["DEVICE_NEIGHBOR_METADATA"] = {
+                    "_generic_uplink": {"type": uplink_type},
+                    "_generic_downlink": {"type": downlink_type},
+                }
             with open(config_path, "w") as config_file:
                 json.dump(render_config, config_file)
             with open(template_path, "w") as template_file:
@@ -140,12 +233,20 @@ class GenericConfigDB:
                     rendered.update(json.load(generated))
             if rendered.get("CABLE_LENGTH") != self.port_config["CABLE_LENGTH"]:
                 self.module.fail_json(msg="Native QoS/buffer templates replaced generated cable lengths")
-            with open(os.path.join(hwsku_dir, "pg_profile_lookup.ini")) as lookup_file:
-                lookup = lookup_file.read()
             try:
-                rendered = self.configure_generic_lossless(rendered, lookup)
+                if lookup is not None:
+                    rendered = self.configure_generic_lossless(rendered, lookup)
+                else:
+                    from portconfig import get_port_config
+                    native_ports, _, _ = get_port_config(
+                        hwsku=self.hwsku, platform=device_info.get_platform(),
+                        port_config_file=device_info.get_path_to_port_config_file(self.hwsku))
+                    if not native_ports:
+                        raise ValueError("Cannot read native ports of " + self.hwsku)
+                    rendered = self.configure_generic_lossy(rendered, native_port_count=len(native_ports))
             except (ValueError, KeyError) as error:
-                self.module.fail_json(msg="Failed to configure Generic lossless QoS: {}".format(error))
+                policy = "lossy" if lookup is None else "lossless"
+                self.module.fail_json(msg="Failed to configure Generic {} QoS: {}".format(policy, error))
             return json.dumps(rendered, indent=4)
 
     def configure_generic_lossless(self, native_config, lookup):
@@ -446,12 +547,14 @@ class GenericConfigDB:
         with open(golden_path) as config_file:
             initialized = json.load(config_file)
         platform_dir, _ = device_info.get_paths_to_platform_and_hwsku_dirs()
-        with open(os.path.join(platform_dir, self.hwsku, "pg_profile_lookup.ini")) as lookup_file:
-            lookup = lookup_file.read()
+        lookup = read_generic_lookup(os.path.join(platform_dir, self.hwsku))
         try:
-            if int(initialized["BUFFER_POOL"]["ingress_lossless_pool"].get("xoff", "0")) <= 0:
-                self.generic_headroom_limits = self.read_generic_headroom_limits(initialized)
-            configured = self.configure_generic_lossless(initialized, lookup)
+            if lookup is None:
+                configured = self.configure_generic_lossy(initialized)
+            else:
+                if int(initialized["BUFFER_POOL"]["ingress_lossless_pool"].get("xoff", "0")) <= 0:
+                    self.generic_headroom_limits = self.read_generic_headroom_limits(initialized)
+                configured = self.configure_generic_lossless(initialized, lookup)
             ordered_tables = ("TC_TO_PRIORITY_GROUP_MAP", "PFC_PRIORITY_TO_PRIORITY_GROUP_MAP",
                               "BUFFER_POOL", "BUFFER_PG", "PORT_QOS_MAP")
             if any(initialized.get(table) != configured.get(table)
@@ -466,7 +569,8 @@ class GenericConfigDB:
                 if rows:
                     delta[table] = rows
         except (ValueError, KeyError) as error:
-            self.module.fail_json(msg="Failed to finalize Generic lossless QoS: {}".format(error))
+            policy = "lossy" if lookup is None else "lossless"
+            self.module.fail_json(msg="Failed to finalize Generic {} QoS: {}".format(policy, error))
         if delta and not self.module.check_mode:
             with tempfile.TemporaryDirectory(prefix="generic-lossless-") as directory:
                 path = os.path.join(directory, "config.json")
@@ -492,4 +596,5 @@ class GenericConfigDB:
                     self.module.fail_json(msg="Failed to start Generic PFC watchdog: {}".format(err))
                 pfcwd_started = True
         self.module.exit_json(changed=bool(delta or pfcwd_started),
-                              msg="Finalized Generic lossless QoS using native port limits")
+                              msg="Finalized Generic lossy QoS" if lookup is None else
+                              "Finalized Generic lossless QoS using native port limits")
