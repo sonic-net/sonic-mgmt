@@ -4,6 +4,7 @@
 {% include 'ceos_converged.j2' %}
 {% else %}
 {% set host = configuration[hostname] %}
+{% set mixed_lma = topo | default('') == 'lma_unnumber' %}
 {% set mgmt_ip = ansible_host %}
 {% if vm_type is defined and vm_type == "ceos" %}
 {% set mgmt_if_index = 0 %}
@@ -124,8 +125,19 @@ interface {{ bp_ifname }}
 {% endif %}
  no shutdown
 !
+{% if mixed_lma %}
+ip route 0.0.0.0/0 Null0
+ipv6 route ::/0 Null0
+!
+route-map ADD_COMMUNITY permit 10
+ set community 8075:316 additive
+!
+{% endif %}
 router bgp {{ host['bgp']['asn'] }}
  router-id {{ host['interfaces']['Loopback0']['ipv4'] | ansible.utils.ipaddr('address') }}
+{% if mixed_lma %}
+ redistribute static
+{% endif %}
  !
 {% if host['bgp']['confed_asn'] is defined and host['bgp']['confed_peers'] is defined %}
  bgp confederation identifier {{ host['bgp']['confed_asn'] }}
@@ -138,6 +150,9 @@ router bgp {{ host['bgp']['asn'] }}
  neighbor {{ remote_ip }} maximum-routes 0
  neighbor {{ remote_ip }} description {{ asn }}
  neighbor {{ remote_ip }} next-hop-self
+{% if mixed_lma %}
+ neighbor {{ remote_ip }} send-community
+{% endif %}
 {% if remote_ip | ansible.utils.ipv6 %}
  address-family ipv6
   neighbor {{ remote_ip }} activate
@@ -155,6 +170,15 @@ router bgp {{ host['bgp']['asn'] }}
   neighbor {{ props.nhipv6 }} activate
  exit
  !
+{% if mixed_lma %}
+{% for family in ['ipv4', 'ipv6'] %}
+ address-family {{ family }}
+{% for name, iface in host['interfaces'].items() if name.startswith('Loopback') and family in iface %}
+  network {{ iface[family] }} route-map ADD_COMMUNITY
+{% endfor %}
+ exit
+{% endfor %}
+{% else %}
 {% for name, iface in host['interfaces'].items() if name.startswith('Loopback') %}
 {% if iface['ipv4'] is defined %}
  network {{ iface['ipv4'] }}
@@ -163,6 +187,7 @@ router bgp {{ host['bgp']['asn'] }}
  network {{ iface['ipv6'] }}
 {% endif %}
 {% endfor %}
+{% endif %}
 !
 management api http-commands
  no protocol https
