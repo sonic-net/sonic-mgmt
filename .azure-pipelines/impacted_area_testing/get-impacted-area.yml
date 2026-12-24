@@ -1,18 +1,49 @@
+parameters:
+- name: BUILD_BRANCH
+  type: string
+  default: ""
+- name: IMPACT_AREA_INFO
+  type: object
+  default: {}
+- name: INCLUDE_JOBS
+  type: string
+  default: all
+
 steps:
 - script: |
-    echo "##vso[task.setvariable variable=BUILD_BRANCH]${{ parameters.BUILD_BRANCH }}"
+    set -e
+    if [[ -n "$INPUT_BUILD_BRANCH" ]] &&
+       { [[ ! "$INPUT_BUILD_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] ||
+         ! git check-ref-format "refs/heads/${INPUT_BUILD_BRANCH#refs/heads/}"; }; then
+      echo 'BUILD_BRANCH must be a Git branch name or empty.' >&2
+      exit 1
+    fi
+    valid_job='(t0|t0_csonic|t0_2vlans|t1|dualtor|t0_sonic|dpu|t1_multi_asic|t2|t1_lag_vpp|t0_vpp|dualtor_aa_vpp|dualtor_vpp)_job'
+    if [[ "$INPUT_INCLUDE_JOBS" != all &&
+          ! "$INPUT_INCLUDE_JOBS" =~ ^$valid_job([[:blank:]]*,[[:blank:]]*$valid_job)*$ ]]; then
+      echo 'INCLUDE_JOBS must be all or a comma-separated list of PR test job names.' >&2
+      exit 1
+    fi
+    printf '##vso[task.setvariable variable=BUILD_BRANCH]%s\n' "$INPUT_BUILD_BRANCH"
     sudo apt-get -o DPkg::Lock::Timeout=600 -y install jq
   displayName: "Setup environment"
+  env:
+    INPUT_BUILD_BRANCH: ${{ parameters.BUILD_BRANCH }}
+    INPUT_INCLUDE_JOBS: ${{ parameters.INCLUDE_JOBS }}
 
 - ${{ if and(ne(parameters.IMPACT_AREA_INFO, ''), ne(length(parameters.IMPACT_AREA_INFO), 0)) }}:
   - script: |
-      IMPACT_AREA_INFO='${{ convertToJson(parameters.IMPACT_AREA_INFO) }}'
-      echo "Input impact area info: $IMPACT_AREA_INFO"
-      TEST_SCRIPTS=$(echo "$IMPACT_AREA_INFO" | jq -c '.')
-      PR_CHECKERS=$(echo "${TEST_SCRIPTS}" | jq -c 'keys')
-      echo "Impact area was pre-defined."
-      echo "Impact area info: $IMPACT_AREA_INFO"
-      echo "Pre-defined test scripts: ${TEST_SCRIPTS}"
+      set -euo pipefail
+      if ! TEST_SCRIPTS=$(printf '%s' "$INPUT_IMPACT_AREA" | jq -ce '
+        select(type == "object" and all(to_entries[];
+          (.key | test("^(dpu|dualtor|dualtor-aa-vpp|dualtor-vpp|multi-asic-t1-lag|t0-2vlans|t0-sonic|t0|t0-vpp|t1-lag-vpp|t1-multi-asic|t1|t2)_checker\\z"))
+          and (.value | type == "array" and all(.[];
+            type == "string" and test("\\A([A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*[.]py\\z")))))'
+      ); then
+        echo 'IMPACT_AREA_INFO must map known checkers to arrays of relative Python test paths.' >&2
+        exit 1
+      fi
+      PR_CHECKERS=$(printf '%s' "$TEST_SCRIPTS" | jq -c 'keys')
       echo "Pre-defined PR checkers: ${PR_CHECKERS}"
       # The agent truncates any single output line at 40 KiB, which corrupts the JSON payload.
       TEST_SCRIPTS=$(printf '%s' "${TEST_SCRIPTS}" | gzip -9 | base64 -w0)
@@ -20,6 +51,8 @@ steps:
       echo "##vso[task.setvariable variable=TEST_SCRIPTS;isOutput=true]${TEST_SCRIPTS}"
     name: VerifyParams
     displayName: "Process pre-defined impact area"
+    env:
+      INPUT_IMPACT_AREA: ${{ convertToJson(parameters.IMPACT_AREA_INFO) }}
 - ${{ else }}:
   - script: |
       echo "Impact area was not pre-defined."
@@ -34,30 +67,28 @@ steps:
 - script: |
     set -euo pipefail
 
-    TEST_SCRIPTS='$(VerifyParams.TEST_SCRIPTS)'
-    PR_CHECKERS='$(VerifyParams.PR_CHECKERS)'
     if [[ -n "$TEST_SCRIPTS" && -n "$PR_CHECKERS" ]]; then
       echo "Impact area was pre-defined, skip get diff step."
       exit 0
     fi
 
     DIFF_BASE=""
-    if [[ "$(git rev-parse HEAD)" != "$(Build.SourceVersion)" ]]; then
+    if [[ "$(git rev-parse HEAD)" != "$BUILD_SOURCEVERSION" ]]; then
       # Another repository, such as sonic-buildimage, runs these tests on a checkout of
       # sonic-mgmt. Its changes may impact any test, whatever the sonic-mgmt diff is.
-      echo "Build of $(Build.Repository.Name) at $(Build.SourceVersion), not of sonic-mgmt at $(git rev-parse HEAD), running all test scripts."
+      echo "Build of $BUILD_REPOSITORY_NAME at $BUILD_SOURCEVERSION, not of sonic-mgmt at $(git rev-parse HEAD), running all test scripts."
     else
       # A PR build checks out the merge commit created for the PR. Its first parent is the
       # target branch tip, so diffing against it needs neither a fetch nor a merge-base,
       # which can fail to resolve in the shallow checkout.
-      if [[ "$(Build.SourceBranch)" =~ ^refs/pull/[0-9]+/merge$ ]] \
+      if [[ "$BUILD_SOURCEBRANCH" =~ ^refs/pull/[0-9]+/merge$ ]] \
           && git rev-parse -q --verify 'HEAD^2' > /dev/null; then
         DIFF_BASE=$(git rev-parse 'HEAD^1')
         echo "Diff base: first parent of the PR merge commit, ${DIFF_BASE}"
       else
         git fetch --all || echo "##vso[task.logissue type=warning]git fetch --all failed."
-        if DIFF_BASE=$(git merge-base "origin/${{ parameters.BUILD_BRANCH }}" HEAD); then
-          echo "Diff base: merge-base with origin/${{ parameters.BUILD_BRANCH }}, ${DIFF_BASE}"
+        if DIFF_BASE=$(git merge-base "origin/${INPUT_BUILD_BRANCH#refs/heads/}" HEAD); then
+          echo "Diff base: merge-base with origin/${INPUT_BUILD_BRANCH#refs/heads/}, ${DIFF_BASE}"
         else
           DIFF_BASE=""
         fi
@@ -79,12 +110,14 @@ steps:
     echo "##vso[task.setvariable variable=DIFF_BASE]$DIFF_BASE"
   continueOnError: false
   displayName: "Get diff base"
+  env:
+    TEST_SCRIPTS: $(VerifyParams.TEST_SCRIPTS)
+    PR_CHECKERS: $(VerifyParams.PR_CHECKERS)
+    INPUT_BUILD_BRANCH: ${{ parameters.BUILD_BRANCH }}
 
 - script: |
     set -x
 
-    TEST_SCRIPTS='$(VerifyParams.TEST_SCRIPTS)'
-    PR_CHECKERS='$(VerifyParams.PR_CHECKERS)'
     if [[ -n "$TEST_SCRIPTS" && -n "$PR_CHECKERS" ]]; then
       echo "Impact area was pre-defined, skip get impacted area step."
       set +x
@@ -98,7 +131,7 @@ steps:
     # INCLUDE_JOBS tells which jobs will run, so a changed topology that no enabled required job deploys
     # is checked against the testbed file, and the dedup only drops a script when a required job that
     # keeps it is enabled. Without a diff base, every script is selected.
-    SELECT_ARGS=(--include-jobs '${{ parameters.INCLUDE_JOBS }}')
+    SELECT_ARGS=(--include-jobs "$INPUT_INCLUDE_JOBS")
     if [[ -n "${DIFF_BASE:-}" ]]; then
       SELECT_ARGS+=(--diff-base "$DIFF_BASE")
     fi
@@ -110,7 +143,7 @@ steps:
     # Drop control-plane tests duplicated between checkers only in PR builds,
     # so the scheduled baseline keeps running every script on every topology.
     DEDUP_ARGS=()
-    if [[ "$(Build.Reason)" == "PullRequest" ]]; then
+    if [[ "$BUILD_REASON" == "PullRequest" ]]; then
       DEDUP_ARGS=(--dedup-control-plane)
     fi
 
@@ -171,3 +204,7 @@ steps:
   name: SetVariableTask
   continueOnError: false
   displayName: "Get impacted area"
+  env:
+    TEST_SCRIPTS: $(VerifyParams.TEST_SCRIPTS)
+    PR_CHECKERS: $(VerifyParams.PR_CHECKERS)
+    INPUT_INCLUDE_JOBS: ${{ parameters.INCLUDE_JOBS }}

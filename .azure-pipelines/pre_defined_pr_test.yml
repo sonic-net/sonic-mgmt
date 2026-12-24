@@ -7,22 +7,26 @@ parameters:
 - name: BUILD_REASON
   type: string
   default: "Manual"
+  values:
+  - Manual
+  - PullRequest
+  - BaselineTest
 
 - name: BUILD_BRANCH
   type: string
   default: ""
 
 - name: TEST_PLAN_NUM
-  type: string
-  default: "1"
+  type: number
+  default: 1
 
 - name: TEST_PLAN_STOP_ON_FAILURE
-  type: string
-  default: "True"
+  type: boolean
+  default: true
 
 - name: RETRY_TIMES
-  type: string
-  default: "2"
+  type: number
+  default: 2
 
 - name: MGMT_COMMIT_HASH
   type: string
@@ -59,9 +63,9 @@ stages:
       parameters:
         IMPACT_AREA_INFO: ${{ parameters.IMPACT_AREA_INFO }}
         BUILD_REASON: ${{ parameters.BUILD_REASON }}
-        RETRY_TIMES: ${{ parameters.RETRY_TIMES }}
-        STOP_ON_FAILURE: ${{ parameters.TEST_PLAN_STOP_ON_FAILURE }}
-        TEST_PLAN_NUM: ${{ parameters.TEST_PLAN_NUM }}
+        RETRY_TIMES: ${{ format('{0}', parameters.RETRY_TIMES) }}
+        STOP_ON_FAILURE: ${{ format('{0}', parameters.TEST_PLAN_STOP_ON_FAILURE) }}
+        TEST_PLAN_NUM: ${{ format('{0}', parameters.TEST_PLAN_NUM) }}
         MGMT_COMMIT_HASH: ${{ parameters.MGMT_COMMIT_HASH }}
         KVM_BUILD_ID: ${{ parameters.KVM_BUILD_ID }}
         INCLUDE_JOBS: ${{ parameters.INCLUDE_JOBS }}

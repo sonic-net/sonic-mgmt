@@ -9,35 +9,49 @@ steps:
   - ${{ if not(contains(variables['BUILD.REPOSITORY.NAME'], 'sonic-mgmt')) }}:
       - script: |
           # If not sonic-mgmt/sonic-mgmt-int repo, need to download test_plan.py and pr_test_scripts.yaml
-          set -ex
+          set -e
           curl "https://raw.githubusercontent.com/sonic-net/sonic-mgmt/master/.azure-pipelines/test_plan.py" -o ./.azure-pipelines/test_plan.py
         displayName: "Download Test Plan Script"
       - script: |
           # If not sonic-mgmt/sonic-mgmt-int repo, need to download pr_test_scripts.yaml
-          set -ex
+          set -e
+          if [[ -n "$INPUT_MGMT_BRANCH" ]] &&
+             { [[ ! "$INPUT_MGMT_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] ||
+               ! git check-ref-format "refs/heads/${INPUT_MGMT_BRANCH#refs/heads/}"; }; then
+            echo 'MGMT_BRANCH must be a Git branch name.' >&2
+            exit 1
+          fi
 
           # If public build image repo, download pr test scripts from public sonic-mgmt repo
-          if [[ "$(BUILD.REPOSITORY.NAME)" = "sonic-net/sonic-buildimage" || "$(BUILD.REPOSITORY.NAME)" = "Azure/sonic-buildimage-msft" ]]; then
-            curl "${{ parameters.MGMT_URL }}/${{ parameters.MGMT_BRANCH }}/.azure-pipelines/pr_test_scripts.yaml" -o ./.azure-pipelines/pr_test_scripts.yaml
+          if [[ "$BUILD_REPOSITORY_NAME" = "sonic-net/sonic-buildimage" || "$BUILD_REPOSITORY_NAME" = "Azure/sonic-buildimage-msft" ]]; then
+            curl --fail --globoff -o ./.azure-pipelines/pr_test_scripts.yaml -- \
+              "$INPUT_MGMT_URL/$INPUT_MGMT_BRANCH/.azure-pipelines/pr_test_scripts.yaml"
 
           # Else, internal build image repo, download from internal sonic-mgmt repo
           else
-            curl -u :$(System.AccessToken) "${{ parameters.MGMT_URL }}&commitOrBranch=${{ parameters.MGMT_BRANCH }}&api-version=5.0-preview.1&path=.azure-pipelines%2Fpr_test_scripts.yaml" -o ./.azure-pipelines/pr_test_scripts.yaml
+            curl --fail --globoff --get --user ":$INPUT_MGMT_TOKEN" \
+              --data-urlencode "commitOrBranch=$INPUT_MGMT_BRANCH" \
+              --data 'api-version=5.0-preview.1&path=.azure-pipelines%2Fpr_test_scripts.yaml' \
+              -o ./.azure-pipelines/pr_test_scripts.yaml -- "$INPUT_MGMT_URL"
           fi
         displayName: "Download Pr Script"
+        env:
+          INPUT_MGMT_URL: ${{ parameters.MGMT_URL }}
+          INPUT_MGMT_BRANCH: ${{ parameters.MGMT_BRANCH }}
+          INPUT_MGMT_TOKEN: $(System.AccessToken)
   - ${{ else }}:
         - script: |
             # Else, sonic-mgmt repo, if not master branch, need to download test_plan.py
-            set -ex
-            CURRENT_BRANCH=${{ parameters.MGMT_BRANCH }}
-            echo "Current branch: $CURRENT_BRANCH"
-            if [[ "$CURRENT_BRANCH" != "master" ]]; then
+            set -e
+            if [[ "$INPUT_MGMT_BRANCH" != "master" ]]; then
               echo "Current mgmt branch is not master, need to download test_plan.py"
               curl "https://raw.githubusercontent.com/sonic-net/sonic-mgmt/master/.azure-pipelines/test_plan.py" -o ./.azure-pipelines/test_plan.py
             else
               echo "Current mgmt branch is master, no need to download test_plan.py"
             fi
           displayName: "Download Test Plan Script"
+          env:
+            INPUT_MGMT_BRANCH: ${{ parameters.MGMT_BRANCH }}
 
   - script: |
       # Check if azure cli is installed. If not, try to install it
