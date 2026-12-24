@@ -1,7 +1,9 @@
 import logging
 import pytest
+
 from pytest_ansible.errors import AnsibleConnectionFailure
-from tests.tacacs.utils import setup_tacacs_client, setup_tacacs_server, load_tacacs_creds,\
+from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.tacacs.tacacs_helper import setup_tacacs_client, setup_tacacs_server, load_tacacs_creds, \
                     cleanup_tacacs, restore_tacacs_servers
 
 logger = logging.getLogger(__name__)
@@ -49,11 +51,12 @@ def setup_tacacs(ptfhost, duthosts, selected_dut, selected_rand_dut, tacacs_cred
 
     tacacs_server_ip = ""
     tacacs_server_passkey = ""
+    duthost_mgmt_info = duthost.get_mgmt_ip()
     if use_lab_tacacs_server:
         tacacs_server_ip = creds['lab_tacacs_server']
         tacacs_server_passkey = creds['lab_tacacs_passkey']
     else:
-        tacacs_server_ip = ptfhost.mgmt_ip
+        tacacs_server_ip = ptfhost.mgmt_ipv6 if duthost_mgmt_info["version"] == "v6" else ptfhost.mgmt_ip
         tacacs_server_passkey = tacacs_creds[duthost.hostname]['tacacs_passkey']
 
     logger.warning("Setup TACACS server: use_lab_tacacs_server:{}, tacacs_server_ip:{}, tacacs_server_passkey:{}"
@@ -79,3 +82,16 @@ def setup_tacacs(ptfhost, duthosts, selected_dut, selected_rand_dut, tacacs_cred
 
     if request.session.testsfailed:
         collect_artifact(duthost, request.module.__name__)
+
+
+def get_aaa_sub_options_value(duthost, aaa_type, option):
+    r""" Verify if AAA sub type's options match with expected value
+
+    Sample output:
+    admin@vlab-01:~$ show aaa | grep -Po "AAA authentication login \K.*"
+    local (default)
+    """
+    output = duthost.shell(r'show aaa | grep -Po "AAA {} {} \K.*"'.format(aaa_type, option))
+
+    pytest_assert(not output['rc'], "Failed to grep AAA {}".format(option))
+    return output['stdout']

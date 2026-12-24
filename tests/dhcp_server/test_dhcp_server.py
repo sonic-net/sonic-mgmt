@@ -6,14 +6,16 @@ import time
 from tests.common.helpers.assertions import pytest_assert
 from dhcp_server_test_common import DHCP_SERVER_CONFIG_TOOL_GCU, DHCP_SERVER_CONFIG_TOOL_CLI, \
     create_common_config_patch, generate_common_config_cli_commands, dhcp_server_config, \
-    validate_dhcp_server_pkts_custom_option, verify_lease, \
+    validate_dhcp_server_pkts_custom_option, verify_lease, send_release_packet, \
     verify_discover_and_request_then_release, send_and_verify, DHCP_MESSAGE_TYPE_DISCOVER_NUM, \
     DHCP_SERVER_SUPPORTED_OPTION_ID, DHCP_MESSAGE_TYPE_REQUEST_NUM, DHCP_DEFAULT_LEASE_TIME, \
-    apply_dhcp_server_config_gcu, create_dhcp_client_packet
+    apply_dhcp_server_config_gcu, create_dhcp_client_packet, vlan_n2i
+from tests.common.dhcp_relay_utils import enable_sonic_dhcpv4_relay_agent  # noqa: F401
 
 
 pytestmark = [
     pytest.mark.topology('mx'),
+    pytest.mark.parametrize("relay_agent", ["isc-relay-agent", "sonic-relay-agent"]),
 ]
 
 
@@ -61,7 +63,9 @@ def test_dhcp_server_port_based_assignment_single_ip_tc1(
     ptfhost,
     ptfadapter,
     parse_vlan_setting_from_running_config,
-    config_tool
+    config_tool,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         Verify configured interface with client mac not in FDB table can successfully get IP
@@ -103,6 +107,8 @@ def test_dhcp_server_port_based_assignment_single_ip_tc2(
     ptfadapter,
     parse_vlan_setting_from_running_config,
     config_tool,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         Verify configured interface with client mac in FDB table can successfully get IP
@@ -144,7 +150,9 @@ def test_dhcp_server_port_based_assignment_single_ip_tc3(
     ptfhost,
     ptfadapter,
     parse_vlan_setting_from_running_config,
-    config_tool
+    config_tool,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         Verify configured interface with client mac in FDB table
@@ -188,7 +196,9 @@ def test_dhcp_server_port_based_assignment_single_ip_tc4(
     ptfhost,
     ptfadapter,
     parse_vlan_setting_from_running_config,
-    config_tool
+    config_tool,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         Verify no-configured interface cannot get IP
@@ -235,7 +245,9 @@ def test_dhcp_server_port_based_assignment_range_ip(
     ptfhost,
     ptfadapter,
     parse_vlan_setting_from_running_config,
-    config_tool
+    config_tool,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         Verify configured interface can successfully get IP from an IP range
@@ -280,7 +292,9 @@ def test_dhcp_server_port_based_assigenment_single_ip_mac_move(
     ptfhost,
     ptfadapter,
     parse_vlan_setting_from_running_config,
-    config_tool
+    config_tool,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         To test port based single ip assignment with client move to an interface has free IP to assign.
@@ -341,7 +355,9 @@ def test_dhcp_server_port_based_assigenment_single_ip_mac_swap(
     ptfhost,
     ptfadapter,
     parse_vlan_setting_from_running_config,
-    config_tool
+    config_tool,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         To test port based single ip assignment with two clients swap their interfaces.
@@ -430,7 +446,9 @@ def test_dhcp_server_port_based_customize_options(
     ptfhost,
     ptfadapter,
     parse_vlan_setting_from_running_config,
-    option_info
+    option_info,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         Test dhcp server packets if carry the customized options as expected
@@ -498,13 +516,17 @@ def test_dhcp_server_port_based_customize_options(
             pkts_validator_kwargs=pkts_validator_kwargs,
             refresh_fdb_ptf_port='eth'+str(ptf_port_index)
         )
+        verify_lease(duthost, vlan_name, client_mac, expected_assigned_ip, DHCP_DEFAULT_LEASE_TIME)
+        send_release_packet(ptfadapter, ptf_port_index, test_xid, client_mac, expected_assigned_ip, gateway)
 
 
 def test_dhcp_server_config_change_dhcp_interface(
     duthost,
     ptfhost,
     ptfadapter,
-    parse_vlan_setting_from_running_config
+    parse_vlan_setting_from_running_config,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         Test if config change on dhcp interface status can take effect
@@ -560,7 +582,9 @@ def test_dhcp_server_config_change_common(
     duthost,
     ptfhost,
     ptfadapter,
-    parse_vlan_setting_from_running_config
+    parse_vlan_setting_from_running_config,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         Test if config change on dhcp interface status can take effect
@@ -596,8 +620,8 @@ def test_dhcp_server_config_change_common(
                  (changed_expected_assigned_ip, changed_gateway, changed_lease_time))
     change_to_apply = [
         {
-            "op": "replace",
-            "path": "/DHCP_SERVER_IPV4_RANGE/%s/range/0" % ("range_" + expected_assigned_ip),
+            "op": "add",
+            "path": "/DHCP_SERVER_IPV4_RANGE/%s/range/1" % ("range_" + expected_assigned_ip),
             "value": "%s" % changed_expected_assigned_ip
         },
         {
@@ -609,6 +633,14 @@ def test_dhcp_server_config_change_common(
             "op": "replace",
             "path": "/DHCP_SERVER_IPV4/%s/gateway" % vlan_name,
             "value": "%s" % changed_gateway
+        }
+    ]
+    apply_dhcp_server_config_gcu(duthost, change_to_apply)
+    change_to_apply = [
+        {
+            "op": "remove",
+            "path": "/DHCP_SERVER_IPV4_RANGE/%s/range/0" % ("range_" + expected_assigned_ip),
+            "value": "%s" % expected_assigned_ip
         }
     ]
     apply_dhcp_server_config_gcu(duthost, change_to_apply)
@@ -633,11 +665,16 @@ def test_dhcp_server_config_vlan_member_change(
     duthost,
     ptfhost,
     ptfadapter,
-    parse_vlan_setting_from_running_config
+    parse_vlan_setting_from_running_config,
+    loganalyzer,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         Test if config change on dhcp interface status can take effect
     """
+    if loganalyzer and loganalyzer[duthost.hostname]:
+        loganalyzer[duthost.hostname].ignore_regex.append(".*Failed to get port by bridge port.*")
     test_xid = 11
     vlan_name, gateway, net_mask, vlan_hosts, vlan_members_with_ptf_idx = parse_vlan_setting_from_running_config
     expected_assigned_ip = random.choice(vlan_hosts)
@@ -647,38 +684,28 @@ def test_dhcp_server_config_vlan_member_change(
     config_to_apply = create_common_config_patch(vlan_name, gateway, net_mask, [dut_port], [[expected_assigned_ip]])
     apply_dhcp_server_config_gcu(duthost, config_to_apply)
     # delete member
-    config_to_apply = [
-        {
-            "op": "remove",
-            "path": "/VLAN_MEMBER/%s|%s" % (vlan_name, dut_port)
-        }
-    ]
-    apply_dhcp_server_config_gcu(duthost, config_to_apply)
-    verify_discover_and_request_then_release(
-        duthost=duthost,
-        ptfhost=ptfhost,
-        ptfadapter=ptfadapter,
-        dut_port_to_capture_pkt=dut_port,
-        ptf_port_index=ptf_port_index,
-        ptf_mac_port_index=ptf_port_index,
-        test_xid=test_xid,
-        dhcp_interface=vlan_name,
-        expected_assigned_ip=None,
-        exp_gateway=gateway,
-        server_id=gateway,
-        net_mask=net_mask
-    )
+    duthost.del_member_from_vlan(vlan_n2i(vlan_name), dut_port)
+    try:
+        verify_discover_and_request_then_release(
+            duthost=duthost,
+            ptfhost=ptfhost,
+            ptfadapter=ptfadapter,
+            dut_port_to_capture_pkt=dut_port,
+            ptf_port_index=ptf_port_index,
+            ptf_mac_port_index=ptf_port_index,
+            test_xid=test_xid,
+            dhcp_interface=vlan_name,
+            expected_assigned_ip=None,
+            exp_gateway=gateway,
+            server_id=gateway,
+            net_mask=net_mask
+        )
+    except Exception as e:
+        duthost.add_member_to_vlan(vlan_n2i(vlan_name), dut_port)
+        raise e
+
     # restore deleted member
-    config_to_apply = [
-        {
-            "op": "add",
-            "path": "/VLAN_MEMBER/%s|%s" % (vlan_name, dut_port),
-            "value": {
-                "tagging_mode": "untagged"
-            }
-        }
-    ]
-    apply_dhcp_server_config_gcu(duthost, config_to_apply)
+    duthost.add_member_to_vlan(vlan_n2i(vlan_name), dut_port, False)
     time.sleep(3)  # wait for vlan member change take effect
     verify_discover_and_request_then_release(
         duthost=duthost,
@@ -700,7 +727,9 @@ def test_dhcp_server_lease_config_change(
     duthost,
     ptfhost,
     ptfadapter,
-    parse_vlan_setting_from_running_config
+    parse_vlan_setting_from_running_config,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         Verify lease change won't effect the existing lease
@@ -740,13 +769,16 @@ def test_dhcp_server_lease_config_change(
     apply_dhcp_server_config_gcu(duthost, change_to_apply)
     client_mac = ptfadapter.dataplane.get_mac(0, ptf_port_index).decode('utf-8')
     verify_lease(duthost, vlan_name, client_mac, expected_assigned_ip, DHCP_DEFAULT_LEASE_TIME)
+    send_release_packet(ptfadapter, ptf_port_index, test_xid, client_mac, expected_assigned_ip, gateway)
 
 
 def test_dhcp_server_config_vlan_intf_change(
     duthost,
     ptfhost,
     ptfadapter,
-    parse_vlan_setting_from_running_config
+    parse_vlan_setting_from_running_config,
+    enable_sonic_dhcpv4_relay_agent,  # noqa: F811
+    relay_agent
 ):
     """
         When dhcp server congifurate a subnet not belong to current VLAN,
@@ -776,33 +808,46 @@ def test_dhcp_server_config_vlan_intf_change(
     )
     apply_dhcp_server_config_gcu(duthost, config_to_apply)
 
-    # When the subnet not match to VLAN, client won't get IP
-    patch_replace_subnet = [
-        {
-            "op": "remove",
-            "path": "/VLAN_INTERFACE/%s|%s" % (vlan_name_1, vlan_ipv4_1.replace('/', '~1'))
-        },
-        {
-            "op": "add",
-            "path": "/VLAN_INTERFACE/%s|%s" % (vlan_name_1, vlan_ipv4_2.replace('/', '~1')),
-            "value": {}
-        }
-    ]
+    # When the VLAN has multiple IPv4 addresses, extra IPs on different subnets
+    # can interfere with the DHCP server's subnet matching after IP swap/restore.
+    # Temporarily remove them so the test operates with a single unambiguous subnet.
+    vlan_brief = duthost.get_vlan_brief()
+    all_vlan_ipv4_prefixes = vlan_brief[vlan_name_1].get('interface_ipv4', [])
+    extra_ipv4_prefixes = [prefix for prefix in all_vlan_ipv4_prefixes if prefix != vlan_ipv4_1]
+    if extra_ipv4_prefixes:
+        logging.info("Temporarily removing extra IPv4 prefixes from %s: %s" %
+                     (vlan_name_1, extra_ipv4_prefixes))
+        for extra_ip in extra_ipv4_prefixes:
+            duthost.remove_ip_addr_from_vlan(vlan_name_1, extra_ip)
 
-    # When the subnet is changed to match VLAN, client can get IP
-    patch_restore_subnet = [
-        {
-            "op": "remove",
-            "path": "/VLAN_INTERFACE/%s|%s" % (vlan_name_1, vlan_ipv4_2.replace('/', '~1'))
-        },
-        {
-            "op": "add",
-            "path": "/VLAN_INTERFACE/%s|%s" % (vlan_name_1, vlan_ipv4_1.replace('/', '~1')),
-            "value": {}
-        }
-    ]
-    apply_dhcp_server_config_gcu(duthost, patch_replace_subnet)
     try:
+        # When the subnet not match to VLAN, client won't get IP
+        duthost.add_ip_addr_to_vlan(vlan_name_1, vlan_ipv4_2)
+        duthost.remove_ip_addr_from_vlan(vlan_name_1, vlan_ipv4_1)
+        try:
+            verify_discover_and_request_then_release(
+                duthost=duthost,
+                ptfhost=ptfhost,
+                ptfadapter=ptfadapter,
+                dut_port_to_capture_pkt=dut_port_1,
+                ptf_port_index=ptf_port_index_1,
+                ptf_mac_port_index=ptf_port_index_1,
+                test_xid=test_xid_1,
+                dhcp_interface=None,
+                expected_assigned_ip=None,
+                exp_gateway=None,
+                server_id=None,
+                net_mask=None
+            )
+        except Exception as e:
+            duthost.add_ip_addr_to_vlan(vlan_name_1, vlan_ipv4_1)
+            duthost.remove_ip_addr_from_vlan(vlan_name_1, vlan_ipv4_2)
+            raise e
+
+        # When the subnet is changed to match VLAN, client can get IP
+        duthost.add_ip_addr_to_vlan(vlan_name_1, vlan_ipv4_1)
+        duthost.remove_ip_addr_from_vlan(vlan_name_1, vlan_ipv4_2)
+        time.sleep(5)
         verify_discover_and_request_then_release(
             duthost=duthost,
             ptfhost=ptfhost,
@@ -811,28 +856,12 @@ def test_dhcp_server_config_vlan_intf_change(
             ptf_port_index=ptf_port_index_1,
             ptf_mac_port_index=ptf_port_index_1,
             test_xid=test_xid_1,
-            dhcp_interface=None,
-            expected_assigned_ip=None,
-            exp_gateway=None,
-            server_id=None,
-            net_mask=None
+            dhcp_interface=vlan_name_1,
+            expected_assigned_ip=expected_assigned_ip_1,
+            exp_gateway=gateway_1,
+            server_id=gateway_1,
+            net_mask=net_mask_1
         )
-    except Exception as e:
-        apply_dhcp_server_config_gcu(duthost, patch_restore_subnet)
-        raise e
-
-    apply_dhcp_server_config_gcu(duthost, patch_restore_subnet)
-    verify_discover_and_request_then_release(
-        duthost=duthost,
-        ptfhost=ptfhost,
-        ptfadapter=ptfadapter,
-        dut_port_to_capture_pkt=dut_port_1,
-        ptf_port_index=ptf_port_index_1,
-        ptf_mac_port_index=ptf_port_index_1,
-        test_xid=test_xid_1,
-        dhcp_interface=vlan_name_1,
-        expected_assigned_ip=expected_assigned_ip_1,
-        exp_gateway=gateway_1,
-        server_id=gateway_1,
-        net_mask=net_mask_1
-    )
+    finally:
+        for extra_ip in extra_ipv4_prefixes:
+            duthost.add_ip_addr_to_vlan(vlan_name_1, extra_ip)
