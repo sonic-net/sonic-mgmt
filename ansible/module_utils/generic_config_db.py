@@ -7,6 +7,8 @@ import re
 import tempfile
 
 GENERIC_PORT_CONFIG_FILES = ("/host/port_config_generic.json", "/etc/sonic/port_config_generic.json")
+# SAI guarantees every unicast queue of a port, including queues without a BUFFER_QUEUE entry.
+UNICAST_QUEUES_PER_PORT = 8
 
 
 def read_generic_lookup(hwsku_dir):
@@ -117,14 +119,15 @@ class GenericConfigDB:
             self.module.fail_json(msg="Failed to get config from minigraph: {}".format(err))
         return json.loads(out)
 
-    def configure_generic_lossy(self, native_config, initial_render=False):
-        """Validate native lossy QoS/buffer tables when HWSKU has no lossless lookup."""
+    def configure_generic_lossy(self, native_config, native_port_count=None):
+        """Validate native lossy QoS/buffers; native_port_count is set only for freshly rendered templates."""
+        initial_render = native_port_count is not None
         configured = copy.deepcopy(native_config)
         pools = configured.get("BUFFER_POOL", {})
         if not has_only_lossy_pools(pools):
             raise ValueError("Missing PG lookup requires native lossy-only buffer pools")
         tables = (
-            "BUFFER_POOL", "BUFFER_PROFILE", "BUFFER_QUEUE",
+            "BUFFER_POOL", "BUFFER_PROFILE", "BUFFER_PG", "BUFFER_QUEUE",
             "PORT_QOS_MAP", "TC_TO_PRIORITY_GROUP_MAP", "TC_TO_QUEUE_MAP",
         )
         missing = [table for table in tables if table not in configured]
@@ -137,6 +140,8 @@ class GenericConfigDB:
             qos = configured["PORT_QOS_MAP"][name]
             # The shared QoS template defaults to PFC 3/4 even on SKUs with only lossy PG0.
             if initial_render and qos.get("pfc_enable") == qos.get("pfcwd_sw_enable") == "3,4":
+                if name + "|0" not in configured["BUFFER_PG"]:
+                    raise ValueError("Missing native lossy PG0 on " + name)
                 pg = configured["BUFFER_PG"][name + "|0"]["profile"]
                 profile = configured["BUFFER_PROFILE"][pg]
                 if (profile["pool"] != "ingress_lossy_pool" or int(profile.get("xoff", "0"))
@@ -155,39 +160,14 @@ class GenericConfigDB:
             if any(str(qos.get(field, "")).strip() for field in ("pfc_enable", "pfcwd_sw_enable")):
                 raise ValueError("Full-lossy Generic HWSKU cannot enable lossless PFC on " + name)
         if initial_render:
-            profiles = configured["BUFFER_PROFILE"]
-            counts = {}
-            for key, row in configured["BUFFER_QUEUE"].items():
-                names, selector = key.split("|", 1)
-                port_count = len([item for item in names.split(",") if item])
-                queue_count = 0
-                for token in selector.split(","):
-                    bounds = [int(value) for value in token.split("-")]
-                    if len(bounds) not in (1, 2) or not 0 <= bounds[0] <= bounds[-1] <= 255:
-                        raise ValueError("Invalid native buffer selector " + selector)
-                    queue_count += bounds[-1] - bounds[0] + 1
-                prof_name = row["profile"]
-                if prof_name.startswith("[") and prof_name.endswith("]"):
-                    prof_name = prof_name[1:-1].split("|", 1)[-1]
-                counts[prof_name] = counts.get(prof_name, 0) + port_count * queue_count
-            reserved = 0
-            for prof_name, total_queues in counts.items():
-                if prof_name not in profiles:
-                    raise ValueError("Missing native buffer profile " + prof_name)
-                prof = profiles[prof_name]
-                pool_ref = prof.get("pool", "")
-                if pool_ref.startswith("[") and pool_ref.endswith("]"):
-                    pool_ref = pool_ref[1:-1].split("|", 1)[-1]
-                size = int(prof.get("size", "0"))
-                if pool_ref == "egress_lossy_pool" and size > 0:
-                    reserved += (total_queues + total_queues % 2) * size
-            if reserved > 0:
-                remaining = int(pools["egress_lossy_pool"]["size"]) - reserved
-                if remaining <= 0:
-                    raise ValueError(
-                        "egress_lossy_pool native buffer budget cannot fit Generic queue reservations"
-                    )
-                pools["egress_lossy_pool"]["size"] = str(remaining)
+            # Native pool size = ASIC shared limit + queue guarantees of all native ports. SAI subtracts the
+            # guarantees of the ports that exist, so with fewer ports it would request more than that limit.
+            # Drop only the absent ports' guarantees; deducting the present ones would reserve them twice.
+            guarantee = max((int(profile.get("size", "0")) for profile in configured["BUFFER_PROFILE"].values()
+                             if profile["pool"] == "egress_lossy_pool"), default=0)
+            absent_ports = max(0, native_port_count - len(configured["PORT"]))
+            pool = pools["egress_lossy_pool"]
+            pool["size"] = str(int(pool["size"]) - absent_ports * UNICAST_QUEUES_PER_PORT * guarantee)
         configured.setdefault("DEVICE_METADATA", {}).setdefault("localhost", {})["default_pfcwd_status"] = "disable"
         return configured
 
@@ -257,7 +237,13 @@ class GenericConfigDB:
                 if lookup is not None:
                     rendered = self.configure_generic_lossless(rendered, lookup)
                 else:
-                    rendered = self.configure_generic_lossy(rendered, initial_render=True)
+                    from portconfig import get_port_config
+                    native_ports, _, _ = get_port_config(
+                        hwsku=self.hwsku, platform=device_info.get_platform(),
+                        port_config_file=device_info.get_path_to_port_config_file(self.hwsku))
+                    if not native_ports:
+                        raise ValueError("Cannot read native ports of " + self.hwsku)
+                    rendered = self.configure_generic_lossy(rendered, native_port_count=len(native_ports))
             except (ValueError, KeyError) as error:
                 policy = "lossy" if lookup is None else "lossless"
                 self.module.fail_json(msg="Failed to configure Generic {} QoS: {}".format(policy, error))
