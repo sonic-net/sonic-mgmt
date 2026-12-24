@@ -13,13 +13,12 @@ Covered:
   * programmed (test_acl_tc_action_programmed, ipv4/ipv6): a FORWARD + TC_ACTION rule becomes
     Active in STATE_DB and the ASIC_DB ACL entry carries SAI_ACL_ENTRY_ATTR_ACTION_SET_TC=<tc>.
   * invalid rejected (test_acl_tc_action_invalid_rejected): a rule with an out-of-range (256) or
-    non-numeric (ABC) TC value is rejected by AclOrch and never becomes Active.
+    non-numeric (ABC) TC value is rejected by AclOrch and marked Inactive.
   * dataplane (test_acl_tc_action_dataplane, ipv4/ipv6): matched traffic egresses on the queue
     mapped from the configured TC (UC<tc>), while an unmatched control flow does not.
 """
 import json
 import logging
-import time
 
 import pytest
 
@@ -35,7 +34,6 @@ logger = logging.getLogger(__name__)
 
 pytestmark = [
     pytest.mark.topology("t0"),        # custom ACL table type is exercised on t0
-    pytest.mark.disable_loganalyzer,   # invalid-value rules log ERROR by design; assert explicitly
 ]
 
 BASE_DIR = "acl/tc"
@@ -57,7 +55,12 @@ CTRL_DST_IP = "103.23.2.20"      # routed to uplink but matched by no rule (keep
 CTRL_DST_IPV6 = "103:23:2:20::1"  # IPv6 control flow (matched by no rule)
 OFFERED_PKTS = 1000
 
-LOG_EXPECT_ACL_TABLE_CREATE_RE = ".*Created ACL table.*"
+LOG_EXPECT_ACL_TABLE_CREATE_RE = ".*Created ACL table {} oid.*".format(TABLE_NAME)
+LOG_IGNORE_INVALID_TC_RE = [
+    ".*ERR swss#orchagent.*Invalid TC_ACTION value.*",
+    ".*ERR swss#orchagent.*Unknown or invalid rule attribute 'TC_ACTION.*",
+    ".*ERR swss#orchagent.*Failed to create ACL rule. Rule configuration is invalid.*",
+]
 STATE_ACL_RULE_TABLE = "ACL_RULE_TABLE"
 
 
@@ -70,8 +73,7 @@ def _config_duts(rand_selected_dut, rand_unselected_dut, tbinfo):
 
 def _acl_ingress_action_list(dut):
     """Advertised ingress ACL actions (STATE_DB ACL_STAGE_CAPABILITY_TABLE), for capability gating.
-    Empty list when the platform publishes no capability (callers then fall through to a runtime
-    probe on rule programming instead of gating on the static list)."""
+    Empty list when the platform publishes no capability."""
     out = dut.shell("sonic-db-cli STATE_DB hget 'ACL_STAGE_CAPABILITY_TABLE|INGRESS' action_list",
                     module_ignore_errors=True)["stdout"].strip()
     return [a.strip() for a in out.split(",") if a.strip()]
@@ -106,17 +108,17 @@ def _asic_acl_entry_keys(dut):
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
-def _acl_entry_tc_present(dut, tc_val):
-    """True if some ASIC_DB ACL entry carries SAI_ACL_ENTRY_ATTR_ACTION_SET_TC with tc_val.
-    The u8 action parameter is serialized by syncd as its decimal value (e.g. '3'); match on the
-    value containing str(tc_val) to stay robust to any enable/parameter wrapping across vendors."""
+def _acl_entry_tc(dut, dst_field, dst_ip):
+    """SAI_ACL_ENTRY_ATTR_ACTION_SET_TC of the ASIC_DB ACL entry matching dst_ip on dst_field
+    (SAI_ACL_ENTRY_ATTR_FIELD_DST_IP / _DST_IPV6), or None when no such entry exists."""
     for key in _asic_acl_entry_keys(dut):
-        val = dut.shell(
-            "sonic-db-cli ASIC_DB hget '{}' SAI_ACL_ENTRY_ATTR_ACTION_SET_TC".format(key),
-            module_ignore_errors=True)["stdout"].strip()
-        if val and str(tc_val) in val:
-            return True
-    return False
+        match = dut.shell("sonic-db-cli ASIC_DB hget '{}' {}".format(key, dst_field),
+                          module_ignore_errors=True)["stdout"].strip()
+        if match.split("&")[0] == dst_ip:
+            return dut.shell(
+                "sonic-db-cli ASIC_DB hget '{}' SAI_ACL_ENTRY_ATTR_ACTION_SET_TC".format(key),
+                module_ignore_errors=True)["stdout"].strip()
+    return None
 
 
 def _uplink_ptf_indices(dut, tbinfo, mg_facts, mg_unselected=None):
@@ -184,15 +186,16 @@ def _forwarded(ptfadapter, pkt, exp, src_idx, dst_indices, count=OFFERED_PKTS):
         ptfadapter, exp_packet=exp, ports=dst_indices, timeout=5)
 
 
-def _sum_uc_queue(dut, ports, queue):
-    """Sum the UC<queue> transmitted-packet counter (`show queue counters <port>`) across ports."""
-    txq = "UC{}".format(queue)
+def _sum_uc_queue(dut, ports, queue=None):
+    """Sum the UC<queue> transmitted-packet counter (`show queue counters <port>`) across ports;
+    all UC queues when queue is None."""
     total = 0
     for port in ports:
         output = dut.shell("show queue counters {}".format(port))["stdout_lines"]
         for line in output:
             fields = line.split()
-            if len(fields) >= 3 and fields[0] == port and fields[1] == txq:
+            if (len(fields) >= 3 and fields[0] == port and fields[1].startswith("UC")
+                    and (queue is None or fields[1] == "UC{}".format(queue))):
                 count = fields[2].replace(",", "")
                 # A freshly polled queue can render 'N/A' before its first sample; treat as 0.
                 total += int(count) if count.isdigit() else 0
@@ -241,6 +244,11 @@ def setup_tc_table(rand_selected_dut, rand_unselected_dut, tbinfo):
         dut.copy(src=TABLE_TYPE_SRC, dest=TABLE_TYPE_DST)
         dut.shell("sonic-cfggen -j {} -w".format(TABLE_TYPE_DST))
 
+    def _cleanup():
+        for dut in duts:
+            dut.shell("config acl remove table {}".format(TABLE_NAME))
+            dut.shell("sonic-db-cli CONFIG_DB del 'ACL_TABLE_TYPE|{}'".format(TABLE_TYPE_NAME))
+
     loganalyzer = LogAnalyzer(ansible_host=rand_selected_dut, marker_prefix="acl_tc")
     loganalyzer.load_common_config()
     try:
@@ -251,15 +259,12 @@ def setup_tc_table(rand_selected_dut, rand_unselected_dut, tbinfo):
                 dut.shell("config acl add table {} {} -s ingress -p {}".format(
                     TABLE_NAME, TABLE_TYPE_NAME, bind_ports))
     except LogAnalyzerError as err:
-        for dut in duts:
-            dut.shell("config acl remove table {}".format(TABLE_NAME))
+        _cleanup()
         raise err
 
     yield
 
-    for dut in duts:
-        dut.shell("config acl remove table {}".format(TABLE_NAME))
-        dut.shell("sonic-db-cli CONFIG_DB del 'ACL_TABLE_TYPE|{}'".format(TABLE_TYPE_NAME))
+    _cleanup()
 
 
 @pytest.fixture(scope="function")
@@ -282,7 +287,6 @@ def setup_counterpoll(rand_selected_dut, rand_unselected_dut, tbinfo):
         dut.shell("counterpoll acl interval 1000")
         dut.shell("counterpoll queue enable", module_ignore_errors=True)
         dut.shell("counterpoll queue interval 1000", module_ignore_errors=True)
-    time.sleep(5)
     yield
     for dut in duts:
         dut.shell("counterpoll acl interval 10000")
@@ -300,17 +304,24 @@ def test_acl_tc_action_programmed(rand_selected_dut, rand_unselected_dut, tbinfo
 
     rule = TC_RULE if ip_version == "ipv4" else TC_RULE_V6
     _wait_rules_active(dut, [rule])
-    pytest_assert(
-        _acl_entry_tc_present(dut, TC_VAL),
-        "no ASIC_DB ACL entry carries SAI_ACL_ENTRY_ATTR_ACTION_SET_TC={}".format(TC_VAL))
+    if ip_version == "ipv4":
+        tc = _acl_entry_tc(dut, "SAI_ACL_ENTRY_ATTR_FIELD_DST_IP", TC_DST_IP)
+    else:
+        tc = _acl_entry_tc(dut, "SAI_ACL_ENTRY_ATTR_FIELD_DST_IPV6", TC_DST_IPV6)
+    pytest_assert(tc == str(TC_VAL),
+                  "ASIC_DB ACL entry for {} must carry SAI_ACL_ENTRY_ATTR_ACTION_SET_TC={}, got {}".format(
+                      rule, TC_VAL, tc))
 
 
 def test_acl_tc_action_invalid_rejected(rand_selected_dut, rand_unselected_dut, tbinfo,
-                                        setup_tc_table):
+                                        setup_tc_table, loganalyzer):
     """A rule with an out-of-range (256) or non-numeric (ABC) TC value is rejected by AclOrch and
-    never becomes Active (AclRulePacket::validateAddAction parses TC as sai_uint8_t)."""
+    marked Inactive (AclRulePacket::validateAddAction parses TC as sai_uint8_t)."""
     dut = rand_selected_dut
     duts = _config_duts(rand_selected_dut, rand_unselected_dut, tbinfo)
+    if loganalyzer:
+        for d in duts:
+            loganalyzer[d.hostname].ignore_regex.extend(LOG_IGNORE_INVALID_TC_RE)
 
     bad = {"RULE_TC_BADVAL": "256", "RULE_TC_BADSTR": "ABC"}
     try:
@@ -322,8 +333,9 @@ def test_acl_tc_action_invalid_rejected(rand_selected_dut, rand_unselected_dut, 
                             key, CTRL_DST_IP, tc))
         for rule in bad:
             pytest_assert(
-                not wait_until(10, 2, 0, lambda r=rule: _acl_rule_status(dut, r) == "Active"),
-                "rule {} with an invalid TC value must be rejected (never Active)".format(rule))
+                wait_until(30, 2, 0, lambda r=rule: _acl_rule_status(dut, r) == "Inactive"),
+                "rule {} with an invalid TC value must be rejected (Inactive), got '{}'".format(
+                    rule, _acl_rule_status(dut, rule)))
     finally:
         for rule in bad:
             for d in duts:
@@ -338,6 +350,8 @@ def test_acl_tc_action_dataplane(rand_selected_dut, rand_unselected_dut, tbinfo,
     dut = rand_selected_dut
     if dut.facts["asic_type"] == "vs":
         pytest.skip("Queue scheduling is not modeled on the vs platform")
+    if "dualtor" in tbinfo["topo"]["name"]:
+        pytest.skip("Dualtor is not supported: per-queue egress is read from one ToR only")
     if ip_version == "ipv4" and is_ipv6_only_topology(tbinfo):
         pytest.skip("IPv4 rule is not applicable on an IPv6-only topology")
 
@@ -357,7 +371,6 @@ def test_acl_tc_action_dataplane(rand_selected_dut, rand_unselected_dut, tbinfo,
     # Matched flow: must be forwarded AND land on the TC-mapped queue UC<TC_VAL>. Poll the queue
     # counter (counterpoll refreshes on an interval) rather than reading once after a fixed delay.
     dut.shell("sonic-clear queuecounters")
-    time.sleep(2)
     forwarded = _forwarded(ptfadapter, match_pkt, match_exp, src_idx, dst_indices)
     pytest_assert(forwarded > 0, "matched FORWARD + TC rule did not forward any packet")
     wait_until(20, 3, 2, lambda: _sum_uc_queue(dut, egress_ports, TC_VAL) >= forwarded * 0.9)
@@ -371,9 +384,11 @@ def test_acl_tc_action_dataplane(rand_selected_dut, rand_unselected_dut, tbinfo,
 
     # Control flow (matched by no rule -> keeps its default TC): must NOT use UC<TC_VAL>.
     dut.shell("sonic-clear queuecounters")
-    time.sleep(2)
     ctrl_fwd = _forwarded(ptfadapter, ctrl_pkt, ctrl_exp, src_idx, dst_indices)
-    time.sleep(8)  # allow at least one counterpoll cycle so any UC<TC_VAL> usage would surface
+    pytest_assert(ctrl_fwd > 0, "unmatched control flow was not forwarded")
+    # Wait until the egress UC totals account for the control flow, so UC<TC_VAL> is read after it.
+    pytest_assert(wait_until(20, 3, 0, lambda: _sum_uc_queue(dut, egress_ports) >= ctrl_fwd * 0.9),
+                  "egress UC queue counters did not reflect the forwarded control flow")
     tc_q_ctrl = _sum_uc_queue(dut, egress_ports, TC_VAL)
     logger.info("tc dataplane [%s]: ctrl_forwarded=%d UC%d(after ctrl)=%d",
                 ip_version, ctrl_fwd, TC_VAL, tc_q_ctrl)
