@@ -1,0 +1,346 @@
+"""Offline service regression harness; run directly, without SONiC conftest.
+
+    python3 tests/attestz/unit_tests/unit_test_service_lifecycle.py
+
+Loads production function/fixture bodies via AST. Simulates Docker/Ansible/DUT
+APIs; only the manifest snapshot/restore shell operates on local temporary files.
+Never contacts a Docker daemon, network service, inventory host, or DUT.
+Requires PyYAML for structural role checks. Live owner validation is still needed.
+"""
+
+import ast
+from contextlib import contextmanager, ExitStack
+from copy import deepcopy
+import json
+import logging
+import os
+from pathlib import Path
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import uuid
+
+import yaml
+
+SOURCE = Path(__file__).resolve().parents[1] / "test_attestz_service.py"
+ROLE = SOURCE.parents[2] / "ansible/roles/vm_set/tasks/control_attestz_service.yml"
+DATA = "/var/lib/sonic-attestz"
+
+
+def require(condition, message="check failed"):
+    if not condition:
+        raise AssertionError(message)
+
+
+def fail(message):
+    raise RuntimeError(message)
+
+
+def load_production():
+    tree = ast.parse(SOURCE.read_text())
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) or (
+        isinstance(node, ast.Assign)
+        and all(isinstance(t, ast.Name) and t.id.isupper() for t in node.targets)
+    )]
+    namespace = dict(globals(), pytest_assert=require, logger=logging.getLogger(__name__),
+                     contextmanager=contextmanager, ExitStack=ExitStack, deepcopy=deepcopy,
+                     shlex=shlex, uuid=uuid)
+    namespace["pytest"] = SimpleNamespace(fixture=lambda **kw: lambda f: f, fail=fail, skip=fail)
+    namespace["wait_until"] = lambda timeout, interval, delay, fn, *args: fn(*args)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), namespace)
+    return namespace
+
+
+class VMHost:
+    """Fail-closed host fake: unknown commands raise, never fall through to Docker."""
+
+    hostname = "inventory-vmhost"
+    mgmt_ip = "192.0.2.10"
+
+    def __init__(self, root):
+        self.root = root
+        self.data = root / "data"
+        self.data.mkdir(mode=0o700)
+        (self.data / "certs").mkdir()
+        for name in ("ownerca.crt", "vendorca.crt", "vendorca.key"):
+            (self.data / "certs" / name).write_text("synthetic fixture data")
+        self.agent = root / "agent"
+        self.agent.write_text("synthetic agent, not executable")
+        self.manifest = self.data / "pcr_manifest.json"
+        self.original = b'{ "devices": {"other": {"0": ["ff"]}, "default": {"0": ["ab"]}}, "keep": 7 }\n'
+        self.manifest.write_bytes(self.original)
+        self.manifest.chmod(0o640)
+        self.spec = {
+            "Id": "exact-container-id", "State": {"Running": True},
+            "HostConfig": {"NetworkMode": "bridge"},
+            "Config": {"Env": ["ENROLLZ_PORT=9998", "ATTESTZ_PORT=9999"]},
+            "NetworkSettings": {"Ports": {
+                "9998/tcp": [{"HostIp": "0.0.0.0", "HostPort": "32101"}],
+                "9999/tcp": [{"HostIp": "0.0.0.0", "HostPort": "32102"}],
+            }},
+        }
+        self.events = []
+        self.exists = True
+        self.ready = True
+        self.restore_fails = False
+
+    def mapped(self, path):
+        if path == "/usr/local/bin/sonic-attestz-agent":
+            return str(self.agent)
+        return path.replace(DATA, str(self.data))
+
+    def command(self, argv, **kwargs):
+        self.events.append(tuple(argv))
+        require(argv[0] == "docker", "Unexpected non-Docker host command")
+        action = argv[1]
+        rc, output = 0, ""
+        if action == "info":
+            pass
+        elif action == "image":
+            pass
+        elif action == "inspect":
+            rc = 0 if self.exists else 1
+            output = json.dumps([self.spec]) if self.exists else ""
+        elif action == "run":
+            self.exists = True
+        elif action == "rm":
+            self.exists = False
+        elif action == "cp":
+            def path(value):
+                return self.mapped(value.split(":", 1)[1]) if ":" in value else value
+            shutil.copyfile(path(argv[2]), path(argv[3]))
+        elif action == "exec":
+            offset = 5 if argv[2:4] == ["--user", "0"] else 3
+            require(argv[offset - 1] == self.spec["Id"], "Operation did not pin the container ID")
+            command = argv[offset:]
+            if command[0] == "/bin/bash":
+                rc = 0 if self.ready else 1
+            elif command[:2] == ["sh", "-c"] and "chown --reference=" in command[2]:
+                # No privileged chown in this offline fake; check/publish the file.
+                staged = self.data / ".sonic-mgmt-manifest-backup/updated"
+                staged.chmod(0o600)
+                staged.replace(self.manifest)
+            else:
+                # Execute only an allowlisted production snapshot/restore command
+                # in the local sandbox. No user input or remote shell is involved.
+                require(command[0] in ("mkdir", "sh", "rm", "test", "chmod"))
+                if self.restore_fails and command[:2] == ["sh", "-c"] and "mv -f" in command[2]:
+                    return {"rc": 1, "stdout": ""}
+                command = [self.mapped(word) for word in command]
+                require(all(DATA not in word for word in command))
+                result = subprocess.run(command, capture_output=True, text=True, check=False)
+                rc, output = result.returncode, result.stdout
+        else:
+            raise AssertionError(f"Unexpected Docker action: {argv}")
+        return {"rc": rc, "stdout": output}
+
+    def tempfile(self, **kwargs):
+        return {"path": tempfile.mkdtemp(dir=self.root, prefix="vmhost-transfer-")}
+
+    def file(self, path, state=None, mode=None):
+        require(Path(path).is_relative_to(self.root))
+        if state == "absent":
+            shutil.rmtree(path)
+        elif mode:
+            os.chmod(path, int(mode, 8))
+
+    def fetch(self, src, dest, flat):
+        require(flat)
+        self.events.append(("fetch", src, dest))
+        shutil.copyfile(src, dest)
+
+    def copy(self, content, dest, mode):
+        self.events.append(("copy", dest))
+        Path(dest).write_text(content)
+        os.chmod(dest, int(mode, 8))
+
+
+class DUT:
+    hostname = "dut"
+    mgmt_ip = "192.0.2.20"
+
+    def __init__(self):
+        self.started = False
+        self.events = []
+
+    def shell(self, command, **kwargs):
+        self.events.append(command)
+        if "nohup" in command:
+            self.started = True
+            return {"rc": 0, "stdout": "12345"}
+        if "tpm2_pcrread" in command:
+            return {"rc": 0, "stdout": "\n".join(f"{i}: 0x{'0' * 64}" for i in range(8))}
+        return {"rc": 0, "stdout": "ok"}
+
+    def copy(self, src, dest, mode):
+        require(Path(src).exists())
+        require(mode == "0600")
+        self.events.append(("copy", src, dest))
+
+
+class ServiceLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("SONIC_ATTESTZ_")}
+        self.environment = patch.dict(os.environ, clean, clear=True)
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        self.directory = tempfile.TemporaryDirectory(prefix="offline-attestz-")
+        self.addCleanup(self.directory.cleanup)
+        self.vm = VMHost(Path(self.directory.name))
+        self.dut = DUT()
+        self.ns = load_production()
+        self.ns["_tcp_open"] = lambda host, port: port != 4321 or self.dut.started
+        self.ns["_call_enroll_device"] = lambda *args: [{"status_code": 0}]
+        self.ns["_call_attest_device"] = lambda *args: [{
+            "status_code": 9, "status_message": "PCR mismatches in indices [0]",
+        }]
+
+    def fixture(self):
+        return self.ns["attestz_service_env"](
+            {"dut": self.dut}, "dut", {"group-name": "vmset", "conf-name": "different"}, self.vm
+        )
+
+    def test_reuse_negative_restores_exact_bytes_metadata_and_keeps_container(self):
+        before = self.vm.manifest.stat()
+        fixture = self.fixture()
+        env = next(fixture)
+        self.ns["test_sonic_attestz_service_tampered_pcr_rejected"](env)
+        during = json.loads(self.vm.manifest.read_text())
+        original = json.loads(self.vm.original)
+        self.assertEqual(during["devices"]["other"], original["devices"]["other"])
+        self.assertEqual(during["devices"]["default"], original["devices"]["default"])
+        self.assertEqual(during["keep"], 7)
+        self.assertEqual(during["devices"][self.dut.mgmt_ip]["0"], ["1" + "0" * 63])
+        fixture.close()
+        after = self.vm.manifest.stat()
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+        self.assertEqual((stat.S_IMODE(after.st_mode), after.st_uid, after.st_gid, after.st_mtime_ns),
+                         (stat.S_IMODE(before.st_mode), before.st_uid, before.st_gid, before.st_mtime_ns))
+        self.assertIn(("docker", "inspect", "attestz_vmset"), self.vm.events)
+        self.assertTrue(self.vm.exists)
+        self.assertFalse(any(event[:2] == ("docker", "rm") for event in self.vm.events))
+        self.assertTrue(any(event[0] == "fetch" for event in self.vm.events))
+        self.assertFalse(Path(env["remote_workdir"]).exists())
+        self.assertFalse(Path(env["workdir"]).exists())
+
+    def test_setup_failure_restores_manifest_and_cleans_transfers(self):
+        def failed_enrollment(*args):
+            self.vm.manifest.write_text("setup modified manifest")
+            raise RuntimeError("injected setup failure")
+        self.ns["_call_enroll_device"] = failed_enrollment
+        with self.assertRaisesRegex(RuntimeError, "injected setup failure"):
+            next(self.fixture())
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+        self.assertFalse(list(self.vm.root.glob("vmhost-transfer-*")))
+        self.assertTrue(self.vm.exists)
+
+    def test_negative_assertion_failure_restores_original_absence(self):
+        self.vm.manifest.unlink()
+        self.ns["_call_attest_device"] = lambda *args: [{"status_code": 0, "status_message": ""}]
+        fixture = self.fixture()
+        env = next(fixture)
+        try:
+            with self.assertRaisesRegex(AssertionError, "FAILED_PRECONDITION"):
+                self.ns["test_sonic_attestz_service_tampered_pcr_rejected"](env)
+        finally:
+            fixture.close()
+        self.assertFalse(self.vm.manifest.exists())
+
+    def test_restore_failure_retains_backup_but_cleans_transfer_dirs(self):
+        fixture = self.fixture()
+        env = next(fixture)
+        self.vm.restore_fails = True
+        with self.assertRaisesRegex(AssertionError, "VM host command failed"):
+            fixture.close()
+        self.assertTrue((self.vm.data / ".sonic-mgmt-manifest-backup/original").exists())
+        self.assertFalse(Path(env["remote_workdir"]).exists())
+        self.assertFalse(Path(env["workdir"]).exists())
+        self.assertTrue(self.vm.exists)
+
+    def test_concurrent_manifest_lock_does_not_destroy_first_snapshot(self):
+        preserve = self.ns["_preserve_manifest"]
+        with preserve(self.vm, self.vm.spec["Id"]):
+            with self.assertRaises(AssertionError):
+                with preserve(self.vm, self.vm.spec["Id"]):
+                    self.fail("Second writer admitted")
+            self.assertTrue((self.vm.data / ".sonic-mgmt-manifest-backup/original").exists())
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+
+    def test_on_demand_cleanup_and_container_readiness_failure(self):
+        self.vm.exists = False
+        self.vm.ready = False
+        with self.assertRaisesRegex(AssertionError, "own listeners"):
+            next(self.fixture())
+        self.assertTrue(any(e[:2] == ("docker", "run") for e in self.vm.events))
+        self.assertTrue(any(e[:3] == ("docker", "rm", "-fv") for e in self.vm.events))
+        self.assertFalse(self.vm.exists)
+        self.assertFalse(list(self.vm.root.glob("vmhost-transfer-*")))
+
+    def test_ports_use_environment_and_published_bindings_not_defaults(self):
+        self.vm.spec["Config"]["Env"] = ["ENROLLZ_PORT=8888", "ATTESTZ_PORT=8889"]
+        ports = self.vm.spec["NetworkSettings"]["Ports"]
+        ports["8888/tcp"] = ports.pop("9998/tcp")
+        ports["8889/tcp"] = ports.pop("9999/tcp")
+        self.assertEqual(self.ns["_service_ports"](self.vm.spec), [(8888, 32101), (8889, 32102)])
+        with patch.dict(os.environ, SONIC_ATTESTZ_ENROLLZ_PORT="32101"):
+            self.ns["_service_ports"](self.vm.spec)
+        with patch.dict(os.environ, SONIC_ATTESTZ_ENROLLZ_PORT="9998"):
+            with self.assertRaisesRegex(AssertionError, "does not match"):
+                self.ns["_service_ports"](self.vm.spec)
+        self.vm.spec["HostConfig"]["NetworkMode"] = "host"
+        with self.assertRaisesRegex(AssertionError, "Redeploy"):
+            self.ns["_service_ports"](self.vm.spec)
+
+    def test_stopped_managed_container_is_not_replaced(self):
+        self.vm.spec["State"]["Running"] = False
+        with self.assertRaisesRegex(AssertionError, "not running"):
+            next(self.fixture())
+        self.assertFalse(any(e[:2] == ("docker", "run") for e in self.vm.events))
+
+    def test_empty_partial_or_malformed_pcrs_fail_and_zero_digest_changes(self):
+        for pcrs in ({}, {"0": ["0" * 64]}):
+            with self.subTest(pcrs=pcrs):
+                self.ns["_read_dut_pcrs"] = lambda *args: pcrs
+                with self.assertRaisesRegex(AssertionError, "complete"):
+                    self.ns["_validated_pcrs"](self.dut, "SHA256")
+        pcrs = {str(i): ["0" * 64] for i in range(8)}
+        updated = self.ns["_tamper_pcr_zero"](pcrs)
+        self.assertNotEqual(updated["0"], pcrs["0"])
+        self.assertEqual(updated["1"], pcrs["1"])
+        malformed = SimpleNamespace(shell=lambda *a, **kw: {"rc": 0, "stdout": "0: " + "z" * 64})
+        self.assertEqual(load_production()["_read_dut_pcrs"](malformed, "SHA256"), {})
+
+    def test_vmhost_address_selected_without_runner_gateway_guess(self):
+        self.assertEqual(self.ns["_sut_host"](self.vm), self.vm.mgmt_ip)
+        with patch.dict(os.environ, SONIC_ATTESTZ_SUT_HOST="192.0.2.99"):
+            with patch.object(socket, "getaddrinfo", side_effect=lambda name, *a: [(0, 0, 0, "", (name, 0))]):
+                with self.assertRaisesRegex(AssertionError, "inventory VM host"):
+                    self.ns["_sut_host"](self.vm)
+
+    def test_role_private_owned_directory_and_identity_bound_readiness(self):
+        tasks = yaml.safe_load(ROLE.read_text())
+        start = next(t["block"] for t in tasks if t.get("when") == 'attestz_service_action == "start"')
+        stop = next(t["block"] for t in tasks if t.get("when") == 'attestz_service_action == "stop"')
+        directory = next(t["file"] for t in start if "file" in t)
+        self.assertEqual((directory["mode"], directory["owner"], directory["group"]),
+                         ("0700", "10001", "10001"))
+        container = next(t["docker_container"] for t in start if "docker_container" in t)
+        self.assertEqual(container["network_mode"], "bridge")
+        self.assertEqual(len(container["published_ports"]), 2)
+        ready = next(t["command"]["argv"] for t in start if "command" in t)
+        self.assertEqual(ready[:3], ["docker", "exec", "{{ attestz_started.container.Id }}"])
+        self.assertIn("docker_container", stop[0])
+        self.assertNotIn("ignore_errors", stop[0])
+        self.assertEqual(stop[1]["file"]["state"], "absent")
+        self.assertTrue(any("attestz_owner.content | b64decode == attestz_container_name"
+                            in t.get("assert", {}).get("that", []) for t in tasks))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

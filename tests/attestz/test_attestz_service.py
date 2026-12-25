@@ -29,9 +29,10 @@ import os
 import shlex
 import shutil
 import socket
-import struct
-import subprocess
+from contextlib import contextmanager, ExitStack
+from copy import deepcopy
 import tempfile
+import uuid
 
 import grpc
 import pytest
@@ -51,10 +52,10 @@ DEFAULT_IMAGE = os.environ.get(
 )
 DEFAULT_DUT_PORT = int(os.environ.get("SONIC_ATTESTZ_PORT", "4321"))
 DEFAULT_ENROLLZ_PORT = int(
-    os.environ.get("SONIC_ATTESTZ_ENROLLZ_PORT", "19998")
+    os.environ.get("SONIC_ATTESTZ_ENROLLZ_PORT", "0")
 )
 DEFAULT_ATTESTZ_PORT = int(
-    os.environ.get("SONIC_ATTESTZ_ATTESTZ_PORT", "19999")
+    os.environ.get("SONIC_ATTESTZ_ATTESTZ_PORT", "0")
 )
 DEFAULT_HASH_ALGO = os.environ.get("SONIC_ATTESTZ_HASH_ALGO", "SHA256").upper()
 DEFAULT_SSL_PROFILE = "sonic-attestz-profile"
@@ -220,15 +221,12 @@ def _call_attest_device(sut_addr, host, dut_port, hash_algo_enum):
 # Infrastructure helpers
 # ---------------------------------------------------------------------------
 
-def _run(cmd, check=True, timeout=120):
-    logger.debug("Running local command: %s", " ".join(cmd))
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=check,
-    )
+def _run(vmhost, cmd, check=True):
+    """Run Docker commands on the inventory VM host, never on the runner."""
+    result = vmhost.command(argv=cmd, module_ignore_errors=True)
+    if check:
+        pytest_assert(result["rc"] == 0, f"VM host command failed: {cmd[:2]}")
+    return result
 
 
 def _tcp_open(host, port, timeout=1.0):
@@ -239,46 +237,109 @@ def _tcp_open(host, port, timeout=1.0):
         return False
 
 
-def _default_gateway_ip():
-    """Return container default gateway IPv4 (reaches host-network ports)."""
-    try:
-        with open("/proc/net/route", "r", encoding="utf-8") as fh:
-            for line in fh.readlines()[1:]:
-                cols = line.strip().split()
-                if len(cols) >= 3 and cols[1] == "00000000":
-                    return socket.inet_ntoa(
-                        struct.pack("<L", int(cols[2], 16))
-                    )
-    except OSError:
-        pass
-    return "127.0.0.1"
+def _inspect_container(vmhost, name):
+    result = _run(vmhost, ["docker", "inspect", name], check=False)
+    if result["rc"] != 0:
+        return None
+    return json.loads(result["stdout"])[0]
 
 
-def _resolve_sut_host(enrollz_port, attestz_port):
-    explicit = os.environ.get("SONIC_ATTESTZ_SUT_HOST")
-    if explicit:
-        return explicit
-    candidates = ["127.0.0.1", _default_gateway_ip()]
-    for host in candidates:
-        if _tcp_open(host, enrollz_port) and _tcp_open(host, attestz_port):
-            return host
-    return candidates[-1]
-
-
-def _docker_available():
-    if shutil.which("docker") is None:
-        return False
-    return _run(["docker", "info"], check=False, timeout=15).returncode == 0
-
-
-def _ensure_image(image):
-    inspect = _run(
-        ["docker", "image", "inspect", image], check=False, timeout=15
+def _service_ports(container):
+    """Resolve this container's published endpoints, not arbitrary listeners."""
+    pytest_assert(container["State"]["Running"], "AttestZ container is not running")
+    pytest_assert(
+        container["HostConfig"]["NetworkMode"] == "bridge",
+        "Redeploy the AttestZ service with bridge networking before reuse",
     )
-    if inspect.returncode == 0:
+    env = dict(item.split("=", 1) for item in container["Config"]["Env"] if "=" in item)
+    ports = []
+    for name, default in (("ENROLLZ_PORT", 9998), ("ATTESTZ_PORT", 9999)):
+        internal = int(env.get(name, default))
+        bindings = container["NetworkSettings"]["Ports"].get(f"{internal}/tcp") or []
+        # The role/on-demand launcher publishes on all IPv4 interfaces. Reject
+        # ambiguous or loopback-only bindings instead of guessing another host.
+        published = {int(p["HostPort"]) for p in bindings if p["HostIp"] == "0.0.0.0"}
+        pytest_assert(len(published) == 1, f"No unique IPv4 published port for {name}")
+        external = published.pop()
+        override = os.environ.get(f"SONIC_ATTESTZ_{name}")
+        pytest_assert(
+            not override or int(override) in (0, external),
+            f"SONIC_ATTESTZ_{name} does not match the selected container's published port",
+        )
+        ports.append((internal, external))
+    return ports
+
+
+def _sut_host(vmhost):
+    host = vmhost.mgmt_ip or vmhost.hostname
+    explicit = os.environ.get("SONIC_ATTESTZ_SUT_HOST")
+    if explicit and explicit != host:
+        def addresses(name):
+            return {item[4][0] for item in socket.getaddrinfo(name, None, socket.AF_INET)}
+        pytest_assert(addresses(explicit) & addresses(host),
+                      "SONIC_ATTESTZ_SUT_HOST must resolve to the inventory VM host")
+    return explicit or host
+
+
+def _container_ready(vmhost, container_id, ports):
+    # Private network namespace: these listeners cannot belong to another vm_set.
+    command = " && ".join(
+        f"(exec 3<>/dev/tcp/127.0.0.1/{internal})" for internal, _ in ports
+    )
+    command += f" && test -s {CONTAINER_DATA_DIR}/certs/ownerca.crt"
+    return _run(vmhost, ["docker", "exec", container_id, "/bin/bash", "-c", command],
+                check=False)["rc"] == 0
+
+
+def _ensure_image(vmhost, image):
+    inspect = _run(vmhost, ["docker", "image", "inspect", image], check=False)
+    if inspect["rc"] == 0:
         return True
-    pull = _run(["docker", "pull", image], check=False, timeout=120)
-    return pull.returncode == 0
+    return _run(vmhost, ["docker", "pull", image], check=False)["rc"] == 0
+
+
+def _fetch_container_file(vmhost, container, source, remote_dir, local_dir, name):
+    remote = f"{remote_dir}/{name}"
+    _run(vmhost, ["docker", "cp", f"{container}:{source}", remote])
+    vmhost.file(path=remote, mode="0600")
+    local = os.path.join(local_dir, name)
+    vmhost.fetch(src=remote, dest=local, flat=True)
+    os.chmod(local, 0o600)
+    return local
+
+
+@contextmanager
+def _preserve_manifest(vmhost, container):
+    """Snapshot bytes/mode/ownership inside the container; restore even on setup failure.
+
+    The mkdir lock excludes concurrent service tests. External policy writers must
+    likewise be quiesced while this fixture temporarily changes the manifest.
+    """
+    manifest = f"{CONTAINER_DATA_DIR}/pcr_manifest.json"
+    backup = f"{CONTAINER_DATA_DIR}/.sonic-mgmt-manifest-backup"
+    _run(vmhost, ["docker", "exec", "--user", "0", container, "mkdir", "-m", "0700", backup])
+    # Root preserves preexisting UID/GID too (including old docker-cp files).
+    saved = False
+    try:
+        # Reject symlinks/non-regular files instead of overwriting their targets.
+        snapshot = (
+            f"test ! -L {manifest} && "
+            f"if test -e {manifest}; then test -f {manifest} && "
+            f"cp -p {manifest} {backup}/original; else touch {backup}/absent; fi"
+        )
+        _run(vmhost, ["docker", "exec", "--user", "0", container, "sh", "-c", snapshot])
+        saved = True
+        yield
+    finally:
+        if saved:
+            # mv on the same volume restores the saved inode metadata and bytes.
+            restore = (
+                f"if test -f {backup}/absent; then rm -f {manifest}; "
+                f"else mv -f {backup}/original {manifest}; fi"
+            )
+            _run(vmhost, ["docker", "exec", "--user", "0", container, "sh", "-c", restore])
+        # On restore failure leave the backup/lock intact for owner recovery.
+        _run(vmhost, ["docker", "exec", "--user", "0", container, "rm", "-r", backup])
 
 
 def _read_dut_pcrs(duthost, hash_algo):
@@ -302,22 +363,55 @@ def _read_dut_pcrs(duthost, hash_algo):
         val = val.strip().lower()
         if val.startswith("0x"):
             val = val[2:]
-        if len(val) == digest_hex_len:
+        if len(val) == digest_hex_len and all(c in "0123456789abcdef" for c in val):
             pcrs[key] = [val]
     return pcrs
 
 
-def _update_container_pcr_manifest(container_name, workdir, dut_ip, pcrs):
-    manifest_path = os.path.join(workdir, "pcr_manifest.json")
-    manifest = {"devices": {dut_ip: pcrs, "default": pcrs}}
-    with open(manifest_path, "w", encoding="utf-8") as fh:
-        json.dump(manifest, fh, indent=2)
-    _run([
-        "docker",
-        "cp",
-        manifest_path,
-        f"{container_name}:{CONTAINER_DATA_DIR}/pcr_manifest.json",
-    ])
+def _merge_pcr_manifest(manifest, dut_ip, pcrs):
+    updated = deepcopy(manifest)
+    devices = updated.setdefault("devices", {})
+    pytest_assert(isinstance(devices, dict), "PCR manifest devices must be an object")
+    devices[dut_ip] = pcrs
+    return updated
+
+
+def _update_container_pcr_manifest(env, pcrs):
+    vmhost, container = env["vmhost"], env["container_name"]
+    remote_dir, workdir = env["remote_workdir"], env["workdir"]
+    target = f"{CONTAINER_DATA_DIR}/pcr_manifest.json"
+    present = _run(vmhost, ["docker", "exec", container, "test", "-f", target], check=False)
+    manifest = {}
+    if present["rc"] == 0:
+        local = _fetch_container_file(vmhost, container, target, remote_dir, workdir, "manifest.json")
+        with open(local, encoding="utf-8") as stream:
+            manifest = json.load(stream)
+    manifest = _merge_pcr_manifest(manifest, env["dut_ip"], pcrs)
+    remote = f"{remote_dir}/manifest.json"
+    vmhost.copy(content=json.dumps(manifest), dest=remote, mode="0600")
+    staged = f"{CONTAINER_DATA_DIR}/.sonic-mgmt-manifest-backup/updated"
+    _run(vmhost, ["docker", "cp", remote, f"{container}:{staged}"])
+    # docker cp creates root-owned files. Use the existing service data UID/GID,
+    # then publish atomically; the saved original remains untouched for teardown.
+    _run(vmhost, ["docker", "exec", "--user", "0", container, "sh", "-c",
+                  f"chown --reference={CONTAINER_DATA_DIR} {staged} && "
+                  f"chmod 0600 {staged} && mv -f {staged} {target}"])
+
+
+def _validated_pcrs(duthost, hash_algo):
+    pcrs = _read_dut_pcrs(duthost, hash_algo)
+    pytest_assert(
+        set(pcrs) == {str(i) for i in PCR_INDICES},
+        f"Failed to read complete {hash_algo} PCR[0..7] from DUT",
+    )
+    return pcrs
+
+
+def _tamper_pcr_zero(pcrs):
+    tampered = deepcopy(pcrs)
+    digest = pcrs["0"][0]
+    tampered["0"] = [format(int(digest[0], 16) ^ 1, "x") + digest[1:]]
+    return tampered
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +419,7 @@ def _update_container_pcr_manifest(container_name, workdir, dut_ip, pcrs):
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(scope="module")
-def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo):
+def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
     """Attach to or launch docker-sonic-attestz service and enroll DUT."""
     duthost = duthosts[rand_one_dut_hostname]
 
@@ -335,8 +429,10 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo):
             f"supported values: {sorted(SUPPORTED_HASH_ALGOS)}"
         )
 
-    if not _docker_available():
-        pytest.skip("Docker CLI/daemon unavailable on test runner")
+    if not vmhost:
+        pytest.skip("No inventory VM host for this testbed")
+    if _run(vmhost, ["docker", "info"], check=False)["rc"] != 0:
+        pytest.skip("Docker CLI/daemon unavailable on inventory VM host")
 
     tpm_check = duthost.shell(
         "test -c /dev/tpmrm0 && echo ok", module_ignore_errors=True
@@ -356,112 +452,74 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo):
             "skipping to avoid interfering with an existing service"
         )
 
-    # Reuse vm_set-managed attestz_<vm_set_name> if running.
-    vm_set_name = tbinfo.get("conf-name", "default")
+    # vm_set uses group-name, not the testbed's conf-name.
     existing_container = os.environ.get(
-        "SONIC_ATTESTZ_CONTAINER", f"attestz_{vm_set_name}"
+        "SONIC_ATTESTZ_CONTAINER", f"attestz_{tbinfo['group-name']}"
     )
-    inspect_existing = _run(
-        ["docker", "inspect", "-f", "{{.State.Running}}", existing_container],
-        check=False,
-        timeout=15,
-    )
-    reuse_existing = (
-        inspect_existing.returncode == 0
-        and inspect_existing.stdout.strip() == "true"
-    )
-
-    if reuse_existing:
-        container_name = existing_container
-        enrollz_port = int(
-            os.environ.get("SONIC_ATTESTZ_ENROLLZ_PORT", "9998")
-        )
-        attestz_port = int(
-            os.environ.get("SONIC_ATTESTZ_ATTESTZ_PORT", "9999")
-        )
-        owned_container = False
-        logger.info("Reusing vm_set service container %s", container_name)
-    else:
-        if not _ensure_image(DEFAULT_IMAGE):
-            pytest.skip(
-                f"Container image {DEFAULT_IMAGE} unavailable locally/remote"
-            )
-        container_name = f"sonic-attestz-svc-{os.getpid()}"
-        enrollz_port = DEFAULT_ENROLLZ_PORT
-        attestz_port = DEFAULT_ATTESTZ_PORT
-        owned_container = True
-        _run(["docker", "rm", "-f", container_name], check=False)
-        _run([
-            "docker",
-            "run",
-            "-d",
-            "--name",
-            container_name,
-            "--network=host",
-            "-e",
-            f"ENROLLZ_PORT={enrollz_port}",
-            "-e",
-            f"ATTESTZ_PORT={attestz_port}",
-            DEFAULT_IMAGE,
-            "service",
-        ])
-
+    existing = _inspect_container(vmhost, existing_container)
+    pytest_assert(existing or not os.environ.get("SONIC_ATTESTZ_CONTAINER"),
+                  "Explicit SONIC_ATTESTZ_CONTAINER does not exist on vmhost")
     workdir = tempfile.mkdtemp(prefix="sonic-attestz-svc-")
     agent_pid = None
 
-    try:
-        # Wait for supervisord to bring up enrollz-sut and attestz-sut ports.
-        sut_host = None
+    with ExitStack() as cleanup:
+        cleanup.callback(shutil.rmtree, workdir)
+        remote_workdir = vmhost.tempfile(state="directory", prefix="sonic-attestz-svc-")["path"]
+        cleanup.callback(vmhost.file, path=remote_workdir, state="absent")
+        vmhost.file(path=remote_workdir, mode="0700")
+        if existing:
+            container_name = existing["Id"]
+            logger.info("Reusing vm_set service container %s", existing_container)
+        else:
+            if not _ensure_image(vmhost, DEFAULT_IMAGE):
+                pytest.skip(f"Container image {DEFAULT_IMAGE} unavailable on vmhost")
+            name = f"sonic-attestz-svc-{uuid.uuid4().hex}"
+            # Register before docker run: a failed start can leave a created container.
+            cleanup.callback(_run, vmhost, ["docker", "rm", "-fv", name])
+            _run(vmhost, [
+                "docker", "run", "-d", "--name", name, "--network=bridge",
+                "-p", f"0.0.0.0:{DEFAULT_ENROLLZ_PORT}:9998",
+                "-p", f"0.0.0.0:{DEFAULT_ATTESTZ_PORT}:9999",
+                "-e", "ENROLLZ_PORT=9998", "-e", "ATTESTZ_PORT=9999",
+                DEFAULT_IMAGE, "service",
+            ])
+            existing = _inspect_container(vmhost, name)
+            pytest_assert(existing, "Started AttestZ container disappeared")
+            container_name = existing["Id"]
+            _run(vmhost, ["docker", "exec", container_name, "chmod", "0700", CONTAINER_DATA_DIR])
 
-        def _sut_ready():
-            nonlocal sut_host
-            host = _resolve_sut_host(enrollz_port, attestz_port)
-            if _tcp_open(host, enrollz_port) and _tcp_open(host, attestz_port):
-                sut_host = host
-                return True
-            return False
-
+        ports = _service_ports(existing)
+        sut_host = _sut_host(vmhost)
+        enrollz_port, attestz_port = [external for _, external in ports]
         pytest_assert(
-            wait_until(30, 1, 0, _sut_ready),
-            f"docker-sonic-attestz ports ({enrollz_port}, {attestz_port}) "
-            "did not open in time",
+            wait_until(30, 1, 0, _container_ready, vmhost, container_name, ports),
+            "Selected AttestZ container did not initialize its own listeners/certificates",
         )
-
-        # Wait until service.sh initializes Vendor/Owner CA certs.
-        cert_path = f"{CONTAINER_DATA_DIR}/certs/ownerca.crt"
-
-        def _certs_ready():
-            res = _run(
-                ["docker", "exec", container_name, "test", "-s", cert_path],
-                check=False,
-                timeout=10,
-            )
-            return res.returncode == 0
-
         pytest_assert(
-            wait_until(20, 1, 0, _certs_ready),
-            f"CA certs were not initialized in {container_name}:{cert_path}",
+            wait_until(30, 1, 0, lambda: all(_tcp_open(sut_host, p) for p in (enrollz_port, attestz_port))),
+            "Selected vmhost published service ports are unreachable from the runner",
         )
+        cleanup.enter_context(_preserve_manifest(vmhost, container_name))
 
-        # Copy agent binary and CA certs from the running service container.
-        agent_local = os.path.join(workdir, "sonic-attestz-agent")
-        _run([
-            "docker",
-            "cp",
-            f"{container_name}:/usr/local/bin/sonic-attestz-agent",
-            agent_local,
-        ])
-        os.chmod(agent_local, 0o700)
-        for fname in ("ownerca.crt", "vendorca.crt", "vendorca.key"):
-            local_path = os.path.join(workdir, fname)
-            src = f"{container_name}:{CONTAINER_DATA_DIR}/certs/{fname}"
-            _run(["docker", "cp", src, local_path])
-            if fname.endswith(".key"):
-                os.chmod(local_path, 0o600)
+        # Docker copies land on vmhost; fetch explicitly crosses to the runner
+        # before duthost.copy transfers the files to the DUT.
+        for fname in ("sonic-attestz-agent", "ownerca.crt", "vendorca.crt", "vendorca.key"):
+            source = ("/usr/local/bin/sonic-attestz-agent" if fname == "sonic-attestz-agent"
+                      else f"{CONTAINER_DATA_DIR}/certs/{fname}")
+            _fetch_container_file(vmhost, container_name, source, remote_workdir, workdir, fname)
+        os.chmod(os.path.join(workdir, "sonic-attestz-agent"), 0o700)
 
+        def _cleanup_agent():
+            try:
+                if agent_pid and agent_pid.isdigit():
+                    duthost.shell(f"sudo kill {agent_pid} 2>/dev/null || true", module_ignore_errors=True)
+            finally:
+                duthost.shell(f"sudo rm -rf {REMOTE_AGENT_DIR}", module_ignore_errors=True)
+
+        cleanup.callback(_cleanup_agent)
         # Stage sonic-attestz-agent on the DUT.
         duthost.shell(
-            f"sudo rm -rf {REMOTE_AGENT_DIR} && mkdir -p {REMOTE_AGENT_DIR}"
+            f"sudo rm -rf {REMOTE_AGENT_DIR} && mkdir -m 0700 -p {REMOTE_AGENT_DIR}"
         )
         for fname in (
             "sonic-attestz-agent",
@@ -472,6 +530,7 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo):
             duthost.copy(
                 src=os.path.join(workdir, fname),
                 dest=f"{REMOTE_AGENT_DIR}/{fname}",
+                mode="0600",
             )
         duthost.shell(f"chmod 0700 {REMOTE_AGENT_DIR}/sonic-attestz-agent")
 
@@ -534,21 +593,11 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo):
             "enrollz_addr": enrollz_addr,
             "attestz_addr": attestz_addr,
             "workdir": workdir,
+            "remote_workdir": remote_workdir,
+            "vmhost": vmhost,
             "hash_algo": DEFAULT_HASH_ALGO,
             "enroll_results": enroll_results,
         }
-    finally:
-        if agent_pid and agent_pid.isdigit():
-            duthost.shell(
-                f"sudo kill {agent_pid} 2>/dev/null || true",
-                module_ignore_errors=True,
-            )
-        duthost.shell(
-            f"sudo rm -rf {REMOTE_AGENT_DIR}", module_ignore_errors=True
-        )
-        if owned_container:
-            _run(["docker", "rm", "-f", container_name], check=False)
-        shutil.rmtree(workdir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -567,15 +616,8 @@ def test_sonic_attestz_service_enroll_and_attest(attestz_service_env):
         f"Expected EnrollDevice OK, got: {env['enroll_results']}",
     )
 
-    pcrs = _read_dut_pcrs(duthost, hash_algo)
-    if not pcrs:
-        pytest.skip(
-            f"tpm2_pcrread unavailable on DUT to seed golden {hash_algo} PCRs"
-        )
-
-    _update_container_pcr_manifest(
-        env["container_name"], env["workdir"], env["dut_ip"], pcrs
-    )
+    pcrs = _validated_pcrs(duthost, hash_algo)
+    _update_container_pcr_manifest(env, pcrs)
 
     attest_results = _call_attest_device(
         env["attestz_addr"], env["dut_ip"], env["dut_port"], hash_algo_enum
@@ -592,19 +634,10 @@ def test_sonic_attestz_service_tampered_pcr_rejected(attestz_service_env):
     env = attestz_service_env
     duthost = env["duthost"]
     hash_algo = env["hash_algo"]
-    _, digest_hex_len, hash_algo_enum = SUPPORTED_HASH_ALGOS[hash_algo]
+    _, _, hash_algo_enum = SUPPORTED_HASH_ALGOS[hash_algo]
 
-    pcrs = _read_dut_pcrs(duthost, hash_algo)
-    if not pcrs:
-        pytest.skip(
-            f"tpm2_pcrread unavailable on DUT for negative {hash_algo} test"
-        )
-
-    tampered = dict(pcrs)
-    tampered["0"] = ["0" * digest_hex_len]
-    _update_container_pcr_manifest(
-        env["container_name"], env["workdir"], env["dut_ip"], tampered
-    )
+    pcrs = _validated_pcrs(duthost, hash_algo)
+    _update_container_pcr_manifest(env, _tamper_pcr_zero(pcrs))
 
     attest_results = _call_attest_device(
         env["attestz_addr"], env["dut_ip"], env["dut_port"], hash_algo_enum

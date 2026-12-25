@@ -4,18 +4,98 @@
     attestz_container_name: "attestz_{{ vm_set_name }}"
     attestz_imagename: "{{ attestz_imagename | default('ghcr.io/yxieca/sonic-attestz') }}"
     attestz_imagetag: "{{ attestz_imagetag | default('latest') }}"
-    attestz_enrollz_port: "{{ attestz_enrollz_port | default(9998) }}"
-    attestz_attestz_port: "{{ attestz_attestz_port | default(9999) }}"
+    # Docker allocates unused host ports atomically when the requested port is 0.
+    # Explicit nonzero host ports are supported; Docker rejects collisions.
+    attestz_enrollz_port: "{{ attestz_enrollz_port | default(0) }}"
+    attestz_attestz_port: "{{ attestz_attestz_port | default(0) }}"
     attestz_data_dir: "{{ attestz_data_dir | default('/tmp/sonic-attestz-' ~ vm_set_name) }}"
+
+- name: Validate service action and data directory
+  assert:
+    that:
+      - attestz_service_action in ['start', 'stop']
+      - attestz_data_dir.startswith('/')
+      - attestz_data_dir not in ['/', '/tmp', '/var', '/var/lib', '/home']
+      - "'..' not in attestz_data_dir.split('/')"
+      - not attestz_data_dir.endswith('/')
+      - attestz_enrollz_port | int >= 0
+      - attestz_enrollz_port | int <= 65535
+      - attestz_attestz_port | int >= 0
+      - attestz_attestz_port | int <= 65535
+      - attestz_enrollz_port | int == 0 or attestz_enrollz_port | int != attestz_attestz_port | int
+
+- name: Inspect service data directory without following symlinks
+  stat:
+    path: "{{ attestz_data_dir }}"
+    follow: no
+  register: attestz_data_stat
+  become: yes
+
+- name: Inspect service ownership marker
+  stat:
+    path: "{{ attestz_data_dir }}/.sonic-mgmt-owner"
+    follow: no
+  register: attestz_owner_stat
+  become: yes
+  when: attestz_data_stat.stat.exists
+
+- name: Refuse to adopt or delete an unowned service data directory
+  assert:
+    that:
+      - attestz_data_stat.stat.isdir | default(false)
+      - not (attestz_data_stat.stat.islnk | default(false))
+      - attestz_owner_stat.stat.isreg | default(false)
+      - not (attestz_owner_stat.stat.islnk | default(false))
+      - attestz_owner_stat.stat.uid | default(-1) == 0
+      - attestz_owner_stat.stat.mode | default('') == '0600'
+    fail_msg: >-
+      Refusing unmarked/unsafe attestz_data_dir. Have the testbed owner inspect
+      and migrate the old directory, or choose a new nonexistent service directory.
+  when: attestz_data_stat.stat.exists
+
+- name: Read service ownership marker
+  slurp:
+    src: "{{ attestz_data_dir }}/.sonic-mgmt-owner"
+  register: attestz_owner
+  become: yes
+  when: attestz_data_stat.stat.exists
+
+- name: Verify data directory belongs to this vm_set
+  assert:
+    that:
+      - attestz_owner.content | b64decode == attestz_container_name
+  when: attestz_data_stat.stat.exists
 
 - name: Start docker-sonic-attestz test-infra service container
   block:
-    - name: Ensure attestz service data directory exists
+    - name: Create a fresh private directory without adopting a raced-in path
+      command:
+        argv:
+          - mkdir
+          - --mode=0700
+          - --
+          - "{{ attestz_data_dir }}"
+      become: yes
+      when: not attestz_data_stat.stat.exists
+
+    - name: Ensure private service data directory with the image runtime UID and GID
       file:
         path: "{{ attestz_data_dir }}"
         state: directory
-        mode: '0777'
+        owner: '10001'
+        group: '10001'
+        mode: '0700'
       become: yes
+
+    - name: Mark newly created service-owned data directory
+      copy:
+        content: "{{ attestz_container_name }}"
+        dest: "{{ attestz_data_dir }}/.sonic-mgmt-owner"
+        owner: root
+        group: root
+        mode: '0600'
+      become: yes
+      when: not attestz_data_stat.stat.exists
 
     - name: Launch attestz service container {{ attestz_container_name }}
       docker_container:
@@ -26,26 +106,37 @@
           - service
         state: started
         restart_policy: unless-stopped
-        network_mode: host
+        network_mode: bridge
+        published_ports:
+          - "0.0.0.0:{{ attestz_enrollz_port }}:9998"
+          - "0.0.0.0:{{ attestz_attestz_port }}:9999"
         detach: yes
         volumes:
           - "{{ attestz_data_dir }}:/var/lib/sonic-attestz"
         env:
-          ENROLLZ_PORT: "{{ attestz_enrollz_port | string }}"
-          ATTESTZ_PORT: "{{ attestz_attestz_port | string }}"
+          ENROLLZ_PORT: '9998'
+          ATTESTZ_PORT: '9999'
+      register: attestz_started
       become: yes
 
-    - name: Wait for enrollz-sut port {{ attestz_enrollz_port }} to listen
-      wait_for:
-        host: 127.0.0.1
-        port: "{{ attestz_enrollz_port | int }}"
-        timeout: 30
-
-    - name: Wait for attestz-sut port {{ attestz_attestz_port }} to listen
-      wait_for:
-        host: 127.0.0.1
-        port: "{{ attestz_attestz_port | int }}"
-        timeout: 30
+    - name: Wait for this container's private listeners and initialized CA
+      command:
+        argv:
+          - docker
+          - exec
+          - "{{ attestz_started.container.Id }}"
+          - /bin/bash
+          - -c
+          - >-
+            (exec 3<>/dev/tcp/127.0.0.1/9998) &&
+            (exec 4<>/dev/tcp/127.0.0.1/9999) &&
+            test -s /var/lib/sonic-attestz/certs/ownerca.crt
+      register: attestz_ready
+      until: attestz_ready.rc == 0
+      retries: 30
+      delay: 1
+      changed_when: false
+      become: yes
   when: attestz_service_action == "start"
 
 - name: Stop docker-sonic-attestz test-infra service container
@@ -56,5 +147,12 @@
         state: absent
         force_kill: yes
       become: yes
-      ignore_errors: yes
+
+    # Only after successful container removal and the ownership checks above.
+    - name: Remove service-owned data directory
+      file:
+        path: "{{ attestz_data_dir }}"
+        state: absent
+      become: yes
+      when: attestz_data_stat.stat.exists
   when: attestz_service_action == "stop"
