@@ -221,11 +221,38 @@ def _call_attest_device(sut_addr, host, dut_port, hash_algo_enum):
 # Infrastructure helpers
 # ---------------------------------------------------------------------------
 
-def _run(vmhost, cmd, check=True):
-    """Run Docker commands on the inventory VM host, never on the runner."""
-    result = vmhost.command(argv=cmd, module_ignore_errors=True)
+def _run(vmhost, cmd, check=True, timeout=120):
+    """Bound remote CLI execution, including exec's independent container process.
+
+    GNU timeout on vmhost kills the CLI process group after a TERM grace period.
+    Docker exec processes are daemon-owned, not children of that CLI, so bound
+    those inside the container too. Neither deadline cancels a daemon transaction
+    or guarantees a delayed exec request cannot start later.
+    """
+    bounded = list(cmd)
+    outer_timeout = timeout
+    if cmd[:2] == ["docker", "exec"]:
+        offset = 5 if cmd[2:4] == ["--user", "0"] else 3
+        bounded[offset:offset] = ["/usr/bin/timeout", "--kill-after=5s", f"{timeout}s"]
+        # Allow the inner deadline and KILL grace to finish before killing the CLI.
+        outer_timeout += 10
+    result = vmhost.command(
+        argv=["/usr/bin/timeout", "--kill-after=5s", f"{outer_timeout}s"] + bounded,
+        module_ignore_errors=True,
+    )
+    rc = result["rc"]
+    # Even unchecked probes must not turn an unknown outcome into absence/skip.
+    if rc in (124, 137):
+        raise TimeoutError(
+            f"VM host {vmhost.hostname} {shlex.join(cmd[:5])}: rc={rc}, "
+            f"execution budget={timeout}s, outer={outer_timeout}s + 5s KILL grace. "
+            "Remote outcome is indeterminate; daemon work may remain active. "
+            "Do not retry or reuse until the owner reconciles it."
+        )
+    pytest_assert(rc not in (125, 126, 127),
+                  f"VM host deadline/command unavailable: {cmd[:2]}, rc={rc}")
     if check:
-        pytest_assert(result["rc"] == 0, f"VM host command failed: {cmd[:2]}")
+        pytest_assert(rc == 0, f"VM host command failed: {cmd[:2]}, rc={rc}")
     return result
 
 
@@ -238,7 +265,7 @@ def _tcp_open(host, port, timeout=1.0):
 
 
 def _inspect_container(vmhost, name):
-    result = _run(vmhost, ["docker", "inspect", name], check=False)
+    result = _run(vmhost, ["docker", "inspect", name], check=False, timeout=15)
     if result["rc"] != 0:
         return None
     return json.loads(result["stdout"])[0]
@@ -288,11 +315,11 @@ def _container_ready(vmhost, container_id, ports):
     )
     command += f" && test -s {CONTAINER_DATA_DIR}/certs/ownerca.crt"
     return _run(vmhost, ["docker", "exec", container_id, "/bin/bash", "-c", command],
-                check=False)["rc"] == 0
+                check=False, timeout=10)["rc"] == 0
 
 
 def _ensure_image(vmhost, image):
-    inspect = _run(vmhost, ["docker", "image", "inspect", image], check=False)
+    inspect = _run(vmhost, ["docker", "image", "inspect", image], check=False, timeout=15)
     if inspect["rc"] == 0:
         return True
     return _run(vmhost, ["docker", "pull", image], check=False)["rc"] == 0
@@ -309,7 +336,7 @@ def _fetch_container_file(vmhost, container, source, remote_dir, local_dir, name
 
 
 @contextmanager
-def _preserve_manifest(vmhost, container):
+def _preserve_manifest(vmhost, container, recovery=None):
     """Snapshot bytes/mode/ownership inside the container; restore even on setup failure.
 
     The mkdir lock excludes concurrent service tests. External policy writers must
@@ -320,26 +347,34 @@ def _preserve_manifest(vmhost, container):
     _run(vmhost, ["docker", "exec", "--user", "0", container, "mkdir", "-m", "0700", backup])
     # Root preserves preexisting UID/GID too (including old docker-cp files).
     saved = False
+    recovery = recovery if recovery is not None else {}
     try:
-        # Reject symlinks/non-regular files instead of overwriting their targets.
+        # Paths are shell positional data, not interpolated shell source.
         snapshot = (
-            f"test ! -L {manifest} && "
-            f"if test -e {manifest}; then test -f {manifest} && "
-            f"cp -p {manifest} {backup}/original; else touch {backup}/absent; fi"
+            'test ! -L "$1" && '
+            'if test -e "$1"; then test -f "$1" && '
+            'cp -p -- "$1" "$2/original"; else touch -- "$2/absent"; fi'
         )
-        _run(vmhost, ["docker", "exec", "--user", "0", container, "sh", "-c", snapshot])
+        _run(vmhost, ["docker", "exec", "--user", "0", container, "sh", "-c",
+                      snapshot, "manifest-snapshot", manifest, backup])
         saved = True
         yield
+    except TimeoutError:
+        # A daemon-owned exec/copy can outlive its CLI deadline. Do not race it
+        # with restore/delete. Retain the backup/lock for owner reconciliation.
+        recovery["uncertain"] = True
+        raise
     finally:
-        if saved:
-            # mv on the same volume restores the saved inode metadata and bytes.
-            restore = (
-                f"if test -f {backup}/absent; then rm -f {manifest}; "
-                f"else mv -f {backup}/original {manifest}; fi"
-            )
-            _run(vmhost, ["docker", "exec", "--user", "0", container, "sh", "-c", restore])
-        # On restore failure leave the backup/lock intact for owner recovery.
-        _run(vmhost, ["docker", "exec", "--user", "0", container, "rm", "-r", backup])
+        if not recovery.get("uncertain"):
+            if saved:
+                restore = (
+                    'if test -f "$2/absent"; then rm -f -- "$1"; '
+                    'else mv -f -- "$2/original" "$1"; fi'
+                )
+                _run(vmhost, ["docker", "exec", "--user", "0", container, "sh", "-c",
+                              restore, "manifest-restore", manifest, backup])
+            # On restore failure/timeout leave backup and lock for owner recovery.
+            _run(vmhost, ["docker", "exec", "--user", "0", container, "rm", "-r", backup])
 
 
 def _read_dut_pcrs(duthost, hash_algo):
@@ -377,6 +412,16 @@ def _merge_pcr_manifest(manifest, dut_ip, pcrs):
 
 
 def _update_container_pcr_manifest(env, pcrs):
+    try:
+        _write_container_pcr_manifest(env, pcrs)
+    except TimeoutError:
+        # pytest resumes yield fixtures normally even when a test body failed;
+        # persist uncertainty instead of relying on exception propagation there.
+        env["manifest_recovery"]["uncertain"] = True
+        raise
+
+
+def _write_container_pcr_manifest(env, pcrs):
     vmhost, container = env["vmhost"], env["container_name"]
     remote_dir, workdir = env["remote_workdir"], env["workdir"]
     target = f"{CONTAINER_DATA_DIR}/pcr_manifest.json"
@@ -394,8 +439,8 @@ def _update_container_pcr_manifest(env, pcrs):
     # docker cp creates root-owned files. Use the existing service data UID/GID,
     # then publish atomically; the saved original remains untouched for teardown.
     _run(vmhost, ["docker", "exec", "--user", "0", container, "sh", "-c",
-                  f"chown --reference={CONTAINER_DATA_DIR} {staged} && "
-                  f"chmod 0600 {staged} && mv -f {staged} {target}"])
+                  'chown --reference="$1" -- "$2" && chmod 0600 -- "$2" && mv -f -- "$2" "$3"',
+                  "manifest-publish", CONTAINER_DATA_DIR, staged, target])
 
 
 def _validated_pcrs(duthost, hash_algo):
@@ -431,7 +476,7 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
 
     if not vmhost:
         pytest.skip("No inventory VM host for this testbed")
-    if _run(vmhost, ["docker", "info"], check=False)["rc"] != 0:
+    if _run(vmhost, ["docker", "info"], check=False, timeout=15)["rc"] != 0:
         pytest.skip("Docker CLI/daemon unavailable on inventory VM host")
 
     tpm_check = duthost.shell(
@@ -461,11 +506,20 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
                   "Explicit SONIC_ATTESTZ_CONTAINER does not exist on vmhost")
     workdir = tempfile.mkdtemp(prefix="sonic-attestz-svc-")
     agent_pid = None
+    manifest_recovery = {}
 
     with ExitStack() as cleanup:
         cleanup.callback(shutil.rmtree, workdir)
         remote_workdir = vmhost.tempfile(state="directory", prefix="sonic-attestz-svc-")["path"]
-        cleanup.callback(vmhost.file, path=remote_workdir, state="absent")
+
+        def _cleanup_remote(exc_type, exc, traceback):
+            if isinstance(exc, TimeoutError) or manifest_recovery.get("uncertain"):
+                logger.warning("Indeterminate Docker operation: retain vmhost staging directory %s for recovery",
+                               remote_workdir)
+            else:
+                vmhost.file(path=remote_workdir, state="absent")
+
+        cleanup.push(_cleanup_remote)
         vmhost.file(path=remote_workdir, mode="0700")
         if existing:
             container_name = existing["Id"]
@@ -499,7 +553,7 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
             wait_until(30, 1, 0, lambda: all(_tcp_open(sut_host, p) for p in (enrollz_port, attestz_port))),
             "Selected vmhost published service ports are unreachable from the runner",
         )
-        cleanup.enter_context(_preserve_manifest(vmhost, container_name))
+        cleanup.enter_context(_preserve_manifest(vmhost, container_name, manifest_recovery))
 
         # Docker copies land on vmhost; fetch explicitly crosses to the runner
         # before duthost.copy transfers the files to the DUT.
@@ -595,6 +649,7 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
             "workdir": workdir,
             "remote_workdir": remote_workdir,
             "vmhost": vmhost,
+            "manifest_recovery": manifest_recovery,
             "hash_algo": DEFAULT_HASH_ALGO,
             "enroll_results": enroll_results,
         }

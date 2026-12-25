@@ -1,4 +1,6 @@
 ---
+# Requires trusted parent paths, nonoverlapping lifecycle operations, and no
+# competing host-side writers. Marker checks do not serialize the lifecycle.
 - name: Set default attestz service container variables
   set_fact:
     attestz_container_name: "attestz_{{ vm_set_name }}"
@@ -119,12 +121,20 @@
       register: attestz_started
       become: yes
 
+    # Outer timeout bounds the VM-host CLI; inner timeout bounds daemon-owned
+    # exec once started. Neither cancels daemon transactions/delayed requests.
     - name: Wait for this container's private listeners and initialized CA
       command:
         argv:
+          - /usr/bin/timeout
+          - --kill-after=5s
+          - 20s
           - docker
           - exec
           - "{{ attestz_started.container.Id }}"
+          - /usr/bin/timeout
+          - --kill-after=5s
+          - 10s
           - /bin/bash
           - -c
           - >-
@@ -132,7 +142,9 @@
             (exec 4<>/dev/tcp/127.0.0.1/9999) &&
             test -s /var/lib/sonic-attestz/certs/ownerca.crt
       register: attestz_ready
-      until: attestz_ready.rc == 0
+      # Do not retry an indeterminate exec or a missing deadline utility.
+      until: attestz_ready.rc == 0 or attestz_ready.rc in [124, 125, 126, 127, 137]
+      failed_when: attestz_ready.rc != 0
       retries: 30
       delay: 1
       changed_when: false

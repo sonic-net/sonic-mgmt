@@ -62,23 +62,68 @@ Startup and stop reject preexisting unmarked, mismatched or symlink directories;
 the testbed owner must inspect/migrate legacy data or choose a new nonexistent
 path. Custom paths must have trusted parent directories. Stop removes marked
 data only after successful container removal; it does not ignore removal errors.
-Use the same data-directory configuration for add-topo and remove-topo.
+Use the same data-directory configuration for add-topo and remove-topo. Require
+nonoverlapping lifecycle operations and quiesced host-side writers (including
+UID 10001) for these paths. Marker checks and exclusive initial mkdir are not
+whole-lifecycle serialization, stable-path identity, or universal race protection.
+The UID/GID comes from local image source inspection, not verification of the
+actual mutable image pulled at runtime.
 
 For reuse, the fixture takes an exclusive manifest-backup directory lock before
 staging the DUT. It saves the original manifest bytes and metadata (or absence),
 changes only the selected DUT's entry, and preserves other devices, the default
 policy and unrelated top-level fields. Teardown restores the exact saved file,
-including when setup/enrollment or the negative test fails. A restoration failure
-fails teardown and leaves the backup/lock for owner recovery. Do not modify the
+including ordinary setup/enrollment or negative-test assertion failures. An
+indeterminate Docker timeout is different: do not race a potentially late write
+with restoration. On reuse, retain the backup/lock and vmhost staging directory for owner
+reconciliation, fail the operation, and do not reuse/retry automatically. A
+restoration failure fails teardown and leaves the backup/lock for owner recovery. Do not modify the
 manifest externally during the test. Concurrent fixtures on that service fail
 rather than overwrite each other's snapshots. Runner/vmhost transfer directories
-are private and removed by fixture cleanup; private keys are transferred with
+are private and normally removed by fixture cleanup (vmhost staging is retained
+on indeterminate timeouts); private keys are transferred with
 mode 0600. The reused container remains running.
 
 Both tests require complete PCR[0..7] readings; missing/empty/malformed readings
 fail rather than skip. The negative test flips a bit in the live PCR[0] digest,
 including for an all-zero PCR, and expects `FAILED_PRECONDITION` with
 `PCR mismatches in indices [0]`.
+
+## Remote execution budgets and indeterminate outcomes
+
+The Linux vmhost and service image must provide GNU `/usr/bin/timeout`.
+Repository command helpers already use remote `timeout` for execution bounds;
+this fixture also uses `--kill-after=5s` so an ignored TERM is followed by KILL.
+
+- Docker info/inspection: 15 seconds. Pull, create/copy/remove and manifest
+  operations: 120 seconds. Container readiness: 10 seconds.
+- Every `docker exec` also runs `timeout` **inside** the container, since killing
+  a Docker CLI does not kill its daemon-owned exec process. The vmhost CLI budget
+  for exec is the inner budget plus 10 seconds, with a further 5-second KILL
+  grace. Role readiness uses 10 seconds inside / 20 seconds outside plus grace.
+- Exit 124/137 is conservatively indeterminate, even for unchecked probes;
+  the failure reports host, operation, rc and budget, without dumping runtime
+  stdout/stderr. Missing/unusable timeout/command (125/126/127) is a hard failure.
+  Role readiness does not retry these outcomes. Ordinary readiness failures
+  retain bounded retries; their aggregate time is longer than a single budget.
+- These are remote command-execution bounds, **not** caller-thread timeouts and
+  **not** transaction cancellation. Daemon work (pull/create/copy/remove, or a
+  delayed exec request) may continue after the CLI exits. The inner exec deadline
+  begins only when Docker actually starts it. Uninterruptible kernel work is not
+  guaranteed to terminate promptly. Owner recovery must reconcile container and
+  manifest state, verify no outstanding writer, then restore/clean retained data.
+  Do not infer success or repeat the operation blindly.
+- ExitStack still attempts independent cleanup after a raised error; local
+  staging cleanup proceeds, and indeterminate manifest updates retain remote
+  recovery material for a reused service. Test-owned containers still undergo
+  bounded removal (including their anonymous volume); a timed-out removal is an
+  indeterminate failure, not proof of deletion. The fixture stores this state explicitly because pytest
+  does not throw a test-body exception into a yield fixture during teardown.
+- Ansible transport/module startup, copy/fetch/file modules, DUT-side commands,
+  DNS/RPC operations and the whole fixture are not bounded by this Docker helper.
+  A stuck transport can prevent receiving even an already timed-out remote
+  command result. The owner must supply an outer runner/job watchdog; a
+  `wait_until` loop alone is not a hard aggregate wall-clock deadline.
 
 ## Owner execution and evidence gate
 
@@ -103,7 +148,12 @@ runner/vmhost transfers, exact manifest restoration after injected failures,
 and private data ownership/stop cleanup. No new live results are claimed here.
 Policy approval and the live evidence gate are not waived.
 
-Offline regression source (no DUT, Docker daemon or Ansible required):
+Offline regression source (no DUT, Docker daemon or Ansible required): run only
+as an unprivileged user in a controlled environment with a trusted temporary
+parent and trusted system executables, PyYAML, and an owner-supplied whole-process
+watchdog. Its local subprocess calls have a 10-second budget and restricted PATH;
+this is not a filesystem/security sandbox. Temporary paths containing spaces,
+quotes and shell metacharacters are passed as positional shell data.
 
 ```bash
 python3 tests/attestz/unit_tests/unit_test_service_lifecycle.py

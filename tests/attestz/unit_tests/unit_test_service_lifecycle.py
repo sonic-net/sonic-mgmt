@@ -5,7 +5,10 @@
 Loads production function/fixture bodies via AST. Simulates Docker/Ansible/DUT
 APIs; only the manifest snapshot/restore shell operates on local temporary files.
 Never contacts a Docker daemon, network service, inventory host, or DUT.
-Requires PyYAML for structural role checks. Live owner validation is still needed.
+Requires PyYAML, an unprivileged controlled environment, trusted temporary parent
+and system executables, and an owner-supplied whole-harness execution budget.
+Local shell commands have a 10-second subprocess bound; this is not a sandbox.
+Live owner validation is still needed.
 """
 
 import ast
@@ -86,6 +89,8 @@ class VMHost:
             }},
         }
         self.events = []
+        self.deadlines = []
+        self.timeout_action = None
         self.exists = True
         self.ready = True
         self.restore_fails = False
@@ -96,10 +101,16 @@ class VMHost:
         return path.replace(DATA, str(self.data))
 
     def command(self, argv, **kwargs):
+        require(argv[:2] == ["/usr/bin/timeout", "--kill-after=5s"])
+        self.deadlines.append(tuple(argv))
+        argv = argv[3:]
         self.events.append(tuple(argv))
         require(argv[0] == "docker", "Unexpected non-Docker host command")
         action = argv[1]
         rc, output = 0, ""
+        if action == self.timeout_action:
+            self.timeout_action = None
+            return {"rc": 124, "stdout": ""}
         if action == "info":
             pass
         elif action == "image":
@@ -118,7 +129,9 @@ class VMHost:
         elif action == "exec":
             offset = 5 if argv[2:4] == ["--user", "0"] else 3
             require(argv[offset - 1] == self.spec["Id"], "Operation did not pin the container ID")
-            command = argv[offset:]
+            require(argv[offset:offset + 2] == ["/usr/bin/timeout", "--kill-after=5s"])
+            require(int(argv[offset + 2][:-1]) + 10 == int(self.deadlines[-1][2][:-1]))
+            command = argv[offset + 3:]
             if command[0] == "/bin/bash":
                 rc = 0 if self.ready else 1
             elif command[:2] == ["sh", "-c"] and "chown --reference=" in command[2]:
@@ -128,13 +141,18 @@ class VMHost:
                 staged.replace(self.manifest)
             else:
                 # Execute only an allowlisted production snapshot/restore command
-                # in the local sandbox. No user input or remote shell is involved.
+                # on local temporary files, not a security sandbox. Paths remain
+                # positional shell data; never splice temp paths into shell text.
                 require(command[0] in ("mkdir", "sh", "rm", "test", "chmod"))
                 if self.restore_fails and command[:2] == ["sh", "-c"] and "mv -f" in command[2]:
                     return {"rc": 1, "stdout": ""}
                 command = [self.mapped(word) for word in command]
                 require(all(DATA not in word for word in command))
-                result = subprocess.run(command, capture_output=True, text=True, check=False)
+                executable = shutil.which(command[0], path=os.defpath)
+                require(executable, "Trusted system executable unavailable")
+                command[0] = executable
+                result = subprocess.run(command, capture_output=True, text=True, check=False,
+                                        timeout=10, env={"PATH": os.defpath, "LC_ALL": "C"})
                 rc, output = result.returncode, result.stdout
         else:
             raise AssertionError(f"Unexpected Docker action: {argv}")
@@ -190,7 +208,7 @@ class ServiceLifecycleTests(unittest.TestCase):
         self.environment = patch.dict(os.environ, clean, clear=True)
         self.environment.start()
         self.addCleanup(self.environment.stop)
-        self.directory = tempfile.TemporaryDirectory(prefix="offline-attestz-")
+        self.directory = tempfile.TemporaryDirectory(prefix="offline attestz ' $;-")
         self.addCleanup(self.directory.cleanup)
         self.vm = VMHost(Path(self.directory.name))
         self.dut = DUT()
@@ -323,6 +341,83 @@ class ServiceLifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "inventory VM host"):
                     self.ns["_sut_host"](self.vm)
 
+    def test_remote_deadline_propagation(self):
+        fixture = self.fixture()
+        env = next(fixture)
+        self.ns["_update_container_pcr_manifest"](env, {str(i): ["0" * 64] for i in range(8)})
+        fixture.close()
+        self.ns["_ensure_image"](self.vm, "synthetic-image")
+        self.ns["_run"](self.vm, ["docker", "rm", "-fv", "synthetic-owned-name"])
+        for command in self.vm.deadlines:
+            raw = command[3:]
+            if raw[1] in ("info", "inspect", "image"):
+                self.assertEqual(command[2], "15s")
+            elif raw[1] == "exec":
+                offset = 5 if raw[2:4] == ("--user", "0") else 3
+                inner = raw[offset:offset + 3]
+                is_readiness = raw[offset + 3] == "/bin/bash"
+                self.assertEqual(inner, ("/usr/bin/timeout", "--kill-after=5s",
+                                         "10s" if is_readiness else "120s"))
+                self.assertEqual(command[2], "20s" if is_readiness else "130s")
+            else:
+                self.assertEqual(command[2], "120s")
+        # Force image inspection miss to exercise the pull's 120-second budget.
+        recorder = SimpleNamespace(hostname="vmhost", calls=[])
+
+        def command(argv, **kwargs):
+            recorder.calls.append(argv)
+            return {"rc": 1 if argv[4] == "image" else 0}
+
+        recorder.command = command
+        self.assertTrue(self.ns["_ensure_image"](recorder, "synthetic-image"))
+        self.assertEqual(recorder.calls[-1][:5],
+                         ["/usr/bin/timeout", "--kill-after=5s", "120s", "docker", "pull"])
+
+    def test_unchecked_timeout_is_not_absence_and_reports_budget(self):
+        self.vm.timeout_action = "inspect"
+        with self.assertRaisesRegex(TimeoutError, "rc=124.*budget=15s.*indeterminate"):
+            self.ns["_inspect_container"](self.vm, "attestz_vmset")
+        for rc in (125, 126, 127):
+            host = SimpleNamespace(hostname="vmhost", command=lambda **kwargs: {"rc": rc})
+            with self.assertRaisesRegex(AssertionError, "deadline/command unavailable"):
+                self.ns["_run"](host, ["docker", "info"], check=False, timeout=15)
+
+    def test_publish_timeout_retains_snapshot_without_racing_restore(self):
+        fixture = self.fixture()
+        env = next(fixture)
+        self.vm.timeout_action = "cp"
+        try:
+            self.ns["_update_container_pcr_manifest"](env, {"0": ["0" * 64]})
+        except TimeoutError:
+            fixture.close()  # pytest finalizes yield fixtures without throwing the test error
+        else:
+            self.fail("Expected indeterminate copy failure")
+        self.assertTrue((self.vm.data / ".sonic-mgmt-manifest-backup/original").exists())
+        self.assertFalse(any("manifest-restore" in event for event in self.vm.events))
+        self.assertTrue(Path(env["remote_workdir"]).exists())
+        self.assertFalse(Path(env["workdir"]).exists())
+        self.assertTrue(self.vm.exists)
+
+    def test_restore_timeout_retains_backup_and_remote_staging(self):
+        fixture = self.fixture()
+        env = next(fixture)
+        self.vm.timeout_action = "exec"
+        with self.assertRaisesRegex(TimeoutError, "rc=124.*budget=120s"):
+            fixture.close()
+        self.assertTrue((self.vm.data / ".sonic-mgmt-manifest-backup/original").exists())
+        self.assertTrue(Path(env["remote_workdir"]).exists())
+        self.assertFalse(Path(env["workdir"]).exists())
+        self.assertTrue(self.vm.exists)
+
+    def test_cleanup_timeout_does_not_block_independent_local_cleanup(self):
+        self.vm.exists = False
+        fixture = self.fixture()
+        env = next(fixture)
+        self.vm.timeout_action = "rm"
+        with self.assertRaisesRegex(TimeoutError, "rc=124"):
+            fixture.close()
+        self.assertFalse(Path(env["workdir"]).exists())
+
     def test_role_private_owned_directory_and_identity_bound_readiness(self):
         tasks = yaml.safe_load(ROLE.read_text())
         start = next(t["block"] for t in tasks if t.get("when") == 'attestz_service_action == "start"')
@@ -333,8 +428,19 @@ class ServiceLifecycleTests(unittest.TestCase):
         container = next(t["docker_container"] for t in start if "docker_container" in t)
         self.assertEqual(container["network_mode"], "bridge")
         self.assertEqual(len(container["published_ports"]), 2)
-        ready = next(t["command"]["argv"] for t in start if "command" in t)
-        self.assertEqual(ready[:3], ["docker", "exec", "{{ attestz_started.container.Id }}"])
+        readiness = [t for t in start if t.get("register") == "attestz_ready"]
+        self.assertEqual(len(readiness), 1, "Readiness must select exactly one task")
+        ready = readiness[0]["command"]["argv"]
+        self.assertEqual(ready[:3], ["/usr/bin/timeout", "--kill-after=5s", "20s"])
+        self.assertEqual(ready[3:6], ["docker", "exec", "{{ attestz_started.container.Id }}"])
+        self.assertEqual(ready[6:9], ["/usr/bin/timeout", "--kill-after=5s", "10s"])
+        self.assertIn("124, 125, 126, 127, 137", readiness[0]["until"])
+        self.assertEqual(readiness[0]["failed_when"], "attestz_ready.rc != 0")
+        creation = [t for t in start if t.get("command", {}).get("argv", [None])[0] == "mkdir"]
+        self.assertEqual(len(creation), 1, "Directory creation must be exclusive and unique")
+        self.assertEqual(creation[0]["command"]["argv"],
+                         ["mkdir", "--mode=0700", "--", "{{ attestz_data_dir }}"])
+        self.assertEqual(creation[0]["when"], "not attestz_data_stat.stat.exists")
         self.assertIn("docker_container", stop[0])
         self.assertNotIn("ignore_errors", stop[0])
         self.assertEqual(stop[1]["file"]["state"], "absent")
@@ -343,4 +449,5 @@ class ServiceLifecycleTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    require(os.geteuid() != 0, "Run only as an unprivileged user in a controlled environment")
     unittest.main(verbosity=2)
