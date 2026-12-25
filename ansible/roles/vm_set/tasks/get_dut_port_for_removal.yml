@@ -1,0 +1,46 @@
+# Keep get_dut_port strict for add/renumber and for non-KVM discovery failures.
+# Reset facts before every iteration: a failed module must not inherit another
+# DUT's front-panel, management, midplane or inband interfaces.
+- name: Reset current DUT port facts for removal
+  set_fact:
+    dut_fp_ports: {}
+    dut_mgmt_port: ""
+    dut_midplane_ports: []
+    dut_inband_ports: []
+
+- name: Discover DUT ports for removal
+  block:
+    - name: Read DUT port facts
+      include_tasks: get_dut_port.yml
+      vars:
+        remove_topo_normalize_port_facts: true
+  rescue:
+    - name: Reject failures other than the expected KVM port lookup failures
+      assert:
+        that:
+          - external_port is not defined
+          - hostvars[dut_name].type | default('') == 'kvm'
+          - ansible_failed_task.action == 'kvm_port'
+          - >-
+            ansible_failed_result.msg | default('') == 'failed to iflist dom ' ~ dut_name
+            or (ansible_failed_result.msg | default('')).startswith('No enough ethernet ports for ' ~ dut_name ~ '\n')
+        fail_msg: >-
+          DUT port discovery failed in {{ ansible_failed_task.name }} for {{ dut_name }}:
+          {{ ansible_failed_result.msg | default(ansible_failed_result) }}
+
+    # vm_topology indexes by DUT name; the value is a dict, not a list.
+    # Empty maps do NOT guarantee that every unbind operation can complete.
+    - name: Record failed KVM lookup without copying another DUT's ports
+      set_fact:
+        remove_topo_failed_kvm_duts: "{{ remove_topo_failed_kvm_duts + [dut_name] }}"
+        duts_fp_ports: "{{ duts_fp_ports | combine({dut_name: {}}) }}"
+        duts_midplane_ports: "{{ duts_midplane_ports | combine({dut_name: []}) }}"
+        duts_inband_ports: "{{ duts_inband_ports | combine({dut_name: []}) }}"
+        duts_mgmt_port: "{{ duts_mgmt_port + [''] }}"
+
+    - name: Warn that removal will attempt best-effort unbind after a KVM lookup failure
+      debug:
+        msg: >-
+          KVM port lookup failed for {{ dut_name }}: {{ ansible_failed_result.msg }}.
+          Continuing removal with empty ports for this DUT only. Unbind errors will
+          be reported but tolerated; complete interface/namespace cleanup is not guaranteed.
