@@ -1279,21 +1279,22 @@ def check_neighbor_macsec_empty(ctrl_links):
                     for failure in error.failures):
                 raise SanityWorkerError(error.failures, completed) from error
 
-            operational_results = [init_check_result] if init_check_result["failed"] else []
             for failure in error.failures:
                 nbr_name = failure.get("host")
                 dut_name = dut_nbr_mapping.get(nbr_name)
                 if not isinstance(dut_name, str) or not dut_name.strip():
                     raise ValueError("Unmapped neighbor host in check_neighbor_macsec_empty") from error
-                operational_results.append(dict(
-                    failure,
-                    failed=True,
-                    host=dut_name,
-                    nbr_name=nbr_name,
-                    check_item="operational_exception",
-                    check_fixture=failure.get("check_item", "check_neighbor_macsec_empty"),
-                ))
-            return operational_results
+                # Keep neighbor failures on the existing neighbor restore path,
+                # rather than the generic operational-exception DUT reboot path.
+                init_check_result["failed"] = True
+                init_check_result["unhealthy_nbrs"].append(nbr_name)
+                exception_type = failure.get("exception_type")
+                if not isinstance(exception_type, str) or not exception_type.isidentifier():
+                    exception_type = "UnknownWorkerError"
+                init_check_result.setdefault("nbr_errors", {})[nbr_name] = exception_type[:128]
+                unhealthy_dut.add(dut_name)
+            init_check_result["hosts"] = list(unhealthy_dut)
+            return init_check_result
 
         _collect_completed(check_results)
         return init_check_result
