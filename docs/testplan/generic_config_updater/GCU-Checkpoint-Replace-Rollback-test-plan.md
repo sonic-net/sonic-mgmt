@@ -6,6 +6,7 @@
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/17/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/19/2026 | Khozema Miyaji | Address review comments      |
+| 0.3 | 12/24/2026 | Khozema Miyaji | Review follow-up: multi-ASIC replace targets, TC-5.2 backup on the selected DUT, libyang v3.12.2 lines, N5 issue link |
 
 ## Table of Contents
 
@@ -191,7 +192,7 @@ The plan describes the behavior that the HLD and the code define. In nine places
 | N2 | `checkpoint` does not validate the config | HLD 2.2.2 stage 2 says the current config is validated with YANG before it is saved. `FileSystemConfigRollbacker.checkpoint` does not do it. By the source, a checkpoint of an invalid running config is saved, and the later `rollback` to it fails (see TC-2.5). | TC-1.9, TC-2.5 |
 | N3 | A duplicate name overwrites | `config checkpoint <name>` for an existing name succeeds with `Checkpoint created successfully.` and replaces the file. There is no prompt and no error. | TC-1.4 |
 | N4 | No lock | HLD 1.1.1 says only one session at a time can change the config. `ConfigLock` does nothing. Two concurrent commands are not serialized. Each command works from its own copy of the config: `ConfigReplacer.replace` reads it once (`generic_updater.py` L202), and `ChangeApplier.apply` does not read Redis again (`change_applier.py` L141-147). Only the final checks see the writes of the other command (`generic_updater.py` L179-183, L212-216). So the end state is not defined, and the plan has no test until a lock exists. | None (Q5, closed) |
-| N5 | Dry run on multi-ASIC | `MultiASICConfigReplacer.replace` and `MultiASICConfigRollbacker.rollback` do not use the dry-run objects of the factory. They create `ConfigReplacer(scope=scope)` for each scope (`generic_updater.py` L340-344, L370-374), and that object has the normal `ChangeApplier` (L106). So `-d` on a multi-ASIC DUT prints no `** DryRun` lines and writes the change. This applies to every `-d` step of `replace` and `rollback`, not only TC-6.3. A reviewer confirmed it with the `master` code: with `is_multi_asic()` true, `rollback -d` and `replace -d` deleted the probe key. The single-ASIC path is correct and was observed. | TC-2.4, TC-3.2, TC-3.5, TC-3.7, TC-5.3, TC-5.4, TC-6.3 |
+| N5 | Dry run on multi-ASIC | `MultiASICConfigReplacer.replace` and `MultiASICConfigRollbacker.rollback` do not use the dry-run objects of the factory. They create `ConfigReplacer(scope=scope)` for each scope (`generic_updater.py` L340-344, L370-374), and that object has the normal `ChangeApplier` (L106). So `-d` on a multi-ASIC DUT prints no `** DryRun` lines and writes the change. This is open sonic-utilities [issue #5217](https://github.com/sonic-net/sonic-utilities/issues/5217). This applies to every `-d` step of `replace` and `rollback`, not only TC-6.3. A reviewer confirmed it with the `master` code: with `is_multi_asic()` true, `rollback -d` and `replace -d` deleted the probe key. The single-ASIC path is correct and was observed. | TC-2.4, TC-3.2, TC-3.5, TC-3.7, TC-5.3, TC-5.4, TC-6.3 |
 | N6 | Name is not validated | The name is joined to the directory with `os.path.join` (`generic_updater.py` L412-413). A name with `/` fails with a raw `Errno 2` (observed). A name with `..` is not rejected by the code. A name that starts with `/` also leaves the directory: `config checkpoint /tmp/x` writes `/tmp/x.cp.json`, and `config delete-checkpoint /tmp/x` deletes it (source, confirmed by a reviewer). These names were not tested on the DUT. | TC-1.7 |
 | N7 | `-f SONICYANG` turns `"false"` into `"true"` | The reverse translation of sonic-yang-mgmt sets a boolean leaf with `'true' if value else 'false'` (sonic-buildimage `src/sonic-yang-mgmt/sonic_yang_ext.py` L666-667). The forward translation keeps the CONFIG_DB string `"false"` (`_yangConvert`, L260-269), and a non-empty string is true in Python. So each `"false"` becomes `"true"`. This is open sonic-buildimage [issue #31279](https://github.com/sonic-net/sonic-buildimage/issues/31279), with the open fix [PR #31355](https://github.com/sonic-net/sonic-buildimage/pull/31355). On the 202511 DUT, a target made from the GCU YANG view had five more `replace` operations that set `tsa_enabled`, `wcmp_enabled` (`BGP_DEVICE_GLOBAL`), `KDUMP` `enabled` and `remote`, and `RESTAPI` `allow_insecure` to `"true"`. `init_cfg.json.j2` sets `tsa_enabled` and `wcmp_enabled` to `"false"` by default (L79-80), so almost every DUT has such a leaf. A real run with such a target turns on TSA. Separately, on the 202511 DUT the `sonic-snmp` module of `ConfigWrapper.get_sonic_yang_as_json()` could not be converted back (`key vrf_name not found in entry`). | TC-3.7 |
 | N8 | Help text | The `config replace --help` warning line `**WARNING** The target config file should be the whole config, not just the part intended to be updated.` is shown as `part intended to be updated.` only. | None |
@@ -283,6 +284,8 @@ sonic-cfggen -d --print-data > running.json        # then edit one table with a 
 | `t_bad_field.json` | Running config plus `SYSLOG_SERVER` `192.0.2.54` with the unknown field `bogus` |
 | `t_empty.json` | Running config with `DNS_NAMESERVER` set to `{}` (used only with `-d`) |
 | `t_badjson.json` | The text `{not json` |
+
+On `t2` and multi-ASIC `t1`, a `replace` target must have `localhost` and each `asic<N>` as top-level keys. `MultiASICConfigReplacer.replace()` rejects any other target with `To be replace config is missing scope: {...}`, before the first write (`generic_updater.py` L334-338 on master `02bbb60e`; `202511` has the same check). `sonic-cfggen -d --print-data` gives only the host config, with table names as keys. So on these topologies each target above, also the base target of TC-3.1 and `t_now.json`, is built in the checkpoint format of TC-6.1: `{"localhost": ..., "asic0": ..., ...}`, where each value is the output of `sonic-cfggen -d [-n asic<N>] --print-data` for that namespace. Only the `localhost` part is edited. This applies to TC-3.1, TC-3.3, TC-3.4, and the `replace` steps of TC-4.1, TC-4.2, TC-5.2, and TC-7.1. `localhost` is the first scope (L331), so a YANG-invalid `localhost` part (TC-3.4) fails before any scope is written. `t_badjson.json` fails when the file is parsed, before the scope check, and `t_empty.json` is used only by TC-3.5, which is skipped on multi-ASIC.
 
 ## Related DUT CLI Commands
 
@@ -409,7 +412,7 @@ Too many "DNS_NAMESERVER_LIST" instances.
 Invalid union value "999.1.1.1" - no matching subtype found: ...
 ```
 
-These are the libyang 3 messages `LY_VCODE_NOMAX` (`ly_common.h` L302) and the union message of `plugins_types/union.c` L474. The `bogus` text is the same as above, because sonic-yang-mgmt raises it. So the tests check only `Given patch will produce invalid config`, `Data Loading Failed`, and one stable token per target: `DNS_NAMESERVER_LIST`, `999.1.1.1`, or `bogus`.
+These are the libyang 3 messages `LY_VCODE_NOMAX` (`src/ly_common.h` L318) and the union message of `src/plugins_types/union.c` L348, at libyang `v3.12.2`, the version that SONiC builds (sonic-buildimage `rules/libyang3.mk`). The `bogus` text is the same as above, because sonic-yang-mgmt raises it. So the tests check only `Given patch will produce invalid config`, `Data Loading Failed`, and one stable token per target: `DNS_NAMESERVER_LIST`, `999.1.1.1`, or `bogus`.
 
 Target that empties a table (the text has runs of spaces from the source line continuation):
 
@@ -669,6 +672,7 @@ The standard checks used below:
   - After step 2: exit code 0 and `Config replaced successfully.` The generated patch is one `add` of `/DNS_NAMESERVER/192.0.2.53`. Keys written: `DNS_NAMESERVER|192.0.2.53 hset`.
   - After step 3: the patch is one `remove`. Keys written: `DNS_NAMESERVER|192.0.2.53 del`. The unchanged check passes.
   - Each command takes about 3.9 s.
+- **Multi-ASIC:** On `t2` and multi-ASIC `t1`, `t_add.json` and the base target have every scope, and only their `localhost` part differs (see [Target files for replace](#target-files-for-replace)).
 
 #### TC-3.2 Replace dry run
 
@@ -687,6 +691,7 @@ The standard checks used below:
   - Exit code 0 and `Config replaced successfully.` The generated patch is `[]`, and the output has `converted into 0 changes`.
   - No keyspace event is seen.
   - The command takes about 2.7 s.
+- **Multi-ASIC:** On `t2` and multi-ASIC `t1`, `t_now.json` has every scope (see [Target files for replace](#target-files-for-replace)).
 
 #### TC-3.4 YANG-invalid target
 
@@ -700,6 +705,7 @@ The standard checks used below:
     - `t_bad_field.json`: `bogus`, with `All Keys are not parsed in SYSLOG_SERVER`
   - The unchanged check passes. The command fails before the first write, so there is nothing to roll back.
   - The test does not expect a `Data Loading Failed` syslog line. Images with [sonic-utilities PR #4482](https://github.com/sonic-net/sonic-utilities/pull/4482) or [PR #4484](https://github.com/sonic-net/sonic-utilities/pull/4484) do not log it. Only `t_bad_field` logs `ERR sonic_yang: All Keys are not parsed in SYSLOG_SERVER` and `exceptionList:...`. The `generic_config_updater` conftest already ignores `.*ERR sonic_yang.*`.
+- **Multi-ASIC:** On `t2` and multi-ASIC `t1`, each target has every scope, and only its `localhost` part is invalid (see [Target files for replace](#target-files-for-replace)).
 
 #### TC-3.5 Target that empties a table
 
@@ -805,7 +811,7 @@ The standard checks used below:
 #### TC-5.2 Running config and saved config
 
 - **Pre-validated on 202511:** Partly (steps 1 and 2)
-- **Setup:** Back up `/etc/sonic/config_db.json` before step 1 and restore it at the end, with the `backup_and_restore_config_db` fixture (`tests/common/fixtures/duthost_utils.py` L68). On multi-ASIC, also back up and restore the `config_db<N>.json` files. `gcu_orig` restores only the running config, and step 3 overwrites the saved file on a shared DUT.
+- **Setup:** Before step 1, copy `/etc/sonic/config_db.json` (and each `/etc/sonic/config_db<N>.json` on multi-ASIC) to a backup file on `duthosts[selected_dut_hostname]`, and restore the files in a `finally` block. `gcu_orig` restores only the running config, and step 3 overwrites the saved files on a shared DUT. The `backup_and_restore_config_db` fixture (`tests/common/fixtures/duthost_utils.py` L68-72) is not used: it takes `rand_one_dut_hostname`, which on `t2` can be another card than `selected_dut_hostname`, and it backs up only `config_db.json`.
 - **Steps:**
   1. Record `md5sum /etc/sonic/config_db.json`.
   2. Run TC-2.1 and TC-3.1. Record the md5 again.
@@ -859,7 +865,7 @@ These test cases run on a multi-ASIC DUT. None was pre-validated, because the DU
   - The output has the `** DryRun: Would apply` lines. The unchanged check passes for every namespace.
 - **Current behavior (N5, by the source, and reproduced by a reviewer with the master code and a fake CONFIG_DB):**
   - The change is written, and the output has no `DryRun` line.
-  - The automation marks this case `xfail` with this reason. A sonic-utilities issue is to be opened for N5, and the `xfail` reason will link to it.
+  - The automation marks this case `xfail` with sonic-utilities [issue #5217](https://github.com/sonic-net/sonic-utilities/issues/5217) as the reason.
 
 #### TC-6.4 Replace with a missing scope
 
@@ -918,7 +924,7 @@ The HLD has no numbered requirements. The IDs below number the bullets of HLD se
 | TC-6.1 to TC-6.4 | N | N | Y | Y | N |
 | TC-7.1 | Y | Y | Y | Y | Y |
 
-TC-4.3 uses the tables of the existing per-table modules, so a case is skipped when its table is not present on the topology (for example `DHCP_RELAY` on `t1`). On `t2` and multi-ASIC `t1`, `-d` writes the change (N5). So TC-2.4, TC-3.2, TC-3.5, TC-3.7, and the `-d` steps of TC-5.3 and TC-5.4 are skipped there until N5 is fixed, and only TC-6.3 runs a multi-ASIC dry run, with `xfail`. On a chassis, the tests run on a frontend DUT. A supervisor card has no CONFIG_DB for the front panel, and it is out of scope (Q9). On the 202511 DUT (4 BGP neighbors), groups 1 to 3, TC-4.1, TC-4.2, TC-5.1, and TC-7.1 were run.
+TC-4.3 uses the tables of the existing per-table modules, so a case is skipped when its table is not present on the topology (for example `DHCP_RELAY` on `t1`). On `t2` and multi-ASIC `t1`, `-d` writes the change (N5). So TC-2.4, TC-3.2, TC-3.5, TC-3.7, and the `-d` steps of TC-5.3 and TC-5.4 are skipped there until N5 is fixed, and only TC-6.3 runs a multi-ASIC dry run, with `xfail`. On `t2` and multi-ASIC `t1`, each `replace` target of TC-3.1, TC-3.3, TC-3.4, and of the `replace` steps of TC-4.1, TC-4.2, TC-5.2, and TC-7.1 has every scope, and only its `localhost` part is edited (see [Target files for replace](#target-files-for-replace)). On a chassis, the tests run on a frontend DUT. A supervisor card has no CONFIG_DB for the front panel, and it is out of scope (Q9). On the 202511 DUT (4 BGP neighbors), groups 1 to 3, TC-4.1, TC-4.2, TC-5.1, and TC-7.1 were run.
 
 ## Automation Notes
 
@@ -928,13 +934,13 @@ TC-4.3 uses the tables of the existing per-table modules, so a case is skipped w
   - `gcu_orig` (function scope): saves the running config as JSON (`sonic-cfggen -d --print-data`, per namespace on multi-ASIC), creates the checkpoint `gcu_cprr_orig`, and yields. In the `finally` block it restores with `rollback_or_reload`, as the existing GCU modules do, and then runs the unchanged check against the saved JSON. A failed rollback falls back to `config_reload` and fails the test. The restore never hides a failure of the command under test. The checkpoint `gcu_cprr_orig` is separate from the checkpoints that a test creates. Because it exists during each test case, list checks compare the names that a step adds or deletes, not the whole list (TC-1.3, TC-1.5). The fixture deletes `gcu_cprr_orig` at the end.
   - `keyspace_monitor`: starts `redis-cli ... psubscribe '__keyspace@4__:*'` on the DUT in the background with a `timeout`, and returns the set of events when stopped. On multi-ASIC it runs once per namespace, in the `database<N>` container. This was done on the single-ASIC DUT only.
   - `bgp_baseline`: the BGP and container baseline of TC-4.2. It compares `peerUptimeEstablishedEpoch` with a 2 s tolerance.
-  - `backup_and_restore_config_db` (`tests/common/fixtures/duthost_utils.py` L68): used by TC-5.2, which runs `config save -y`. On multi-ASIC, the test also backs up and restores the `config_db<N>.json` files.
+  - Backup of the saved config for TC-5.2, which runs `config save -y`: the test copies `config_db.json` (and the `config_db<N>.json` files on multi-ASIC) on `duthosts[selected_dut_hostname]` and restores them in a `finally` block. It does not use the fixtures of `tests/common/fixtures/duthost_utils.py`. `backup_and_restore_config_db` (L68-72) takes `rand_one_dut_hostname`, which on `t2` can be another card than `selected_dut_hostname`, and backs up only `config_db.json`. `backup_and_restore_config_db_on_duts` (L58-64) is module-scoped and also backs up only `config_db.json`.
 - **Names and cleanup:** Use the prefix `gcu_cprr_`. Remove only the checkpoints that the test created, in `finally` blocks. A test that writes an invalid entry directly (TC-1.9) removes it in `finally`, because one invalid entry makes every later `apply-patch` fail. The first checkpoint creates `/etc/sonic/checkpoints`, and `delete-checkpoint` never removes it. The module does not depend on whether the directory exists, and must not remove it or checkpoints of other users.
 - **Compare as JSON:** The unchanged and restored checks compare parsed JSON. Never compare checkpoint file hashes, and never rely on the list order.
 - **Timeouts:** Observed times are 1.5 to 7 s. Use the `get_gcu_timeout` helper in `gu_utils.py` that `apply_patch` uses. Each patch change adds a one second sleep.
 - **Loganalyzer:** On images with `quiet=True` in the GCU YANG check, only the `bogus` cases (TC-1.9, TC-3.4 with `t_bad_field`) log `ERR sonic_yang`. Older images also log `Data Loading Failed` for TC-2.5 and TC-3.4. The conftest ignores both. TC-4.3 checks for the `service invoked: ... failed` ERR line itself. TC-7.1 reads syslog with the `GenericConfigUpdater` tag.
 - **Order:** TC-1.9 and all other cases that write CONFIG_DB directly run last. The reload and reboot cases (TC-5.2 to TC-5.4) run in a separate test function in the same module, so that a failed reload does not affect the earlier cases.
-- **`xfail` and skip marks:** N2 (TC-1.9), N5 (TC-6.3), and N7 (TC-3.7, sonic-buildimage [issue #31279](https://github.com/sonic-net/sonic-buildimage/issues/31279)) use `conditional_mark` with an image check, so that the marks can be removed when the code changes. The N5 skips of the `-d` steps on multi-ASIC use `conditional_mark` with `is_multi_asic`.
+- **`xfail` and skip marks:** N2 (TC-1.9), N5 (TC-6.3, sonic-utilities [issue #5217](https://github.com/sonic-net/sonic-utilities/issues/5217)), and N7 (TC-3.7, sonic-buildimage [issue #31279](https://github.com/sonic-net/sonic-buildimage/issues/31279)) use `conditional_mark` with an image check, so that the marks can be removed when the code changes. The N5 skips of the `-d` steps on multi-ASIC use `conditional_mark` with `is_multi_asic`.
 - **KVM:** The cases run on `vs`. TC-4.4 is skipped.
 - **Pre-validation:** The cases marked `Yes` above were run by hand on a Broadcom-based, single-ASIC DUT with a 202511 image, 4 IPv4 and 4 IPv6 BGP sessions, and `yang_config_validation` disabled. The DUT was a shared CI box and the run was made while no test was active. The only changes were the probe entries of this plan, the checkpoints that the plan creates (and the directory that the first one created), and the `/tmp` scripts that the run used. At the end all checkpoints, the directory, and the scripts were deleted. The sorted running config and the FRR running config were byte-identical before and after (md5 compared), so were `/etc/resolv.conf` and the container start times, and `/etc/sonic/config_db.json` was never changed. `config save`, `config reload`, reboot, and anything that restarts a service were not run. The cases marked `Partly` and `No` were not run. The multi-ASIC, data plane, persistence, and `config save` cases need a testbed.
 
@@ -950,7 +956,7 @@ TC-4.3 uses the tables of the existing per-table modules, so a case is skipped w
 
 These questions were answered in the review of revision 0.1. The answers are in the plan.
 
-- **Q4 Multi-ASIC dry run (N5):** Confirmed with the master code. Every `-d` step of `replace` and `rollback` writes on a multi-ASIC DUT. TC-6.3 is `xfail`, the other `-d` steps are skipped on multi-ASIC, and a sonic-utilities issue is to be opened.
+- **Q4 Multi-ASIC dry run (N5):** Confirmed with the master code. Every `-d` step of `replace` and `rollback` writes on a multi-ASIC DUT. TC-6.3 is `xfail`, the other `-d` steps are skipped on multi-ASIC, and the gap is sonic-utilities [issue #5217](https://github.com/sonic-net/sonic-utilities/issues/5217).
 - **Q5 Concurrency (N4):** No test until a lock exists. Without a lock the end state is not defined (N4).
 - **Q6 Checkpoints and image upgrade:** No. `config-setup` migrates only `copy_list` and the `config_db` files, so the new image has no checkpoint (TC-5.1).
 - **Q7 Checkpoint names (N6):** Yes, names with `/`, `..`, or a leading `/` should be rejected with a clear message. This is a sonic-utilities change. TC-1.7 adds these names when the check exists.
@@ -979,6 +985,7 @@ These questions were answered in the review of revision 0.1. The answers are in 
 - [sonic-buildimage files/build_templates/init_cfg.json.j2 (master 8b98c10c)](https://github.com/sonic-net/sonic-buildimage/blob/8b98c10c95d38ccf88222cb7d54717b18863d2a5/files/build_templates/init_cfg.json.j2)
 - [sonic-buildimage PR #26584: Port sonic-yang-mgmt from libyang1 to libyang3 Python bindings](https://github.com/sonic-net/sonic-buildimage/pull/26584)
 - [sonic-buildimage issue #31279: XlateYangToConfigDB turns boolean string "false" into "true"](https://github.com/sonic-net/sonic-buildimage/issues/31279), and the fix [PR #31355](https://github.com/sonic-net/sonic-buildimage/pull/31355)
-- [libyang src/ly_common.h](https://github.com/CESNET/libyang/blob/e92f68f894ad8d2dcc5e8a2cf16490178ddd17cf/src/ly_common.h) and [src/plugins_types/union.c](https://github.com/CESNET/libyang/blob/e92f68f894ad8d2dcc5e8a2cf16490178ddd17cf/src/plugins_types/union.c)
+- [sonic-utilities issue #5217: config replace -d and config rollback -d write to CONFIG_DB on multi-ASIC devices](https://github.com/sonic-net/sonic-utilities/issues/5217)
+- [libyang v3.12.2 src/ly_common.h](https://github.com/CESNET/libyang/blob/v3.12.2/src/ly_common.h) and [src/plugins_types/union.c](https://github.com/CESNET/libyang/blob/v3.12.2/src/plugins_types/union.c), the version that SONiC builds: [sonic-buildimage rules/libyang3.mk (master 8b98c10c)](https://github.com/sonic-net/sonic-buildimage/blob/8b98c10c95d38ccf88222cb7d54717b18863d2a5/rules/libyang3.mk)
 - [sonic-mgmt tests/common/fixtures/duthost_utils.py (master 41f26cdb)](https://github.com/sonic-net/sonic-mgmt/blob/41f26cdbbb1c4962b6461defcc9b170cd0ffe33f/tests/common/fixtures/duthost_utils.py)
 - RFC 6902 (JSON Patch)
