@@ -364,7 +364,7 @@ class ServiceLifecycleTests(unittest.TestCase):
     def test_empty_partial_or_malformed_pcrs_fail_and_zero_digest_changes(self):
         for pcrs in ({}, {"0": ["0" * 64]}):
             with self.subTest(pcrs=pcrs):
-                self.ns["_read_dut_pcrs"] = lambda *args: pcrs
+                self.ns["_read_dut_pcrs"] = lambda *args, pcrs=pcrs: pcrs
                 with self.assertRaisesRegex(AssertionError, "complete"):
                     self.ns["_validated_pcrs"](self.dut, "SHA256")
         pcrs = {str(i): ["0" * 64] for i in range(8)}
