@@ -4,6 +4,7 @@ These tests do not use libvirt, Docker, OVS, SSH, or a DUT. They do not establis
 that a missing-VM teardown removes real interfaces, bridges, or namespaces.
 Run explicitly with pytest from the repository root; see README.remove_topo.md.
 """
+from importlib.metadata import version
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ TASKS = Path(__file__).resolve().parents[1] / "tasks"
 FAKE_ACTION = '''
 import json
 from ansible.plugins.action import ActionBase
+from ansible.release import __version__ as core_version
 
 
 class ActionModule(ActionBase):
@@ -85,13 +87,20 @@ class ActionModule(ActionBase):
                 return {"failed": True, "msg": "unbind failed"}
             return {"changed": True}
         if action == "async_status":
+            # The real async_status action normalizes status flags to bool from
+            # core 2.19 onward. Use this process's installed core, not task vars.
+            finished = True if tuple(map(int, core_version.split(".")[:2])) >= (2, 19) else 1
+            result = {"finished": finished, "changed": True}
             if args["jid"] == "unbind-job":
                 mode = variables.get("unbind_failure", "")
                 if mode == "poll_no_finished":
-                    return {"failed": True, "msg": "poll failed without finished"}
+                    result = {"failed": True, "msg": "poll failed without finished"}
                 if mode == "poll":
-                    return {"failed": True, "finished": 1, "msg": "unbind job failed"}
-            return {"finished": 1, "changed": True}
+                    result = {"failed": True, "finished": finished, "msg": "unbind job failed"}
+            with open(variables["event_log"], "a") as stream:
+                stream.write(json.dumps({"action": "async_status_result", "args": args,
+                                         "core_version": core_version, "result": result}) + "\\n")
+            return result
         return {"failed": True, "msg": "Unexpected fake action " + action}
 '''
 
@@ -165,6 +174,23 @@ def removal(tmp_path):
         result = subprocess.run([executable, "-i", str(inventory_path), str(play_path)],
                                 cwd=str(tmp_path), env=env, text=True, capture_output=True, timeout=90)
         events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        polls = [event for event in events if event["action"] == "async_status"]
+        responses = [event for event in events if event["action"] == "async_status_result"]
+        assert [event["args"]["jid"] for event in responses] == [event["args"]["jid"] for event in polls]
+        for event in responses:
+            # Require the playbook process and this controlled pytest environment
+            # to agree on installed identity; no ambient contract override.
+            assert event["core_version"] == version("ansible-core")
+            modern_core = tuple(map(int, event["core_version"].split(".")[:2])) >= (2, 19)
+            response = event["result"]
+            if unbind_failure == "poll_no_finished" and event["args"]["jid"] == "unbind-job":
+                assert "finished" not in response
+                assert response["failed"] is True
+                assert response["msg"] == "poll failed without finished"
+            else:
+                # bool is an int subclass: equality to 1 alone cannot check this contract.
+                assert type(response["finished"]) is (bool if modern_core else int)
+                assert response["finished"] == (True if modern_core else 1)
         return result, events
 
     return run
