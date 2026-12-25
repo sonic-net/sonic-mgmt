@@ -10,6 +10,7 @@ from tests.common.helpers.assertions import pytest_assert
 from tests.common.reboot import reboot
 from tests.common.utilities import wait_until
 from tests.common.dhcp_relay_utils import enable_sonic_dhcpv4_relay_agent  # noqa: F401
+from dhcp_server_match_common import match_relay_agent  # noqa: F401
 from dhcp_server_match_common import match_env, match_config_snapshot, match_test_isolation, \
     ignore_expected_errors  # noqa: F401
 from dhcp_server_match_common import VENDOR_A, VENDOR_B, KEA_GENERATION_ERROR, DHCP_SERVER_CONTAINER, \
@@ -41,7 +42,7 @@ def match_module_setup(match_config_snapshot):  # noqa: F811
 
 
 @pytest.fixture(autouse=True)
-def match_test_setup(match_test_isolation, enable_sonic_dhcpv4_relay_agent):  # noqa: F811
+def match_test_setup(match_test_isolation, enable_sonic_dhcpv4_relay_agent, match_relay_agent):  # noqa: F811
     yield
 
 

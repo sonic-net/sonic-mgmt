@@ -9,6 +9,7 @@ import pytest
 from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.dhcp_relay_utils import enable_sonic_dhcpv4_relay_agent  # noqa: F401
 from tests.common.utilities import wait_until
+from dhcp_server_match_common import match_relay_agent  # noqa: F401
 from dhcp_server_match_common import match_env, match_config_snapshot, match_test_isolation  # noqa: F401
 from dhcp_server_match_common import VENDOR_A, VENDOR_B, DHCP_SERVER_CONTAINER, DHCP_RELAY_CONTAINER, \
     DHCP_SERVER_CONFIG_TOOL_GCU, MatchConfig, DhcpClient, wait_for_kea_pools, get_dhcp_server_pids, \
@@ -53,7 +54,7 @@ def stress_module_setup(match_config_snapshot):  # noqa: F811
 
 
 @pytest.fixture(autouse=True)
-def stress_test_setup(match_test_isolation, enable_sonic_dhcpv4_relay_agent):  # noqa: F811
+def stress_test_setup(match_test_isolation, enable_sonic_dhcpv4_relay_agent, match_relay_agent):  # noqa: F811
     yield
 
 

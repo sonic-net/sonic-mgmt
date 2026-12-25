@@ -10,7 +10,7 @@ from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.reboot import reboot
 from tests.common.utilities import wait_until
 from dhcp_server_match_common import match_env, match_config_snapshot, match_test_isolation  # noqa: F401
-from dhcp_server_match_common import TEST_MAC_PREFIX, DHCP_SERVER_CONTAINER, KEA_PROGRAM, \
+from dhcp_server_match_common import is_test_mac, DHCP_SERVER_CONTAINER, KEA_PROGRAM, \
     MatchConfig, DhcpClient, run_cli, apply_match_configs, second_vlan, verify_client_lease, \
     get_kea_subnet_leases, get_state_db_leases, get_state_db_lease, wait_for_kea_pools, \
     cleanup_test_leases, new_client_mac
@@ -56,7 +56,7 @@ def _pool_config(env, mode, prefix=""):
 
 
 def _test_leases(leases):
-    return {mac: ip for mac, ip in leases.items() if mac.startswith(TEST_MAC_PREFIX)}
+    return {mac: ip for mac, ip in leases.items() if is_test_mac(mac)}
 
 
 def _kea_leases(duthost, env):
@@ -70,7 +70,7 @@ def _state_leases(duthost, env):
 def _require_only_test_leases(duthost, env):
     """``--all`` wipes the whole subnet, so it must not hold leases of real clients."""
     others = {mac: ip for mac, ip in get_kea_subnet_leases(duthost, env.vlan_id).items()
-              if not mac.startswith(TEST_MAC_PREFIX)}
+              if not is_test_mac(mac)}
     pytest_require(not others, "{} has non-test leases that --all would delete: {}".format(env.vlan, others))
 
 
