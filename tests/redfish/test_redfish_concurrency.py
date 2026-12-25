@@ -28,6 +28,7 @@ import pytest
 import requests
 
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.sonic_db import STATE_DB, redis_hgetall, redis_keys
 from tests.common.utilities import wait_until
 from tests.redfish.redfish_utils import assert_status_ok, host_is_settled_on
 
@@ -57,7 +58,6 @@ TRANSITION_ON = "xyz.openbmc_project.State.Host.Transition.On"
 # host side keeps for the switch host's power state.
 COMMAND_KEY_GLOB = "RACK_MANAGER_COMMAND|*"
 HOST_STATE_KEY = "HOST_STATE|switch-host"
-STATE_DB_INDEX = 6
 
 POLLERS = 4
 RESET_REQUESTS = 5
@@ -98,10 +98,7 @@ def _requested_host_transition(bmc_duthost):
 
 
 def _state_db_hgetall(bmc_duthost, key):
-    res = bmc_duthost.shell("redis-cli -n {} hgetall {}".format(STATE_DB_INDEX, shlex.quote(key)),
-                            module_ignore_errors=True)
-    lines = res["stdout"].splitlines()
-    return dict(zip(lines[0::2], lines[1::2]))
+    return redis_hgetall(bmc_duthost, STATE_DB, key)
 
 
 def _run_threads(workers):
@@ -154,9 +151,7 @@ def clean_subscriptions(redfish_client):
 
 
 def _command_keys(bmc_duthost):
-    res = bmc_duthost.shell("redis-cli -n {} keys {}".format(STATE_DB_INDEX, shlex.quote(COMMAND_KEY_GLOB)),
-                            module_ignore_errors=True)
-    return {line.strip() for line in res["stdout"].splitlines() if line.strip()}
+    return set(redis_keys(bmc_duthost, STATE_DB, COMMAND_KEY_GLOB))
 
 
 @pytest.fixture
