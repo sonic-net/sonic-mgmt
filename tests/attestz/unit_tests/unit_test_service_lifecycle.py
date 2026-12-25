@@ -1,0 +1,565 @@
+"""Offline service regression harness; run directly, without SONiC conftest.
+
+    python3 tests/attestz/unit_tests/unit_test_service_lifecycle.py
+
+Loads production function/fixture bodies via AST. Simulates Docker/Ansible/DUT
+APIs; only the manifest snapshot/restore shell operates on local temporary files.
+Never contacts a Docker daemon, network service, inventory host, or DUT.
+Requires PyYAML, an unprivileged controlled environment, trusted temporary parent
+and system executables, and an owner-supplied whole-harness execution budget.
+Local shell commands have a 10-second subprocess bound; this is not a sandbox.
+Live owner validation is still needed.
+"""
+
+import ast
+from contextlib import contextmanager, ExitStack
+from copy import deepcopy
+import json
+import logging
+import os
+from pathlib import Path
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import traceback
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import uuid
+
+import yaml
+
+SOURCE = Path(__file__).resolve().parents[1] / "test_attestz_service.py"
+ROLE = SOURCE.parents[2] / "ansible/roles/vm_set/tasks/control_attestz_service.yml"
+DATA = "/var/lib/sonic-attestz"
+
+
+def require(condition, message="check failed"):
+    if not condition:
+        raise AssertionError(message)
+
+
+class PytestFailure(BaseException):
+    """Model pytest.fail.Exception outside Exception, without importing pytest."""
+
+
+def fail(message):
+    raise PytestFailure(message)
+
+
+fail.Exception = PytestFailure
+
+
+class PollClock:
+    def __init__(self):
+        self.now = 0
+        self.sleeps = []
+
+    def time(self):
+        return self.now
+
+    def sleep(self, duration):
+        self.sleeps.append(duration)
+        self.now += duration
+
+
+def load_production():
+    tree = ast.parse(SOURCE.read_text())
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) or (
+        isinstance(node, ast.Assign)
+        and all(isinstance(t, ast.Name) and t.id.isupper() for t in node.targets)
+    )]
+    namespace = dict(globals(), pytest_assert=require, logger=logging.getLogger(__name__),
+                     contextmanager=contextmanager, ExitStack=ExitStack, deepcopy=deepcopy,
+                     shlex=shlex, uuid=uuid)
+    namespace["pytest"] = SimpleNamespace(fixture=lambda **kw: lambda f: f, fail=fail, skip=fail)
+    # Load the actual exception-catching loop, not a one-shot model. Only its
+    # clock is inert; this preserves retry/terminal-catch semantics without waits.
+    utilities = SOURCE.parents[1] / "common/utilities.py"
+    polling = [n for n in ast.parse(utilities.read_text()).body
+               if isinstance(n, ast.FunctionDef) and n.name == "wait_until"]
+    require(len(polling) == 1)
+    namespace["time"] = PollClock()
+    namespace["sys"], namespace["traceback"] = sys, traceback
+    exec(compile(ast.Module(body=polling, type_ignores=[]), str(utilities), "exec"), namespace)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), namespace)
+    return namespace
+
+
+class VMHost:
+    """Fail-closed host fake: unknown commands raise, never fall through to Docker."""
+
+    hostname = "inventory-vmhost"
+    mgmt_ip = "192.0.2.10"
+
+    def __init__(self, root):
+        self.root = root
+        self.data = root / "data"
+        self.data.mkdir(mode=0o700)
+        (self.data / "certs").mkdir()
+        for name in ("ownerca.crt", "vendorca.crt", "vendorca.key"):
+            (self.data / "certs" / name).write_text("synthetic fixture data")
+        self.agent = root / "agent"
+        self.agent.write_text("synthetic agent, not executable")
+        self.manifest = self.data / "pcr_manifest.json"
+        self.original = b'{ "devices": {"other": {"0": ["ff"]}, "default": {"0": ["ab"]}}, "keep": 7 }\n'
+        self.manifest.write_bytes(self.original)
+        self.manifest.chmod(0o640)
+        self.spec = {
+            "Id": "exact-container-id", "State": {"Running": True},
+            "HostConfig": {"NetworkMode": "bridge"},
+            "Config": {"Env": ["ENROLLZ_PORT=9998", "ATTESTZ_PORT=9999"]},
+            "NetworkSettings": {"Ports": {
+                "9998/tcp": [{"HostIp": "0.0.0.0", "HostPort": "32101"}],
+                "9999/tcp": [{"HostIp": "0.0.0.0", "HostPort": "32102"}],
+            }},
+        }
+        self.events = []
+        self.deadlines = []
+        self.timeout_action = None
+        self.timeout_stage = None
+        self.readiness_results = []
+        self.exists = True
+        self.ready = True
+        self.restore_fails = False
+
+    def mapped(self, path):
+        if path == "/usr/local/bin/sonic-attestz-agent":
+            return str(self.agent)
+        return path.replace(DATA, str(self.data))
+
+    def command(self, argv, **kwargs):
+        require(argv[:2] == ["/usr/bin/timeout", "--kill-after=5s"])
+        self.deadlines.append(tuple(argv))
+        argv = argv[3:]
+        self.events.append(tuple(argv))
+        require(argv[0] == "docker", "Unexpected non-Docker host command")
+        action = argv[1]
+        rc, output = 0, ""
+        if action == self.timeout_action:
+            self.timeout_action = None
+            return {"rc": 124, "stdout": ""}
+        if action == "info":
+            pass
+        elif action == "image":
+            pass
+        elif action == "inspect":
+            rc = 0 if self.exists else 1
+            output = json.dumps([self.spec]) if self.exists else ""
+        elif action == "run":
+            self.exists = True
+        elif action == "rm":
+            self.exists = False
+        elif action == "cp":
+            stage = "readback" if ":" in argv[2] else "upload"
+            if self.timeout_stage == stage:
+                self.timeout_stage = None
+                return {"rc": 124, "stdout": ""}
+
+            def path(value):
+                return self.mapped(value.split(":", 1)[1]) if ":" in value else value
+            shutil.copyfile(path(argv[2]), path(argv[3]))
+        elif action == "exec":
+            offset = 5 if argv[2:4] == ["--user", "0"] else 3
+            require(argv[offset - 1] == self.spec["Id"], "Operation did not pin the container ID")
+            require(argv[offset:offset + 2] == ["/usr/bin/timeout", "--kill-after=5s"])
+            require(int(argv[offset + 2][:-1]) + 10 == int(self.deadlines[-1][2][:-1]))
+            command = argv[offset + 3:]
+            if command[0] == "/bin/bash":
+                rc = self.readiness_results.pop(0) if self.readiness_results else (0 if self.ready else 1)
+            elif command[:2] == ["sh", "-c"] and "chown --reference=" in command[2]:
+                if self.timeout_stage == "publish":
+                    self.timeout_stage = None
+                    return {"rc": 124, "stdout": ""}
+                # No privileged chown in this offline fake; check/publish the file.
+                staged = self.data / ".sonic-mgmt-manifest-backup/updated"
+                staged.chmod(0o600)
+                staged.replace(self.manifest)
+            else:
+                # Execute only an allowlisted production snapshot/restore command
+                # on local temporary files, not a security sandbox. Paths remain
+                # positional shell data; never splice temp paths into shell text.
+                require(command[0] in ("mkdir", "sh", "rm", "test", "chmod"))
+                if self.restore_fails and command[:2] == ["sh", "-c"] and "mv -f" in command[2]:
+                    return {"rc": 1, "stdout": ""}
+                command = [self.mapped(word) for word in command]
+                require(all(DATA not in word for word in command))
+                executable = shutil.which(command[0], path=os.defpath)
+                require(executable, "Trusted system executable unavailable")
+                command[0] = executable
+                result = subprocess.run(command, capture_output=True, text=True, check=False,
+                                        timeout=10, env={"PATH": os.defpath, "LC_ALL": "C"})
+                rc, output = result.returncode, result.stdout
+        else:
+            raise AssertionError(f"Unexpected Docker action: {argv}")
+        return {"rc": rc, "stdout": output}
+
+    def tempfile(self, **kwargs):
+        return {"path": tempfile.mkdtemp(dir=self.root, prefix="vmhost-transfer-")}
+
+    def file(self, path, state=None, mode=None):
+        require(Path(path).is_relative_to(self.root))
+        if state == "absent":
+            shutil.rmtree(path)
+        elif mode:
+            os.chmod(path, int(mode, 8))
+
+    def fetch(self, src, dest, flat):
+        require(flat)
+        self.events.append(("fetch", src, dest))
+        shutil.copyfile(src, dest)
+
+    def copy(self, content, dest, mode):
+        self.events.append(("copy", dest))
+        Path(dest).write_text(content)
+        os.chmod(dest, int(mode, 8))
+
+
+class DUT:
+    hostname = "dut"
+    mgmt_ip = "192.0.2.20"
+
+    def __init__(self):
+        self.started = False
+        self.events = []
+
+    def shell(self, command, **kwargs):
+        self.events.append(command)
+        if "nohup" in command:
+            self.started = True
+            return {"rc": 0, "stdout": "12345"}
+        if "tpm2_pcrread" in command:
+            return {"rc": 0, "stdout": "\n".join(f"{i}: 0x{'0' * 64}" for i in range(8))}
+        return {"rc": 0, "stdout": "ok"}
+
+    def copy(self, src, dest, mode):
+        require(Path(src).exists())
+        require(mode == "0600")
+        self.events.append(("copy", src, dest))
+
+
+class ServiceLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("SONIC_ATTESTZ_")}
+        self.environment = patch.dict(os.environ, clean, clear=True)
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        self.directory = tempfile.TemporaryDirectory(prefix="offline attestz ' $;-")
+        self.addCleanup(self.directory.cleanup)
+        self.vm = VMHost(Path(self.directory.name))
+        self.dut = DUT()
+        self.ns = load_production()
+        self.ns["_tcp_open"] = lambda host, port: port != 4321 or self.dut.started
+        self.ns["_call_enroll_device"] = lambda *args: [{"status_code": 0}]
+        self.ns["_call_attest_device"] = lambda *args: [{
+            "status_code": 9, "status_message": "PCR mismatches in indices [0]",
+        }]
+
+    def fixture(self):
+        return self.ns["attestz_service_env"](
+            {"dut": self.dut}, "dut", {"group-name": "vmset", "conf-name": "different"}, self.vm
+        )
+
+    def test_reuse_negative_restores_exact_bytes_metadata_and_keeps_container(self):
+        before = self.vm.manifest.stat()
+        fixture = self.fixture()
+        env = next(fixture)
+        self.ns["test_sonic_attestz_service_tampered_pcr_rejected"](env)
+        during = json.loads(self.vm.manifest.read_text())
+        original = json.loads(self.vm.original)
+        self.assertEqual(during["devices"]["other"], original["devices"]["other"])
+        self.assertEqual(during["devices"]["default"], original["devices"]["default"])
+        self.assertEqual(during["keep"], 7)
+        self.assertEqual(during["devices"][self.dut.mgmt_ip]["0"], ["1" + "0" * 63])
+        fixture.close()
+        after = self.vm.manifest.stat()
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+        self.assertEqual((stat.S_IMODE(after.st_mode), after.st_uid, after.st_gid, after.st_mtime_ns),
+                         (stat.S_IMODE(before.st_mode), before.st_uid, before.st_gid, before.st_mtime_ns))
+        self.assertIn(("docker", "inspect", "attestz_vmset"), self.vm.events)
+        self.assertTrue(self.vm.exists)
+        self.assertFalse(any(event[:2] == ("docker", "rm") for event in self.vm.events))
+        self.assertTrue(any(event[0] == "fetch" for event in self.vm.events))
+        self.assertFalse(Path(env["remote_workdir"]).exists())
+        self.assertFalse(Path(env["workdir"]).exists())
+
+    def test_setup_failure_restores_manifest_and_cleans_transfers(self):
+        def failed_enrollment(*args):
+            self.vm.manifest.write_text("setup modified manifest")
+            raise RuntimeError("injected setup failure")
+        self.ns["_call_enroll_device"] = failed_enrollment
+        with self.assertRaisesRegex(RuntimeError, "injected setup failure"):
+            next(self.fixture())
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+        self.assertFalse(list(self.vm.root.glob("vmhost-transfer-*")))
+        self.assertTrue(self.vm.exists)
+
+    def test_negative_assertion_failure_restores_original_absence(self):
+        self.vm.manifest.unlink()
+        self.ns["_call_attest_device"] = lambda *args: [{"status_code": 0, "status_message": ""}]
+        fixture = self.fixture()
+        env = next(fixture)
+        try:
+            with self.assertRaisesRegex(AssertionError, "FAILED_PRECONDITION"):
+                self.ns["test_sonic_attestz_service_tampered_pcr_rejected"](env)
+        finally:
+            fixture.close()
+        self.assertFalse(self.vm.manifest.exists())
+
+    def test_restore_failure_retains_backup_but_cleans_transfer_dirs(self):
+        fixture = self.fixture()
+        env = next(fixture)
+        self.vm.restore_fails = True
+        with self.assertRaisesRegex(AssertionError, "VM host command failed"):
+            fixture.close()
+        self.assertTrue((self.vm.data / ".sonic-mgmt-manifest-backup/original").exists())
+        self.assertFalse(Path(env["remote_workdir"]).exists())
+        self.assertFalse(Path(env["workdir"]).exists())
+        self.assertTrue(self.vm.exists)
+
+    def test_concurrent_manifest_lock_does_not_destroy_first_snapshot(self):
+        preserve = self.ns["_preserve_manifest"]
+        with preserve(self.vm, self.vm.spec["Id"]):
+            with self.assertRaises(AssertionError):
+                with preserve(self.vm, self.vm.spec["Id"]):
+                    self.fail("Second writer admitted")
+            self.assertTrue((self.vm.data / ".sonic-mgmt-manifest-backup/original").exists())
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+
+    def test_on_demand_cleanup_and_container_readiness_failure(self):
+        self.vm.exists = False
+        self.vm.ready = False
+        with self.assertRaisesRegex(AssertionError, "own listeners"):
+            next(self.fixture())
+        self.assertTrue(any(e[:2] == ("docker", "run") for e in self.vm.events))
+        self.assertTrue(any(e[:3] == ("docker", "rm", "-fv") for e in self.vm.events))
+        self.assertFalse(self.vm.exists)
+        self.assertFalse(list(self.vm.root.glob("vmhost-transfer-*")))
+
+    def test_ports_use_environment_and_published_bindings_not_defaults(self):
+        self.vm.spec["Config"]["Env"] = ["ENROLLZ_PORT=8888", "ATTESTZ_PORT=8889"]
+        ports = self.vm.spec["NetworkSettings"]["Ports"]
+        ports["8888/tcp"] = ports.pop("9998/tcp")
+        ports["8889/tcp"] = ports.pop("9999/tcp")
+        self.assertEqual(self.ns["_service_ports"](self.vm.spec), [(8888, 32101), (8889, 32102)])
+        with patch.dict(os.environ, SONIC_ATTESTZ_ENROLLZ_PORT="32101"):
+            self.ns["_service_ports"](self.vm.spec)
+        with patch.dict(os.environ, SONIC_ATTESTZ_ENROLLZ_PORT="9998"):
+            with self.assertRaisesRegex(AssertionError, "does not match"):
+                self.ns["_service_ports"](self.vm.spec)
+        self.vm.spec["HostConfig"]["NetworkMode"] = "host"
+        with self.assertRaisesRegex(AssertionError, "Redeploy"):
+            self.ns["_service_ports"](self.vm.spec)
+
+    def test_stopped_managed_container_is_not_replaced(self):
+        self.vm.spec["State"]["Running"] = False
+        with self.assertRaisesRegex(AssertionError, "not running"):
+            next(self.fixture())
+        self.assertFalse(any(e[:2] == ("docker", "run") for e in self.vm.events))
+
+    def test_empty_partial_or_malformed_pcrs_fail_and_zero_digest_changes(self):
+        for pcrs in ({}, {"0": ["0" * 64]}):
+            with self.subTest(pcrs=pcrs):
+                self.ns["_read_dut_pcrs"] = lambda *args, pcrs=pcrs: pcrs
+                with self.assertRaisesRegex(AssertionError, "complete"):
+                    self.ns["_validated_pcrs"](self.dut, "SHA256")
+        pcrs = {str(i): ["0" * 64] for i in range(8)}
+        updated = self.ns["_tamper_pcr_zero"](pcrs)
+        self.assertNotEqual(updated["0"], pcrs["0"])
+        self.assertEqual(updated["1"], pcrs["1"])
+        malformed = SimpleNamespace(shell=lambda *a, **kw: {"rc": 0, "stdout": "0: " + "z" * 64})
+        self.assertEqual(load_production()["_read_dut_pcrs"](malformed, "SHA256"), {})
+
+    def test_vmhost_address_selected_without_runner_gateway_guess(self):
+        self.assertEqual(self.ns["_sut_host"](self.vm), self.vm.mgmt_ip)
+        with patch.dict(os.environ, SONIC_ATTESTZ_SUT_HOST="192.0.2.99"):
+            with patch.object(socket, "getaddrinfo", side_effect=lambda name, *a: [(0, 0, 0, "", (name, 0))]):
+                with self.assertRaisesRegex(AssertionError, "inventory VM host"):
+                    self.ns["_sut_host"](self.vm)
+
+    def test_remote_deadline_propagation(self):
+        fixture = self.fixture()
+        env = next(fixture)
+        self.ns["_update_container_pcr_manifest"](env, {str(i): ["0" * 64] for i in range(8)})
+        fixture.close()
+        self.ns["_ensure_image"](self.vm, "synthetic-image")
+        self.ns["_run"](self.vm, ["docker", "rm", "-fv", "synthetic-owned-name"])
+        for command in self.vm.deadlines:
+            raw = command[3:]
+            if raw[1] in ("info", "inspect", "image"):
+                self.assertEqual(command[2], "15s")
+            elif raw[1] == "exec":
+                offset = 5 if raw[2:4] == ("--user", "0") else 3
+                inner = raw[offset:offset + 3]
+                is_readiness = raw[offset + 3] == "/bin/bash"
+                self.assertEqual(inner, ("/usr/bin/timeout", "--kill-after=5s",
+                                         "10s" if is_readiness else "120s"))
+                self.assertEqual(command[2], "20s" if is_readiness else "130s")
+            else:
+                self.assertEqual(command[2], "120s")
+        # Force image inspection miss to exercise the pull's 120-second budget.
+        recorder = SimpleNamespace(hostname="vmhost", calls=[])
+
+        def command(argv, **kwargs):
+            recorder.calls.append(argv)
+            return {"rc": 1 if argv[4] == "image" else 0}
+
+        recorder.command = command
+        self.assertTrue(self.ns["_ensure_image"](recorder, "synthetic-image"))
+        self.assertEqual(recorder.calls[-1][:5],
+                         ["/usr/bin/timeout", "--kill-after=5s", "120s", "docker", "pull"])
+
+    def test_unchecked_timeout_is_not_absence_and_reports_budget(self):
+        self.vm.timeout_action = "inspect"
+        with self.assertRaisesRegex(TimeoutError, "rc=124.*budget=15s.*indeterminate"):
+            self.ns["_inspect_container"](self.vm, "attestz_vmset")
+        for rc in (125, 126, 127):
+            host = SimpleNamespace(hostname="vmhost", command=lambda **kwargs: {"rc": rc})
+            with self.assertRaisesRegex(AssertionError, "deadline/command unavailable"):
+                self.ns["_run"](host, ["docker", "info"], check=False, timeout=15)
+
+    def check_update_stage_timeout(self, stage):
+        fixture = self.fixture()
+        env = next(fixture)
+        self.vm.timeout_stage = stage
+        with self.assertRaisesRegex(TimeoutError, "rc=124"):
+            self.ns["_update_container_pcr_manifest"](env, {"0": ["0" * 64]})
+        self.assertIsNone(self.vm.timeout_stage, "Stage-specific timeout did not fire")
+        self.assertTrue(env["manifest_recovery"]["uncertain"])
+        backup = self.vm.data / ".sonic-mgmt-manifest-backup"
+        self.assertTrue((backup / "original").exists())
+        self.assertEqual((backup / "updated").exists(), stage == "publish")
+        self.assertEqual((Path(env["remote_workdir"]) / "manifest.json").exists(), stage != "readback")
+
+        def material():
+            return {str(p): (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns)
+                    for root in (self.vm.root, Path(env["workdir"]))
+                    for p in root.rglob("*") if p.is_file()}
+
+        before, events, deadlines = material(), list(self.vm.events), list(self.vm.deadlines)
+        # Simulate the next test using the same module fixture BEFORE teardown.
+        with self.assertRaisesRegex(TimeoutError, "owner reconciliation required"):
+            self.ns["_update_container_pcr_manifest"](env, {"0": ["f" * 64]})
+        self.assertEqual(self.vm.events, events)
+        self.assertEqual(self.vm.deadlines, deadlines)
+        self.assertEqual(material(), before)
+        self.assertTrue(env["manifest_recovery"]["uncertain"])
+        fixture.close()  # pytest finalizes without throwing the test-body error
+        self.assertTrue((backup / "original").exists())
+        self.assertFalse(any("manifest-restore" in event for event in self.vm.events))
+        self.assertTrue(Path(env["remote_workdir"]).exists())
+        self.assertFalse(Path(env["workdir"]).exists())
+        self.assertTrue(self.vm.exists)
+
+    def test_readback_timeout_blocks_second_update_without_mutation(self):
+        self.check_update_stage_timeout("readback")
+
+    def test_upload_timeout_blocks_second_update_without_mutation(self):
+        self.check_update_stage_timeout("upload")
+
+    def test_publish_timeout_blocks_second_update_without_mutation(self):
+        self.check_update_stage_timeout("publish")
+
+    def test_actual_poller_terminal_first_then_success_never_admits_fixture(self):
+        original_run = self.ns["_run"]
+        observed = []
+
+        def record_exception(*args, **kwargs):
+            try:
+                return original_run(*args, **kwargs)
+            except (Exception, PytestFailure) as error:
+                observed.append(error)
+                raise
+
+        def pytest_assert(condition, message):
+            if not condition:
+                fail(message)
+
+        self.ns["_run"] = record_exception
+        self.ns["pytest_assert"] = pytest_assert
+        for rc in (124, 137, 125, 126, 127):
+            with self.subTest(rc=rc):
+                self.vm.readiness_results = [rc, 0]
+                events_before = len(self.vm.events)
+                staging_before = set(self.vm.root.glob("vmhost-transfer-*"))
+                observed.clear()
+                expected = TimeoutError if rc in (124, 137) else PytestFailure
+                with self.assertRaises(expected) as caught:
+                    next(self.fixture())
+                self.assertEqual(len(observed), 1)
+                self.assertIs(caught.exception, observed[0], "Original exception was replaced")
+                self.assertIn(f"rc={rc}", str(caught.exception))
+                readiness = [e for e in self.vm.events[events_before:] if "/bin/bash" in e]
+                self.assertEqual(len(readiness), 1, "Terminal readiness must not retry")
+                self.assertEqual(self.vm.readiness_results, [0], "Later success was consumed")
+                self.assertFalse(self.ns["time"].sleeps)
+                self.assertFalse((self.vm.data / ".sonic-mgmt-manifest-backup").exists())
+                self.assertFalse(any(isinstance(e, tuple) or "nohup" in e or "rm -rf" in e
+                                     for e in self.dut.events), "DUT agent staging was admitted")
+                new_staging = set(self.vm.root.glob("vmhost-transfer-*")) - staging_before
+                self.assertEqual(len(new_staging), 1 if rc in (124, 137) else 0,
+                                 "Timeout identity must reach recovery-sensitive cleanup")
+
+    def test_actual_poller_retries_ordinary_not_ready(self):
+        self.vm.readiness_results = [1, 0]
+        self.assertTrue(self.ns["_wait_container_ready"](self.vm, self.vm.spec["Id"], [(9998, 32101)]))
+        self.assertEqual(self.vm.readiness_results, [])
+        self.assertEqual(self.ns["time"].sleeps, [1])
+
+    def test_restore_timeout_retains_backup_and_remote_staging(self):
+        fixture = self.fixture()
+        env = next(fixture)
+        self.vm.timeout_action = "exec"
+        with self.assertRaisesRegex(TimeoutError, "rc=124.*budget=120s"):
+            fixture.close()
+        self.assertTrue((self.vm.data / ".sonic-mgmt-manifest-backup/original").exists())
+        self.assertTrue(Path(env["remote_workdir"]).exists())
+        self.assertFalse(Path(env["workdir"]).exists())
+        self.assertTrue(self.vm.exists)
+
+    def test_cleanup_timeout_does_not_block_independent_local_cleanup(self):
+        self.vm.exists = False
+        fixture = self.fixture()
+        env = next(fixture)
+        self.vm.timeout_action = "rm"
+        with self.assertRaisesRegex(TimeoutError, "rc=124"):
+            fixture.close()
+        self.assertFalse(Path(env["workdir"]).exists())
+
+    def test_role_private_owned_directory_and_identity_bound_readiness(self):
+        tasks = yaml.safe_load(ROLE.read_text())
+        start = next(t["block"] for t in tasks if t.get("when") == 'attestz_service_action == "start"')
+        stop = next(t["block"] for t in tasks if t.get("when") == 'attestz_service_action == "stop"')
+        directory = next(t["file"] for t in start if "file" in t)
+        self.assertEqual((directory["mode"], directory["owner"], directory["group"]),
+                         ("0700", "10001", "10001"))
+        container = next(t["docker_container"] for t in start if "docker_container" in t)
+        self.assertEqual(container["network_mode"], "bridge")
+        self.assertEqual(len(container["published_ports"]), 2)
+        readiness = [t for t in start if t.get("register") == "attestz_ready"]
+        self.assertEqual(len(readiness), 1, "Readiness must select exactly one task")
+        ready = readiness[0]["command"]["argv"]
+        self.assertEqual(ready[:3], ["/usr/bin/timeout", "--kill-after=5s", "20s"])
+        self.assertEqual(ready[3:6], ["docker", "exec", "{{ attestz_started.container.Id }}"])
+        self.assertEqual(ready[6:9], ["/usr/bin/timeout", "--kill-after=5s", "10s"])
+        self.assertIn("124, 125, 126, 127, 137", readiness[0]["until"])
+        self.assertEqual(readiness[0]["failed_when"], "attestz_ready.rc != 0")
+        creation = [t for t in start if t.get("command", {}).get("argv", [None])[0] == "mkdir"]
+        self.assertEqual(len(creation), 1, "Directory creation must be exclusive and unique")
+        self.assertEqual(creation[0]["command"]["argv"],
+                         ["mkdir", "--mode=0700", "--", "{{ attestz_data_dir }}"])
+        self.assertEqual(creation[0]["when"], "not attestz_data_stat.stat.exists")
+        self.assertIn("docker_container", stop[0])
+        self.assertNotIn("ignore_errors", stop[0])
+        self.assertEqual(stop[1]["file"]["state"], "absent")
+        self.assertTrue(any("attestz_owner.content | b64decode == attestz_container_name"
+                            in t.get("assert", {}).get("that", []) for t in tasks))
+
+
+if __name__ == "__main__":
+    require(os.geteuid() != 0, "Run only as an unprivileged user in a controlled environment")
+    unittest.main(verbosity=2)
