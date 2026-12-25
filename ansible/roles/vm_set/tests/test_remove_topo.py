@@ -47,7 +47,7 @@ class ActionModule(ActionBase):
             return {"ansible_facts": {
                 "front_panel_port_alias": [["Ethernet0", 0]],
                 "midplane_port_alias": [], "inband_port_alias": []}}
-        if action in ("kvm_port", "vlan_port"):
+        if action in ("kvm_port", "vlan_port", "mellanox_simx_port", "cisco_8000e_port"):
             if failure == "missing":
                 return {"failed": True, "msg": "failed to iflist dom " + dut}
             if failure == "short":
@@ -55,6 +55,11 @@ class ActionModule(ActionBase):
                         "msg": "No enough ethernet ports for " + dut + "\\n[]\\n[]\\n[]"}
             if failure:
                 return {"failed": True, "msg": "unexpected discovery error"}
+            if action == "vlan_port":
+                return {"ansible_facts": {"dut_fp_ports": {"0": dut + "-fp"}}}
+            if action in ("mellanox_simx_port", "cisco_8000e_port"):
+                return {"ansible_facts": {
+                    "dut_fp_ports": {"0": dut + "-fp"}, "dut_mgmt_port": dut + "-mgmt"}}
             return {"ansible_facts": {
                 "dut_fp_ports": {"0": dut + "-fp"},
                 "dut_mgmt_port": dut + "-mgmt",
@@ -107,13 +112,13 @@ def removal(tmp_path):
     plugins = tmp_path / "action_plugins"
     plugins.mkdir()
     for action in ("kvm_port", "port_alias", "vlan_port", "vm_topology", "async_status",
-                   "docker_container", "docker_container_info", "command"):
+                   "docker_container", "docker_container_info", "command", "mellanox_simx_port", "cisco_8000e_port"):
         (plugins / (action + ".py")).write_text(FAKE_ACTION)
     config = tmp_path / "ansible.cfg"
     config.write_text("[defaults]\nstdout_callback = default\nretry_files_enabled = False\n")
 
     def run(failures=None, unbind_failure="", async_mode=False, container="PTF",
-            duts=("dut1", "dut2"), physical=False, topo="t0"):
+            duts=("dut1", "dut2"), physical=False, topo="t0", dut_types=None):
         log = tmp_path / "events.jsonl"
         variables = {
             "event_log": str(log), "lookup_failures": failures or {},
@@ -138,7 +143,8 @@ def removal(tmp_path):
                 "        return {'filter_by_dut_interfaces': lambda value, interfaces: value}\n")
         inventory = {"all": {"hosts": {
             "localhost": {"ansible_connection": "local"},
-            **{dut: {"type": "physical" if physical else "kvm", "hwsku": "offline"} for dut in duts},
+            **{dut: {"type": "physical" if physical else (dut_types or {}).get(dut, "kvm"),
+                     "hwsku": "offline"} for dut in duts},
         }}}
         # Pre-seed stale facts to catch both aggregate and per-DUT leakage.
         stale = {"dut_fp_ports": {"0": "stale"}, "dut_mgmt_port": "stale",
@@ -216,6 +222,11 @@ def test_unbind_tolerance_requires_failed_lookup(removal, async_mode, failure, m
                        event["args"].get("jid") != "destroy-job" for event in events)
     if failure in ("no_id", "null_id"):
         assert "Unbind launch did not return a job ID" in result.stdout
+    if failure in ("poll", "poll_no_finished"):
+        assert any(event["action"] == "async_status" and
+                   event["args"].get("jid") == "unbind-job" for event in events)
+        diagnostic = "unbind job failed" if failure == "poll" else "poll failed without finished"
+        assert diagnostic in result.stdout
 
 
 @pytest.mark.parametrize("container,physical", [("PTF", True), ("IxANVL", True), ("IxANVL", False)])
@@ -249,6 +260,11 @@ def test_normal_removal_and_portless_branch(removal, container, async_mode, phys
         assert calls
         for call in calls:
             assert call["duts_fp_ports"] == {dut: {"0": dut + "-fp"} for dut in ("dut1", "dut2")}
+            assert call["duts_mgmt_port"] == ["" if physical else dut + "-mgmt" for dut in ("dut1", "dut2")]
+            assert call["duts_midplane_ports"] == {
+                dut: [] if physical else [dut + "-mid"] for dut in ("dut1", "dut2")}
+            assert call["duts_inband_ports"] == {
+                dut: [] if physical else [dut + "-inband"] for dut in ("dut1", "dut2")}
 
 
 @pytest.mark.parametrize("failure", ["alias", "unexpected"])
@@ -257,3 +273,20 @@ def test_previous_missing_dut_does_not_mask_later_discovery_error(removal, failu
     assert result.returncode != 0
     assert not unbinds(events)
     assert not removed_container(events)
+
+
+@pytest.mark.parametrize("producer", ["simx", "8000e"])
+@pytest.mark.parametrize("container", ["PTF", "IxANVL"])
+def test_selected_producer_defaults_omitted_families(removal, producer, container):
+    result, events = removal(container=container, dut_types={"dut2": producer})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert removed_container(events)
+    calls = unbinds(events)
+    assert calls
+    expected_action = "mellanox_simx_port" if producer == "simx" else "cisco_8000e_port"
+    assert any(event["action"] == expected_action and event["args"]["vmname"] == "dut2" for event in events)
+    for call in calls:
+        assert call["duts_fp_ports"] == {dut: {"0": dut + "-fp"} for dut in ("dut1", "dut2")}
+        assert call["duts_mgmt_port"] == ["dut1-mgmt", "dut2-mgmt"]
+        assert call["duts_midplane_ports"] == {"dut1": ["dut1-mid"], "dut2": []}
+        assert call["duts_inband_ports"] == {"dut1": ["dut1-inband"], "dut2": []}

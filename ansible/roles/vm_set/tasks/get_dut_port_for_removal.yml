@@ -12,6 +12,8 @@
   block:
     - name: Read DUT port facts
       include_tasks: get_dut_port.yml
+      vars:
+        remove_topo_normalize_port_facts: true
   rescue:
     - name: Reject failures other than the expected KVM port lookup failures
       assert:

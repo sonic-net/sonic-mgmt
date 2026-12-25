@@ -14,16 +14,23 @@ block/rescue, assertions, conditional error tolerance and async polling control
 flow. Service teardown and physical VLAN removal are no-op includes; physical
 VLAN argument filtering is stubbed. These are not tests of those operations.
 The subprocess has a 90-second bound; missing tools fail rather than skip.
+This harness is not a sandbox: PATH, environment, Python/pytest hooks and Ansible
+plugins are ambient. The authorized validation owner must use a controlled
+offline environment without lab credentials or access, after candidate review
+PASS. The subprocess timeout does not guarantee descendant-process cleanup.
 
 Coverage includes:
 
 - missing VM and insufficient-interface lookup failures in either position of
   a multi-DUT loop, all four port fact families, and pre-existing stale facts;
 - PTF sync/async and IxANVL lookup/unbind paths;
+- producer-owned successful facts despite high-priority stale/reset facts;
+  the fake VLAN producer returns only front-panel facts, SIMX/8000e return
+  front-panel/management facts, and omitted families must default empty;
 - fatal alias, unexpected KVM and physical lookup errors;
 - conditional tolerance of unbind failures, launch failure without a job ID,
   a nominally successful launch without an ID, failed polling, and failed
-  polling without `finished`;
+  polling without `finished`, with positive unbind-job poll-event and error-message assertions;
 - strict normal/physical unbind behavior, successful removal, and BMC portless
   and Generic-container-absent control-flow smoke coverage.
 
