@@ -318,6 +318,24 @@ def _container_ready(vmhost, container_id, ports):
                 check=False, timeout=10)["rc"] == 0
 
 
+def _wait_container_ready(vmhost, container_id, ports):
+    # The shared wait_until catches Exception and pytest.fail.Exception. Capture
+    # terminal outcomes and stop its loop, then re-raise outside that catch path.
+    terminal = []
+
+    def ready_or_terminal():
+        try:
+            return _container_ready(vmhost, container_id, ports)
+        except (Exception, pytest.fail.Exception) as error:
+            terminal.append(error)
+            return True
+
+    ready = wait_until(30, 1, 0, ready_or_terminal)
+    if terminal:
+        raise terminal[0]
+    return ready
+
+
 def _ensure_image(vmhost, image):
     inspect = _run(vmhost, ["docker", "image", "inspect", image], check=False, timeout=15)
     if inspect["rc"] == 0:
@@ -412,6 +430,8 @@ def _merge_pcr_manifest(manifest, dut_ip, pcrs):
 
 
 def _update_container_pcr_manifest(env, pcrs):
+    if env["manifest_recovery"].get("uncertain"):
+        raise TimeoutError("Manifest outcome remains indeterminate; owner reconciliation required before any update")
     try:
         _write_container_pcr_manifest(env, pcrs)
     except TimeoutError:
@@ -546,7 +566,7 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
         sut_host = _sut_host(vmhost)
         enrollz_port, attestz_port = [external for _, external in ports]
         pytest_assert(
-            wait_until(30, 1, 0, _container_ready, vmhost, container_name, ports),
+            _wait_container_ready(vmhost, container_name, ports),
             "Selected AttestZ container did not initialize its own listeners/certificates",
         )
         pytest_assert(

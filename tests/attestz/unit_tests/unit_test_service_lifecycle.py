@@ -23,7 +23,9 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
+import traceback
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -41,8 +43,28 @@ def require(condition, message="check failed"):
         raise AssertionError(message)
 
 
+class PytestFailure(BaseException):
+    """Model pytest.fail.Exception outside Exception, without importing pytest."""
+
+
 def fail(message):
-    raise RuntimeError(message)
+    raise PytestFailure(message)
+
+
+fail.Exception = PytestFailure
+
+
+class PollClock:
+    def __init__(self):
+        self.now = 0
+        self.sleeps = []
+
+    def time(self):
+        return self.now
+
+    def sleep(self, duration):
+        self.sleeps.append(duration)
+        self.now += duration
 
 
 def load_production():
@@ -55,7 +77,15 @@ def load_production():
                      contextmanager=contextmanager, ExitStack=ExitStack, deepcopy=deepcopy,
                      shlex=shlex, uuid=uuid)
     namespace["pytest"] = SimpleNamespace(fixture=lambda **kw: lambda f: f, fail=fail, skip=fail)
-    namespace["wait_until"] = lambda timeout, interval, delay, fn, *args: fn(*args)
+    # Load the actual exception-catching loop, not a one-shot model. Only its
+    # clock is inert; this preserves retry/terminal-catch semantics without waits.
+    utilities = SOURCE.parents[1] / "common/utilities.py"
+    polling = [n for n in ast.parse(utilities.read_text()).body
+               if isinstance(n, ast.FunctionDef) and n.name == "wait_until"]
+    require(len(polling) == 1)
+    namespace["time"] = PollClock()
+    namespace["sys"], namespace["traceback"] = sys, traceback
+    exec(compile(ast.Module(body=polling, type_ignores=[]), str(utilities), "exec"), namespace)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), namespace)
     return namespace
 
@@ -91,6 +121,8 @@ class VMHost:
         self.events = []
         self.deadlines = []
         self.timeout_action = None
+        self.timeout_stage = None
+        self.readiness_results = []
         self.exists = True
         self.ready = True
         self.restore_fails = False
@@ -123,6 +155,11 @@ class VMHost:
         elif action == "rm":
             self.exists = False
         elif action == "cp":
+            stage = "readback" if ":" in argv[2] else "upload"
+            if self.timeout_stage == stage:
+                self.timeout_stage = None
+                return {"rc": 124, "stdout": ""}
+
             def path(value):
                 return self.mapped(value.split(":", 1)[1]) if ":" in value else value
             shutil.copyfile(path(argv[2]), path(argv[3]))
@@ -133,8 +170,11 @@ class VMHost:
             require(int(argv[offset + 2][:-1]) + 10 == int(self.deadlines[-1][2][:-1]))
             command = argv[offset + 3:]
             if command[0] == "/bin/bash":
-                rc = 0 if self.ready else 1
+                rc = self.readiness_results.pop(0) if self.readiness_results else (0 if self.ready else 1)
             elif command[:2] == ["sh", "-c"] and "chown --reference=" in command[2]:
+                if self.timeout_stage == "publish":
+                    self.timeout_stage = None
+                    return {"rc": 124, "stdout": ""}
                 # No privileged chown in this offline fake; check/publish the file.
                 staged = self.data / ".sonic-mgmt-manifest-backup/updated"
                 staged.chmod(0o600)
@@ -382,21 +422,93 @@ class ServiceLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "deadline/command unavailable"):
                 self.ns["_run"](host, ["docker", "info"], check=False, timeout=15)
 
-    def test_publish_timeout_retains_snapshot_without_racing_restore(self):
+    def check_update_stage_timeout(self, stage):
         fixture = self.fixture()
         env = next(fixture)
-        self.vm.timeout_action = "cp"
-        try:
+        self.vm.timeout_stage = stage
+        with self.assertRaisesRegex(TimeoutError, "rc=124"):
             self.ns["_update_container_pcr_manifest"](env, {"0": ["0" * 64]})
-        except TimeoutError:
-            fixture.close()  # pytest finalizes yield fixtures without throwing the test error
-        else:
-            self.fail("Expected indeterminate copy failure")
-        self.assertTrue((self.vm.data / ".sonic-mgmt-manifest-backup/original").exists())
+        self.assertIsNone(self.vm.timeout_stage, "Stage-specific timeout did not fire")
+        self.assertTrue(env["manifest_recovery"]["uncertain"])
+        backup = self.vm.data / ".sonic-mgmt-manifest-backup"
+        self.assertTrue((backup / "original").exists())
+        self.assertEqual((backup / "updated").exists(), stage == "publish")
+        self.assertEqual((Path(env["remote_workdir"]) / "manifest.json").exists(), stage != "readback")
+
+        def material():
+            return {str(p): (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns)
+                    for root in (self.vm.root, Path(env["workdir"]))
+                    for p in root.rglob("*") if p.is_file()}
+
+        before, events, deadlines = material(), list(self.vm.events), list(self.vm.deadlines)
+        # Simulate the next test using the same module fixture BEFORE teardown.
+        with self.assertRaisesRegex(TimeoutError, "owner reconciliation required"):
+            self.ns["_update_container_pcr_manifest"](env, {"0": ["f" * 64]})
+        self.assertEqual(self.vm.events, events)
+        self.assertEqual(self.vm.deadlines, deadlines)
+        self.assertEqual(material(), before)
+        self.assertTrue(env["manifest_recovery"]["uncertain"])
+        fixture.close()  # pytest finalizes without throwing the test-body error
+        self.assertTrue((backup / "original").exists())
         self.assertFalse(any("manifest-restore" in event for event in self.vm.events))
         self.assertTrue(Path(env["remote_workdir"]).exists())
         self.assertFalse(Path(env["workdir"]).exists())
         self.assertTrue(self.vm.exists)
+
+    def test_readback_timeout_blocks_second_update_without_mutation(self):
+        self.check_update_stage_timeout("readback")
+
+    def test_upload_timeout_blocks_second_update_without_mutation(self):
+        self.check_update_stage_timeout("upload")
+
+    def test_publish_timeout_blocks_second_update_without_mutation(self):
+        self.check_update_stage_timeout("publish")
+
+    def test_actual_poller_terminal_first_then_success_never_admits_fixture(self):
+        original_run = self.ns["_run"]
+        observed = []
+
+        def record_exception(*args, **kwargs):
+            try:
+                return original_run(*args, **kwargs)
+            except (Exception, PytestFailure) as error:
+                observed.append(error)
+                raise
+
+        def pytest_assert(condition, message):
+            if not condition:
+                fail(message)
+
+        self.ns["_run"] = record_exception
+        self.ns["pytest_assert"] = pytest_assert
+        for rc in (124, 137, 125, 126, 127):
+            with self.subTest(rc=rc):
+                self.vm.readiness_results = [rc, 0]
+                events_before = len(self.vm.events)
+                staging_before = set(self.vm.root.glob("vmhost-transfer-*"))
+                observed.clear()
+                expected = TimeoutError if rc in (124, 137) else PytestFailure
+                with self.assertRaises(expected) as caught:
+                    next(self.fixture())
+                self.assertEqual(len(observed), 1)
+                self.assertIs(caught.exception, observed[0], "Original exception was replaced")
+                self.assertIn(f"rc={rc}", str(caught.exception))
+                readiness = [e for e in self.vm.events[events_before:] if "/bin/bash" in e]
+                self.assertEqual(len(readiness), 1, "Terminal readiness must not retry")
+                self.assertEqual(self.vm.readiness_results, [0], "Later success was consumed")
+                self.assertFalse(self.ns["time"].sleeps)
+                self.assertFalse((self.vm.data / ".sonic-mgmt-manifest-backup").exists())
+                self.assertFalse(any(isinstance(e, tuple) or "nohup" in e or "rm -rf" in e
+                                     for e in self.dut.events), "DUT agent staging was admitted")
+                new_staging = set(self.vm.root.glob("vmhost-transfer-*")) - staging_before
+                self.assertEqual(len(new_staging), 1 if rc in (124, 137) else 0,
+                                 "Timeout identity must reach recovery-sensitive cleanup")
+
+    def test_actual_poller_retries_ordinary_not_ready(self):
+        self.vm.readiness_results = [1, 0]
+        self.assertTrue(self.ns["_wait_container_ready"](self.vm, self.vm.spec["Id"], [(9998, 32101)]))
+        self.assertEqual(self.vm.readiness_results, [])
+        self.assertEqual(self.ns["time"].sleeps, [1])
 
     def test_restore_timeout_retains_backup_and_remote_staging(self):
         fixture = self.fixture()

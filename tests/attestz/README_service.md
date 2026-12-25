@@ -104,7 +104,10 @@ this fixture also uses `--kill-after=5s` so an ignored TERM is followed by KILL.
 - Exit 124/137 is conservatively indeterminate, even for unchecked probes;
   the failure reports host, operation, rc and budget, without dumping runtime
   stdout/stderr. Missing/unusable timeout/command (125/126/127) is a hard failure.
-  Role readiness does not retry these outcomes. Ordinary readiness failures
+  Python readiness captures terminal exceptions, stops the repository poller,
+  and re-raises the original exception outside `wait_until` (whose default
+  behavior catches exceptions and retries). Role readiness likewise does not
+  retry these outcomes. Ordinary readiness failures
   retain bounded retries; their aggregate time is longer than a single budget.
 - These are remote command-execution bounds, **not** caller-thread timeouts and
   **not** transaction cancellation. Daemon work (pull/create/copy/remove, or a
@@ -119,6 +122,9 @@ this fixture also uses `--kill-after=5s` so an ignored TERM is followed by KILL.
   bounded removal (including their anonymous volume); a timed-out removal is an
   indeterminate failure, not proof of deletion. The fixture stores this state explicitly because pytest
   does not throw a test-body exception into a yield fixture during teardown.
+  Once this module-scoped environment is uncertain, every subsequent manifest
+  update fails before any Docker probe, fetch, upload, staging or publication.
+  The flag and recovery material remain intact for owner reconciliation.
 - Ansible transport/module startup, copy/fetch/file modules, DUT-side commands,
   DNS/RPC operations and the whole fixture are not bounded by this Docker helper.
   A stuck transport can prevent receiving even an already timed-out remote
@@ -158,6 +164,14 @@ quotes and shell metacharacters are passed as positional shell data.
 ```bash
 python3 tests/attestz/unit_tests/unit_test_service_lifecycle.py
 ```
+
+The harness AST-loads the actual repository `wait_until` with an inert clock,
+including its exception-catching behavior. Terminal-first-then-success cases
+cover 124/137 and 125–127 without retry/admission or exception replacement.
+Separate read-back, upload and publication timeout cases attempt a second update
+on the same yielded environment before finalization and require zero new
+operations and unchanged recovery material. These are authored checks, not
+execution results.
 
 This harness is supplemental; it cannot establish bridge/DUT reachability,
 swtpm behavior, actual Docker/Ansible compatibility, or clear the live gate.
