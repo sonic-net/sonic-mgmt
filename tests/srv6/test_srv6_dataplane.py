@@ -236,9 +236,14 @@ def test_srv6_dataplane_after_config_reload(setup_uN, ptfadapter, ptfhost, with_
 
 
 @pytest.fixture()
-def setup_uA(duthosts, enum_frontend_dut_hostname, enum_frontend_asic_index, tbinfo, ptfhost):
+def setup_uA(duthosts, enum_frontend_dut_hostname, enum_frontend_asic_index, tbinfo, ptfhost, with_srh):
     duthost = duthosts[enum_frontend_dut_hostname]
     asic_index = enum_frontend_asic_index
+
+    # The node id is ...[<dut>-<asic>-True], so a mark key of [True] never matches.
+    # Skip here, before the VLAN ports are converted.
+    if with_srh and duthost.facts["asic_type"] == "cisco-8000":
+        pytest.skip("cisco-8000 does not support SRH")
 
     if duthost.is_multi_asic:
         namespace = duthost.get_namespace_from_asic_id(asic_index)

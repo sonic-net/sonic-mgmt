@@ -5665,6 +5665,7 @@ srv6/test_srv6_dataplane.py:
     reason: "Only target Mellanox SPC4+ and SRv6-capable Broadcom platforms with 202412 or 202511+ image. SRv6 is not supported on older ASICs (Broadcom TH/TH2/TD3; Mellanox SPC1-3). Skip for non Arista-7060X6-64PE-B-* TH5 SKUs. Skip for t0-isolated-d96u32, t1-isolated-d32/128. Or test case has issue on the t0-isolated-d256u256s2 topo."
     conditions_logical_operator: or
     conditions:
+      # Keep cisco-8000 here. #28870 replaces this list with srv6NotSupported, which omits it.
       - "asic_type not in ['mellanox', 'broadcom', 'vpp', 'cisco-8000']"
       - "(release != 'master' and release != '202412' and release < '202511') and asic_type != 'cisco-8000'"
       - "asic_type == 'mellanox' and asic_gen in ['spc1', 'spc2', 'spc3']"
@@ -5684,19 +5685,10 @@ srv6/test_srv6_dataplane.py::TestSRv6DataPlaneBase::test_srv6_full_func:
 
 srv6/test_srv6_dataplane.py::test_srv6_uA_dataplane_after_config_reload:
   skip:
-    reason: "SRv6 uA dataplane is enabled on cisco-8000 t0 only until other vendors post results. Setup needs VLAN downlinks, which t1 does not have."
+    reason: "SRv6 uA dataplane runs on cisco-8000 and vpp t0. Other vendors stay skipped until they post results. Setup needs VLAN downlinks, which t1 does not have. cisco-8000 SRH is skipped in setup_uA before the ports are rewritten."
     conditions_logical_operator: or
     conditions:
-      - "asic_type != 'cisco-8000'"
-      - "topo_type != 't0'"
-
-srv6/test_srv6_dataplane.py::test_srv6_uA_dataplane_after_config_reload[True]:
-  skip:
-    reason: "cisco-8000 does not support SRH. uA is scoped to cisco-8000, so this parameter is skipped before setup_uA rewrites ports."
-    conditions_logical_operator: or
-    conditions:
-      - "asic_type == 'cisco-8000'"
-      - "asic_type != 'cisco-8000'"
+      - "asic_type not in ['cisco-8000', 'vpp']"
       - "topo_type != 't0'"
 
 srv6/test_srv6_qos.py:

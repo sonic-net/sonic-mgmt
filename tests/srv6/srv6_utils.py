@@ -708,6 +708,19 @@ def _ns_cmd(namespace, cmd):
     return cmd
 
 
+def _config_cmd(namespace, config_args):
+    """Build a `config` CLI line.
+
+    `vlan` and `interface` require `-n <ns>` on multi-ASIC even inside that
+    netns, so these stay in the host namespace. `config_args` is the text
+    after `config`. `ip` and `ping6` keep using `_ns_cmd`.
+    """
+    if not namespace:
+        return "config {}".format(config_args)
+    group, _, rest = config_args.partition(" ")
+    return "config {} -n {} {}".format(group, namespace, rest)
+
+
 def get_neighbor_mac(dut, neighbor_ip, namespace=None):
     """Get the MAC address of the neighbor via the ip neighbor table.
 
@@ -802,10 +815,10 @@ def _ipv6_neighbor_ready(duthost, neighbor_ip, namespace=None):
 def prepare_l3_ethernet_ports(duthost, ptfhost, tbinfo, count=2, namespace=None, port_host=None):
     """Convert regular VLAN Ethernets to routed ports with PTF IPv6 adj.
 
-    Port selection uses port_host (the ASIC instance on multi-ASIC). Every
-    config, ip, and ping command runs on duthost, inside namespace when set,
-    because SonicAsic.command() does not accept module_ignore_errors and
-    SonicAsic.shell() does not enter the ASIC netns.
+    Port selection uses port_host (the ASIC instance on multi-ASIC). Commands
+    run on duthost: `config vlan` and `config interface` use `-n <ns>`, and
+    `ip` / `ping6` use `ip netns exec`. SonicAsic.command() does not accept
+    module_ignore_errors, and SonicAsic.shell() does not enter the ASIC netns.
     """
     from tests.common.utilities import wait_until
     selected = get_regular_ethernet_ports(port_host or duthost, tbinfo, count)
@@ -828,8 +841,10 @@ def prepare_l3_ethernet_ports(duthost, ptfhost, tbinfo, count=2, namespace=None,
             # Track the port before mutating so a later failure can roll it back
             prepared.append(rec)
             if item["vlanid"]:
-                duthost.shell(_ns_cmd(namespace, "config vlan member del {} {}".format(item["vlanid"], intf)))
-            duthost.shell(_ns_cmd(namespace, "config interface ip add {} {}/64".format(intf, dut_ip)))
+                duthost.shell(_config_cmd(
+                    namespace, "vlan member del {} {}".format(item["vlanid"], intf)))
+            duthost.shell(_config_cmd(
+                namespace, "interface ip add {} {}/64".format(intf, dut_ip)))
             ptfhost.shell("ip -6 addr add {}/64 dev eth{}".format(nhip, ptf_id), module_ignore_errors=True)
             rec["ptf_mac"] = ptfhost.shell("cat /sys/class/net/eth{}/address".format(ptf_id))["stdout"].strip()
 
@@ -856,11 +871,12 @@ def prepare_l3_ethernet_ports(duthost, ptfhost, tbinfo, count=2, namespace=None,
 
 def cleanup_l3_ethernet_ports(duthost, ptfhost, prepared, namespace=None):
     for rec in prepared:
-        duthost.shell(_ns_cmd(namespace, "config interface ip remove {} {}/64".format(rec["intf"], rec["dut_ip"])),
-                      module_ignore_errors=True)
+        duthost.shell(_config_cmd(
+            namespace, "interface ip remove {} {}/64".format(rec["intf"], rec["dut_ip"])),
+            module_ignore_errors=True)
         if rec.get("vlanid"):
-            vlan_cmd = "config vlan member add -u {} {}".format(rec["vlanid"], rec["intf"])
-            duthost.shell(_ns_cmd(namespace, vlan_cmd), module_ignore_errors=True)
+            vlan_args = "vlan member add -u {} {}".format(rec["vlanid"], rec["intf"])
+            duthost.shell(_config_cmd(namespace, vlan_args), module_ignore_errors=True)
         ptfhost.shell("ip -6 addr del {}/64 dev eth{}".format(rec["nhip"], rec["ptf_id"]),
                       module_ignore_errors=True)
 
