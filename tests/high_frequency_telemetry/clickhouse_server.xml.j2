@@ -1,0 +1,51 @@
+<clickhouse>
+    <logger>
+        <level>information</level>
+        <log>server.log</log>
+        <errorlog>error.log</errorlog>
+    </logger>
+    <path>data/</path>
+    <listen_host>127.0.0.1</listen_host>
+    <tcp_port>9000</tcp_port>
+    <max_server_memory_usage>4000000000</max_server_memory_usage>
+    <openSSL>
+        <server>
+            <certificateFile>server.crt</certificateFile>
+            <privateKeyFile>server.key</privateKeyFile>
+        </server>
+    </openSSL>
+    <protocols>
+        <plain_http>
+            <type>http</type>
+        </plain_http>
+        <https>
+            <type>tls</type>
+            <impl>plain_http</impl>
+            <host>{{ address }}</host>
+            <port>{{ port }}</port>
+        </https>
+    </protocols>
+    <users>
+        <default>
+            <password></password>
+            <networks>
+                <ip>127.0.0.1</ip>
+            </networks>
+            <access_management>1</access_management>
+        </default>
+    </users>
+    <profiles>
+        <default/>
+    </profiles>
+    <quotas>
+        <default/>
+    </quotas>
+    <user_directories>
+        <users_xml>
+            <path>config.xml</path>
+        </users_xml>
+        <local_directory>
+            <path>access/</path>
+        </local_directory>
+    </user_directories>
+</clickhouse>

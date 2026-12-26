@@ -3577,6 +3577,17 @@ high_frequency_telemetry:
       - "'t2' in topo_type"
       - "topo_type in ['lrh', 'urh']"
 
+high_frequency_telemetry/test_hft_clickhouse.py:
+  use_longest: True
+  skip:
+    reason: "Needs an ASIC with high frequency telemetry, or a virtual switch, where a generator sends the samples"
+    conditions_logical_operator: or
+    conditions:
+      - "asic_type != 'vs' and platform not in ['x86_64-nvidia_sn5600-r0', 'x86_64-nvidia_sn5640-r0', 'x86_64-arista_7060x6_64pe_b']"
+      - "'bmc' in topo_type"
+      - "'t2' in topo_type"
+      - "topo_type in ['lrh', 'urh']"
+
 #######################################
 #####          http              #####
 #######################################

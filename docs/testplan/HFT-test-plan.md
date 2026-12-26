@@ -21,6 +21,7 @@
     - [Test HFT Port Shutdown Stream](#test-case-test-hft-port-shutdown-stream)
   - [End-to-End Tests](#end-to-end-tests)
     - [Test HFT End-to-End InfluxDB](#test-case-test-hft-end-to-end-influxdb)
+  - [ClickHouse Export Tests](#clickhouse-export-tests)
 - [Open/Action Items](#openaction-items)
 
 ---
@@ -40,6 +41,7 @@ The test suite covers:
 - **Configuration lifecycle**: Validating create → delete → recreate of HFT profiles/groups while `countersyncd` runs continuously.
 - **Poll interval accuracy**: Verifying the measured message rate matches expected rate based on configured poll interval.
 - **Port state interaction**: Confirming counter behavior (increasing vs. stable) when monitored ports are shut down/started up under traffic.
+- **Export to ClickHouse**: Verifying that `countersyncd` stores every sample in ClickHouse, with both ways to deploy its container, and also after new settings, restarts and failures.
 - **Test infrastructure**: Validation of fixtures (`ensure_swss_ready`, `hft_influxdb`) and utility functions for HFT config management.
 
 ### Testbed
@@ -105,6 +107,8 @@ HFT tests are conditionally skipped via `tests_mark_conditions.yaml` on unsuppor
 | `x86_64-nvidia_sn5640-r0` | Supported (partial counter support) |
 | `x86_64-arista_7060x6_64pe_b` | Supported (limited) |
 | All other platforms | Skipped |
+
+The [ClickHouse export tests](#clickhouse-export-tests) also run on virtual switches, where a generator sends the samples.
 
 Per-platform supported counters are defined in `tests/high_frequency_telemetry/counter_profiles.py`. Spectrum-4 platforms cover six port counters, five queue counters, four ingress priority group counters, and two buffer pool counters. Spectrum-6 additionally covers the queue `DROPPED_PACKETS` counter. Tests skip if no counters are available for the platform and object type.
 
@@ -426,6 +430,64 @@ Pipeline:   metrics → [otlp] → [batch] → [influxdb]
 - Otel container starts successfully on DUT.
 - Every expected series contains at least 100 points within 45 seconds,
   confirming metrics flowed through the full pipeline.
+
+---
+
+### ClickHouse Export Tests
+
+`countersyncd` can also send its samples straight to ClickHouse. The cases are in
+`tests/high_frequency_telemetry/test_hft_clickhouse.py`. They run on `any` topology, and with both ways to deploy
+`countersyncd`:
+
+| Deployment | Who starts the container | Settings |
+|---|---|---|
+| `local` | SONiC. The `hft` feature is enabled. | `/etc/sonic/hft/hft.env` |
+| `kubernetes` | A DaemonSet. The `hft` feature stays disabled. | A ConfigMap and a Secret |
+
+```text
+DUT                                              PTF container
++----------------------------------------+       +------------+
+| ASIC or generator ---> countersyncd ---|-HTTPS-> ClickHouse |
++----------------------------^-----------+       +------------+
+                             | only with "kubernetes"
+                       +-----+----+
+                       | minikube |
+                       +----------+
+                       Test server
+```
+
+- **Samples** come from the ASIC every 10 ms, for two ports and all their counters in `counter_profiles.py`. If this file
+  has no port counters for the platform, `hft_generator.py` runs on the DUT and takes the place of the ASIC, its driver
+  and orchagent. It writes the IPFIX template to STATE_DB, and sends the samples over generic netlink.
+- **ClickHouse** is the program of the PTF image if there is one. Otherwise, the test server downloads it, and copies it
+  into the PTF container. The tables are the ones of
+  [sonic-swss](https://github.com/sonic-net/sonic-swss/blob/master/crates/countersyncd/src/actor/clickhouse/tables.sql).
+- **minikube** is the same as in the `kubesonic` tests.
+
+The test server needs a connection to the internet for these downloads, either directly or through the proxy in
+`ansible/group_vars/all/env.yml`.
+
+The cases are skipped if `countersyncd` does not have the option `--enable-clickhouse`. With `kubernetes`, they are also
+skipped if the image does not have `kubeadm`.
+
+| Case | Steps | Expected results |
+|---|---|---|
+| `test_values` | Export for 10 seconds. Read all samples from the view `series`, and a row per second from the view `overview`. | No sample is missing, wrong or stored twice. The rows of `overview` match. |
+| `test_change_options` | Give the switch another name in the tables, then undo this. | Both changes take effect. |
+| `test_change_password` | Let the server accept a new password as well. Give it to `countersyncd`. Remove the old one. | The export goes on. The server refuses the old password. The account can neither read nor delete. |
+| `test_password_is_hidden` | Search for the password in the process list, the environment of all processes, `docker inspect`, the logs of the container and the system, and the objects and events of Kubernetes. | It is in none of them, also not in base64. The search finds the address of the server, so it works. |
+| `test_crash` | Kill `countersyncd`. | It starts again and exports. |
+| `test_stop` | Stop the container, then start it again. | `countersyncd` sends all samples before it ends: ClickHouse has as many values as its log says. After the start, the export goes on. |
+| `test_slow_server` | Pause the server for 5 seconds. | No sample is missing. |
+| `test_server_restart` | Stop the server for 15 seconds. | The export goes on without a restart of `countersyncd`. The samples from the interruption may be missing. |
+| `test_untrusted_server` | Give the server a certificate from another CA for 20 seconds. | The server gets no samples during this time. Afterwards, the export goes on. |
+| `test_unreachable_master` (only `kubernetes`) | Block the connection to the master until the node is `NotReady`. Kill `countersyncd`. Unblock the connection. | The export goes on without the master, also after the crash. The node becomes `Ready` again. |
+| `test_config_reload` | Run `config reload`. | The export goes on. |
+| `test_reboot` | Reboot the DUT. | The export comes back by itself. With `kubernetes`, SONiC first waits for 5 minutes before it joins the cluster again. |
+
+The generator makes it possible to check every value: sample *n* has the timestamp *n* × 10 ms, and its counter *i* has the
+value *n* × *i*. With an ASIC, the cases check that each counter has as many samples as expected (±5%), none of them twice,
+and that it never decreases.
 
 ---
 
