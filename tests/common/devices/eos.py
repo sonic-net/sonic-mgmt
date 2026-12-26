@@ -25,6 +25,7 @@ FEC_MAP = {
 # Only values seen on cEOS are listed; get_bfd_session() returns any other value as EOS reports it. The status
 # values seen on cEOS ('up', 'down') are the same as in FRR bfdd.
 _EOS_BFD_DIAG = {
+    'diagNone': 'ok',
     'diagNeighDown': 'neighbor signaled session down',
 }
 
