@@ -299,23 +299,21 @@ def test_static_dns_options_update_and_remove(duthost, dns_options_setup):
     """
     Verify that updating DNS_OPTIONS rewrites /etc/resolv.conf with the new values, and that
     removing DNS_OPTIONS drops the `search`/`options` lines while leaving the nameserver intact.
+    The resolv-config service is not restarted here: hostcfgd must do it on a DNS_OPTIONS change.
     :param duthost: DUT host object
     """
     with allure.step("Configure an initial full set of DNS options"):
         set_dns_options(duthost, search=SEARCH_DOMAINS, ndots=2, timeout=3, attempts=4)
-        apply_resolv_config(duthost)
         verify_dns_options_in_conf_file(duthost, expected_search=SEARCH_DOMAINS,
                                         expected_options={"ndots": 2, "timeout": 3, "attempts": 4})
 
     with allure.step("Update the DNS options and verify resolv.conf reflects the new values"):
         set_dns_options(duthost, search=["d3.example.com"], ndots=5, timeout=10, attempts=1)
-        apply_resolv_config(duthost)
         verify_dns_options_in_conf_file(duthost, expected_search=["d3.example.com"],
                                         expected_options={"ndots": 5, "timeout": 10, "attempts": 1})
 
     with allure.step("Remove the DNS options and verify the search/options lines are gone"):
         clear_dns_options(duthost)
-        apply_resolv_config(duthost)
         verify_dns_options_in_conf_file(duthost, expected_search=[], expected_options={})
 
     with allure.step("Verify the configured nameserver is still present in resolv.conf"):
