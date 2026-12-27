@@ -53,6 +53,17 @@ do not decide that policy or pin/change either image default.
   managed container is absent, pytest creates a UUID-named bridge container on
   vmhost and removes only that container and its anonymous volume at teardown.
 
+### Address-family qualification
+
+The current service path is IPv4-bound: Docker publishes on `0.0.0.0`, reuse
+selects IPv4 bindings, SUT-host alias validation uses `AF_INET`, and the DUT agent
+listens on `0.0.0.0`. Endpoint strings are built as `host:port` without IPv6 literal
+brackets. Although `_tcp_open` uses family-aware `socket.create_connection`, that
+alone does not qualify IPv6-only operation. Native IPv6-only readiness/routing is
+unvalidated; no full IPv6 support, skip-based relaxation or new support-policy
+decision is included in the cleanup correction. Existing native/routing gates
+remain held. No TLS or cryptographic defect is inferred from this limitation.
+
 ## Data ownership and restoration
 
 The role creates `attestz_data_dir` (default `/tmp/sonic-attestz-<vm_set_name>`)
@@ -94,6 +105,19 @@ and cleanup use that returned path. The background-start script quotes arguments
 and redirection for its root shell and quotes that script for the outer shell.
 Cleanup is registered only after successful creation and identity validation and
 removes only this invocation's directory, including after later setup failure.
+Removal must return a valid successful command result; nonzero, failed, skipped,
+unreachable, missing or malformed results fail teardown visibly. Only after
+successful removal, a scoped `stat(follow=False)` must explicitly report the
+owned pathname absent. Verification disables checksum, MIME and attribute probes;
+it does not read key contents or follow symlinks. A remaining path or unavailable,
+failed or malformed verification result also fails teardown. Fixed diagnostics
+identify the DUT/owned path and operation, without raw command/stat outputs.
+No automatic retry, expanded deletion or guessed-path cleanup is performed.
+ExitStack still attempts independent manifest/container/transfer cleanup after
+raised errors, though blocked operations can prevent progress and later failures
+can supersede earlier exceptions. Path absence is filesystem evidence at that
+instant, not credential revocation, secure erasure or proof of agent termination;
+existing kill/PID handling is unchanged.
 An ambiguous creation result or failed identity check does not authorize removal
 of a guessed/unverified path; the owner may need to reconcile an orphan before
 retrying. No credentials have been copied to that unverified path. This assumes

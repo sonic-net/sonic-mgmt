@@ -12,6 +12,7 @@ Live owner validation is still needed.
 """
 
 import ast
+from collections.abc import Mapping
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 import json
@@ -75,7 +76,7 @@ def load_production():
     )]
     namespace = dict(globals(), pytest_assert=require, logger=logging.getLogger(__name__),
                      contextmanager=contextmanager, ExitStack=ExitStack, deepcopy=deepcopy,
-                     shlex=shlex, uuid=uuid)
+                     shlex=shlex, uuid=uuid, Mapping=Mapping)
     namespace["pytest"] = SimpleNamespace(fixture=lambda **kw: lambda f: f, fail=fail, skip=fail)
     # Load the actual exception-catching loop, not a one-shot model. Only its
     # clock is inert; this preserves retry/terminal-catch semantics without waits.
@@ -228,6 +229,11 @@ class DUT:
         self.events = []
         self.created_dirs = []
         self.removed_dirs = []
+        self.existing_dirs = set()
+        self.removal_attempts = []
+        self.verification_calls = []
+        self.removal_result = {"rc": 0, "stdout": ""}
+        self.leave_directory = False
         self.mktemp_result = None
         self.directory_stat = {"isdir": True, "islnk": False, "uid": 0, "mode": "0700"}
         self.fail_copy = False
@@ -256,19 +262,40 @@ class DUT:
                 return self.mktemp_result
             path = f"/tmp/sonic-attestz-svc.{len(self.created_dirs):010d}"
             self.created_dirs.append(path)
+            self.existing_dirs.add(path)
             return {"rc": 0, "stdout": path + "\n"}
         if argv[:4] == ["sudo", "rm", "-rf", "--"]:
             require(argv[4] in self.created_dirs, "Attempt to remove an unowned DUT directory")
-            self.removed_dirs.append(argv[4])
-            return {"rc": 0, "stdout": ""}
+            self.removal_attempts.append(argv[4])
+            result = self.removal_result
+            if isinstance(result, Exception):
+                raise result
+            if (isinstance(result, dict) and type(result.get("rc")) is int and result["rc"] == 0
+                    and result.get("failed", False) is False and result.get("skipped", False) is False
+                    and result.get("unreachable", False) is False and not self.leave_directory):
+                self.removed_dirs.append(argv[4])
+                self.existing_dirs.remove(argv[4])
+            return result
         if argv[:4] == ["sudo", "chmod", "0700", "--"]:
             require(any(argv[4] == path + "/sonic-attestz-agent" for path in self.created_dirs))
             return {"rc": 0, "stdout": ""}
         raise AssertionError(f"Unexpected DUT command: {argv}")
 
-    def stat(self, path, follow):
+    def stat(self, path, follow, **kwargs):
         self.events.append(("stat", path, follow))
-        return {"stat": dict(self.directory_stat)}
+        require(path in self.created_dirs, "Stat must target this invocation's returned directory")
+        require(follow is False)
+        if kwargs:
+            self.verification_calls.append((path, follow, dict(kwargs)))
+            require(kwargs == {"get_checksum": False, "get_mime": False, "get_attributes": False,
+                               "module_ignore_errors": True})
+            if hasattr(self, "verification_result"):
+                if isinstance(self.verification_result, Exception):
+                    raise self.verification_result
+                return self.verification_result
+        if path not in self.existing_dirs:
+            return {"stat": {"exists": False}}
+        return {"stat": dict(self.directory_stat, exists=True)}
 
     def copy(self, src, dest, mode, owner, group):
         require(Path(src).exists())
@@ -671,6 +698,95 @@ class ServiceLifecycleTests(unittest.TestCase):
         self.assertFalse(Path(env["workdir"]).exists())
         self.assertFalse(Path(env["remote_workdir"]).exists())
         self.assertTrue(self.vm.exists)
+
+    def check_cleanup_failure(self, expected, verify_attempted):
+        fixture = self.fixture()
+        env = next(fixture)
+        self.ns["_update_container_pcr_manifest"](env, {"0": ["0" * 64]})
+        with self.assertRaisesRegex(RuntimeError, expected) as caught:
+            fixture.close()
+        self.assertIn(self.dut.hostname, str(caught.exception))
+        self.assertIn(env["agent_dir"], str(caught.exception))
+        self.assertNotIn("raw-output-sentinel", str(caught.exception))
+        self.assertEqual(self.dut.removal_attempts, [env["agent_dir"]])
+        self.assertEqual(len(self.dut.verification_calls), 1 if verify_attempted else 0)
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+        self.assertFalse((self.vm.data / ".sonic-mgmt-manifest-backup").exists())
+        self.assertFalse(Path(env["remote_workdir"]).exists())
+        self.assertFalse(Path(env["workdir"]).exists())
+        self.assertTrue(self.vm.exists)
+        return env
+
+    def test_dut_cleanup_nonzero_or_failed_result_reports_failure(self):
+        for result in ({"rc": 1}, {"rc": 0, "failed": True}, {"rc": 0, "skipped": True},
+                       {"rc": 0, "unreachable": True}):
+            with self.subTest(result=result):
+                self.dut = DUT()
+                self.dut.removal_result = dict(result, stdout="raw-output-sentinel", stderr="raw-output-sentinel")
+                env = self.check_cleanup_failure("removal failed or result invalid", False)
+                self.assertIn(env["agent_dir"], self.dut.existing_dirs)
+                self.assertFalse(self.dut.removed_dirs)
+
+    def test_dut_cleanup_malformed_removal_result_not_success(self):
+        for result in (None, [], {}, {"rc": "0"}, {"rc": False}, {"rc": 0, "failed": None}):
+            with self.subTest(result=result):
+                self.dut = DUT()
+                self.dut.removal_result = result
+                self.check_cleanup_failure("removal failed or result invalid", False)
+
+    def test_dut_cleanup_failed_or_malformed_stat_not_absence(self):
+        for result in (None, [], {}, {"stat": None}, {"stat": {}},
+                       {"stat": {"exists": 0}}, {"stat": {"exists": "false"}},
+                       {"failed": True, "stat": {"exists": False}},
+                       {"skipped": True, "stat": {"exists": False}},
+                       {"unreachable": True, "stat": {"exists": False}},
+                       {"rc": 1, "stat": {"exists": False}}):
+            with self.subTest(result=result):
+                self.dut = DUT()
+                self.dut.verification_result = result
+                self.check_cleanup_failure("absence not confirmed", True)
+
+    def test_dut_cleanup_remaining_path_reports_failure_without_retry(self):
+        self.dut.leave_directory = True
+        env = self.check_cleanup_failure("absence not confirmed", True)
+        self.assertIn(env["agent_dir"], self.dut.existing_dirs)
+        self.assertFalse(self.dut.removed_dirs)
+
+    def test_dut_cleanup_unavailable_results_report_safe_diagnostic(self):
+        for operation in ("remove", "verify"):
+            with self.subTest(operation=operation):
+                self.dut = DUT()
+                if operation == "remove":
+                    self.dut.removal_result = RuntimeError("raw-output-sentinel")
+                else:
+                    self.dut.verification_result = RuntimeError("raw-output-sentinel")
+                self.check_cleanup_failure("unavailable", operation == "verify")
+
+    def test_dut_cleanup_success_requires_owned_path_absence_check(self):
+        fixture = self.fixture()
+        env = next(fixture)
+        self.assertIn(env["agent_dir"], self.dut.existing_dirs)
+        fixture.close()
+        self.assertNotIn(env["agent_dir"], self.dut.existing_dirs)
+        self.assertEqual(self.dut.removal_attempts, [env["agent_dir"]])
+        self.assertEqual(self.dut.removed_dirs, [env["agent_dir"]])
+        self.assertEqual(self.dut.verification_calls, [(env["agent_dir"], False, {
+            "get_checksum": False, "get_mime": False, "get_attributes": False, "module_ignore_errors": True,
+        })])
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+        self.assertFalse(Path(env["workdir"]).exists())
+
+    def test_dut_cleanup_failure_still_removes_test_owned_container(self):
+        self.vm.exists = False
+        self.dut.removal_result = {"rc": 1}
+        fixture = self.fixture()
+        env = next(fixture)
+        with self.assertRaisesRegex(RuntimeError, "removal failed or result invalid"):
+            fixture.close()
+        self.assertFalse(self.vm.exists)
+        self.assertTrue(any(event[:3] == ("docker", "rm", "-fv") for event in self.vm.events))
+        self.assertFalse(Path(env["workdir"]).exists())
+        self.assertFalse(Path(env["remote_workdir"]).exists())
 
     def test_role_private_owned_directory_and_identity_bound_readiness(self):
         tasks = yaml.safe_load(ROLE.read_text())

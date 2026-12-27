@@ -29,6 +29,7 @@ import os
 import shlex
 import shutil
 import socket
+from collections.abc import Mapping
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 import tempfile
@@ -507,6 +508,37 @@ def _create_dut_agent_dir(duthost):
     return path
 
 
+def _remove_dut_agent_dir(duthost, agent_dir):
+    """Remove only the validated owned directory and verify pathname absence.
+
+    This is filesystem cleanup evidence, not credential revocation or proof that
+    the agent stopped. Do not retry or inspect directory contents on failure.
+    """
+    diagnostic = f"DUT {duthost.hostname!r} owned agent directory {agent_dir!r}"
+    try:
+        result = duthost.command(argv=["sudo", "rm", "-rf", "--", agent_dir], module_ignore_errors=True)
+    except Exception:
+        raise RuntimeError(f"{diagnostic}: removal result unavailable; owner reconciliation required") from None
+    if not (
+        isinstance(result, Mapping) and type(result.get("rc")) is int and result["rc"] == 0
+        and result.get("failed", False) is False and result.get("skipped", False) is False
+        and result.get("unreachable", False) is False
+    ):
+        raise RuntimeError(f"{diagnostic}: removal failed or result invalid; owner reconciliation required")
+    try:
+        result = duthost.stat(path=agent_dir, follow=False, get_checksum=False, get_mime=False,
+                              get_attributes=False, module_ignore_errors=True)
+    except Exception:
+        raise RuntimeError(f"{diagnostic}: absence verification unavailable; owner reconciliation required") from None
+    if not (
+        isinstance(result, Mapping) and result.get("failed", False) is False
+        and result.get("skipped", False) is False and result.get("unreachable", False) is False
+        and ("rc" not in result or (type(result["rc"]) is int and result["rc"] == 0))
+        and isinstance(result.get("stat"), Mapping) and result["stat"].get("exists") is False
+    ):
+        raise RuntimeError(f"{diagnostic}: absence not confirmed; owner reconciliation required")
+
+
 # ---------------------------------------------------------------------------
 # Module fixture: service container + DUT agent + initial enrollment
 # ---------------------------------------------------------------------------
@@ -620,7 +652,7 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
                 if agent_pid and agent_pid.isdigit():
                     duthost.shell(f"sudo kill {agent_pid} 2>/dev/null || true", module_ignore_errors=True)
             finally:
-                duthost.command(argv=["sudo", "rm", "-rf", "--", agent_dir], module_ignore_errors=True)
+                _remove_dut_agent_dir(duthost, agent_dir)
 
         cleanup.callback(_cleanup_agent)
         # Stage only inside this invocation's validated private directory.
