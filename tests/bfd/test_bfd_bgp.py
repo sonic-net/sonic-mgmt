@@ -3,21 +3,32 @@ Tests for BFD for BGP with FRR bfdd, single-hop sessions.
 
 Test plan: docs/testplan/BFD/BFD-BGP-test-plan.md
 
-This module covers TC-1.1, TC-2.1, TC-2.2, TC-2.3, TC-2.7, TC-2.8, TC-3.1, TC-3.2, TC-6.1 and TC-6.2 of the plan,
-in the default FRR configuration mode, with EOS (eos or ceos) neighbors. Multi-hop, LAG, frrcfgd mode, reboots,
-scale, PTF-emulated peers and the PTF traffic checks of TC-2.3 are not covered yet.
+This module covers TC-1.1, TC-2.1, TC-2.2, TC-2.3, TC-2.4, TC-2.7, TC-2.8, TC-3.1, TC-3.2, TC-5.2, TC-6.1, TC-6.2,
+TC-8.1, TC-8.2 and TC-10.1 of the plan, in the default FRR configuration mode, with EOS (eos or ceos) neighbors.
+Multi-hop (including the multihop variant of TC-8.1), frrcfgd mode, reboots, scale, PTF-emulated peers and the PTF
+traffic checks of TC-2.3 are not covered yet. TC-2.4 is skipped when no fanout switch port faces the DUT.
+Step 4 of TC-10.1 is not covered, because F2 is an FRR command on the neighbor and the neighbors are EOS.
+TC-5.1 is not covered: minigraph sets min_links of a PortChannel to 75 percent of its members, and the PortChannels
+of the t0 and t1 topologies have one or two members, so removing one member brings the PortChannel down.
 """
 import contextlib
 import ipaddress
 import json
 import logging
 import re
+import struct
 import time
 
 import pytest
+from ptf import testutils
+from scapy.all import Ether, IP, IPv6, UDP
 
 from tests.common.config_reload import config_reload
+from tests.common.errors import RunAnsibleModuleFail
 from tests.common.helpers.assertions import pytest_assert, pytest_require
+from tests.common.helpers.dut_utils import get_available_tech_support_files, get_new_techsupport_files_list
+from tests.common.platform.device_utils import fanout_switch_port_lookup
+from tests.common.plugins.loganalyzer.loganalyzer import LogAnalyzer
 from tests.common.utilities import wait_until
 
 pytestmark = [
@@ -803,3 +814,282 @@ def test_bgp_container_restart(bfd_cacl_allow):
                   'The BGP configuration is not restored')
     bfd.apply_dut_config()
     bfd.wait_all_up(timeout=180)
+
+
+def _first_peer(bfd, version):
+    peers = [p for p in bfd.peers if p.version == version]
+    pytest_require(peers, 'No IPv{} BFD peer'.format(version))
+    return peers[0]
+
+
+def _ports_of(duthost, intf):
+    """The DUT ports of a PortChannel or a routed port."""
+    if not intf.startswith('PortChannel'):
+        return [intf]
+    config_facts = duthost.config_facts(host=duthost.hostname, source='running')['ansible_facts']
+    return sorted(config_facts.get('PORTCHANNEL_MEMBER', {}).get(intf, {}))
+
+
+def _ptf_port_of_peer(tbinfo, peer):
+    """The PTF port on the link to a neighbor VM, from the topology file (the DUT port numbering does not matter)."""
+    vlans = tbinfo['topo']['properties']['topology'].get('VMs', {}).get(peer.name, {}).get('vlans', [])
+    return int(vlans[0]) if vlans else None
+
+
+def _link_down_target(bfd, portchannel=False):
+    """
+    An interface with a BFD peer that is a next hop of the default route. Returns the interface, all BFD peers on it
+    (IPv4 and IPv6), and the default route state for each address family.
+    """
+    before = {version: _ecmp_state(bfd.duthost, version, bfd.peers) for version in (4, 6)}
+    logger.info('Default route before: {}'.format(before))
+    routed = [p for p in bfd.peers if p.ip in before[p.version]['peers_in_route'] and
+              (p.is_portchannel or not portchannel)]
+    pytest_require(routed, 'No {}BFD peer is a next hop of the default route'.format(
+        'PortChannel ' if portchannel else ''))
+    intf = routed[0].interface
+    return intf, [p for p in bfd.peers if p.interface == intf], before
+
+
+def _check_down_and_withdrawn(bfd, peers, before):
+    """BFD expires on the DUT, BGP goes down, and the peers are removed from the default route in APPL_DB."""
+    pytest_assert(wait_until(30, 1, 0, lambda: all((bfd.session(p) or {}).get('status') == 'down' for p in peers)),
+                  'BFD is not Down: {}'.format({p.ip: (bfd.session(p) or {}).get('status') for p in peers}))
+    for peer in peers:
+        session = bfd.session(peer)
+        # bfdd disables a session only when its interface is deleted, so on link down the detection timer expires
+        pytest_assert(session['diagnostic'] == 'control detection time expired',
+                      '{}: diagnostic is {}'.format(peer, session['diagnostic']))
+        pytest_assert(wait_until(30, 2, 0, lambda p: bfd.bgp(p).get('bgpState') != 'Established', peer),
+                      '{}: BGP is still Established'.format(peer))
+    for version in (4, 6):
+        in_route = set(p.ip for p in peers if p.ip in before[version]['peers_in_route'])
+        if in_route:
+            pytest_assert(wait_until(30, 2, 0, lambda v, ips: not ips & _ecmp_state(bfd.duthost, v, peers)['nexthops'],
+                                     version, in_route),
+                          '{} are still next hops of the IPv{} default route'.format(sorted(in_route), version))
+
+
+def _check_recovered(bfd, before):
+    bfd.wait_all_up(timeout=180)
+    for version in (4, 6):
+        pytest_assert(wait_until(60, 2, 0, lambda v: _ecmp_state(bfd.duthost, v, bfd.peers)['nexthops'] ==
+                                 before[v]['nexthops'], version),
+                      'The IPv{} default route next hops are not restored'.format(version))
+
+
+def test_link_down_detection(bfd_cacl_allow, ignore_bfd_down_logs, request):
+    """TC-2.4: F3 on the fanout ports that face the DUT. BFD and BGP go down, the routes are withdrawn, and recover."""
+    try:
+        fanouthosts = request.getfixturevalue('fanouthosts')
+    except RunAnsibleModuleFail as e:
+        pytest.skip('No lab connection graph for the fanout: {}'.format(str(e).splitlines()[0][:120]))
+    bfd = bfd_cacl_allow
+    duthost = bfd.duthost
+    intf, peers, before = _link_down_target(bfd)
+    fanout_ports = []
+    for port in _ports_of(duthost, intf):
+        fanout, fanout_port = fanout_switch_port_lookup(fanouthosts, duthost.hostname, port)
+        pytest_require(fanout and fanout_port, 'No fanout switch port faces {} ({})'.format(port, intf))
+        fanout_ports.append((fanout, fanout_port))
+    logger.info('Shut down the fanout ports of {}: {}'.format(intf, [p for _, p in fanout_ports]))
+    try:
+        for fanout, fanout_port in fanout_ports:
+            fanout.shutdown(fanout_port)
+        _check_down_and_withdrawn(bfd, peers, before)
+    finally:
+        for fanout, fanout_port in fanout_ports:
+            fanout.no_shutdown(fanout_port)
+    _check_recovered(bfd, before)
+
+
+def test_last_lag_member_down(bfd_cacl_allow, ignore_bfd_down_logs):
+    """TC-5.2: Shut down all members of a PortChannel. BFD and BGP go down, the routes are withdrawn, and recover."""
+    bfd = bfd_cacl_allow
+    duthost = bfd.duthost
+    intf, peers, before = _link_down_target(bfd, portchannel=True)
+    members = _ports_of(duthost, intf)
+    pytest_require(members, '{} has no members'.format(intf))
+    logger.info('Shut down the members of {}: {}'.format(intf, members))
+    try:
+        duthost.shutdown_multiple(members)
+        _check_down_and_withdrawn(bfd, peers, before)
+    finally:
+        duthost.no_shutdown_multiple(members)
+    _check_recovered(bfd, before)
+
+
+@pytest.mark.parametrize('version', [4, 6])
+@pytest.mark.parametrize('variant', ['interface', 'local-address'])
+def test_static_peer(bfd_cacl_allow, ignore_bfd_down_logs, variant, version):
+    """
+    TC-8.1: A static single-hop peer comes Up as configured, and is deleted with its configuration. The BGP
+    registration of the peer is removed first, so that the session is only static. The EOS neighbor keeps the
+    session of its BGP neighbor BFD configuration.
+    """
+    bfd = bfd_cacl_allow
+    peer = _first_peer(bfd, version)
+    if variant == 'interface':
+        peer_cmd = 'peer {} interface {}'.format(peer.ip, peer.interface)
+        # Without local-address, bfdd uses the first address of the interface (bfd_session_get_key)
+        expected = {'interface': peer.interface, 'local': peer.local_addr}
+    else:
+        peer_cmd = 'peer {} local-address {}'.format(peer.ip, peer.local_addr)
+        expected = {'interface': None, 'local': peer.local_addr}
+    expected.update({'status': 'up', 'type': 'configured', 'multihop': False})
+    configured = False
+    bfd.disable_peer(peer)
+    try:
+        pytest_assert(wait_until(10, 1, 0, lambda: peer.ip not in bfd.sessions()),
+                      '{}: the session of BGP is not removed'.format(peer))
+        bfd.configure('bfd', peer_cmd, 'profile {}'.format(PROFILE))
+        configured = True
+        pytest_assert(wait_until(60, 2, 0, lambda: (bfd.session(peer) or {}).get('status') == 'up'),
+                      '{}: the static session is not Up: {}'.format(peer, bfd.session(peer)))
+        session = bfd.session(peer)
+        for field, value in expected.items():
+            pytest_assert(session.get(field) == value,
+                          '{}: {} is {}, expected {}'.format(peer, field, session.get(field), value))
+        bfd.configure('bfd', 'no ' + peer_cmd)
+        configured = False
+        pytest_assert(wait_until(10, 1, 0, lambda: peer.ip not in bfd.sessions()),
+                      '{}: the static session is not deleted'.format(peer))
+    finally:
+        if configured:
+            bfd.configure('bfd', 'no ' + peer_cmd)
+        bfd.enable_peer(peer)
+    bfd.wait_all_up(timeout=90, peers=[peer])
+
+
+BFD_PORT = 3784
+BFD_STATE_UP = 3
+# One invalid field per packet, in the order of the checks in bfd_recv_cb() (RFC 5880 section 6.8.6)
+INVALID_CONTROL_PACKETS = [
+    ('ttl-254', {'ttl': 254}),
+    ('version-0', {'version': 0}),
+    ('detect-mult-0', {'mult': 0}),
+    ('length-20', {'length': 20}),
+    ('m-bit', {'flags': 0x01}),
+    ('my-discr-0', {'my_discr': 0}),
+]
+
+
+def _bfd_control_packet(router_mac, src_mac, peer, session, invalid):
+    """A BFD control packet from the peer, with the DUT session id as Your Discriminator and one invalid field."""
+    fields = {'ttl': 255, 'version': 1, 'mult': 3, 'length': 24, 'flags': 0, 'my_discr': session['remote-id']}
+    fields.update(invalid)
+    payload = struct.pack('!BBBBIIIII', fields['version'] << 5, (BFD_STATE_UP << 6) | fields['flags'],
+                          fields['mult'], fields['length'], fields['my_discr'], session['id'], 1000000, 1000000, 0)
+    if peer.version == 4:
+        ip = IP(src=peer.ip, dst=peer.local_addr, ttl=fields['ttl'])
+    else:
+        ip = IPv6(src=peer.ip, dst=peer.local_addr, hlim=fields['ttl'])
+    return Ether(dst=router_mac, src=src_mac) / ip / UDP(sport=49152, dport=BFD_PORT) / payload
+
+
+@pytest.mark.parametrize('version', [4, 6])
+def test_invalid_control_packets(bfd_cacl_allow, ptfadapter, tbinfo, version):
+    """TC-8.2: Invalid control packets from PTF do not change the session, and are counted as bad input."""
+    bfd = bfd_cacl_allow
+    duthost = bfd.duthost
+    peer = _first_peer(bfd, version)
+    ptf_port = _ptf_port_of_peer(tbinfo, peer)
+    pytest_require(ptf_port is not None, '{}: the topology has no PTF port for {}'.format(peer, peer.name))
+    session = bfd.session(peer)
+    counters = bfd.counters()[peer.ip]
+    # FRR 10.7.1 reports controlPacketBadInput, FRR 10.4.1 does not
+    bad_input = 'controlPacketBadInput' in counters
+    router_mac = duthost.facts['router_mac']
+    src_mac = ptfadapter.dataplane.get_mac(0, ptf_port).decode()
+    not_counted = []
+    for name, invalid in INVALID_CONTROL_PACKETS:
+        bad_before = bfd.counters()[peer.ip].get('controlPacketBadInput')
+        logger.info('{}: send {} from PTF port {}'.format(peer, name, ptf_port))
+        testutils.send(ptfadapter, ptf_port, _bfd_control_packet(router_mac, src_mac, peer, session, invalid))
+        if bad_input and not wait_until(10, 1, 0, lambda: bfd.counters()[peer.ip]['controlPacketBadInput'] ==
+                                        bad_before + 1):
+            not_counted.append(name)
+    if not bad_input:
+        logger.info('This FRR version does not report controlPacketBadInput, the counter is not checked')
+    pytest_assert(bfd.bfdd_running(), 'bfdd is not running after the invalid control packets')
+    after = bfd.session(peer)
+    pytest_assert(after['status'] == 'up' and after['id'] == session['id'],
+                  '{}: session after the invalid control packets: {}'.format(peer, after))
+    pytest_assert(bfd.counters()[peer.ip]['session-down'] == counters['session-down'],
+                  '{}: session-down changed'.format(peer))
+    pytest_assert(not not_counted, '{}: controlPacketBadInput does not increase by 1 for {}'.format(peer, not_counted))
+
+
+@pytest.mark.parametrize('version', [4, 6])
+def test_session_change_log_and_counters(bfd_cacl_allow, ignore_bfd_down_logs, version):
+    """
+    TC-10.1 steps 1 to 3: with log-session-changes in the profile, F1 logs a Session-Change message out of Up with
+    reason control-expired and one back into Up. session-up increases by one, and session-down by at least one.
+    """
+    bfd = bfd_cacl_allow
+    duthost = bfd.duthost
+    peer = _first_peer(bfd, version)
+    iptables = 'ip6tables' if version == 6 else 'iptables'
+    rule = '-s {} -p udp -m multiport --dports {} -j DROP'.format(peer.ip, CACL_PORTS)
+    # bs_to_string(): "mhop:no peer:<ip> local:<ip>", then the vrf and the interface
+    key = r'mhop:no peer:{} local:{}[^\]]*'.format(re.escape(peer.ip), re.escape(peer.local_addr))
+    loganalyzer = LogAnalyzer(ansible_host=duthost, marker_prefix='bfd_bgp_session_change')
+    loganalyzer.match_regex = []
+    loganalyzer.expect_regex = [
+        r'.*Session-Change: \[{}\] up -> down reason:control-expired.*'.format(key),
+        r'.*Session-Change: \[{}\] (down|init) -> up.*'.format(key),
+    ]
+    # One message out of Up and one back into Up, so that a flap is not hidden
+    loganalyzer.expected_matches_target = 2
+    before = bfd.counters()[peer.ip]
+    bfd.apply_profile(extra=['log-session-changes'])
+    try:
+        pytest_assert(wait_until(10, 1, 0, lambda: (bfd.session(peer) or {}).get('log-session-changes')),
+                      '{}: log-session-changes is not set on the session'.format(peer))
+        marker = loganalyzer.init()
+        duthost.shell('sudo {} -I INPUT 1 {}'.format(iptables, rule))
+        went_down = wait_until(30, 1, 0, lambda: (bfd.session(peer) or {}).get('status') == 'down')
+        duthost.shell('sudo {} -D INPUT {}'.format(iptables, rule))
+        came_up = went_down and wait_until(90, 2, 0, lambda: (bfd.session(peer) or {}).get('status') == 'up')
+    finally:
+        duthost.shell('sudo {} -D INPUT {}'.format(iptables, rule), module_ignore_errors=True)
+        bfd.apply_profile(extra=['no log-session-changes'])
+    pytest_assert(went_down, '{}: BFD does not go down with F1'.format(peer))
+    pytest_assert(came_up, '{}: BFD does not come Up after F1 is removed'.format(peer))
+    bfd.wait_all_up(timeout=90)
+    after = bfd.counters()[peer.ip]
+    delta = {c: after[c] - before[c] for c in ('session-down', 'session-up')}
+    # session-down also counts Init to Down during the bring-up after F1 (plan: general rules of the test cases)
+    pytest_assert(delta['session-up'] == 1 and delta['session-down'] >= 1,
+                  '{}: counter changes {}, expected one Up and at least one Down'.format(peer, delta))
+    loganalyzer.analyze(marker)
+
+
+TECHSUPPORT_BFD_FILES = ['frr.bfd.peers', 'frr.bfd.peers.counters', 'frr.bfd.peers.json', 'frr.bfd.peers.counters.json']
+
+
+def test_techsupport_bfd_files(bfd_cacl_allow):
+    """TC-10.1 step 5: the techsupport archive contains the BFD files, and frr.bfd.peers.json has the sessions."""
+    bfd = bfd_cacl_allow
+    duthost = bfd.duthost
+    available = get_available_tech_support_files(duthost)
+    members, peers_json = [], ''
+    try:
+        result = duthost.shell('show techsupport -r --since="10 minutes ago"', module_ignore_errors=True)
+        new_files = get_new_techsupport_files_list(duthost, available)
+        if len(new_files) == 1:
+            members = duthost.shell("sudo tar -tzf {} | grep '/dump/frr\\.bfd\\.'".format(new_files[0]),
+                                    module_ignore_errors=True)['stdout_lines']
+            peers_json = duthost.shell("sudo tar -xzOf {} --wildcards '*/dump/frr.bfd.peers.json'".format(
+                new_files[0]), module_ignore_errors=True)['stdout']
+    finally:
+        for archive in get_new_techsupport_files_list(duthost, available):
+            duthost.shell('sudo rm -f {}'.format(archive), module_ignore_errors=True)
+    pytest_assert(result['rc'] == 0, 'show techsupport failed: {}'.format(result.get('stderr')))
+    pytest_assert(len(new_files) == 1, 'Expected one new techsupport archive: {}'.format(new_files))
+    logger.info('BFD files in the techsupport archive: {}'.format(members))
+    missing = [f for f in TECHSUPPORT_BFD_FILES if not any(m.endswith('/dump/' + f) for m in members)]
+    pytest_assert(not missing, 'The techsupport archive has no {}'.format(missing))
+    saved = set(p.get('peer') for p in json.loads(peers_json or '[]'))
+    pytest_assert(set(p.ip for p in bfd.peers) <= saved,
+                  'frr.bfd.peers.json does not have all sessions: {}'.format(sorted(saved)))
