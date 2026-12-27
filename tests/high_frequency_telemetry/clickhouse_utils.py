@@ -380,12 +380,15 @@ class LocalDeployment(Deployment):
         self.duthost.command("config feature state hft disabled")
 
     def remove(self):
-        self._stop()
-        pytest_assert(wait_until(90, 2, 0, lambda: not self.container()), "The hft container did not stop")
-        self.duthost.command("docker rm hft")
-        for option in ("CLICKHOUSE_CA_FILE", "CLICKHOUSE_PASSWORD_FILE"):
-            self.duthost.file(path=self.options[option], state="absent")
-        self.settings.restore()
+        try:
+            self._stop()
+            pytest_assert(wait_until(90, 2, 0, lambda: not self.container()), "The hft container did not stop")
+        finally:
+            # There is no container if the deployment failed before its start.
+            self.duthost.command("docker rm hft", module_ignore_errors=True)
+            for option in ("CLICKHOUSE_CA_FILE", "CLICKHOUSE_PASSWORD_FILE"):
+                self.duthost.file(path=self.options[option], state="absent")
+            self.settings.restore()
 
 
 class KubernetesDeployment(Deployment):
