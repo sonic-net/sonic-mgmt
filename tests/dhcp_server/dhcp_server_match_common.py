@@ -861,13 +861,18 @@ def cleanup_test_leases(duthost):
     macs = sorted(set(fields[1] for fields in _read_kea_lease_rows(duthost) if is_test_mac(fields[1])))
     if macs:
         lease_dir, lease_file = os.path.dirname(KEA_LEASE_FILE), os.path.basename(KEA_LEASE_FILE)
-        script = ("supervisorctl stop {prog} > /dev/null && cd {dir} && "
+        # Each file is replaced atomically, keeping its owner and mode, only after it was filtered completely.
+        # Any failure fails the command, but kea-dhcp4 is always started again.
+        script = ("rc=0; supervisorctl stop {prog} > /dev/null || rc=1; "
+                  "if [ $rc -eq 0 ] && cd {dir}; then "
                   "for f in {file} {file}.1 {file}.2 {file}.completed; do "
-                  "[ -f $f ] && awk -F, -v macs='{macs}' "
+                  "[ -f $f ] || continue; "
+                  "if awk -F, -v macs='{macs}' "
                   "'BEGIN {{ n = split(macs, m, \" \"); for (i = 1; i <= n; i++) drop[m[i]] = 1 }} !($2 in drop)' "
-                  "$f > $f.tmp; "
-                  "[ -f $f.tmp ] && cat $f.tmp > $f && rm -f $f.tmp; "
-                  "done; supervisorctl start {prog} > /dev/null").format(
+                  "$f > $f.tmp && chown --reference=$f $f.tmp && chmod --reference=$f $f.tmp && mv -f $f.tmp $f; "
+                  "then :; else rm -f $f.tmp; rc=1; fi; "
+                  "done; else rc=1; fi; "
+                  "supervisorctl start {prog} > /dev/null || rc=1; exit $rc").format(
                       prog=KEA_PROGRAM, dir=lease_dir, file=lease_file, macs=" ".join(macs))
         duthost.shell("docker exec {} bash -c {}".format(DHCP_SERVER_CONTAINER, shlex.quote(script)))
         pytest_assert(wait_until(30, 1, 0, lambda: get_kea_config_hash(duthost) is not None),
