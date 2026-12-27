@@ -25,6 +25,7 @@ from tests.high_frequency_telemetry.clickhouse_utils import (
     base64_of,
     find_words,
     last_report,
+    name_in_tables,
 )
 from tests.high_frequency_telemetry.counter_profiles import CounterObjectType, get_support_counter_list
 
@@ -49,15 +50,17 @@ def dut(duthosts, enum_rand_one_per_hwsku_hostname):
     state = duthost.get_feature_status()[0].get("hft")
     if state not in ("enabled", "disabled"):
         pytest.skip(f"The state of the hft feature is {state}")
-    if state == "enabled":
-        duthost.command("config feature state hft disabled")
-        pytest_assert(wait_until(90, 2, 0, lambda: not duthost.is_container_running("hft")), "hft did not stop")
-    # test_pretest.py disables the automatic restart of the containers, which test_crash needs.
     autorestart = duthost.get_container_autorestart_states()["hft"]
-    duthost.command("config feature autorestart hft enabled")
-    yield duthost
-    duthost.command(f"config feature autorestart hft {autorestart}")
-    duthost.command(f"config feature state hft {state}")
+    try:
+        if state == "enabled":
+            duthost.command("config feature state hft disabled")
+            pytest_assert(wait_until(90, 2, 0, lambda: not duthost.is_container_running("hft")), "hft did not stop")
+        # test_pretest.py disables the automatic restart of the containers, which test_crash needs.
+        duthost.command("config feature autorestart hft enabled")
+        yield duthost
+    finally:
+        duthost.command(f"config feature autorestart hft {autorestart}")
+        duthost.command(f"config feature state hft {state}")
 
 
 @pytest.fixture(scope="module")
@@ -129,11 +132,11 @@ def test_values(clickhouse, samples, export):
 
 def test_change_options(dut, clickhouse, samples, export):
     """New options take effect, and can be taken back. The default host name gets a suffix, because it is not unique."""
-    mac = dut.command("sonic-db-cli CONFIG_DB HGET DEVICE_METADATA|localhost mac")["stdout"]
-    other_name = f"sonic-{mac.replace(':', '').lower()}"
-    _, run = clickhouse.newest_sample()
+    other_name = name_in_tables(dut, "sonic")
+    _, run = clickhouse.newest_sample(other_name)  # From the other deployment
     export.deploy(clickhouse.password, CLICKHOUSE_SOURCE="sonic")
-    clickhouse.wait_for_new_run("", source=other_name)
+    clickhouse.wait_for_new_run(run, source=other_name)
+    _, run = clickhouse.newest_sample()
     export.undo()
     clickhouse.wait_for_new_run(run)
     check_new_samples(clickhouse, samples)

@@ -188,15 +188,14 @@ def check_k8s_state_db(duthost):
 
 def prepare_cert(duthost, vmhost):
     logger.info("Start to prepare cert for duthost join")
-    cert_path = f"{DUT_CERT_DIR}/restapiserver.crt"
-    key_path = f"{DUT_CERT_DIR}/restapiserver.key"
-    join_cert = vmhost.shell("docker exec minikube cat /var/lib/minikube/certs/apiserver.crt")
-    join_key = vmhost.shell("docker exec minikube cat /var/lib/minikube/certs/apiserver.key")
     # If the DUT has no certificates, the backup is an empty directory. Keep the backup of an interrupted run.
     duthost.shell(f"[ -d {DUT_CERT_BAK} ] || (mkdir -p {DUT_CERT_DIR} && mv {DUT_CERT_DIR} {DUT_CERT_BAK})")
     duthost.shell(f"mkdir -p {DUT_CERT_DIR}")
-    duthost.shell("echo -n '{}' > {}".format(join_cert["stdout"], cert_path))
-    duthost.shell("echo -n '{}' > {}".format(join_key["stdout"], key_path))
+    for suffix in ("crt", "key"):
+        # Keep the private key out of the logs.
+        content = vmhost.shell(f"docker exec minikube cat /var/lib/minikube/certs/apiserver.{suffix}", verbose=False)
+        duthost.copy(content=content["stdout"], dest=f"{DUT_CERT_DIR}/restapiserver.{suffix}", mode="0600",
+                     verbose=False)
     logger.info("Cert is ready")
 
 
@@ -238,7 +237,8 @@ def remove_node_ip_param(duthost):
     Creates a backup of the original file once (if not already present) so it can be restored.
     """
     logger.info("Forcing kubelet '--node-ip' to the DUT IPv4 management IP to match the IPv4-only minikube master")
-    duthost.shell(f"sudo cp {KUBELET_DEFAULT_CONFIG} {KUBELET_DEFAULT_CONFIG_BAK}", module_ignore_errors=True)
+    duthost.shell(f"[ -e {KUBELET_DEFAULT_CONFIG_BAK} ] || "
+                  f"sudo cp {KUBELET_DEFAULT_CONFIG} {KUBELET_DEFAULT_CONFIG_BAK}", module_ignore_errors=True)
     duthost.shell(f"sudo sed -i 's/--node-ip=::/--node-ip={duthost.mgmt_ip}/g' {KUBELET_DEFAULT_CONFIG}")
     duthost.shell("sudo systemctl daemon-reload")
     logger.info("Kubelet config '--node-ip' pinned to IPv4")

@@ -34,6 +34,14 @@ SERVER_PORT = 8443
 USER = "countersyncd"
 
 
+def name_in_tables(duthost, name):
+    """Return the name that countersyncd uses for this switch. It adds the MAC address to the default host name."""
+    if name != "sonic":
+        return name
+    mac = duthost.command("sonic-db-cli CONFIG_DB HGET DEVICE_METADATA|localhost mac")["stdout"]
+    return f"{name}-{mac.strip().replace(':', '').lower()}"
+
+
 class ClickHouse:
     """A server in the PTF container, with the tables and an account for the DUT."""
 
@@ -47,7 +55,7 @@ class ClickHouse:
         address = ptfhost.mgmt_ip
         self.url = f"https://{f'[{address}]' if ':' in address else address}:{SERVER_PORT}"
         # countersyncd names its counters after the switch.
-        self.source = duthost.command("hostname")["stdout"].strip()
+        self.source = name_in_tables(duthost, duthost.command("hostname")["stdout"].strip())
         self.program = f"{SERVER_DIR}/clickhouse"
         self.certificates = {name: TlsCertificateGenerator(server_ip=address).get_cert_bytes()
                              for name in ("trusted", "untrusted")}
