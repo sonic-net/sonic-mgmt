@@ -211,8 +211,14 @@ class Asic:
             pytest_assert(list(values) == sorted(values), f"{counter} decreased")
 
     def check_overview(self, clickhouse, first, last):
-        found = set(clickhouse.overview(self.counters, first, last))
-        pytest_assert(found == set(self.counters), f"Only these counters have an overview: {found}")
+        """The rows of every counter begin before the first sample, and reach the value of the last one."""
+        series = clickhouse.series(self.counters, first, last)
+        overview = clickhouse.overview(self.counters, first, last)
+        for counter in self.counters:
+            rows = overview.get(counter, [])
+            pytest_assert(rows and min(row["step_start_ns"] for row in rows) <= first
+                          and max(row["highest_value"] for row in rows) >= series[counter][-1][1],
+                          f"The overview of {counter} is not complete: {rows}")
 
 
 class Generator:
