@@ -543,16 +543,16 @@ def _remove_allow_list_frr(duthost, namespace):
         member = key.split('|')[2]
         (peer_groups if table == 'BGP_PEER_GROUP_AF' else neighbors).add(member)
         if original_in:
-            duthost.shell("{} CONFIG_DB HSET \"{}\" \"route_map_in@\" \"{}\"".format(
+            duthost.shell("{} --authenticate CONFIG_DB HSET \"{}\" \"route_map_in@\" \"{}\"".format(
                 db_cli, key, ','.join(original_in)))
         else:
-            duthost.shell('{} CONFIG_DB HDEL "{}" "route_map_in@"'.format(db_cli, key),
+            duthost.shell('{} --authenticate CONFIG_DB HDEL "{}" "route_map_in@"'.format(db_cli, key),
                           module_ignore_errors=True)
 
     # Delete created rows, referrers (ROUTE_MAP) first.
     order = {'ROUTE_MAP': 0, 'PREFIX': 1, 'PREFIX_SET': 2, 'COMMUNITY_SET': 3}
     for table, key in sorted(created_keys, key=lambda tk: order.get(tk[0], 9)):
-        duthost.shell('{} CONFIG_DB del "{}|{}"'.format(db_cli, table, key),
+        duthost.shell('{} --authenticate CONFIG_DB del "{}|{}"'.format(db_cli, table, key),
                       module_ignore_errors=True)
 
     # Rewrite the pre-existing rows we overwrote (delete-then-rewrite, not a merge).

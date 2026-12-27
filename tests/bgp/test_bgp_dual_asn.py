@@ -299,7 +299,7 @@ class BgpDualAsn:
         if duthost.get_frr_mgmt_framework_config():
             # Clear the native listen-range rows the test added.
             for ns in _frr_namespaces(duthost):
-                db_cli = "sonic-db-cli {}".format(namespace_cli_arg(ns)).rstrip()
+                db_cli = "sonic-db-cli {} --authenticate".format(namespace_cli_arg(ns) or "-s")
                 for prefix in list(self.peer_subnets) + list(self.peer_subnets_v6):
                     duthost.shell(
                         "{} CONFIG_DB del 'BGP_GLOBALS_LISTEN_PREFIX|default|{}'".format(
@@ -354,7 +354,7 @@ def bgp_peer_range_config_cleanup(duthost):
     if duthost.get_frr_mgmt_framework_config():
         # frrcfgd listen ranges live in BGP_GLOBALS_LISTEN_PREFIX; setup_env rollback restores them.
         for ns in _frr_namespaces(duthost):
-            db_cli = "sonic-db-cli {}".format(namespace_cli_arg(ns)).rstrip()
+            db_cli = "sonic-db-cli {} --authenticate".format(namespace_cli_arg(ns) or "-s")
             cmds = ('{cli} CONFIG_DB keys "BGP_GLOBALS_LISTEN_PREFIX|*" '
                     '| xargs -r -I{{}} {cli} CONFIG_DB del "{{}}"').format(cli=db_cli)
             output = duthost.shell(cmds)

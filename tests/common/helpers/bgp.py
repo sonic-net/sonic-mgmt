@@ -282,10 +282,10 @@ class BGPNeighbor(object):
         asichost.run_sonic_db_cli_cmd(
             "CONFIG_DB hset '{}' vrf_name default neighbor {} asn {} local_addr {} "
             "name {} admin_status up holdtime 10 keepalive 3 peer_group_name {}".format(
-                nbr_key, self.ip, self.asn, self.peer_ip, self.name, peer_group))
+                nbr_key, self.ip, self.asn, self.peer_ip, self.name, peer_group), authenticate=True)
         asichost.run_sonic_db_cli_cmd(
             "CONFIG_DB hset '{}' vrf_name default neighbor {} afi_safi {} "
-            "admin_status up soft_reconfiguration_in true".format(af_key, self.ip, self._afi_safi))
+            "admin_status up soft_reconfiguration_in true".format(af_key, self.ip, self._afi_safi), authenticate=True)
 
     def start_session(self):
         """Start the BGP session."""

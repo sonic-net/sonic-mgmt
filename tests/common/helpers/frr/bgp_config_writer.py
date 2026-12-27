@@ -274,7 +274,7 @@ def read_frr_inputs(duthost, namespace=None):
 
 def write_bgp_config(duthost, rows, namespace=None, delete=False):
     """Write (or with ``delete``, remove) bgpcfgd-format rows in the DUT's FRR config mode."""
-    db_cli = "sonic-db-cli {}".format(namespace_cli_arg(namespace)).rstrip()
+    db_cli = "sonic-db-cli {} --authenticate".format(namespace_cli_arg(namespace) or "-s")
     del_fields, peer_groups = {}, set()
     if duthost.get_frr_mgmt_framework_config():
         rows, del_fields, peer_groups = to_frr_rows(rows, *read_frr_inputs(duthost, namespace))
