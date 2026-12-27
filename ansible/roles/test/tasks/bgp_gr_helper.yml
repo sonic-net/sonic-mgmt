@@ -41,11 +41,11 @@
         test_match_file: routes_update_match.txt
 
     - name: Check whether orchagent has a LOGGER row before the test
-      command: "sonic-db-cli CONFIG_DB EXISTS 'LOGGER|orchagent'"
+      command: "sonic-db-cli -s CONFIG_DB EXISTS 'LOGGER|orchagent'"
       register: orchagent_logger_row
 
     - name: Save the orchagent log level before the test
-      command: "sonic-db-cli CONFIG_DB HGET 'LOGGER|orchagent' LOGLEVEL"
+      command: "sonic-db-cli -s CONFIG_DB HGET 'LOGGER|orchagent' LOGLEVEL"
       register: orchagent_logger_level
 
     - name: Set log level to INFO bo be able to catch route update messages from orchagent
@@ -100,12 +100,12 @@
 
     # An absent row means orchagent's default; drop the row the test created
     - name: Remove the orchagent LOGGER row if the test created it
-      command: "sonic-db-cli CONFIG_DB DEL 'LOGGER|orchagent'"
+      command: "sonic-db-cli -s --authenticate CONFIG_DB DEL 'LOGGER|orchagent'"
       when: orchagent_logger_row is defined and orchagent_logger_row.stdout | trim == "0"
 
     # A row the test found without LOGLEVEL gets the field removed again
     - name: Remove the LOGLEVEL the test added to an existing orchagent LOGGER row
-      command: "sonic-db-cli CONFIG_DB HDEL 'LOGGER|orchagent' LOGLEVEL"
+      command: "sonic-db-cli -s --authenticate CONFIG_DB HDEL 'LOGGER|orchagent' LOGLEVEL"
       when: >-
         orchagent_logger_row is defined and orchagent_logger_row.stdout | trim == "1" and
         orchagent_logger_level is defined and orchagent_logger_level is succeeded and
@@ -124,11 +124,11 @@
         test_expect_file: routes_update_expect.txt
 
     - name: Check whether orchagent has a LOGGER row before the test
-      command: "sonic-db-cli CONFIG_DB EXISTS 'LOGGER|orchagent'"
+      command: "sonic-db-cli -s CONFIG_DB EXISTS 'LOGGER|orchagent'"
       register: orchagent_logger_row
 
     - name: Save the orchagent log level before the test
-      command: "sonic-db-cli CONFIG_DB HGET 'LOGGER|orchagent' LOGLEVEL"
+      command: "sonic-db-cli -s CONFIG_DB HGET 'LOGGER|orchagent' LOGLEVEL"
       register: orchagent_logger_level
 
     - name: Set log level to INFO bo be able to catch route update messages from orchagent
@@ -180,12 +180,12 @@
 
     # An absent row means orchagent's default; drop the row the test created
     - name: Remove the orchagent LOGGER row if the test created it
-      command: "sonic-db-cli CONFIG_DB DEL 'LOGGER|orchagent'"
+      command: "sonic-db-cli -s --authenticate CONFIG_DB DEL 'LOGGER|orchagent'"
       when: orchagent_logger_row is defined and orchagent_logger_row.stdout | trim == "0"
 
     # A row the test found without LOGLEVEL gets the field removed again
     - name: Remove the LOGLEVEL the test added to an existing orchagent LOGGER row
-      command: "sonic-db-cli CONFIG_DB HDEL 'LOGGER|orchagent' LOGLEVEL"
+      command: "sonic-db-cli -s --authenticate CONFIG_DB HDEL 'LOGGER|orchagent' LOGLEVEL"
       when: >-
         orchagent_logger_row is defined and orchagent_logger_row.stdout | trim == "1" and
         orchagent_logger_level is defined and orchagent_logger_level is succeeded and

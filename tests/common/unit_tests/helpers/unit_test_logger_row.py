@@ -10,6 +10,7 @@ import fnmatch
 import shlex
 from importlib import util
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -58,9 +59,13 @@ class FakeDut(object):
             out = "\n".join(lines)
         elif "sonic-db-cli" in args:
             args = args[args.index("sonic-db-cli") + 1:]
-            if args[0] == "-n":
-                args = args[2:]
+            assert args[0] in ("-s", "-n"), "no Unix socket selected: " + cmd
+            args = args[1:] if args[0] == "-s" else args[2:]
+            authenticated = args[0] == "--authenticate"
+            if authenticated:
+                args = args[1:]
             db, op, key = args[0], args[1], args[2]
+            assert authenticated == (op in ("HSET", "HDEL", "DEL")), cmd
             table = self.db[db]
             if op == "KEYS":
                 out = "\n".join(k for k in sorted(table) if fnmatch.fnmatchcase(k, key))
@@ -83,7 +88,7 @@ NEW_IMAGE = {"state": {"LOGGER_TABLE|orchagent": dict(ROW)}}
 
 
 @pytest.mark.parametrize("image", [OLD_IMAGE, NEW_IMAGE], ids=["old_image", "new_image"])
-@pytest.mark.parametrize("db_cli", ["sonic-db-cli", "sonic-db-cli -n asic0", "docker exec swss sonic-db-cli"])
+@pytest.mark.parametrize("db_cli", ["sonic-db-cli -s", "sonic-db-cli -n asic0", "docker exec swss sonic-db-cli -s"])
 def test_restore_leaves_config_db_as_found(image, db_cli):
     dut = FakeDut(**image)
     before = {k: dict(v) for k, v in dut.db["CONFIG_DB"].items()}
@@ -196,10 +201,13 @@ def test_failed_branch_read_raises(fail):
         logger_row.save_logger_row(FakeDut(fail=[fail], **OLD_IMAGE), "orchagent")
 
 
-def test_failed_restore_write_does_not_raise():
+def test_failed_restore_write_does_not_raise(monkeypatch):
+    # A real record needs a field that only a conftest plugin adds for pytest.ini's log format.
+    monkeypatch.setattr(logger_row, "logger", Mock())
     dut = FakeDut(**NEW_IMAGE)
     saved = logger_row.save_logger_row(dut, "orchagent")
     logger_row.set_log_level(dut, "orchagent", "DEBUG")
     dut.broken = True
     logger_row.restore_logger_row(dut, saved)
     assert dut.db["CONFIG_DB"] == {"LOGGER|orchagent": {"LOGLEVEL": "DEBUG"}}
+    logger_row.logger.warning.assert_called_once()

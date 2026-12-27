@@ -14,6 +14,9 @@ the row existed or STATE_DB held LOGGER_TABLE keys.
 
 Every read raises on failure, so a failed read is never taken for an absent
 level or row.
+
+db_cli must select the local Unix socket (-s, or -n <namespace>): writes add
+--authenticate, which sonic-db-cli refuses over TCP.
 """
 
 import logging
@@ -29,12 +32,12 @@ def _db(duthost, db_cli, args, strict=False):
 def _restore_write(duthost, db_cli, args):
     """A teardown write: a failure is logged rather than raised, so the rest
     of the caller's cleanup still runs."""
-    res = duthost.shell("{} {}".format(db_cli, args), module_ignore_errors=True)
+    res = duthost.shell("{} --authenticate {}".format(db_cli, args), module_ignore_errors=True)
     if res.get("failed") or res.get("rc"):
         logger.warning("Restoring the LOGGER row failed: %s %s: %s", db_cli, args, res.get("stderr", ""))
 
 
-def logger_row_exists(duthost, component, db_cli="sonic-db-cli"):
+def logger_row_exists(duthost, component, db_cli="sonic-db-cli -s"):
     return _db(duthost, db_cli, "CONFIG_DB EXISTS 'LOGGER|{}'".format(component), strict=True) == "1"
 
 
@@ -45,7 +48,7 @@ def _state_has_logger_table(duthost, db_cli):
     return bool(_db(duthost, db_cli, "STATE_DB KEYS 'LOGGER_TABLE|*'", strict=True))
 
 
-def get_log_level(duthost, component, db_cli="sonic-db-cli", loglevel_cli="swssloglevel", default=None,
+def get_log_level(duthost, component, db_cli="sonic-db-cli -s", loglevel_cli="swssloglevel", default=None,
                   configured=None):
     """The component's current level: STATE_DB, then CONFIG_DB, then swssloglevel -p.
     A caller that already read the CONFIG_DB LOGLEVEL passes it as configured."""
@@ -64,7 +67,7 @@ def get_log_level(duthost, component, db_cli="sonic-db-cli", loglevel_cli="swssl
     return default
 
 
-def save_logger_row(duthost, component, db_cli="sonic-db-cli", loglevel_cli="swssloglevel", default=None):
+def save_logger_row(duthost, component, db_cli="sonic-db-cli -s", loglevel_cli="swssloglevel", default=None):
     """Record what restore_logger_row needs."""
     existed = logger_row_exists(duthost, component, db_cli)
     configured = _db(duthost, db_cli, "CONFIG_DB HGET 'LOGGER|{}' LOGLEVEL".format(component),
@@ -79,8 +82,8 @@ def save_logger_row(duthost, component, db_cli="sonic-db-cli", loglevel_cli="sws
     }
 
 
-def set_log_level(duthost, component, level, db_cli="sonic-db-cli"):
-    _db(duthost, db_cli, "CONFIG_DB HSET 'LOGGER|{}' LOGLEVEL {}".format(component, level), strict=True)
+def set_log_level(duthost, component, level, db_cli="sonic-db-cli -s"):
+    _db(duthost, db_cli, "--authenticate CONFIG_DB HSET 'LOGGER|{}' LOGLEVEL {}".format(component, level), strict=True)
 
 
 def restore_logger_row(duthost, saved):
