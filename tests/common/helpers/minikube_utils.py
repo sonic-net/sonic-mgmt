@@ -402,10 +402,16 @@ def minikube_for_dut(duthost, vmhost, creds):
         yield
 
 
+def get_k8s_node_name(duthost):
+    # SONiC joins with its configured hostname, which can differ from the name in the inventory. Kubelet registers node
+    # names in lowercase per RFC-1123, regardless of the DUT's actual hostname case.
+    hostname = duthost.command("sonic-db-cli CONFIG_DB HGET DEVICE_METADATA|localhost hostname")["stdout"]
+    return hostname.strip().lower()
+
+
 def trigger_join_and_check(duthost, vmhost):
     logger.info("Start to join duthost to k8s cluster and check the status")
-    # Kubelet registers node names in lowercase per RFC-1123, regardless of the DUT's actual hostname case.
-    k8s_node_name = duthost.hostname.lower()
+    k8s_node_name = get_k8s_node_name(duthost)
     duthost.shell(f"sudo config kube server ip {vmhost.mgmt_ip}")
     duthost.shell("sudo config kube server disable off")
     for _ in range(12):
@@ -419,8 +425,7 @@ def trigger_join_and_check(duthost, vmhost):
 
 def trigger_disjoin_and_check(duthost, vmhost):
     logger.info("Start to disjoin duthost from k8s cluster and check the status")
-    # Kubelet registers node names in lowercase per RFC-1123, regardless of the DUT's actual hostname case.
-    k8s_node_name = duthost.hostname.lower()
+    k8s_node_name = get_k8s_node_name(duthost)
     duthost.shell("sudo config kube server disable on")
     time.sleep(20)
     nodes = vmhost.shell(f"{NO_PROXY} minikube kubectl -- get nodes {k8s_node_name}", module_ignore_errors=True)

@@ -10,7 +10,7 @@ from natsort import natsorted
 
 from tests.common.cert_utils import TlsCertificateGenerator
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.helpers.minikube_utils import NO_PROXY
+from tests.common.helpers.minikube_utils import NO_PROXY, get_k8s_node_name
 from tests.common.helpers.sonic_db import redis_cli_argv
 from tests.common.utilities import wait_until
 from tests.high_frequency_telemetry.counter_profiles import CounterObjectType, get_support_counter_list
@@ -395,7 +395,7 @@ class KubernetesDeployment(Deployment):
     """Kubernetes starts the container, and a ConfigMap and a Secret configure it. The DUT is already a node."""
 
     def __init__(self, duthost, clickhouse, vmhost):
-        self.node = duthost.hostname.lower()
+        self.node = get_k8s_node_name(duthost)
         self.namespace = f"hft-{self.node}"  # Several testbeds can share a master
         super().__init__(duthost, clickhouse, "--filter label=io.kubernetes.container.name=hft "
                          f"--filter label=io.kubernetes.pod.namespace={self.namespace}",

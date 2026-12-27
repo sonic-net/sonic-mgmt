@@ -2,8 +2,8 @@ import logging
 import pytest
 
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.helpers.minikube_utils import NO_PROXY, minikube_for_dut, trigger_disjoin_and_check, \
-    trigger_join_and_check
+from tests.common.helpers.minikube_utils import NO_PROXY, get_k8s_node_name, minikube_for_dut, \
+    trigger_disjoin_and_check, trigger_join_and_check
 from tests.common.utilities import get_image_type
 from tests.common.utilities import wait_until
 
@@ -70,8 +70,7 @@ def setup_and_teardown(duthost, vmhost, creds):
 
 
 def _get_daemonset_pod_status(duthost, vmhost):
-    # Kubelet registers node names in lowercase per RFC-1123, regardless of the DUT's actual hostname case.
-    k8s_node_name = duthost.hostname.lower()
+    k8s_node_name = get_k8s_node_name(duthost)
     return vmhost.shell(
         f"{NO_PROXY} minikube kubectl -- get pods -l group={DAEMONSET_POD_LABEL} "
         f"--field-selector spec.nodeName={k8s_node_name}",
@@ -100,8 +99,7 @@ def _is_daemonset_container_absent(duthost):
 
 def deploy_daemonset_pod_and_check(duthost, vmhost):
     logger.info("Start to label node and check if the daemonset pod is deployed")
-    # Kubelet registers node names in lowercase per RFC-1123, regardless of the DUT's actual hostname case.
-    k8s_node_name = duthost.hostname.lower()
+    k8s_node_name = get_k8s_node_name(duthost)
     vmhost.shell(f"{NO_PROXY} minikube kubectl -- label node {k8s_node_name} {DAEMONSET_NODE_LABEL}=true")
     pytest_assert(
         wait_until(DAEMONSET_POD_TIMEOUT_SECOND, DAEMONSET_POD_CHECK_INTERVAL, 0,
@@ -116,8 +114,7 @@ def deploy_daemonset_pod_and_check(duthost, vmhost):
 
 def delete_daemonset_pod_and_check(duthost, vmhost):
     logger.info("Start to unlabel node and check if the daemonset pod is deleted")
-    # Kubelet registers node names in lowercase per RFC-1123, regardless of the DUT's actual hostname case.
-    k8s_node_name = duthost.hostname.lower()
+    k8s_node_name = get_k8s_node_name(duthost)
     vmhost.shell(f"{NO_PROXY} minikube kubectl -- label node {k8s_node_name} {DAEMONSET_NODE_LABEL}-")
     pytest_assert(
         wait_until(DAEMONSET_POD_TIMEOUT_SECOND, DAEMONSET_POD_CHECK_INTERVAL, 0,
