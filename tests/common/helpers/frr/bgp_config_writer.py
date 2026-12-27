@@ -5,7 +5,8 @@ import time
 import yaml
 
 from tests.common.helpers.frr.bgp_config_translation import (
-    DEFAULT_VRF, FrrTranslationError, _afi_safi, _apply_bbr, _bgp_asn, _build_listen_prefixes)
+    DEFAULT_IPV4_PEER_GROUP, DEFAULT_IPV6_PEER_GROUP, DEFAULT_VRF, FrrTranslationError, _afi_safi,
+    _apply_bbr, _bgp_asn, _build_listen_prefixes, _build_neighbors)
 
 CONSTANTS_FILE = "/etc/sonic/constants.yml"
 STAGING_FILE = "/tmp/bgp_config_writer.json"
@@ -226,9 +227,19 @@ def _peer_range_rows(rows, config_db, constants):
     return tables, {}, set()
 
 
+def _neighbor_rows(rows, config_db, constants):
+    """BGP_NEIGHBOR -> VRF-keyed neighbor and AF rows, bound to the peer-groups already in CONFIG_DB."""
+    route_maps = {key.split("|")[0] for key in config_db.get("ROUTE_MAP", {})}
+    neighbors, neighbor_af = _build_neighbors(
+        {"BGP_NEIGHBOR": rows}, DEFAULT_IPV4_PEER_GROUP, DEFAULT_IPV6_PEER_GROUP, route_maps,
+        peer_group_af=config_db.get("BGP_PEER_GROUP_AF"))
+    return {"BGP_NEIGHBOR": neighbors, "BGP_NEIGHBOR_AF": neighbor_af}, {}, set()
+
+
 _CONVERTERS = {
     "BGP_ALLOWED_PREFIXES": _allow_list_rows,
     "BGP_BBR": _bbr_rows,
+    "BGP_NEIGHBOR": _neighbor_rows,
     "BGP_PEER_RANGE": _peer_range_rows,
 }
 

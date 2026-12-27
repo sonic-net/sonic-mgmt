@@ -65,6 +65,22 @@ def test_allow_list_converts_to_policy_tables():
         "route_operation": "permit", "set_community_inline": ["5060:12345", "additive"]}
 
 
+def test_interface_neighbor_joins_the_unnumbered_peer_group():
+    config_db = {"BGP_PEER_GROUP_AF": {
+        "default|PEER_UNNUMBERED|" + af: {"route_map_in": ["IN_" + af], "route_map_out": ["OUT_" + af]}
+        for af in ("ipv4_unicast", "ipv6_unicast")}}
+    rows = {"BGP_NEIGHBOR": {"PortChannel101": {"asn": "65200", "name": "ARISTA01T1"}}}
+    tables, _, _ = to_frr_rows(rows, config_db, CONSTANTS)
+    nbr = {"vrf_name": "default", "neighbor": "PortChannel101", "admin_status": "up"}
+    assert tables == {
+        "BGP_NEIGHBOR": {"default|PortChannel101": dict(
+            nbr, asn="65200", name="ARISTA01T1", peer_group_name="PEER_UNNUMBERED")},
+        "BGP_NEIGHBOR_AF": {"default|PortChannel101|" + af: dict(
+            nbr, afi_safi=af, route_map_in=["IN_" + af], route_map_out=["OUT_" + af])
+            for af in ("ipv4_unicast", "ipv6_unicast")},
+    }
+
+
 def test_unconverted_table_raises():
     with pytest.raises(FrrTranslationError):
-        to_frr_rows({"BGP_NEIGHBOR": {"10.0.0.1": {}}}, CONFIG_DB, CONSTANTS)
+        to_frr_rows({"BGP_MONITORS": {"10.0.0.1": {}}}, CONFIG_DB, CONSTANTS)
