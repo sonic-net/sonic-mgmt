@@ -5,6 +5,7 @@
 | Rev | Date       | Author         | Change Description           |
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/27/2026 | Khozema Miyaji | Initial version of test plan |
+| 0.2 | 12/28/2026 | Khozema Miyaji | Review changes: the [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581), [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641) and [sonic-mgmt#30185](https://github.com/sonic-net/sonic-mgmt/pull/30185) rows describe what those PRs check; TC-4.1 to TC-4.3 name the [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) checks that they repeat; TC-1.1 no longer runs `show fdb mac-sync-mode`; TC-2.3 removed until Q4 is answered; TC-5.1 folded into TC-5.2 (one restart on the rig); group 8 added (EVPN multihoming over FPM on `dualtor-aa`, module 4), with R4 now covered by TC-8.2; dualtor skip limited to modules 2 and 3. The other test case IDs are unchanged |
 
 ## Table of Contents
 
@@ -60,7 +61,8 @@ The feature is merged on master and on `202611`. sonic-mgmt has no test for it a
 5. a bgp restart in fpm mode keeps the remote MACs that zebra sends again and withdraws the others (master);
 6. a mode switch with remote MACs in APPL_DB hands them over between fpmsyncd and fdbsyncd;
 7. a swss warm restart keeps the remote MAC rows in fpm mode and reconciles them in kernel mode;
-8. every test case leaves the DUT with its original mode, configuration and services.
+8. on a two-leaf EVPN multihoming testbed in fpm mode, a MAC that only the ES peer has, a give-back while the peer keeps the MAC, and a BGP withdraw while the MAC is still local leave zebra, STATE_DB and APPL_DB as the code expects;
+9. every test case leaves the DUT with its original mode, configuration and services.
 
 ## Feature Overview
 
@@ -113,6 +115,8 @@ STATE_DB FDB_SYNC|global
 | S16 | [sonic-swss-common common/logger.cpp](https://github.com/sonic-net/sonic-swss-common/blob/83af2430bab45108cf60c29165bacb2d580bccbc/common/logger.cpp#L118-L179) | `LOGGER\|<daemon>` table: default level written when absent |
 | S17 | [sonic-mgmt#28581 test_vxlan_evpn_l2.py](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L1-L99) (open) | The EVPN L2 rig that groups 4 and 6 and TC-5.2 reuse |
 | S18 | [sonic-swss fpmsyncd/macsync.cpp at 202611](https://github.com/sonic-net/sonic-swss/blob/77f2a9c663ed60c3da00e71e604d0d211f56263d/fpmsyncd/macsync.cpp) and [fdbsync.cpp at 202611](https://github.com/sonic-net/sonic-swss/blob/77f2a9c663ed60c3da00e71e604d0d211f56263d/fdbsyncd/fdbsync.cpp) | The `202611` code (see the branch table) |
+| S19 | [sonic-mgmt#29641 evpn_mh_test_plan.md](https://github.com/sonic-net/sonic-mgmt/blob/bd47c21c0b875ee5211aa7f725776b705d5e1656/docs/testplan/evpn_mh/evpn_mh_test_plan.md) and [sonic-mgmt#29067 tests/evpn_mh/conftest.py](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/conftest.py) (both open) | The `dualtor-aa` EVPN multihoming setup and the `--evpn-mh-mac-over-fpm` fixtures that group 8 reuses |
+| S20 | [FRR zebra/zebra_evpn_mac.c](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c) and [zebra_evpn.c](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn.c) | MACs synced from an ES peer: flags, hold timer, JSON fields (group 8) |
 
 ### Behavior taken from the code
 
@@ -140,6 +144,10 @@ STATE_DB FDB_SYNC|global
 | When zebra rereads the local MACs (L2VNI added, `advertise-all-vni`), the module gives them back: INFO `fpm_hw_macs_give_back: gave zebra <n> MAC(s) the hardware has` | [dplane_fpm_sonic.c L1385-L1423](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1385-L1423), [patch 0127 L48-L53](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/patch/0127-zebra-let-a-dataplane-module-learn-local-MACs.patch#L48-L53) |
 | zebra logs INFO to syslog | [daemons.common.conf.j2 L8-L9](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/dockers/docker-fpm-frr/frr/common/daemons.common.conf.j2#L8-L9) |
 | `show evpn mac vni <vni> mac <mac> json` prints `{}` when EVPN is off or the MAC is not there. A local MAC has `type` `local`, `intf`, `ifindex`, `vlan`; a remote MAC `type` `remote` and `remoteVtep`; `stickyMac` only for a sticky MAC | [zebra_vxlan.c L3604-L3644](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_vxlan.c#L3604-L3644), [zebra_evpn_mac.c L623-L652](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c#L623-L652) |
+| A MAC on an Ethernet Segment prints `esi`, and `intf` is the access port of the local ES. A MAC that zebra has only from an ES peer's Type-2 route is `type` `local` with `peerActive` (or `peerProxy`) and `localInactive`; `peerActiveHold` is printed while the hold timer runs | [zebra_evpn_mac.c L319-L334](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c#L319-L334), [L676-L691](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c#L676-L691), [L1700-L1715](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c#L1700-L1715) |
+| When an ES peer withdraws the Type-2 route of a MAC that zebra has as local, zebra keeps the MAC local, clears `peerProxy`, and starts the hold timer when `peerActive` is set. The hold time is `macHoldtime` in `show evpn json`, 1080 s by default. In fpm mode zebra runs with `--kernel-mac-ext-learn`: a local-inactive MAC that is no longer static is flushed at the withdraw, and at the timer's expiry a local-inactive MAC is flushed while an active one only loses `peerActive` | [patch 0034 L110-L130](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/patch/0034-zebra-mac-sync-update-del-expiry-in-extern_learn-mod.patch#L110-L130), [patch 0127 L168-L182](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/patch/0127-zebra-let-a-dataplane-module-learn-local-MACs.patch#L168-L182), [zebra_evpn.c L1631-L1633](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn.c#L1631-L1633), [zebra_evpn_mac.c L1592-L1612](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c#L1592-L1612), [zebra_evpn_mh.c L3591](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mh.c#L3591-L3591), [zebra_evpn_mh.h L276](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mh.h#L276-L276) |
+| `dplane_fpm_sonic` sends zebra's MACs to fpmsyncd only when they are remote, so a local MAC, or one that zebra has from an ES peer, writes no `VXLAN_FDB_TABLE` row | [dplane_fpm_sonic.c L3950-L3957](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L3950-L3957) |
+| When zebra writes the kernel entry of a MAC that it holds local-inactive, or removes the entry of a MAC that the hardware still has, the module gives the MAC back to zebra (per-MAC line at debug only). When the hardware loses a MAC that an ES peer still advertises, zebra keeps it local-inactive | [dplane_fpm_sonic.c L1285-L1330](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1285-L1330), [L1044-L1049](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1044-L1049), [L1093-L1125](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1093-L1125) |
 | The bgp service allows 3 starts in 1200 s | [bgp.service.j2 L13-L14](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/files/build_templates/per_namespace/bgp.service.j2#L13-L14) |
 
 ## Existing Coverage and Gap Analysis
@@ -151,33 +159,35 @@ STATE_DB FDB_SYNC|global
 | [sonic-utilities tests/fdb_mac_sync_mode_test.py](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/tests/fdb_mac_sync_mode_test.py) and [multi_asic_fdb_mac_sync_mode_test.py](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/tests/multi_asic_fdb_mac_sync_mode_test.py) | CLI and `show` output with mocked DBs, YANG check of a saved file, namespaces | A real `config reload` and the restart that applies the mode |
 | [sonic-buildimage fpm_mac_test.c](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/tests/fpm_mac_test.c) | Encoding and decoding of MAC messages in `dplane_fpm_sonic` | zebra state, give-back, held MACs |
 | `tests/fdb/` in sonic-mgmt | Local learning, aging, flush and MAC move in kernel mode (the default) | Any `mac_sync_mode`, any EVPN |
-| [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) (open) | EVPN L2 with FRR leaves. Only `test_remote_mac_replaced_by_local` sets `fpm`, on hardware only, and skips when no mode is published ([L94-L99](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L94-L99)) | The mode itself, local MACs to zebra, the stale sweep, mode switches, warm restart |
-| [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641) (open) | Test plan for EVPN multihoming | `mac_sync_mode` |
-| [sonic-mgmt#30185](https://github.com/sonic-net/sonic-mgmt/pull/30185) (open) | Test plan for L3 EVPN multihoming neighbor sync. Its N5 puts `mac_sync_mode` out of scope | `mac_sync_mode` |
+| [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) (open) | EVPN L2 with FRR leaves, in the mode that the DUT runs (`kernel` unless it is set); the module has no option to run in fpm mode. `test_type2_remote_mac` ([L486-L553](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L486-L553)) checks the APPL_DB `remote_vtep`, the ASIC entry and the traffic of `MAC_R1` and `MAC_R2`, and the withdraw of `MAC_R1`: TC-4.1 (both modes) and TC-4.3 (fpm mode) repeat the APPL_DB and ASIC_DB checks. `test_sticky_remote_mac_not_displaced_by_local_learn` ([L765-L804](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L765-L804)) adds `MAC_STICKY` and checks that it stays on l1 when H0 sources frames from it, without reading APPL_DB or zebra: TC-4.2 repeats the add. Only `test_remote_mac_replaced_by_local` (TC-4.4) sets `fpm`, through its `fpm_mac_sync` fixture ([L815-L866](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L815-L866)), on hardware only, and skips when no mode is published ([L94-L99](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L94-L99)). The fixture reads the STATE_DB mode and the zebra option after the bgp restart, as TC-2.1 does on any topology | The mode itself; in fpm mode the fpmsyncd and fdbsyncd lines, the APPL_DB `type` and `vni`, the zebra view, VNI removal; local MACs to zebra, the stale sweep, mode switches, warm restart. Its `test_neigh_resolve_after_mac_age_out` ([L1364-L1449](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L1364-L1449)) fails when orchagent does not resolve the neighbor after an age-out, so in fpm mode it would pin N4 rather than answer Q2 |
+| [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641) (open), code in [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067) (open) | Test plan for EVPN multihoming on `dualtor-aa`, Cisco-8000 only ([L136-L138](https://github.com/sonic-net/sonic-mgmt/blob/bd47c21c0b875ee5211aa7f725776b705d5e1656/docs/testplan/evpn_mh/evpn_mh_test_plan.md#L136-L138)). With `--evpn-mh-mac-over-fpm` ([L146-L153](https://github.com/sonic-net/sonic-mgmt/blob/bd47c21c0b875ee5211aa7f725776b705d5e1656/docs/testplan/evpn_mh/evpn_mh_test_plan.md#L146-L153), [L175-L176](https://github.com/sonic-net/sonic-mgmt/blob/bd47c21c0b875ee5211aa7f725776b705d5e1656/docs/testplan/evpn_mh/evpn_mh_test_plan.md#L175-L176)) the suite sets `config fdb mac-sync-mode fpm` on both ToRs, runs `config save -y`, restarts bgp, and checks that zebra runs `-M dplane_fpm_sonic` and `--kernel-mac-ext-learn` and that the FPM socket on port 2620 is connected, then runs the same 13 cases ([mac_sync.py L117-L159](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/mac_sync.py#L117-L159), [L221-L247](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/mac_sync.py#L221-L247), [conftest.py L248-L259](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/conftest.py#L248-L259)). Its FPM run is still to be reported ([L418-L419](https://github.com/sonic-net/sonic-mgmt/blob/bd47c21c0b875ee5211aa7f725776b705d5e1656/docs/testplan/evpn_mh/evpn_mh_test_plan.md#L418-L419)) | The STATE_DB running mode, the fpmsyncd lines, the zebra MAC flags and `VXLAN_FDB_TABLE`: none of the 13 cases reads them. Give-back, MACs that only the ES peer has, and a withdraw while the MAC is still local (group 8) |
+| [sonic-mgmt#30185](https://github.com/sonic-net/sonic-mgmt/pull/30185) (open) | Test plan for L3 EVPN multihoming neighbor sync on `L3EvpnMH`, which always runs fpm. At its rev 0.3 its N5 makes each pin check in fpm mode pass/fail on the APPL_DB `VXLAN_FDB_TABLE:Vlan<vid>:<host-mac>` row (`ifname` the bond) and the ASIC entry, and a diagnostic only in kernel mode ([L181](https://github.com/sonic-net/sonic-mgmt/blob/25ab3c6d258c956950af4df0569059c9f0c8d323/docs/testplan/evpn/EVPN-L3MH-Neighbor-Sync-test-plan.md#L181-L181), [L252](https://github.com/sonic-net/sonic-mgmt/blob/25ab3c6d258c956950af4df0569059c9f0c8d323/docs/testplan/evpn/EVPN-L3MH-Neighbor-Sync-test-plan.md#L252-L252)); TC-2.2 and TC-2.3 check the row while the sync lasts and after it ends ([L317-L333](https://github.com/sonic-net/sonic-mgmt/blob/25ab3c6d258c956950af4df0569059c9f0c8d323/docs/testplan/evpn/EVPN-L3MH-Neighbor-Sync-test-plan.md#L317-L333)). It owns R6 | Setting `mac_sync_mode`: the subtype fixes it |
 
 Gaps that this plan covers:
 
 - **G1:** no device test applies a mode: zebra command line, STATE_DB, fpmsyncd and fdbsyncd after a bgp restart (groups 1, 2).
 - **G2:** no device test of the YANG check in `config reload` for `FDB_SYNC` (TC-1.5, TC-1.6).
 - **G3:** no device test sends local MACs to zebra over FPM: dynamic, static (sticky), deleted, on a port that is down, give-back (group 3).
-- **G4:** no device test of remote MACs from fpmsyncd to APPL_DB and ASIC_DB, sticky, withdraw, VNI removal (group 4).
+- **G4:** no device test of remote MACs from fpmsyncd to APPL_DB and ASIC_DB, sticky, withdraw, VNI removal (group 4). [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) checks the APPL_DB `remote_vtep` and the ASIC entry in the mode that the DUT runs (see the TC-4.1 to TC-4.3 overlap notes).
 - **G5:** no device test of the resynchronization after a bgp restart in fpm mode (group 5).
 - **G6:** no device test of a mode switch with remote MACs in APPL_DB (group 6).
 - **G7:** no device test of a swss warm restart in each mode (group 7).
-- **G8:** no sonic-buildimage config-engine test checks `--kernel-mac-ext-learn` on the zebra command line (N8). TC-1.5, TC-2.1 to TC-2.4 read the command line on the DUT.
+- **G8:** no sonic-buildimage config-engine test checks `--kernel-mac-ext-learn` on the zebra command line (N8). TC-1.5, TC-2.1, TC-2.2 and TC-2.4 read the command line on the DUT.
+- **G9:** no device test reads zebra, STATE_DB or APPL_DB for multihomed MACs in fpm mode: a MAC that only the ES peer has, a give-back while the peer keeps the MAC, a BGP withdraw while the MAC is still local (group 8). The [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641) suite checks the zebra options and the FPM connection, and its 13 cases read none of these.
 
 ## Scope
 
 In scope:
 
 - Single-homed EVPN-VXLAN L2 on `t0` and on the EVPN L2 rig, in both modes.
+- Two-leaf EVPN multihoming in fpm mode on `dualtor-aa`, with the setup of [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641) (group 8): a MAC that only the ES peer has, a give-back while the peer keeps the MAC, and a BGP withdraw while the MAC is still local. The HLD names multihoming as the primary target (S1 L445-L447) and lists these cases (S1 L476-L477, L487-L490).
 - CLI, YANG, `config reload`, the `L3EvpnMH` subtype, multi-ASIC namespaces.
 - Apply by bgp restart, resynchronization after a bgp restart, mode switch, swss warm restart.
 - Every log line that the steps check, at the level the code writes it.
 
 Out of scope:
 
-- EVPN multihoming (Ethernet Segments, L2 nexthop groups, `ifname` rows): see [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641). The HLD names multihoming as the primary target (S1 L445-L447), and its system tests (S1 L474-L482) need a two-leaf multihoming testbed. TC-6.1 checks only that no ES row is removed on a single-homed DUT.
+- The other EVPN multihoming cases of the HLD (S1 L476-L482): ageing (N4, Q2), a move between Ethernet Segments, remote MACs behind an ES (L2 nexthop groups), ES link failure, and failover at scale. [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641) checks the traffic of ES link failures in its test cases 6, 8 and 11 ([L277-L364](https://github.com/sonic-net/sonic-mgmt/blob/bd47c21c0b875ee5211aa7f725776b705d5e1656/docs/testplan/evpn_mh/evpn_mh_test_plan.md#L277-L364)), with the same pass criteria in both modes ([L153](https://github.com/sonic-net/sonic-mgmt/blob/bd47c21c0b875ee5211aa7f725776b705d5e1656/docs/testplan/evpn_mh/evpn_mh_test_plan.md#L153-L153)). Group 8 runs in fpm mode only; kernel mode on `dualtor-aa` is the [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641) default run. TC-6.1 checks only that no ES row is removed on a single-homed DUT.
 - `L3EvpnMH` neighbor sync: see [sonic-mgmt#30185](https://github.com/sonic-net/sonic-mgmt/pull/30185). TC-1.4 and TC-2.4 check only the mode that the subtype selects.
 - MCLAG in fpm mode. The HLD says that it is not covered (S1 L448-L451).
 - Warm reboot, fast reboot, and an FPM connection drop without a restart. The HLD calls their reconciliation future scope (S1 L420-L435).
@@ -191,14 +201,14 @@ All notes come from the code at the pinned SHAs (see [References](#references)).
 
 | # | Behavior | Affected test cases | Tracking |
 | - | -------- | ------------------- | -------- |
-| N1 | The HLD shows `show fdb mac-sync-mode` (S1 L377, L384-L391). The image has only `show mac sync-mode` ([show/main.py L1323-L1346](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/show/main.py#L1323-L1346)). | TC-1.1 | Q1 |
+| N1 | The HLD shows `show fdb mac-sync-mode` (S1 L377, L384-L391). The image has only `show mac sync-mode` ([show/main.py L1323-L1346](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/show/main.py#L1323-L1346)). | TC-1.1 runs `show mac sync-mode`. No case checks that `show fdb mac-sync-mode` is absent, so that the answer to Q1 does not fail a test | Q1 |
 | N2 | `show mac sync-mode` prints two lines, `Configured: <mode>` and `Running: <mode>`, and the note `The configured mode takes effect when the bgp container restarts.` when they differ. `Running` is `unknown` while STATE_DB has no mode ([L1317-L1320](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/show/main.py#L1317-L1320)). The HLD shows one word (S1 L384-L391). | TC-1.1, TC-1.2 | Q1 |
-| N3 | A value other than `kernel` and `fpm` can be written to CONFIG_DB with `sonic-db-cli` (the CLI and YANG refuse it). fpmsyncd, fdbsyncd and the supervisord template then run kernel mode, `show` prints the value as `Configured`, and the next `config reload` of a file that holds it fails the YANG check. | TC-1.6, TC-2.3 | Q4 |
+| N3 | A value other than `kernel` and `fpm` can be written to CONFIG_DB with `sonic-db-cli` (the CLI and YANG refuse it). fpmsyncd, fdbsyncd and the supervisord template then run kernel mode, `show` prints the value as `Configured`, and the next `config reload` of a file that holds it fails the YANG check. | TC-1.6. No case runs a bgp restart with such a value until Q4 is answered | Q4 |
 | N4 | In fpm mode, fdborch still asks for a neighbor resolve when a MAC ages out ([fdborch.cpp L880-L900](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/orchagent/fdborch.cpp#L880-L900), [neighorch.cpp L430-L452](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/orchagent/neighorch.cpp#L430-L452)). The HLD says that it does not (S1 L268-L269, L469-L470). This plan does not test aging. | None | Q2 |
-| N5 | fdbsyncd follows the STATE_DB mode that fpmsyncd publishes, not CONFIG_DB, and holds a change during a swss warm restart until its reconciliation is done ([fdbsync.cpp L147-L200](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fdbsyncd/fdbsync.cpp#L147-L200)). The HLD says that fdbsyncd follows `mac_sync_mode` (S1 L360). | TC-2.1 to TC-2.4, group 7 | None |
-| N6 | The HLD calls reconciliation after a restart future scope (S1 L136-L137, L333-L334, L427-L429). On master, fpmsyncd withdraws the remote rows that zebra does not send again after a connect ([sonic-swss#5112](https://github.com/sonic-net/sonic-swss/pull/5112)). `202611` does not have it. | TC-5.1, TC-5.2 | Q3 |
+| N5 | fdbsyncd follows the STATE_DB mode that fpmsyncd publishes, not CONFIG_DB, and holds a change during a swss warm restart until its reconciliation is done ([fdbsync.cpp L147-L200](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fdbsyncd/fdbsync.cpp#L147-L200)). The HLD says that fdbsyncd follows `mac_sync_mode` (S1 L360). | TC-2.1, TC-2.2, TC-2.4, group 7 | None |
+| N6 | The HLD calls reconciliation after a restart future scope (S1 L136-L137, L333-L334, L427-L429). On master, fpmsyncd withdraws the remote rows that zebra does not send again after a connect ([sonic-swss#5112](https://github.com/sonic-net/sonic-swss/pull/5112)). `202611` does not have it. | TC-5.2 | Q3 |
 | N7 | When zebra reconnects to a running fpmsyncd (zebra restarts alone), fpmsyncd does not send the local MACs again ([macsync.cpp L300-L309](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/macsync.cpp#L300-L309)). A bgp restart restarts both, so the tests use it. [sonic-swss#5285](https://github.com/sonic-net/sonic-swss/pull/5285) (open) sends them again on every reconnect; TC-3.8 expects the same lines with it. | TC-3.8 | [sonic-swss#5285](https://github.com/sonic-net/sonic-swss/pull/5285) |
-| N8 | No sonic-buildimage config-engine test renders the supervisord template with `FDB_SYNC` (HLD testing item S1 L472). | TC-2.1 to TC-2.4 | None |
+| N8 | No sonic-buildimage config-engine test renders the supervisord template with `FDB_SYNC` (HLD testing item S1 L472). | TC-2.1, TC-2.2, TC-2.4 | None |
 | N9 | `config fdb` has `-n` (required on a multi-ASIC device). On a single-ASIC device, `-n` accepts only the empty namespace, so `-n asic99` fails with exit code 2 ([multi_asic.py L101-L105](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/utilities_common/multi_asic.py#L101-L105)). The `show mac` namespace callback does not call `is_multi_asic()` ([L136-L140](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/utilities_common/multi_asic.py#L136-L140)), so a bad name reaches `sync-mode`, which fails with `Unknown Namespace asic99` and exit code 2 ([L244-L253](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/utilities_common/multi_asic.py#L244-L253)). | TC-1.3, TC-1.7 | None |
 | N10 | A switch to kernel removes the remote rows on local ES ports (`ifname` rows) from APPL_DB ([fdbsync.cpp L213-L303](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fdbsyncd/fdbsync.cpp#L213-L303)). The HLD says that no state is carried across a mode change (S1 L412-L413). | TC-6.1 | None |
 | N11 | In fpm mode the kernel entry of a local MAC is written by zebra, and [sonic-buildimage#31284](https://github.com/sonic-net/sonic-buildimage/pull/31284) (open) changes its flags. The plan reads zebra, not the kernel, in fpm mode. | Group 3 | [sonic-buildimage#31284](https://github.com/sonic-net/sonic-buildimage/pull/31284) |
@@ -219,14 +229,17 @@ Differences between the HLD and the implementation. These are documentation diff
 
 | Topology | Use |
 | -------- | --- |
-| `t0` KVM (`vs`) | Groups 1 (except TC-1.7), 2, 3 (except TC-3.7), 7 and TC-5.1. Groups 4 and 6 and TC-5.2 with the rig (except TC-4.4) |
-| `t0` hardware | All test cases except TC-1.7 |
+| `t0` KVM (`vs`) | Groups 1 (except TC-1.7), 2, 3 (except TC-3.7) and 7. Groups 4, 5 and 6 with the rig (except TC-4.4) |
+| `t0` hardware | All test cases except TC-1.7 and group 8 |
 | `t1-lag` (KVM and hardware) | Groups 1 (except TC-1.7) and 2 (no VLAN, so no local MAC) |
 | `t0-vpp`, `t1-lag-vpp` | Groups 1 (except TC-1.7) and 2. The VXLAN tests of the VPP jobs ([pr_test_scripts.yaml L763-L776](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/.azure-pipelines/pr_test_scripts.yaml#L763-L776), [L935-L939](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/.azure-pipelines/pr_test_scripts.yaml#L935-L939)) use no BGP EVPN, and the rig has no VPP case, so this plan does not run groups 3 to 7 there (Q6) |
 | `multi-asic-t1-lag` (KVM) | TC-1.7 only |
-| `t2`, `lt2` (single-ASIC) | Groups 4 and 6 and TC-5.2, which the rig of [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) supports |
+| `t2`, `lt2` (single-ASIC) | Groups 4, 5 and 6, which the rig of [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) supports |
+| `dualtor-aa` hardware, Cisco-8000 | Group 8 only, in fpm mode, with the setup of [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641) and the fixtures of [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067), which skip any other topology name and any ToR that is not `cisco-8000` ([conftest.py L97-L124](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/conftest.py#L97-L124)) |
 
-Groups 4 and 6 and TC-5.2 need the rig: two FRR containers on the test server, with eBGP `ipv4` and `l2vpn evpn` to the DUT. The rig takes two VLAN members as routed ports and maps VLAN 2100 to VNI 12100 and VLAN 2101 to VNI 12101 ([L210-L238](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L210-L238)). Leaf `l1` (VTEP `10.255.91.1`) serves both VNIs and leaf `l2` (VTEP `10.255.92.1`) serves VNI 12100 only.
+Groups 4, 5 and 6 need the rig: two FRR containers on the test server, with eBGP `ipv4` and `l2vpn evpn` to the DUT. The rig takes two VLAN members as routed ports and maps VLAN 2100 to VNI 12100 and VLAN 2101 to VNI 12101 ([L210-L238](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L210-L238)). Leaf `l1` (VTEP `10.255.91.1`) serves both VNIs and leaf `l2` (VTEP `10.255.92.1`) serves VNI 12100 only.
+
+Group 8 uses the `dualtor-aa` roles of [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641) ([L117-L123](https://github.com/sonic-net/sonic-mgmt/blob/bd47c21c0b875ee5211aa7f725776b705d5e1656/docs/testplan/evpn_mh/evpn_mh_test_plan.md#L117-L123)): PE1 is the upper ToR and PE2 the lower ToR; H1 is dual-homed on Ethernet Segment ES-H1 through server pair 0 on PE1 and pair 27 on PE2 (`PortChannel105`, VLAN 10); VLAN 10 maps to L2VNI 5010; the PTF sends the host frames. The virtual dual-ToR of [sonic-mgmt#28213](https://github.com/sonic-net/sonic-mgmt/pull/28213) (open) adds a testbed README and the topology file `topo_evpn-mh-dualtor.yml` at its head, with no test; the [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067) fixtures accept only the topology name `dualtor-aa` ([topology.py L15](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/topology.py#L15-L15), [L70-L72](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/topology.py#L70-L72)), so group 8 does not run there.
 
 TC-3.7 and TC-4.4 run on hardware only. The vs SAI that the pinned sonic-buildimage master and `202611` build keys a learned MAC by MAC and VLAN, and only refreshes the timestamp when the MAC comes in on another port ([sonic-sairedis SwitchStateBaseFdb.cpp L517-L531](https://github.com/sonic-net/sonic-sairedis/blob/72a1b69deb871b7cedbd4c450cf5a7c457787904/vslib/SwitchStateBaseFdb.cpp#L517-L531), [FdbInfo.cpp L106-L120](https://github.com/sonic-net/sonic-sairedis/blob/72a1b69deb871b7cedbd4c450cf5a7c457787904/vslib/FdbInfo.cpp#L106-L120)), so it reports no move. The rig runs its fpm move case on hardware only for the same reason ([L819-L824](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L819-L824)). [sonic-sairedis#2114](https://github.com/sonic-net/sonic-sairedis/pull/2114) (merged) adds MAC moves to the vs SAI, after the commit that the pinned images build; with it, both cases can move to KVM.
 
@@ -241,19 +254,20 @@ TC-3.7 and TC-4.4 run on hardware only. The vs SAI that the pinned sonic-buildim
 7. **No `vtysh write`:** `advertise-all-vni` is added with `vtysh -c` and is not saved. A bgp restart drops it, so the fixture adds it again after each restart.
 8. **Warm restart flag:** group 7 saves STATE_DB `WARM_RESTART_ENABLE_TABLE|swss` `enable` (value, or "absent") and writes it back in teardown. A failed warm restart is followed by a cold `systemctl restart swss`.
 9. **Skip on a shared EVPN setup:** class A of module 2 and module 3 skip when CONFIG_DB has a `VXLAN_TUNNEL` before the test, so that they do not change a VXLAN setup that they did not create.
+10. **Module 4 (group 8):** the EVPN multihoming setup, the mode and its restore come from the module fixtures of [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067): `evpn_mh_config_checkpoint` checkpoints both ToRs before the setup and rolls them back after the module, and `evpn_mh_mac_sync_mode` sets `fpm`, runs `config save -y` and restarts bgp once on each ToR ([conftest.py L248-L259](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/conftest.py#L248-L259), [mac_sync.py L202-L247](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/mac_sync.py#L202-L247)). Module 4 makes no bgp restart of its own. Its only other change is a `vtysh -c` toggle of `advertise-all-vni` on one ToR, which the case puts back in teardown; teardown then waits until `show evpn vni 5010 json` on that ToR is not `{}`.
 
 ## Setup Configuration
 
 | Item | Value | Why |
 | ---- | ----- | --- |
 | Feature check | Skip the module when STATE_DB `FDB_SYNC\|global` has no `mac_sync_mode` while fpmsyncd runs | `202605` and `202511` do not have the feature |
-| Branch check | TC-4.5, TC-5.1 and TC-5.2 skip on `202611` (release check in the conditional mark file). The TC-4.4 checks are not run there (see [Automation Notes](#automation-notes)) | `202611` has no stale sweep, no `onVxlanLinkDel`, no `unchanged` line and no `learnt locally` line (see [References](#references)) |
+| Branch check | TC-4.5 and TC-5.2 skip on `202611` (release check in the conditional mark file). The TC-4.4 checks are not run there (see [Automation Notes](#automation-notes)) | `202611` has no stale sweep, no `onVxlanLinkDel`, no `unchanged` line and no `learnt locally` line (see [References](#references)) |
 | VXLAN (module 2 class A) | `config vxlan add vtep1 <Loopback0 IPv4>`, `config vxlan evpn_nvo add nvo1 vtep1`, `config vxlan map add vtep1 1000 11000` | fdbsyncd logs its local MAC lines only with an EVPN NVO ([fdbsync.cpp L1095-L1099](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fdbsyncd/fdbsync.cpp#L1095-L1099)). zebra drops a local MAC of a VLAN with no L2VNI (S8 L48-L53) |
 | `advertise-all-vni` | `vtysh -c 'configure terminal' -c 'router bgp <DEVICE_METADATA bgp_asn>' -c 'address-family l2vpn evpn' -c 'advertise-all-vni'`, only when it is not there | zebra has EVPN state only with it ([zebra_vxlan.c L3615-L3618](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_vxlan.c#L3615-L3618)) |
 | Log level | `LOGGER\|fpmsyncd` and `LOGGER\|fdbsyncd` `LOGLEVEL` `INFO` | The MAC lines are INFO; the daemons log NOTICE by default |
 | Test VLAN and port | The first VLAN with an oper-up member (`Vlan1000` on `t0`), and its first member `<P>`; `<P2>` the second member | Local MACs |
-| Test MACs | `02:fe:00:00:00:01` dynamic (fpm), `02:fe:00:00:00:02` dynamic (kernel), `02:fe:00:00:00:03` static, `02:fe:00:00:00:04` static on a down port, `02:fe:00:00:00:05` and `02:fe:00:00:00:06` stale remote rows | Locally administered, not used by other tests |
-| Static MAC and remote rows | A JSON file under `/etc/sonic/` applied with `docker exec swss swssconfig <file>`, as in `test_fdb_flush.py` ([L266-L344](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/tests/fdb/test_fdb_flush.py#L266-L344)) | `FDB_TABLE:Vlan1000:<mac>` with `port` and `type` `static`; `VXLAN_FDB_TABLE:Vlan1000:<mac>` with `remote_vtep` `192.0.2.1`, `type` `dynamic`, `vni` `11000` |
+| Test MACs | `02:fe:00:00:00:01` dynamic (fpm), `02:fe:00:00:00:02` dynamic (kernel), `02:fe:00:00:00:03` static, `02:fe:00:00:00:04` static on a down port, `02:fe:00:00:00:05` stale remote row on the rig (TC-5.2), `02:fe:00:00:00:06` remote row of group 7; group 8: `02:fe:00:00:01:01` (TC-8.1), `02:fe:00:00:01:02` (TC-8.2), `02:fe:00:00:01:03` (TC-8.3) | Locally administered, not used by other tests. Group 8 uses one MAC per case, because zebra keeps an ES MAC after the case (hold timer, ageing) |
+| Static MAC and remote rows | A JSON file under `/etc/sonic/` applied with `docker exec swss swssconfig <file>`, as in `test_fdb_flush.py` ([L266-L344](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/tests/fdb/test_fdb_flush.py#L266-L344)) | `FDB_TABLE:Vlan1000:<mac>` with `port` and `type` `static`; `VXLAN_FDB_TABLE:Vlan<id>:<mac>` with `remote_vtep` `192.0.2.1`, `type` `dynamic`, and the VNI of the VLAN (`Vlan1000` and `11000` in group 7, `Vlan2100` and `12100` on the rig in TC-5.2) |
 | Routing config mode | The DUT's own `docker_routing_config_mode` (`separated`, `split`, `split-unified` or `unified`) and `frr_mgmt_framework_config`. The tests change neither. No case is skipped or expects a different result per mode | `docker_init.sh` renders the supervisord template, and with it the zebra option, before it reads the mode ([L19-L30](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/dockers/docker-fpm-frr/docker_init.sh#L19-L30), [L72-L121](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/dockers/docker-fpm-frr/docker_init.sh#L72-L121)). The tests add FRR config only with `vtysh -c`, and write no `frr.conf`. No case uses BFD, so `software_bfd` does not matter |
 | `yang_config_validation` | Either value | `config fdb mac-sync-mode` writes through `ValidatedConfigDBConnector` ([config/main.py L11404-L11425](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/config/main.py#L11404-L11425)), which runs the YANG check only when the flag is `enable` ([validated_config_db_connector.py L11-L24](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/config/validated_config_db_connector.py#L11-L24)). The click choice and the subtype check run first, so TC-1.2 to TC-1.4 give the same result. `config reload` checks the file with either value (TC-1.5, TC-1.6) |
 | Timeouts | Mode applied 300 s; MAC in zebra or APPL_DB 60 s (rig: 120 s, `CONVERGE`); poll 2 s | bgp needs about one minute to start |
@@ -291,11 +305,12 @@ Labels:
 
 Each test case also names the topologies, the branches, and the number of bgp restarts that it makes. The test cases of a group run in the order shown. Every case starts with a marker, and its log checks read syslog after that marker only.
 
-Three modules hold the test cases (see [Automation Notes](#automation-notes)):
+Four modules hold the test cases (see [Automation Notes](#automation-notes)):
 
 - `tests/fdb/test_fdb_mac_sync_mode.py`: groups 1 and 2. No VXLAN is needed.
-- `tests/fdb/test_fdb_mac_sync_fpm.py`: group 3 (class A, with VXLAN), groups 5 (TC-5.1) and 7 (class B, without VXLAN).
-- `tests/vxlan/test_vxlan_evpn_mac_sync_fpm.py`: groups 4 and 6, and TC-5.2, on the rig. TC-4.4 is the exception: its checks go into the rig's own test (see [Automation Notes](#automation-notes)).
+- `tests/fdb/test_fdb_mac_sync_fpm.py`: group 3 (class A, with VXLAN) and group 7 (class B, without VXLAN).
+- `tests/vxlan/test_vxlan_evpn_mac_sync_fpm.py`: groups 4, 5 and 6, on the rig. TC-4.4 is the exception: its checks go into the rig's own test (see [Automation Notes](#automation-notes)).
+- `tests/evpn_mh/test_evpn_mh_mac_sync_fpm.py`: group 8, on `dualtor-aa` with the [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067) fixtures.
 
 ### 1. CLI, YANG and `config reload`
 
@@ -307,11 +322,9 @@ Three modules hold the test cases (see [Automation Notes](#automation-notes)):
   1. Read the running mode R: `sonic-db-cli STATE_DB HGET 'FDB_SYNC|global' mac_sync_mode`.
   2. `sonic-db-cli CONFIG_DB HDEL 'FDB_SYNC|global' mac_sync_mode`.
   3. Run `show mac sync-mode`.
-  4. Run `show fdb mac-sync-mode`.
 - **Expected:**
   - R is `kernel` or `fpm`.
   - Step 3 exits with 0 and prints `Configured: kernel` and `Running: <R>`. It prints `The configured mode takes effect when the bgp container restarts.` only when R is `fpm` (N2).
-  - Step 4 exits with 2 and prints `No such command` (N1).
 
 #### TC-1.2 `config fdb mac-sync-mode` writes CONFIG_DB only
 
@@ -444,19 +457,6 @@ Each case runs `ensure_running_mode()` at the start, so that it starts from the 
   - zebra runs without `--kernel-mac-ext-learn`.
   - `show mac sync-mode` prints `Configured: kernel`, `Running: kernel`, and no note.
 
-#### TC-2.3 A value written without the CLI runs `kernel`
-
-**Not pre-validated.** Topologies of TC-2.1. `master`, `202611`. bgp restarts: 1.
-
-- **Steps:**
-  1. Start from the running mode `kernel`.
-  2. `sonic-db-cli CONFIG_DB HSET 'FDB_SYNC|global' mac_sync_mode FPM`. Marker. bgp restart.
-  3. Wait for a new fpmsyncd PID.
-- **Expected:**
-  - After the marker: `MacSync: mac_sync_mode is kernel`. No `FdbSync: mac_sync_mode is now` line.
-  - STATE_DB holds `kernel`. zebra runs without `--kernel-mac-ext-learn` (N3).
-  - `show mac sync-mode` prints `Configured: FPM`, `Running: kernel`, and no note ([show/main.py L1343-L1346](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/show/main.py#L1343-L1346)).
-
 #### TC-2.4 The `L3EvpnMH` subtype runs `fpm`
 
 **Not pre-validated.** Topologies of TC-2.1. `master`, `202611`. bgp restarts: 2.
@@ -583,6 +583,8 @@ Module 3, on the rig. The module starts in kernel mode and switches to fpm in TC
 
 **Not pre-validated.** Rig on `t0`, `t2`, `lt2` (KVM and hardware). `master`, `202611`. bgp restarts: 0.
 
+Overlap with [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581): its `test_type2_remote_mac` ([L486-L535](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L486-L535)) adds the same `MAC_R1` and checks the APPL_DB `remote_vtep`, the ASIC_DB entry and the traffic, in the mode that the DUT runs. The kernel part of this case repeats the APPL_DB and ASIC_DB checks. New here: the fpm part, the `type` and `vni` fields, zebra, and the fpmsyncd and fdbsyncd lines.
+
 - **Parametrize:** kernel mode (control, first case of the module) and fpm mode (after TC-6.2).
 - **Steps:**
   0. fpm part only: `MAC_R1` is still there from the kernel part and TC-6.2. l1 deletes it with `remove_remote_macs()`, and the case waits for the APPL_DB row to go (120 s). Otherwise the add of step 1 changes nothing on the leaf, zebra sends nothing, and fpmsyncd logs no line after the marker.
@@ -597,6 +599,8 @@ Module 3, on the rig. The module starts in kernel mode and switches to fpm in TC
 
 **Not pre-validated.** Rig (KVM and hardware). `master`, `202611`. bgp restarts: 0.
 
+Overlap with [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581): its `test_sticky_remote_mac_not_displaced_by_local_learn` ([L765-L804](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L765-L804)) adds the same `MAC_STICKY` with `leaf_mac(..., static=True)` and checks that it stays on l1 when H0 sources frames from it (ASIC_DB entry, `show mac`, STATE_DB and traffic on hardware; l2's view on KVM). It reads neither APPL_DB nor zebra. New here: the APPL_DB `type` `static`, the fpmsyncd line and zebra `stickyMac`.
+
 - **Steps:**
   1. Marker. l1 adds `02:4c:45:a1:00:6a` (`MAC_STICKY`) with `static=True`. Wait with `leaf_mac(..., static=True)`.
 - **Expected:**
@@ -607,6 +611,8 @@ Module 3, on the rig. The module starts in kernel mode and switches to fpm in TC
 #### TC-4.3 A withdrawn remote MAC is removed
 
 **Not pre-validated.** Rig (KVM and hardware). `master`, `202611`. bgp restarts: 0.
+
+Overlap with [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581): its `test_type2_remote_mac` ([L536-L543](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L536-L543)) checks that the APPL_DB row and the ASIC_DB entry of `MAC_R1` go after l1 withdraws it, in the mode that the DUT runs. This case repeats that check for `MAC_R2` in fpm mode. New here: the fpmsyncd line and zebra.
 
 - **Steps:**
   1. l2 adds `02:4c:45:a2:00:01` (`MAC_R2`). Wait for the row.
@@ -644,39 +650,25 @@ Module 3, on the rig. The module starts in kernel mode and switches to fpm in TC
 
 ### 5. Resynchronization after a bgp restart
 
-`master` only (N6). Both cases check every APPL_DB row the test reads at least every 1 s, so that a short withdraw and rewrite is seen.
+Module 3, on the rig. `master` only (N6). The case checks every APPL_DB row it reads at least every 1 s, so that a short withdraw and rewrite is seen. TC-5.1 was folded into TC-5.2 in rev 0.2: on the rig zebra sends the real rows again, so a row that it does not send again goes by the quiet path, and one bgp restart covers both outcomes. The path with no remote MAC from zebra, which waits for `STALE_SWEEP_MAX` (600 s), is covered by the fpmsyncd unit tests `SweepWaitsForARemoteMacFromZebra` ([macsync_ut.cpp L1488-L1503](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/tests/mock_tests/fpmsyncd/macsync_ut.cpp#L1488-L1503)) and `SweepRunsByTheBoundOnABusyChannel` ([L1505-L1518](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/tests/mock_tests/fpmsyncd/macsync_ut.cpp#L1505-L1518)).
 
-#### TC-5.1 A row that zebra does not send again is withdrawn
+#### TC-5.2 Rows that zebra sends again stay, a row that it does not send again is withdrawn
 
-**Not pre-validated.** `t0` (KVM and hardware), module 2 class B. `master` only. bgp restarts: 3 (1 more for the mode when the DUT runs `fpm`, as after class A). Needs about 11 minutes.
+**Not pre-validated.** Rig (KVM and hardware). `master` only. bgp restarts: 1 (fpm to fpm). Needs about 4 minutes.
 
-- **Precondition:** no `VXLAN_FDB_TABLE` key, no `VXLAN_TUNNEL`. The bgp and system warm restart are disabled (`show warm_restart config`), so that the sweep is not on the warm restart timer.
-- **Steps:**
-  1. Running mode `kernel`. Apply `VXLAN_FDB_TABLE:Vlan1000:02:fe:00:00:00:05` (`remote_vtep` `192.0.2.1`, `type` `dynamic`, `vni` `11000`) with `swssconfig`.
-  2. Marker. bgp restart (kernel to kernel). Read the row 130 s after the restart.
-  3. `config fdb mac-sync-mode fpm`. Marker. bgp restart. Let T be the syslog time of the fpmsyncd line `MacSync: <n> remote MACs wait for zebra to send them again`.
-  4. Read the row at T+100 s and T+580 s. Poll it until T+640 s.
-  5. Teardown: delete the row if it is there, write the mode back (bgp restart).
-- **Expected:**
-  - After step 2: no `remote MACs wait for zebra` line. The row is there at 130 s.
-  - After step 3: the line has n 1 and no `, until the warm restart timer` suffix ([macsync.cpp L406-L462](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/macsync.cpp#L406-L462)).
-  - The row is there at T+100 s and T+580 s. zebra sends no remote MAC, so the sweep waits for `STALE_SWEEP_MAX` (600 s) ([macsync.cpp L476-L509](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/macsync.cpp#L476-L509)).
-  - The row is gone by T+640 s, with `MacSync: removed remote MAC Vlan1000:02:fe:00:00:00:05, zebra no longer has it` (INFO) and `MacSync: withdrew 1 remote MACs zebra did not send again` (NOTICE).
-  - There is no ASIC_DB FDB entry for the MAC at any time (no tunnel to `192.0.2.1`).
-
-#### TC-5.2 Rows that zebra sends again stay
-
-**Not pre-validated.** Rig (KVM and hardware). `master` only. bgp restarts: 1 (fpm to fpm).
-
+- **Precondition:** the bgp and system warm restart are disabled (`show warm_restart config`), so that the sweep is not on the warm restart timer.
 - **Steps:**
   1. Running mode `fpm`, with the remote MACs of group 4 in APPL_DB. Let S be the `VXLAN_FDB_TABLE` keys.
-  2. Marker. bgp restart with the rig's `restart_bgp()` (it puts the rig's BGP config back). Let T be the time of the `remote MACs wait for zebra` line.
-  3. Poll each row of S and its ASIC_DB entry every 1 s until max(T+130 s, last `unchanged` line + 15 s).
+  2. Apply `VXLAN_FDB_TABLE:Vlan2100:02:fe:00:00:00:05` (`remote_vtep` `192.0.2.1`, `type` `dynamic`, `vni` `12100`) with `swssconfig`. No leaf advertises this MAC, so zebra does not have it.
+  3. Marker. bgp restart with the rig's `restart_bgp()` (it puts the rig's BGP config back). Let T be the syslog time of the fpmsyncd line `MacSync: <n> remote MACs wait for zebra to send them again`.
+  4. Poll each row of S, its ASIC_DB entry, and the row of `02:fe:00:00:00:05` every 1 s until max(T+180 s, last `unchanged` line + 15 s).
+  5. Teardown: delete the row of `02:fe:00:00:00:05` with `swssconfig` (`"OP": "DEL"`) if it is still there.
 - **Expected:**
-  - The line has n equal to |S|.
-  - For each key of S: `MacSync: remote MAC <key> unchanged` (INFO, [macsync.cpp L1455-L1469](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/macsync.cpp#L1455-L1469)).
-  - Each row and its ASIC_DB entry is there at every poll.
-  - No `withdrew` line and no `zebra no longer has it` line in the poll window.
+  - The line has n equal to |S| + 1, and no `, until the warm restart timer` suffix ([macsync.cpp L406-L462](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/macsync.cpp#L406-L462)).
+  - For each key of S: `MacSync: remote MAC <key> unchanged` (INFO, [macsync.cpp L1455-L1469](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/macsync.cpp#L1455-L1469)). Each row of S and its ASIC_DB entry is there at every poll, and no `zebra no longer has it` line names a key of S.
+  - The row of `02:fe:00:00:00:05` is there at every poll before T+120 s (`STALE_SWEEP_HOLD`), and is gone by T+180 s. Once zebra has sent a remote MAC (an `unchanged` line counts), fpmsyncd withdraws the stale rows at the first check after T+120 s at which no FPM message has come for 10 s (`STALE_SWEEP_QUIET`) ([macsync.h L82-L84](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/macsync.h#L82-L84), [macsync.cpp L476-L509](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/macsync.cpp#L476-L509), [fpmsyncd.cpp L303-L306](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/fpmsyncd.cpp#L303-L306)); T+180 s leaves 50 s for the rig's routes to settle after that. The unit test `SweepWaitsForTheChannelToGoQuiet` ([macsync_ut.cpp L1449-L1467](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/tests/mock_tests/fpmsyncd/macsync_ut.cpp#L1449-L1467)) checks the same rule with a mocked channel.
+  - With the withdraw: `MacSync: removed remote MAC Vlan2100:02:fe:00:00:00:05, zebra no longer has it` (INFO) and `MacSync: withdrew 1 remote MACs zebra did not send again` (NOTICE) ([macsync.cpp L524-L539](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/macsync.cpp#L524-L539)).
+  - There is no ASIC_DB FDB entry for `02:fe:00:00:00:05` at any time: no leaf has the VTEP `192.0.2.1`, so fdborch keeps the entry saved until a tunnel port to it is a VLAN member, and the withdraw removes it from the saved list ([fdborch.cpp L1992-L2017](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/orchagent/fdborch.cpp#L1992-L2017), [L2470-L2477](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/orchagent/fdborch.cpp#L2470-L2477)).
   - Why the rows must stay: supervisord stops the programs in the reverse order of `priority`, so fpmsyncd (base + 2) stops before bgpd (base + 1) and zebra (base) ([supervisord.conf.common.j2 L92-L102](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/dockers/docker-fpm-frr/frr/supervisord/supervisord.conf.common.j2#L92-L102), [L149-L151](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/dockers/docker-fpm-frr/frr/supervisord/supervisord.conf.common.j2#L149-L151)). A withdraw that the old zebra sends while it stops reaches no fpmsyncd.
 
 ### 6. Mode switch with remote MACs
@@ -721,7 +713,7 @@ Module 2, class B. Each case uses the rig's `swss_warm_restart(duthost, marker)`
 **Not pre-validated.** `t0` (KVM and hardware). `master`, `202611`. bgp restarts: 0 (1 for the mode).
 
 - **Steps:**
-  1. Running mode `fpm`. Apply `VXLAN_FDB_TABLE:Vlan1000:02:fe:00:00:00:06` (as row 05 in TC-5.1). Read the fpmsyncd PID.
+  1. Running mode `fpm`. Apply `VXLAN_FDB_TABLE:Vlan1000:02:fe:00:00:00:06` (`remote_vtep` `192.0.2.1`, `type` `dynamic`, `vni` `11000`) with `swssconfig`. Read the fpmsyncd PID.
   2. `swss_warm_restart()`.
 - **Expected:**
   - The returned dict is as in the group header.
@@ -742,6 +734,55 @@ Module 2, class B. Each case uses the rig's `swss_warm_restart(duthost, marker)`
   - fdbsyncd: no `FdbSync: mac_sync_mode is now` line, `FdbSync: mac_sync_mode 'kernel' held until warm-restart reconciliation completes`.
   - `VXLAN_FDB_TABLE STALE/DELETE, key: Vlan1000:02:fe:00:00:00:06` (NOTICE, [warmRestartAssist.cpp L311-L366](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/warmrestart/warmRestartAssist.cpp#L311-L366)), and the row is gone. No kernel entry refreshed it.
 
+### 8. EVPN multihoming over FPM
+
+Module 4, on `dualtor-aa` hardware (Cisco-8000), with the setup of [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641) and the roles in [Testbed](#testbed). `master`, `202611`: both images have the give-back code of `dplane_fpm_sonic` ([`master` L1285-L1330](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1285-L1330), [L1385-L1423](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1385-L1423); [`202611` L1285-L1330](https://github.com/sonic-net/sonic-buildimage/blob/c0c54000eaa22a34fec9947ccd0539fce03592e2/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1285-L1330), [L1385-L1423](https://github.com/sonic-net/sonic-buildimage/blob/c0c54000eaa22a34fec9947ccd0539fce03592e2/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1385-L1423)). The module uses the [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067) fixtures `evpn_mh_duts`, `evpn_mh_ptf_ports` and `evpn_mh_mac_sync_mode`, and skips unless `--evpn-mh-mac-over-fpm` is given (`evpn_mh_mac_over_fpm`, [conftest.py L91-L94](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/conftest.py#L91-L94), [L248-L259](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/conftest.py#L248-L259)), so the mode is `fpm` on both ToRs (Safety rule 10). Safety rule 4 applies on both ToRs. bgp restarts: 0 in each case.
+
+Each case has its own MAC M (see [Setup](#setup-configuration)). The PTF sends 3 frames with source M in VLAN 10, as H1's frames, on the PTF port of pair 0 (`h1_leg0`), of pair 27 (`h1_leg1`), or both ([topology.py L26-L32](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/topology.py#L26-L32)), and sends them again before each check so that the ASIC keeps M. "zebra" below is `vtysh -c "show evpn mac vni 5010 mac <M> json"` on the ToR named. A field that is "absent" is not printed.
+
+#### TC-8.1 A MAC that only the ES peer has
+
+**Not pre-validated.** `dualtor-aa` (hardware). `master`, `202611`. HLD S1 L476-L477.
+
+- **Steps:**
+  1. Marker on both ToRs. M = `02:fe:00:00:01:01`. The PTF sends the frames on pair 0 only.
+  2. Wait up to 30 s until zebra on PE2 has M.
+- **Expected:**
+  - PE1: STATE_DB `FDB_TABLE|Vlan10:<M>` with `port` `PortChannel105`. fpmsyncd: `MacSync: sent local MAC add Vlan10:<M> port PortChannel105 ifindex <n>`. zebra: `type` `local`, `intf` `PortChannel105`, `esi` present, `localInactive` absent.
+  - PE2: zebra `type` `local`, `intf` `PortChannel105`, `esi` present, `peerActive` `true`, `localInactive` `true`: zebra has M from PE1's Type-2 route for the ES and holds it local-inactive on its own port of the ES ([zebra_evpn_mac.c L1700-L1715](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c#L1700-L1715), [L319-L334](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c#L319-L334), [L625-L638](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c#L625-L638), [L676-L691](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c#L676-L691)).
+  - PE2: no APPL_DB row `VXLAN_FDB_TABLE:Vlan10:<M>`, and no `MacSync: added remote MAC Vlan10:<M>` line: `dplane_fpm_sonic` sends remote MACs only ([L3950-L3957](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L3950-L3957)). The case makes no claim on the ASIC_DB of PE2.
+
+#### TC-8.2 Give-back while the ES peer keeps the MAC
+
+**Not pre-validated.** `dualtor-aa` (hardware). `master`, `202611`. HLD S1 L489-L490 (R4).
+
+- **Steps:**
+  1. M = `02:fe:00:00:01:02`. The PTF sends the frames on pair 27, then on pair 0, so that each ASIC learns M before a route for it comes. Wait up to 30 s until zebra on each ToR shows `peerActive` `true` and `localInactive` absent; the case fails here if not.
+  2. On PE2: `vtysh -c "configure" -c "router bgp <asn>" -c "address-family l2vpn evpn" -c "no advertise-all-vni"`. Wait until `show evpn vni 5010 json` is `{}`.
+  3. Marker on PE2. The same command with `advertise-all-vni`. The PTF then sends the frames on pair 0 only, so that no new frame reaches PE2 during the check.
+  4. Poll zebra on PE2 every 2 s for up to 60 s.
+- **Expected:**
+  - Within 60 s, zebra on PE2: `type` `local`, `intf` `PortChannel105`, `peerActive` `true`, `localInactive` absent. STATE_DB of PE2 still has `FDB_TABLE|Vlan10:<M>`, and fpmsyncd on PE2 logs no `MacSync: sent local MAC add Vlan10:<M>` after the marker: fpmsyncd did not report M again.
+  - zebra gets M back from `dplane_fpm_sonic` in either order of events. If PE1's Type-2 route comes first, zebra makes M local-inactive and writes its kernel entry, and `fpm_hw_mac_recheck` gives M back ([L1285-L1330](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1285-L1330)). If zebra's reread of the L2VNI comes first, `fpm_hw_macs_give_back` gives it ([L1385-L1423](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1385-L1423)). The INFO line `fpm_hw_macs_give_back: gave zebra <n> MAC(s) the hardware has` is logged on the second path only, so the case does not require it; the per-MAC line is debug only.
+  - Without the give-back, `localInactive` stays `true` while the ASIC has M, so this check fails.
+  - PE1: zebra still has M `type` `local` with `localInactive` absent, as in step 1.
+  - Teardown puts `advertise-all-vni` back on PE2 if a step failed, and waits until `show evpn vni 5010 json` is not `{}` (Safety rule 10).
+
+#### TC-8.3 A BGP withdraw while the MAC is still local
+
+**Not pre-validated.** `dualtor-aa` (hardware). `master`, `202611`. HLD S1 L487-L488.
+
+- **Steps:**
+  1. M = `02:fe:00:00:01:03`. The PTF sends the frames on pair 27, then on pair 0, so that each ASIC learns M before a route for it comes. Wait up to 30 s until zebra on each ToR shows `peerActive` `true` and `localInactive` absent; the case fails here if not.
+  2. Marker on PE2. On PE1: `no advertise-all-vni`, as in TC-8.2. PE1 withdraws its Type-2 routes, its ES routes included.
+  3. Poll zebra on PE2 every 2 s for up to 60 s; the PTF keeps sending on pair 27.
+  4. Teardown: `advertise-all-vni` on PE1, then wait until `show evpn vni 5010 json` on PE1 is not `{}`.
+- **Expected:**
+  - Within 60 s, zebra on PE2: `type` `local`, `intf` `PortChannel105`, `localInactive` absent, `peerActive` `true`, and `peerActiveHold` present. On the withdraw zebra keeps M local and starts the hold timer, and only the timer's expiry clears `peerActive` ([zebra_evpn.c L1631-L1633](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn.c#L1631-L1633), [zebra_evpn_mac.c L1592-L1612](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c#L1592-L1612), [L1519-L1558](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mac.c#L1519-L1558)). In fpm mode zebra flushes the MAC at the withdraw only when it is local-inactive ([patch 0034 L110-L130](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/patch/0034-zebra-mac-sync-update-del-expiry-in-extern_learn-mod.patch#L110-L130)); M is active on PE2. At the expiry it keeps an active MAC and clears only `peerActive` ([patch 0127 L168-L182](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/patch/0127-zebra-let-a-dataplane-module-learn-local-MACs.patch#L168-L182)). The hold time is `macHoldtime`, 1080 s by default ([zebra_evpn_mh.c L3591](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mh.c#L3591-L3591), [zebra_evpn_mh.h L276](https://github.com/FRRouting/frr/blob/f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1/zebra/zebra_evpn_mh.h#L276-L276)), longer than the case.
+  - PE2: `FDB_TABLE|Vlan10:<M>` in STATE_DB and the ASIC_DB entry of M are there at every poll (S1 L487-L488). No APPL_DB row `VXLAN_FDB_TABLE:Vlan10:<M>`, and no `MacSync: sent local MAC del Vlan10:<M>` line after the marker.
+  - `dplane_fpm_sonic` keeps a MAC that the hardware has as hardware-owned; only when the hardware loses a MAC that BGP still owns does zebra keep it local-inactive ([L1044-L1049](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1044-L1049), [L1093-L1125](https://github.com/sonic-net/sonic-buildimage/blob/07b0b1a0c25ee58a97959932c46ac11afcce4982/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L1093-L1125)).
+  - The trigger is BGP-level because PE1 has M local too: a withdraw of M alone from PE1 needs PE1 to lose M, and PE1 then sends a proxy route rather than a withdraw while PE2 advertises it.
+
 ## Requirements Traceability
 
 R1 to R11 are the requirements of the HLD (S1 L110-L138). R12 to R15 come from its configuration and warm restart sections (S1 L355-L429). R16 is this plan's rule for a shared DUT.
@@ -750,46 +791,46 @@ R1 to R11 are the requirements of the HLD (S1 L110-L138). R12 to R15 come from i
 | -- | ----------- | ---------- |
 | R1 | Local MAC add, move and age go from SONiC to zebra without the kernel FDB (S1 L114-L115) | TC-3.1, TC-3.3, TC-3.4, TC-3.7 (move), TC-3.8. Aging is not tested (N4) |
 | R2 | Remote MAC add and withdraw go from zebra to SONiC without the kernel FDB (S1 L116-L117) | TC-4.1 to TC-4.3, TC-4.5 |
-| R3 | zebra arbitrates between the local and the remote source (S1 L118-L119) | TC-4.4, single-homed only (multihoming is out of scope) |
-| R4 | A MAC that zebra flushed while the ASIC has it is given back to zebra (S1 L120-L122) | TC-3.6. TC-3.5 covers a static MAC that `dplane_fpm_sonic` holds while its port is down |
+| R3 | zebra arbitrates between the local and the remote source (S1 L118-L119) | TC-4.4 (single-homed), TC-8.1 (a MAC that only the ES peer has), TC-8.3 (an ES peer's withdraw while the MAC is local). The other multihoming cases are out of scope (see [Scope](#scope)) |
+| R4 | A MAC that zebra flushed, or keeps only because an ES peer advertises it, while the ASIC has it is given back to zebra (S1 L120-L122) | TC-3.6 (flush and reread on a single-homed port), TC-8.2 (the ES peer keeps the MAC, S1 L489-L490). TC-3.5 covers a static MAC that `dplane_fpm_sonic` holds while its port is down |
 | R5 | A static MAC is advertised sticky, a learned MAC stays mobile (S1 L123-L124) | TC-3.1, TC-3.3, TC-4.2 |
-| R6 | On `L3EvpnMH`, the static MAC that zebra pins for a synced neighbour goes to SONiC (S1 L125-L126) | None. See [sonic-mgmt#30185](https://github.com/sonic-net/sonic-mgmt/pull/30185) |
+| R6 | On `L3EvpnMH`, the static MAC that zebra pins for a synced neighbour goes to SONiC (S1 L125-L126) | None here. [sonic-mgmt#30185](https://github.com/sonic-net/sonic-mgmt/pull/30185) owns it: its rev 0.3 N5 makes the check of the pinned MAC pass/fail in fpm mode ([L252](https://github.com/sonic-net/sonic-mgmt/blob/25ab3c6d258c956950af4df0569059c9f0c8d323/docs/testplan/evpn/EVPN-L3MH-Neighbor-Sync-test-plan.md#L252-L252)) |
 | R7 | The kernel FDB stays correct for local forwarding and ARP/ND (S1 L127) | TC-3.2 (kernel mode). In fpm mode the plan does not read the kernel FDB (N11) |
 | R8 | Neither mode needs the `proto hw` kernel and iproute2 patches (S1 L128) | TC-3.2: the `bridge fdb replace` line has no `proto`. Both pinned images have [sonic-linux-kernel#619](https://github.com/sonic-net/sonic-linux-kernel/pull/619) (see [References](#references)) |
 | R9 | MACs use the existing FPM channel (S1 L132-L133) | TC-3.1, TC-4.1 |
-| R10 | `kernel` is the default and keeps the kernel path (S1 L134-L135, L364, L393) | TC-1.1, TC-2.2, TC-2.3, TC-3.2, TC-4.1 (kernel), TC-7.2 |
-| R11 | A bgp restart resynchronizes MACs in both directions (S1 L136-L137, L328-L331) | TC-3.8, TC-5.1, TC-5.2 |
-| R12 | One knob drives SONiC and zebra; CLI, YANG and a bgp restart apply it (S1 L357-L396, L403-L410) | TC-1.1 to TC-1.3, TC-1.5 to TC-1.7, TC-2.1 to TC-2.3 |
+| R10 | `kernel` is the default and keeps the kernel path (S1 L134-L135, L364, L393) | TC-1.1, TC-2.2, TC-3.2, TC-4.1 (kernel), TC-7.2 |
+| R11 | A bgp restart resynchronizes MACs in both directions (S1 L136-L137, L328-L331) | TC-3.8, TC-5.2 |
+| R12 | One knob drives SONiC and zebra; CLI, YANG and a bgp restart apply it (S1 L357-L396, L403-L410) | TC-1.1 to TC-1.3, TC-1.5 to TC-1.7, TC-2.1, TC-2.2 |
 | R13 | An `L3EvpnMH` device always runs fpm, and the CLI refuses `kernel` (S1 L398-L401) | TC-1.4, TC-2.4 |
 | R14 | A swss warm restart keeps the MACs (S1 L427-L429) | TC-7.1, TC-7.2 |
 | R15 | No state is carried across a mode change (S1 L412-L413) | TC-6.1, TC-6.2 (N10) |
-| R16 | The DUT is left as it was found | Every case, Safety rules 3 to 8 |
+| R16 | The DUT is left as it was found | Every case, Safety rules 3 to 8 and 10 |
 
 Scale (S1 L138) is out of scope (see [Scope](#scope)).
 
 ## Topology Applicability Matrix
 
-Y: runs. -: not run. "rig": needs the EVPN L2 rig (see [Testbed](#testbed)).
+Y: runs. -: not run. "rig": needs the EVPN L2 rig (see [Testbed](#testbed)). TC-8.1 to TC-8.3 run only on `dualtor-aa` hardware (Cisco-8000), which has no column, on `master` and `202611`.
 
 | Test cases | `t0` KVM | `t0` hardware | `t1-lag` | `t0-vpp`, `t1-lag-vpp` | `multi-asic-t1-lag` | `t2`, `lt2` | Branches |
 | ---------- | -------- | ------------- | -------- | ---------------------- | ------------------- | ----------- | -------- |
 | TC-1.1 to TC-1.6 | Y | Y | Y | Y | - | - | `master`, `202611` |
 | TC-1.7 | - | - | - | - | Y | - | `master`, `202611` |
-| TC-2.1 to TC-2.4 | Y | Y | Y | Y | - | - | `master`, `202611` |
+| TC-2.1, TC-2.2, TC-2.4 | Y | Y | Y | Y | - | - | `master`, `202611` |
 | TC-3.1 to TC-3.6, TC-3.8 | Y | Y | - | - | - | - | `master`, `202611` |
 | TC-3.7 | - | Y | - | - | - | - | `master`, `202611` |
 | TC-4.1 to TC-4.3, TC-6.1, TC-6.2 | Y (rig) | Y (rig) | - | - | - | Y (rig) | `master`, `202611` |
 | TC-4.4 | - | Y (rig) | - | - | - | Y (rig, hardware) | `master` |
 | TC-4.5, TC-5.2 | Y (rig) | Y (rig) | - | - | - | Y (rig) | `master` |
-| TC-5.1 | Y | Y | - | - | - | - | `master` |
 | TC-7.1, TC-7.2 | Y | Y | - | - | - | - | `master`, `202611` |
 
 ## Automation Notes
 
 - **Modules:**
   - Module 1, `tests/fdb/test_fdb_mac_sync_mode.py`, `pytest.mark.topology("t0", "t1")`: groups 1 and 2. TC-1.1 to TC-1.6 and group 2 skip in code on a multi-ASIC DUT (`duthost.is_multi_asic`, [sonic.py L129](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/tests/common/devices/sonic.py#L129-L129)), and TC-1.7 skips on a single-ASIC DUT.
-  - Module 2, `tests/fdb/test_fdb_mac_sync_fpm.py`, `pytest.mark.topology("t0")`: class `TestLocalMacsFpm` (class A, group 3) and class `TestRestartWithoutVxlan` (class B, TC-5.1 and group 7).
+  - Module 2, `tests/fdb/test_fdb_mac_sync_fpm.py`, `pytest.mark.topology("t0")`: class `TestLocalMacsFpm` (class A, group 3) and class `TestRestartWithoutVxlan` (class B, group 7).
   - Module 3, `tests/vxlan/test_vxlan_evpn_mac_sync_fpm.py`, `pytest.mark.topology("t0", "t2", "lt2")` as the rig module ([L210-L212](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L210-L212)). The cases run in this order: TC-4.1 (kernel), TC-6.2, TC-4.1 (fpm), TC-4.2, TC-4.3, TC-4.5, TC-5.2, TC-6.1.
+  - Module 4, `tests/evpn_mh/test_evpn_mh_mac_sync_fpm.py`, with the marks of the [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067) tests: `pytest.mark.topology("dualtor")`, `pytest.mark.asic("cisco-8000")` and `pytest.mark.dualtor_skip_setup_mux_ports` ([test_traffic.py L20-L24](https://github.com/sonic-net/sonic-mgmt/blob/a4a2fb65c8090507a6f00db95e6779fd59be998b/tests/evpn_mh/test_traffic.py#L20-L24)). It skips unless `evpn_mh_mac_over_fpm` is true, takes the mode from `evpn_mh_mac_sync_mode`, and adds no mode helper of its own. It merges after [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067). The cases run in this order: TC-8.1, TC-8.2, TC-8.3.
 - **The rig:** `evpn_rig` is a fixture of the rig's test module ([L263-L333](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L263-L333)), and each module builds its own rig ([vxlan_evpn_l2_helpers.py L379-L381](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/vxlan_evpn_l2_helpers.py#L379-L381)). Module 3 builds it in the same way, from `rig_preflight()`, `resolve_leaf_image()`, `pick_rig_ports()`, `check_leaf_vteps_unrouted()`, `assert_clean_start()` and `check_ingress_once()` ([L385-L478](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/vxlan_evpn_l2_helpers.py#L385-L478)) and `RigBuild` ([L483](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/vxlan_evpn_l2_helpers.py#L483-L483)). It also reuses `access`, `arp_refresh_held`, `ignore_known_harmless`, `add_remote_macs()` and `leaf_mac()` of the rig module ([L257-L260](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L257-L260), [L336-L354](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L336-L354), [L408-L417](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L408-L417), [L721-L734](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/test_vxlan_evpn_l2.py#L721-L734)), and `restart_bgp()`, `published_mac_sync_mode()`, `MAC_SYNC_KEY` and `ZEBRA_FPM_MAC_OPTION` of the helpers ([L334-L376](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/vxlan_evpn_l2_helpers.py#L334-L376)).
 - **New helper** `tests/common/helpers/mac_sync_utils.py`: `ensure_running_mode()` (Safety rule 2), the syslog marker and the reader of the lines after it, the reader of `show evpn mac vni <vni> mac <mac> json`, and the module fixture that saves and restores the mode and the log levels (Safety rules 3 and 4).
 - **Reused from sonic-mgmt:** `restart_service_with_startlimit_guard()` ([dut_utils.py L170-L215](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/tests/common/helpers/dut_utils.py#L170-L215)), `backup_and_restore_config_db_module` ([duthost_utils.py L76-L82](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/tests/common/fixtures/duthost_utils.py#L76-L82)), `wait_critical_processes()` ([processes_utils.py L110-L125](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/tests/common/platform/processes_utils.py#L110-L125)).
@@ -802,11 +843,12 @@ Y: runs. -: not run. "rig": needs the EVPN L2 rig (see [Testbed](#testbed)).
 - **`pr_test_scripts.yaml`:** each list is sorted, so module 2 goes before module 1.
   - Module 1: `t0` and `t0-vpp` after `fdb/test_fdb_mac_move.py` ([L93](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/.azure-pipelines/pr_test_scripts.yaml#L93-L93), [L853](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/.azure-pipelines/pr_test_scripts.yaml#L853-L853)), `t1-lag` and `t1-lag-vpp` before `fib/test_fib.py` ([L440](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/.azure-pipelines/pr_test_scripts.yaml#L440-L440), [L715](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/.azure-pipelines/pr_test_scripts.yaml#L715-L715)), `multi-asic-t1-lag` before `gnmi/test_gnmi_cert_rotation.py` ([L949](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/.azure-pipelines/pr_test_scripts.yaml#L949-L949)).
   - Module 2: `t0` after `fdb/test_fdb_mac_move.py`.
+  - Module 4 is not added. It needs `dualtor-aa` Cisco-8000 hardware and `--evpn-mh-mac-over-fpm`, and the [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067) fixtures skip on any other testbed.
   - Module 3 is not added. It needs the FRR leaf image on the test server, and the rig PR does not add its own module either. Impacted-area testing collects every `test_*.py` of a changed folder by its `topology` mark ([get_test_scripts.py L119-L179](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/.azure-pipelines/impacted_area_testing/get_test_scripts.py#L119-L179)), so module 3 can still run in a KVM `t0` job. There it skips when the test server has no leaf image ([L397-L403](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/vxlan_evpn_l2_helpers.py#L397-L403)).
 - **`tests_mark_conditions.yaml`** (format: [README L40-L45](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/tests/common/plugins/conditional_mark/README.md#L40-L45); the `fdb` entries: [L2446-L2477](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/tests/common/plugins/conditional_mark/tests_mark_conditions.yaml#L2446-L2477)):
-  - `fdb/test_fdb_mac_sync_fpm.py` and `vxlan/test_vxlan_evpn_mac_sync_fpm.py`: skip when `'dualtor' in topo_name`, as for the rig module.
+  - `fdb/test_fdb_mac_sync_fpm.py` and `vxlan/test_vxlan_evpn_mac_sync_fpm.py`: skip when `'dualtor' in topo_name`, as for the rig module. The skip is for these single-homed modules only. Module 4 must not get it, nor any entry that matches `evpn_mh/`: EVPN multihoming runs on `dualtor-aa` ([sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641)), and the virtual dual-ToR of [sonic-mgmt#28213](https://github.com/sonic-net/sonic-mgmt/pull/28213) has a `dualtor` name too.
   - The TC-3.7 test of module 2: skip when `asic_type in ['vs']`, as at [L2467-L2471](https://github.com/sonic-net/sonic-mgmt/blob/10040841ff5f9580a1b11b919a347db09ec69c37/tests/common/plugins/conditional_mark/tests_mark_conditions.yaml#L2467-L2471).
-  - The TC-5.1 test of module 2 and the TC-4.5 and TC-5.2 tests of module 3: skip when `release in ['202611']`.
+  - The TC-4.5 and TC-5.2 tests of module 3: skip when `release in ['202611']`.
   - The conditions name no issue: the skips are a platform limit and a feature that `202611` does not have, not bugs. `.hooks/pre_commit_hooks/check_conditional_mark_sort.py` checks the order of the entries.
 - **Run time** (this plan's estimate, mostly bgp restarts and their waits):
 
@@ -815,9 +857,9 @@ Y: runs. -: not run. "rig": needs the EVPN L2 rig (see [Testbed](#testbed)).
 | Group 1 | About 8 minutes. TC-1.7 about 6 minutes on its own topology |
 | Group 2 | About 12 minutes |
 | Group 3 | About 12 minutes |
-| TC-5.1 | About 11 minutes |
 | Group 7 | About 15 minutes |
 | Module 3 | About 10 minutes to build the rig, and about 35 minutes for the cases |
+| Group 8 | About 8 minutes, after the [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067) setup |
 
 ## Pre-validation Summary
 
@@ -826,21 +868,22 @@ No step of this plan was run on a device. Each expected result comes from the co
 | Test cases | Status | What was read |
 | ---------- | ------ | ------------- |
 | TC-1.1 to TC-1.7 | Not pre-validated | sonic-utilities `config/main.py`, `show/main.py`, `utilities_common/multi_asic.py`; `sonic-fdb-sync.yang`, `sonic_yang_ext.py` |
-| TC-2.1 to TC-2.4 | Not pre-validated | The supervisord template and `docker_init.sh`; the mode code of fpmsyncd and fdbsyncd |
+| TC-2.1, TC-2.2, TC-2.4 | Not pre-validated | The supervisord template and `docker_init.sh`; the mode code of fpmsyncd and fdbsyncd |
 | TC-3.1 to TC-3.8 | Not pre-validated | fpmsyncd local MAC code, fdbsyncd, `dplane_fpm_sonic.c`, FRR patch 0127, zebra, the vs SAI FDB code |
 | TC-4.1 to TC-4.5 | Not pre-validated | fpmsyncd remote MAC code, fdbsyncd, fdborch, the rig of [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) |
-| TC-5.1, TC-5.2 | Not pre-validated | The stale sweep of fpmsyncd (`master`), the supervisord priorities |
+| TC-5.2 | Not pre-validated | The stale sweep of fpmsyncd (`master`) and its unit tests, fdborch's saved entries, the supervisord priorities |
 | TC-6.1, TC-6.2 | Not pre-validated | The mode switch and take-over of fdbsyncd, zebra's MAC removal when bgpd stops |
 | TC-7.1, TC-7.2 | Not pre-validated | The warm start of fdbsyncd, `warmRestartAssist.cpp`, the rig's `swss_warm_restart()` |
+| TC-8.1 to TC-8.3 | Not pre-validated | zebra's EVPN multihoming MAC code and FRR patches 0034 and 0127, the give-back of `dplane_fpm_sonic.c` on both branches, the fixtures of [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067) |
 
 ## Open Questions for Reviewers
 
 1. **Q1 CLI name and output (N1, N2):** the HLD shows `show fdb mac-sync-mode` with a one-word output (S1 L377, L384-L391). The image has only `show mac sync-mode`, which prints `Configured` and `Running`. TC-1.1 and TC-1.2 expect the image's output. Should the HLD change, or should the image add `show fdb mac-sync-mode`?
 2. **Q2 Neighbor resolve at age-out (N4):** in fpm mode fdborch still asks for a neighbor resolve when a MAC ages out. The HLD says that it does not (S1 L268-L269, L469-L470). Which is intended? The plan has no aging case until this is answered.
-3. **Q3 Stale sweep (N6):** the HLD calls reconciliation after a restart future scope (S1 L333-L334), but master withdraws the remote rows that zebra does not send again ([sonic-swss#5112](https://github.com/sonic-net/sonic-swss/pull/5112)). Should the HLD describe it, and will it be backported to `202611`? TC-4.5, TC-5.1 and TC-5.2 skip on `202611` until it is.
-4. **Q4 A value other than `kernel` and `fpm` (N3):** fpmsyncd then runs kernel mode and logs only the NOTICE `MacSync: mac_sync_mode is kernel` ([macsync.cpp L279-L289](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/macsync.cpp#L279-L289)), and `show mac sync-mode` prints no note (TC-2.3). Should fpmsyncd log a warning, or `show` flag the value?
-5. **Q5 Dependency on [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) (open):** module 3, TC-4.4 and group 7 use its rig and helpers, so they merge after it. Should group 7 import `tests.vxlan`, or should the helpers move to `tests/common/helpers/`? Its `swss_warm_restart()` turns the swss warm restart off when it ends, whatever it was before ([L182](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/vxlan_swss_warm_restart_helpers.py#L182-L182)), so Safety rule 8 writes the saved value back.
-6. **Q6 Platforms and jobs:** TC-3.7 and TC-4.4 can run on KVM once the image has [sonic-sairedis#2114](https://github.com/sonic-net/sonic-sairedis/pull/2114). Should module 2 and module 3 also run on VPP? Module 2 adds about 38 minutes to the `t0` job. Is that acceptable there?
+3. **Q3 Stale sweep (N6):** the HLD calls reconciliation after a restart future scope (S1 L333-L334), but master withdraws the remote rows that zebra does not send again ([sonic-swss#5112](https://github.com/sonic-net/sonic-swss/pull/5112)). Should the HLD describe it, and will it be backported to `202611`? TC-4.5 and TC-5.2 skip on `202611` until it is.
+4. **Q4 A value other than `kernel` and `fpm` (N3):** fpmsyncd then runs kernel mode and logs only the NOTICE `MacSync: mac_sync_mode is kernel` ([macsync.cpp L279-L289](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/fpmsyncd/macsync.cpp#L279-L289)), and `show mac sync-mode` prints no note. Should fpmsyncd log a warning, or `show` flag the value? No case pins this behavior until this is answered.
+5. **Q5 Dependency on [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581) (open):** module 3, TC-4.4 and group 7 use its rig and helpers, so they merge after it. Should group 7 import `tests.vxlan`, or should the helpers move to `tests/common/helpers/`? Its `swss_warm_restart()` turns the swss warm restart off when it ends, whatever it was before ([L182](https://github.com/sonic-net/sonic-mgmt/blob/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e/tests/vxlan/vxlan_swss_warm_restart_helpers.py#L182-L182)), so Safety rule 8 writes the saved value back. Module 4 uses the fixtures of [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067) (open), so it merges after it.
+6. **Q6 Platforms and jobs:** TC-3.7 and TC-4.4 can run on KVM once the image has [sonic-sairedis#2114](https://github.com/sonic-net/sonic-sairedis/pull/2114). Should module 2 and module 3 also run on VPP? Module 2 adds about 27 minutes to the `t0` job. Is that acceptable there?
 7. **Q7 Short gap at a kernel to fpm switch (TC-6.2):** fdbsyncd can delete a remote row and fpmsyncd write it again during the bgp restart. Is that gap acceptable, or should the switch keep each row?
 8. **Q8 Remote neighbors on `202611`:** [sonic-buildimage#30398](https://github.com/sonic-net/sonic-buildimage/pull/30398) is on master only. Without it, patch 0032 keeps zebra from installing remote EVPN neighbors in fpm mode on `202611`. Will it be backported? This plan does not test remote neighbors (see [Scope](#scope)).
 
@@ -856,7 +899,7 @@ No step of this plan was run on a device. Each expected result comes from the co
 | `202605` | [ba93c34e](https://github.com/sonic-net/sonic-buildimage/commit/ba93c34e15f23163390a338d0b6c088584cacc49) | sonic-swss [4adc1f71](https://github.com/sonic-net/sonic-swss/commit/4adc1f713fdcc57a9241a6786ad13c895f06f661), sonic-utilities [0767ce9c](https://github.com/sonic-net/sonic-utilities/commit/0767ce9cbdedc0369d6134dbeccb01160e519455) | No |
 | `202511` | [55f3b56d](https://github.com/sonic-net/sonic-buildimage/commit/55f3b56dfbd1494d40085c954949607bdfeb2d24) | sonic-swss [177c7a00](https://github.com/sonic-net/sonic-swss/commit/177c7a009f5e91a74665c9059773a0d6eff210d0), sonic-utilities [61e324d0](https://github.com/sonic-net/sonic-utilities/commit/61e324d0fd6f8dfdfbe4729e51a5e4f5a4bf8eaa) | No |
 
-- FRR links point at the frr submodule commit. The image applies the patch series of sonic-buildimage on top of it. Patches 0033, 0034, 0127, 0136 and 0137 change the cited files, but not the cited lines.
+- FRR links point at the frr submodule commit. The image applies the patch series of sonic-buildimage on top of it. Patches 0033, 0034, 0127, 0136 and 0137 change the cited files, but not the cited lines, with one exception: 0034 and 0127 change the end of `zebra_evpn_sync_mac_del()` and of `zebra_evpn_mac_hold_exp_cb()` in zebra_evpn_mac.c (after L1612 and L1546). Group 8 and the behavior table cite the patches for those.
 - sonic-mgmt links point at master [10040841](https://github.com/sonic-net/sonic-mgmt/commit/10040841ff5f9580a1b11b919a347db09ec69c37), and the rig links at the head of [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581), [ba13985d](https://github.com/sonic-net/sonic-mgmt/commit/ba13985d28ef2ec80a56b08fc0bb4faa3e2f940e).
 - Feature code:
   - [sonic-swss#4857](https://github.com/sonic-net/sonic-swss/pull/4857): [fpmsyncd/fdbsyncd]: Sync EVPN MACs with FRR over the FPM channel (merged)
@@ -881,8 +924,10 @@ No step of this plan was run on a device. Each expected result comes from the co
   - [sonic-swss#5070](https://github.com/sonic-net/sonic-swss/pull/5070): Add software-mode bridge-port protection orchestration (open). It changes fpmsyncd and fdbsyncd for `L3EvpnMH` bridge-port protection, which is out of scope, and has the change of [sonic-swss#5128](https://github.com/sonic-net/sonic-swss/pull/5128).
   - [sonic-buildimage#31284](https://github.com/sonic-net/sonic-buildimage/pull/31284): [sonic-frr]: Backport external MAC sync fixes (open). It changes the kernel FDB flags of zebra's entries (N11).
   - [sonic-buildimage#31201](https://github.com/sonic-net/sonic-buildimage/pull/31201): [sonic-frr] Backport FRR fixes for EVPN remote MAC delete and the AUTO MAC walk (open). It makes zebra send a remote MAC delete over FPM also when the kernel entry is already gone. With it, zebra's delete in TC-4.5 can reach fpmsyncd before the netdev delete does. TC-4.5 accepts either line for each key.
-  - [sonic-buildimage#29593](https://github.com/sonic-net/sonic-buildimage/pull/29593): [sonic-frr]: Fix EVPN multihoming MACs that are never withdrawn after a host goes quiet (open), and [sonic-buildimage#30726](https://github.com/sonic-net/sonic-buildimage/pull/30726): [sonic-frr]: End a sync MAC's pin when its L2VNI is removed (open). They change zebra's multihoming MACs, which are out of scope.
+  - [sonic-buildimage#29593](https://github.com/sonic-net/sonic-buildimage/pull/29593): [sonic-frr]: Fix EVPN multihoming MACs that are never withdrawn after a host goes quiet (open), and [sonic-buildimage#30726](https://github.com/sonic-net/sonic-buildimage/pull/30726): [sonic-frr]: End a sync MAC's pin when its L2VNI is removed (open). They change how zebra and bgpd handle a multihoming MAC that goes local-inactive and its neighbours, and zebra's write for a sync MAC as its L2VNI goes away. Group 8 sends no ARP or ND for its MACs and does not age them, and TC-8.2 checks only the state after `advertise-all-vni` is set again.
 - Related test plans and tests:
   - [sonic-mgmt#28581](https://github.com/sonic-net/sonic-mgmt/pull/28581): [vxlan] Add L2 VxLAN, L2 EVPN, warm reboot, churn and IRB test modules (open)
   - [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641): [docs/testplan] Add EVPN multihoming PTF test plan (open)
+  - [sonic-mgmt#29067](https://github.com/sonic-net/sonic-mgmt/pull/29067): the EVPN multihoming tests and fixtures of [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641), with `--evpn-mh-mac-over-fpm` (open, head [a4a2fb65](https://github.com/sonic-net/sonic-mgmt/commit/a4a2fb65c8090507a6f00db95e6779fd59be998b))
+  - [sonic-mgmt#28213](https://github.com/sonic-net/sonic-mgmt/pull/28213): a virtual EVPN multihoming dual-ToR testbed (open, head [55779078](https://github.com/sonic-net/sonic-mgmt/commit/55779078efccb43d4d74a83946dbb3e1c6c7ad5a))
   - [sonic-mgmt#30185](https://github.com/sonic-net/sonic-mgmt/pull/30185): [testplan] Add EVPN L3MH neighbor synchronization test plan (open)
