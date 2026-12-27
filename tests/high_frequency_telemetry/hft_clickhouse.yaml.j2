@@ -10,6 +10,7 @@ metadata:
   namespace: {{ namespace }}
 immutable: true
 data:
+  HFT_CONFIG_FILE: /dev/null  # Ignore the options in /etc/sonic/hft/hft.env of the DUT
 {% for name, value in options.items() %}
   COUNTERSYNCD_{{ name }}: {{ value | tojson }}
 {% endfor %}
