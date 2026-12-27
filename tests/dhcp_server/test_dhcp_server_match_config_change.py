@@ -17,7 +17,8 @@ from dhcp_server_match_common import VENDOR_A, VENDOR_B, KEA_GENERATION_ERROR, D
     MatchConfig, DhcpClient, baseline_config, binding_command, run_cli, hset_config_db, del_config_db, \
     add_syslog_marker, wait_for_syslog, wait_for_kea_pools, get_kea_pools, get_kea_config_hash, \
     get_kea_match_state, get_kea_lease, kea_lease_active, remaining_lease_seconds, get_state_db_lease, \
-    get_dhcp_server_pids, verify_client_lease, expect_nak, expect_ack, cleanup_test_leases, dhcp_option
+    get_dhcp_server_pids, verify_client_lease, expect_nak, expect_ack, cleanup_test_leases, dhcp_option, \
+    wait_for_dhcrelay_settled
 from dhcp_server_test_common import DHCP_MESSAGE_TYPE_NAK_NUM
 
 logger = logging.getLogger(__name__)
@@ -106,6 +107,14 @@ def _kea_running(duthost):
     return "RUNNING" in duthost.shell(
         "docker exec {} supervisorctl status dhcp-server-ipv4:kea-dhcp4".format(DHCP_SERVER_CONTAINER),
         module_ignore_errors=True)["stdout"]
+
+
+def _dhcp_server_running(duthost):
+    """Return True when both critical processes, dhcpservd and kea-dhcp4, are RUNNING."""
+    lines = duthost.shell("docker exec {} supervisorctl status dhcp-server-ipv4:dhcpservd "
+                          "dhcp-server-ipv4:kea-dhcp4".format(DHCP_SERVER_CONTAINER),
+                          module_ignore_errors=True)["stdout_lines"]
+    return sum(1 for line in lines if "RUNNING" in line.split()) == 2
 
 
 def _wait_kea_running(duthost, timeout=180):
@@ -252,6 +261,7 @@ def test_match_interface_enable_disable(duthost, ptfadapter, match_env, relay_ag
     DhcpClient(env, ptfadapter, env.p2).expect_no_offer()
     run_cli(duthost, "config dhcp_server ipv4 enable {}".format(env.vlan))
     wait_for_kea_pools(duthost, env, cfg.expected_pools())
+    wait_for_dhcrelay_settled(duthost)
     _assert_baseline_served(env, ptfadapter)
 
     for name in cfg.bindings:
@@ -545,11 +555,11 @@ def test_match_critical_process(duthost, ptfadapter, match_env, program, ignore_
     finally:
         duthost.shell("sudo systemctl reset-failed dhcp_server", module_ignore_errors=True)
         # If recovery failed, bring the service back for later cases without hiding the original failure.
-        if not _kea_running(duthost):
+        if not _dhcp_server_running(duthost):
             logger.warning("dhcp_server did not recover after killing %s; restarting it", program)
             duthost.shell("sudo systemctl restart dhcp_server", module_ignore_errors=True)
-            if not wait_until(180, 3, 0, _kea_running, duthost):
-                logger.error("kea-dhcp4 is still not running after restarting dhcp_server")
+            if not wait_until(180, 3, 0, _dhcp_server_running, duthost):
+                logger.error("dhcpservd or kea-dhcp4 is still not running after restarting dhcp_server")
         if auto_restart == "disabled":
             duthost.shell("sudo config feature autorestart {} disabled".format(DHCP_SERVER_CONTAINER),
                           module_ignore_errors=True)

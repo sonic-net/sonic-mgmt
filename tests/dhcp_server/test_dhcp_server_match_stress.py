@@ -13,7 +13,7 @@ from dhcp_server_match_common import match_relay_agent  # noqa: F401
 from dhcp_server_match_common import match_env, match_config_snapshot, match_test_isolation  # noqa: F401
 from dhcp_server_match_common import VENDOR_A, VENDOR_B, DHCP_SERVER_CONTAINER, DHCP_RELAY_CONTAINER, \
     DHCP_SERVER_CONFIG_TOOL_GCU, MatchConfig, DhcpClient, wait_for_kea_pools, get_dhcp_server_pids, \
-    get_container_process_identity, new_client_mac
+    get_container_process_identity, new_client_mac, wait_for_dhcrelay_settled
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +101,8 @@ def test_dhcp_server_match_scale(duthost, ptfadapter, match_env, relay_agent):  
                 len(expected), converged)
     pytest_assert(converged <= SCALE_CONVERGE_SECONDS, "Kea took {:.1f}s to apply {} bindings, limit is {}s".format(
         converged, len(cfg.bindings), SCALE_CONVERGE_SECONDS))
+    # Outside the timed window: the ISC worker restarts asynchronously and could drop the first DISCOVER.
+    wait_for_dhcrelay_settled(duthost)
 
     for (port, vendor), ip in expected.items():
         DhcpClient(env, ptfadapter, port, vendor).dora(ip)

@@ -773,8 +773,9 @@ def _read_kea_lease_rows(duthost):
     Kea itself loads them. A failed read is retried and then fails the test, so it is never
     mistaken for an empty database.
     """
-    cmd = ("docker exec {} sh -c 'cd {} && if [ -f {f}.completed ]; then cat {f}.completed; "
-           "else cat {f}.2 {f}.1 2>/dev/null; fi; cat {f}'").format(
+    # LFC may rename a file between the existence check and the read, so every read must succeed.
+    cmd = ("docker exec {} sh -c 'cd {} && if [ -f {f}.completed ]; then cat {f}.completed || exit 1; "
+           "else for n in 2 1; do if [ -f {f}.$n ]; then cat {f}.$n || exit 1; fi; done; fi; cat {f}'").format(
                DHCP_SERVER_CONTAINER, os.path.dirname(KEA_LEASE_FILE), f=os.path.basename(KEA_LEASE_FILE))
     state = {}
 
