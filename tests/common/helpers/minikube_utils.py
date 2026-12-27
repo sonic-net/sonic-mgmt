@@ -130,7 +130,8 @@ def setup_k8s_master(vmhost, creds):
 
 def remove_k8s_master(vmhost):
     logger.info("Start to remove k8s master on vmhost")
-    vmhost.shell("minikube delete --all --purge")
+    # The program is missing if its download failed.
+    vmhost.shell(f"[ ! -x {MINIKUBE_PATH} ] || minikube delete --all --purge")
     vmhost.shell("rm -f /tmp/juju-mk*")
     vmhost.shell("rm -f /tmp/minikube*")
     logger.info("K8s master is removed")
@@ -191,7 +192,8 @@ def prepare_cert(duthost, vmhost):
     key_path = f"{DUT_CERT_DIR}/restapiserver.key"
     join_cert = vmhost.shell("docker exec minikube cat /var/lib/minikube/certs/apiserver.crt")
     join_key = vmhost.shell("docker exec minikube cat /var/lib/minikube/certs/apiserver.key")
-    duthost.shell(f"if [ -d {DUT_CERT_DIR} ]; then mv {DUT_CERT_DIR} {DUT_CERT_BAK}; fi")
+    # If the DUT has no certificates, the backup is an empty directory. Keep the backup of an interrupted run.
+    duthost.shell(f"[ -d {DUT_CERT_BAK} ] || (mkdir -p {DUT_CERT_DIR} && mv {DUT_CERT_DIR} {DUT_CERT_BAK})")
     duthost.shell(f"mkdir -p {DUT_CERT_DIR}")
     duthost.shell("echo -n '{}' > {}".format(join_cert["stdout"], cert_path))
     duthost.shell("echo -n '{}' > {}".format(join_key["stdout"], key_path))
@@ -200,7 +202,8 @@ def prepare_cert(duthost, vmhost):
 
 def restore_cert(duthost):
     logger.info("Start to restore the cert")
-    duthost.shell(f"if [ -d {DUT_CERT_BAK} ]; then rm -rf {DUT_CERT_DIR} && mv {DUT_CERT_BAK} {DUT_CERT_DIR}; fi")
+    duthost.shell(f"if [ -d {DUT_CERT_BAK} ]; then rm -rf {DUT_CERT_DIR} && mv {DUT_CERT_BAK} {DUT_CERT_DIR} && "
+                  f"rmdir --ignore-fail-on-non-empty {DUT_CERT_DIR}; fi")
     logger.info("Cert is restored")
 
 
@@ -318,10 +321,6 @@ def clean_configdb_k8s_table(duthost):
 @contextmanager
 def minikube_for_dut(duthost, vmhost, creds):
     """Start the master if necessary, and prepare the DUT to join it. Afterwards, restore the DUT and the server."""
-    # Capture initial iptables. /tmp does not survive a reboot of the DUT.
-    duthost.shell("sudo iptables-save > /var/tmp/iptables_rules_before")
-    duthost.shell("sudo ip6tables-save > /var/tmp/ip6tables_rules_before")
-
     check_dut_k8s_version_supported(duthost)
     logger.info("Start to setup test environment")
 
@@ -329,48 +328,53 @@ def minikube_for_dut(duthost, vmhost, creds):
     asic_type = duthost.facts["asic_type"]
     logger.info(f"DUT ASIC type is {asic_type}")
 
-    if asic_type == "vs":
-        clean_up_and_setup_minikube(vmhost, creds)
-    else:
-        while not check_minikube_ready(vmhost):
-            setup_started, creation_time = check_minikube_setup_started(vmhost)
-            if not setup_started:
-                clean_up_and_setup_minikube(vmhost, creds)
-                break
-            else:
-                # Generally, the setup process should be completed within 2 minutes
-                time_now = datetime.now()
-                logger.info(f"Current time is {time_now}")
-                time_diff = time_now - creation_time
-                time_diff_seconds = time_diff.total_seconds()
-                logger.info(f"Minikube setup has started for {time_diff_seconds} seconds")
-                if time_diff_seconds > MINIKUBE_SETUP_MAX_SECOND:
-                    logger.info("Minikube setup timeout, need to re-setup")
+    # Capture initial iptables. /tmp does not survive a reboot of the DUT.
+    duthost.shell("sudo iptables-save > /var/tmp/iptables_rules_before")
+    duthost.shell("sudo ip6tables-save > /var/tmp/ip6tables_rules_before")
+
+    # The steps at the end also work if the preparation failed before the step that they revert.
+    try:
+        if asic_type == "vs":
+            clean_up_and_setup_minikube(vmhost, creds)
+        else:
+            while not check_minikube_ready(vmhost):
+                setup_started, creation_time = check_minikube_setup_started(vmhost)
+                if not setup_started:
                     clean_up_and_setup_minikube(vmhost, creds)
                     break
                 else:
-                    logger.info(f"Minikube setup is progress, wait for {MINIKUBE_SETUP_CHECK_INTERVAL} seconds")
-                    time.sleep(MINIKUBE_SETUP_CHECK_INTERVAL)
+                    # Generally, the setup process should be completed within 2 minutes
+                    time_now = datetime.now()
+                    logger.info(f"Current time is {time_now}")
+                    time_diff = time_now - creation_time
+                    time_diff_seconds = time_diff.total_seconds()
+                    logger.info(f"Minikube setup has started for {time_diff_seconds} seconds")
+                    if time_diff_seconds > MINIKUBE_SETUP_MAX_SECOND:
+                        logger.info("Minikube setup timeout, need to re-setup")
+                        clean_up_and_setup_minikube(vmhost, creds)
+                        break
+                    else:
+                        logger.info(f"Minikube setup is progress, wait for {MINIKUBE_SETUP_CHECK_INTERVAL} seconds")
+                        time.sleep(MINIKUBE_SETUP_CHECK_INTERVAL)
 
-    # Update vmhost param
-    update_vmhost_param(vmhost)
+        # Update vmhost param
+        update_vmhost_param(vmhost)
 
-    # Update kubelet config
-    update_kubelet_config(vmhost, creds)
+        # Update kubelet config
+        update_kubelet_config(vmhost, creds)
 
-    # Check k8s state db
-    check_k8s_state_db(duthost)
+        # Check k8s state db
+        check_k8s_state_db(duthost)
 
-    # Prepare certs for duthost join
-    prepare_cert(duthost, vmhost)
+        # Prepare certs for duthost join
+        prepare_cert(duthost, vmhost)
 
-    # Prepare dns for minikube vip
-    prepare_minikube_vip_dns(duthost, vmhost)
+        # Prepare dns for minikube vip
+        prepare_minikube_vip_dns(duthost, vmhost)
 
-    # Remove node-ip param if the sku is needed
-    remove_node_ip_param(duthost)
+        # Remove node-ip param if the sku is needed
+        remove_node_ip_param(duthost)
 
-    try:
         yield
     finally:
         # Disable ctrmgrd k8s retry loop after a failed join. Without this,

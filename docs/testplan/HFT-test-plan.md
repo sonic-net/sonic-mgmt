@@ -460,8 +460,8 @@ DUT                                              PTF container
   has no port counters for the platform, `hft_generator.py` runs on the DUT and takes the place of the ASIC, its driver
   and orchagent. It writes the IPFIX template to STATE_DB, and sends the samples over generic netlink.
 - **ClickHouse** is the program of the PTF image if there is one. Otherwise, the test server downloads it, and copies it
-  into the PTF container. The tables are the ones of
-  [sonic-swss](https://github.com/sonic-net/sonic-swss/blob/master/crates/countersyncd/src/actor/clickhouse/tables.sql).
+  into the PTF container. The tables come from the image of the DUT, which has the ones that match its `countersyncd` in
+  `/usr/share/swss/clickhouse`.
 - **minikube** is the same as in the `kubesonic` tests.
 
 The test server needs a connection to the internet for these downloads, either directly or through the proxy in
@@ -473,7 +473,7 @@ skipped if the image does not have `kubeadm`.
 | Case | Steps | Expected results |
 |---|---|---|
 | `test_values` | Export for 10 seconds. Read all samples from the view `series`, and a row per second from the view `overview`. | No sample is missing, wrong or stored twice. The rows of `overview` match. |
-| `test_change_options` | Give the switch another name in the tables, then undo this. | Both changes take effect. |
+| `test_change_options` | Give the switch the default host name `sonic` in the tables, then undo this. | Both changes take effect. The MAC address is added to this name. The view `switches` has both names. |
 | `test_change_password` | Let the server accept a new password as well. Give it to `countersyncd`. Remove the old one. | The export goes on. The server refuses the old password. The account can neither read nor delete. |
 | `test_password_is_hidden` | Search for the password in the process list, the environment of all processes, `docker inspect`, the logs of the container and the system, and the objects and events of Kubernetes. | It is in none of them, also not in base64. The search finds the address of the server, so it works. |
 | `test_crash` | Kill `countersyncd`. | It starts again and exports. |

@@ -127,14 +127,18 @@ def test_values(clickhouse, samples, export):
     pytest_assert(clickhouse.newest_sample()[1] == run, "countersyncd has restarted")
 
 
-def test_change_options(clickhouse, samples, export):
-    """New options take effect, and can be taken back."""
+def test_change_options(dut, clickhouse, samples, export):
+    """New options take effect, and can be taken back. The default host name gets a suffix, because it is not unique."""
+    mac = dut.command("sonic-db-cli CONFIG_DB HGET DEVICE_METADATA|localhost mac")["stdout"]
+    other_name = f"sonic-{mac.replace(':', '').lower()}"
     _, run = clickhouse.newest_sample()
-    export.deploy(clickhouse.password, CLICKHOUSE_SOURCE="renamed")
-    clickhouse.wait_for_new_run("", source="renamed")
+    export.deploy(clickhouse.password, CLICKHOUSE_SOURCE="sonic")
+    clickhouse.wait_for_new_run("", source=other_name)
     export.undo()
     clickhouse.wait_for_new_run(run)
     check_new_samples(clickhouse, samples)
+    names = {row["source"] for row in clickhouse.query("SELECT source FROM hft.switches")}
+    pytest_assert(names == {clickhouse.source, other_name}, f"The tables have samples of {names}")
 
 
 def test_change_password(clickhouse, samples, export):

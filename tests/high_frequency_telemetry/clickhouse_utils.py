@@ -28,15 +28,14 @@ SECOND_NS = 10**9
 
 CLICKHOUSE_VERSION = "26.8.2.7"
 CLICKHOUSE_URL = "https://packages.clickhouse.com/tgz/stable/clickhouse-common-static-{}-{}.tgz"
-TABLES_URL = ("https://raw.githubusercontent.com/sonic-net/sonic-swss/master/"
-              "crates/countersyncd/src/actor/clickhouse/tables.sql")
+TABLES = "/usr/share/swss/clickhouse/tables.sql"
 SERVER_DIR = "/tmp/hft_clickhouse"
 SERVER_PORT = 8443
 USER = "countersyncd"
 
 
 class ClickHouse:
-    """A server in the PTF container, with the tables of sonic-swss and an account for the DUT."""
+    """A server in the PTF container, with the tables and an account for the DUT."""
 
     def __init__(self, ptfhost, vmhost, tbinfo, duthost, creds, password):
         self.ptfhost = ptfhost
@@ -47,7 +46,7 @@ class ClickHouse:
         self.password = password
         address = ptfhost.mgmt_ip
         self.url = f"https://{f'[{address}]' if ':' in address else address}:{SERVER_PORT}"
-        # countersyncd names its rows after the switch.
+        # countersyncd names its counters after the switch.
         self.source = duthost.command("hostname")["stdout"].strip()
         self.program = f"{SERVER_DIR}/clickhouse"
         self.certificates = {name: TlsCertificateGenerator(server_ip=address).get_cert_bytes()
@@ -74,7 +73,9 @@ class ClickHouse:
             self.ptfhost.command(f"tar -xzf {archive} -C {SERVER_DIR} --strip-components=3 --wildcards "
                                  "*/usr/bin/clickhouse")
             self.ptfhost.file(path=archive, state="absent")
-        self._download(TABLES_URL, f"{SERVER_DIR}/tables.sql")
+        # The image of the DUT has the tables that match its countersyncd.
+        tables = self.duthost.command(f"docker run --rm --entrypoint cat docker-hft:latest {TABLES}")["stdout"]
+        self.ptfhost.copy(content=tables, dest=f"{SERVER_DIR}/tables.sql")
         config = render(f"{HERE}/clickhouse_server.xml.j2", address=self.ptfhost.mgmt_ip, port=SERVER_PORT)
         self.ptfhost.copy(content=config, dest=f"{SERVER_DIR}/config.xml")
         self.use_certificate("trusted")
@@ -129,15 +130,15 @@ class ClickHouse:
         path = "/tmp/hft_clickhouse_curl"
         self.duthost.copy(content=f'url = "{self.url}"\nuser = "{USER}:{password}"\ndata = "{statement}"\n',
                           dest=path, mode="0600", verbose=False)
-        output = self.duthost.shell(f"curl -sSk --max-time 20 -K {path}; rm {path}")["stdout"]
+        output = self.duthost.shell(f"trap 'rm {path}' EXIT; curl -sSk --max-time 20 -K {path}")["stdout"]
         error = re.search(r"DB::Exception: .*\(([A-Z_]+)\)", output, re.DOTALL)
         return error.group(1) if error else ""
 
     def newest_sample(self, source=None):
         """Return the time of the newest sample in nanoseconds, and the run of countersyncd that sent it."""
-        row = self.query("SELECT max(last_ns) AS time, argMax(run_id, last_ns) AS run FROM hft.times "
-                         f"WHERE source = '{source or self.source}'")[0]
-        return row["time"], row["run"]
+        rows = self.query("SELECT last_ns AS time, run_id AS run FROM hft.times WHERE run_id IN (SELECT run_id "
+                          f"FROM hft.layouts WHERE source = '{source or self.source}') ORDER BY time DESC LIMIT 1")
+        return (rows[0]["time"], rows[0]["run"]) if rows else (0, "")
 
     def wait_for_samples(self, first=None, seconds=2, timeout=90):
         """Wait until there are samples for some seconds after the first one, by default the newest. Return the end."""
@@ -153,7 +154,7 @@ class ClickHouse:
 
     def _query_view(self, view, counters, first, last, columns="*", more_parameters="", clauses=""):
         objects, stats = (sorted(set(names)) for names in zip(*counters))
-        return self.query(f"SELECT {columns} FROM hft.{view}(src = '{self.source}', objects = {objects}, "
+        return self.query(f"SELECT {columns} FROM hft.{view}(sources = ['{self.source}'], objects = {objects}, "
                           f"stats = {stats}, from_ns = {first}, to_ns = {last}{more_parameters}) {clauses}")
 
     def series(self, counters, first, last):
@@ -288,15 +289,15 @@ class Backup:
 class Deployment:
     """The container with countersyncd on the DUT."""
 
-    def __init__(self, duthost, clickhouse, container_filter, directory, password_file):
+    def __init__(self, duthost, clickhouse, container_filter, ca_file, password_file):
         self.duthost = duthost
         self.clickhouse = clickhouse
         self.container_filter = container_filter
         self.options = {
             "ENABLE_CLICKHOUSE": "true",
             "CLICKHOUSE_ENDPOINT": clickhouse.url,
-            "CLICKHOUSE_CA_FILE": f"{directory}/ca.crt",
-            "CLICKHOUSE_PASSWORD_FILE": f"{directory}/{password_file}",
+            "CLICKHOUSE_CA_FILE": ca_file,
+            "CLICKHOUSE_PASSWORD_FILE": password_file,
             "CLICKHOUSE_TRANSPORT_ERROR_POLICY": "drop-and-reconnect",
         }
 
@@ -337,7 +338,9 @@ class LocalDeployment(Deployment):
     """SONiC starts the container, and hft.env configures it."""
 
     def __init__(self, duthost, clickhouse):
-        super().__init__(duthost, clickhouse, "--filter name=^/hft$", "/etc/sonic/hft", "clickhouse.key")
+        # Files with other names than usual do not replace those of a DUT that already exports to ClickHouse.
+        super().__init__(duthost, clickhouse, "--filter name=^/hft$", "/etc/sonic/hft/clickhouse_test_ca.crt",
+                         "/etc/sonic/hft/clickhouse_test.key")
         self.options["CLICKHOUSE_USER"] = USER
         self.settings = Backup(duthost, "/etc/sonic/hft/hft.env")
         self.history = []
@@ -385,7 +388,7 @@ class KubernetesDeployment(Deployment):
         self.namespace = f"hft-{self.node}"  # Several testbeds can share a master
         super().__init__(duthost, clickhouse, "--filter label=io.kubernetes.container.name=hft "
                          f"--filter label=io.kubernetes.pod.namespace={self.namespace}",
-                         "/run/hft-clickhouse", "password.key")
+                         "/run/hft-clickhouse/ca.crt", "/run/hft-clickhouse/password.key")
         self.vmhost = vmhost
         self.redis_group = duthost.command("stat -c %g /var/run/redis/redis.sock")["stdout"]
         self.manifests = []
