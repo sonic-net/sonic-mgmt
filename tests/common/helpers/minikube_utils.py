@@ -3,7 +3,7 @@ import logging
 import pytest
 import time
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from tests.common.helpers.assertions import pytest_assert
 
@@ -318,6 +318,16 @@ def clean_configdb_k8s_table(duthost):
     logger.info("K8s table in configdb is cleaned")
 
 
+def disable_k8s_join(duthost):
+    # Disable ctrmgrd k8s retry loop after a failed join. Without this,
+    # ctrmgrd retries indefinitely in the background and emits ERR log lines
+    # into subsequent tests' LogAnalyzer windows, causing false failures
+    # (e.g., test_snmp_queues sees match:2, expected:0 in teardown).
+    # This is idempotent: calling 'disable on' when already disjoined is a no-op.
+    duthost.shell("sudo config kube server disable on", module_ignore_errors=True)
+    time.sleep(5)
+
+
 @contextmanager
 def minikube_for_dut(duthost, vmhost, creds):
     """Start the master if necessary, and prepare the DUT to join it. Afterwards, restore the DUT and the server."""
@@ -328,13 +338,20 @@ def minikube_for_dut(duthost, vmhost, creds):
     asic_type = duthost.facts["asic_type"]
     logger.info(f"DUT ASIC type is {asic_type}")
 
-    # Capture initial iptables. /tmp does not survive a reboot of the DUT.
-    duthost.shell("sudo iptables-save > /var/tmp/iptables_rules_before")
-    duthost.shell("sudo ip6tables-save > /var/tmp/ip6tables_rules_before")
+    # The undo of each step is registered before the step. All of them run in the reverse order, even if one of them or
+    # the preparation fails.
+    with ExitStack() as cleanup:
+        # Capture initial iptables. /tmp does not survive a reboot of the DUT. Without "-t", tables that are not in
+        # use yet would be missing, and the rules that Kubernetes adds to them would stay.
+        for tool in ("iptables", "ip6tables"):
+            rules = f"/var/tmp/{tool}_rules_before"
+            duthost.shell(f"for table in raw mangle nat filter; do sudo {tool}-save -t $table; done > {rules}")
+            cleanup.callback(duthost.shell, f"sudo {tool}-restore < {rules} && rm -f {rules}")
 
-    # The steps at the end also work if the preparation failed before the step that they revert.
-    try:
         if asic_type == "vs":
+            cleanup.callback(remove_minikube, vmhost)
+            cleanup.callback(remove_k8s_master, vmhost)
+            cleanup.callback(restore_vmhost_param, vmhost)
             clean_up_and_setup_minikube(vmhost, creds)
         else:
             while not check_minikube_ready(vmhost):
@@ -367,50 +384,22 @@ def minikube_for_dut(duthost, vmhost, creds):
         check_k8s_state_db(duthost)
 
         # Prepare certs for duthost join
+        cleanup.callback(restore_cert, duthost)
         prepare_cert(duthost, vmhost)
 
         # Prepare dns for minikube vip
+        cleanup.callback(remove_minikube_vip_dns, duthost, vmhost)
         prepare_minikube_vip_dns(duthost, vmhost)
 
         # Remove node-ip param if the sku is needed
+        cleanup.callback(restore_node_ip_param, duthost)
         remove_node_ip_param(duthost)
 
+        # The DUT joins later
+        cleanup.callback(clean_configdb_k8s_table, duthost)
+        cleanup.callback(disable_k8s_join, duthost)
+
         yield
-    finally:
-        # Disable ctrmgrd k8s retry loop after a failed join. Without this,
-        # ctrmgrd retries indefinitely in the background and emits ERR log lines
-        # into subsequent tests' LogAnalyzer windows, causing false failures
-        # (e.g., test_snmp_queues sees match:2, expected:0 in teardown).
-        # This is idempotent: calling 'disable on' when already disjoined is a no-op.
-        duthost.shell("sudo config kube server disable on", module_ignore_errors=True)
-        time.sleep(5)
-
-        # Clean up the k8s table in configdb
-        clean_configdb_k8s_table(duthost)
-
-        # Restore dns for minikube vip
-        remove_minikube_vip_dns(duthost, vmhost)
-
-        # Restore certs for duthost join
-        restore_cert(duthost)
-
-        # Restore node-ip param if the sku is needed
-        restore_node_ip_param(duthost)
-
-        if asic_type == "vs":
-
-            # Restore vmhost param
-            restore_vmhost_param(vmhost)
-
-            # Clean up the current env
-            remove_k8s_master(vmhost)
-            remove_minikube(vmhost)
-
-        # Restore original iptables and cleanup
-        duthost.shell("sudo iptables-restore < /var/tmp/iptables_rules_before")
-        duthost.shell("sudo ip6tables-restore < /var/tmp/ip6tables_rules_before")
-        duthost.shell("rm -f /var/tmp/iptables_rules_before")
-        duthost.shell("rm -f /var/tmp/ip6tables_rules_before")
 
 
 def trigger_join_and_check(duthost, vmhost):
