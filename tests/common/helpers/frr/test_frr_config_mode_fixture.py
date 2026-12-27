@@ -57,6 +57,7 @@ class FakeState(object):
         self.original_mode = TRAD
         self.applied_mode = applied
         self.switch_count = 0
+        self.last_run_switch_count = 0
         self.baseline_neighbors = set()
         self.baseline_fingerprint = {}
         self.translation_gap = None
@@ -245,6 +246,22 @@ def test_frr_generic_falls_back_to_frr_on_a_native_frrcfgd_dut():
     fcm.pytest_runtest_setup(SetupItem(FRR, [fcm.FRR_GENERIC_MARKER], session))
     with pytest.raises(pytest.skip.Exception):
         fcm.pytest_runtest_setup(SetupItem(TRAD, [fcm.FRR_GENERIC_MARKER], session))
+
+
+def test_only_the_first_test_run_after_a_switch_skips_the_memory_check():
+    session = _session_with_state(FakeDut())
+    added = []
+
+    def run(name):
+        item = SetupItem(FRR, session=session)
+        item.add_marker = lambda marker: added.append((name, marker))
+        fcm.pytest_runtest_call(item)
+
+    run("before")
+    getattr(session, fcm._SESSION_STATE_ATTR).switch_count += 1
+    run("first")
+    run("second")
+    assert added == [("first", "disable_memory_utilization")]
 
 
 BASELINE_RUNNING_CONFIG = """\

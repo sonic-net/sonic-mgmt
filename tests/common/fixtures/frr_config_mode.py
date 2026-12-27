@@ -484,6 +484,7 @@ class _FrrModeSessionState(object):
         self.original_mode = None
         self.applied_mode = None
         self.switch_count = 0
+        self.last_run_switch_count = 0     # switch_count when a test last ran
         self.early_skips = {}
         self.translation_gap = None
         self.baseline_neighbors = None
@@ -600,6 +601,16 @@ def pytest_runtest_setup(item):
         state.early_skips[key] = _skip_reason(item, state.duthost, state, mode)
     if state.early_skips[key]:
         pytest.skip(state.early_skips[key])
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_call(item):
+    """Exempt the first test that runs after a mode switch from the per-test memory check: its
+    baseline was sampled while FRR was still re-learning routes after the reload."""
+    state = getattr(item.session, _SESSION_STATE_ATTR, None)
+    if state is not None and state.switch_count != state.last_run_switch_count:
+        state.last_run_switch_count = state.switch_count
+        item.add_marker("disable_memory_utilization")
 
 
 @pytest.fixture(scope="module")

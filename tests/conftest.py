@@ -4032,19 +4032,13 @@ def pytest_collection_modifyitems(config, items):
             if "stress_test" in item.keywords:
                 item.add_marker(skip_stress_tests)
 
-    # frr_config_mode's mid-module config reload re-learns the route table, which the
-    # memory_utilization monitor misreads as a leak.
+    # Health checks decide at runtime via frr_mode_perturbed(); frr_dual_mode goes on the
+    # module node because those fixtures are module-scoped.
     for item in items:
         if "frr_config_mode" in getattr(item, "fixturenames", ()):
-            item.add_marker("disable_memory_utilization")
-            # Health checks decide at runtime via frr_mode_perturbed(); frr_dual_mode goes on
-            # the module node because those fixtures are module-scoped.
             module = item.getparent(pytest.Module)
-            if module is not None:
-                if not any(m.name == "disable_memory_utilization" for m in module.own_markers):
-                    module.add_marker("disable_memory_utilization")
-                if not any(m.name == "frr_dual_mode" for m in module.own_markers):
-                    module.add_marker("frr_dual_mode")
+            if module is not None and not any(m.name == "frr_dual_mode" for m in module.own_markers):
+                module.add_marker("frr_dual_mode")
 
 
 def update_t1_test_ports(duthost, mg_facts, test_ports, tbinfo):
