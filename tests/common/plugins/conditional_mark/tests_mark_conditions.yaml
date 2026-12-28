@@ -4182,6 +4182,12 @@ packet_trimming/test_packet_trimming_symmetric.py::TestPacketTrimmingSymmetric::
     conditions:
       - "asic_type in ['vpp']"
 
+packet_trimming/test_packet_trimming_symmetric.py::TestPacketTrimmingSymmetric::test_trimming_before_and_after_warm_reboot:
+  skip:
+    reason: "Warm reboot is unsupported on sonic-vpp; uninterrupted packet trimming during warm reboot is outside the initial dataplane enablement (tracking sonic-net/sonic-buildimage#25789)."
+    conditions:
+      - "asic_type in ['vpp']"
+
 packet_trimming/test_packet_trimming_symmetric.py::TestPacketTrimmingSymmetric::test_trimming_counters:
   skip:
     reason: "Trim counters are deferred on sonic-vpp; trim drop/sent counters are not yet implemented (tracking sonic-net/sonic-buildimage#25789)."
@@ -4199,12 +4205,6 @@ packet_trimming/test_packet_trimming_symmetric.py::TestPacketTrimmingSymmetric::
 packet_trimming/test_packet_trimming_symmetric.py::TestPacketTrimmingSymmetric::test_trimming_during_port_admin_toggle:
   skip:
     reason: "Port admin-toggle with packet trimming is deferred on sonic-vpp; not yet validated (tracking sonic-net/sonic-buildimage#25789)."
-    conditions:
-      - "asic_type in ['vpp']"
-
-packet_trimming/test_packet_trimming_symmetric.py::TestPacketTrimmingSymmetric::test_trimming_during_warm_reboot:
-  skip:
-    reason: "Warm reboot is unsupported on sonic-vpp; uninterrupted packet trimming during warm reboot is outside the initial dataplane enablement (tracking sonic-net/sonic-buildimage#25789)."
     conditions:
       - "asic_type in ['vpp']"
 
