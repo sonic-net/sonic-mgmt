@@ -74,6 +74,7 @@ t0:
   - dualtor/test_orchagent_mac_move.py
   - dualtor/test_orchagent_standby_tor_downstream.py
   - dualtor/test_standby_tor_upstream_mux_toggle.py
+  - dump/test_dump_state_cli.py
   - dut_console/test_console_baud_rate.py
   - dut_console/test_escape_character.py
   - dut_console/test_idle_timeout.py
@@ -430,6 +431,7 @@ t1-lag:
   - drop_packets/drop_packets.py
   - drop_packets/test_configurable_drop_counters.py
   - drop_packets/test_drop_counters.py
+  - dump/test_dump_state_cli.py
   - dut_console/test_console_baud_rate.py
   - dut_console/test_escape_character.py
   - dut_console/test_idle_timeout.py
