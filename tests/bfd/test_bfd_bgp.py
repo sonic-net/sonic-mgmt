@@ -1001,6 +1001,9 @@ def test_invalid_control_packets(bfd_cacl_allow, ptfadapter, tbinfo, version):
     bad_input = 'controlPacketBadInput' in counters
     router_mac = duthost.facts['router_mac']
     src_mac = ptfadapter.dataplane.get_mac(0, ptf_port).decode()
+    # The ptfadapter replaces the UDP payload of injected packets with the test name,
+    # so clear the pattern to let the invalid field reach bfdd
+    ptfadapter.payload_pattern = ''
     not_counted = []
     for name, invalid in INVALID_CONTROL_PACKETS:
         bad_before = bfd.counters()[peer.ip].get('controlPacketBadInput')
