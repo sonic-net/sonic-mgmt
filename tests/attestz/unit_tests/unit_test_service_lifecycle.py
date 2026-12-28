@@ -850,6 +850,75 @@ class ServiceLifecycleTests(unittest.TestCase):
                 self.ns["_inspect_container"](host, "synthetic")
             self.assertNotIn("raw-output-sentinel", str(caught.exception))
 
+    def test_inspect_requires_nonblank_string_identity(self):
+        for record in ({}, {"State": {"Running": True}}, {"Id": ""}, {"Id": "   "},
+                       {"Id": None}, {"Id": False}, {"Id": 42}, {"Id": []}, {"Id": {}}):
+            with self.subTest(record=record):
+                payload = {"rc": 0, "stdout": json.dumps([record])}
+                host = SimpleNamespace(hostname="vmhost", command=lambda payload=payload, **kw: payload)
+                with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]):
+                    self.ns["_inspect_container"](host, "synthetic")
+        record = {"Id": "usable-nonhex-identity"}
+        host = SimpleNamespace(hostname="vmhost",
+                               command=lambda record=record, **kw: {"rc": 0, "stdout": json.dumps([record])})
+        self.assertEqual(self.ns["_inspect_container"](host, "synthetic"), record)
+
+    def test_inspect_known_nonzero_retains_legacy_none_policy(self):
+        host = SimpleNamespace(hostname="vmhost", command=lambda **kw: {"rc": 1, "failed": True})
+        self.assertIsNone(self.ns["_inspect_container"](host, "synthetic"))
+
+    def test_initial_bad_identity_default_and_explicit_selection_fail_before_setup(self):
+        command = self.vm.command
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                events_before = len(self.vm.events)
+
+                def missing_identity(argv, **kwargs):
+                    result = command(argv, **kwargs)
+                    return {"rc": 0, "stdout": "[{}]"} if argv[3:5] == ["docker", "inspect"] else result
+
+                overrides = {"SONIC_ATTESTZ_CONTAINER": "explicit-service"} if explicit else {}
+                with patch.dict(os.environ, overrides), patch.object(self.vm, "command", side_effect=missing_identity):
+                    with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]):
+                        next(self.fixture())
+                events = self.vm.events[events_before:]
+                self.assertEqual([e[1] for e in events], ["info", "inspect"])
+                self.assertEqual(events[-1][-1], "explicit-service" if explicit else "attestz_vmset")
+                self.assertFalse(self.dut.created_dirs)
+                self.assertFalse(any(isinstance(e, tuple) and e[0] == "copy" for e in self.dut.events))
+                self.assertFalse(list(self.vm.root.glob("vmhost-transfer-*")))
+
+    def test_postcreate_bad_identity_retains_owned_container_and_remote_staging(self):
+        self.vm.exists = False
+        command = self.vm.command
+        mkdtemp = tempfile.mkdtemp
+        local_dirs = []
+
+        def track_local(*args, **kwargs):
+            path = mkdtemp(*args, **kwargs)
+            if kwargs.get("prefix") == "sonic-attestz-svc-":
+                local_dirs.append(path)
+            return path
+
+        def missing_postcreate_identity(argv, **kwargs):
+            result = command(argv, **kwargs)
+            if argv[3:5] == ["docker", "inspect"] and result["rc"] == 0:
+                return {"rc": 0, "stdout": "[{}]"}
+            return result
+
+        with patch.object(tempfile, "mkdtemp", side_effect=track_local):
+            with patch.object(self.vm, "command", side_effect=missing_postcreate_identity):
+                with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]):
+                    next(self.fixture())
+        self.assertTrue(any(e[:2] == ("docker", "run") for e in self.vm.events))
+        self.assertTrue(self.vm.exists)
+        self.assertFalse(any(e[:2] == ("docker", "rm") for e in self.vm.events))
+        self.assertTrue(list(self.vm.root.glob("vmhost-transfer-*")))
+        self.assertEqual(len(local_dirs), 1)
+        self.assertFalse(Path(local_dirs[0]).exists())
+        self.assertFalse(self.dut.created_dirs)
+        self.assertFalse((self.vm.data / ".sonic-mgmt-manifest-backup").exists())
+
     def test_publication_response_loss_retains_recovery_and_blocks_next_update(self):
         # Execute the fake publication first, THEN lose its response: uncertainty
         # must hold even though the daemon-side write already took effect.

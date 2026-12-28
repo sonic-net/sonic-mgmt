@@ -291,13 +291,19 @@ def _tcp_open(host, port, timeout=1.0):
 def _inspect_container(vmhost, name):
     result = _run(vmhost, ["docker", "inspect", name], check=False, timeout=15)
     if result["rc"] != 0:
+        # Preserve legacy fallback policy, not proof that every nonzero means absence.
         return None
     try:
         inspected = json.loads(result["stdout"])
         if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], Mapping):
             raise ValueError
+        # Validate the identity consumed by both reuse and post-create paths.
+        # This is not a full Docker schema or exact hexadecimal-ID validator.
+        identity = inspected[0].get("Id")
+        if not isinstance(identity, str) or not identity.strip():
+            raise ValueError
     except Exception:
-        raise RemoteOutcomeUnavailable("Container inspection response unavailable or malformed; "
+        raise RemoteOutcomeUnavailable("Container inspection response or identity unavailable; "
                                        "owner reconciliation required") from None
     return inspected[0]
 

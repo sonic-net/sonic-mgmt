@@ -168,7 +168,13 @@ this fixture also uses `--kill-after=5s` so an ignored TERM is followed by KILL.
   emits a fixed diagnostic without raw result/exception text. KeyboardInterrupt,
   SystemExit and other BaseException interrupts are not reclassified. Known
   integer return-code behavior, including 124/137 and 125–127, remains unchanged.
-  A malformed successful inspection payload likewise cannot become absence.
+  Successful inspection validates a JSON list containing one mapping with a
+  usable nonblank string `Id`; empty/missing/invalid identities raise unavailable
+  outcome before initial fallback or post-create admission. This bounded check
+  is not full Docker-schema or exact hexadecimal-ID validation. The legacy `None`
+  branch for valid known-nonzero inspection rc is preserved; it is not universal
+  proof that a container is absent. Other inspected fields retain their existing
+  downstream checks.
 - Response loss during lock/snapshot/update/restore records persistent uncertainty.
   Later updates are rejected; conflicting restore and backup deletion are not
   attempted. A test-owned container/volume is also retained after an unavailable
