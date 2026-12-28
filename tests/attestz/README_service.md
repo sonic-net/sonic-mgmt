@@ -159,10 +159,34 @@ this fixture also uses `--kill-after=5s` so an ignored TERM is followed by KILL.
   guaranteed to terminate promptly. Owner recovery must reconcile container and
   manifest state, verify no outstanding writer, then restore/clean retained data.
   Do not infer success or repeat the operation blindly.
+- `_run` accepts Mapping results (including historical `ModuleResult`/UserDict)
+  only with an exact integer return code and consistent completion flags. Missing,
+  malformed, skipped, unreachable or contradictory success results, module
+  exception payloads and ordinary dispatcher/transport exceptions raise
+  `RemoteOutcomeUnavailable`. It is a `TimeoutError` subclass solely to share
+  uncertainty recovery, not evidence that an execution deadline elapsed. It
+  emits a fixed diagnostic without raw result/exception text. KeyboardInterrupt,
+  SystemExit and other BaseException interrupts are not reclassified. Known
+  integer return-code behavior, including 124/137 and 125–127, remains unchanged.
+  A malformed successful inspection payload likewise cannot become absence.
+- Response loss during lock/snapshot/update/restore records persistent uncertainty.
+  Later updates are rejected; conflicting restore and backup deletion are not
+  attempted. A test-owned container/volume is also retained after an unavailable
+  outcome, rather than racing daemon work with removal. Ordinary known-rc failure
+  and deadline cleanup policies remain unchanged. Remote staging is retained for
+  owner reconciliation; independent DUT/local cleanup still runs when it can.
+  A reply lost after a write completed does not undo that write or prove it did
+  not happen. Do not reuse the resources until the owner reconciles them.
+- The grounded framework snapshot has a UserDict ModuleResult and a dispatcher
+  that can raise on unreachable hosts before returning results. That historical
+  source is not identification of the current installed runner. Safe helper
+  diagnostics do not redact earlier framework logging or remove retained Python
+  exception context; current-runner compatibility and logging review remain gates.
 - ExitStack still attempts independent cleanup after a raised error; local
   staging cleanup proceeds, and indeterminate manifest updates retain remote
-  recovery material for a reused service. Test-owned containers still undergo
-  bounded removal (including their anonymous volume); a timed-out removal is an
+  recovery material for a reused service. Except after an unavailable remote
+  outcome as described above, test-owned containers still undergo bounded
+  removal (including their anonymous volume); a timed-out removal is an
   indeterminate failure, not proof of deletion. The fixture stores this state explicitly because pytest
   does not throw a test-body exception into a yield fixture during teardown.
   Once this module-scoped environment is uncertain, every subsequent manifest

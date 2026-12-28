@@ -12,6 +12,7 @@ Live owner validation is still needed.
 """
 
 import ast
+from collections import UserDict
 from collections.abc import Mapping
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
@@ -71,6 +72,8 @@ class PollClock:
 def load_production():
     tree = ast.parse(SOURCE.read_text())
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) or (
+        isinstance(node, ast.ClassDef) and node.name == "RemoteOutcomeUnavailable"
+    ) or (
         isinstance(node, ast.Assign)
         and all(isinstance(t, ast.Name) and t.id.isupper() for t in node.targets)
     )]
@@ -787,6 +790,176 @@ class ServiceLifecycleTests(unittest.TestCase):
         self.assertTrue(any(event[:3] == ("docker", "rm", "-fv") for event in self.vm.events))
         self.assertFalse(Path(env["workdir"]).exists())
         self.assertFalse(Path(env["remote_workdir"]).exists())
+
+    def test_run_unavailable_results_fail_closed_checked_and_unchecked(self):
+        invalid = (None, [], "raw-output-sentinel", {}, {"rc": None}, {"rc": False}, {"rc": True},
+                   {"rc": "0"}, {"rc": 0.0}, {"rc": 0, "unreachable": True}, {"rc": 1, "unreachable": True},
+                   {"rc": 0, "skipped": True}, {"rc": 0, "failed": True}, {"rc": 0, "failed": None},
+                   {"rc": 1, "failed": "true"}, {"rc": 0, "exception": "raw-output-sentinel"})
+        for check in (True, False):
+            for result in invalid:
+                with self.subTest(check=check, result=result):
+                    host = SimpleNamespace(hostname="vmhost", command=lambda result=result, **kw: result)
+                    with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]) as caught:
+                        self.ns["_run"](host, ["docker", "info"], check=check)
+                    self.assertNotIn("raw-output-sentinel", str(caught.exception))
+                    self.assertIn("owner", str(caught.exception).lower())
+
+    def test_run_accepts_userdict_and_preserves_known_rc_policy(self):
+        for check in (True, False):
+            result = UserDict(rc=0, failed=False, stdout="synthetic")
+            host = SimpleNamespace(hostname="vmhost", command=lambda result=result, **kw: result)
+            self.assertIs(self.ns["_run"](host, ["docker", "info"], check=check), result)
+            result = UserDict(rc=1, failed=True)
+            host.command = lambda result=result, **kw: result
+            if check:
+                with self.assertRaisesRegex(AssertionError, "rc=1"):
+                    self.ns["_run"](host, ["docker", "info"], check=True)
+            else:
+                self.assertIs(self.ns["_run"](host, ["docker", "info"], check=False), result)
+            for rc in (124, 137, 125, 126, 127):
+                result = UserDict(rc=rc, failed=True)
+                host.command = lambda result=result, **kw: result
+                expected = TimeoutError if rc in (124, 137) else AssertionError
+                with self.assertRaises(expected) as caught:
+                    self.ns["_run"](host, ["docker", "info"], check=check)
+                self.assertNotIsInstance(caught.exception, self.ns["RemoteOutcomeUnavailable"])
+                self.assertIn(f"rc={rc}", str(caught.exception))
+
+    def test_run_ordinary_exceptions_are_safe_but_interrupts_propagate(self):
+        for check in (True, False):
+            for error in (RuntimeError("raw-output-sentinel"), KeyError("raw-output-sentinel"),
+                          ConnectionError("raw-output-sentinel")):
+                host = SimpleNamespace(hostname="vmhost", command=lambda **kw: None)
+                with patch.object(host, "command", side_effect=error):
+                    with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]) as caught:
+                        self.ns["_run"](host, ["docker", "info"], check=check)
+                self.assertTrue(caught.exception.__suppress_context__)
+                self.assertNotIn("raw-output-sentinel", str(caught.exception))
+            for error in (KeyboardInterrupt(), SystemExit(), PytestFailure("interrupted")):
+                with patch.object(host, "command", side_effect=error):
+                    with self.assertRaises(type(error)) as caught:
+                        self.ns["_run"](host, ["docker", "info"], check=check)
+                self.assertIs(caught.exception, error)
+
+    def test_inspect_bad_payload_is_not_container_absence(self):
+        for payload in ({"rc": 0}, {"rc": 0, "stdout": "raw-output-sentinel"},
+                        {"rc": 0, "stdout": "[]"}, {"rc": 0, "stdout": "[null]"}):
+            host = SimpleNamespace(hostname="vmhost", command=lambda payload=payload, **kw: payload)
+            with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]) as caught:
+                self.ns["_inspect_container"](host, "synthetic")
+            self.assertNotIn("raw-output-sentinel", str(caught.exception))
+
+    def test_publication_response_loss_retains_recovery_and_blocks_next_update(self):
+        # Execute the fake publication first, THEN lose its response: uncertainty
+        # must hold even though the daemon-side write already took effect.
+        fixture = self.fixture()
+        env = next(fixture)
+        command = self.vm.command
+
+        def lost_reply(argv, **kwargs):
+            result = command(argv, **kwargs)
+            if "manifest-publish" in argv:
+                raise ConnectionError("raw-output-sentinel")
+            return result
+
+        with patch.object(self.vm, "command", side_effect=lost_reply):
+            with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]):
+                self.ns["_update_container_pcr_manifest"](env, {"0": ["a" * 64]})
+        self.assertEqual(json.loads(self.vm.manifest.read_text())["devices"][self.dut.mgmt_ip], {"0": ["a" * 64]})
+        self.assertEqual(env["manifest_recovery"], {"uncertain": True, "outcome_unavailable": True})
+        backup = self.vm.data / ".sonic-mgmt-manifest-backup"
+        original = (backup / "original").read_bytes()
+        manifest = self.vm.manifest.read_bytes()
+        events = list(self.vm.events)
+        with self.assertRaisesRegex(TimeoutError, "owner reconciliation"):
+            self.ns["_update_container_pcr_manifest"](env, {"0": ["b" * 64]})
+        self.assertEqual(self.vm.events, events)
+        fixture.close()
+        self.assertEqual((backup / "original").read_bytes(), original)
+        self.assertEqual(self.vm.manifest.read_bytes(), manifest)
+        self.assertFalse(any("manifest-restore" in e for e in self.vm.events))
+        self.assertTrue(Path(env["remote_workdir"]).exists())
+        self.assertFalse(Path(env["workdir"]).exists())
+        self.assertTrue(self.vm.exists)
+
+    def test_unavailable_readiness_stops_actual_poller(self):
+        command = self.vm.command
+        readiness = []
+
+        def unavailable_first(argv, **kwargs):
+            if "/bin/bash" in argv:
+                readiness.append(tuple(argv))
+                if len(readiness) == 1:
+                    return {"unreachable": True}
+            return command(argv, **kwargs)
+
+        with patch.object(self.vm, "command", side_effect=unavailable_first):
+            with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]):
+                next(self.fixture())
+        self.assertEqual(len(readiness), 1)
+        self.assertFalse(self.ns["time"].sleeps)
+        self.assertFalse(self.dut.created_dirs)
+        self.assertTrue(list(self.vm.root.glob("vmhost-transfer-*")))
+
+    def test_owned_container_not_removed_after_unavailable_publication(self):
+        self.vm.exists = False
+        fixture = self.fixture()
+        env = next(fixture)
+        command = self.vm.command
+
+        def malformed_reply(argv, **kwargs):
+            result = command(argv, **kwargs)
+            return {"failed": True} if "manifest-publish" in argv else result
+
+        with patch.object(self.vm, "command", side_effect=malformed_reply):
+            with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]):
+                self.ns["_update_container_pcr_manifest"](env, {"0": ["a" * 64]})
+        fixture.close()
+        self.assertTrue(self.vm.exists)
+        self.assertFalse(any(e[:2] == ("docker", "rm") for e in self.vm.events))
+        self.assertTrue((self.vm.data / ".sonic-mgmt-manifest-backup/original").exists())
+        self.assertTrue(Path(env["remote_workdir"]).exists())
+        self.assertFalse(Path(env["workdir"]).exists())
+
+    def test_lost_create_reply_does_not_race_container_removal(self):
+        self.vm.exists = False
+        command = self.vm.command
+
+        def lost_reply(argv, **kwargs):
+            result = command(argv, **kwargs)
+            return None if argv[3:5] == ["docker", "run"] else result
+
+        with patch.object(self.vm, "command", side_effect=lost_reply):
+            with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]):
+                next(self.fixture())
+        self.assertTrue(self.vm.exists)
+        self.assertFalse(any(e[:2] == ("docker", "rm") for e in self.vm.events))
+        self.assertTrue(list(self.vm.root.glob("vmhost-transfer-*")))
+
+    def test_snapshot_and_restore_response_loss_preserve_recovery(self):
+        for stage in ("lock", "manifest-snapshot", "manifest-restore"):
+            with self.subTest(stage=stage):
+                # Isolate each scenario: recovery is intentionally left in place.
+                with tempfile.TemporaryDirectory(dir=self.vm.root) as directory:
+                    host = VMHost(Path(directory))
+                    command = host.command
+                    recovery = {}
+
+                    def lost_reply(argv, command=command, stage=stage, **kwargs):
+                        result = command(argv, **kwargs)
+                        matches = "mkdir" in argv if stage == "lock" else stage in argv
+                        return {"unreachable": True} if matches else result
+
+                    with patch.object(host, "command", side_effect=lost_reply):
+                        with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]):
+                            with self.ns["_preserve_manifest"](host, host.spec["Id"], recovery):
+                                pass
+                    self.assertTrue(recovery["uncertain"])
+                    self.assertTrue(recovery["outcome_unavailable"])
+                    self.assertTrue((host.data / ".sonic-mgmt-manifest-backup").exists())
+                    self.assertFalse(any(e[-3:] == ("rm", "-r", DATA + "/.sonic-mgmt-manifest-backup")
+                                         for e in host.events))
 
     def test_role_private_owned_directory_and_identity_bound_readiness(self):
         tasks = yaml.safe_load(ROLE.read_text())

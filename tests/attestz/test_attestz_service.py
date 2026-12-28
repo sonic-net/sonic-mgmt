@@ -222,6 +222,10 @@ def _call_attest_device(sut_addr, host, dut_port, hash_algo_enum):
 # Infrastructure helpers
 # ---------------------------------------------------------------------------
 
+class RemoteOutcomeUnavailable(TimeoutError):
+    """Unknown remote completion; shares timeout recovery, not an elapsed-time claim."""
+
+
 def _run(vmhost, cmd, check=True, timeout=120):
     """Bound remote CLI execution, including exec's independent container process.
 
@@ -237,11 +241,30 @@ def _run(vmhost, cmd, check=True, timeout=120):
         bounded[offset:offset] = ["/usr/bin/timeout", "--kill-after=5s", f"{timeout}s"]
         # Allow the inner deadline and KILL grace to finish before killing the CLI.
         outer_timeout += 10
-    result = vmhost.command(
-        argv=["/usr/bin/timeout", "--kill-after=5s", f"{outer_timeout}s"] + bounded,
-        module_ignore_errors=True,
+    diagnostic = (
+        f"VM host {vmhost.hostname!r} operation {cmd[:2]}: remote outcome unavailable; "
+        "daemon work may remain active. Owner reconciliation required before retry or reuse."
     )
-    rc = result["rc"]
+    try:
+        result = vmhost.command(
+            argv=["/usr/bin/timeout", "--kill-after=5s", f"{outer_timeout}s"] + bounded,
+            module_ignore_errors=True,
+        )
+        valid = (
+            isinstance(result, Mapping) and type(result.get("rc")) is int
+            and result.get("unreachable", False) is False and result.get("skipped", False) is False
+            and type(result.get("failed", False)) is bool
+            and not (result.get("failed", False) and result["rc"] == 0)
+            and "exception" not in result
+        )
+        rc = result["rc"] if valid else None
+    except Exception:
+        # Dispatcher/transport or malformed mapping access may raise before a
+        # result exists. Never expose its raw payload or catch BaseException
+        # interrupts. A lost response does not prove the daemon did no work.
+        raise RemoteOutcomeUnavailable(diagnostic) from None
+    if not valid:
+        raise RemoteOutcomeUnavailable(diagnostic)
     # Even unchecked probes must not turn an unknown outcome into absence/skip.
     if rc in (124, 137):
         raise TimeoutError(
@@ -269,7 +292,14 @@ def _inspect_container(vmhost, name):
     result = _run(vmhost, ["docker", "inspect", name], check=False, timeout=15)
     if result["rc"] != 0:
         return None
-    return json.loads(result["stdout"])[0]
+    try:
+        inspected = json.loads(result["stdout"])
+        if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], Mapping):
+            raise ValueError
+    except Exception:
+        raise RemoteOutcomeUnavailable("Container inspection response unavailable or malformed; "
+                                       "owner reconciliation required") from None
+    return inspected[0]
 
 
 def _service_ports(container):
@@ -363,10 +393,14 @@ def _preserve_manifest(vmhost, container, recovery=None):
     """
     manifest = f"{CONTAINER_DATA_DIR}/pcr_manifest.json"
     backup = f"{CONTAINER_DATA_DIR}/.sonic-mgmt-manifest-backup"
-    _run(vmhost, ["docker", "exec", "--user", "0", container, "mkdir", "-m", "0700", backup])
+    recovery = recovery if recovery is not None else {}
+    try:
+        _run(vmhost, ["docker", "exec", "--user", "0", container, "mkdir", "-m", "0700", backup])
+    except RemoteOutcomeUnavailable:
+        recovery.update(uncertain=True, outcome_unavailable=True)
+        raise
     # Root preserves preexisting UID/GID too (including old docker-cp files).
     saved = False
-    recovery = recovery if recovery is not None else {}
     try:
         # Paths are shell positional data, not interpolated shell source.
         snapshot = (
@@ -378,22 +412,28 @@ def _preserve_manifest(vmhost, container, recovery=None):
                       snapshot, "manifest-snapshot", manifest, backup])
         saved = True
         yield
-    except TimeoutError:
-        # A daemon-owned exec/copy can outlive its CLI deadline. Do not race it
-        # with restore/delete. Retain the backup/lock for owner reconciliation.
+    except TimeoutError as error:
+        # A daemon-owned exec/copy may continue beyond a deadline or response
+        # loss. Do not race it with restore/delete; retain backup/lock for recovery.
         recovery["uncertain"] = True
+        if isinstance(error, RemoteOutcomeUnavailable):
+            recovery["outcome_unavailable"] = True
         raise
     finally:
-        if not recovery.get("uncertain"):
-            if saved:
-                restore = (
-                    'if test -f "$2/absent"; then rm -f -- "$1"; '
-                    'else mv -f -- "$2/original" "$1"; fi'
-                )
-                _run(vmhost, ["docker", "exec", "--user", "0", container, "sh", "-c",
-                              restore, "manifest-restore", manifest, backup])
-            # On restore failure/timeout leave backup and lock for owner recovery.
-            _run(vmhost, ["docker", "exec", "--user", "0", container, "rm", "-r", backup])
+        try:
+            if not recovery.get("uncertain"):
+                if saved:
+                    restore = (
+                        'if test -f "$2/absent"; then rm -f -- "$1"; '
+                        'else mv -f -- "$2/original" "$1"; fi'
+                    )
+                    _run(vmhost, ["docker", "exec", "--user", "0", container, "sh", "-c",
+                                  restore, "manifest-restore", manifest, backup])
+                # On restore failure/timeout leave backup and lock for owner recovery.
+                _run(vmhost, ["docker", "exec", "--user", "0", container, "rm", "-r", backup])
+        except RemoteOutcomeUnavailable:
+            recovery.update(uncertain=True, outcome_unavailable=True)
+            raise
 
 
 def _read_dut_pcrs(duthost, hash_algo):
@@ -435,10 +475,12 @@ def _update_container_pcr_manifest(env, pcrs):
         raise TimeoutError("Manifest outcome remains indeterminate; owner reconciliation required before any update")
     try:
         _write_container_pcr_manifest(env, pcrs)
-    except TimeoutError:
+    except TimeoutError as error:
         # pytest resumes yield fixtures normally even when a test body failed;
         # persist uncertainty instead of relying on exception propagation there.
         env["manifest_recovery"]["uncertain"] = True
+        if isinstance(error, RemoteOutcomeUnavailable):
+            env["manifest_recovery"]["outcome_unavailable"] = True
         raise
 
 
@@ -608,8 +650,18 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
             if not _ensure_image(vmhost, DEFAULT_IMAGE):
                 pytest.skip(f"Container image {DEFAULT_IMAGE} unavailable on vmhost")
             name = f"sonic-attestz-svc-{uuid.uuid4().hex}"
-            # Register before docker run: a failed start can leave a created container.
-            cleanup.callback(_run, vmhost, ["docker", "rm", "-fv", name])
+            # Register before run, but do not race unavailable daemon completion
+            # with container/volume deletion. Known return-code behavior stays
+            # unchanged; owner reconciles lost responses and retained resources.
+
+            def _cleanup_owned_container(exc_type, exc, traceback):
+                if isinstance(exc, RemoteOutcomeUnavailable) or manifest_recovery.get("outcome_unavailable"):
+                    manifest_recovery.update(uncertain=True, outcome_unavailable=True)
+                    logger.warning("Remote outcome unavailable: retain test-owned container %s for recovery", name)
+                else:
+                    _run(vmhost, ["docker", "rm", "-fv", name])
+
+            cleanup.push(_cleanup_owned_container)
             _run(vmhost, [
                 "docker", "run", "-d", "--name", name, "--network=bridge",
                 "-p", f"0.0.0.0:{DEFAULT_ENROLLZ_PORT}:9998",
