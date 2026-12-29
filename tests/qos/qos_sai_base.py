@@ -151,7 +151,7 @@ class QosBase:
         yield dut_test_params_qos
 
     def runPtfTest(self, ptfhost, testCase='', testParams={}, relax=False, pdb=False,
-                   skip_pcap=False, test_subdir='py3'):
+                   skip_pcap=False, test_subdir='py3', timeout=1850):
         """
             Runs QoS SAI test case on PTF host
 
@@ -161,6 +161,7 @@ class QosBase:
                 testParams (dict): Map of test params required by testCase
                 relax (bool): Relax ptf verify packet requirements (default: False)
                 skip_pcap (bool): Skip pcap file generation to avoid OOM with high packet counts (default: False)
+                timeout (int): Time limit of the PTF test case in seconds (default: 1850)
 
             Returns:
                 None
@@ -189,7 +190,7 @@ class QosBase:
             qlen=10000,
             is_python3=True,
             relax=relax,
-            timeout=1850,
+            timeout=timeout,
             socket_recv_size=16384,
             custom_options=custom_options,
             pdb=pdb,

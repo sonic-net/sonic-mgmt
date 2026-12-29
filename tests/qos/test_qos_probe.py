@@ -31,6 +31,10 @@ pytestmark = [
     pytest.mark.topology('any')
 ]
 
+# Probing the whole headroom pool takes 1 to 8 hours, depending on the platform. A shorter limit does not stop the
+# probe. It can only make a check fail, and then the probe goes on with a wrong or missing value for that PG.
+HEADROOM_POOL_PROBE_TIMEOUT = 10 * 3600
+
 
 class TestQosProbe(QosSaiBase):
     """TestQosProbe contains probe-based buffer threshold detection tests.
@@ -1050,4 +1054,5 @@ class TestQosProbe(QosSaiBase):
 
         self.runPtfTest(
             ptfhost, testCase="headroom_pool_probing.HeadroomPoolProbing",
-            testParams=testParams, pdb=enable_qos_ptf_pdb, test_subdir='probe')
+            testParams=testParams, pdb=enable_qos_ptf_pdb, test_subdir='probe',
+            timeout=HEADROOM_POOL_PROBE_TIMEOUT)
