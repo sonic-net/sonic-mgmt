@@ -68,6 +68,7 @@ def vlan_mac(duthosts, rand_one_dut_hostname):
 
 @pytest.fixture(autouse=True)
 def ignore_expected_loganalyzer_exception(duthosts, rand_one_dut_hostname, loganalyzer):
+    duthost = duthosts[rand_one_dut_hostname]
     if loganalyzer:
         ignore_regex_list = [
             ".*ERR swss[0-9]*#orchagent.*meta_sai_validate_fdb_entry."
@@ -84,8 +85,16 @@ def ignore_expected_loganalyzer_exception(duthosts, rand_one_dut_hostname, logan
             "SAI_OBJECT_TYPE_NULL.*"
 
         ]
-        duthost = duthosts[rand_one_dut_hostname]
         loganalyzer[duthost.hostname].ignore_regex.extend(ignore_regex_list)
+
+    yield
+
+    # rsyslog in the syncd container holds back a repeated line until the same process logs a different one. Without
+    # a new line here, "message repeated N times" for an error above can appear during a later test, which does not
+    # ignore it. With the default rate limit, rsyslog checks each process separately, so use the pid of syncd.
+    for asic in duthost.asics:
+        duthost.shell("docker exec {} sh -c 'logger --id=$(pidof -s syncd) drop counter test is done'"
+                      .format(asic.get_docker_name("syncd")), module_ignore_errors=True)
 
 
 def apply_fdb_config(duthost, vlan_id, iface, mac_address, op, type):
