@@ -93,25 +93,31 @@ class TestNeighborMacNoPtf:
 
         return back_plane_port_ips
 
-    def _get_bgp_routes_asic(self, asichost, filter_ip_list=[]):
-        # Get the routes installed by BGP in ASIC_DB by filtering out all local routes installed on asic
+    def _get_non_bgp_prefixes(self, asichost, filter_ip_list=[]):
+        # Get the prefixes of the routes in ASIC_DB that are not installed by BGP
         localv6_prefixes = ["fc", "fe"]
-        localv6 = sum(self.count_routes(asichost, prefix) for prefix in localv6_prefixes)
         # For 2 vlans with secondary subnet, the route subnet could be 192.169.0.0, not only 192.168.0.0
         localv4_prefixes = ["10.", "192."]
-        localv4 = sum(self.count_routes(asichost, prefix) for prefix in localv4_prefixes)
         # these routes are present only on multi asic device, on single asic platform they will be zero
         internal_prefixes = ["8.", "2603"]
         if asichost.sonichost.facts['switch_type'] == 'voq':
             # voq inband_ip's
             internal_prefixes.append("3")
-        internal = sum(self.count_routes(asichost, prefix) for prefix in internal_prefixes)
         # custom filtered ips
         filter = {
             ip for ip in set(filter_ip_list)
             if not any(ip.lower().startswith(prefix)
                        for prefix in (localv4_prefixes + localv6_prefixes + internal_prefixes))
         }
+        return localv4_prefixes, localv6_prefixes, internal_prefixes, filter
+
+    def _get_bgp_routes_asic(self, asichost, filter_ip_list=[]):
+        # Get the routes installed by BGP in ASIC_DB by filtering out all local routes installed on asic
+        localv4_prefixes, localv6_prefixes, internal_prefixes, filter = \
+            self._get_non_bgp_prefixes(asichost, filter_ip_list)
+        localv6 = sum(self.count_routes(asichost, prefix) for prefix in localv6_prefixes)
+        localv4 = sum(self.count_routes(asichost, prefix) for prefix in localv4_prefixes)
+        internal = sum(self.count_routes(asichost, prefix) for prefix in internal_prefixes)
         logger.info("custom filter: {}".format(filter))
         filtered = sum(self.count_routes(asichost, ip) for ip in set(filter))
 
@@ -122,12 +128,15 @@ class TestNeighborMacNoPtf:
 
         return bgp_routes_asic
 
+    def _get_filter_ip_list(self, duthost):
+        if duthost.dut_basic_facts()['ansible_facts']['dut_basic_facts'].get("is_smartswitch"):
+            return self._get_back_plane_port_ips(duthost)
+        return []
+
     def _check_no_bgp_routes(self, duthost):
         bgp_routes = 0
 
-        filter_ip_list = []
-        if duthost.dut_basic_facts()['ansible_facts']['dut_basic_facts'].get("is_smartswitch"):
-            filter_ip_list = self._get_back_plane_port_ips(duthost)
+        filter_ip_list = self._get_filter_ip_list(duthost)
 
         # Checks that there are no routes installed by BGP in ASIC_DB
         # by filtering out all local routes installed on testbed
@@ -137,13 +146,19 @@ class TestNeighborMacNoPtf:
         return bgp_routes == 0
 
     def _log_remaining_routes(self, duthost):
-        # The check above only counts routes, so log which ones are left
+        # The check above only counts routes, so log the ones that it counted. Keep the default routes in the list: the
+        # check expects exactly DEFAULT_ROUTE_NUM of them, so a missing or an additional one also fails it.
+        filter_ip_list = self._get_filter_ip_list(duthost)
         for asic in duthost.asics:
-            routes = asic.shell(
-                "{} ASIC_DB keys '{}:*' | grep -o '\"dest\":\"[^\"]*' | cut -d '\"' -f 4 | sort | head -n 100"
+            non_bgp_prefixes = tuple(prefix for prefixes in self._get_non_bgp_prefixes(asic, filter_ip_list)
+                                     for prefix in prefixes)
+            dests = asic.shell(
+                "{} ASIC_DB keys '{}:*' | grep -o '\"dest\":\"[^\"]*' | cut -d '\"' -f 4"
                 .format(asic.sonic_db_cli, ROUTE_TABLE_NAME),
-                module_ignore_errors=True)["stdout_lines"]
-            logger.error("asic[{}] routes left in ASIC_DB (at most 100): {}".format(asic.asic_index, routes))
+                module_ignore_errors=True, verbose=False)["stdout_lines"]
+            routes = sorted(dest for dest in dests if not dest.startswith(non_bgp_prefixes))
+            logger.error("asic[{}] {} routes left in ASIC_DB besides the known local ones, first 100: {}"
+                         .format(asic.asic_index, len(routes), routes[:100]))
 
     @pytest.fixture(scope="module", autouse=True)
     def setupDutConfig(self, duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo):
