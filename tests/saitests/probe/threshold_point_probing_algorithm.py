@@ -115,7 +115,14 @@ class ThresholdPointProbingAlgorithm:
             phase_time = 0.0  # Track cumulative phase time
             drain_buffer = True  # First iteration always drains; reset to True on failure
 
-            for iteration, current_packets in enumerate(range(lower_bound + 1, upper_bound + 1, step), start=1):
+            # With step > 1, the last step can end below upper_bound. The threshold can be upper_bound itself,
+            # so always check it as the last point.
+            scan_points = list(range(lower_bound + 1, upper_bound + 1, step))
+            if scan_points and scan_points[-1] != upper_bound:
+                scan_points.append(upper_bound)
+
+            previous_packets = 0
+            for iteration, current_packets in enumerate(scan_points, start=1):
                 if self.always_full_cycle:
                     # Full-cycle mode: always send absolute value with full drain.
                     # Required for executors (e.g., PfcXon) where each check is
@@ -124,14 +131,15 @@ class ThresholdPointProbingAlgorithm:
                     attempts = self.verification_attempts
                     drain_buffer = True
                 else:
-                    # Incremental mode (default): full send after drain, step otherwise
-                    send_value = current_packets if drain_buffer else step
+                    # Incremental mode (default): full send after drain, only the missing packets otherwise
+                    send_value = current_packets if drain_buffer else current_packets - previous_packets
                     attempts = self.verification_attempts if drain_buffer else 1
 
                 self.observer.on_iteration_start(
                     iteration, current_packets, current_packets, upper_bound,
-                    "init" if iteration == 1 else f"+{step}"
+                    "init" if iteration == 1 else f"+{current_packets - previous_packets}"
                 )
+                previous_packets = current_packets
 
                 success, detected = self.executor.check(
                     src_port, dst_port,
