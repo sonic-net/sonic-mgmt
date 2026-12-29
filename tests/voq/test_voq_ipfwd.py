@@ -176,24 +176,24 @@ def get_info_for_a_port(cfg_facts, iface_list, version, dut, asic_index, nbrhost
     return rtn_dict
 
 
-def _exclude_regional_hub_intfs(cfg_facts, eths, pos):
+def _exclude_intfs_by_nbr_type(cfg_facts, eths, pos, nbr_types):
     """
-    Removes Ethernet interfaces and PortChannels connected to RegionalHub BGP neighbors.
+    Removes Ethernet interfaces and PortChannels connected to neighbors of the given types.
     """
     cfgd_dev_neighbor = cfg_facts.get('DEVICE_NEIGHBOR', {})
     cfgd_dev_neigh_md = cfg_facts.get('DEVICE_NEIGHBOR_METADATA', {})
     cfgd_pc_members = cfg_facts.get('PORTCHANNEL_MEMBER', {})
 
-    dev_rh_neigh = {
+    excluded_neigh = {
         neigh for neigh, md in cfgd_dev_neigh_md.items()
-        if md.get("type") == "RegionalHub"
+        if md.get("type") in nbr_types
     }
-    if not dev_rh_neigh:
+    if not excluded_neigh:
         return eths, pos
 
     intfs_exclude = {
         intf for intf, nbr in cfgd_dev_neighbor.items()
-        if nbr.get("name") in dev_rh_neigh
+        if nbr.get("name") in excluded_neigh
     }
     filtered_eths = [eth for eth in eths if eth not in intfs_exclude]
     pos_exclude = {pc for pc, members in cfgd_pc_members.items() if any(intf in intfs_exclude for intf in members)}
@@ -258,7 +258,8 @@ def pick_ports(duthosts, all_cfg_facts, nbrhosts, tbinfo, port_type_a="ethernet"
         cfgd_pos = cfg_facts['PORTCHANNEL_INTERFACE'] if 'PORTCHANNEL_INTERFACE' in cfg_facts else {}
         eths = [intf for intf in cfgd_intfs if "ethernet" in intf.lower() and cfgd_intfs[intf] != {}]
         pos = [intf for intf in cfgd_pos if "portchannel" in intf.lower()]
-        eths, pos = _exclude_regional_hub_intfs(cfg_facts, eths, pos)
+        # portA and portB must be downstream (T1/LT2), so exclude both T3 neighbor types
+        eths, pos = _exclude_intfs_by_nbr_type(cfg_facts, eths, pos, ("RegionalHub", "AZNGHub"))
         if port_type_a == "ethernet":
             if len(eths) != 0:
                 intfs_to_test['portA'] = get_info_for_a_port(cfg_facts, eths, version, dutA, asic_index, nbrhosts)
@@ -322,7 +323,8 @@ def pick_ports(duthosts, all_cfg_facts, nbrhosts, tbinfo, port_type_a="ethernet"
             cfgd_pos = cfg_facts['PORTCHANNEL_INTERFACE'] if 'PORTCHANNEL_INTERFACE' in cfg_facts else {}
             eths = [intf for intf in cfgd_intfs if "ethernet" in intf.lower() and cfgd_intfs[intf] != {}]
             pos = [intf for intf in cfgd_pos if "portchannel" in intf.lower()]
-            eths, pos = _exclude_regional_hub_intfs(cfg_facts, eths, pos)
+            # RegionalHub T3 loopback routes are filtered, so only use the other T3 neighbors
+            eths, pos = _exclude_intfs_by_nbr_type(cfg_facts, eths, pos, ("RegionalHub",))
 
             if len(eths) != 0:
                 if port_type_a == "ethernet":
