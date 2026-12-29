@@ -84,3 +84,6 @@ class SnappiTestParams():
         # Stop the data flows (only) after in-flight stats, so a flow held under a
         # continuous pause storm reaches 'stopped' instead of timing out the wait loop.
         self.stop_data_flows_before_final_stats: bool = False
+        # Egress-buffered packets to skip before ECN checks (VOQ fills from the egress side first under
+        # PFC; those packets are never marked). Set by run_ecn_test from the capture.
+        self.egress_offset: int = 0
