@@ -46,6 +46,7 @@ class ForwardingState(object):
 
 GRPC_CLIENT_TIMEOUT_MAX = 60
 NIC_SIMULATOR_READY_TIMEOUT = 180
+NIC_SIMULATOR_MAX_RECONNECT_BACKOFF_MS = 5000
 
 
 def call_grpc(func, args=None, kwargs=None, timeout=5, retries=3, ignore_errors=False):
@@ -166,8 +167,11 @@ def stop_nic_simulator(nic_simulator_info, vmhost, active_active_ports_config): 
 
 def _create_nic_simulator_channel(server_url):
     """Share the existing proxy-safe channel creation with readiness checks."""
+    # By default, gRPC waits up to 120 seconds between two connection attempts. If nic_simulator starts slowly,
+    # the next attempt can then come after NIC_SIMULATOR_READY_TIMEOUT, although the server is already up.
+    options = [("grpc.max_reconnect_backoff_ms", NIC_SIMULATOR_MAX_RECONNECT_BACKOFF_MS)]
     with utilities.update_environ("http_proxy", "https_proxy"):
-        return grpc.insecure_channel(server_url)
+        return grpc.insecure_channel(server_url, options=options)
 
 
 @pytest.fixture(scope="session")
