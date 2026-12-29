@@ -823,9 +823,10 @@ class TestIngressDropProbingExecutor:
     @patch('ingress_drop_probing_executor.time.sleep')
     def test_check_ignores_drops_while_restoring_another_pg(self, mock_sleep, mock_read_counters):
         """Test check() does not count packets that are dropped while the buffer of an earlier PG is restored"""
-        import ingress_drop_probing_executor
         from buffer_occupancy_controller import BufferOccupancyController
+        from ingress_drop_probing_executor import IngressDropProbingExecutor
 
+        ingress_drop = 1
         counters = [0] * 20
         mock_read_counters.side_effect = lambda *args: (list(counters), [0] * 10)
         sent = []
@@ -833,7 +834,7 @@ class TestIngressDropProbingExecutor:
         def send_packet(ptftest, src_port, pg, count):
             sent.append((pg, count))
             if pg == 3:
-                counters[ingress_drop_probing_executor.INGRESS_DROP] += 8
+                counters[ingress_drop] += 8
 
         buffer_ctrl = BufferOccupancyController(
             hold_buf_fn=MagicMock(), drain_buf_fn=MagicMock(),
@@ -843,9 +844,9 @@ class TestIngressDropProbingExecutor:
         buffer_ctrl.persist_buffer_occupancy(24, 28, 2000, pg=3)
         self.mock_ptftest.buffer_ctrl = buffer_ctrl
 
-        with patch.object(ingress_drop_probing_executor, 'INGRESS_DROP', 1), \
-                patch.object(ingress_drop_probing_executor, 'INGRESS_PORT_BUFFER_DROP', 12):
-            executor = ingress_drop_probing_executor.IngressDropProbingExecutor(
+        with patch('ingress_drop_probing_executor.INGRESS_DROP', ingress_drop), \
+                patch('ingress_drop_probing_executor.INGRESS_PORT_BUFFER_DROP', 12):
+            executor = IngressDropProbingExecutor(
                 ptftest=self.mock_ptftest, observer=self.observer, counter_mode='port_drop')
             result = executor.check(24, 28, 2, pg=4)
 
