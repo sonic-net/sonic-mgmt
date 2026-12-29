@@ -153,6 +153,7 @@ def clean_scale_rules(duthosts, enum_rand_one_per_hwsku_hostname, collect_ignore
 
     yield
 
+    cancel_scheduled_ssh_accept_rule(duthost)
     logger.info("delete tmp file and recover ACL configuration")
     # delete the tmp file
     duthost.file(path=SCALE_ACL_FILE, state='absent')
@@ -272,35 +273,38 @@ def dummy_acl_rules(duthosts, enum_rand_one_per_hwsku_hostname):
     duthost.copy(content=json.dumps(rules_data, indent=4), dest=file_path)
 
     cmds = 'acl-loader update full {}'.format(file_path)
-    schedule_ssh_accept_rule(duthost)
-    duthost.command(cmds)
+    # The finally block also restores the ACLs if the setup fails before yield
+    try:
+        schedule_ssh_accept_rule(duthost)
+        duthost.command(cmds)
 
-    logger.info('Waiting for all rules to be applied...')
-    # "acl-loader update full **.json" command will refresh iptables, we have to
-    # add the ACCEPT SSH iptables rule after acl-loader command. But on multi-asic
-    # testbed, it always costs minutes to sync iptables rules after updating cacl
-    # rules, if sleep for more than 3 mins with time.sleep, then, the process tries to
-    # add the ACCEPT SSH rule, at this point, SSH connection is disconnected now
-    # because the default SSH timeout is 30s, next duthost.command will try to reconnect
-    # to DUT, it will trigger ssh login, it will be rejected by default CACL DENY rule,
-    # test will fail. We have wait_until to solve this problem, here add wail_until
-    # to call check_iptable_rules every 10s to keep ssh session alive, it just calls
-    # duthost.command to active ssh connection.
-    # In this way, we can active ssh connection and wait as long as we want.
+        logger.info('Waiting for all rules to be applied...')
+        # "acl-loader update full **.json" command will refresh iptables, we have to
+        # add the ACCEPT SSH iptables rule after acl-loader command. But on multi-asic
+        # testbed, it always costs minutes to sync iptables rules after updating cacl
+        # rules, if sleep for more than 3 mins with time.sleep, then, the process tries to
+        # add the ACCEPT SSH rule, at this point, SSH connection is disconnected now
+        # because the default SSH timeout is 30s, next duthost.command will try to reconnect
+        # to DUT, it will trigger ssh login, it will be rejected by default CACL DENY rule,
+        # test will fail. We have wait_until to solve this problem, here add wail_until
+        # to call check_iptable_rules every 10s to keep ssh session alive, it just calls
+        # duthost.command to active ssh connection.
+        # In this way, we can active ssh connection and wait as long as we want.
 
-    # It has to wait cacl rules to be effective.
-    wait_until(CACL_APPLY_WAIT, 10, 2, check_iptable_rules, duthost)
-    # add ACCEPT rule for SSH to make sure testbed access
-    insert_ssh_accept_rule(duthost)
-    cancel_scheduled_ssh_accept_rule(duthost)
+        # It has to wait cacl rules to be effective.
+        wait_until(CACL_APPLY_WAIT, 10, 2, check_iptable_rules, duthost)
+        # add ACCEPT rule for SSH to make sure testbed access
+        insert_ssh_accept_rule(duthost)
+        cancel_scheduled_ssh_accept_rule(duthost)
 
-    yield file_path
+        yield file_path
+    finally:
+        cancel_scheduled_ssh_accept_rule(duthost)
+        logger.info(f"Deleting {file_path}...")
+        duthost.file(path=file_path, state='absent')
 
-    logger.info(f"Deleting {file_path}...")
-    duthost.file(path=file_path, state='absent')
-
-    logger.info("Reloading config to recover original ACL configuration...")
-    config_reload(duthost, safe_reload=True, check_intf_up_ports=True, wait_for_bgp=True)
+        logger.info("Reloading config to recover original ACL configuration...")
+        config_reload(duthost, safe_reload=True, check_intf_up_ports=True, wait_for_bgp=True)
 
 
 def is_acl_rule_empty(duthost):
@@ -354,8 +358,9 @@ def schedule_ssh_accept_rule(duthost):
         None.
     """
     cancel_scheduled_ssh_accept_rule(duthost)
-    duthost.command("systemd-run --unit={} --on-active={} iptables -I INPUT 1 -p tcp -m tcp --dport 22 -j ACCEPT"
-                    .format(SSH_ACCEPT_UNIT, CACL_APPLY_WAIT + 60))
+    rule = "INPUT 1 -p tcp -m tcp --dport 22 -j ACCEPT"
+    duthost.command("systemd-run --unit={0} --on-active={1} sh -c 'iptables -I {2}; ip6tables -I {2}'"
+                    .format(SSH_ACCEPT_UNIT, CACL_APPLY_WAIT + 60, rule))
 
 
 def cancel_scheduled_ssh_accept_rule(duthost):
@@ -368,7 +373,7 @@ def cancel_scheduled_ssh_accept_rule(duthost):
     Returns:
         None.
     """
-    duthost.command("systemctl stop {}.timer".format(SSH_ACCEPT_UNIT), module_ignore_errors=True)
+    duthost.command("systemctl stop {0}.timer {0}.service".format(SSH_ACCEPT_UNIT), module_ignore_errors=True)
 
 
 def insert_ssh_accept_rule(duthost):
