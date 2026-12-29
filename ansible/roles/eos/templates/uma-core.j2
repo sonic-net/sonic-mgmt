@@ -124,8 +124,17 @@ interface {{ bp_ifname }}
 {% endif %}
  no shutdown
 !
+{% set advertise_defaults = topo | default('') == 'uma_unnumber' and props.device_type == 'RegionalWANAggregator' %}
+{% if advertise_defaults %}
+ip route 0.0.0.0/0 Null0
+ipv6 route ::/0 Null0
+!
+{% endif %}
 router bgp {{ host['bgp']['asn'] }}
  router-id {{ host['interfaces']['Loopback0']['ipv4'] | ansible.utils.ipaddr('address') }}
+{% if advertise_defaults %}
+ redistribute static
+{% endif %}
  !
 {% if host['bgp']['confed_asn'] is defined and host['bgp']['confed_peers'] is defined %}
  bgp confederation identifier {{ host['bgp']['confed_asn'] }}

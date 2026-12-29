@@ -139,6 +139,28 @@ def test_uma_advertisement_policy_is_scoped_to_mixed_lma_core(profile, name):
     assert not any(token in config for token in ("ADD_COMMUNITY", "send-community", "Null0", "redistribute static"))
 
 
+@pytest.mark.parametrize("profile, name, asn, ipv4_peer, ipv6_peer", [
+    ("uma_unnumber", "VM01RWA", 65200, "10.0.0.0", "fc00::1"),
+    ("uma_unnumber", "VM07MB", 65400, "10.0.0.146", "fc00::125"),
+    ("uma", "VM01RWA", None, None, None),
+    ("uma", "VM07MB", None, None, None),
+    ("uma_unnumber", "VM02LMA", None, None, None),
+    ("uma_unnumber", "VM06M1", None, None, None),
+])
+def test_mixed_uma_rwa_and_mb_redistribute_static_defaults(profile, name, asn, ipv4_peer, ipv6_peer):
+    topology = yaml.safe_load((ANSIBLE / "vars" / f"topo_{profile}.yml").read_text())
+    config = _render_eos_template("uma", profile, topology, name)
+    expected = asn is not None
+    for command, prefix in (("ip", "0.0.0.0/0"), ("ipv6", "::/0")):
+        assert (f"\n{command} route {prefix} Null0\n" in config) == expected
+        assert not re.search(rf"^\s+network {re.escape(prefix)}$", config, re.MULTILINE)
+    assert ("redistribute static" in config) == expected
+    if expected:
+        assert re.search(rf"^router bgp {asn}\n(?: [^\n]*\n)* redistribute static$", config, re.MULTILINE)
+        assert f" neighbor {ipv4_peer} remote-as 64582\n" in config
+        assert f"  neighbor {ipv6_peer} activate\n" in config
+
+
 @pytest.mark.parametrize("ra_config", ["ipv6 nd ra disabled", "ipv6 nd ra suppress", "no ipv6 nd ra disabled"])
 def test_cEOS_enables_ra_only_on_the_selected_interface(ra_config):
     host = {

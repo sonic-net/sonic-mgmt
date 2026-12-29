@@ -281,13 +281,22 @@ and advertise IPv4 and IPv6 defaults by redistributing static Null0 routes.
 The numbered UMA peer keeps its IP-based sessions. The role-based runtime
 conversion below is not required to provision these testbeds.
 
+In `uma_unnumber`, the numbered RWA and MB peers install IPv4 and IPv6 static
+defaults to Null0 in the default VRF and advertise them to UMA using
+`redistribute static` under BGP AS `65200` and `65400`, respectively.
+
 ### Hardware validation status
 
 - `m1-128_unnumber`: Mixed-topology nightly passed on hardware (`1 passed`).
-- `lma_unnumber`: Mixed-topology nightly passed on hardware (`1 passed`) after
-  configuring the UMA cEOS Loopback communities and default advertisements in
-  the lab. The startup template now generates those settings for both UMA peers.
-  Redeployment from the updated template and a follow-up nightly are pending.
+- `lma_unnumber`: Mixed-topology nightly passed on hardware (`1 passed`) with
+  lab-applied UMA Loopback communities and default advertisements. After
+  redeployment from the updated template, the nightly reached BGP recovery
+  verification but failed a post-recovery IPv4 ping check (19/20 replies).
+  A clean post-redeployment pass is still pending.
+- `uma_unnumber`: Mixed-topology nightly passed on hardware (`1 passed`) with
+  lab-applied RWA and MB default advertisements. The run verified dual-stack
+  LMA-to-M1 transit through UMA in both LMA link modes. A nightly run after
+  redeployment with template-generated RWA and MB defaults is still pending.
 
 For the LMA redeployment check, verify that both UMA startup configurations
 include their own tagged dual-stack Loopbacks and both default routes. Confirm
