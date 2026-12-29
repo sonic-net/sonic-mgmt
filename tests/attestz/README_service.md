@@ -83,7 +83,18 @@ actual mutable image pulled at runtime.
 For reuse, the fixture takes an exclusive manifest-backup directory lock before
 staging the DUT. It saves the original manifest bytes and metadata (or absence),
 changes only the selected DUT's entry, and preserves other devices, the default
-policy and unrelated top-level fields. Teardown restores the exact saved file,
+policy and unrelated top-level fields. Before each update a checked in-container
+probe must return rc0 and exactly `PRESENT` or `ABSENT` (emitted without a newline). It first requires a
+readable/searchable nonsymlink data directory and successful `find` enumeration
+of its immediate `pcr_manifest.json` entry. An enumerated entry must be a readable
+regular nonsymlink file to report present; only successful enumeration with no
+such entry reports absent. Docker/process failures never manufacture an empty
+manifest. Missing/malformed/unknown protocol output is an unavailable outcome,
+persisting uncertainty and blocking later updates. The service image must supply
+`find` with `-mindepth`/`-maxdepth` support; availability and native filesystem
+semantics remain owner gates. This is a supported-path check under a trusted
+filesystem and quiesced writers, not an atomic probe-and-copy transaction or
+proof against privileged substitution, filesystem faults or later path changes. Teardown restores the exact saved file,
 including ordinary setup/enrollment or negative-test assertion failures. An
 indeterminate Docker timeout is different: do not race a potentially late write
 with restoration. On reuse, retain the backup/lock and vmhost staging directory for owner

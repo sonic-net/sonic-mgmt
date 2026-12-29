@@ -1030,6 +1030,142 @@ class ServiceLifecycleTests(unittest.TestCase):
                     self.assertFalse(any(e[-3:] == ("rm", "-r", DATA + "/.sonic-mgmt-manifest-backup")
                                          for e in host.events))
 
+    def test_manifest_probe_existing_preserves_all_unrelated_fields(self):
+        fixture = self.fixture()
+        env = next(fixture)
+        before = json.loads(self.vm.manifest.read_text())
+        self.ns["_update_container_pcr_manifest"](env, {"0": ["a" * 64]})
+        expected = deepcopy(before)
+        expected["devices"][self.dut.mgmt_ip] = {"0": ["a" * 64]}
+        self.assertEqual(json.loads(self.vm.manifest.read_text()), expected)
+        self.assertTrue(any("manifest-presence" in event for event in self.vm.events))
+        fixture.close()
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+
+    def test_manifest_probe_explicit_absence_initializes_only_selected_device(self):
+        self.vm.manifest.unlink()
+        fixture = self.fixture()
+        env = next(fixture)
+        self.assertFalse(self.ns["_container_manifest_present"](self.vm, self.vm.spec["Id"]))
+        self.ns["_update_container_pcr_manifest"](env, {"0": ["a" * 64]})
+        self.assertEqual(json.loads(self.vm.manifest.read_text()),
+                         {"devices": {self.dut.mgmt_ip: {"0": ["a" * 64]}}})
+        fixture.close()
+        self.assertFalse(self.vm.manifest.exists())
+
+    def test_manifest_probe_known_failure_stops_before_recovery_can_write(self):
+        fixture = self.fixture()
+        env = next(fixture)
+        command = self.vm.command
+        calls = []
+
+        def failed_probe_then_recovered(argv, **kwargs):
+            calls.append(tuple(argv))
+            if "manifest-presence" in argv:
+                return {"rc": 1, "stdout": "ABSENT", "failed": True}
+            return command(argv, **kwargs)
+
+        events = list(self.vm.events)
+        with patch.object(self.vm, "command", side_effect=failed_probe_then_recovered):
+            with self.assertRaisesRegex(AssertionError, "rc=1"):
+                self.ns["_update_container_pcr_manifest"](env, {"0": ["a" * 64]})
+        self.assertEqual(len(calls), 1, "No follow-on command may exploit a recovered Docker daemon")
+        self.assertIn("manifest-presence", calls[0])
+        self.assertEqual(self.vm.events, events, "No fetch/copy/staging/publication on failed probe")
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+        self.assertFalse((Path(env["remote_workdir"]) / "manifest.json").exists())
+        self.assertFalse((self.vm.data / ".sonic-mgmt-manifest-backup/updated").exists())
+        self.assertFalse(env["manifest_recovery"].get("uncertain", False))
+        fixture.close()
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+
+    def test_manifest_probe_exact_tokens_only(self):
+        for token in (None, "", "ABSENT\n", "absent", " ABSENT", "ABSENT\nextra", "PRESENT\nABSENT", 0, []):
+            with self.subTest(token=token):
+                host = SimpleNamespace(hostname="vmhost", command=lambda token=token, **kw: {"rc": 0, "stdout": token})
+                with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]):
+                    self.ns["_container_manifest_present"](host, "synthetic")
+        host = SimpleNamespace(hostname="vmhost", command=lambda **kw: {"rc": 0})
+        with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]):
+            self.ns["_container_manifest_present"](host, "synthetic")
+        for token, expected in (("ABSENT", False), ("PRESENT", True)):
+            host = SimpleNamespace(hostname="vmhost", command=lambda token=token, **kw: UserDict(rc=0, stdout=token))
+            self.assertIs(self.ns["_container_manifest_present"](host, "synthetic"), expected)
+
+    def test_manifest_probe_unavailable_and_timeout_keep_uncertainty(self):
+        for response in ({"rc": 0}, {"rc": 0, "stdout": "unknown\n"}, {"unreachable": True},
+                         {"rc": 124}, {"rc": 137}):
+            with self.subTest(response=response):
+                with tempfile.TemporaryDirectory(dir=self.directory.name) as root:
+                    self.vm = VMHost(Path(root))
+                    self.dut = DUT()
+                    fixture = self.fixture()
+                    env = next(fixture)
+                    command = self.vm.command
+                    events = list(self.vm.events)
+
+                    def failed_probe(argv, response=response, command=command, **kwargs):
+                        return response if "manifest-presence" in argv else command(argv, **kwargs)
+
+                    with patch.object(self.vm, "command", side_effect=failed_probe):
+                        with self.assertRaises(TimeoutError):
+                            self.ns["_update_container_pcr_manifest"](env, {"0": ["a" * 64]})
+                    self.assertTrue(env["manifest_recovery"]["uncertain"])
+                    with self.assertRaisesRegex(TimeoutError, "owner reconciliation"):
+                        self.ns["_update_container_pcr_manifest"](env, {"0": ["b" * 64]})
+                    self.assertEqual(self.vm.events, events)
+                    fixture.close()
+                    self.assertTrue((self.vm.data / ".sonic-mgmt-manifest-backup/original").exists())
+                    self.assertFalse(any("manifest-restore" in event for event in self.vm.events))
+                    self.assertTrue(Path(env["remote_workdir"]).exists())
+                    self.assertFalse(Path(env["workdir"]).exists())
+                    self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+
+    def test_manifest_probe_rejects_directory_and_dangling_symlink(self):
+        self.vm.manifest.unlink()
+        self.vm.manifest.mkdir()
+        try:
+            with self.assertRaisesRegex(AssertionError, "rc=1"):
+                self.ns["_container_manifest_present"](self.vm, self.vm.spec["Id"])
+        finally:
+            self.vm.manifest.rmdir()
+        self.vm.manifest.symlink_to(self.vm.root / "missing-target")
+        try:
+            with self.assertRaisesRegex(AssertionError, "rc=1"):
+                self.ns["_container_manifest_present"](self.vm, self.vm.spec["Id"])
+        finally:
+            self.vm.manifest.unlink()
+
+    def test_manifest_probe_rejects_missing_or_symlink_data_directory(self):
+        real_data = self.vm.data
+        for replacement in (self.vm.root / "missing-data", self.vm.root / "symlink-data"):
+            with self.subTest(replacement=replacement.name):
+                if replacement.name == "symlink-data":
+                    replacement.symlink_to(real_data, target_is_directory=True)
+                self.vm.data = replacement
+                try:
+                    with self.assertRaisesRegex(AssertionError, "rc=1"):
+                        self.ns["_container_manifest_present"](self.vm, self.vm.spec["Id"])
+                finally:
+                    self.vm.data = real_data
+                    if replacement.is_symlink():
+                        replacement.unlink()
+
+    def test_manifest_probe_rejects_inaccessible_file_and_directory(self):
+        # Owner execution requires an unprivileged process; no root bypass of -r/-x.
+        self.vm.manifest.chmod(0)
+        try:
+            with self.assertRaisesRegex(AssertionError, "rc=1"):
+                self.ns["_container_manifest_present"](self.vm, self.vm.spec["Id"])
+        finally:
+            self.vm.manifest.chmod(0o640)
+        self.vm.data.chmod(0)
+        try:
+            with self.assertRaisesRegex(AssertionError, "rc=1"):
+                self.ns["_container_manifest_present"](self.vm, self.vm.spec["Id"])
+        finally:
+            self.vm.data.chmod(0o700)
+
     def test_role_private_owned_directory_and_identity_bound_readiness(self):
         tasks = yaml.safe_load(ROLE.read_text())
         start = next(t["block"] for t in tasks if t.get("when") == 'attestz_service_action == "start"')

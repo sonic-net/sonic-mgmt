@@ -490,13 +490,38 @@ def _update_container_pcr_manifest(env, pcrs):
         raise
 
 
+def _container_manifest_present(vmhost, container):
+    """Distinguish absence from a failed Docker exec or failed path lookup.
+
+    Require successful enumeration of a readable/searchable nonsymlink data
+    directory. A negative shell test alone is not evidence of absence. This
+    assumes the existing quiesced-writer/trusted-filesystem contract, not atomic
+    protection against privileged substitution between probe and copy.
+    """
+    probe = (
+        'test ! -L "$1" && test -d "$1" && test -r "$1" && test -x "$1" || exit 1; '
+        'entry=$(find "$1" -mindepth 1 -maxdepth 1 -name pcr_manifest.json -print) || exit 1; '
+        'if test -z "$entry"; then printf "%s" ABSENT; '
+        'elif test "$entry" = "$1/pcr_manifest.json" && test ! -L "$entry" '
+        '&& test -f "$entry" && test -r "$entry"; then printf "%s" PRESENT; '
+        'else exit 1; fi'
+    )
+    result = _run(vmhost, ["docker", "exec", container, "sh", "-c", probe,
+                           "manifest-presence", CONTAINER_DATA_DIR])
+    token = result.get("stdout")
+    if type(token) is not str or token not in ("PRESENT", "ABSENT"):
+        raise RemoteOutcomeUnavailable("Manifest presence response unavailable or malformed; "
+                                       "owner reconciliation required")
+    return token == "PRESENT"
+
+
 def _write_container_pcr_manifest(env, pcrs):
     vmhost, container = env["vmhost"], env["container_name"]
     remote_dir, workdir = env["remote_workdir"], env["workdir"]
     target = f"{CONTAINER_DATA_DIR}/pcr_manifest.json"
-    present = _run(vmhost, ["docker", "exec", container, "test", "-f", target], check=False)
+    present = _container_manifest_present(vmhost, container)
     manifest = {}
-    if present["rc"] == 0:
+    if present:
         local = _fetch_container_file(vmhost, container, target, remote_dir, workdir, "manifest.json")
         with open(local, encoding="utf-8") as stream:
             manifest = json.load(stream)
