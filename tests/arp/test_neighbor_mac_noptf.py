@@ -136,6 +136,15 @@ class TestNeighborMacNoPtf:
 
         return bgp_routes == 0
 
+    def _log_remaining_routes(self, duthost):
+        # The check above only counts routes, so log which ones are left
+        for asic in duthost.asics:
+            routes = asic.shell(
+                "{} ASIC_DB keys '{}:*' | grep -o '\"dest\":\"[^\"]*' | cut -d '\"' -f 4 | sort | head -n 100"
+                .format(asic.sonic_db_cli, ROUTE_TABLE_NAME),
+                module_ignore_errors=True)["stdout_lines"]
+            logger.error("asic[{}] routes left in ASIC_DB (at most 100): {}".format(asic.asic_index, routes))
+
     @pytest.fixture(scope="module", autouse=True)
     def setupDutConfig(self, duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo):
         """
@@ -148,20 +157,23 @@ class TestNeighborMacNoPtf:
                 None
         """
         duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-        if not duthost.get_facts().get("modular_chassis"):
-            duthost.command("sudo config bgp shutdown all")
-            # BGP routes drain noticeably slower on the VPP-based virtual
-            # switch (t1-lag-vpp / vlab-vpp-01), so give it a larger budget.
-            # Keep the original 120s ceiling for all other topologies.
-            bgp_shutdown_timeout = 300 if tbinfo['topo']['name'] == 't1-lag-vpp' else 120
-            if not wait_until(bgp_shutdown_timeout, 2.0, 0, self._check_no_bgp_routes, duthost):
-                pytest.fail('BGP Shutdown Timeout: BGP route removal exceeded {} seconds.'
-                            .format(bgp_shutdown_timeout))
+        # The finally block also restores BGP if the setup fails before yield
+        try:
+            if not duthost.get_facts().get("modular_chassis"):
+                duthost.command("sudo config bgp shutdown all")
+                # BGP routes drain noticeably slower on the VPP-based virtual
+                # switch (t1-lag-vpp / vlab-vpp-01), so give it a larger budget.
+                # Keep the original 120s ceiling for all other topologies.
+                bgp_shutdown_timeout = 300 if tbinfo['topo']['name'] == 't1-lag-vpp' else 120
+                if not wait_until(bgp_shutdown_timeout, 2.0, 0, self._check_no_bgp_routes, duthost):
+                    self._log_remaining_routes(duthost)
+                    pytest.fail('BGP Shutdown Timeout: BGP route removal exceeded {} seconds.'
+                                .format(bgp_shutdown_timeout))
 
-        yield
-
-        logger.info("Reload Config DB")
-        config_reload(duthost, config_source='config_db', safe_reload=True, check_intf_up_ports=True)
+            yield
+        finally:
+            logger.info("Reload Config DB")
+            config_reload(duthost, config_source='config_db', safe_reload=True, check_intf_up_ports=True)
 
     @pytest.fixture(params=[4, 6])
     def ipVersion(self, request):
