@@ -32,6 +32,13 @@ from typing import Tuple
 from executor_registry import ExecutorRegistry
 
 try:
+    from ptf.ptfutils import Timeout
+except ImportError:
+    # Mock for testing environments
+    class Timeout:
+        TimeoutError = TimeoutError
+
+try:
     from switch import (
         sai_thrift_read_port_counters,
         port_list
@@ -239,6 +246,8 @@ class PfcXoffProbingExecutor:
 
             return return_result
 
+        except Timeout.TimeoutError:
+            raise
         except Exception as e:
             if self.verbose and self.observer:
                 self.observer.trace(f"[PFC Xoff Executor] Check failed: value={value}, error={e}")

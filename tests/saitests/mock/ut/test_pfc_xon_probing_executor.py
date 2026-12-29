@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, call, patch
 
 from observer_config import ObserverConfig  # noqa: E402
 from probing_observer import ProbingObserver  # noqa: E402
+from ptf_timeout_assertions import assert_executor_propagates_ptf_timeout  # noqa: E402
 
 
 def _make_observer():
@@ -345,6 +346,17 @@ class TestPfcXonExecutorCheckFlow:
         success, xon_fired = ex.check(24, 28, value=5, pg=3)
         assert success is False
         assert xon_fired is False
+
+    @pytest.mark.order(8854)
+    def test_check_propagates_ptf_timeout(self):
+        """Test the PTF test-case timeout ends the run instead of being reported as a failure"""
+        from pfc_xon_probing_executor import PfcXonProbingExecutor, Timeout
+
+        ex = PfcXonProbingExecutor(
+            ptftest=self.ptf, observer=self.observer, pfcxoff_point=1000, holder_port=29)
+
+        assert_executor_propagates_ptf_timeout(
+            'pfc_xon_probing_executor', Timeout, ex, 24, 28, value=5, pg=3)
 
 
 class TestPfcXonExecutorMultipleAttempts:

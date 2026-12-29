@@ -15,10 +15,11 @@ from unittest.mock import MagicMock
 # Import test utilities
 sys.path.insert(0, '../../probe')
 
-from threshold_range_probing_algorithm import ThresholdRangeProbingAlgorithm  # noqa: E402
+from threshold_range_probing_algorithm import ThresholdRangeProbingAlgorithm, Timeout  # noqa: E402
 from probing_executor_protocol import ProbingExecutorProtocol  # noqa: E402
 from probing_observer import ProbingObserver  # noqa: E402
 from iteration_outcome import IterationOutcome  # noqa: E402
+from ptf_timeout_assertions import assert_algorithm_propagates_ptf_timeout  # noqa: E402
 
 
 class TestThresholdRangeProbingAlgorithm:
@@ -789,6 +790,13 @@ class TestThresholdRangeProbingAlgorithm:
         assert isinstance(precision_target, int), \
             f"Precision target should be int, got {type(precision_target)}"
         assert precision_target == 50
+
+    @pytest.mark.order(8892)
+    def test_run_propagates_ptf_timeout(self):
+        """Test the PTF test-case timeout ends the run instead of being reported as a failure"""
+        assert_algorithm_propagates_ptf_timeout(
+            Timeout, ThresholdRangeProbingAlgorithm,
+            src_port=24, dst_port=28, lower_bound=100, upper_bound=200)
 
 
 if __name__ == "__main__":
