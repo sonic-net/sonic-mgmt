@@ -43,8 +43,9 @@ def check_target_dut_mux_port_config(duthost, ports, config):
     logging.debug("Check mux config for ports %s is %s", ports, config)
     mux_configs = show_muxcable_config(duthost)
     logging.debug("show mux config ret: %s", json.dumps(mux_configs, indent=4))
+    expected = [config] if isinstance(config, str) else config
     for port in ports:
-        if port not in mux_configs or mux_configs[port]["STATE"] != config:
+        if port not in mux_configs or mux_configs[port]["STATE"] not in expected:
             return False
     return True
 
@@ -312,7 +313,8 @@ def test_example(active_active_ports, active_standby_ports, tbinfo,             
     is_dualtor_aa = "dualtor-aa" in tbinfo["topo"]["name"]
     if is_dualtor_aa:
         mux_ports = active_active_ports
-        expected_active_side_mux_mode = "auto"
+        # The setup changes the mode of the active side to "active" only if the ToR is not active yet
+        expected_active_side_mux_mode = ("auto", "active")
         expected_standby_side_mux_mode = "standby"
     else:
         mux_ports = active_standby_ports
