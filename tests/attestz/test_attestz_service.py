@@ -506,8 +506,20 @@ def _container_manifest_present(vmhost, container):
         '&& test -f "$entry" && test -r "$entry"; then printf "%s" PRESENT; '
         'else exit 1; fi'
     )
-    result = _run(vmhost, ["docker", "exec", container, "sh", "-c", probe,
-                           "manifest-presence", CONTAINER_DATA_DIR])
+    # command(argv) may expand $variables in EVERY argv element before Docker
+    # runs, even inside shell quotes (older versions cannot disable that option).
+    # Transport only octal bytes; POSIX printf reconstructs the fixed script
+    # inside the container, after that preprocessing. No named/positional shell
+    # variable references travel in argv. The fixed path is quoted as shell data.
+    encoded = "".join(f"\\0{byte:03o}" for byte in probe.encode("ascii"))
+    transport = (
+        f'exec sh -c "$(printf \'%b\' {shlex.quote(encoded)})" '
+        f"manifest-presence {shlex.quote(CONTAINER_DATA_DIR)}"
+    )
+    result = _run(vmhost, ["docker", "exec", container, "sh", "-c", transport,
+                           "manifest-presence"])
+    # Exactness is over Ansible's received stdout field, after its configured
+    # CR/LF stripping; it is not raw process/wire-byte validation.
     token = result.get("stdout")
     if type(token) is not str or token not in ("PRESENT", "ABSENT"):
         raise RemoteOutcomeUnavailable("Manifest presence response unavailable or malformed; "

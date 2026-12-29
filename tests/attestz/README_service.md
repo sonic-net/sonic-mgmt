@@ -84,16 +84,27 @@ For reuse, the fixture takes an exclusive manifest-backup directory lock before
 staging the DUT. It saves the original manifest bytes and metadata (or absence),
 changes only the selected DUT's entry, and preserves other devices, the default
 policy and unrelated top-level fields. Before each update a checked in-container
-probe must return rc0 and exactly `PRESENT` or `ABSENT` (emitted without a newline). It first requires a
-readable/searchable nonsymlink data directory and successful `find` enumeration
+probe must return rc0 and a received stdout field exactly `PRESENT` or `ABSENT`.
+The producer emits no newline, but command-module `strip_empty_ends` may strip
+CR/LF before Python sees the field; this is not raw process/wire-byte validation.
+It first requires a readable/searchable nonsymlink data directory and successful `find` enumeration
 of its immediate `pcr_manifest.json` entry. An enumerated entry must be a readable
 regular nonsymlink file to report present; only successful enumeration with no
 such entry reports absent. Docker/process failures never manufacture an empty
 manifest. Missing/malformed/unknown protocol output is an unavailable outcome,
 persisting uncertainty and blocking later updates. The service image must supply
 `find` with `-mindepth`/`-maxdepth` support; availability and native filesystem
-semantics remain owner gates. This is a supported-path check under a trusted
-filesystem and quiesced writers, not an atomic probe-and-copy transaction or
+semantics remain owner gates. The fixed probe program is transported as octal
+bytes and reconstructed with POSIX `printf '%b'` inside the container, then
+executed by its `sh -c`. This keeps `$entry` and positional-variable references
+out of the argv processed by Ansible `expandvars`; shell quoting alone would not
+protect those references from earlier Python expansion. Only the quoted fixed
+data-directory path travels as shell data. No `expand_argument_vars` keyword
+(added in core 2.16), stdin/interactive Docker change, global `_run` option or new
+external decoder tool is introduced. The existing POSIX shell/printf and command
+argv interfaces remain prerequisites; actual older/current runner and native
+shell compatibility are not qualified by this source fix.
+This is a supported-path check under a trusted filesystem and quiesced writers, not an atomic probe-and-copy transaction or
 proof against privileged substitution, filesystem faults or later path changes. Teardown restores the exact saved file,
 including ordinary setup/enrollment or negative-test assertion failures. An
 indeterminate Docker timeout is different: do not race a potentially late write
@@ -248,6 +259,15 @@ quotes and shell metacharacters are passed as positional shell data.
 ```bash
 python3 tests/attestz/unit_tests/unit_test_service_lifecycle.py
 ```
+
+The harness performs real local file/directory creation, copy, replacement,
+permission changes, symlink operations and removal, plus bounded local
+sh/find/printf/test/mkdir/rm/chmod execution. Its normalization adapter models
+per-argv `expandvars`/`expanduser` and command CR/LF stripping; it is not an actual
+Ansible runtime. Added controls drive the actual helper and writer through that
+adapter for module-environment `entry` empty/nonempty/unset and present/absent
+manifests, preserving unrelated entries. No current controls were executed by
+the coder; owner execution requires the exact reviewed source and trusted tools.
 
 The harness AST-loads the actual repository `wait_until` with an inert clock,
 including its exception-catching behavior. Terminal-first-then-success cases

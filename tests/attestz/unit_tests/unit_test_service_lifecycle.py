@@ -3,10 +3,14 @@
     python3 tests/attestz/unit_tests/unit_test_service_lifecycle.py
 
 Loads production function/fixture bodies via AST. Simulates Docker/Ansible/DUT
-APIs; only the manifest snapshot/restore shell operates on local temporary files.
+APIs. Local effects include directory/file creation, chmod, copies, replacement,
+symlinks, reads and removal, plus bounded sh/mkdir/rm/test/chmod/find/printf
+execution for snapshot/restore and presence probing. Normalization controls model
+Ansible argv expansion and CR/LF stripping before/after these local subprocesses.
 Never contacts a Docker daemon, network service, inventory host, or DUT.
 Requires PyYAML, an unprivileged controlled environment, trusted temporary parent
-and system executables, and an owner-supplied whole-harness execution budget.
+and system executables (including compatible find and POSIX sh/printf), and an
+owner-supplied whole-harness execution budget.
 Local shell commands have a 10-second subprocess bound; this is not a sandbox.
 Live owner validation is still needed.
 """
@@ -184,12 +188,19 @@ class VMHost:
                 staged.chmod(0o600)
                 staged.replace(self.manifest)
             else:
-                # Execute only an allowlisted production snapshot/restore command
-                # on local temporary files, not a security sandbox. Paths remain
+                # Execute trusted production snapshot/restore/presence commands
+                # (sh includes find/printf/test) on local temporary files, not a
+                # security sandbox. Paths remain
                 # positional shell data; never splice temp paths into shell text.
                 require(command[0] in ("mkdir", "sh", "rm", "test", "chmod"))
                 if self.restore_fails and command[:2] == ["sh", "-c"] and "mv -f" in command[2]:
                     return {"rc": 1, "stdout": ""}
+                if command[:2] == ["sh", "-c"] and "printf '%b'" in command[2]:
+                    # The encoded script is unchanged. Virtualize only the fixed
+                    # shell-data path; raw substitution would inject temp-path
+                    # spaces/quotes into the outer program instead of one arg.
+                    command = list(command)
+                    command[2] = command[2].replace(shlex.quote(DATA), shlex.quote(str(self.data)))
                 command = [self.mapped(word) for word in command]
                 require(all(DATA not in word for word in command))
                 executable = shutil.which(command[0], path=os.defpath)
@@ -221,6 +232,33 @@ class VMHost:
         self.events.append(("copy", dest))
         Path(dest).write_text(content)
         os.chmod(dest, int(mode, 8))
+
+
+class NormalizingVMHost:
+    """Model retained core2.16 command/basic preprocessing, not the whole runtime.
+
+    basic.run_command expands each argv with expandvars then expanduser; command
+    defaults strip_empty_ends=True. stdin is not involved. The delegate performs
+    the actual local shell/filesystem work, never Docker or Ansible execution.
+    """
+
+    def __init__(self, delegate):
+        self.delegate = delegate
+        self.calls = []
+        self.raw_suffix = ""
+
+    def __getattr__(self, name):
+        return getattr(self.delegate, name)
+
+    def command(self, argv, **kwargs):
+        expanded = [os.path.expanduser(os.path.expandvars(arg)) for arg in argv]
+        self.calls.append((list(argv), expanded, dict(kwargs)))
+        result = self.delegate.command(argv=expanded, **kwargs)
+        result = dict(result)
+        for field in ("stdout", "stderr"):
+            if isinstance(result.get(field), str):
+                result[field] = (result[field] + self.raw_suffix).rstrip("\r\n")
+        return result
 
 
 class DUT:
@@ -1165,6 +1203,78 @@ class ServiceLifecycleTests(unittest.TestCase):
                 self.ns["_container_manifest_present"](self.vm, self.vm.spec["Id"])
         finally:
             self.vm.data.chmod(0o700)
+
+    def test_manifest_writer_survives_module_entry_expansion(self):
+        for entry in (None, "", "nonempty-collision"):
+            with self.subTest(entry=entry):
+                fixture = self.fixture()
+                env = next(fixture)
+                normalized = NormalizingVMHost(self.vm)
+                env["vmhost"] = normalized
+                before = json.loads(self.vm.manifest.read_text())
+                module_env = dict(os.environ)
+                module_env.pop("entry", None)
+                if entry is not None:
+                    module_env["entry"] = entry
+                with patch.dict(os.environ, module_env, clear=True):
+                    self.assertTrue(self.ns["_container_manifest_present"](normalized, self.vm.spec["Id"]))
+                    self.ns["_update_container_pcr_manifest"](env, {"0": ["a" * 64]})
+                expected = deepcopy(before)
+                expected["devices"][self.dut.mgmt_ip] = {"0": ["a" * 64]}
+                self.assertEqual(json.loads(self.vm.manifest.read_text()), expected)
+                probes = [call for call in normalized.calls if "manifest-presence" in call[0]]
+                self.assertEqual(len(probes), 2)
+                for original, expanded, kwargs in probes:
+                    self.assertEqual(original, expanded, "Module preprocessing altered probe transport")
+                    self.assertNotIn("expand_argument_vars", kwargs, "Do not require a 2.16-only keyword")
+                    self.assertTrue(any("printf '%b'" in arg for arg in original))
+                    self.assertFalse(any("$entry" in arg or '"$1"' in arg for arg in original))
+                fixture.close()
+                self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+
+    def test_manifest_absence_survives_module_entry_expansion(self):
+        for entry in (None, "", "nonempty-collision"):
+            with self.subTest(entry=entry):
+                self.vm.manifest.unlink()
+                fixture = self.fixture()
+                env = next(fixture)
+                normalized = NormalizingVMHost(self.vm)
+                env["vmhost"] = normalized
+                module_env = dict(os.environ)
+                module_env.pop("entry", None)
+                if entry is not None:
+                    module_env["entry"] = entry
+                with patch.dict(os.environ, module_env, clear=True):
+                    self.assertFalse(self.ns["_container_manifest_present"](normalized, self.vm.spec["Id"]))
+                    self.ns["_update_container_pcr_manifest"](env, {"0": ["a" * 64]})
+                self.assertEqual(json.loads(self.vm.manifest.read_text()),
+                                 {"devices": {self.dut.mgmt_ip: {"0": ["a" * 64]}}})
+                fixture.close()
+                self.assertFalse(self.vm.manifest.exists())
+                self.vm.manifest.write_bytes(self.vm.original)
+
+    def test_manifest_received_token_after_command_crlf_normalization(self):
+        normalized = NormalizingVMHost(self.vm)
+        normalized.raw_suffix = "\r\n"
+        self.assertTrue(self.ns["_container_manifest_present"](normalized, self.vm.spec["Id"]))
+        self.vm.manifest.unlink()
+        self.assertFalse(self.ns["_container_manifest_present"](normalized, self.vm.spec["Id"]))
+
+    def test_normalization_model_expands_named_argv_not_inner_container_environment(self):
+        # Ground the model itself through its real command method without running
+        # the old defective probe; the delegate here records preprocessing only.
+        delegate = SimpleNamespace(command=lambda **kwargs: {"rc": 0, "stdout": "PRESENT\r\n"})
+        for entry, expected in ((None, '$entry'), ("", ""), ("collision", "collision")):
+            with self.subTest(entry=entry):
+                normalized = NormalizingVMHost(delegate)
+                module_env = dict(os.environ)
+                module_env.pop("entry", None)
+                if entry is not None:
+                    module_env["entry"] = entry
+                with patch.dict(os.environ, module_env, clear=True):
+                    result = normalized.command(argv=["synthetic", 'test -z "$entry"'])
+                self.assertEqual(normalized.calls[0][1][1], f'test -z "{expected}"')
+                self.assertEqual(result["stdout"], "PRESENT")
 
     def test_role_private_owned_directory_and_identity_bound_readiness(self):
         tasks = yaml.safe_load(ROLE.read_text())
