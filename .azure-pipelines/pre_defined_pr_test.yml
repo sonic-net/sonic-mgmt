@@ -11,6 +11,8 @@ parameters:
   - Manual
   - PullRequest
   - BaselineTest
+  - BinarySearch
+  - FlakinessGate
 
 - name: BUILD_BRANCH
   type: string
