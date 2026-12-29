@@ -272,6 +272,7 @@ def dummy_acl_rules(duthosts, enum_rand_one_per_hwsku_hostname):
     duthost.copy(content=json.dumps(rules_data, indent=4), dest=file_path)
 
     cmds = 'acl-loader update full {}'.format(file_path)
+    schedule_ssh_accept_rule(duthost)
     duthost.command(cmds)
 
     logger.info('Waiting for all rules to be applied...')
@@ -288,9 +289,10 @@ def dummy_acl_rules(duthosts, enum_rand_one_per_hwsku_hostname):
     # In this way, we can active ssh connection and wait as long as we want.
 
     # It has to wait cacl rules to be effective.
-    wait_until(200, 10, 2, check_iptable_rules, duthost)
+    wait_until(CACL_APPLY_WAIT, 10, 2, check_iptable_rules, duthost)
     # add ACCEPT rule for SSH to make sure testbed access
     insert_ssh_accept_rule(duthost)
+    cancel_scheduled_ssh_accept_rule(duthost)
 
     yield file_path
 
@@ -338,6 +340,37 @@ def check_iptable_rules(duthost):
     return False
 
 
+def schedule_ssh_accept_rule(duthost):
+    """
+    Let the DUT insert the SSH ACCEPT rule by itself if the test cannot do it in time.
+
+    Until insert_ssh_accept_rule() runs, the test depends on an SSH connection that is already open. If that
+    connection breaks, the DENY rule rejects every new one, and the DUT stays unreachable.
+
+    Args:
+        duthost: DUT to schedule the rule on.
+
+    Returns:
+        None.
+    """
+    cancel_scheduled_ssh_accept_rule(duthost)
+    duthost.command("systemd-run --unit={} --on-active={} iptables -I INPUT 1 -p tcp -m tcp --dport 22 -j ACCEPT"
+                    .format(SSH_ACCEPT_UNIT, CACL_APPLY_WAIT + 60))
+
+
+def cancel_scheduled_ssh_accept_rule(duthost):
+    """
+    Cancel the timer of schedule_ssh_accept_rule(), so that it cannot add a rule to a later test.
+
+    Args:
+        duthost: DUT to cancel the timer on.
+
+    Returns:
+        None.
+    """
+    duthost.command("systemctl stop {}.timer".format(SSH_ACCEPT_UNIT), module_ignore_errors=True)
+
+
 def insert_ssh_accept_rule(duthost):
     """
     Insert the SSH ACCEPT rule into the INPUT chain after acl-loader has reprogrammed it.
@@ -362,6 +395,10 @@ def insert_ssh_accept_rule(duthost):
     position = min(3, len([rule for rule in rules if rule.startswith("-A ")]) + 1)
     duthost.command("iptables -I INPUT {} -p tcp -m tcp --dport 22 -j ACCEPT".format(position))
 
+
+# Seconds to wait until the control plane ACL rules are in effect
+CACL_APPLY_WAIT = 200
+SSH_ACCEPT_UNIT = "cacl-test-ssh-accept"
 
 # To specify a port range instead of a single port, use iptables format:
 # separate start and end ports with a colon, e.g., "1000:2000"
@@ -1055,6 +1092,7 @@ def generate_scale_rules(duthost, ip_type):
     duthost.copy(content=json.dumps(rules_data, indent=4), dest=SCALE_ACL_FILE)
 
     cmds = 'acl-loader update full {}'.format(SCALE_ACL_FILE)
+    schedule_ssh_accept_rule(duthost)
     duthost.command(cmds)
 
     logger.info('Waiting all rules to be applied')
@@ -1071,9 +1109,10 @@ def generate_scale_rules(duthost, ip_type):
     # In this way, we can active ssh connection and wait as long as we want.
 
     # It has to wait cacl rules to be effective.
-    wait_until(200, 10, 2, check_iptable_rules, duthost)
+    wait_until(CACL_APPLY_WAIT, 10, 2, check_iptable_rules, duthost)
     # add ACCEPT rule for SSH to make sure testbed access
     insert_ssh_accept_rule(duthost)
+    cancel_scheduled_ssh_accept_rule(duthost)
 
 
 def verify_cacl_show_acl_rule(duthost, acl_file):
