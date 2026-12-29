@@ -6,6 +6,7 @@ from tests.common.helpers.tacacs.tacacs_helper import stop_tacacs_server, start_
 from .utils import check_server_received, change_and_wait_aaa_config_update, get_auditd_config_reload_timestamp, \
     ssh_connect_remote_retry, ssh_run_command, cleanup_tacacs_log  # noqa: F401
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.plugins.loganalyzer.loganalyzer import DisableLogrotateCronContext
 from tests.common.utilities import skip_release
 
 
@@ -35,10 +36,12 @@ def check_local_accounting(duthost, tacacs_creds, command, config_command,
         cursors = [LogCursor(duthost, "/var/log/syslog", local=True)]
         if tacacs:
             cursors.append(LogCursor(ptfhost, "/var/log/tac_plus.acct"))
-        capture_logs(cursors)
-        ssh_run_command(rw_user_client, command)
         try:
-            verify_accounting(cursors, tacacs_creds['tacacs_rw_user'], [command], timeout=LOCAL_TIMEOUT)
+            # LogCursor treats a rotated syslog as lost evidence, and the DUT rotates it every 10 minutes.
+            with DisableLogrotateCronContext(duthost):
+                capture_logs(cursors)
+                ssh_run_command(rw_user_client, command)
+                verify_accounting(cursors, tacacs_creds['tacacs_rw_user'], [command], timeout=LOCAL_TIMEOUT)
             return
         except MissingAccounting:
             # Cleanup on retry would erase an incomplete record before its
