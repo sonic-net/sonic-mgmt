@@ -1564,6 +1564,15 @@
             shell: "sed -E -i 's/\"type\": \"secure\"/\"type\": \"insecure\"/' {{ grpc_credential_file }}"
             become: true
 
+          # ycabled only copies the fields that CONFIG_DB lacks. If it has already loaded the original file,
+          # CONFIG_DB keeps "secure", so change the setting there as well.
+          - name: use insecure grpc for testing in CONFIG_DB
+            shell: |
+              if [ "$(sonic-db-cli CONFIG_DB EXISTS 'GRPCCLIENT|config')" = "1" ]; then
+                sonic-db-cli CONFIG_DB HSET 'GRPCCLIENT|config' type insecure
+              fi
+            become: true
+
           - name: collect current grpc credentials
             slurp:
               path: "{{ grpc_credential_file }}"
