@@ -817,6 +817,41 @@ class TestIngressDropProbingExecutor:
                 counter_mode='pg_drops'
             )
 
+    @pytest.mark.order(8834)
+    @patch('ingress_drop_probing_executor.port_list', {"src": {24: "mock_port_24"}})
+    @patch('ingress_drop_probing_executor.sai_thrift_read_port_counters')
+    @patch('ingress_drop_probing_executor.time.sleep')
+    def test_check_ignores_drops_while_restoring_another_pg(self, mock_sleep, mock_read_counters):
+        """Test check() does not count packets that are dropped while the buffer of an earlier PG is restored"""
+        import ingress_drop_probing_executor
+        from buffer_occupancy_controller import BufferOccupancyController
+
+        counters = [0] * 20
+        mock_read_counters.side_effect = lambda *args: (list(counters), [0] * 10)
+        sent = []
+
+        def send_packet(ptftest, src_port, pg, count):
+            sent.append((pg, count))
+            if pg == 3:
+                counters[ingress_drop_probing_executor.INGRESS_DROP] += 8
+
+        buffer_ctrl = BufferOccupancyController(
+            hold_buf_fn=MagicMock(), drain_buf_fn=MagicMock(),
+            stream_mgr=MagicMock(get_packet=lambda src, dst, pg: pg),
+            send_packet_fn=send_packet, ptftest_ref=None, thrift_client=None, asic_type="broadcom"
+        )
+        buffer_ctrl.persist_buffer_occupancy(24, 28, 2000, pg=3)
+        self.mock_ptftest.buffer_ctrl = buffer_ctrl
+
+        with patch.object(ingress_drop_probing_executor, 'INGRESS_DROP', 1), \
+                patch.object(ingress_drop_probing_executor, 'INGRESS_PORT_BUFFER_DROP', 12):
+            executor = ingress_drop_probing_executor.IngressDropProbingExecutor(
+                ptftest=self.mock_ptftest, observer=self.observer, counter_mode='port_drop')
+            result = executor.check(24, 28, 2, pg=4)
+
+        assert sent == [(3, 2000), (4, 2)]
+        assert result == (True, False)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
