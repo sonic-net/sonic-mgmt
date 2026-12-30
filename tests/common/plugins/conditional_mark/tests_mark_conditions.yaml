@@ -3973,20 +3973,6 @@ mclag:
       - "'dualtor' in topo_name"
       - *lossyTopos
 
-mclag/test_mclag_config.py::test_mclag_timers_cli[h]:
-  xfail:
-    reason: "N3 of the MCLAG test plan: the CLI requires session_timeout to be a multiple of keepalive_interval; YANG, iccpd and the HLD do not. No issue filed."
-
-mclag/test_mclag_config.py::test_mclag_timers_gcu[i]:
-  xfail:
-    reason: "N3 of the MCLAG test plan: YANG session_timeout default is 30, so GCU accepts keepalive_interval 10 without session_timeout while iccpd uses 15. GitHub issue: https://github.com/sonic-net/sonic-buildimage/issues/31827"
-    conditions:
-      - "https://github.com/sonic-net/sonic-buildimage/issues/31827"
-
-mclag/test_mclag_config.py::test_mclag_top_level_commands:
-  xfail:
-    reason: "N4 of the MCLAG test plan: config/main.py also registers 'member' and 'unique-ip' at the top level. Fix PRs sonic-net/sonic-utilities#2310 and sonic-net/sonic-utilities#3088 were closed without merge."
-
 mclag/test_mclag_l3.py:
   skip:
     reason: "Mclag test only support on t0-mclag platform which is not in PR test"

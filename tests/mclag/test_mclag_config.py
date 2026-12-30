@@ -85,6 +85,19 @@ GCU_TARGET_ACCEPT = {
     "a": False, "b": False, "c": False, "d": False, "e": True,
     "f": True, "g": False, "h": True, "i": False, "j": True,
 }
+# Known gaps (N3) are xfailed at run time, after the other checks and only while the current behavior is seen:
+# a static xfail mark also covers the fixture teardown, and a product fix would show as XPASS.
+# Row h CLI: the keepalive-interval error of mclag_ka_session_dep_check() in config/mclag.py.
+CLI_KNOWN_GAP = {
+    "h": ("should be a multiple of KA",
+          "N3: the CLI requires session_timeout to be a multiple of keepalive_interval; YANG, iccpd and the HLD "
+          "do not"),
+}
+# Row i GCU: the patch is accepted.
+GCU_KNOWN_GAP = {
+    "i": "N3: YANG session_timeout default is 30, so GCU accepts keepalive_interval 10 without session_timeout "
+         "while iccpd uses 15 (sonic-net/sonic-buildimage#31827)",
+}
 
 
 def _output(res):
@@ -380,6 +393,13 @@ def mclag_cleanup(mclag_module):
         if peer_link and _learn_mode_key(peer_link) in tracked:
             key = _learn_mode_key(peer_link)
             wait_until(STATE_TIMEOUT, 1, 0, lambda: _learn_mode(duthost, key) == "hardware")
+        if not wait_until(STATE_TIMEOUT, 1, 0,
+                          lambda: not redis_keys(duthost, STATE_DB, "MCLAG_TABLE|{}".format(DOMAIN_ID))):
+            # sonic-net/sonic-buildimage#31998: iccpd writes oper_status down after it deletes the row, so the row
+            # stays. TC-1.9 tests the domain delete; here the row is only removed so that the next test starts clean.
+            logger.warning("STATE_DB MCLAG_TABLE|%s left after the domain delete (sonic-net/sonic-buildimage#31998), "
+                           "removing it", DOMAIN_ID)
+            redis_del(duthost, STATE_DB, "MCLAG_TABLE|{}".format(DOMAIN_ID))
     for key, original in tracked.items():
         if original is None:
             redis_hdel(duthost, APPL_DB, key, "learn_mode")
@@ -391,13 +411,6 @@ def mclag_cleanup(mclag_module):
     if iccpd_active:
         for domain_id in (DOMAIN_ID, OTHER_DOMAIN_ID):
             pytest_assert(_iccpd_reports_absent(duthost, domain_id), "iccpd still has domain {}".format(domain_id))
-        if not wait_until(STATE_TIMEOUT, 1, 0,
-                          lambda: not redis_keys(duthost, STATE_DB, "MCLAG_TABLE|{}".format(DOMAIN_ID))):
-            # sonic-net/sonic-buildimage#31998: iccpd writes oper_status down after it deletes the row, so the row
-            # stays. TC-1.9 tests the domain delete; here the row is only removed so that the next test starts clean.
-            logger.warning("STATE_DB MCLAG_TABLE|%s left after the domain delete (sonic-net/sonic-buildimage#31998), "
-                           "removing it", DOMAIN_ID)
-            redis_del(duthost, STATE_DB, "MCLAG_TABLE|{}".format(DOMAIN_ID))
     for key, original in tracked.items():
         pytest_assert(_learn_mode(duthost, key) == original,
                       "APPL_DB {} learn_mode not restored to {}".format(key, original))
@@ -512,22 +525,31 @@ def test_mclag_modify_domain(mclag_module, iccpd, mclag_domain, mclag_cleanup, f
     _log_syslog(duthost, "recv cfg msg ; domain_id:{}".format(DOMAIN_ID))
 
 
-def _check_cli_timer(duthost, command, value, accept):
+def _check_cli_timer(duthost, command, value, accept, known_gap=None):
+    """Run a timer command and check that it is accepted or rejected.
+
+    Returns True when a command that should be accepted is rejected with the known_gap error token.
+    """
     res = duthost.shell("config mclag {} {} {}".format(command, DOMAIN_ID, value), module_ignore_errors=True)
+    if accept and known_gap and res["rc"] != 0 and known_gap in _output(res):
+        return True
     pytest_assert((res["rc"] == 0) == accept, "config mclag {} {} expected {}: {}".format(
         command, value, "accept" if accept else "reject", _output(res)))
+    return False
 
 
 @pytest.mark.parametrize("row", list(TIMER_ROWS))
 def test_mclag_timers_cli(mclag_module, iccpd, mclag_domain, row):
     """TC-1.6 (CLI): session-timeout first, then keepalive-interval, on a domain with neither field set.
 
-    Row h (4, 14) is xfail (the CLI requires session_timeout to be a multiple of keepalive_interval, N3);
-    its session-timeout 14 step is also covered by row g, which has no mark.
+    Row h (4, 14): while the CLI rejects keepalive-interval 4 because 14 is not a multiple of 4 (N3), the test
+    checks that only session_timeout 14 is applied and then xfails.
     """
     duthost = mclag_module["duthost"]
     keepalive, session = TIMER_ROWS[row]
     target = CLI_TARGET[row]
+    gap_token, gap_reason = CLI_KNOWN_GAP.get(row, (None, None))
+    known_gap = False
     expected_row = dict(DOMAIN_ROW)
     expected_state = dict(DEFAULT_TIMERS)
 
@@ -537,21 +559,24 @@ def test_mclag_timers_cli(mclag_module, iccpd, mclag_domain, row):
             expected_row["session_timeout"] = str(session)
             expected_state["sesssion Timeout"] = str(session)
     if keepalive is not None:
-        _check_cli_timer(duthost, "keepalive-interval", keepalive, target["keepalive"])
-        if target["keepalive"]:
+        known_gap = _check_cli_timer(duthost, "keepalive-interval", keepalive, target["keepalive"], gap_token)
+        if target["keepalive"] and not known_gap:
             expected_row["keepalive_interval"] = str(keepalive)
             expected_state["Keepalive time"] = str(keepalive)
 
     row_now = redis_hgetall(duthost, CONFIG_DB, DOMAIN_KEY)
     pytest_assert(row_now == expected_row, "{} is {}, expected {}".format(DOMAIN_KEY, row_now, expected_row))
     _assert_iccpd_state(duthost, expected_state)
+    if known_gap:
+        pytest.xfail(gap_reason)
 
 
 @pytest.mark.parametrize("row", list(TIMER_ROWS))
 def test_mclag_timers_gcu(mclag_module, iccpd, mclag_domain, loganalyzer, row):
     """TC-1.6 (GCU): one patch with the row's fields; accepted rows then remove the fields again.
 
-    Row i (keepalive 10, session not set) is xfail while sonic-net/sonic-buildimage#31827 is open (N3).
+    Row i (keepalive 10, session not set): while GCU accepts it (N3, sonic-net/sonic-buildimage#31827), the test
+    checks the written row and then xfails.
     """
     duthost = mclag_module["duthost"]
     _skip_if_gcu_baseline_invalid(mclag_module)
@@ -569,6 +594,10 @@ def test_mclag_timers_gcu(mclag_module, iccpd, mclag_domain, loganalyzer, row):
                                         for field, value in fields.items()])
 
     if not GCU_TARGET_ACCEPT[row]:
+        if row in GCU_KNOWN_GAP and _gcu_succeeded(output):
+            row_now = redis_hgetall(duthost, CONFIG_DB, DOMAIN_KEY)
+            pytest_assert(row_now == dict(DOMAIN_ROW, **fields), "{} is {}".format(DOMAIN_KEY, row_now))
+            pytest.xfail(GCU_KNOWN_GAP[row])
         pytest_assert(_gcu_rejected_invalid(output), "GCU accepted {}: {}".format(fields, _output(output)))
         row_now = redis_hgetall(duthost, CONFIG_DB, DOMAIN_KEY)
         pytest_assert(row_now == DOMAIN_ROW, "{} changed to {}".format(DOMAIN_KEY, row_now))
@@ -603,11 +632,17 @@ def test_mclag_help(duthosts, rand_one_dut_hostname):
 
 
 def test_mclag_top_level_commands(mclag_module):
-    """TC-1.10: `member` and `unique-ip` exist only under `config mclag` (N4, xfail)."""
+    """TC-1.10: `member` and `unique-ip` exist only under `config mclag`.
+
+    While `config --help` lists them (N4), the test xfails at run time before it runs them.
+    """
     duthost = mclag_module["duthost"]
     top_level = _help_commands(duthost.shell("config --help")["stdout_lines"])
-    pytest_assert(not {"member", "unique-ip"} & top_level,
-                  "config --help lists {}".format(sorted({"member", "unique-ip"} & top_level)))
+    listed = sorted({"member", "unique-ip"} & top_level)
+    if listed:
+        pytest.xfail("N4: config --help lists {}; config/main.py also registers them at the top level. Fix PRs "
+                     "sonic-net/sonic-utilities#2310 and sonic-net/sonic-utilities#3088 were closed without merge."
+                     .format(listed))
     try:
         for command in ("config member add {} PortChannel0001".format(DOMAIN_ID), "config unique-ip add Vlan2000"):
             res = duthost.shell(command, module_ignore_errors=True)
