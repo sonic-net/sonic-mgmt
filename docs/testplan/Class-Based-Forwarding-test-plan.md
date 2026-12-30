@@ -6,6 +6,7 @@
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/23/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/23/2026 | Khozema Miyaji | Address review: restore each FC binding field (value and presence) on every touched port and check the ASIC attributes; `config cbf` cases need test-owned maps in every namespace; APPL_DB ownership preflight and explicit cold-start flags before cold restarts; MPLS enabled by `hset`/`hdel` of the `mpls` field of the routed interface; label routes carry `mpls_pop`; the VS hook waits for the syncd acknowledgement; TC-1.10, TC-3.5 and TC-3.7 observe each step before the next; TC-3.6 and TC-4.5 use objects that nothing else references; missing prerequisites of TC-4.13, TC-4.14, TC-7.6; PID check after a restart and per-branch TC-6.2; restarts on ASIC 0 only; TC-5.3 needs FC support and CRM fields; PortChannel member sets in section 7; TC-7.3 uses a selection map with FC 0 and a positive control; G-11 (log format) removed; TC-1.1/TC-1.2 and the three cold-restart cases merged (66 to 63 cases) |
+| 0.3 | 12/30/2026 | Khozema Miyaji | Address review: the `config reload` variant of TC-6.1 and TC-6.3 call the framework `config_reload()` with `yang_validate=False`, because its default post-reload YANG check fails while the FC map binding (G-1) or FC 255 is in CONFIG_DB |
 
 ## Table of Contents
 
@@ -748,13 +749,15 @@ Three parametrized variants with the same checks:
 
 | Variant | Step 1 |
 | ------- | ------ |
-| `config reload` | `config save -y`; `config reload -y -f` (the framework `config_reload()`, [config_reload.py L448-L457](https://github.com/sonic-net/sonic-mgmt/blob/c94588a7f539024de2b1074d4b3097a3cda4a0d4/tests/common/config_reload.py#L448-L457)) |
+| `config reload` | `config save -y`; `config reload -y -f` (the framework `config_reload(..., yang_validate=False)`, [config_reload.py L448-L457](https://github.com/sonic-net/sonic-mgmt/blob/c94588a7f539024de2b1074d4b3097a3cda4a0d4/tests/common/config_reload.py#L448-L457)) |
 | swss restart | Restart swss with the guard helper (CONFIG_DB is not flushed) |
 | cold reboot | `config save -y`; cold reboot with the framework |
 
 2. Write the APPL_DB objects of TC-4.1 again.
 
 Expected: after step 1, CONFIG_DB has both maps and both binding fields; the test keys are absent from APPL_DB (flushed, note 3); ASIC_DB has no `CLASS_BASED` group and no `NEXT_HOP_GROUP_MAP` of the test (counts equal the pre-setup baseline); S4 in its restart form. Hardware also: S1 for both maps and the port attributes set to the new OIDs. After step 2 (hardware): S3 for both routes.
+
+`yang_validate=False`: by default `config_reload()` asserts `yang_validate()` after the reload ([config_reload.py L540-L544](https://github.com/sonic-net/sonic-mgmt/blob/c94588a7f539024de2b1074d4b3097a3cda4a0d4/tests/common/config_reload.py#L540-L544)), which applies an empty GCU patch ([multi_asic.py L990-L1002](https://github.com/sonic-net/sonic-mgmt/blob/c94588a7f539024de2b1074d4b3097a3cda4a0d4/tests/common/devices/multi_asic.py#L990-L1002)). GCU validates the whole running config also for an empty patch ([main.py L361-L367](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/generic_config_updater/main.py#L361-L367), [patch_sorter.py L2402-L2416](https://github.com/sonic-net/sonic-utilities/blob/52f86e86565af4b5a2ad8a21f1b2a5a7d51bedd8/generic_config_updater/patch_sorter.py#L2402-L2416)), so the check fails while the binding fields are in CONFIG_DB (G-1). TC-6.2 is the case that checks G-1 on `config reload`.
 
 #### TC-6.2 `config reload` validates the saved binding with YANG
 
@@ -769,7 +772,7 @@ Expected (design): the reload runs and CONFIG_DB keeps both binding fields after
 
 #### TC-6.3 Invalid value in the saved file
 
-1. Add `DSCP_TO_FC_MAP|CBF_T_BAD` = `{"10": "255"}` to CONFIG_DB; `config save -y`; `config reload -y -f` (no file name, so no YANG check on any branch).
+1. Add `DSCP_TO_FC_MAP|CBF_T_BAD` = `{"10": "255"}` to CONFIG_DB; `config save -y`; `config reload -y -f` (no file name, so no YANG check on any branch) with the framework `config_reload(..., yang_validate=False)`, as in TC-6.1; here FC `255` would also fail the post-reload check (YANG pattern `[0-7]?`).
 
 Expected: all critical processes come up; `FC value 255 is either negative, or bigger than max value` and `Failed to process invalid QOS task` for `CBF_T_BAD`; no `QOS_MAP` for it; hardware: S1 for `CBF_T_DSCP`; the orchagent PID does not change in the 60 s after the critical processes are up.
 
@@ -923,7 +926,7 @@ Estimated run time (this plan's estimate): KVM sections 1 to 5 and 8, about 25 m
 - Platform gate: sections 3, 4, 6 and 7 skip on hardware that is not in the supported list (Q3); the gate is a mark condition on `asic_type`/`platform`, not a runtime probe (a probe would create a CBF group, note 11).
 - LogAnalyzer: each case adds only the regexes of its expected lines; the retry lines of notes 5 and 6 are allowed only inside TC-4.6 to TC-4.9 and TC-3.7.
 - Checks parse the ASIC_DB JSON lists and compare sets of pairs, never the list order.
-- `restart_service_with_startlimit_guard()` for every swss restart; `config_reload()` and `reboot()` of the framework for section 6.
+- `restart_service_with_startlimit_guard()` for every swss restart; `config_reload()` and `reboot()` of the framework for section 6. TC-6.1 (`config reload` variant) and TC-6.3 pass `yang_validate=False` (see TC-6.1).
 
 ## Open Questions for Reviewers
 
