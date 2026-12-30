@@ -162,6 +162,7 @@ The main objective of this test is to verify that switch can learn remote VTEPs 
 
 
 #### Test steps
+* Use the same topology as Test case # 2. The difference is that the same L2VNIs are configured behind multiple VTEPs, so the VNI ranges shown in the diagram overlap across the leafs.
 * Configure one L2VNI per leaf and check the functionality. Scale the config such that each spine has multiple leafs connected and each leaf has multiple L2VNIs configured and some are common between remote VTEPs configured to test the max scale of the switch.
 * Configure EBGP/IBGP as underlay protocol.
 * Configure EBGP as overlay protocol for remote mac learning.
