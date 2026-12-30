@@ -200,11 +200,15 @@ def keep_and_peer_link_member(duthosts, collect, mg_facts):
 
 
 @pytest.fixture(scope="module", autouse=True)
-def check_topo(tbinfo):
+def check_topo(request, tbinfo):
     """
-    Fixture that checks if the reqired t0-mclag topo is set
+    Fixture that checks if the reqired t0-mclag topo is set.
+    Modules that run on one DUT set MCLAG_REQUIRES_T0_MCLAG = False and are not checked.
     Args:
+        request: pytest request object
         tbinfo: Testbed object
     """
+    if not getattr(request.module, "MCLAG_REQUIRES_T0_MCLAG", True):
+        return
     if tbinfo['topo']['name'] != 't0-mclag':
         pytest.skip("test requires t0-mclag topo to run, current topo - {}".format(tbinfo['topo']['name']))

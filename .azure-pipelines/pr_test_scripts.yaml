@@ -151,6 +151,7 @@ t0:
   - macsec/test_deployment.py
   - macsec/test_fault_handling.py
   - macsec/test_interop_protocol.py
+  - mclag/test_mclag_config.py
   - mclag/test_mclag_l3.py
   - memory_checker/test_memory_checker.py
   - minigraph/test_masked_services.py
@@ -888,6 +889,7 @@ t0-vpp:
   - l2/test_l2_configure.py
   - lldp/test_lldp.py
   - lldp/test_lldp_syncd.py
+  - mclag/test_mclag_config.py
   - mvrf/test_mgmtvrf.py
   # Keep deferred modules visible as skips; only symmetric core cases run on VPP.
   - packet_trimming/test_packet_trimming_asymmetric.py
