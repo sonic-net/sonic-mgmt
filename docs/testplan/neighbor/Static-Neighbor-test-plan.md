@@ -7,6 +7,7 @@
 | 0.1 | 12/02/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/03/2026 | Khozema Miyaji | Review updates: T0 routed port setup, PortChannel subnet, VLAN neighbor MAC and `arp_update`, N4 (invalid IP in the key), address removal on `t1`, N2 expected results, warm-reboot checks |
 | 0.3 | 12/05/2026 | Khozema Miyaji | TC-6.4: explicit warm-reboot loss limit, compare neighbor `ip` and MAC instead of `ASIC_DB` keys. Automation Notes: fixture order for teardown |
+| 0.4 | 12/19/2026 | Khozema Miyaji | N4: behavior on master (since sonic-swss#4469) and 202511; TC-1.8 checks a later key |
 
 ## Table of Contents
 
@@ -172,16 +173,16 @@ Behaviors from the `nbrmgrd` source (`cfgmgr/nbrmgr.cpp`, `cfgmgr/nbrmgrd.cpp`) 
 
 ## Current Implementation Notes
 
-The plan describes the behavior that a configured entry should have. For four behaviors, the current implementation is different. N1 to N3 were seen on a Broadcom-based DUT running 202511 and match the `master` source. N4 was found in the `master` source during review. The affected test cases describe both the target behavior and the current behavior, so that the automation can mark them as expected failures with a reason and remove the mark when the implementation changes.
+The plan describes the behavior that a configured entry should have. For four behaviors, the current implementation is different. N1 to N3 were seen on a Broadcom-based DUT running 202511 and match the `master` source. N4 was found in the source during review; its behavior differs between `202511` and `master`. The affected test cases describe both the target behavior and the current behavior, so that the automation can mark them as expected failures with a reason and remove the mark when the implementation changes.
 
 | # | Event | Current behavior | Affected test cases | Tracking |
 | - | ----- | ---------------- | ------------------- | -------- |
 | N1 | Deleting a `NEIGH` key | `nbrmgrd` logs `Not yet implemented, key '<port>\|<ip>'`. The kernel, `APPL_DB`, and ASIC entries remain until they are deleted with `ip neigh del`. | TC-3.1, TC-7.1, test cleanup | `DEL_COMMAND` branch of `NbrMgr::doSetNeighTask` |
 | N2 | Admin shutdown of the interface, or a change of the netdev MAC | The kernel flushes PERMANENT entries. `neighsyncd` then deletes the `APPL_DB` entry, and `NeighOrch` removes the neighbor and the next hop from the ASIC. `nbrmgrd` does not detect this and does not reinstall the entries when the interface comes up. | TC-4.1, TC-4.3 | [sonic-swss#4953](https://github.com/sonic-net/sonic-swss/pull/4953) (open) reinstalls them when the link comes up |
 | N3 | Removing and adding back the interface IP | The entries are removed when the last IP is removed. They are not reinstalled when the IP is added back, although CONFIG_DB still has them. | TC-3.2 | Same mechanism as N2 |
-| N4 | A `NEIGH` key with an invalid IP address, for example `NEIGH\|<intf1>\|10.10.1.300` | `NbrMgr::doSetNeighTask` builds `IpAddress ip(keys[1])` outside any `try` block. The constructor throws `std::invalid_argument`, which only `main()` catches: `nbrmgrd` logs `Runtime error: Error converting 10.10.1.300 to IP address` and exits. `nbrmgrd` is a critical process of `swss`, and `auto_restart` is enabled for `swss` by default, so the `swss` container restarts. The key stays in CONFIG_DB, so the new `nbrmgrd` exits again. GCU rejects the key (TC-1.4), but `config load` and direct CONFIG_DB writes do not check YANG. | TC-1.8 | [sonic-swss#5238](https://github.com/sonic-net/sonic-swss/issues/5238) |
+| N4 | A `NEIGH` key with an invalid IP address, for example `NEIGH\|<intf1>\|10.10.1.300` | `NbrMgr::doSetNeighTask` builds `IpAddress ip(keys[1])` outside any `try` block. The constructor throws `std::invalid_argument` before the entry is erased from the queue. On `master`, `Consumer::drain()` catches the exception ([sonic-swss#4469](https://github.com/sonic-net/sonic-swss/pull/4469)), so `nbrmgrd` keeps running, but the key stays queued: `nbrmgrd` logs the exception again every second, and does not process the `NEIGH` keys that sort after it, for example `<intf1>\|10.10.1.6`, or a DEL of the invalid key, until it restarts. On `202511`, only `main()` catches it: `nbrmgrd` logs `Runtime error: Error converting 10.10.1.300 to IP address` and exits. `nbrmgrd` is a critical process of `swss`, and `auto_restart` is enabled for `swss` by default, so the `swss` container restarts. The key stays in CONFIG_DB, so the new `nbrmgrd` exits again. GCU rejects the key (TC-1.4), but `config load` and direct CONFIG_DB writes do not check YANG. | TC-1.8 | [sonic-swss#5238](https://github.com/sonic-net/sonic-swss/issues/5238), fix [sonic-swss#5247](https://github.com/sonic-net/sonic-swss/pull/5247) (open) |
 
-In N1 to N3 the entry can be restored by writing the `NEIGH` entry again or by restarting `nbrmgrd`. TC-6.1 shows that a restart reinstalls every entry from CONFIG_DB. In N4 the key must be deleted from CONFIG_DB and the configuration reloaded.
+In N1 to N3 the entry can be restored by writing the `NEIGH` entry again or by restarting `nbrmgrd`. TC-6.1 shows that a restart reinstalls every entry from CONFIG_DB. In N4 the key must be deleted from CONFIG_DB, and then `nbrmgrd` restarted (`master`) or the configuration reloaded (`202511`).
 
 ## Testbed
 
@@ -380,21 +381,24 @@ A `NEIGH` entry without the `neigh` field asks the kernel to resolve the address
 
 #### TC-1.8 Invalid IP address in a key written directly to CONFIG_DB
 
-This test runs last in the module, because with the current behavior (N4) it restarts `swss`.
+This test runs last in the module, because with the current behavior (N4) it restarts `swss` (`202511`) or `nbrmgrd` (`master`).
 
 - **Steps:**
   1. Add a valid static neighbor `10.10.1.5` on `<intf1>`.
   2. `sonic-db-cli CONFIG_DB HSET 'NEIGH|<intf1>|10.10.1.300' neigh 02:11:22:33:44:30 family IPv4`
   3. Wait 30 seconds.
-  4. Delete the key from step 2, and run `config reload -y` with the saved configuration.
+  4. Add a static neighbor `10.10.1.6` on `<intf1>` with `sonic-db-cli`. Its key sorts after the key from step 2.
+  5. Delete the key from step 2. If `nbrmgrd` exited or `swss` restarted, run `config reload -y` with the saved configuration. Else, if `10.10.1.6` was not installed, restart `nbrmgrd`.
 - **Expected (target behavior):**
   - After step 3:
     - `nbrmgrd` logs an error that names the key, and drops the entry.
     - `nbrmgrd` keeps running, and the `swss` container does not restart.
     - The entry for `10.10.1.5` is not changed.
+  - After step 4, `10.10.1.6` is installed.
 - **Current behavior (N4):**
-  - `nbrmgrd` logs `Runtime error: Error converting 10.10.1.300 to IP address` and exits, and the `swss` container restarts. It exits again after each restart while the key is in CONFIG_DB.
-  - The automation marks this test case as an expected failure (`xfail`) with this reason, and step 4 restores the DUT.
+  - `master`: `nbrmgrd` keeps running, but logs `Exception caught: type=invalid_argument, table=NEIGH, error=Error converting 10.10.1.300 to IP address` every second. `10.10.1.6` is not installed, and the DEL in step 5 is not processed, until `nbrmgrd` restarts.
+  - `202511`: `nbrmgrd` logs `Runtime error: Error converting 10.10.1.300 to IP address` and exits, and the `swss` container restarts. It exits again after each restart while the key is in CONFIG_DB.
+  - The automation marks this test case as an expected failure (`xfail`) with this reason, and step 5 restores the DUT.
 
 ### 2. Modification and Coexistence with Dynamic Entries
 
@@ -728,14 +732,14 @@ The `portchannel` cases (TC-1.2, TC-4.1, TC-4.3) need `<pc1>`, so they are skipp
 - **Module setup and teardown:** Two module fixtures, because pytest tears down a fixture before the fixtures it depends on:
   - `static_neigh_restore`: backs up `/etc/sonic/config_db.json` before `yield`, and in a `finally` block restores the backup and runs `config_reload` (`config_db` source). The test requests it before `intfs_for_test`, as `test_arpall.py` does with `common_setup_teardown` (`tests/arp/conftest.py`). So it is torn down after `intfs_for_test`, and it also restores the DUT when a later setup step fails. The backup is needed because TC-6.2 to TC-6.4 run `config save -y`.
   - `static_neigh_setup`: depends on `intfs_for_test`, makes the `t0` routed ports, and adds the IPv6 addresses and the `<pc1>` addresses. Its teardown removes only what it added, so that the `intfs_for_test` teardown (`config portchannel member add` on `t1-lag`) runs on the configuration it expects.
-- **Order:** TC-1.8 runs last, because with N4 it restarts `swss`.
+- **Order:** TC-1.8 runs last, because with N4 it restarts `swss` (`202511`) or `nbrmgrd` (`master`).
 - **`arp_update`:** A fixture stops `arp_update` for the "no ARP or NS" checks on a VLAN interface and starts it again afterwards, as `dut_disable_arp_update` in `tests/arp/test_unknown_mac.py` does.
 - **Reboot tests:** TC-6.3 and TC-6.4 can be added to the existing reboot and warm-reboot test infrastructure, as a static-neighbor check before and after the reboot, instead of rebooting in the new module.
 - **Configuration helper:** One helper adds entries with `config apply-patch` and checks the result. The helper used by the negative tests writes with `sonic-db-cli` and always deletes its entries in a `finally` block, because one invalid `NEIGH` entry makes every later `config apply-patch` fail. This was seen during pre-validation.
 - **Cleanup:** Because of N1, cleanup deletes the CONFIG_DB key and then runs `ip neigh del <ip> dev <port>` for each test address. The cleanup then checks the removed check in all layers. Kernel deletion is safe because `neighsyncd` removes the `APPL_DB` entry and orchagent removes the ASIC entry.
 - **Version handling:** The `xfail` marks for N1 to N4 use `conditional_mark` with the image version or a feature check, so that they can be removed for images that include the fix.
 - **No PTF responder** unless a test needs it (TC-1.7). The PTF must not answer ARP or ND for static addresses in TC-5.2, so the test checks that the `arp_responder` service is stopped on the PTF.
-- **Loganalyzer:** Expected ERR messages are added to the ignore list for their test only: `Invalid Mac addr` in TC-1.5, and in TC-1.8 the `nbrmgrd` `Runtime error` and the messages of the `swss` restart.
+- **Loganalyzer:** Expected ERR messages are added to the ignore list for their test only: `Invalid Mac addr` in TC-1.5, and in TC-1.8 the `nbrmgrd` `Runtime error` or `Exception caught` messages and the messages of the `swss` or `nbrmgrd` restart (the module disables loganalyzer for TC-1.8).
 - **Pre-validation:** The following were checked on a Broadcom-based DUT running 202511, using a link-down port:
   - TC-1.1, TC-1.2 (routed port, PortChannel, VLAN), TC-1.4, TC-1.5, TC-1.6, TC-2.1, and TC-2.2 (with a simulated dynamic entry)
   - TC-2.4 (`sonic-clear arp` step), TC-3.1 (current behavior), TC-3.2 (step 2, and step 3 current behavior)
@@ -760,7 +764,8 @@ The `portchannel` cases (TC-1.2, TC-4.1, TC-4.3) need `<pc1>`, so they are skipp
 - [neighorch.cpp](https://github.com/sonic-net/sonic-swss/blob/master/orchagent/neighorch.cpp)
 - [sonic-swss tests/test_neighbor.py](https://github.com/sonic-net/sonic-swss/blob/master/tests/test_neighbor.py)
 - [sonic-swss PR #4953: Re-install CONFIG_DB static neighbors flushed by the kernel on link down or MAC change](https://github.com/sonic-net/sonic-swss/pull/4953)
-- [sonic-swss issue #5238: A NEIGH key with an invalid IP address makes nbrmgrd exit](https://github.com/sonic-net/sonic-swss/issues/5238)
+- [sonic-swss issue #5238: A NEIGH key with an invalid IP address is not dropped by nbrmgrd](https://github.com/sonic-net/sonic-swss/issues/5238)
+- [sonic-swss PR #5247: Drop a NEIGH key with an invalid IP address](https://github.com/sonic-net/sonic-swss/pull/5247)
 - [sonic-mgmt tests/arp](https://github.com/sonic-net/sonic-mgmt/tree/master/tests/arp)
 - [Distributed VoQ Architecture test plan](https://github.com/sonic-net/sonic-mgmt/blob/master/docs/testplan/Distributed-VoQ-Arch-test-plan.md)
 - [Generic Config Updater HLD](https://github.com/sonic-net/SONiC/blob/master/doc/config-generic-update-rollback/Json_Patch_Ordering_using_YANG_Models_Design.md)

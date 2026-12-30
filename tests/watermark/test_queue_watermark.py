@@ -27,11 +27,10 @@ def create_congestion(ptfadapter, dest_mac, ip_version, neigh_ip, dscp, ingress_
     testutils.send(ptfadapter, ingress_port_index, pkt, count=PACKET_COUNT)
 
 
-def run_queue_watermark_test(duthost, ptfadapter, test_params):
+def fill_queues(duthost, ptfadapter, test_params):
     """
-    Sends IPv4/IPv6 packets to blocked queues and verifies that both the persistent and user watermarks for
-    the corresponding queues are increased as expected. It also checks that the watermarks can be cleared
-    using the `sonic-clear` command.
+    Checks that the persistent and user watermarks of the selected queues can be cleared using the
+    `sonic-clear` command, and then sends IPv4/IPv6 packets to the (blocked) queues.
     """
     ports = test_params["watermark_ports"]
     queue_to_dscp = test_params["container_to_dscp"]
@@ -46,6 +45,13 @@ def run_queue_watermark_test(duthost, ptfadapter, test_params):
         create_congestion(ptfadapter, test_params["dest_mac"], test_params["ip_version"],
                           test_params["neigh_ip"], dscp, test_params["ingress_port_index"])
 
+
+def check_queue_watermarks(duthost, test_params):
+    """
+    Verifies that both the persistent and user watermarks of the selected queues are increased as expected.
+    """
+    ports = test_params["watermark_ports"]
+    queues = list(test_params["container_to_dscp"].keys())
     min_watermark_value = PACKET_COUNT * PACKET_SIZE * (1 - TOLERANCE / 100)
     for watermark_type in WATERMARK_TYPES:
         for queue_id in queues:
@@ -75,10 +81,16 @@ class QueueWatermarkTest(WatermarkTestBase):
         """
         queues = list(setup["container_to_dscp"].keys())
         ports = setup["egress_ports"]
+        # On cisco-8000 the packets held in a blocked queue show in its watermark only after they are
+        # transmitted, so the watermarks are checked after the queues are unblocked (as the queue watermark
+        # tests of qos/test_qos_sai.py do on this platform). This also keeps the queues blocked only briefly.
+        check_after_unblock = duthost.facts["asic_type"] == "cisco-8000"
         orig_schedulers = apply_blocking_scheduler(duthost, ports, queues)
         test_failed = False
         try:
-            run_queue_watermark_test(duthost, ptfadapter, setup)
+            fill_queues(duthost, ptfadapter, setup)
+            if not check_after_unblock:
+                check_queue_watermarks(duthost, setup)
         except BaseException:
             test_failed = True
             raise
@@ -90,6 +102,8 @@ class QueueWatermarkTest(WatermarkTestBase):
                     logger.exception("Failed to restore schedulers during cleanup after test failure")
                 else:
                     raise
+        if check_after_unblock:
+            check_queue_watermarks(duthost, setup)
 
 
 class TestQueueWatermarkIpv4(QueueWatermarkTest):

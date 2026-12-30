@@ -27,6 +27,8 @@ from ipaddress import ip_interface, ip_network, IPv6Network, IPv4Network
 
 from tests.common.fixtures.ptfhost_utils import remove_ip_addresses     # noqa: F401
 from tests.common.fixtures.ptfhost_utils import run_icmp_responder     # noqa: F401
+from tests.common.fixtures.ptfhost_utils import change_mac_addresses     # noqa: F401
+from tests.common.fixtures.ptfhost_utils import run_garp_service     # noqa: F401
 from tests.common.gu_utils import expect_op_success, expect_op_failure
 from tests.common.gu_utils import create_checkpoint, delete_checkpoint, rollback_or_reload
 from tests.common.gu_utils import apply_formed_json_patch

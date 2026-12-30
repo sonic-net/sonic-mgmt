@@ -23,6 +23,10 @@ ROUTE_PATTERN_PREFIX = "ASIC_STATE:SAI_OBJECT_TYPE_ROUTE_ENTRY:"
 
 PACKET_COUNT = 100
 QUEUE = 3
+# Queue 3 is a lossless (PFC-enabled) queue. On cisco-8000 the VOQ of a lossless queue marks ECN but never drops
+# packets with WRED (qos/test_ecn_config.py checks its profile), so there the cases that expect WRED drops use the
+# lossy queue 1.
+LOSSY_QUEUE = 1
 BLOCKING_SCHEDULER = "SCHEDULER_BLOCK_DATA_PLANE"
 CRM_READY_TIMEOUT = 360
 SRV6_ROW_TIMEOUT = 10
@@ -302,7 +306,7 @@ def check_asic_db_counts(duthost, old_counts, new_wred_profile):
     "SRv6_with_SRH_inner_ipv6"
 ])
 def setup(duthost, tbinfo, request, enable_wred_counters, create_blocking_scheduler, create_wred_profile,  # noqa F811
-          configure_srv6, is_srv6_supported, old_asic_db_counts):  # noqa F811
+          configure_srv6, is_srv6_supported, old_asic_db_counts, ect_enabled):  # noqa F811
     minigraph_facts = duthost.get_extended_minigraph_facts(tbinfo)
     ptf_indices = minigraph_facts["minigraph_ptf_indices"]
     is_srv6_test = request.param[0].startswith("SRv6")
@@ -325,17 +329,30 @@ def setup(duthost, tbinfo, request, enable_wred_counters, create_blocking_schedu
     policy, wred_profile_name = create_wred_profile
     test_params["policy"] = policy
     test_params["wred_profile_name"] = wred_profile_name
-    test_params["dscp"] = find_dscp_for_queue(duthost, egress_ports, QUEUE)
+    expect_ecn = ect_enabled and policy == "ecn"
+    queue = LOSSY_QUEUE if duthost.facts["asic_type"] == "cisco-8000" and not expect_ecn else QUEUE
+    test_params["queue"] = queue
+    test_params["dscp"] = find_dscp_for_queue(duthost, egress_ports, queue)
+
+    if queue != QUEUE:
+        # Other traffic uses the lossy queue, so give it back its scheduler and WRED profile after the test.
+        prev_config = {}
+        for port in egress_ports:
+            prev_config[port] = {}
+            for field in ("scheduler", "wred_profile"):
+                prev_config[port][field] = \
+                    duthost.shell(f"{sonic_db_cli} CONFIG_DB HGET 'QUEUE|{port}|{queue}' '{field}'")["stdout"].strip()
+        request.addfinalizer(lambda: restore_queue_config(duthost, queue, prev_config))
 
     test_params["prev_scheduler"] = {}
     for port in egress_ports:
-        logger.info(f"Setting the WRED profile of {port}|{QUEUE} to '{wred_profile_name}'.")
-        duthost.shell(f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{QUEUE}' 'wred_profile' '{wred_profile_name}'")
+        logger.info(f"Setting the WRED profile of {port}|{queue} to '{wred_profile_name}'.")
+        duthost.shell(f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{queue}' 'wred_profile' '{wred_profile_name}'")
         test_params["prev_scheduler"][port] = \
-            duthost.shell(f"{sonic_db_cli} CONFIG_DB HGET 'QUEUE|{port}|{QUEUE}' 'scheduler'")["stdout"].strip()
-        logger.info(f"The original scheduler of {port}|{QUEUE} is '{test_params['prev_scheduler'][port]}'.")
-        logger.info(f"Setting the scheduler of {port}|{QUEUE} to '{BLOCKING_SCHEDULER}'.")
-        duthost.shell(f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{QUEUE}' 'scheduler' '{BLOCKING_SCHEDULER}'")
+            duthost.shell(f"{sonic_db_cli} CONFIG_DB HGET 'QUEUE|{port}|{queue}' 'scheduler'")["stdout"].strip()
+        logger.info(f"The original scheduler of {port}|{queue} is '{test_params['prev_scheduler'][port]}'.")
+        logger.info(f"Setting the scheduler of {port}|{queue} to '{BLOCKING_SCHEDULER}'.")
+        duthost.shell(f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{queue}' 'scheduler' '{BLOCKING_SCHEDULER}'")
 
     # Add a static route to NEXTHOP_PREFIX via the selected egress interface if testing with SRv6 packets.
     if is_srv6_test:
@@ -478,7 +495,7 @@ def get_wred_counters(duthost, port, queue):
     return wred_counters[port][f"UC{queue}"]
 
 
-def check_wred_counters(duthost, egress_ports, expect_drop, expect_zero=False):
+def check_wred_counters(duthost, egress_ports, queue, expect_drop, expect_zero=False):
     action = "drop" if expect_drop else "ECN"
     count = 0
     if expect_drop:
@@ -486,12 +503,12 @@ def check_wred_counters(duthost, egress_ports, expect_drop, expect_zero=False):
     else:
         counter_key = "ecnmarkedpacket"
     for port in egress_ports:
-        wred_counters = get_wred_counters(duthost, port, QUEUE)
+        wred_counters = get_wred_counters(duthost, port, queue)
         # After the counters are cleared, the CLI prints them with thousands separators, for example "3,400".
         queue_count_str = wred_counters.get(counter_key, "N/A").replace(",", "")
-        logger.info(f"WRED {action} counter for {port}|{QUEUE} is {queue_count_str}.")
+        logger.info(f"WRED {action} counter for {port}|{queue} is {queue_count_str}.")
         pytest_assert(queue_count_str.isdigit(),
-                      f"Could not get the WRED {action} counter for queue {port}|{QUEUE}.")
+                      f"Could not get the WRED {action} counter for queue {port}|{queue}.")
         count += int(queue_count_str)
     if expect_zero:
         pytest_assert(count == 0,
@@ -502,10 +519,10 @@ def check_wred_counters(duthost, egress_ports, expect_drop, expect_zero=False):
     logger.info(f"Sum of WRED {action} counters across egress ports {egress_ports} is {count}.")
 
 
-def clear_queue_wred_counters(duthost, egress_ports, expect_drop):
+def clear_queue_wred_counters(duthost, egress_ports, queue, expect_drop):
     logger.info("Clearing WRED counters on the DUT.")
     duthost.shell("sonic-clear queue wredcounters")
-    check_wred_counters(duthost, egress_ports, expect_drop, expect_zero=True)
+    check_wred_counters(duthost, egress_ports, queue, expect_drop, expect_zero=True)
 
 
 def create_congestion(ptfadapter, router_mac, ip_version, neigh_ip, dscp, ingress_port_index, egress_port_count):
@@ -521,14 +538,31 @@ def create_congestion(ptfadapter, router_mac, ip_version, neigh_ip, dscp, ingres
     testutils.send(ptfadapter, ingress_port_index, pkt, count=num_packets)
 
 
-def restore_original_schedulers(duthost, prev_schedulers):
+def restore_original_schedulers(duthost, queue, prev_schedulers):
     logger.info("Restoring original schedulers for all egress queues.")
     for port, scheduler in prev_schedulers.items():
         if scheduler:
-            logger.info(f"Restoring scheduler of {port}|{QUEUE} to '{scheduler}'.")
-            duthost.shell(f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{QUEUE}' 'scheduler' '{scheduler}'")
+            logger.info(f"Restoring scheduler of {port}|{queue} to '{scheduler}'.")
+            duthost.shell(f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{queue}' 'scheduler' '{scheduler}'")
     logger.info("Waiting 10 seconds for the configuration to take effect.")
     time.sleep(10)  # Wait for the configuration to take effect
+
+
+def restore_queue_config(duthost, queue, prev_config):
+    # Try every field of every port, so that one failed write does not leave the others changed.
+    failed = []
+    for port, config in prev_config.items():
+        for field, value in config.items():
+            if value:
+                cmd = f"{sonic_db_cli} CONFIG_DB HSET 'QUEUE|{port}|{queue}' '{field}' '{value}'"
+            else:
+                cmd = f"{sonic_db_cli} CONFIG_DB HDEL 'QUEUE|{port}|{queue}' '{field}'"
+            try:
+                duthost.shell(cmd)
+            except Exception as e:
+                logger.error(f"Failed to restore {field} of {port}|{queue}: {e}")
+                failed.append(f"{field} of {port}|{queue}")
+    pytest_assert(not failed, f"Could not restore {', '.join(failed)}.")
 
 
 @pytest.mark.parametrize("ect_enabled", [False, True], ids=["ect_disabled", "ect_enabled"])
@@ -541,7 +575,8 @@ def test_wred_counters(duthost, ptfadapter, setup, ect_enabled):
     logger.info(f"Test packet: {pkt}")
     expected_dest_ip = SRV6_SHIFTED_DIP if test_params["srv6"] else test_params["neigh_ip"]
     exp_pkt_mask = get_expected_packet_mask(pkt, test_params["ip_version"], expected_dest_ip)
-    clear_queue_wred_counters(duthost, list(test_params["egress_ports"].keys()), expect_drop=not expect_ecn)
+    clear_queue_wred_counters(duthost, list(test_params["egress_ports"].keys()), test_params["queue"],
+                              expect_drop=not expect_ecn)
 
     create_congestion(ptfadapter, router_mac, test_params["ip_version"], test_params["neigh_ip"],
                       test_params["dscp"], test_params["ingress_port_index"], len(test_params["egress_ports"]))
@@ -552,11 +587,12 @@ def test_wred_counters(duthost, ptfadapter, setup, ect_enabled):
 
     # Restoring original schedulers so that egress queues are unblocked. This step is necessary since otherwise,
     # all test packets could remain in the queues and we cannot capture and verify egress packets.
-    restore_original_schedulers(duthost, test_params["prev_scheduler"])
+    restore_original_schedulers(duthost, test_params["queue"], test_params["prev_scheduler"])
     if expect_ecn:
         _, received_pkt = testutils.verify_packet_any_port(ptfadapter, exp_pkt_mask,
                                                            ports=list(test_params["egress_ports"].values()))
         logger.info(f"Received packet: {packet.Ether(received_pkt)}")
     else:
         testutils.verify_no_packet_any(ptfadapter, exp_pkt_mask, ports=list(test_params["egress_ports"].values()))
-    check_wred_counters(duthost, list(test_params["egress_ports"].keys()), expect_drop=not expect_ecn)
+    check_wred_counters(duthost, list(test_params["egress_ports"].keys()), test_params["queue"],
+                        expect_drop=not expect_ecn)

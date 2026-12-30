@@ -399,11 +399,15 @@ CONFIG_RELOAD_TRANSIENT_IGNORE_REGEX = [
     r".* ERR journalctl: tac_connect_single: connection to .* failed: Network is unreachable.*",
     r".* ERR journalctl: nss_tacplus: failed to connect TACACS\+ server .* Network is unreachable.*",
     r".* ERR monit.* 'chrony' process is not running.*",
+    r".* ERR monit.* 'chrony' failed to get (?:process|service) data.*",
+    (r".* ERR .*#rsyslogd: omrelp\[[^]]+:2514\]: error "
+     r"'(?:server closed relp session|error waiting on required session state), session broken'.*"),
+    r".* ERR .*#rsyslogd: omrelp: could not connect to remote server, librelp error 10007.*",
 ]
 
 
 def _ignore_config_reload_transient_errors(loganalyzer, duthost):
-    """Ignore transient TACACS+ and chrony restart alerts emitted during config_reload."""
+    """Ignore transient TACACS+, chrony and rsyslog restart alerts emitted during config_reload."""
     if loganalyzer and duthost.hostname in loganalyzer:
         loganalyzer[duthost.hostname].ignore_regex.extend(CONFIG_RELOAD_TRANSIENT_IGNORE_REGEX)
 

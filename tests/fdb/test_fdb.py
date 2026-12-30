@@ -342,7 +342,11 @@ def record_mux_status(request, rand_selected_dut, tbinfo):
     A function level fixture to record mux cable status if test failed.
     """
     yield
-    if request.node.rep_call.failed and 'dualtor' in tbinfo['topo']['name']:
+    failed = any(
+        getattr(getattr(request.node, attr, None), "failed", False)
+        for attr in ("rep_setup", "rep_call")
+    )
+    if failed and 'dualtor' in tbinfo['topo']['name']:
         mux_status = rand_selected_dut.shell("show muxcable status", module_ignore_errors=True)['stdout']
         logger.warning("fdb test failed. Mux status are \n {}".format(mux_status))
 

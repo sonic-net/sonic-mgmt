@@ -453,7 +453,7 @@ def _install_nano(dut, creds,  syncd_docker_name):
         _install_nano_bookworm(dut, creds, syncd_docker_name, codename)
         return
 
-    if dut.facts["asic_type"] == "cisco-8000":
+    if dut.facts["asic_type"] in ("cisco", "cisco-8000"):
         output = dut.command("docker exec {} bash -c '[ -d /usr/local/include/nanomsg ] || \
             echo copp'".format(syncd_docker_name))
     else:

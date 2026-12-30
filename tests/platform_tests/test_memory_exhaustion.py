@@ -1,7 +1,10 @@
 import logging
 import time
 import pytest
+from ansible.errors import AnsibleConnectionFailure
+from pytest_ansible.errors import AnsibleConnectionFailure as PytestAnsibleConnectionFailure
 
+from tests.common.helpers.assertions import pytest_assert
 from tests.common.platform.processes_utils import wait_critical_processes, get_critical_processes_status
 from tests.common.plugins.sanity_check.recover import recover_chassis
 from tests.common.reboot import wait_for_startup
@@ -14,8 +17,20 @@ pytestmark = [
     pytest.mark.topology('any')
 ]
 
+# Total budget for OOM reclaim/panic, optional kdump capture, reboot, and SSH startup.
+# High-RAM platforms (14+ GiB) can spend 10-12+ minutes in OOM reclaim + kdump before
+# rebooting, exceeding the previous 600s wait introduced in PR #17654 (pre-#17654 waited
+# 480s for shutdown + 600s for startup = 1080s).
+OOM_REBOOT_TIMEOUT = 1200
+
 SSH_STATE_ABSENT = "absent"
 SSH_STATE_STARTED = "started"
+
+CONNECTION_ERRORS = (
+    RunAnsibleModuleFail,
+    AnsibleConnectionFailure,
+    PytestAnsibleConnectionFailure,
+)
 
 
 class TestMemoryExhaustion:
@@ -41,12 +56,17 @@ class TestMemoryExhaustion:
         # try to recover the DUT by PDU reboot.
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
         hostname = duthost.hostname
-        status, _ = get_critical_processes_status(duthost)
+        try:
+            status, _ = get_critical_processes_status(duthost)
+        except CONNECTION_ERRORS as exc:
+            logging.warning("Failed to query critical processes on %s during teardown: %s", hostname, exc)
+            status = False
         if not status:
             if pdu_controller is None:
                 logging.error("No PDU controller for {}, failed to recover DUT!".format(hostname))
                 return
             self.pdu_reboot(pdu_controller)
+            wait_for_startup(duthost, localhost, delay=10, timeout=600)
             # Wait until all critical processes are healthy.
             wait_critical_processes(duthost)
             self.wait_lc_healthy_if_sup(duthost, duthosts, localhost)
@@ -85,16 +105,19 @@ class TestMemoryExhaustion:
         wait_critical_processes(duthost)
         self.wait_lc_healthy_if_sup(duthost, duthosts, localhost)
 
-    def wait_until_reboot(self, duthost, datetime_before_reboot, timeout=600):
+    def wait_until_reboot(self, duthost, datetime_before_reboot, timeout=OOM_REBOOT_TIMEOUT):
         def check_dut_rebooted(duthost, datetime_before_reboot):
             try:
                 dut_up_datetime = duthost.get_up_time()
-            except RunAnsibleModuleFail:
+            except CONNECTION_ERRORS:
                 # We may hit HostUnreachable issue during device reboot, so return False when
-                # RunAnsibleModuleFail raised.
+                # SSH/Ansible connection fails.
                 return False
             return dut_up_datetime > datetime_before_reboot
-        wait_until(timeout, 10, 0, check_dut_rebooted, duthost, datetime_before_reboot)
+        pytest_assert(
+            wait_until(timeout, 10, 0, check_dut_rebooted, duthost, datetime_before_reboot),
+            "DUT {} did not reboot after memory exhaustion within {}s".format(duthost.hostname, timeout),
+        )
 
     def pdu_reboot(self, pdu_controller):
         hostname = pdu_controller.dut_hostname

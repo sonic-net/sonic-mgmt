@@ -132,6 +132,15 @@ python3 -m pytest --noconftest --confcutdir=tests/common/unit_tests \
   tests/common/unit_tests/unit_test_local_cli_transport.py -q
 ```
 
+## Platform Redis callers
+
+`unit_test_platform_redis_callers.py` checks the host-local module status query
+with native and named CLI reply formats. `unit_test_redis_benchmark_cleanup.py`
+executes the generated DUT Python cleanup command with mocked Redis and
+authentication modules. It checks that cleanup uses available local credentials,
+preserves unrelated routes and reports authentication or command failures. These
+checks do not run the platform or gNMI feature suites on a switch.
+
 ## gNMI AAA TLS reuse
 
 ```bash

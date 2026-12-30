@@ -619,6 +619,16 @@ class TestQosProbe(QosSaiBase):
             hyst = qosConfig[xonProfile].get("pkts_num_hysteresis", 0)
             testParams["expected_xon_offset"] = int(expected_xon) + int(hyst)
 
+        # Cisco-8000 counts the xon thresholds in packets of the profile's packet_size
+        # (see CiscoProbeParamsResolver), so the probe must send packets of that size.
+        # Its PFC pause counters also advance only about once a second, so the drain check
+        # needs a longer observation window than the probe's 0.1 s default.
+        # Other platforms keep the probe's default 64-byte packets and window.
+        platform_asic = dutTestParams["basicParams"].get("platform_asic", None)
+        if platform_asic == "cisco-8000":
+            testParams.update(self.get_probe_params(platform_asic, qosConfig[xonProfile], dutQosConfig))
+            testParams["pause_observation_window"] = 2.0
+
         # Get pdb parameter from command line
         enable_qos_ptf_pdb = request.config.getoption("--enable_qos_ptf_pdb", default=False)
 

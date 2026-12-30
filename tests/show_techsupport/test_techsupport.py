@@ -235,7 +235,8 @@ def mirroring(duthosts, enum_rand_one_per_hwsku_hostname, neighbor_ip, mirror_se
     if is_ipv6_only_topology(tbinfo):
         SESSION_INFO['src_ip'] = IPV6_IPS['src_ip']
         SESSION_INFO['dst_ip'] = IPV6_IPS['dst_ip']
-        cmd = "redis-cli -n 4 hset \"MIRROR_SESSION|{}\" src_ip {} dst_ip {} dscp {} ttl {} type {} queue {}"
+        cmd = ("sonic-db-cli -s --authenticate CONFIG_DB hset "
+               "\"MIRROR_SESSION|{}\" src_ip {} dst_ip {} dscp {} ttl {} type {} queue {}")
 
     cmd = cmd.format(
         SESSION_INFO['name'],
@@ -499,7 +500,7 @@ def commands_to_check(duthosts, enum_rand_one_per_hwsku_hostname):
         "evpn_cmds": add_asic_arg(" -n {}", cmds.evpn_cmds, num),
         "nat_cmds": cmds.nat_cmds,
         "bfd_cmds": add_asic_arg(" -n {}", cmds.bfd_cmds, num),
-        "redis_db_cmds": add_asic_arg("asic{} ", cmds.redis_db_cmds, num),
+        "redis_db_cmds": add_asic_arg("--netns asic{} ", cmds.redis_db_cmds, num),
         "misc_show_cmds": add_asic_arg("asic{} ", cmds.misc_show_cmds, num),
         "misc_cmds": cmds.misc_cmds,
     }
@@ -687,7 +688,9 @@ def test_techsupport_on_dpu(duthosts, enum_rand_one_per_hwsku_hostname):
 
     # amd elba dpu specific check; if not, default will be executed in else
     if duthost.facts['platform'] in ('arm64-elba-asic-flash128-r0'):
-        cmd_output = duthost.shell('redis-dump -d 6 -k "EEPROM_INFO|0x24" -y | grep Value')['stdout_lines'][0]
+        cmd_output = duthost.shell(
+            'sonic-db-dump -t unix_socket -n STATE_DB -k "EEPROM_INFO|0x24" -y | grep Value'
+        )['stdout_lines'][0]
         router_mac = cmd_output.split('"')[3]
         mac = '.'.join(re.findall('.{4}', router_mac.replace(':', '').lower()))
 

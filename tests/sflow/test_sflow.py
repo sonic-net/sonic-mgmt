@@ -432,7 +432,7 @@ def verify_show_sflow(duthost, status, **kwargs):
 
 
 def verify_sflow_config_apply(duthost):
-    sflow_sai_config_list = duthost.shell('redis-cli -n 1 keys *SAI_OBJECT_TYPE_SAMPLEPACKET*')['stdout_lines']
+    sflow_sai_config_list = duthost.shell('sonic-db-cli -s ASIC_DB keys *SAI_OBJECT_TYPE_SAMPLEPACKET*')['stdout_lines']
     for sflow_sai_config in sflow_sai_config_list:
         if 'SAI_OBJECT_TYPE_SAMPLEPACKET' in sflow_sai_config:
             return True
@@ -443,7 +443,7 @@ def are_mux_ports_initialized(duthost, interfaces):
     """Check that linkmgrd has populated APPL_DB state for the required MUX ports."""
     for intf in interfaces:
         result = duthost.shell(
-            'redis-cli -n 0 HGET "MUX_CABLE_TABLE:{}" "state"'.format(intf),
+            'sonic-db-cli -s APPL_DB HGET "MUX_CABLE_TABLE:{}" "state"'.format(intf),
             module_ignore_errors=True
         )
         if result['rc'] != 0 or result['stdout'].strip() not in ('active', 'standby'):

@@ -1,3 +1,4 @@
+import contextlib
 import threading
 import time
 import re
@@ -439,12 +440,17 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
     # writing to the DUT serial line (see below): console_thread_res.get(timeout=)
     # does NOT cancel the ThreadPool task, so the worker can outlive the timeout.
     reboot_started_event = threading.Event()
+    # The worker and this thread share localhost, whose Ansible dispatcher is not
+    # thread-safe: concurrent calls can run the other call's module. The worker holds
+    # this lock across its cancel check and localhost call; we take it to set
+    # reboot_started_event, so no worker localhost call can overlap the reboot.
+    localhost_lock = threading.Lock()
     console_thread_res = pool.apply_async(
         collect_console_log, args=(duthost, localhost),
-        kwds={"cancel_event": reboot_started_event})
+        kwds={"cancel_event": reboot_started_event, "localhost_lock": localhost_lock})
 
     # Block and wait for console to be ready before starting reboot
-    console_wait_max_seconds = 10
+    console_wait_max_seconds = 20
     logger.info(f"Waiting up to {console_wait_max_seconds}s for console connection before reboot...")
     try:
         console_obj = console_thread_res.get(timeout=console_wait_max_seconds)
@@ -456,7 +462,9 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
     # session preparation (the get(timeout=) above did not cancel it) to stop
     # writing to the DUT: a late login/wake-up CR must not land in the bootloader
     # autoboot window and trap the DUT -- the exact race this fix guards against.
-    reboot_started_event.set()
+    # Blocks only while the worker is inside its localhost call.
+    with localhost_lock:
+        reboot_started_event.set()
 
     # Capture a monotonic timestamp on the test host right before issuing the reboot.
     reboot_start_time = time.monotonic()
@@ -832,7 +840,7 @@ def try_create_dut_console(duthost, localhost, conn_graph_facts, creds, cancel_e
     return dut_console
 
 
-def collect_console_log(duthost, localhost, cancel_event=None):
+def collect_console_log(duthost, localhost, cancel_event=None, localhost_lock=None):
     """
     Collect console log during reboot.
 
@@ -844,13 +852,22 @@ def collect_console_log(duthost, localhost, cancel_event=None):
         localhost: localhost object
         cancel_event: optional threading.Event the caller sets right before it
             reboots the DUT. Once set, the console connection stops writing to the
-            DUT serial line so a late CR cannot interrupt bootloader autoboot.
+            DUT serial line so a late CR cannot interrupt bootloader autoboot, and
+            no new localhost Ansible call is started.
+        localhost_lock: optional threading.Lock the caller takes to set cancel_event.
+            Held across the cancel check and the localhost call, so the caller
+            cannot start the reboot while that call is in flight.
 
     Returns:
         ConsoleHost object if successful, None otherwise
     """
     creds = creds_on_dut(duthost)
-    conn_graph_facts = get_graph_facts(duthost, localhost, [duthost.hostname])
+
+    with localhost_lock or contextlib.nullcontext():
+        if cancel_event is not None and cancel_event.is_set():
+            logger.warning("Reboot already started, skipping console log collection")
+            return None
+        conn_graph_facts = get_graph_facts(duthost, localhost, [duthost.hostname])
     dut_console = try_create_dut_console(duthost, localhost, conn_graph_facts, creds,
                                          cancel_event=cancel_event)
     if dut_console:

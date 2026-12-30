@@ -14,9 +14,10 @@ from unittest.mock import MagicMock
 # Import test utilities
 sys.path.insert(0, '../../probe')
 
-from lower_bound_probing_algorithm import LowerBoundProbingAlgorithm  # noqa: E402
+from lower_bound_probing_algorithm import LowerBoundProbingAlgorithm, Timeout  # noqa: E402
 from probing_executor_protocol import ProbingExecutorProtocol  # noqa: E402
 from probing_observer import ProbingObserver  # noqa: E402
+from ptf_timeout_assertions import assert_algorithm_propagates_ptf_timeout  # noqa: E402
 
 
 class TestLowerBoundProbingAlgorithm:
@@ -335,6 +336,13 @@ class TestLowerBoundProbingAlgorithm:
             result, _ = algo.run(src_port=24, dst_port=28, upper_bound=upper)
             assert result == 1, \
                 f"upper_bound={upper}: lower bound should be 1, got {result}"
+
+    @pytest.mark.order(8352)
+    def test_run_propagates_ptf_timeout(self):
+        """Test the PTF test-case timeout ends the run instead of being reported as a failure"""
+        assert_algorithm_propagates_ptf_timeout(
+            Timeout, LowerBoundProbingAlgorithm,
+            src_port=24, dst_port=28, upper_bound=100)
 
 
 if __name__ == "__main__":

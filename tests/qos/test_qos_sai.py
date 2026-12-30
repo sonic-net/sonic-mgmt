@@ -1328,7 +1328,11 @@ class TestQosSai(QosSaiBase):
 
         if "packet_size" in list(qosConfig["lossy_queue_1"].keys()):
             testParams["packet_size"] = qosConfig["lossy_queue_1"]["packet_size"]
-            testParams["cell_size"] = qosConfig["lossy_queue_1"]["cell_size"]
+
+        for cfg in (qosConfig["lossy_queue_1"], qosConfig, dutQosConfig["param"]):
+            if cfg.get("cell_size") is not None:
+                testParams["cell_size"] = cfg["cell_size"]
+                break
 
         if "pkts_num_margin" in list(qosConfig["lossy_queue_1"].keys()):
             testParams["pkts_num_margin"] = qosConfig["lossy_queue_1"]["pkts_num_margin"]
