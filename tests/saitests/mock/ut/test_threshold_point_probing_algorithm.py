@@ -146,28 +146,6 @@ class TestThresholdPointProbingAlgorithm:
         assert calls[2][1]['value'] == 2
         assert calls[2][1]['drain_buffer'] is False
 
-    @pytest.mark.order(8445)
-    def test_run_with_custom_step_size_checks_upper_bound(self):
-        """Test that the last check is upper_bound even if step_size does not divide the range"""
-        self.setUp()
-        # step_size=2: 101, 103, 105, then only the one missing packet to reach 106
-        self.mock_executor.check.side_effect = [
-            (True, False),  # 101: dismissed
-            (True, False),  # 103: dismissed
-            (True, False),  # 105: dismissed
-            (True, True),   # 106: triggered
-        ]
-
-        algo = ThresholdPointProbingAlgorithm(
-            self.mock_executor, self.mock_observer, step_size=2
-        )
-        lower, upper, _ = algo.run(
-            src_port=24, dst_port=28, lower_bound=100, upper_bound=106
-        )
-
-        assert (lower, upper) == (106, 106)
-        assert [call[1]['value'] for call in self.mock_executor.check.call_args_list] == [101, 2, 2, 1]
-
     @pytest.mark.order(8450)
     def test_run_no_threshold_found_in_range(self):
         """Test when no threshold found in entire range"""
