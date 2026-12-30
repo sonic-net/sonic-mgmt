@@ -1560,13 +1560,19 @@
             set_fact:
               grpc_secrets_before: "{{ grpc_credential_content.content | b64decode | from_json }}"
 
+          # ycabled copies the fields that CONFIG_DB lacks from the file, and may have read the original file already.
+          # Stop pmon, so that ycabled cannot write "secure" to CONFIG_DB after the changes below.
+          - name: stop the pmon service
+            service:
+              name: pmon
+              state: stopped
+            become: true
+
           - name: use insecure grpc for testing
             shell: "sed -E -i 's/\"type\": \"secure\"/\"type\": \"insecure\"/' {{ grpc_credential_file }}"
             become: true
 
-          # ycabled only copies the fields that CONFIG_DB lacks. If it has already loaded the original file,
-          # CONFIG_DB keeps "secure", so change the setting there as well. Set it even if ycabled has not created
-          # the entry yet, because ycabled may be about to write the old value.
+          # If ycabled has already loaded the original file, CONFIG_DB keeps "secure", so change it there as well.
           - name: use insecure grpc for testing in CONFIG_DB
             shell: "sonic-db-cli -s --authenticate CONFIG_DB HSET 'GRPCCLIENT|config' type insecure"
             become: true
