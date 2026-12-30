@@ -1418,7 +1418,13 @@ class ServiceLifecycleTests(unittest.TestCase):
         self.assertTrue(creation["become"])
         self.assertEqual(creation["become_user"], "root")
         self.assertFalse(any("file" in t or "copy" in t for t in block), "No reownership/adoption of existing parent")
-        start = next(t["block"] for t in tasks if t.get("when") == 'attestz_service_action == "start"')
+        starts = [t for t in tasks if t.get("name") == "Start docker-sonic-attestz test-infra service container"]
+        self.assertEqual(len(starts), 1, "Expected exactly one named service start task")
+        self.assertIn("block", starts[0])
+        self.assertIsInstance(starts[0]["block"], list)
+        self.assertTrue(starts[0]["block"], "Service start block must not be empty")
+        self.assertEqual(starts[0].get("when"), 'attestz_service_action == "start"')
+        start = starts[0]["block"]
         container = next(t["docker_container"] for t in start if "docker_container" in t)
         self.assertEqual(container["restart_policy"], "unless-stopped")
         self.assertEqual(container["volumes"], ["{{ attestz_data_dir }}:/var/lib/sonic-attestz"])
@@ -1473,7 +1479,13 @@ class ServiceLifecycleTests(unittest.TestCase):
 
     def test_role_private_owned_directory_and_identity_bound_readiness(self):
         tasks = yaml.safe_load(ROLE.read_text())
-        start = next(t["block"] for t in tasks if t.get("when") == 'attestz_service_action == "start"')
+        starts = [t for t in tasks if t.get("name") == "Start docker-sonic-attestz test-infra service container"]
+        self.assertEqual(len(starts), 1, "Expected exactly one named service start task")
+        self.assertIn("block", starts[0])
+        self.assertIsInstance(starts[0]["block"], list)
+        self.assertTrue(starts[0]["block"], "Service start block must not be empty")
+        self.assertEqual(starts[0].get("when"), 'attestz_service_action == "start"')
+        start = starts[0]["block"]
         stop = next(t["block"] for t in tasks if t.get("when") == 'attestz_service_action == "stop"')
         directory = next(t["file"] for t in start if "file" in t)
         self.assertEqual((directory["mode"], directory["owner"], directory["group"]),
