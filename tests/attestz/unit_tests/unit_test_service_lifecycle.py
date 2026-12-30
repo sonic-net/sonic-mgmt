@@ -20,6 +20,7 @@ from collections import UserDict
 from collections.abc import Mapping
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
+import errno
 import json
 import logging
 import os
@@ -34,7 +35,7 @@ import tempfile
 import traceback
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 import uuid
 
 import yaml
@@ -68,6 +69,9 @@ class PollClock:
     def time(self):
         return self.now
 
+    def monotonic(self):
+        return self.now
+
     def sleep(self, duration):
         self.sleeps.append(duration)
         self.now += duration
@@ -83,7 +87,7 @@ def load_production():
     )]
     namespace = dict(globals(), pytest_assert=require, logger=logging.getLogger(__name__),
                      contextmanager=contextmanager, ExitStack=ExitStack, deepcopy=deepcopy,
-                     shlex=shlex, uuid=uuid, Mapping=Mapping)
+                     shlex=shlex, uuid=uuid, Mapping=Mapping, errno=errno)
     namespace["pytest"] = SimpleNamespace(fixture=lambda **kw: lambda f: f, fail=fail, skip=fail)
     # Load the actual exception-catching loop, not a one-shot model. Only its
     # clock is inert; this preserves retry/terminal-catch semantics without waits.
@@ -360,6 +364,9 @@ class ServiceLifecycleTests(unittest.TestCase):
         self.dut = DUT()
         self.ns = load_production()
         self.ns["_tcp_open"] = lambda host, port: port != 4321 or self.dut.started
+        # All existing fixture controls remain offline; low-level socket behavior
+        # is tested separately with patched sockets, never a real connection.
+        self.ns["_dut_port_closed"] = lambda host, port, timeout: not self.dut.started
         self.ns["_call_enroll_device"] = lambda *args: [{"status_code": 0}]
         self.ns["_call_attest_device"] = lambda *args: [{
             "status_code": 9, "status_message": "PCR mismatches in indices [0]",
@@ -1275,6 +1282,194 @@ class ServiceLifecycleTests(unittest.TestCase):
                     result = normalized.command(argv=["synthetic", 'test -z "$entry"'])
                 self.assertEqual(normalized.calls[0][1][1], f'test -z "{expected}"')
                 self.assertEqual(result["stdout"], "PRESENT")
+
+    def test_required_image_pull_failure_fails_not_skips_and_cleans_transfers(self):
+        self.vm.exists = False
+        self.ns["_ensure_image"] = Mock(return_value=False)
+        self.ns["pytest"].skip = Mock(side_effect=RuntimeError("unexpected skip"))
+        with self.assertRaisesRegex(AssertionError, "could not be acquired"):
+            next(self.fixture())
+        self.ns["_ensure_image"].assert_called_once_with(self.vm, self.ns["DEFAULT_IMAGE"])
+        self.ns["pytest"].skip.assert_not_called()
+        self.assertFalse(any(e[:2] == ("docker", "run") for e in self.vm.events))
+        self.assertFalse(self.dut.created_dirs)
+        self.assertFalse(list(self.vm.root.glob("vmhost-transfer-*")))
+
+    def test_required_image_acquisition_unavailable_remains_terminal(self):
+        self.vm.exists = False
+        error = self.ns["RemoteOutcomeUnavailable"]("indeterminate image pull")
+        self.ns["_ensure_image"] = Mock(side_effect=error)
+        with self.assertRaises(self.ns["RemoteOutcomeUnavailable"]) as caught:
+            next(self.fixture())
+        self.assertIs(caught.exception, error)
+        self.assertFalse(any(e[:2] == ("docker", "run") for e in self.vm.events))
+        self.assertTrue(list(self.vm.root.glob("vmhost-transfer-*")))
+
+    def test_closure_accepts_refusal_but_not_open_socket(self):
+        probe = load_production()["_dut_port_closed"]
+        with patch.object(socket, "create_connection", return_value=MagicMock()) as connect:
+            self.assertFalse(probe("192.0.2.20", 54321, 0.25))
+            connect.assert_called_once_with(("192.0.2.20", 54321), timeout=0.25)
+        refused = ConnectionRefusedError(errno.ECONNREFUSED, "refused")
+        with patch.object(socket, "create_connection", side_effect=refused):
+            self.assertTrue(probe("192.0.2.20", 54321, 0.25))
+
+    def test_closure_unreachable_timeout_or_other_socket_error_is_not_closed(self):
+        probe = load_production()["_dut_port_closed"]
+        for error in (OSError(errno.EHOSTUNREACH, "raw-output-sentinel"),
+                      OSError(errno.ENETUNREACH, "raw-output-sentinel"),
+                      OSError(errno.ECONNRESET, "raw-output-sentinel"),
+                      OSError(errno.ETIMEDOUT, "raw-output-sentinel"),
+                      TimeoutError("raw-output-sentinel"), OSError("raw-output-sentinel")):
+            with self.subTest(error=type(error).__name__, errno=error.errno):
+                with patch.object(socket, "create_connection", side_effect=error):
+                    with self.assertRaisesRegex(RuntimeError, "closure unavailable") as caught:
+                        probe("192.0.2.20", 54321, 0.25)
+                self.assertNotIn("raw-output-sentinel", str(caught.exception))
+        with patch.object(socket, "create_connection") as connect:
+            with self.assertRaisesRegex(RuntimeError, "numeric IPv4"):
+                probe("unresolved.invalid", 54321, 0.25)
+            connect.assert_not_called()
+
+    def test_closure_wait_retries_only_open_and_uses_configured_port(self):
+        probe = Mock(side_effect=[False, False, True])
+        self.ns["_dut_port_closed"] = probe
+        self.ns["_wait_dut_port_closed"]("192.0.2.20", 54321, timeout=2)
+        self.assertEqual(probe.call_count, 3)
+        self.assertEqual(self.ns["time"].now, 1)
+        self.assertTrue(all(call.args[:2] == ("192.0.2.20", 54321) for call in probe.call_args_list))
+        self.assertTrue(all(0 < call.args[2] <= 1 for call in probe.call_args_list))
+
+    def test_closure_wait_timeout_is_bounded_and_unavailable_is_terminal(self):
+        self.ns["_dut_port_closed"] = Mock(return_value=False)
+        with self.assertRaisesRegex(RuntimeError, "closure not confirmed within 2s"):
+            self.ns["_wait_dut_port_closed"]("192.0.2.20", 54321, timeout=2)
+        self.assertEqual(self.ns["time"].now, 2)
+        self.assertEqual(self.ns["_dut_port_closed"].call_count, 4)
+        error = RuntimeError("closure unavailable")
+        self.ns["_dut_port_closed"] = Mock(side_effect=error)
+        with self.assertRaises(RuntimeError) as caught:
+            self.ns["_wait_dut_port_closed"]("192.0.2.20", 54321, timeout=2)
+        self.assertIs(caught.exception, error)
+        self.ns["_dut_port_closed"].assert_called_once()
+        self.assertEqual(self.ns["time"].now, 2)
+
+    def test_closure_failure_preserves_independent_teardown(self):
+        for unavailable in (False, True):
+            with self.subTest(unavailable=unavailable):
+                fixture = self.fixture()
+                env = next(fixture)
+                self.ns["_update_container_pcr_manifest"](env, {"0": ["a" * 64]})
+                self.ns["_dut_port_closed"] = Mock(
+                    side_effect=RuntimeError("closure unavailable") if unavailable else None, return_value=False)
+                expected = "closure unavailable" if unavailable else "closure not confirmed"
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    fixture.close()
+                self.assertIn(env["agent_dir"], self.dut.removed_dirs)
+                self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+                self.assertFalse(Path(env["remote_workdir"]).exists())
+                self.assertFalse(Path(env["workdir"]).exists())
+                self.assertTrue(self.vm.exists)
+                self.ns["_dut_port_closed"] = lambda host, port, timeout: not self.dut.started
+
+    def test_owned_agent_kill_precedes_port_check_and_cleanup_uses_configured_port(self):
+        self.ns["DEFAULT_DUT_PORT"] = 54321
+        self.ns["_tcp_open"] = lambda host, port: port != 54321 or self.dut.started
+        fixture = self.fixture()
+        env = next(fixture)
+
+        def closed(host, port, timeout):
+            self.assertFalse(self.dut.started)
+            self.assertTrue(any(isinstance(e, str) and e.startswith("sudo kill ") for e in self.dut.events))
+            self.assertEqual((host, port), (self.dut.mgmt_ip, 54321))
+            self.assertNotIn(env["agent_dir"], self.dut.removed_dirs)
+            return True
+
+        self.ns["_dut_port_closed"] = closed
+        fixture.close()
+        self.assertIn(env["agent_dir"], self.dut.removed_dirs)
+
+    def test_role_persistent_default_parent_guards_without_adoption(self):
+        tasks = yaml.safe_load(ROLE.read_text())
+        defaults = tasks[0]["set_fact"]
+        self.assertEqual(defaults["attestz_data_dir"],
+                         "{{ attestz_data_dir | default('/var/lib/sonic-attestz-services/' ~ vm_set_name) }}")
+        parent = next(t for t in tasks if t["name"] == "Validate persistent default parent")
+        self.assertEqual(parent["when"], "attestz_data_dir == ('/var/lib/sonic-attestz-services/' ~ vm_set_name)")
+        block = parent["block"]
+        self.assertEqual(block[0]["assert"]["that"], ["vm_set_name is match('^[A-Za-z0-9_][A-Za-z0-9_.-]*$')"])
+        for register, prefix in (("attestz_var_lib", "/var/lib"),
+                                 ("attestz_parent", "/var/lib/sonic-attestz-services")):
+            self.assertEqual(next(t["stat"] for t in block if t.get("register") == register),
+                             {"path": prefix, "follow": False})
+            guards = next(t["assert"]["that"] for t in block if "assert" in t
+                          and f"{register}.stat.isdir | default(false)" in t["assert"]["that"])
+            self.assertEqual(guards, [
+                f"{register}.stat.isdir | default(false)",
+                f"not ({register}.stat.islnk | default(false))",
+                f"{register}.stat.uid | default(-1) == 0",
+                f"{register}.stat.gid | default(-1) == 0",
+                f"{register}.stat.mode | default('') in ['0700', '0750', '0755']",
+            ])
+        creation = next(t for t in block if "command" in t)
+        self.assertEqual(creation["command"]["argv"],
+                         ["mkdir", "--mode=0755", "--", "/var/lib/sonic-attestz-services"])
+        self.assertEqual(creation["when"], ['attestz_service_action == "start"', 'not attestz_parent.stat.exists'])
+        self.assertTrue(creation["become"])
+        self.assertEqual(creation["become_user"], "root")
+        self.assertFalse(any("file" in t or "copy" in t for t in block), "No reownership/adoption of existing parent")
+        start = next(t["block"] for t in tasks if t.get("when") == 'attestz_service_action == "start"')
+        container = next(t["docker_container"] for t in start if "docker_container" in t)
+        self.assertEqual(container["restart_policy"], "unless-stopped")
+        self.assertEqual(container["volumes"], ["{{ attestz_data_dir }}:/var/lib/sonic-attestz"])
+        marker = next(t for t in start if "copy" in t)
+        self.assertEqual(marker["when"], "not attestz_data_stat.stat.exists")
+        refusal = next(t for t in tasks if t["name"] == "Refuse to adopt or delete an unowned service data directory")
+        self.assertIn("attestz_owner_stat.stat.isreg | default(false)", refusal["assert"]["that"])
+        self.assertIn("attestz_owner_stat.stat.uid | default(-1) == 0", refusal["assert"]["that"])
+        self.assertIn("attestz_owner_stat.stat.mode | default('') == '0600'", refusal["assert"]["that"])
+        self.assertEqual(refusal["when"], "attestz_data_stat.stat.exists")
+
+    def test_role_rejects_implicit_data_mount_migration(self):
+        tasks = yaml.safe_load(ROLE.read_text())
+        inspect = next(t for t in tasks if t["name"] == "Inspect existing service before changing its data path")
+        guard = next(t for t in tasks if t["name"] == "Refuse implicit service data migration")
+        parent = next(t for t in tasks if t["name"] == "Validate persistent default parent")
+        self.assertEqual(inspect["docker_container_info"], {"name": "{{ attestz_container_name }}"})
+        self.assertEqual(inspect["when"], 'attestz_service_action == "start"')
+        self.assertEqual(guard["when"], ['attestz_service_action == "start"',
+                                         'attestz_existing_service.exists | default(false)'])
+        self.assertEqual(guard["assert"]["that"], [
+            "attestz_existing_service.container.Mounts | "
+            "selectattr('Destination', 'equalto', '/var/lib/sonic-attestz') | "
+            "map(attribute='Source') | list == [attestz_data_dir]",
+            "attestz_existing_service.container.Mounts | "
+            "selectattr('Destination', 'equalto', '/var/lib/sonic-attestz') | "
+            "map(attribute='Type') | list == ['bind']",
+        ])
+        self.assertLess(tasks.index(inspect), tasks.index(guard))
+        self.assertLess(tasks.index(guard), tasks.index(parent))
+
+    def test_service_documentation_matches_lifecycle_and_recovery_contract(self):
+        readme = (SOURCE.parent / "README_service.md").read_text()
+        self.assertIn("/var/lib/sonic-attestz-services/<vm_set_name>", readme)
+        self.assertIn("No automatic adoption, deletion or migration", readme)
+        self.assertIn("Never blindly remove it to rerun", readme)
+        self.assertIn("no queued/running Docker", readme)
+        self.assertIn("If neither remains", readme)
+        self.assertIn("vmhost", readme)
+        self.assertIn("DUT", readme)
+        self.assertIn("ELF", readme)
+        self.assertIn("does not pin `GOARCH`", " ".join(readme.split()))
+        self.assertIn("not credential revocation", readme)
+        self.assertIn("ECONNREFUSED", readme)
+        self.assertNotIn("have not been executed for this", readme)
+        self.assertNotIn("No current controls were executed", readme)
+        self.assertIn("connect-topo", readme)
+        connect = SOURCE.parents[2] / "ansible/testbed_connect_topo.yml"
+        plays = yaml.safe_load(connect.read_text())
+        self.assertTrue(any(role.get("role") == "vm_set" and role.get("vm_set_action") == "add_topo"
+                            for play in plays for role in play.get("roles", []) if isinstance(role, dict)))
 
     def test_role_private_owned_directory_and_identity_bound_readiness(self):
         tasks = yaml.safe_load(ROLE.read_text())

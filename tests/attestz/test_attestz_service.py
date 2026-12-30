@@ -23,6 +23,7 @@ Usage:
       -t any -e "--disable_loganalyzer"
 """
 
+import errno
 import json
 import logging
 import os
@@ -33,6 +34,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 import tempfile
+import time
 import uuid
 
 import grpc
@@ -286,6 +288,38 @@ def _tcp_open(host, port, timeout=1.0):
             return True
     except OSError:
         return False
+
+
+def _dut_port_closed(host, port, timeout):
+    """Accept only active refusal, never arbitrary socket/route/DNS failure.
+
+    This is endpoint evidence from the runner, not proof of process identity or
+    secure erasure. A firewall can actively reject; native owner validation must
+    establish that path. The current service contract uses a numeric IPv4 DUT IP.
+    """
+    try:
+        socket.inet_pton(socket.AF_INET, host)
+    except (OSError, TypeError):
+        raise RuntimeError("DUT port closure requires a numeric IPv4 management address") from None
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return False
+    except OSError as error:
+        if error.errno == errno.ECONNREFUSED:
+            return True
+        raise RuntimeError(f"DUT {host!r} port {port}: closure unavailable; owner reconciliation required") from None
+
+
+def _wait_dut_port_closed(host, port, timeout=15):
+    """Bound local socket attempts; don't use the exception-swallowing poller."""
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"DUT {host!r} port {port}: closure not confirmed within {timeout}s")
+        if _dut_port_closed(host, port, min(1.0, remaining)):
+            return
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
 
 
 def _inspect_container(vmhost, name):
@@ -690,8 +724,8 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
             container_name = existing["Id"]
             logger.info("Reusing vm_set service container %s", existing_container)
         else:
-            if not _ensure_image(vmhost, DEFAULT_IMAGE):
-                pytest.skip(f"Container image {DEFAULT_IMAGE} unavailable on vmhost")
+            pytest_assert(_ensure_image(vmhost, DEFAULT_IMAGE),
+                          f"Required container image {DEFAULT_IMAGE} could not be acquired on vmhost")
             name = f"sonic-attestz-svc-{uuid.uuid4().hex}"
             # Register before run, but do not race unavailable daemon completion
             # with container/volume deletion. Known return-code behavior stays
@@ -746,6 +780,7 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
             try:
                 if agent_pid and agent_pid.isdigit():
                     duthost.shell(f"sudo kill {agent_pid} 2>/dev/null || true", module_ignore_errors=True)
+                    _wait_dut_port_closed(dut_ip, DEFAULT_DUT_PORT)
             finally:
                 _remove_dut_agent_dir(duthost, agent_dir)
 

@@ -5,23 +5,24 @@ controllers against a SONiC KVM DUT with `/dev/tpmrm0` (UEFI + swtpm) and
 `tpm2_pcrread`. **The staged `sonic-attestz-agent` and SUT controllers are
 out-of-tree tooling, not services shipped in SONiC or `sonic-vs.img`.**
 
-## Scope and relationship to #29856
+## Scope and relationship to the CLI approach
 
-[#29856](https://github.com/sonic-net/sonic-mgmt/pull/29856) exercises the same
-agent and enrollment/positive-attestation/tampered-PCR scenarios using extracted
-`enrollz-cli` / `attest-cli` binaries and test-generated CAs. This PR exercises
+The CLI approach described in [#29856](https://github.com/sonic-net/sonic-mgmt/pull/29856)
+uses the same agent and enrollment/positive-attestation/tampered-PCR scenarios
+with extracted `enrollz-cli` / `attest-cli` binaries and test-generated CAs. This module exercises
 the service-controller gRPC interfaces and vm_set-managed service lifecycle,
 using service-owned CAs and a hot-reloaded PCR manifest. It is an alternative
 execution path, not additional coverage of an in-tree SONiC daemon. Some PCR and
-agent setup helpers overlap; consolidating those helpers across PRs is deferred.
+agent setup helpers overlap; neither path tests an additional in-tree daemon.
 
-The image defaults intentionally remain different: #29856 uses
-`sonic-attestz:latest`; this service path uses
+The CLI example in #29856 uses `sonic-attestz:latest`; this service path defaults to
 `ghcr.io/yxieca/sonic-attestz:latest`. `SONIC_ATTESTZ_IMAGE` overrides the on-demand
 image; `attestz_imagename` and `attestz_imagetag` configure the role's image.
-**Maintainer and TPM/security-SME approval of out-of-tree test scope, image source
-ownership and immutable image selection is still a hold.** These lifecycle fixes
-do not decide that policy or pin/change either image default.
+Deployment requires maintainer and TPM/security-SME approval of out-of-tree test
+scope, image provenance/ownership and immutable image selection. Defaults and
+examples are not that approval. Revision-specific decisions, review dispositions,
+CI state and execution evidence belong in the PR body or owner validation record,
+not this usage guide.
 
 ## Lifecycle and endpoints
 
@@ -29,6 +30,9 @@ do not decide that policy or pin/change either image default.
   manage `attestz_<vm_set_name>`, where `vm_set_name` is the testbed **group-name**,
   not its conf-name. The pytest fixture uses the inventory `vmhost` for Docker
   inspection, startup, copies and teardown, even when the runner is elsewhere.
+  `connect-topo` also invokes `vm_set_action: add_topo` through
+  `ansible/testbed_connect_topo.yml`; the same opt-in and ownership prerequisites
+  apply to that path.
 - Each service uses a private bridge network namespace. Inside it, EnrollZ listens
   on 9998 and AttestZ on 9999. Docker allocates unused published IPv4 host ports
   by default (`attestz_enrollz_port=0`, `attestz_attestz_port=0`), avoiding per-vm_set
@@ -51,7 +55,12 @@ do not decide that policy or pin/change either image default.
 - Legacy host-network deployments must be redeployed with this role before
   reuse. No existing container is deleted/replaced by pytest. If the default
   managed container is absent, pytest creates a UUID-named bridge container on
-  vmhost and removes only that container and its anonymous volume at teardown.
+  vmhost and normally removes only that container and its anonymous volume at
+  teardown, subject to the indeterminate-outcome retention rules below.
+- When the service test is selected, a known image inspection/pull failure fails
+  setup rather than skipping. No-vmhost, unavailable-Docker, absent-TPM and
+  preexisting-DUT-listener prerequisite skips are separate; an indeterminate
+  Docker outcome remains terminal, never converted into an image/prerequisite skip.
 
 ### Address-family qualification
 
@@ -60,14 +69,27 @@ selects IPv4 bindings, SUT-host alias validation uses `AF_INET`, and the DUT age
 listens on `0.0.0.0`. Endpoint strings are built as `host:port` without IPv6 literal
 brackets. Although `_tcp_open` uses family-aware `socket.create_connection`, that
 alone does not qualify IPv6-only operation. Native IPv6-only readiness/routing is
-unvalidated; no full IPv6 support, skip-based relaxation or new support-policy
-decision is included in the cleanup correction. Existing native/routing gates
-remain held. No TLS or cryptographic defect is inferred from this limitation.
+not established by the IPv4 path; do not infer full IPv6 support or relax tests
+by adding skips. Validate the actual address-family and routing environment
+before execution. This limitation is not a TLS or cryptographic finding.
 
 ## Data ownership and restoration
 
-The role creates `attestz_data_dir` (default `/tmp/sonic-attestz-<vm_set_name>`)
-with mode **0700**, owned by the existing image's runtime UID/GID **10001:10001**.
+The role creates `attestz_data_dir` (default
+`/var/lib/sonic-attestz-services/<vm_set_name>`) with mode **0700**, owned by the
+image-source runtime UID/GID **10001:10001**. The persistent default matches
+`restart_policy: unless-stopped`; it must reside on persistent vmhost storage.
+For the default only, the role checks `/var/lib` and any existing shared parent
+as nonsymlink root:root directories with mode 0700, 0750 or 0755, and exclusively
+creates a missing `/var/lib/sonic-attestz-services` parent as root, mode 0755,
+on start. It never rewrites ownership of an unsafe existing parent, creates a
+parent for a custom path, or removes the shared parent on stop. Custom paths
+remain supported but require an owner-provisioned trusted persistent parent.
+On start, an existing service must already use the configured bind-mount source;
+a changed source, missing mount or different mount type requires owner migration,
+not implicit container recreation against a new empty directory.
+These checks assume trusted system ancestors and serialized lifecycle operations,
+not protection against privileged substitution.
 A root-owned mode-0600 `.sonic-mgmt-owner` marker records the container name.
 Startup and stop reject preexisting unmarked, mismatched or symlink directories;
 the testbed owner must inspect/migrate legacy data or choose a new nonexistent
@@ -77,8 +99,32 @@ Use the same data-directory configuration for add-topo and remove-topo. Require
 nonoverlapping lifecycle operations and quiesced host-side writers (including
 UID 10001) for these paths. Marker checks and exclusive initial mkdir are not
 whole-lifecycle serialization, stable-path identity, or universal race protection.
-The UID/GID comes from local image source inspection, not verification of the
-actual mutable image pulled at runtime.
+The UID/GID comes from image source, not verification of a mutable image pulled
+at runtime. Confirm the selected artifact's actual runtime ownership.
+
+### Owner migration from the old temporary default
+
+No automatic adoption, deletion or migration of legacy data occurs. Before
+changing a live deployment, reserve the testbed and quiesce tests, topology
+operations, service/daemon writes and host-side writers. Identify the selected
+container, its actual bind mount, ownership marker and any manifest backup lock.
+Reconcile outstanding writes/backup state using the procedure below before
+moving anything. Have the authorized owner stop only that service and prevent
+its automatic restart during migration. Do not rely on an old `/tmp` pathname
+surviving reboot; an unmarked or recreated directory is not trusted original data.
+
+The owner must provision/verify the persistent parent and migrate only validated
+service-owned data, preserving UID/GID, 0700 directory permissions and the exact
+root-owned 0600 marker for that vm_set. Do not fabricate a marker to bypass
+refusal or copy uncertain state over another deployment. Reconcile missing or
+ambiguous original data with its owner; stop rather than invent a baseline.
+Use the same explicit data-path configuration for start/stop, or complete the
+migration to the new default before invoking add/connect/remove-topo. The owner
+must reconcile/recreate the selected service's binding as part of that controlled
+migration; simply changing the variable does not authorize an automatic rebind. Confirm
+mount identity and private ownership after controlled restart and validate
+vmhost-reboot persistence. A custom `/tmp` override retains its volatility risk;
+using it with automatic restart requires owner action, not an implied safeguard.
 
 For reuse, the fixture takes an exclusive manifest-backup directory lock before
 staging the DUT. It saves the original manifest bytes and metadata (or absence),
@@ -138,16 +184,81 @@ No automatic retry, expanded deletion or guessed-path cleanup is performed.
 ExitStack still attempts independent manifest/container/transfer cleanup after
 raised errors, though blocked operations can prevent progress and later failures
 can supersede earlier exceptions. Path absence is filesystem evidence at that
-instant, not credential revocation, secure erasure or proof of agent termination;
-existing kill/PID handling is unchanged.
+instant, not credential revocation, secure erasure or proof of agent termination.
+After invoking termination for the recorded owned PID, teardown polls the
+configured DUT management endpoint for up to 15 seconds (each socket attempt at
+most one second), accepting only `ECONNREFUSED` as closure evidence. A successful
+connection is retried until the budget expires; timeout, unreachable routing,
+reset, invalid address or another socket error fails teardown instead of being
+called closed. This path requires the existing numeric IPv4 management address,
+not DNS resolution. No killall, PID search or additional termination is issued.
+A raised termination invocation already fails cleanup and does not claim closure;
+owned-directory and independent callbacks are still attempted. Active refusal
+is endpoint evidence only: firewall rejection can imitate it, it is not PID
+identity, agent-stop, revocation or erasure proof, and a new listener can appear
+after the check. Validate the network path and handback on the native testbed.
 An ambiguous creation result or failed identity check does not authorize removal
 of a guessed/unverified path; the owner may need to reconcile an orphan before
 retrying. No credentials have been copied to that unverified path. This assumes
 a normally root-owned sticky `/tmp`, trusted DUT utilities/Ansible transport,
 and no competing privileged writer replacing the verified directory. It does
 not serialize DUT agent ports or protect against root-level interference.
-The newly authored staging regression cases have not been executed for this
-revision; the source risk was not reproduced as a live exploit.
+
+### Owner recovery of retained manifest state
+
+A timeout, lost daemon reply or killed pytest can leave
+`.sonic-mgmt-manifest-backup` and private transfer directories. The directory is
+an exclusion/recovery lock, not a lease; age, an absent pytest PID or a completed
+CLI command does **not** prove it is stale. Never blindly remove it to rerun.
+Recovery is an owner-controlled maintenance operation, not an automatic fixture:
+
+1. Reserve the testbed; prevent new tests/topology work, service restart and
+   external manifest edits. Identify the exact vm_set, container ID and image,
+   bind mount/volume, data path and root ownership marker. If identities disagree,
+   stop and escalate rather than operate on a similar name/path.
+2. Quiesce the service and host-side writers under that reservation. Establish
+   that no queued/running Docker exec/copy/restore/remove or daemon transaction
+   can still write; a timed-out client or dead pytest alone is insufficient.
+   If that cannot be established, retain the lock and data and seek the owner or
+   daemon administrator's reconciliation. Do not race recovery against late work.
+3. Preserve a restricted recovery record/snapshot using the owner's approved
+   method, without posting keys or raw runtime data. Inspect the types, ownership,
+   paths and provenance of `original`, `absent`, any `updated`, and current
+   `pcr_manifest.json`. Reject symlinks, conflicting original/absent indicators,
+   unexpected owners and unresolved state. Never treat `updated` as the original.
+4. If a valid saved `original` is established, restore that exact prior file with
+   its metadata within the same owned data volume. If prior absence is established
+   by the valid `absent` marker, reconcile/remove only the test-created current
+   manifest. If neither remains (for example a restore may already have consumed
+   `original`), verify the current state against independent prior evidence;
+   don't assume restoration succeeded. Missing or ambiguous provenance requires
+   escalation, not creation of a new policy/default manifest.
+5. Verify the reconciled manifest state, service/container identity, ownership
+   and absence of outstanding writers **before** removing only the verified
+   recovery lock and this invocation's staging resources. Restart only under
+   owner control, revalidate service health/policy, and record a clean handback
+   before releasing the reservation or rerunning the test. This procedure does
+   not authorize blanket directory deletion or reset of unrelated device entries.
+
+### Architecture prerequisites
+
+Two architectures matter independently: the service container must run on the
+**vmhost**, and the extracted `sonic-attestz-agent` Linux ELF must run on the
+**DUT**. A working container on vmhost is not evidence that its agent matches the
+DUT, particularly for a mixed-architecture pair. Before execution, the artifact
+owner must establish the selected image platform and the agent's ELF machine/ABI
+compatibility with the DUT, along with provenance and the source revision.
+
+The referenced source Dockerfile sets `CGO_ENABLED=0` and `GOOS=linux` but does
+not pin `GOARCH`; its Go builds use the builder architecture. The source publish
+workflow uses a plain Docker build and does not declare a multi-platform matrix.
+This describes source build choices, not the platforms actually published in a
+registry or a cross-architecture support guarantee. It does not justify an
+amd64-only assertion or an unconditional arm64 skip. No architecture-selection
+or emulation fallback is implemented here. Obtain matching artifact evidence
+before enabling the suite; resolve a mismatch with the image owner rather than
+interpreting a later listener failure as architecture detection. Buildability
+for another target and native TPM validation must be established separately.
 
 Both tests require complete PCR[0..7] readings; missing/empty/malformed readings
 fail rather than skip. The negative test flips a bit in the live PCR[0] digest,
@@ -226,9 +337,9 @@ this fixture also uses `--kill-after=5s` so an ignored TERM is followed by KILL.
   command result. The owner must supply an outer runner/job watchdog; a
   `wait_until` loop alone is not a hard aggregate wall-clock deadline.
 
-## Owner execution and evidence gate
+## Owner execution and validation procedure
 
-Enable the role via `testbed-cli.sh add-topo` / `remove-topo` with
+Enable the role via `testbed-cli.sh add-topo`, `connect-topo` or `remove-topo` with
 `-e enable_attestz_service=true` and any image/port/data-directory overrides.
 Then run through the standard runner:
 
@@ -242,12 +353,14 @@ cd /data/src/sonic-mgmt/tests
 ```
 
 Do not treat CI with the flag disabled or without swtpm as this validation.
-Required current-revision evidence remains: opt-in add-topo/remove-topo, sanity,
+The validation procedure includes: opt-in add-topo/remove-topo, sanity,
 positive and standalone negative tests through actual managed reuse, on-demand
 cleanup, two vm_sets on one host, configured-port collision/reuse, separate
 runner/vmhost transfers, exact manifest restoration after injected failures,
-and private data ownership/stop cleanup. No new live results are claimed here.
-Policy approval and the live evidence gate are not waived.
+private data ownership/stop cleanup, vmhost reboot persistence and DUT endpoint
+closure after teardown. Record exact source/image pins, approvals and actual
+results in the PR or owner validation record; offline controls are not native
+service evidence and cannot decide out-of-tree/image policy.
 
 Offline regression source (no DUT, Docker daemon or Ansible required): run only
 as an unprivileged user in a controlled environment with a trusted temporary
@@ -266,16 +379,18 @@ sh/find/printf/test/mkdir/rm/chmod execution. Its normalization adapter models
 per-argv `expandvars`/`expanduser` and command CR/LF stripping; it is not an actual
 Ansible runtime. Added controls drive the actual helper and writer through that
 adapter for module-environment `entry` empty/nonempty/unset and present/absent
-manifests, preserving unrelated entries. No current controls were executed by
-the coder; owner execution requires the exact reviewed source and trusted tools.
+manifests, preserving unrelated entries. Role checks inspect parsed task
+structure and guards; they do not execute Ansible, Docker restart or a host reboot.
+Closure controls use simulated sockets and an inert clock. Owner execution
+requires the exact reviewed source and trusted tools; retain results separately.
 
 The harness AST-loads the actual repository `wait_until` with an inert clock,
 including its exception-catching behavior. Terminal-first-then-success cases
 cover 124/137 and 125–127 without retry/admission or exception replacement.
 Separate read-back, upload and publication timeout cases attempt a second update
 on the same yielded environment before finalization and require zero new
-operations and unchanged recovery material. These are authored checks, not
-execution results.
+operations and unchanged recovery material. Read the actual execution record
+for results on a particular revision.
 
 This harness is supplemental; it cannot establish bridge/DUT reachability,
 swtpm behavior, actual Docker/Ansible compatibility, or clear the live gate.

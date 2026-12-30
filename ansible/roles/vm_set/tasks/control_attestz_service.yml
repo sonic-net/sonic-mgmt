@@ -10,14 +10,14 @@
     # Explicit nonzero host ports are supported; Docker rejects collisions.
     attestz_enrollz_port: "{{ attestz_enrollz_port | default(0) }}"
     attestz_attestz_port: "{{ attestz_attestz_port | default(0) }}"
-    attestz_data_dir: "{{ attestz_data_dir | default('/tmp/sonic-attestz-' ~ vm_set_name) }}"
+    attestz_data_dir: "{{ attestz_data_dir | default('/var/lib/sonic-attestz-services/' ~ vm_set_name) }}"
 
 - name: Validate service action and data directory
   assert:
     that:
       - attestz_service_action in ['start', 'stop']
       - attestz_data_dir.startswith('/')
-      - attestz_data_dir not in ['/', '/tmp', '/var', '/var/lib', '/home']
+      - attestz_data_dir not in ['/', '/tmp', '/var', '/var/lib', '/var/lib/sonic-attestz-services', '/home']
       - "'..' not in attestz_data_dir.split('/')"
       - not attestz_data_dir.endswith('/')
       - attestz_enrollz_port | int >= 0
@@ -25,6 +25,87 @@
       - attestz_attestz_port | int >= 0
       - attestz_attestz_port | int <= 65535
       - attestz_enrollz_port | int == 0 or attestz_enrollz_port | int != attestz_attestz_port | int
+
+- name: Inspect existing service before changing its data path
+  docker_container_info:
+    name: "{{ attestz_container_name }}"
+  register: attestz_existing_service
+  become: yes
+  when: attestz_service_action == "start"
+
+- name: Refuse implicit service data migration
+  assert:
+    that:
+      - >-
+        attestz_existing_service.container.Mounts |
+        selectattr('Destination', 'equalto', '/var/lib/sonic-attestz') |
+        map(attribute='Source') | list == [attestz_data_dir]
+      - >-
+        attestz_existing_service.container.Mounts |
+        selectattr('Destination', 'equalto', '/var/lib/sonic-attestz') |
+        map(attribute='Type') | list == ['bind']
+    fail_msg: >-
+      Existing attestz service uses a different data mount. Owner migration and
+      reconciliation are required before changing its configured data path.
+  when:
+    - attestz_service_action == "start"
+    - attestz_existing_service.exists | default(false)
+
+# Only the managed default gets a parent created here. Custom paths require an
+# owner-provisioned trusted parent. Never adopt a recreated/unmarked data dir.
+- name: Validate persistent default parent
+  block:
+    - name: Validate vm_set component of the default path
+      assert:
+        that:
+          - vm_set_name is match('^[A-Za-z0-9_][A-Za-z0-9_.-]*$')
+
+    - name: Inspect system persistence directory
+      stat:
+        path: /var/lib
+        follow: no
+      register: attestz_var_lib
+      become: yes
+
+    - name: Require a trusted persistence directory
+      assert:
+        that:
+          - attestz_var_lib.stat.isdir | default(false)
+          - not (attestz_var_lib.stat.islnk | default(false))
+          - attestz_var_lib.stat.uid | default(-1) == 0
+          - attestz_var_lib.stat.gid | default(-1) == 0
+          - attestz_var_lib.stat.mode | default('') in ['0700', '0750', '0755']
+
+    - name: Inspect managed persistent parent
+      stat:
+        path: /var/lib/sonic-attestz-services
+        follow: no
+      register: attestz_parent
+      become: yes
+
+    - name: Refuse unsafe preexisting managed persistent parent
+      assert:
+        that:
+          - attestz_parent.stat.isdir | default(false)
+          - not (attestz_parent.stat.islnk | default(false))
+          - attestz_parent.stat.uid | default(-1) == 0
+          - attestz_parent.stat.gid | default(-1) == 0
+          - attestz_parent.stat.mode | default('') in ['0700', '0750', '0755']
+      when: attestz_parent.stat.exists
+
+    - name: Exclusively create managed persistent parent as root
+      command:
+        argv:
+          - mkdir
+          - --mode=0755
+          - --
+          - /var/lib/sonic-attestz-services
+      become: yes
+      become_user: root
+      when:
+        - attestz_service_action == "start"
+        - not attestz_parent.stat.exists
+  when: attestz_data_dir == ('/var/lib/sonic-attestz-services/' ~ vm_set_name)
 
 - name: Inspect service data directory without following symlinks
   stat:
