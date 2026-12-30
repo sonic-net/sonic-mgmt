@@ -552,7 +552,9 @@ def fake_gnmi(monkeypatch: pytest.MonkeyPatch) -> mock.MagicMock:
 
 def test_connect_type_error_becomes_connection_error(fake_gnmi):
     """Test pygnmi's TypeError from indexing its swallowed capabilities() probe (None) is mapped."""
-    fake_gnmi.connect.side_effect = TypeError("argument of type 'NoneType' is not iterable")
+    # Evaluate what pygnmi's connect() does: the TypeError's wording depends on the Python version.
+    fake_gnmi.capabilities.return_value = None
+    fake_gnmi.connect.side_effect = lambda: "supported_encodings" in fake_gnmi.capabilities()
     client = _offline_client()
 
     with pytest.raises(PygnmiClientConnectionError, match="gnmi connect failed: TypeError"):
@@ -562,14 +564,20 @@ def test_connect_type_error_becomes_connection_error(fake_gnmi):
     assert client._client is None
 
 
-def test_connect_unexpected_error_propagates(fake_gnmi):
+@pytest.mark.parametrize(
+    "error",
+    [AttributeError("pygnmi bug"), TypeError("connect() got an unexpected keyword argument 'x'")],
+    ids=["attribute-error", "unrelated-type-error"],
+)
+def test_connect_unexpected_error_propagates(fake_gnmi, error):
     """Test a connect() error that is not the swallowed-probe TypeError is neither mapped nor leaks the channel."""
-    fake_gnmi.connect.side_effect = AttributeError("pygnmi bug")
+    fake_gnmi.connect.side_effect = error
     client = _offline_client()
 
-    with pytest.raises(AttributeError, match="pygnmi bug"):
+    with pytest.raises(type(error)) as exc_info:
         client.capabilities()
 
+    assert exc_info.value is error
     fake_gnmi.close.assert_called_once()
     assert client._client is None
 

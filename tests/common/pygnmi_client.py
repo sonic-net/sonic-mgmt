@@ -244,6 +244,9 @@ class PygnmiClient:
                 _close_silently(client)
                 # pygnmi's connect() tests `"supported_encodings" in` the result of its own
                 # capabilities() probe, which is None whenever pygnmi swallowed the probe's error.
+                # Any other TypeError is a bug, not a connection failure.
+                if "argument of type 'NoneType'" not in str(exc):
+                    raise
                 raise PygnmiClientConnectionError(
                     f"gnmi connect failed: {exc!r}; "
                     "see the preceding pygnmi log messages for the underlying error") from exc
