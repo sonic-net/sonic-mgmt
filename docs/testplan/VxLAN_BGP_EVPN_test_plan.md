@@ -34,6 +34,18 @@
       - [Test objective](#test-objective-5)
       - [Test steps](#test-steps-5)
       - [Test results](#test-results-5)
+    - [Test case # 7 – Interface flap with traffic running.](#test-case--7--interface-flap-with-traffic-running)
+      - [Test objective](#test-objective-6)
+      - [Test steps](#test-steps-6)
+      - [Test results](#test-results-6)
+    - [Test case # 8 – MAC flush with traffic running.](#test-case--8--mac-flush-with-traffic-running)
+      - [Test objective](#test-objective-7)
+      - [Test steps](#test-steps-7)
+      - [Test results](#test-results-7)
+    - [Test case # 9 – Spine node reload.](#test-case--9--spine-node-reload)
+      - [Test objective](#test-objective-8)
+      - [Test steps](#test-steps-8)
+      - [Test results](#test-results-8)
 
 ## Overview
 The purpose of these tests is to perform the functionality and scalability tests on BGP EVPN VxLAN and verify the performance of the SONiC system, closely resembling production environment.
@@ -42,13 +54,17 @@ The purpose of these tests is to perform the functionality and scalability tests
 These tests are targeted on fully functioning SONiC system. Will cover functional and scalability testing of VxLAN using BGP EVPN as control plane to learn remote hosts.
 
 ### Keysight Testbed
-The tests will use Single DUT Topology defined under Keysight Testbed section in testbed overview.
+The tests will use the Single DUT Topology defined in the Keysight testbed document.
 
-[Keysight Testbed](https://github.com/Azure/sonic-mgmt/blob/master/docs/testbed/README.testbed.Overview.md)
+[Keysight Testbed](../testbed/README.testbed.Keysight.md)
 
 ![Single DUT Topology ](Img/Single_DUT_Topology.png)
 
 ## Topology
+The tests use a leaf-spine topology. The SONiC DUT acts as a leaf; the spines and the remaining leafs are simulated by the traffic generator.
+
+![Leaf-Spine Topology](Img/Leaf_Spine_Topology.png)
+
 ### SONiC switch as Leaf
 
 ![SONiC DUT as Leaf ](Img/BGP_EVPN_Topology.png)
@@ -83,13 +99,21 @@ The main objective of this test is to verify that switch can learn remote VTEPs 
 * Start all protocols.
 * Verify that switch is able to learn all remote VTEPs and measure the CPU utilization and memory usage.
 * Measure how long it is taking to learn remote VTEP's while doing scale testing.
-* Verify that different route types are learned and shown in database.
+* Verify that the EVPN routes are learned and programmed:
+  * `show bgp l2vpn evpn route type multicast` (type-3, one per remote VTEP) and `show bgp l2vpn evpn route type macip` (type-2).
+  * `show vxlan remotevtep` lists all remote VTEPs.
+  * `show vxlan remotevni` and `show vxlan remotemac all` show the learned VNIs and remote MACs.
+  * STATE_DB `VXLAN_TUNNEL_TABLE` has an entry for each remote VTEP.
 * Send traffic from local host to remote hosts configured behind these VTEPs.
 * Also send traffic from remote host to remote host and verify the statistics.
 * Match the tunnel counters with traffic statistics.
 * Enable egress tracking on vlan and see packets mapped between VNI and Vlan's.
 * Traffic should flow without any loss at line rate.
-* Do warm, fast, soft and cold reboots while traffic is running.
+* Do warm, fast, soft and cold reboots, one at a time, while traffic is running. Expected behavior for each:
+  * Warm reboot: no traffic loss (data plane keeps forwarding) and the EVPN state is restored.
+  * Fast reboot: traffic is interrupted for a short, bounded time. Measure and record the downtime; all remote VTEPs, VNIs and MACs are relearned and traffic returns to line rate with no further loss.
+  * Soft reboot (config reload): traffic is interrupted while the configuration reloads. Measure and record the downtime; the EVPN state is relearned and traffic returns to line rate with no further loss.
+  * Cold reboot: traffic is lost for the duration of the reboot. After the switch is back, the EVPN state is relearned and traffic returns to line rate with no further loss.
 
 #### Test results
 
@@ -110,13 +134,20 @@ The main objective of this test is to verify that switch can learn remote VTEPs 
 * Start all protocols.
 * Verify that switch is able to learn all configured L2VNI's and measure the CPU utilization and memory usage.
 * Measure the time it takes to learn configured L2VNI's while doing scale testing.
-* Verify that different route types are learned and shown in database.
+* Verify that the EVPN routes are learned and programmed:
+  * `show bgp l2vpn evpn route type multicast` (type-3) and `show bgp l2vpn evpn route type macip` (type-2).
+  * `show vxlan remotevni` and `show vxlan remotemac all` show the learned VNIs and remote MACs; `show vxlan vlanvnimap` shows the VLAN to VNI mapping.
+  * CONFIG_DB `VXLAN_TUNNEL_MAP` has the VLAN to VNI mappings and `VXLAN_EVPN_NVO` has the NVO entry.
 * Send traffic from local host to remote hosts configured behind these VTEPs.
 * Also send traffic from remote host to remote host and verify the statistics.
 * Match the tunnel counters with traffic statistics.
 * Enable egress tracking on vlan and see packets mapped between VNI and Vlan's.
 * Traffic should flow without any loss at line rate.
-* Do warm, fast, soft and cold reboots while traffic is running.
+* Do warm, fast, soft and cold reboots, one at a time, while traffic is running. Expected behavior for each:
+  * Warm reboot: no traffic loss (data plane keeps forwarding) and the EVPN state is restored.
+  * Fast reboot: traffic is interrupted for a short, bounded time. Measure and record the downtime; all remote VTEPs, VNIs and MACs are relearned and traffic returns to line rate with no further loss.
+  * Soft reboot (config reload): traffic is interrupted while the configuration reloads. Measure and record the downtime; the EVPN state is relearned and traffic returns to line rate with no further loss.
+  * Cold reboot: traffic is lost for the duration of the reboot. After the switch is back, the EVPN state is relearned and traffic returns to line rate with no further loss.
 
 #### Test results
 
@@ -137,12 +168,19 @@ The main objective of this test is to verify that switch can learn remote VTEPs 
 * Start all protocols.
 * Verify that switch is able to learn all configured L2VNI's and measure the CPU utilization and memory usage.
 * Measure the time it takes to learn configured L2VNI's while doing scale testing.
-* Verify that different route types are learned and shown in database.
+* Verify that the EVPN routes are learned and programmed:
+  * `show bgp l2vpn evpn route type multicast` (type-3) and `show bgp l2vpn evpn route type macip` (type-2).
+  * `show vxlan remotevni` and `show vxlan remotemac all` show the learned VNIs and remote MACs; `show vxlan vlanvnimap` shows the VLAN to VNI mapping.
+  * CONFIG_DB `VXLAN_TUNNEL_MAP` has the VLAN to VNI mappings and `VXLAN_EVPN_NVO` has the NVO entry.
 * Send traffic from local host to remote hosts configured behind these VTEPs.
 * Match the tunnel counters with traffic statistics.
 * Enable egress tracking on vlan and see packets mapped between VNI and Vlan's.
 * Traffic should flow without any loss at line rate.
-* Do warm, fast, soft and cold reboots while traffic is running.
+* Do warm, fast, soft and cold reboots, one at a time, while traffic is running. Expected behavior for each:
+  * Warm reboot: no traffic loss (data plane keeps forwarding) and the EVPN state is restored.
+  * Fast reboot: traffic is interrupted for a short, bounded time. Measure and record the downtime; all remote VTEPs, VNIs and MACs are relearned and traffic returns to line rate with no further loss.
+  * Soft reboot (config reload): traffic is interrupted while the configuration reloads. Measure and record the downtime; the EVPN state is relearned and traffic returns to line rate with no further loss.
+  * Cold reboot: traffic is lost for the duration of the reboot. After the switch is back, the EVPN state is relearned and traffic returns to line rate with no further loss.
 
 #### Test results
 
@@ -161,21 +199,28 @@ Verify that switch supports total 4K L2 VNI's per tunnel.
 * Configure EBGP/IBGP as underlay protocol.
 * Configure EBGP as overlay protocol for remote mac learning.
 * Start all protocols.
-* Verify that switch is able to learn all remote VTEPs and measure the CPU utilization and memory usage.
+* Verify that switch is able to learn all L2VNI's configured on the tunnel and measure the CPU utilization and memory usage.
 * Measure the time it takes to learn configured L2VNI's while doing scale testing.
-* Verify that different route types are learned and shown in database.
+* Verify that the EVPN routes are learned and programmed:
+  * `show bgp l2vpn evpn route type multicast` (type-3) and `show bgp l2vpn evpn route type macip` (type-2).
+  * `show vxlan remotevni` and `show vxlan remotemac all` show the learned VNIs and remote MACs; `show vxlan vlanvnimap` shows the VLAN to VNI mapping.
+  * CONFIG_DB `VXLAN_TUNNEL_MAP` has the VLAN to VNI mappings and `VXLAN_EVPN_NVO` has the NVO entry.
 * Send traffic from local host to remote hosts configured behind these VTEPs.
 * Match the tunnel counters with traffic statistics.
 * Enable egress tracking on vlan and see packets mapped between VNI and Vlan's.
 * Traffic should flow without any loss at line rate.
-* Do warm, fast, soft and cold reboots while traffic is running.
+* Do warm, fast, soft and cold reboots, one at a time, while traffic is running. Expected behavior for each:
+  * Warm reboot: no traffic loss (data plane keeps forwarding) and the EVPN state is restored.
+  * Fast reboot: traffic is interrupted for a short, bounded time. Measure and record the downtime; all remote VTEPs, VNIs and MACs are relearned and traffic returns to line rate with no further loss.
+  * Soft reboot (config reload): traffic is interrupted while the configuration reloads. Measure and record the downtime; the EVPN state is relearned and traffic returns to line rate with no further loss.
+  * Cold reboot: traffic is lost for the duration of the reboot. After the switch is back, the EVPN state is relearned and traffic returns to line rate with no further loss.
 
 #### Test results
 
 
 ### Test case # 5 – Validate the functionality of L3VNI/VRF and the maximum L3VNI/VRF supported per switch - 512.
 #### Test objective
-Verify that swich supports upto 512 VRF instances.
+Verify that the switch supports up to 512 VRF instances.
 
 <p float="left">
   <img src="Img/Max_VRF.png" width="600"  hspace="50"/>
@@ -185,23 +230,30 @@ Verify that swich supports upto 512 VRF instances.
 #### Test steps
 * Validate the functionality of L3VNI/VRF by configuring single L3VNI on each leaf. Scale the config such that each leaf supports 512 VRFs per switch.
 * Configure EBGP/IBGP as underlay protocol.
-* Configure IBGP as overlay protocol for remote mac learning.
+* Configure EBGP as overlay protocol for remote host route (type-2) and IP prefix (type-5) learning.
 * Start all protocols.
-* Verify that switch is able to learn all remote VTEPs and measure the CPU utilization and memory usage.
+* Verify that switch is able to learn all configured L3VNI's/VRFs and measure the CPU utilization and memory usage.
 * Measure the time it takes to learn configured L3VNI's while doing scale testing.
-* Verify that different route types are learned and shown in database.
+* Verify that the EVPN routes are learned and programmed:
+  * `show bgp l2vpn evpn route type prefix` (type-5) and `show bgp l2vpn evpn route type macip` (type-2).
+  * `show vxlan vrfvnimap` shows the VRF to L3VNI mapping and `show ip route vrf <vrf-name>` shows the remote prefixes installed in each VRF.
+  * CONFIG_DB `VXLAN_TUNNEL_MAP` has the VRF to VNI mappings and `VXLAN_EVPN_NVO` has the NVO entry.
 * Send traffic from local host to remote hosts configured behind these VTEPs.
 * Match the tunnel counters with traffic statistics.
 * Enable egress tracking on vlan and see packets mapped between VNI and Vlan's.
 * Traffic should flow without any loss at line rate.
-* Do warm, fast, soft and cold reboots while traffic is running.
+* Do warm, fast, soft and cold reboots, one at a time, while traffic is running. Expected behavior for each:
+  * Warm reboot: no traffic loss (data plane keeps forwarding) and the EVPN state is restored.
+  * Fast reboot: traffic is interrupted for a short, bounded time. Measure and record the downtime; all remote VTEPs, VNIs and MACs are relearned and traffic returns to line rate with no further loss.
+  * Soft reboot (config reload): traffic is interrupted while the configuration reloads. Measure and record the downtime; the EVPN state is relearned and traffic returns to line rate with no further loss.
+  * Cold reboot: traffic is lost for the duration of the reboot. After the switch is back, the EVPN state is relearned and traffic returns to line rate with no further loss.
 
 #### Test results
 
 
 ### Test case # 6 – Host mac mobility from one VTEP to other.
 #### Test objective
-Verify that swich supports host mobility and learns the informtion through new VTEP.
+Verify that the switch supports host mobility and learns the information through the new VTEP.
 
 <p float="left">
   <img src="Img/Host_Mobility.png" width="600"  hspace="50"/>
@@ -210,16 +262,67 @@ Verify that swich supports host mobility and learns the informtion through new V
 
 #### Test steps
 * Configure one VTEP behind each spine.
-* onfigure EBGP/IBGP as underlay protocol.
+* Configure EBGP/IBGP as underlay protocol.
 * Configure EBGP as overlay protocol for remote mac learning.
 * Start all protocols.
-* Move host from one VTEP1 to VTEP2 and see that it learns the new information that it has been moved.
+* Move the host from VTEP1 to VTEP2 and see that it learns the new information that it has been moved.
 * Verify that switch is able to learn all remote VTEPs and measure the CPU utilization and memory usage.
-* Verify that different route types are learned and shown in database.
+* Verify that the EVPN routes are learned and programmed:
+  * `show bgp l2vpn evpn route type macip` (type-2) shows the host MAC with the new VTEP as next hop and an incremented MAC mobility sequence number after the move.
+  * `show vxlan remotemac all` shows the MAC behind the new remote VTEP; `show mac` shows it as local after a move back to the DUT.
 * Send traffic from local host to remote hosts configured behind these VTEPs.
 * Match the tunnel counters with traffic statistics.
 * Similarly move the host from remote VTEP to local VTEP while traffic is running.
 * Enable egress tracking on vlan and see packets mapped between VNI and Vlan's.
 * Traffic should flow without any loss at line rate.
+
+#### Test results
+
+
+### Test case # 7 – Interface flap with traffic running.
+#### Test objective
+Verify that MAC learning and the VXLAN tunnels recover after an access port or an uplink port flaps while traffic is running.
+
+#### Test steps
+* Use the topology and the scale configuration of the previous test cases (EBGP/IBGP underlay, EBGP overlay) and start all protocols.
+* Start bidirectional traffic between the local hosts and the remote hosts behind the remote VTEPs, and between remote hosts.
+* Access port flap:
+  * Shut down and start up the access port connected to the local hosts (`config interface shutdown <port>` / `config interface startup <port>`) while traffic is running.
+  * Verify that the local MACs are flushed when the port goes down and relearned after it comes up (`show mac`), and that the local MACs are re-advertised as type-2 routes.
+* Uplink port flap:
+  * Shut down and start up an uplink port towards a spine while traffic is running. Repeat for all uplinks.
+  * Verify that the BGP underlay and overlay sessions re-establish, the remote VTEPs, VNIs and remote MACs are relearned (`show vxlan remotevtep`, `show vxlan remotevni`, `show vxlan remotemac all`), and the tunnel comes up.
+* Repeat the flaps several times and verify that there is no stale entry and no memory growth.
+* After each flap, verify that the traffic recovers to line rate with no further loss. Measure and record the convergence time.
+
+#### Test results
+
+
+### Test case # 8 – MAC flush with traffic running.
+#### Test objective
+Verify that the local and remote MACs converge without any issue after the MAC table is flushed.
+
+#### Test steps
+* Use the topology and the scale configuration of the previous test cases and start all protocols.
+* Start bidirectional traffic between the local hosts and the remote hosts, and between remote hosts.
+* Flush the MAC table on the DUT (`sonic-clear fdb all`) while traffic is running.
+* Verify that the local MACs are relearned from the traffic (`show mac`) and re-advertised as type-2 routes, and that the remote MACs are relearned (`show vxlan remotemac all`).
+* Verify that the MAC count returns to the pre-flush value and that traffic returns to line rate with no further loss. Measure and record the time taken to converge.
+* Repeat the flush with a single VLAN/VNI (`sonic-clear fdb vlan <vlan>`) and several times back to back.
+
+#### Test results
+
+
+### Test case # 9 – Spine node reload.
+#### Test objective
+Verify that the DUT recovers when a spine node goes down and comes back while traffic is running.
+
+#### Test steps
+* Use the topology and the scale configuration of the previous test cases with the DUT connected to more than one spine, and start all protocols.
+* Start bidirectional traffic between the local hosts and the remote hosts, and between remote hosts.
+* Simulate a reload of one spine by stopping its protocols and bringing its link down on the traffic generator, then bring it back after a fixed time.
+* While the spine is down verify that the traffic uses the remaining spines and that the loss is limited to the convergence time. Measure and record it.
+* After the spine is back verify that the BGP sessions re-establish, the remote VTEPs, VNIs and MACs are present again (`show bgp l2vpn evpn summary`, `show vxlan remotevtep`, `show vxlan remotemac all`), and that the traffic returns to line rate with no further loss.
+* Repeat the test for every spine, and then for all spines at the same time.
 
 #### Test results
