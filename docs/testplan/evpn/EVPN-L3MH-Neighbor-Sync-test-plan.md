@@ -7,6 +7,7 @@
 | 0.1 | 12/23/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/23/2026 | Khozema Miyaji | Corrected scope, management persistence, and shared-DUT restore |
 | 0.3 | 12/27/2026 | Khozema Miyaji | Review fixes: ASIC entry pass/fail in FPM MAC sync mode, peer neighbor state, Leaf3 check, deterministic withdrawal, host-route check, receiver-side SVI/VRF case, FDB repair pass condition, L3VNI end state, zebra-only restart, split-mode save and backup, frrcfgd skip in TC-4.5, reload validation and restore, related plans |
+| 0.4 | 12/30/2026 | Khozema Miyaji | Review fixes: Leaf3 knob required, testbed drawing per HLD 8.1, TC-2.2 traffic entry and egress, synced neighbor in APPL_DB/ASIC_DB (N7), forwarding after restart and reload, frrcfgd cases after [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) merges without an image probe, TC-4.6 trimmed to the HLD switch checks, FRR topotest overlap per case, ES port-down out of scope |
 
 ## Table of Contents
 
@@ -20,6 +21,7 @@
 - [Current Implementation Notes](#current-implementation-notes)
 - [Test Cases](#test-cases)
 - [Coverage Matrix](#coverage-matrix)
+- [FRR Topotest Overlap](#frr-topotest-overlap)
 - [Topology Applicability Matrix](#topology-applicability-matrix)
 - [Automation Notes](#automation-notes)
 - [Open Questions for Reviewers](#open-questions-for-reviewers)
@@ -145,7 +147,7 @@ SONiC buildimage master has merged FRR core patch [#30220](https://github.com/so
 | Artifact | Current coverage | Gap |
 | -------- | ---------------- | --- |
 | sonic-mgmt EVPN MH plan [sonic-mgmt#29641](https://github.com/sonic-net/sonic-mgmt/pull/29641) | Existing EVPN multihoming HLD, Type 2 remote MAC and Type 5 behavior | No pure-L3 neighbor RT-2 or L3MH no-L2VNI cases |
-| FRR L3MH topotest patch in buildimage master | 40-plus FRR control-plane and reconciliation tests | No sonic-mgmt DUT, PTF, ASIC, topology, restore, or GCU integration |
+| FRR L3MH topotest patch in buildimage master | 40-plus FRR control-plane and reconciliation tests; the per-case overlap is in [FRR Topotest Overlap](#frr-topotest-overlap) | No sonic-mgmt DUT, PTF, APPL_DB, ASIC, topology, restore, or GCU integration |
 | Existing sonic-mgmt ARP/ND tests | Dynamic neighbor learning and forwarding | No peer-synchronized FRR neighbor or sync-MAC pin |
 | Existing sonic-mgmt VXLAN/EVPN tests | VNI, MAC, routes, and forwarding | No no-L2VNI pure-L3 route cases |
 
@@ -159,7 +161,8 @@ Gaps closed by this plan:
 | G4 | Verify withdrawal and shared sync-MAC lifetime. |
 | G5 | Verify local precedence, peer fallback, SVI/VRF/L3VNI, and L2VNI dependencies. |
 | G6 | Verify restart and config-reload replay; explicitly exclude warm/fast boot preservation. |
-| G7 | Verify YANG and GCU validation once the management field is merged. |
+| G7 | Verify the frrcfgd field on the switch through GCU and a bgp restart once [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) merges; its YANG and frrcfgd rules are unit tests there. |
+| G8 | Verify the synced neighbor and the sync-MAC pin in APPL_DB and ASIC_DB, and forwarding through the bond, after setup, restart, and reload. |
 
 ## Scope
 
@@ -168,6 +171,7 @@ Gaps closed by this plan:
 - Split-mode VTY configuration and frrcfgd `BGP_GLOBALS_AF` configuration.
 - The kernel neighbor table, RT-2 route fields, running config, Zebra/FRR state, and static sync-MAC state.
 - The APPL_DB and ASIC_DB entries of the sync-MAC pin in FPM MAC sync mode (N5).
+- The APPL_DB and ASIC_DB entries of the synced neighbor (N7).
 - PTF or host traffic to prove that leaf forwarding reaches the dual-homed host.
 - Multi-DUT hardware and VS where local ES and FRR EVPN-MH behavior are available.
 - BGP/container restarts, config reload, cold reboot, link events, SVI and L2VNI changes.
@@ -179,6 +183,8 @@ Gaps closed by this plan:
 - Warm and fast boot preservation; the HLD explicitly defines it as no guarantee.
 - Existing general EVPN MAC mobility, Type 5 routes, MCLAG, and VXLAN multicast behavior.
 - ASIC pass/fail where no SWSS consumer carries the sync-MAC pin to the ASIC (`mac_sync_mode` `kernel`); there the ASIC state is a diagnostic only (N5).
+- YANG accept/reject rules and the frrcfgd command for each field change; [HLD section 14](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L682-L691) puts them in the sonic-buildimage unit tests of [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221).
+- ES bond or port down on one leaf and the handoff of the synced entries on the other leaf (down-peering timer): not in buildimage master; the handling is proposed in [SONiC#2678](https://github.com/sonic-net/SONiC/pull/2678) and [sonic-buildimage#31131](https://github.com/sonic-net/sonic-buildimage/pull/31131), with the frrcfgd timer in [sonic-buildimage#31142](https://github.com/sonic-net/sonic-buildimage/pull/31142).
 - A new sonic-mgmt test implementation in this plan.
 
 ## Testbed
@@ -186,14 +192,20 @@ Gaps closed by this plan:
 Use a multi-DUT testbed with at least three leaves and two spines, as in the HLD minimal fabric:
 
 ```text
-Spine1 ---- Leaf1
-  |    \     |
-  |     \    Leaf2 ---- dual-homed host PTF bond
-  |      \   |
-Spine2 ---- Leaf3 ---- single-homed host PTF port
+Spine1 -----+----------------+----------------+
+            |                |                |
+Spine2 -----|---+------------|---+------------|---+
+            |   |            |   |            |   |
+          +-------+        +-------+        +-------+
+          | Leaf1 |        | Leaf2 |        | Leaf3 |
+          +-------+        +-------+        +-------+
+              |                |                |
+              +------ ES ------+                |
+                      |                         |
+              host1 (PTF bond)          host2 (PTF port)
 ```
 
-Leaf1 and Leaf2 share one local Ethernet Segment. Leaf3 is a non-member control leaf. The host is reachable through PTF so traffic can force an ARP/ND and verify final forwarding.
+Each spine has its own link to Leaf1, Leaf2, and Leaf3, as in the [HLD reference topology](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L231-L262); a `+` marks the link of that spine, and a `|` that crosses the Spine2 line is a Spine1 link. Leaf1 and Leaf2 share one local Ethernet Segment: host1 is a PTF bond with one member link to each of them. Leaf3 is a non-member control leaf with the single-homed host2 on a PTF port. A PTF port on a Leaf2 uplink injects fabric-side traffic (TC-2.2), and the host ports let traffic force an ARP/ND and verify final forwarding.
 
 Application:
 
@@ -225,7 +237,7 @@ Run setup only after recording the original state:
 3. Configure the same ESI on the dual-homed Leaf1/Leaf2 host bond and a valid MAC-to-port mapping.
 4. Configure IP-VRF route targets consistently on all leaves.
 5. Bring up BGP EVPN sessions to both spines and wait for ESTABLISHED.
-6. Enable `advertise-all-vni l3vni-neigh` on Leaf1 and Leaf2 and, for RX-negative control, on Leaf3 if the test requires.
+6. Enable `advertise-all-vni l3vni-neigh` on Leaf1, Leaf2, and Leaf3, and give Leaf3 an SVI for host1's VLAN ID in the host VRF, without the ESI and without an L2VNI. Leaf3 needs both for TC-2.1 and TC-2.6: with the knob off its RX gate installs nothing ([HLD requirement 7](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L473-L475)), and without a matching SVI Zebra installs nothing ([Zebra receive/install gate](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0137-bgpd-zebra-lib-tools-EVPN-L3-multihoming-without-an-.patch#L4856-L4882)), so those cases would pass even with a broken local-ESI check.
 7. Verify with `show bgp l2vpn evpn summary`, `show running-config bgpd`, and `show evpn json`.
 
 Teardown order:
@@ -241,7 +253,7 @@ Teardown order:
 
 ## Current Implementation Notes
 
-N1. The pinned buildimage master contains the FRR core implementation and topotests ([sonic-buildimage#30220](https://github.com/sonic-net/sonic-buildimage/pull/30220)), but the exact `advertise-all-vni-l3vni-neigh` YANG leaf and frrcfgd mapping are not present in the pinned `cbd80551` tree. The pending [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) adds them. TC-4.6 and the frrcfgd-mode case of TC-4.5 are management-conditional and must be xfail or skip while the DUT's `sonic-bgp-global.yang` has no `advertise-all-vni-l3vni-neigh` leaf: without it, `config reload` aborts YANG validation of a `config_db.json` that contains the field. TC-2.1 through TC-4.4 and the split-mode case of TC-4.5 test the pinned FRR core and remain required.
+N1. The pinned buildimage master contains the FRR core implementation and topotests ([sonic-buildimage#30220](https://github.com/sonic-net/sonic-buildimage/pull/30220)), but the exact `advertise-all-vni-l3vni-neigh` YANG leaf and frrcfgd mapping are not present in the pinned `cbd80551` tree. The pending [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) adds them. TC-4.6 and the frrcfgd-mode case of TC-4.5 are automated only after it merges, and then run on master images without a probe for the leaf: sonic-mgmt master runs against buildimage master, so a missing leaf there is a failure, not a skip. TC-1.1 through TC-4.4 and the split-mode case of TC-4.5 test the pinned FRR core and remain required now.
 
 N2. In split mode the operator configures `frr.conf` directly. In frrcfgd mode `BGP_GLOBALS_AF` is the source of truth and a VTY-only setting is lost when `frr.conf` is regenerated.
 
@@ -252,6 +264,8 @@ N4. The core patch excludes IPv6 link-local neighbors. TC-2.5 must not expect a 
 N5. The HLD does not select an SWSS `mac_sync_mode`, FDB subtype, FPM, or SAI object, but it asks the SONiC integration tests to specify the SWSS prerequisites and "validate the resulting ASIC entry" ([HLD L589-L597](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L589-L597), [HLD L656-L665](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L656-L665)). The SWSS prerequisite is FPM MAC sync mode: STATE_DB `FDB_SYNC|global` reports `mac_sync_mode` `fpm` when CONFIG_DB `FDB_SYNC|global` sets it or `DEVICE_METADATA|localhost` has `subtype` `L3EvpnMH` ([MacSync mode](https://github.com/sonic-net/sonic-swss/blob/7bccf36f/fpmsyncd/macsync.cpp#L279-L289)). In that mode the SONiC FPM module carries the pin to fpmsyncd ([FPM pins](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c#L813-L820)), which writes APPL_DB `VXLAN_FDB_TABLE:Vlan<vid>:<host-mac>` with `ifname` set to the local ES bond ([MacSync ES port](https://github.com/sonic-net/sonic-swss/blob/7bccf36f/fpmsyncd/macsync.cpp#L1356-L1392)), and FdbOrch programs an ASIC_DB `SAI_OBJECT_TYPE_FDB_ENTRY` for the host MAC and VLAN on the bond's bridge port ([FdbOrch](https://github.com/sonic-net/sonic-swss/blob/7bccf36f/orchagent/fdborch.cpp#L2210-L2214)). In FPM MAC sync mode every check of the sync-MAC pin in this plan also checks that APPL_DB row and ASIC_DB entry for the same presence or absence, as pass/fail. In `kernel` mode fdbsyncd returns without publishing when a MAC is added on a non-VXLAN port ([fdbsyncd](https://github.com/sonic-net/sonic-swss/blob/7bccf36f/fdbsyncd/fdbsync.cpp#L1730-L1744)), so no consumer carries the pin; there the ASIC state is a diagnostic only and the cases pass on kernel state and forwarding.
 
 N6. A VLAN with an L2VNI retains peer pure-L3 state inactive and does not install the kernel neighbor or sync-MAC. It is not enough to show a route in the BGP table.
+
+N7. The synced neighbor reaches the ASIC through the SONiC neighbor path in every MAC sync mode. neighsyncd keeps a `NOARP` kernel neighbor that has `NTF_EXT_LEARNED`, with or without an EVPN NVO ([neighsyncd NOARP handling](https://github.com/sonic-net/sonic-swss/blob/7bccf36f/neighsyncd/neighsync.cpp#L292-L339)), and writes APPL_DB `NEIGH_TABLE:<SVI>:<host-ip>` with `neigh` set to the host MAC ([NEIGH_TABLE write](https://github.com/sonic-net/sonic-swss/blob/7bccf36f/neighsyncd/neighsync.cpp#L365-L398)). NeighOrch then creates an ASIC_DB `SAI_OBJECT_TYPE_NEIGHBOR_ENTRY` for the host IP on the SVI router interface with that MAC ([NeighOrch](https://github.com/sonic-net/sonic-swss/blob/7bccf36f/orchagent/neighorch.cpp#L1541-L1571)). The FRR topotests cannot see this path. Where a case checks that a leaf has the synced IPv4 or global IPv6 neighbor, or has no neighbor for the host address, it also checks that APPL_DB row and ASIC_DB entry for the same state, as pass/fail. TC-2.5 is excluded: neighsyncd skips IPv6 link-local neighbors unless the interface uses link-local mode ([link-local filter](https://github.com/sonic-net/sonic-swss/blob/7bccf36f/neighsyncd/neighsync.cpp#L224-L232)).
 
 ## Test Cases
 
@@ -302,9 +316,9 @@ N6. A VLAN with an L2VNI retains peer pure-L3 state inactive and does not instal
 2. Confirm the host MAC, VLAN/ETAG, L3VNI, IP-VRF RT, and the Leaf1 bond ESI resolve.
 3. Run `show bgp l2vpn evpn route detail` or `show bgp l2vpn evpn route <host-ip> json`.
 4. Confirm the route on Leaf2 and the spine.
-5. On Leaf3 run `show bgp l2vpn evpn route <host-ip> json`, `ip -j neigh show`, and `bridge -j fdb show`.
+5. On Leaf3, with `advertise-all-vni l3vni-neigh` on (setup step 6), run `show bgp l2vpn evpn route <host-ip> json`, `ip -j neigh show`, and `bridge -j fdb show`.
 
-**Expected result:** Leaf1 advertises a MAC/IP EVPN route for host1 with first label `0`, second label equal to the VRF L3VNI, Ethernet tag equal to the VLAN ID, IP-VRF route target, and local ESI. Leaf3, which does not have the ESI, has the route in its EVPN route table but no kernel neighbor and no FDB entry for host1 ([HLD requirement 3](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L466)); TC-2.6 checks the rest of the non-member state.
+**Expected result:** Leaf1 advertises a MAC/IP EVPN route for host1 with first label `0`, second label equal to the VRF L3VNI, Ethernet tag equal to the VLAN ID, IP-VRF route target, and local ESI. Leaf3, which has the RX gate open but does not have the ESI, has the route in its EVPN route table but no kernel neighbor and no FDB entry for host1 ([HLD requirement 3](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L466)); TC-2.6 checks the rest of the non-member state.
 
 ### TC-2.2: IPv4 peer kernel neighbor and sync-MAC
 
@@ -313,11 +327,12 @@ N6. A VLAN with an L2VNI retains peer pure-L3 state inactive and does not instal
 **Steps:**
 
 1. Set up TC-2.1 and wait for route convergence.
-2. On Leaf2 run `ip -j neigh show dev <SVI>` and `bridge -j fdb show dev <bond>`.
-3. In FPM MAC sync mode (N5), on Leaf2 read APPL_DB `VXLAN_FDB_TABLE:Vlan<vid>:<host-mac>` and the ASIC_DB `SAI_OBJECT_TYPE_FDB_ENTRY` for the host MAC and VLAN.
-4. Send PTF traffic from Leaf2 to the host1 IPv4 address.
+2. On Leaf2 run `ip -j neigh show dev <SVI>` and `bridge -j fdb show dev <bond>`, and confirm that Leaf2 has not learned host1 itself (the neighbor is the `extern_learn` copy).
+3. On Leaf2 read APPL_DB `NEIGH_TABLE:<SVI>:<host-ip>` and the ASIC_DB `SAI_OBJECT_TYPE_NEIGHBOR_ENTRY` for the host IP (N7). In FPM MAC sync mode (N5), also read APPL_DB `VXLAN_FDB_TABLE:Vlan<vid>:<host-mac>` and the ASIC_DB `SAI_OBJECT_TYPE_FDB_ENTRY` for the host MAC and VLAN.
+4. From the PTF port on a Leaf2 uplink (spine-facing) port, send one or two packets to the host1 IPv4 address that Leaf2 must route in the host VRF. When the host VRF is a tenant VRF, encapsulate them in VXLAN with the L3VNI, Leaf3's VTEP address as the outer source, Leaf2's VTEP address as the outer destination, and Leaf2's router MAC as the inner destination MAC; when the L3VNI is in the default VRF, send plain IPv4 to Leaf2's router MAC.
+5. Capture on the PTF ports of host1's bond members to Leaf1 and Leaf2.
 
-**Expected result:** Leaf2 has exactly one kernel neighbor for host1 MAC/IP on the no-L2VNI SVI, with the `extern_learn` flag and state `NOARP`, and one static FDB pin for the host MAC on the local ES bond. Zebra installs the peer neighbor with `DPLANE_NTF_EXT_LEARNED` through `dplane_rem_neigh_add()` ([patch L4676-L4695](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0137-bgpd-zebra-lib-tools-EVPN-L3-multihoming-without-an-.patch#L4676-L4695)), which programs remote neighbors as `NUD_NOARP`, so the entry is never REACHABLE, STALE, or DELAY. In FPM MAC sync mode the APPL_DB row has `ifname` equal to the bond and the ASIC_DB entry has the bond's bridge port. PTF traffic reaches host1 through the bond.
+**Expected result:** Leaf2 has exactly one kernel neighbor for host1 MAC/IP on the no-L2VNI SVI, with the `extern_learn` flag and state `NOARP`, and one static FDB pin for the host MAC on the local ES bond. Zebra installs the peer neighbor with `DPLANE_NTF_EXT_LEARNED` through `dplane_rem_neigh_add()` ([patch L4676-L4695](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0137-bgpd-zebra-lib-tools-EVPN-L3-multihoming-without-an-.patch#L4676-L4695)), which programs remote neighbors as `NUD_NOARP`, so the entry is never REACHABLE, STALE, or DELAY. The APPL_DB `NEIGH_TABLE` row has `neigh` equal to the host MAC and the ASIC_DB neighbor entry has that MAC (N7). In FPM MAC sync mode the APPL_DB `VXLAN_FDB_TABLE` row has `ifname` equal to the bond and the ASIC_DB FDB entry has the bond's bridge port. The injected packets leave Leaf2 on its bond member to host1, with Leaf2's router MAC as source and host1's MAC as destination, and none arrive on the Leaf1 member.
 
 ### TC-2.3: IPv4 peer withdrawal
 
@@ -358,14 +373,14 @@ N6. A VLAN with an L2VNI retains peer pure-L3 state inactive and does not instal
 
 ### TC-2.6: Non-member leaf ignores the route
 
-**Where:** Hardware; multi-DUT with Leaf3.
+**Where:** Hardware; multi-DUT with Leaf3, which has `advertise-all-vni l3vni-neigh` on and an SVI for host1's VLAN ID in the host VRF (setup step 6).
 
 **Steps:**
 
-1. Create TC-2.1 state.
-2. Check Leaf3 kernel neighbor, bridge FDB, and host-route state.
+1. Create TC-2.1 state and confirm that `show evpn json` on Leaf3 reports `advertiseL3vniNeigh: Yes`.
+2. Check Leaf3 kernel neighbor, bridge FDB, and host-route state, and APPL_DB `NEIGH_TABLE` for host1 (N7).
 
-**Expected result:** Leaf3 creates no host neighbor, sync-MAC, remote-MAC, VXLAN remote-FDB, or flood state for the pure-L3 route. Leaf3 may hold the route in the EVPN route table.
+**Expected result:** Leaf3 creates no host neighbor, `NEIGH_TABLE` row, sync-MAC, remote-MAC, VXLAN remote-FDB, or flood state for the pure-L3 route. Leaf3 may hold the route in the EVPN route table. Because the Leaf3 RX gate is open and the ETAG resolves to a Leaf3 SVI in the route VRF, the result shows that the local-ESI check, not the knob or a missing SVI, keeps the state off a non-member ([HLD requirement 3](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L466)).
 
 ### TC-2.7: Knob off closes RX and TX
 
@@ -480,40 +495,36 @@ N6. A VLAN with an L2VNI retains peer pure-L3 state inactive and does not instal
 2. Restart `bgp` on Leaf2 with `sudo systemctl restart bgp` and wait for it to return.
 3. Restart only zebra on Leaf2 with `docker exec bgp supervisorctl restart zebra`; bgpd and fpmsyncd keep running. Do not kill the process directly.
 4. After each restart, poll route, neighbor, and FDB state, and run `vtysh -c "show evpn json"` on Leaf2.
+5. After convergence, repeat the TC-2.2 APPL_DB, ASIC_DB, and traffic checks on Leaf2.
 
-**Expected result:** The combined EVPN/L3MH enable state is replayed. After the zebra-only restart, bgpd sends `advertise-all-vni` with the `l3vni-neigh` option again when it reconnects to Zebra ([ZAPI send](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0137-bgpd-zebra-lib-tools-EVPN-L3-multihoming-without-an-.patch#L1473-L1482)), so `show evpn json` reports `advertiseL3vniNeigh` `Yes`. Peer state is restored after BGP/Zebra reconnect. State not changed by the restart is not churned. Both leaves return to the original route and neighbor/pin state.
+**Expected result:** The combined EVPN/L3MH enable state is replayed. After the zebra-only restart, bgpd sends `advertise-all-vni` with the `l3vni-neigh` option again when it reconnects to Zebra ([ZAPI send](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0137-bgpd-zebra-lib-tools-EVPN-L3-multihoming-without-an-.patch#L1473-L1482)), so `show evpn json` reports `advertiseL3vniNeigh` `Yes`. Peer state is restored after BGP/Zebra reconnect. State not changed by the restart is not churned. Both leaves return to the original route and neighbor/pin state, and the TC-2.2 checks pass again.
 
 ### TC-4.5: Config reload and cold reboot
 
-**Where:** Hardware; multi-DUT; run split mode and frrcfgd mode separately; frrcfgd mode only when the DUT has the field (N1).
+**Where:** Hardware; multi-DUT; run split mode and frrcfgd mode separately; the frrcfgd-mode case is automated after [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) merges (N1).
 
 **Steps:**
 
 1. Enable the knob and create peer state. In split mode, save it with `vtysh -c "write memory"`, which overwrites `/etc/sonic/frr/*.conf` (backed up in setup).
 2. Run `config reload -y` on one leaf.
 3. In split mode verify `frr.conf` and running bgpd both contain `advertise-all-vni l3vni-neigh`; in frrcfgd mode verify CONFIG_DB and the startup template produce the combined command.
-4. Verify eligible local/remote replay.
-5. Restore state, cold reboot the leaf with the SONiC reboot command, and verify replay.
+4. Verify eligible local/remote replay, then repeat the TC-2.2 APPL_DB, ASIC_DB, and traffic checks on Leaf2.
+5. Restore state, cold reboot the leaf with the SONiC reboot command, and repeat steps 3 and 4.
 
-**Expected result:** In both modes, `config reload` and cold reboot restore the configured command and eligible local/remote state after convergence. Split mode uses `frr.conf` as the source of truth; frrcfgd mode uses the saved/running `BGP_GLOBALS_AF` row and startup template. No result depends on warm or fast reboot retaining kernel neighbor or FDB state. Without the YANG leaf, `config reload` aborts YANG validation of a `config_db.json` that contains `advertise-all-vni-l3vni-neigh` ([config reload validation](https://github.com/sonic-net/sonic-utilities/blob/52f86e86/config/main.py#L2414-L2465)), so the frrcfgd-mode case has the TC-4.6 skip and the split-mode case stays required.
+**Expected result:** In both modes, `config reload` and cold reboot restore the configured command and eligible local/remote state after convergence, and the TC-2.2 checks pass again. Split mode uses `frr.conf` as the source of truth; frrcfgd mode uses the saved/running `BGP_GLOBALS_AF` row and startup template. No result depends on warm or fast reboot retaining kernel neighbor or FDB state. Until [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) merges, `config reload` aborts YANG validation of a `config_db.json` that contains `advertise-all-vni-l3vni-neigh` ([config reload validation](https://github.com/sonic-net/sonic-utilities/blob/52f86e86/config/main.py#L2414-L2465)), so the frrcfgd-mode case waits for that merge and the split-mode case is required now.
 
-### TC-4.6: frrcfgd CONFIG_DB and YANG/GCU management
+### TC-4.6: frrcfgd CONFIG_DB field on the switch
 
-**Where:** Hardware or VS only after [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) is merged.
+**Where:** Hardware or VS, single-DUT, frrcfgd mode; automated after [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) merges (N1).
 
 **Steps:**
 
 1. Save the entire `BGP_GLOBALS_AF|default|l2vpn_evpn` row.
 2. Write `"advertise-all-vni":"true","advertise-all-vni-l3vni-neigh":"true"` to CONFIG_DB with GCU.
-3. Verify `show running-config bgpd` contains `advertise-all-vni l3vni-neigh`.
-4. Set the new field to false/absent while leaving EVPN true.
-5. Set EVPN false while the new field is true.
-6. Set the new field true on `ipv4_unicast` or another non-EVPN AF.
-7. Restart the bgp container and run `config reload -y`.
-8. Separately, write an invalid value or invalid cross-field combination into `/etc/sonic/config_db.json` (backed up in setup), run `config reload -y` without `-f`, and verify that it aborts with a YANG validation error before it stops services, with running CONFIG_DB and the FRR command unchanged.
-9. Restore `/etc/sonic/config_db.json` from the backup and check its hash before further cases.
+3. Run `show running-config bgpd` and `vtysh -c "show evpn json"`.
+4. Restart the bgp container with `sudo systemctl restart bgp`, wait for it to return, and repeat step 3.
 
-**Expected result:** GCU accepts the field `true` or `false` on `l2vpn_evpn`, and rejects `true` without `advertise-all-vni` `true`, `true` on another AF, and an invalid value (the `must` statement in [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221)). Reload without `-f` validates the saved `config_db.json` before it stops services ([config reload validation](https://github.com/sonic-net/sonic-utilities/blob/52f86e86/config/main.py#L2414-L2465)), so an invalid saved value aborts the reload with a stable YANG error and cannot become the running command. frrcfgd emits exactly one combined FRR command in each valid state and the startup template restores `advertise-all-vni l3vni-neigh`. Restart/reload retains the setting. The target implementation is not in pinned master; this case is skip/xfail until it is merged.
+**Expected result:** GCU applies the patch. `show running-config bgpd` contains `advertise-all-vni l3vni-neigh` once and no second `advertise-all-vni` line, and `show evpn json` reports `advertiseL3vniNeigh: Yes`, before and after the bgp restart. This is the switch check that [HLD section 14](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L682-L691) asks for. The YANG accept/reject rules are the [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) [YANG model tests](https://github.com/sonic-net/sonic-buildimage/blob/ec93950f/src/sonic-yang-models/tests/yang_model_tests/tests/bgp.json#L22-L39), and the one FRR command per field change is the frrcfgd test [`test_bgp_evpn_advertise_all_vni_l3vni_neigh`](https://github.com/sonic-net/sonic-buildimage/blob/ec93950f/src/sonic-frr-mgmt-framework/tests/test_config.py#L439-L470); this case does not repeat them. TC-4.5 covers config reload and cold reboot in frrcfgd mode.
 
 ## Coverage Matrix
 
@@ -533,7 +544,33 @@ N6. A VLAN with an L2VNI retains peer pure-L3 state inactive and does not instal
 | Kernel and FDB repair | TC-4.1, TC-4.2 |
 | L3VNI lifecycle | TC-4.3 |
 | Process restart and persistence | TC-4.4, TC-4.5 |
-| frrcfgd, YANG, GCU | TC-4.6 |
+| Synced neighbor and sync-MAC pin in APPL_DB and ASIC_DB (N5, N7) | TC-2.2, then every case that checks the neighbor or pin |
+| Forwarding through the local ES bond | TC-2.2, TC-4.4, TC-4.5 |
+| frrcfgd field on the switch (YANG and frrcfgd unit tests in [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221)) | TC-4.6 |
+
+## FRR Topotest Overlap
+
+[HLD section 14](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L656-L665) puts the control-plane and kernel checks in the FRR topotests and the SWSS prerequisites, FDB consumer, restart replay, and ASIC entries in SONiC tests. The table names, for each case, the topotest in [patch 0138](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch) that checks the same FRR and kernel behavior, and what the SONiC run checks in addition. TC-1.1 to TC-1.3 are the control-plane sanity pass on the SONiC image.
+
+| Case | Topotest in patch 0138 | Added on the SONiC DUT |
+| ---- | ---------------------- | ---------------------- |
+| TC-1.1 to TC-1.3 | [`test_advertise_l3vni_neigh_cli`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L1898); full disable only through frr-reload in [`test_frr_reload_l3vni_neigh_token_in_place`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L6143) | The command and Zebra flag in the bgp container of the image under test; no SONiC-only check |
+| TC-2.1 | [`test_pure_l3_rt2_origination`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L2068) | Origination from a neighbor learned on a SONiC SVI over a PortChannel ES bond |
+| TC-2.2 | [`test_pure_l3_sync_neighbor_install`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L2269) | APPL_DB and ASIC_DB neighbor (N7) and pin (N5); fabric traffic forwarded out of the Leaf2 bond member |
+| TC-2.3 | [`test_pure_l3_arp_delete_withdraws_sync`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L3517) | Removal of the APPL_DB and ASIC_DB entries |
+| TC-2.4 | [`test_pure_l3_nd_sync_smoke`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L5521), [`test_pure_l3_dual_stack_sync_mac_shared`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L5964) | IPv6 neighbor in APPL_DB and ASIC_DB; one ASIC FDB entry until the last withdrawal |
+| TC-2.5 | [`test_pure_l3_ipv6_link_local_not_synced`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L6012) | No APPL_DB or ASIC_DB pin created for the address in FPM MAC sync mode (N5) |
+| TC-2.6 | [`test_pure_l3_non_peer_leaf_type5_route_no_sync_neigh`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L5418), where leaf3 has the knob off and no host-VLAN SVI | Leaf3 with the RX gate open and a matching SVI, so only the local-ESI check applies; no `NEIGH_TABLE` row |
+| TC-2.7, TC-3.4 | [`test_pure_l3_knob_toggle_cleans_and_replays_local_and_remote`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L2174) | APPL_DB and ASIC_DB entries removed and restored with the knob |
+| TC-3.1 | [`test_pure_l3_etag_svi_in_other_vrf_not_installed`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L2466), [`test_pure_l3_svi_vrf_move_flushes_sync`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L2596), [`test_pure_l3_sync_waits_for_svi`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L2842) | SVI and VRF changes through SONiC configuration; APPL_DB and ASIC_DB entries follow |
+| TC-3.2 | [`test_pure_l3_bd_gains_l2vni_transfers_ownership`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L4286), [`test_l2vni_bd_loses_l2vni_returns_to_pure_l3`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L4357), [`test_pure_l3_rolling_l2vni_holds_peer_sync`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L4691) | L2VNI map added and removed through SONiC configuration; APPL_DB and ASIC_DB entries follow |
+| TC-3.3 | [`test_pure_l3_local_learn_over_synced_keeps_neigh`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L2938), [`test_pure_l3_local_and_peer_withdrawal_order`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L3005), [`test_pure_l3_sync_etag_mobility_reoriginates`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L4110) | APPL_DB and ASIC_DB entries through the local and peer handoff |
+| TC-4.1 | [`test_pure_l3_synced_neigh_survives_kernel_flush`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L3617) | neighsyncd removes and restores the APPL_DB and ASIC_DB neighbor |
+| TC-4.2 | [`test_pure_l3_fdb_sync_mac_delete_reconciles`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L6062) | APPL_DB `VXLAN_FDB_TABLE` row and ASIC FDB entry restored (N5) |
+| TC-4.3 | [`test_pure_l3_l3vni_down_withdraws_local_rt2`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L3281) | L3VNI change through SONiC configuration; APPL_DB and ASIC_DB entries follow |
+| TC-4.4 | Graceful Zebra shutdown only, in [`test_evpn_owner_shutdown_flushes_l3_sync`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L6247) | bgp container and supervised zebra restart; replay into APPL_DB and ASIC_DB; forwarding |
+| TC-4.5 | frr-reload only, in [`test_frr_reload_l3vni_neigh_token_in_place`](https://github.com/sonic-net/sonic-buildimage/blob/cbd80551/src/sonic-frr/patch/0138-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch#L6143) | `config reload`, cold reboot, and the frrcfgd startup template; forwarding |
+| TC-4.6 | None; YANG and frrcfgd unit tests in [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) | GCU write and bgp restart on the switch |
 
 ## Topology Applicability Matrix
 
@@ -544,8 +581,8 @@ N6. A VLAN with an L2VNI retains peer pure-L3 state inactive and does not instal
 | TC-3.1 to TC-3.4 | Limited | Yes | No | Yes | Kernel view in frontend namespace |
 | TC-4.1 to TC-4.3 | Limited | Yes | No | Yes | Kernel view in frontend namespace |
 | TC-4.4 | Yes if bgp/zebra services exist | Yes | No for replay across peers | Yes | Restart service on one ASIC namespace/host as applicable |
-| TC-4.5 | Yes; frrcfgd mode after field merge | Yes; frrcfgd mode after field merge | No for cross-peer replay | Yes | Cold reboot per frontend chassis policy |
-| TC-4.6 | Yes after field merge | Yes | Yes | No | GCU and DB row are host-level |
+| TC-4.5 | Yes; frrcfgd mode after the N1 merge | Yes; frrcfgd mode after the N1 merge | No for cross-peer replay | Yes | Cold reboot per frontend chassis policy |
+| TC-4.6 | Yes after the N1 merge | Yes after the N1 merge | Yes | No | GCU and DB row are host-level |
 
 ## Automation Notes
 
@@ -553,18 +590,18 @@ N6. A VLAN with an L2VNI retains peer pure-L3 state inactive and does not instal
 - Capture `show running-config bgpd`, `show evpn json`, `show bgp l2vpn evpn route json`, `ip -j neigh show`, `bridge -j fdb show`, and `journalctl -u bgp` on failure.
 - Use PTF only for the traffic step, not to infer route or neighbor correctness.
 - For GCU patches, save the original row and use `config apply-patch -f <patch>`; validate and restore by deleting test-created fields instead of rewriting the whole row unless the row was absent.
-- Mark TC-4.6 and the frrcfgd-mode case of TC-4.5 skipped or xfail only while the DUT image lacks the field (N1). Do not mark FRR core cases or the split-mode case of TC-4.5 xfail for that gap.
+- Add TC-4.6 and the frrcfgd-mode case of TC-4.5 after [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) merges, without a skip or xfail that probes the image for the YANG leaf (N1). Do not mark FRR core cases or the split-mode case of TC-4.5 xfail for that gap.
 - Do not use `sleep`; use service state and route/neighbor convergence waits.
 - Warm and fast reboot are not pass/fail cases.
 - Keep PTF traffic low during state checks: one or two packets per address are sufficient to trigger forwarding and to avoid masking route errors.
 
 ## Open Questions for Reviewers
 
-1. **Testbed topology:** Which named sonic-mgmt topology should provide three SONiC leaves and two spines while retaining PTF dual-homing? The HLD [minimal fabric](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L233-L290) does not name a sonic-mgmt topology.
+1. **Testbed topology:** Which named sonic-mgmt topology should provide three SONiC leaves and two spines while retaining PTF dual-homing? The HLD [minimal fabric](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L233-L290) does not name a sonic-mgmt topology. The open dT0 topology `bgp-evpn-mh-lacp-dtor` in [sonic-mgmt#29590](https://github.com/sonic-net/sonic-mgmt/pull/29590) has two SONiC DUTs, a PTF LACP bond over both, and T2 neighbors on PTF-shared uplinks; it fits every case except the Leaf3 checks in TC-2.1 step 5 and TC-2.6, which need a third leaf that runs the patched FRR.
 
 2. **ASIC consumer per platform:** The HLD does not select an SWSS consumer, but asks SONiC integration tests to validate the resulting ASIC entry ([HLD L589-L597](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L589-L597), [HLD L656-L665](https://github.com/sonic-net/SONiC/blob/692b056b/doc/vxlan/EVPN/EVPN-L3MH-Neighbor-Sync.md#L656-L665)); N5 makes that check pass/fail in FPM MAC sync mode. Which target platforms run FPM MAC sync mode, and does any target platform run `kernel` mode, where the ASIC check stays a diagnostic?
 
-3. **CONFIG_DB branch timing:** [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) supplies YANG and frrcfgd support, but the field is absent from pinned master `cbd80551`. Which image branch should run TC-4.6 today?
+3. **CONFIG_DB branch timing:** Resolved in review: TC-4.6 and the frrcfgd-mode case of TC-4.5 are automated after [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) merges and then run on master without an image probe (N1).
 
 4. **VLAN L2VNI setup:** Which sonic-mgmt helper creates and removes the L2VNI while preserving the no-L2VNI baseline for TC-3.2?
 
@@ -586,3 +623,4 @@ N6. A VLAN with an L2VNI retains peer pure-L3 state inactive and does not instal
 | S8 | [sonic-buildimage#30221](https://github.com/sonic-net/sonic-buildimage/pull/30221) | Pending YANG and frrcfgd management support |
 | S9 | [open sonic-mgmt EVPN MH plan](https://github.com/sonic-net/sonic-mgmt/pull/29641) | Existing EVPN MH plan scope and no pure-L3 neighbor-sync coverage |
 | S10 | [open sonic-mgmt dual-ToR EVPN MH plan](https://github.com/sonic-net/sonic-mgmt/pull/26752) | Overlapping dT0 neighbor-sync checks; differences in the Related plans note |
+| S11 | [sonic-swss neighsyncd](https://github.com/sonic-net/sonic-swss/blob/7bccf36f/neighsyncd/neighsync.cpp#L292-L398) | Synced `NOARP` neighbor written to APPL_DB `NEIGH_TABLE` (N7) |
