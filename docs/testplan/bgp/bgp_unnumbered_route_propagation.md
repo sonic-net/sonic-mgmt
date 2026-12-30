@@ -308,6 +308,13 @@ Numbered peers set both per neighbor and unnumbered peers set both on the
   lab-applied RWA and MB default advertisements. The run verified dual-stack
   LMA-to-M1 transit through UMA in both LMA link modes. A nightly run after
   redeployment with template-generated RWA and MB defaults is still pending.
+- `ft2-cpo-16_unnumber`: Mixed-topology nightly passed on hardware (`1 passed`),
+  including a second pass after the LT2 cEOS peers were redeployed with the
+  template-generated `allowas-in` and AS-path filter. The runs verified direct
+  FT2-to-LT2 forwarding in both link modes, LT2-to-LT2 transit through FT2 for
+  unnumbered/unnumbered and unnumbered/numbered pairs, and BGP neighbor
+  recovery.
+- `lt2-p32o64_unnumber` and `ft2-64_unnumber`: Not yet validated on hardware.
 
 For the LMA redeployment check, verify that both UMA startup configurations
 include their own tagged dual-stack Loopbacks and both default routes. Confirm
