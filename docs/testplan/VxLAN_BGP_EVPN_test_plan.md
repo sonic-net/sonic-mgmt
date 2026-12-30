@@ -116,7 +116,12 @@ The main objective of this test is to verify that switch can learn remote VTEPs 
   * Cold reboot: traffic is lost for the duration of the reboot. After the switch is back, the EVPN state is relearned and traffic returns to line rate with no further loss.
 
 #### Test results
-
+* The switch learns all 512 remote VTEPs. `show vxlan remotevtep` lists 512 entries, one type-3 route is present per VTEP, and the VXLAN tunnels are up.
+* Type-2 and type-3 routes are learned and the remote MACs are programmed (`show vxlan remotemac all`).
+* CPU utilization, memory usage and the time taken to learn the entries are within acceptable limits and are recorded.
+* Traffic (local to remote and remote to remote) flows at line rate with no loss, and the tunnel counters match the traffic statistics.
+* The VNI to VLAN mapping seen with egress tracking matches the configuration.
+* After each reboot type the EVPN state is relearned and traffic returns to line rate, with the behavior listed in the test steps (warm: no loss; fast and soft: bounded downtime recorded; cold: loss for the reboot duration, then full recovery).
 
 ### Test case # 2 – Validate the functionality of L2VNI and the maximum L2VNIs supported per switch with unique L2VNIs configured behind VTEPs - 4K.
 #### Test objective
@@ -150,7 +155,12 @@ The main objective of this test is to verify that switch can learn remote VTEPs 
   * Cold reboot: traffic is lost for the duration of the reboot. After the switch is back, the EVPN state is relearned and traffic returns to line rate with no further loss.
 
 #### Test results
-
+* The switch learns all 4K unique L2VNIs configured behind the VTEPs. `show vxlan remotevni` and `show vxlan vlanvnimap` show 4K entries, and `VXLAN_TUNNEL_MAP` has all the mappings.
+* Type-2 and type-3 routes are present for every VNI and the remote MACs are programmed.
+* CPU utilization, memory usage and the time taken to learn the entries are within acceptable limits and are recorded.
+* Traffic (local to remote and remote to remote) flows at line rate with no loss, and the tunnel counters match the traffic statistics.
+* The VNI to VLAN mapping seen with egress tracking matches the configuration.
+* After each reboot type the EVPN state is relearned and traffic returns to line rate, with the behavior listed in the test steps (warm: no loss; fast and soft: bounded downtime recorded; cold: loss for the reboot duration, then full recovery).
 
 ### Test case # 3 – Validate the functionality of L2VNI and the maximum L2VNIs supported per switch with common L2VNIs configured behind VTEPs - 4K.
 #### Test objective
@@ -184,7 +194,12 @@ The main objective of this test is to verify that switch can learn remote VTEPs 
   * Cold reboot: traffic is lost for the duration of the reboot. After the switch is back, the EVPN state is relearned and traffic returns to line rate with no further loss.
 
 #### Test results
-
+* The switch learns all 4K L2VNIs. Each common L2VNI is learned from every remote VTEP that carries it, and BUM traffic is replicated to all of them.
+* Type-2 and type-3 routes are present for every VNI and VTEP pair and the remote MACs are programmed.
+* CPU utilization, memory usage and the time taken to learn the entries are within acceptable limits and are recorded.
+* Traffic (local to remote and remote to remote) flows at line rate with no loss, and the tunnel counters match the traffic statistics.
+* The VNI to VLAN mapping seen with egress tracking matches the configuration.
+* After each reboot type the EVPN state is relearned and traffic returns to line rate, with the behavior listed in the test steps (warm: no loss; fast and soft: bounded downtime recorded; cold: loss for the reboot duration, then full recovery).
 
 ### Test case # 4 – Validate the functionality of L2VNI and the maximum L2VNIs supported per tunnel - 4K.
 #### Test objective
@@ -217,7 +232,12 @@ Verify that switch supports total 4K L2 VNI's per tunnel.
   * Cold reboot: traffic is lost for the duration of the reboot. After the switch is back, the EVPN state is relearned and traffic returns to line rate with no further loss.
 
 #### Test results
-
+* The switch learns all 4K L2VNIs on a single tunnel. `show vxlan remotevni` shows all of them against the same remote VTEP.
+* Type-2 and type-3 routes are present for every VNI and the remote MACs are programmed.
+* CPU utilization, memory usage and the time taken to learn the entries are within acceptable limits and are recorded.
+* Traffic (local to remote and remote to remote) flows at line rate with no loss, and the tunnel counters match the traffic statistics.
+* The VNI to VLAN mapping seen with egress tracking matches the configuration.
+* After each reboot type the EVPN state is relearned and traffic returns to line rate, with the behavior listed in the test steps (warm: no loss; fast and soft: bounded downtime recorded; cold: loss for the reboot duration, then full recovery).
 
 ### Test case # 5 – Validate the functionality of L3VNI/VRF and the maximum L3VNI/VRF supported per switch - 512.
 #### Test objective
@@ -250,7 +270,11 @@ Verify that the switch supports up to 512 VRF instances.
   * Cold reboot: traffic is lost for the duration of the reboot. After the switch is back, the EVPN state is relearned and traffic returns to line rate with no further loss.
 
 #### Test results
-
+* The switch supports 512 VRFs with an L3VNI each. `show vxlan vrfvnimap` lists all 512 and `VXLAN_TUNNEL_MAP` has the VRF to VNI mappings.
+* Type-5 (IP prefix) and type-2 routes are learned, and the remote prefixes are installed in the right VRF (`show ip route vrf <vrf-name>`).
+* CPU utilization, memory usage and the time taken to learn the entries are within acceptable limits and are recorded.
+* Routed traffic to the remote hosts flows at line rate with no loss, and the tunnel counters match the traffic statistics.
+* After each reboot type the EVPN state is relearned and traffic returns to line rate, with the behavior listed in the test steps (warm: no loss; fast and soft: bounded downtime recorded; cold: loss for the reboot duration, then full recovery).
 
 ### Test case # 6 – Host mac mobility from one VTEP to other.
 #### Test objective
@@ -278,7 +302,10 @@ Verify that the switch supports host mobility and learns the information through
 * Traffic should flow without any loss at line rate.
 
 #### Test results
-
+* After the host moves from VTEP1 to VTEP2, the MAC is learned behind VTEP2. The type-2 route shows the new next hop with an incremented MAC mobility sequence number, and the old entry is removed.
+* Moving the host back from the remote VTEP to the local VTEP works the same way: `show mac` shows the MAC as local again and the remote entry is removed.
+* There is no duplicate MAC and no MAC flapping after a move. Traffic follows the host to its new location; the loss during the move is limited to the convergence time, which is recorded.
+* Traffic flows at line rate with no loss before and after each move, and the tunnel counters match the traffic statistics.
 
 ### Test case # 7 – Interface flap with traffic running.
 #### Test objective
@@ -297,7 +324,10 @@ Verify that MAC learning and the VXLAN tunnels recover after an access port or a
 * After each flap, verify that the traffic recovers to line rate with no further loss. Measure and record the convergence time.
 
 #### Test results
-
+* After an access port flap, the local MACs are flushed when the port goes down and relearned after it comes up, and they are re-advertised as type-2 routes.
+* After an uplink flap, the BGP underlay and overlay sessions re-establish and the remote VTEPs, VNIs and remote MACs are relearned. The tunnel comes up.
+* Traffic returns to line rate with no further loss after each flap. The convergence time is recorded.
+* There are no stale entries and no memory growth after repeated flaps.
 
 ### Test case # 8 – MAC flush with traffic running.
 #### Test objective
@@ -312,7 +342,9 @@ Verify that the local and remote MACs converge without any issue after the MAC t
 * Repeat the flush with a single VLAN/VNI (`sonic-clear fdb vlan <vlan>`) and several times back to back.
 
 #### Test results
-
+* After the flush, the local MACs are relearned from the traffic and re-advertised as type-2 routes, and the remote MACs are relearned.
+* The MAC count returns to the value before the flush, for a full flush, a per-VLAN flush and repeated flushes.
+* Traffic returns to line rate with no further loss. The convergence time is recorded.
 
 ### Test case # 9 – Spine node reload.
 #### Test objective
@@ -327,3 +359,7 @@ Verify that the DUT recovers when a spine node goes down and comes back while tr
 * Repeat the test for every spine, and then for all spines at the same time.
 
 #### Test results
+* While a spine is down, traffic uses the remaining spines and the loss is limited to the convergence time, which is recorded.
+* When the spine is back, the BGP sessions re-establish and the remote VTEPs, VNIs and MACs are present again.
+* Traffic returns to line rate with no further loss. This holds for each spine and for all spines reloaded at the same time.
+
