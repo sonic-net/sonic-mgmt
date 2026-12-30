@@ -185,8 +185,7 @@ def check_interfaces(duthosts, tbinfo):
 
 
 @pytest.fixture(scope="module")
-def check_bgp(duthosts, tbinfo, request):
-    preserve_state = request.config.getoption("--bgp-unnumbered-no-rollback", default=False)
+def check_bgp(duthosts, tbinfo):
     init_result = {"failed": False, "check_item": "bgp"}
 
     def _check(*args, **kwargs):
@@ -325,11 +324,8 @@ def check_bgp(duthosts, tbinfo, request):
         wait_until(timeout, interval, 0, _check_bgp_status_helper)
         if (check_result['failed']):
             # try restart bgp and verify again
-            if preserve_state:
-                logger.warning("BGP sanity failed; skipping service restart to preserve the inspection state")
-            else:
-                _restart_bgp(dut)
-                wait_until(300, interval, 0, _check_bgp_status_helper)
+            _restart_bgp(dut)
+            wait_until(300, interval, 0, _check_bgp_status_helper)
             if (check_result['failed']):
                 for a_result in list(check_result.keys()):
                     if a_result != 'failed':

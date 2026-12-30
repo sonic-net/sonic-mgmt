@@ -40,6 +40,12 @@
 - set_fact:
     base_topo: "{{ topo.split('_') | first }}"
 
+- name: Require cEOS for unnumbered topologies
+  assert:
+    that: vm_type == "ceos"
+    fail_msg: "Unnumbered topologies render only cEOS startup configurations"
+  when: bgp_unnumbered_peers | default([]) | length > 0
+
 - include_tasks: veos.yml
   when: vm_type == "veos"
 

@@ -1,11 +1,9 @@
-"""Shared checks for preconfigured mixed or dual-unnumbered transit topologies.
+"""Shared checks for deployed mixed numbered/unnumbered BGP topologies.
 
-EOS peer A -- unnumbered -- SONiC DUT -- numbered/unnumbered -- EOS peer B
-
-The peers originate dual-stack Loopback0 routes. Tests verify route provenance,
-advertisements, endpoint next hops and source-specific ping in both directions.
-Separate entry modules enforce plain BGP, confederation-internal, or
-confederation-internal-to-external membership on all three devices.
+EOS peers originate dual-stack Loopback0 routes. The checks verify route
+provenance, advertisements, endpoint next hops, confederation behavior, and
+source-specific ping in both directions, either between two peers through the
+SONiC DUT or directly between the DUT and one peer.
 """
 import copy
 import ipaddress
@@ -13,8 +11,6 @@ import json
 import logging
 import re
 import shlex
-
-import pytest
 
 from tests.bgp.bgp_unnumbered_ceos import CeosDockerHost
 from tests.common.devices.base import NeighborDevice
@@ -278,7 +274,7 @@ def _bgp_config(text, device):
 
 def _validate_scenario(scenario, dut, peers):
     pytest_assert(
-        scenario in ("plain", "confed_internal", "confed_boundary", "confed_internal_dual", "confed_shared_member"),
+        scenario in ("plain", "confed_boundary", "confed_shared_member"),
         "Unknown unnumbered test scenario: {}".format(scenario),
     )
     for peer in peers:
@@ -300,7 +296,7 @@ def _validate_scenario(scenario, dut, peers):
     if scenario == "plain":
         pytest_assert(
             dut["identifier"] is None and all(peer["bgp"]["identifier"] is None for peer in peers),
-            "The plain BGP module requires all three devices to be outside confederations",
+            "The plain scenario requires the DUT and peers to be outside confederations",
         )
         return None
 
@@ -326,40 +322,6 @@ def _validate_scenario(scenario, dut, peers):
             "External peer ASN must differ from the confederation identifier",
         )
     return dut
-
-
-def _selected_neighbor_names(request):
-    names = [
-        request.config.getoption("--bgp-unnumbered-neighbor"),
-        request.config.getoption("--bgp-unnumbered-transit-neighbor"),
-    ]
-    configure = request.config.getoption("--bgp-unnumbered-configure")
-    keep_config = request.config.getoption("--bgp-unnumbered-keep-config")
-    no_rollback = request.config.getoption("--bgp-unnumbered-no-rollback", default=False)
-    if request.config.getoption("--bgp-unnumbered-rollback-on-success", default=False):
-        pytest_assert(
-            configure and no_rollback,
-            "Rollback on success requires --bgp-unnumbered-configure and --bgp-unnumbered-no-rollback",
-        )
-    if keep_config:
-        pytest_assert(configure, "--bgp-unnumbered-keep-config requires --bgp-unnumbered-configure")
-    if keep_config or no_rollback:
-        pytest_assert(not (keep_config and no_rollback), "Choose only one configuration retention mode")
-        marker = request.node.get_closest_marker("sanity_check")
-        pytest_assert(
-            not request.config.getoption("allow_recover", default=False)
-            and not (marker and marker.kwargs.get("allow_recover", False)),
-            "Configuration retention cannot be combined with framework allow_recover",
-        )
-    if configure:
-        pytest_assert(all(names), "Automatic conversion requires both neighbor-selection options")
-    pytest_require(
-        any(names),
-        "Requires a preconfigured three-node topology; select both --bgp-unnumbered-*neighbor options",
-    )
-    pytest_assert(all(names), "Specify both neighbor-selection options")
-    pytest_assert(names[0] != names[1], "Select two distinct neighbor devices")
-    return names
 
 
 def _selected_neighbor_specs(tbinfo, names):
@@ -409,26 +371,7 @@ def _ceos_server_name(inventory, server_group, vm_name):
     return servers[0]
 
 
-@pytest.fixture(scope="module")
-def unnumbered_neighbors(request, ansible_adhoc, tbinfo, enhance_inventory, bgp_scenario):
-    names = _selected_neighbor_names(request)
-    docker = request.config.getoption("--bgp-unnumbered-ceos-docker")
-    configure = request.config.getoption("--bgp-unnumbered-configure")
-    if docker:
-        pytest_assert(
-            not configure or request.config.getoption("--bgp-unnumbered-no-rollback", default=False),
-            "cEOS Docker conversion requires --bgp-unnumbered-no-rollback",
-        )
-    else:
-        pytest_require(
-            request.config.getoption("--neighbor_type") == "eos", "Use --neighbor_type=eos for EOS/cEOS peers",
-        )
-    writable = names if bgp_scenario == "confed_internal_dual" else names[:1]
-    creds = None if docker else request.getfixturevalue("creds")
-    return _open_neighbors(request, ansible_adhoc, tbinfo, names, writable if configure else [], creds)
-
-
-def _open_neighbors(request, ansible_adhoc, tbinfo, names, writable, creds):
+def _open_neighbors(request, ansible_adhoc, tbinfo, names, creds):
     docker = request.config.getoption("--bgp-unnumbered-ceos-docker")
     specs = _selected_neighbor_specs(tbinfo, names)
     if docker:
@@ -440,10 +383,7 @@ def _open_neighbors(request, ansible_adhoc, tbinfo, names, writable, creds):
     devices = {}
     for name, vm_name, configuration, _ in specs:
         if docker:
-            host = CeosDockerHost(
-                servers[server_names[name]], tbinfo.get("group-name"), vm_name,
-                allow_config=name in writable,
-            )
+            host = CeosDockerHost(servers[server_names[name]], tbinfo.get("group-name"), vm_name)
             logger.info("Initializing %s via %s / %s", name, host.server.hostname, host.container)
         else:
             logger.info("Initializing selected neighbor %s (%s)", name, vm_name)
@@ -463,26 +403,9 @@ def _open_neighbors(request, ansible_adhoc, tbinfo, names, writable, creds):
     return devices
 
 
-@pytest.fixture(scope="module")
-def unnumbered_transit(request, duthost, unnumbered_neighbors, bgp_scenario):
-    names = _selected_neighbor_names(request)
-    configure = request.config.getoption("--bgp-unnumbered-configure")
-    if configure:
-        if request.config.getoption("--bgp-unnumbered-rollback-on-success", default=False):
-            pytest_assert(
-                bgp_scenario in ("confed_boundary", "confed_internal", "confed_internal_dual"),
-                "Rollback on success is only supported for confed scenarios",
-            )
-        from tests.bgp.bgp_unnumbered_setup import configure_numbered_link
-        configure_numbered_link(request, duthost, unnumbered_neighbors, names, scenario=bgp_scenario)
-    modes = {name: index == 0 or bgp_scenario == "confed_internal_dual" for index, name in enumerate(names)}
-    return _read_transit(duthost, unnumbered_neighbors, modes, bgp_scenario)
-
-
-def _read_transit(duthost, neighbors, modes, scenario, facts=None):
+def _read_transit(duthost, neighbors, modes, scenario):
     pytest_require(not duthost.is_multi_asic, "This test currently supports single-ASIC DUTs only")
-    if facts is None:
-        facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
+    facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
     peers = []
     for name, unnumbered in modes.items():
         pytest_assert(name in neighbors, "{} is not in the neighbor inventory".format(name))
@@ -560,38 +483,6 @@ def _read_transit(duthost, neighbors, modes, scenario, facts=None):
     return {"peers": peers, "confed": confed, "scenario": scenario}
 
 
-def check_unnumbered_session(duthost, unnumbered_transit, ip_version):
-    peers = unnumbered_transit["peers"]
-    pytest_assert(_sessions_ready(duthost, peers, ip_version), "Selected BGP session is no longer Established")
-    for peer in peers:
-        if not peer["unnumbered"]:
-            continue
-        prefix = peer["loopbacks"][ip_version][1]
-
-        def route_ready():
-            route = _vtysh_json(duthost, "show bgp ipv{} unicast {} json".format(ip_version, prefix))
-            ready = _route_uses_peer(route, dict(peer, version=ip_version))
-            if not ready:
-                logger.info("Waiting for %s through %s; BGP paths: %s",
-                            prefix, peer["keys"][ip_version], route.get("paths", []))
-            return ready
-
-        pytest_assert(
-            wait_until(TIMEOUT, INTERVAL, 0, route_ready),
-            "Loopback {} lacks a best BGP path with a link-local next hop on {}".format(
-                prefix, peer["keys"][ip_version],
-            ),
-        )
-
-
-def check_route_exchange(duthost, unnumbered_transit, ip_version):
-    pytest_assert(
-        wait_until(TIMEOUT, INTERVAL, 0, _routes_ready, duthost, unnumbered_transit["peers"],
-                   ip_version, unnumbered_transit.get("scenario", "plain")),
-        "Required Loopback routes or next hops through the selected peers were not ready",
-    )
-
-
 def check_loopback_reachability(duthost, unnumbered_transit, ip_version):
     peers = unnumbered_transit["peers"]
     pytest_assert(
@@ -609,6 +500,50 @@ def check_loopback_reachability(duthost, unnumbered_transit, ip_version):
         pytest_assert(not result.get("failed"), "Ping command failed: {}".format(result))
         output = result["stdout"][0]
         _assert_ping_statistics(output, "{} -> {}".format(source["name"], destination["name"]))
+
+
+def check_direct_reachability(duthost, view, dut_loopback, version):
+    """Verify Loopback routes and forwarding between the DUT and one peer."""
+    peer, = view["peers"]
+    peer_ip, peer_prefix = peer["loopbacks"][version]
+    dut_ip, dut_prefix = dut_loopback
+
+    def routes_ready():
+        route = _vtysh_json(duthost, "show bgp ipv{} unicast {} json".format(version, peer_prefix))
+        if not _route_uses_peer(route, dict(peer, version=version)):
+            logger.info("DUT does not select %s through %s: %s", peer_prefix, peer["name"], route)
+            return False
+        advertised = _vtysh_json(
+            duthost, "show bgp ipv{} unicast neighbors {} advertised-routes json".format(
+                version, peer["keys"][version],
+            ),
+        ).get("advertisedRoutes", {})
+        if dut_prefix not in advertised:
+            logger.info("DUT does not advertise its Loopback0 prefix %s to %s", dut_prefix, peer["name"])
+            return False
+        if not _eos_uses_dut(peer, dut_prefix):
+            logger.info("%s does not reach the DUT Loopback0 prefix %s through the DUT", peer["name"], dut_prefix)
+            return False
+        return True
+
+    pytest_assert(
+        wait_until(TIMEOUT, INTERVAL, 0, routes_ready),
+        "{}: IPv{} Loopback routes {} and {} are not exchanged with the DUT; see the log for the failed check".format(
+            peer["name"], version, peer_prefix, dut_prefix,
+        ),
+    )
+    result = duthost.command(
+        argv=["ping", "-{}".format(version), "-I", dut_ip, "-c", str(PING_COUNT), "-W", "1", peer_ip],
+        module_ignore_errors=True,
+    )
+    _assert_ping_statistics(result.get("stdout", ""), "DUT -> {}".format(peer["name"]))
+    reply = peer["host"].eos_command(commands=[
+        "ping {}{} source {} repeat {}".format("ipv6 " if version == 6 else "", dut_ip, peer_ip, PING_COUNT),
+    ])
+    pytest_assert(not reply.get("failed"), "Ping command failed: {}".format(reply))
+    _assert_ping_statistics(reply["stdout"][0], "{} -> DUT".format(peer["name"]))
+    if view["confed"]:
+        _check_confed_export(view["confed"], peer, dut_prefix)
 
 
 def _assert_ping_statistics(output, direction):

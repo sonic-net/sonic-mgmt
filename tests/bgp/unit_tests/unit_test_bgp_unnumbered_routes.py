@@ -26,6 +26,68 @@ def test_confed_peers_accepts_frr_and_eos_list_formats(peers):
     }
 
 
+def _fail(condition, message):
+    if not condition:
+        pytest.fail(message)
+
+
+@pytest.mark.parametrize("asns, valid", [
+    ([65002], True), ([65002, 65002], True), ([65002, 65003], False), ([65001, 65001], False),
+])
+def test_shared_member_scenario_requires_one_common_peer_as(asns, valid):
+    node, = [node for node in ast.parse(MODULE.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name == "_validate_scenario"]
+    namespace = {"pytest_assert": _fail}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(MODULE), "exec"), namespace)
+    dut = {"member": 65001, "identifier": 65000, "peers": {65002, 65003}}
+    peers = [{"name": str(index), "asn": asn, "bgp": {"member": asn, "identifier": 65000, "peers": {65001}}}
+             for index, asn in enumerate(asns)]
+    if valid:
+        assert namespace["_validate_scenario"]("confed_shared_member", dut, peers) == dut
+    else:
+        with pytest.raises(pytest.fail.Exception, match="share one member-AS"):
+            namespace["_validate_scenario"]("confed_shared_member", dut, peers)
+
+
+@pytest.mark.parametrize("fault", [None, "not-selected", "not-advertised", "not-received", "dut-loss", "peer-loss"])
+def test_direct_check_covers_routes_and_ping_in_both_directions(fault):
+    names = {"check_direct_reachability", "_assert_ping_statistics"}
+    nodes = [node for node in ast.parse(MODULE.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name in names]
+
+    def ping(loss):
+        return f"20 packets transmitted, {19 if loss else 20} received"
+
+    advertised = {} if fault == "not-advertised" else {"fc00:1::/64": {}}
+    export = Mock()
+    namespace = {
+        "re": re, "logger": Mock(), "pytest_assert": _fail, "TIMEOUT": 1, "INTERVAL": 1, "PING_COUNT": 20,
+        "wait_until": lambda timeout, interval, delay, check: check(),
+        "_vtysh_json": Mock(return_value={"advertisedRoutes": advertised}),
+        "_route_uses_peer": Mock(return_value=fault != "not-selected"),
+        "_eos_uses_dut": Mock(return_value=fault != "not-received"), "_check_confed_export": export,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MODULE), "exec"), namespace)
+    host = Mock(eos_command=Mock(return_value={"stdout": [ping(fault == "peer-loss")]}))
+    dut = Mock(command=Mock(return_value={"rc": 0, "stdout": ping(fault == "dut-loss")}))
+    peer = {"name": "peer", "host": host, "keys": {6: "Ethernet0"},
+            "loopbacks": {6: ("2001:db8::1", "2001:db8::1/128")}}
+    view = {"peers": [peer], "confed": {"member": 65001}}
+
+    def check():
+        namespace["check_direct_reachability"](dut, view, ("fc00:1::32", "fc00:1::/64"), 6)
+
+    if fault is None:
+        check()
+        host.eos_command.assert_called_once_with(
+            commands=["ping ipv6 fc00:1::32 source 2001:db8::1 repeat 20"])
+        export.assert_called_once_with(view["confed"], peer, "fc00:1::/64")
+        return
+    message = {"dut-loss": "DUT -> peer failed", "peer-loss": "peer -> DUT failed"}.get(fault, "not exchanged")
+    with pytest.raises(pytest.fail.Exception, match=message):
+        check()
+
+
 @pytest.mark.parametrize("version, knob, expected", [
     (4, None, ("10.1.0.32", "10.1.0.32/32")),
     (6, None, ("fc00:1::32", "fc00:1::/64")),

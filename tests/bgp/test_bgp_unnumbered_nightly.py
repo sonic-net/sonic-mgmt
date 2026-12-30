@@ -7,19 +7,13 @@ import pytest
 from tests.bgp.bgp_unnumbered_helpers import (
     INTERVAL, TIMEOUT, _address, _best_paths, _dut_loopback, _is_address, _loopback,
     _open_neighbors, _read_transit, _vtysh_json, check_confed_as_presentation,
-    check_confed_path_propagation, check_loopback_reachability,
+    check_confed_path_propagation, check_direct_reachability, check_loopback_reachability,
 )
-from tests.bgp.test_bgp_unnumbered_roles import _verify_direct
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
 
 
-pytestmark = [pytest.mark.topology("m1", "lma", "uma", "lt2", "ft2")]
-# Every LT2 has the same member AS, so LT2-to-LT2 transit relies on allowas-in at the LT2 peers.
-FT2_PATHS = ("confed_shared_member", (
-    (("LT2", True),), (("LT2", False),),
-    (("LT2", True), ("LT2", True)), (("LT2", True), ("LT2", False)),
-))
+pytestmark = [pytest.mark.topology("m1", "lma", "uma", "ft2")]
 PROFILES = {
     "m1-128_unnumber": ("plain", ((("ma", True), ("m0", False)),)),
     "lma_unnumber": ("confed_boundary", tuple(
@@ -27,12 +21,11 @@ PROFILES = {
         for role in ("m2", "m3") for upstream, downstream in ((True, False), (False, True), (True, True))
     )),
     "uma_unnumber": ("confed_boundary", ((("lma", True), ("m1", False)), (("lma", False), ("m1", False)))),
-    "lt2-p32o64_unnumber": ("confed_internal", tuple(
-        (("FT2", downstream), ("UT2", upstream))
-        for upstream, downstream in ((True, False), (False, True), (True, True))
+    # Every LT2 has the same member AS, so LT2-to-LT2 transit relies on allowas-in at the LT2 peers.
+    "ft2-cpo-16_unnumber": ("confed_shared_member", (
+        (("LT2", True),), (("LT2", False),),
+        (("LT2", True), ("LT2", True)), (("LT2", True), ("LT2", False)),
     )),
-    "ft2-64_unnumber": FT2_PATHS,
-    "ft2-cpo-16_unnumber": FT2_PATHS,
 }
 
 
@@ -107,7 +100,7 @@ def _show_unknown_neighbor(dut, version):
     family = "ip" if version == 4 else "ipv6"
     result = dut.command(argv=["show", family, "bgp", "neighbor", "Ethernet999999"],
                          module_ignore_errors=True)
-    pytest_assert(not re.search(r"^BGP neighbor (?:on |is )", result["stdout"], re.MULTILINE),
+    pytest_assert(result["rc"] != 0 and not re.search(r"^BGP neighbor (?:on |is )", result["stdout"], re.MULTILINE),
                   f"IPv{version}: an unknown interface incorrectly returned a BGP neighbor")
 
 
@@ -150,8 +143,6 @@ def test_bgp_unnumbered_nightly(request):
         pytest.skip("Requires a preconfigured BGP unnumbered nightly topology")
     pytest_assert(not request.config.getoption("numprocesses", default=0),
                   "Schedule this test serially on an exclusive testbed (-n 0)")
-    pytest_assert(not request.config.getoption("--bgp-unnumbered-configure"),
-                  "Nightly requires an already deployed topology")
     dut = request.getfixturevalue("duthost")
     pytest_assert(not dut.is_multi_asic, "Nightly unnumbered profiles require a single ASIC")
     properties = topo["properties"]
@@ -165,7 +156,7 @@ def test_bgp_unnumbered_nightly(request):
     docker = request.config.getoption("--bgp-unnumbered-ceos-docker")
     creds = None if docker else request.getfixturevalue("creds")
     neighbors = _open_neighbors(request, request.getfixturevalue("ansible_adhoc"), tbinfo,
-                                sorted(set(names).union(*pairs)), [], creds)
+                                sorted(set(names).union(*pairs)), creds)
     entries = {}
     for key, row in facts["BGP_NEIGHBOR"].items():
         entries.setdefault(row["name"], []).append((key, row))
@@ -214,7 +205,7 @@ def test_bgp_unnumbered_nightly(request):
                 if view["confed"]:
                     check_confed_as_presentation(dut, view, version)
                 if len(pair) == 1:
-                    _verify_direct(dut, view, {version: _dut_loopback(dut, facts, version)}, version)
+                    check_direct_reachability(dut, view, _dut_loopback(dut, facts, version), version)
                 else:
                     check_loopback_reachability(dut, view, version)
                     if view["confed"]:

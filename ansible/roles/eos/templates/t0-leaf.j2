@@ -228,7 +228,7 @@ router bgp {{ conv_config['bgp']['asn'] }}
 {% else %}
 {# LT2 peers share a member AS and advertise the same synthetic routes. From FT2, accept only routes
    originated by FT2 or an LT2 (Loopbacks); accepting the synthetic ones back makes peers oscillate. #}
-{% set mixed_ft2 = topo | default('') in ('ft2-64_unnumber', 'ft2-cpo-16_unnumber') %}
+{% set mixed_ft2 = topo | default('') == 'ft2-cpo-16_unnumber' %}
 {% if mixed_ft2 %}
 {% for origin in [host['bgp']['asn']] + (host['bgp']['peers'].keys() | list) %}
 ip as-path access-list FT2_LT2_ORIGIN permit _{{ origin }}_$
