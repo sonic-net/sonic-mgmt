@@ -242,6 +242,10 @@ router bgp {{ host['bgp']['asn'] }}
  neighbor {{ remote_ip }} remote-as {{ asn }}
  neighbor {{ remote_ip }} description {{ asn }}
  neighbor {{ remote_ip }} next-hop-self
+{# LT2 peers share a member AS, so accept each other's routes when FT2 advertises them. #}
+{% if topo | default('') in ('ft2-64_unnumber', 'ft2-cpo-16_unnumber') %}
+ neighbor {{ remote_ip }} allowas-in 1
+{% endif %}
 {# set LT2/FT2 as reflector to advertise route to DUT #}
 {% if props.swrole is defined and props.swrole in ("lowerspine", "fabricspine") and host['bgp']['confed_asn'] is not defined %}
  neighbor {{ remote_ip }} route-reflector-client

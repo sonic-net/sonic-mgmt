@@ -23,6 +23,21 @@ def _assert(condition, message):
         pytest.fail(message)
 
 
+@pytest.mark.parametrize("asns, valid", [
+    ([65002], True), ([65002, 65002], True), ([65002, 65003], False), ([65001, 65001], False),
+])
+def test_shared_member_scenario_requires_one_common_peer_as(setup_functions, asns, valid):
+    dut = {"member": 65001, "identifier": 65000, "peers": {65002, 65003}}
+    peers = [{"name": str(index), "asn": asn, "bgp": {"member": asn, "identifier": 65000, "peers": {65001}}}
+             for index, asn in enumerate(asns)]
+    validate = setup_functions["_validate_scenario"]
+    if valid:
+        assert validate("confed_shared_member", dut, peers) == dut
+    else:
+        with pytest.raises((AssertionError, pytest.fail.Exception), match="share one member-AS"):
+            validate("confed_shared_member", dut, peers)
+
+
 @pytest.fixture
 def setup_functions():
     namespace = {

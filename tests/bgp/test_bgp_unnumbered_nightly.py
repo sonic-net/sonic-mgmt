@@ -15,6 +15,11 @@ from tests.common.utilities import wait_until
 
 
 pytestmark = [pytest.mark.topology("m1", "lma", "uma", "lt2", "ft2")]
+# Every LT2 has the same member AS, so LT2-to-LT2 transit relies on allowas-in at the LT2 peers.
+FT2_PATHS = ("confed_shared_member", (
+    (("LT2", True),), (("LT2", False),),
+    (("LT2", True), ("LT2", True)), (("LT2", True), ("LT2", False)),
+))
 PROFILES = {
     "m1-128_unnumber": ("plain", ((("ma", True), ("m0", False)),)),
     "lma_unnumber": ("confed_boundary", tuple(
@@ -26,8 +31,8 @@ PROFILES = {
         (("FT2", downstream), ("UT2", upstream))
         for upstream, downstream in ((True, False), (False, True), (True, True))
     )),
-    "ft2-64_unnumber": ("confed_internal", ((("LT2", True),), (("LT2", False),))),
-    "ft2-cpo-16_unnumber": ("confed_internal", ((("LT2", True),), (("LT2", False),))),
+    "ft2-64_unnumber": FT2_PATHS,
+    "ft2-cpo-16_unnumber": FT2_PATHS,
 }
 
 
@@ -38,7 +43,7 @@ def _nightly_paths(properties, groups):
         path = []
         for role, unnumbered in group:
             candidates = sorted(name for name, cfg in properties["configuration"].items()
-                                if name in properties["topology"]["VMs"]
+                                if name in properties["topology"]["VMs"] and name not in path
                                 and (role in cfg["properties"] or name.endswith(role))
                                 and (name in names) == unnumbered)
             mode = "unnumbered" if unnumbered else "numbered"

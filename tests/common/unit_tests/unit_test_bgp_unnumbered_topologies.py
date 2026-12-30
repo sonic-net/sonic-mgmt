@@ -162,6 +162,28 @@ def test_mixed_uma_rwa_and_mb_redistribute_static_defaults(profile, name, asn, i
         assert f"  neighbor {ipv6_peer} activate\n" in config
 
 
+@pytest.mark.parametrize("base", ["ft2-64", "ft2-cpo-16"])
+def test_mixed_ft2_lt2_peers_accept_their_shared_member_as(base):
+    profile = f"{base}_unnumber"
+    variant = yaml.safe_load((ANSIBLE / "vars" / f"topo_{profile}.yml").read_text())
+    for name, host in variant["configuration"].items():
+        config = _render_eos_template(base, profile, variant, name)
+        addresses, = host["bgp"]["peers"].values()
+        recipients = set(addresses)
+        if name in variant["bgp_unnumbered_peers"]:
+            config = render_eos(config, host)
+            recipients = {"SONIC_UNNUMBERED"}
+        assert set(re.findall(r"^ neighbor (\S+) allowas-in 1$", config, re.MULTILINE)) == recipients
+        assert config.count("allowas-in") == len(recipients)
+
+
+@pytest.mark.parametrize("base, profile", [("ft2-cpo-16", "ft2-cpo-16"), ("lt2-p32o64", "lt2-p32o64_unnumber")])
+def test_allowas_in_is_scoped_to_mixed_ft2(base, profile):
+    topology = yaml.safe_load((ANSIBLE / "vars" / f"topo_{profile}.yml").read_text())
+    for name in topology["topology"]["VMs"]:
+        assert "allowas-in" not in _render_eos_template(base, profile, topology, name)
+
+
 @pytest.mark.parametrize("ra_config", ["ipv6 nd ra disabled", "ipv6 nd ra suppress", "no ipv6 nd ra disabled"])
 def test_cEOS_enables_ra_only_on_the_selected_interface(ra_config):
     host = {
@@ -206,8 +228,8 @@ def test_unnumbered_override_preserves_existing_ports_and_rejects_missing_refere
              ("UMA", "M3"): {(True, False), (False, True), (True, True)}}),
     ("uma", {("LMA", "M1"): {(True, False), (False, False)}}),
     ("lt2-p32o64", {("FT2", "UT2"): {(True, False), (False, True), (True, True)}}),
-    ("ft2-64", {("LT2",): {(True,), (False,)}}),
-    ("ft2-cpo-16", {("LT2",): {(True,), (False,)}}),
+    ("ft2-64", {("LT2",): {(True,), (False,)}, ("LT2", "LT2"): {(True, True), (True, False)}}),
+    ("ft2-cpo-16", {("LT2",): {(True,), (False,)}, ("LT2", "LT2"): {(True, True), (True, False)}}),
 ])
 def test_nightly_ping_matrix_uses_deployed_peer_modes(base, expected):
     profile = f"{base}_unnumber"
@@ -216,11 +238,13 @@ def test_nightly_ping_matrix_uses_deployed_peer_modes(base, expected):
     nodes = [node for node in ast.parse(source.read_text()).body
              if isinstance(node, ast.FunctionDef) and node.name == "_nightly_paths"
              or isinstance(node, ast.Assign)
-             and any(isinstance(target, ast.Name) and target.id == "PROFILES" for target in node.targets)]
+             and any(isinstance(target, ast.Name) and target.id in ("FT2_PATHS", "PROFILES")
+                     for target in node.targets)]
     namespace = {"pytest_assert": lambda condition, message: None if condition else pytest.fail(message)}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
     paths = namespace["_nightly_paths"](topology, namespace["PROFILES"][profile][1])
     modes = set(topology["bgp_unnumbered_peers"])
+    assert all(len(set(path)) == len(path) for path in paths)
     observed = {}
     for path in paths:
         roles = tuple(re.sub(r"^(?:ARISTA|VM)\d+", "", name) for name in path)

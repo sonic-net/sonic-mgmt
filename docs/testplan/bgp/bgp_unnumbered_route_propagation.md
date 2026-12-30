@@ -286,6 +286,11 @@ In `uma_unnumber`, the numbered RWA and MB peers install IPv4 and IPv6 static
 defaults to Null0 in the default VRF and advertise them to UMA using
 `redistribute static` under BGP AS `65200` and `65400`, respectively.
 
+In the mixed FT2 profiles, every LT2 peer accepts one occurrence of its own AS
+with `allowas-in 1`, because all LT2 peers share one member AS and would
+otherwise drop each other's routes received through FT2. Numbered peers set it
+per neighbor and unnumbered peers set it on the `SONIC_UNNUMBERED` peer group.
+
 ### Hardware validation status
 
 - `m1-128_unnumber`: Mixed-topology nightly passed on hardware (`1 passed`).
@@ -329,9 +334,11 @@ and checks the expected routing path for these representative cases:
 | UMA | LMA to M1 | Unnumbered / numbered and numbered / numbered; M1 stays numbered |
 | LT2 | FT2 to UT2 | Unnumbered / numbered, numbered / unnumbered, unnumbered / unnumbered |
 | FT2 | DUT to LT2 | One unnumbered LT2 and one numbered LT2, tested separately |
+| FT2 | LT2 to LT2 | Unnumbered / unnumbered and unnumbered / numbered |
 
-There are no same-role peer-to-peer pings. M0 remains numbered in this M1
-topology, and FT2 has no second peer role for transit. Confed tests preserve
+FT2 has only LT2 peers, so its transit check uses two different LT2 peers and
+depends on `allowas-in 1` at both. Other profiles have no same-role
+peer-to-peer pings. M0 remains numbered in this M1 topology. Confed tests preserve
 the existing policy checks, including validated default-route forwarding at
 the boundary.
 

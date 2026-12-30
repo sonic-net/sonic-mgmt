@@ -265,7 +265,7 @@ def _bgp_config(text, device):
 
 def _validate_scenario(scenario, dut, peers):
     pytest_assert(
-        scenario in ("plain", "confed_internal", "confed_boundary", "confed_internal_dual"),
+        scenario in ("plain", "confed_internal", "confed_boundary", "confed_internal_dual", "confed_shared_member"),
         "Unknown unnumbered test scenario: {}".format(scenario),
     )
     for peer in peers:
@@ -274,10 +274,16 @@ def _validate_scenario(scenario, dut, peers):
             "{}: CONFIG_DB remote ASN does not match endpoint router ASN".format(peer["name"]),
         )
     selected_asns = {peer["asn"] for peer in peers}
-    pytest_assert(
-        len(selected_asns | {dut["member"]}) == len(peers) + 1,
-        "Selected devices must have distinct ASNs (member-ASes inside a confederation)",
-    )
+    if scenario == "confed_shared_member":
+        pytest_assert(
+            len(selected_asns) == 1 and dut["member"] not in selected_asns,
+            "Selected peers must share one member-AS that differs from the DUT member-AS",
+        )
+    else:
+        pytest_assert(
+            len(selected_asns | {dut["member"]}) == len(peers) + 1,
+            "Selected devices must have distinct ASNs (member-ASes inside a confederation)",
+        )
     if scenario == "plain":
         pytest_assert(
             dut["identifier"] is None and all(peer["bgp"]["identifier"] is None for peer in peers),
@@ -286,7 +292,7 @@ def _validate_scenario(scenario, dut, peers):
         return None
 
     pytest_assert(dut["identifier"] is not None, "Confed scenario requires a DUT confederation identifier")
-    internal_peers = peers if scenario in ("confed_internal", "confed_internal_dual") else peers[:1]
+    internal_peers = peers[:1] if scenario == "confed_boundary" else peers
     for peer in internal_peers:
         pytest_assert(
             peer["bgp"]["identifier"] == dut["identifier"],
