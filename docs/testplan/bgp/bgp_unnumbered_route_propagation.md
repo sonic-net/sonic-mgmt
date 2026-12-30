@@ -301,9 +301,9 @@ Numbered peers set both per neighbor and unnumbered peers set both on the
 - `m1-128_unnumber`: Mixed-topology nightly passed on hardware (`1 passed`).
 - `lma_unnumber`: Mixed-topology nightly passed on hardware (`1 passed`) with
   lab-applied UMA Loopback communities and default advertisements. After
-  redeployment from the updated template, the nightly reached BGP recovery
-  verification but failed a post-recovery IPv4 ping check (19/20 replies).
-  A clean post-redeployment pass is still pending.
+  redeployment from the updated template, the first nightly failed a
+  post-recovery IPv4 ping check (19/20 replies) and a later rerun passed. The
+  cause of the single lost reply was not identified.
 - `uma_unnumber`: Mixed-topology nightly passed on hardware (`1 passed`) with
   lab-applied RWA and MB default advertisements. The run verified dual-stack
   LMA-to-M1 transit through UMA in both LMA link modes. A nightly run after
