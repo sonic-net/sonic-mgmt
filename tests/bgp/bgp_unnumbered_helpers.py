@@ -83,6 +83,19 @@ def _link_addresses(duthost, interface):
     }
 
 
+def _dut_loopback(duthost, facts, version):
+    """Return the DUT Loopback0 address and the prefix that bgpcfgd advertises for it."""
+    matches = [address for address in _link_addresses(duthost, "Loopback0")
+               if address.version == version and not address.is_link_local]
+    pytest_assert(len(matches) == 1, "Direct verification requires one DUT Loopback0 address per AF")
+    ip = matches[0]
+    metadata = facts.get("DEVICE_METADATA", {}).get("localhost", {})
+    # SONiC advertises IPv6 Loopback0 as /64 unless this knob requests the host route.
+    host_route = version == 4 or metadata.get("bgp_adv_lo_prefix_as_128") == "true"
+    prefix = ipaddress.ip_network("{}/{}".format(ip, ip.max_prefixlen if host_route else 64), strict=False)
+    return str(ip), str(prefix)
+
+
 def _best_paths(route):
     return [
         path for path in route.get("paths", [])

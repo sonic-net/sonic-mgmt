@@ -5,7 +5,7 @@ import re
 import pytest
 
 from tests.bgp.bgp_unnumbered_helpers import (
-    INTERVAL, TIMEOUT, _address, _best_paths, _is_address, _link_addresses, _loopback,
+    INTERVAL, TIMEOUT, _address, _best_paths, _dut_loopback, _is_address, _loopback,
     _open_neighbors, _read_transit, _vtysh_json, check_confed_as_presentation,
     check_confed_path_propagation, check_loopback_reachability,
 )
@@ -214,10 +214,7 @@ def test_bgp_unnumbered_nightly(request):
                 if view["confed"]:
                     check_confed_as_presentation(dut, view, version)
                 if len(pair) == 1:
-                    loopback, = [addr for addr in _link_addresses(dut, "Loopback0")
-                                 if addr.version == version and not addr.is_link_local]
-                    loopbacks = {version: (str(loopback), f"{loopback}/{loopback.max_prefixlen}")}
-                    _verify_direct(dut, view, loopbacks, version)
+                    _verify_direct(dut, view, {version: _dut_loopback(dut, facts, version)}, version)
                 else:
                     check_loopback_reachability(dut, view, version)
                     if view["confed"]:

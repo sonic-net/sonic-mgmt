@@ -288,8 +288,13 @@ defaults to Null0 in the default VRF and advertise them to UMA using
 
 In the mixed FT2 profiles, every LT2 peer accepts one occurrence of its own AS
 with `allowas-in 1`, because all LT2 peers share one member AS and would
-otherwise drop each other's routes received through FT2. Numbered peers set it
-per neighbor and unnumbered peers set it on the `SONIC_UNNUMBERED` peer group.
+otherwise drop each other's routes received through FT2. All LT2 peers also
+advertise the same synthetic prefixes, so `route-map FROM_FT2 in` accepts only
+routes originated by the FT2 or LT2 member AS, such as their Loopbacks. Without
+it, LT2 peers can replace and withdraw their own copies of the synthetic
+prefixes, causing continuous route oscillation on the DUT.
+Numbered peers set both per neighbor and unnumbered peers set both on the
+`SONIC_UNNUMBERED` peer group.
 
 ### Hardware validation status
 

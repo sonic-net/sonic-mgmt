@@ -7,8 +7,8 @@ import secrets
 import pytest
 
 from tests.bgp.bgp_unnumbered_helpers import (
-    INTERVAL, PING_COUNT, TIMEOUT, _assert_ping_statistics, _bgp_config, _check_confed_export, _eos_uses_dut,
-    _is_address, _link_addresses, _open_neighbors, _read_transit, _route_uses_peer, _sessions_ready,
+    INTERVAL, PING_COUNT, TIMEOUT, _assert_ping_statistics, _bgp_config, _check_confed_export, _dut_loopback,
+    _eos_uses_dut, _is_address, _open_neighbors, _read_transit, _route_uses_peer, _sessions_ready,
     _vtysh, _vtysh_json, check_confed_as_presentation, check_confed_path_propagation,
     check_loopback_reachability, check_unnumbered_session,
 )
@@ -182,14 +182,7 @@ def test_bgp_unnumbered_by_role(request, role_bgp_trial):
             scenario = "confed_boundary"
     if role == "mgmtleafrouter" or (role == "lowermgmtaggregator" and not preconfigured_lma):
         pytest_assert(not modes[list(modes)[1]], "The selected transit link must remain numbered")
-    loopbacks = {}
-    if len(modes) == 1:
-        addresses = _link_addresses(dut, "Loopback0")
-        for version in (4, 6):
-            matches = [address for address in addresses if address.version == version and not address.is_link_local]
-            pytest_assert(len(matches) == 1, "Direct verification requires one DUT Loopback0 address per AF")
-            ip = matches[0]
-            loopbacks[version] = str(ip), "{}/{}".format(ip, ip.max_prefixlen)
+    loopbacks = {version: _dut_loopback(dut, facts, version) for version in (4, 6)} if len(modes) == 1 else {}
 
     original = modes.copy()
 

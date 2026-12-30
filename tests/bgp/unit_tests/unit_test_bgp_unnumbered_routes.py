@@ -26,6 +26,22 @@ def test_confed_peers_accepts_frr_and_eos_list_formats(peers):
     }
 
 
+@pytest.mark.parametrize("version, knob, expected", [
+    (4, None, ("10.1.0.32", "10.1.0.32/32")),
+    (6, None, ("fc00:1::32", "fc00:1::/64")),
+    (6, "false", ("fc00:1::32", "fc00:1::/64")),
+    (6, "true", ("fc00:1::32", "fc00:1::32/128")),
+])
+def test_dut_loopback_uses_the_advertised_prefix(version, knob, expected):
+    node, = [node for node in ast.parse(MODULE.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name == "_dut_loopback"]
+    addresses = {ipaddress.ip_address(value) for value in ("10.1.0.32", "fc00:1::32", "fe80::1")}
+    namespace = {"ipaddress": ipaddress, "pytest_assert": Mock(), "_link_addresses": Mock(return_value=addresses)}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(MODULE), "exec"), namespace)
+    localhost = {} if knob is None else {"bgp_adv_lo_prefix_as_128": knob}
+    assert namespace["_dut_loopback"](None, {"DEVICE_METADATA": {"localhost": localhost}}, version) == expected
+
+
 @pytest.fixture
 def route_uses_peer():
     names = {"_address", "_best_paths", "_route_uses_peer"}

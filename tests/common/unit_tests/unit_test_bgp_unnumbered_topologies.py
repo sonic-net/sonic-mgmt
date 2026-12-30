@@ -175,13 +175,22 @@ def test_mixed_ft2_lt2_peers_accept_their_shared_member_as(base):
             recipients = {"SONIC_UNNUMBERED"}
         assert set(re.findall(r"^ neighbor (\S+) allowas-in 1$", config, re.MULTILINE)) == recipients
         assert config.count("allowas-in") == len(recipients)
+        # Accepting the synthetic prefixes back from FT2 makes LT2 peers withdraw their own copies and oscillate.
+        dut_asn, = host["bgp"]["peers"]
+        assert config.count(
+            f"\nip as-path access-list FT2_LT2_ORIGIN permit _{host['bgp']['asn']}_$\n"
+            f"ip as-path access-list FT2_LT2_ORIGIN permit _{dut_asn}_$\n!\n"
+            "route-map FROM_FT2 permit 10\n match as-path FT2_LT2_ORIGIN\n!\nrouter bgp "
+        ) == 1
+        assert set(re.findall(r"^ neighbor (\S+) route-map FROM_FT2 in$", config, re.MULTILINE)) == recipients
 
 
 @pytest.mark.parametrize("base, profile", [("ft2-cpo-16", "ft2-cpo-16"), ("lt2-p32o64", "lt2-p32o64_unnumber")])
 def test_allowas_in_is_scoped_to_mixed_ft2(base, profile):
     topology = yaml.safe_load((ANSIBLE / "vars" / f"topo_{profile}.yml").read_text())
     for name in topology["topology"]["VMs"]:
-        assert "allowas-in" not in _render_eos_template(base, profile, topology, name)
+        config = _render_eos_template(base, profile, topology, name)
+        assert not any(token in config for token in ("allowas-in", "FROM_FT2"))
 
 
 @pytest.mark.parametrize("ra_config", ["ipv6 nd ra disabled", "ipv6 nd ra suppress", "no ipv6 nd ra disabled"])
