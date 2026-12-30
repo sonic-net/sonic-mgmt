@@ -5,6 +5,7 @@
 | Rev | Date       | Author         | Change Description           |
 | --- | ---------- | -------------- | ---------------------------- |
 | 0.1 | 12/22/2026 | Khozema Miyaji | Initial version of test plan |
+| 0.2 | 12/30/2026 | Khozema Miyaji | Issue links in N1, N3 and Q6; TC-3.1 runs first and expects no `ERR` line; TC-4.2 and TC-4.5 reload commands; log analyzer ignore lists |
 
 ## Table of Contents
 
@@ -194,14 +195,16 @@ cases of the existing plan. It reuses their fixtures and helpers for the hardwar
 
 ## Current Implementation Notes
 
-These notes were found while reading the code for this plan. None is filed as an issue yet; the plan asserts the
+These notes were found while reading the code for this plan. N1 is tracked in
+[sonic-utilities issue 5242](https://github.com/sonic-net/sonic-utilities/issues/5242) and N3 in
+[sonic-buildimage issue 31679](https://github.com/sonic-net/sonic-buildimage/issues/31679); the plan asserts the
 current code and marks the cases that would change.
 
 | # | Note | Evidence | Effect on this plan |
 | - | ---- | -------- | ------------------- |
-| N1 | Gap: on a multi-ASIC system `config switch-trimming global` checks the host STATE_DB, which has no `SWITCH_CAPABILITY|switch` written by an orchagent, so it fails with `operation is not supported`; it would also write only the host CONFIG_DB (derived from code, not run). | B12; capability writer B8 runs in each ASIC orchagent | Multi-ASIC out of scope; Open question Q6 |
+| N1 | Gap: on a multi-ASIC system `config switch-trimming global` checks the host STATE_DB, which has no `SWITCH_CAPABILITY|switch` written by an orchagent, so it fails with `operation is not supported`; it would also write only the host CONFIG_DB (derived from code, not run). Tracked in [sonic-utilities issue 5242](https://github.com/sonic-net/sonic-utilities/issues/5242). | B12; capability writer B8 runs in each ASIC orchagent | Multi-ASIC out of scope; Open question Q6 |
 | N2 | orchagent accepts `DYNAMIC` or `Dynamic` (B3), but the CLI (B9) and YANG (B13) accept only `dynamic`. A value written with `sonic-db-cli` or in `config_db.json` can program the dynamic mode while the CONFIG_DB content fails YANG. GCU validates the whole target configuration, so a later unrelated `apply-patch` is expected to fail on it (derived from code, not run). | B3, B13 | TC-3.6 asserts the current orchagent result; TC-2.2 the YANG result; Q5 |
-| N3 | A SET that fails part-way leaves the fields before the failure programmed in SAI (B5). Example: on VPP, `size` changed together with `queue_index` = `dynamic` changes the size in SAI and is still reported as `diverged`. | B5, B15 | TC-3.7 step 3 checks it |
+| N3 | A SET that fails part-way leaves the fields before the failure programmed in SAI (B5). Example: on VPP, `size` changed together with `queue_index` = `dynamic` changes the size in SAI and is still reported as `diverged`. orchagent's cache keeps the old values of those fields, so a later SET that writes them back is skipped ([sonic-buildimage issue 31679](https://github.com/sonic-net/sonic-buildimage/issues/31679); the open fix [sonic-swss PR 5359](https://github.com/sonic-net/sonic-swss/pull/5359) records each field after its SAI write and keeps the applied fields). | B5, B15 | TC-3.7 step 3 checks it (the same result with and without the fix); the restore reloads instead of writing values back |
 | N4 | There is no feedback of a rejected configuration outside syslog: `show switch-trimming global` prints `dynamic` even when orchagent rejected it (B11). | B5, B11 | TC-3.7 records it |
 | N5 | After STATIC to DYNAMIC, ASIC_DB keeps `SAI_SWITCH_ATTR_PACKET_TRIM_QUEUE_INDEX`, which is `@validonly` in STATIC mode (B2, B4). After a warm reboot, a new orchagent sets only the mode; the old index stays in the restored view. How syncd's view comparison treats the extra attribute is not derived here. | B2, B4 | TC-4.4 records it; Q4 |
 | N6 | The existing plan names the keyword `--queue auto`; the code has no `auto`. | [Packet_Trimming_Testplan.md L138](https://github.com/sonic-net/sonic-mgmt/blob/bfbbc14dc803c5a1550c9f211d2e436a560c463b/docs/testplan/Packet_Trimming_Testplan.md?plain=1#L138), B3, B9 | Documentation only |
@@ -271,12 +274,16 @@ and 6 on KVM `vs`. TC-4.2 aborts before any restart.
 
 - `trim_attrs()`: `sonic-db-cli ASIC_DB hgetall ASIC_STATE:SAI_OBJECT_TYPE_SWITCH:<oid>` filtered to
   `SAI_SWITCH_ATTR_PACKET_TRIM_*`. The switch OID is read once per boot. A missing switch key fails the case.
-- `trim_log(marker)`: the lines of `/var/log/syslog` after a loganalyzer marker that contain `orchagent` and one of
-  `switch trimming`, `queue resolution mode`, or `Failed to parse field(` (the parser errors of
+- `trim_log(marker)`: the `ERR` lines of `/var/log/syslog` after a loganalyzer marker with the tag
+  `swss#orchagent` that contain one of `switch trimming`, `queue resolution mode`, or `Failed to parse field(` (the
+  parser errors of
   [helper.cpp L153-L185](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/orchagent/switch/trimming/helper.cpp#L153-L185),
   for example `Failed to parse field(queue_index): ...` and `Failed to parse field(queue_index): empty value is
   prohibited`). All expected lines are `SWSS_LOG_ERROR`, which is above the default `NOTICE` level, so they reach
-  syslog.
+  syslog. The `NOTICE` lines `Set switch trimming in SAI` and `Switch trimming in SAI is up-to-date`
+  ([switchorch.cpp L1474-L1479, L1514](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/orchagent/switchorch.cpp#L1474-L1479))
+  also contain `switch trimming` and are not returned. The cases that expect `ERR` lines add them to the log
+  analyzer ignore list (see [Automation Notes](#automation-notes)).
 - `queue_tx(port)`: `show queue counters <port> --all --json`. Per `UC<n>`: `totalpacket`, and where the platform
   supports queue-level trim counters, `trimsentpacket` and `trimdroppacket`
   ([`get_queue_trim_counters_json()` L3222](https://github.com/sonic-net/sonic-mgmt/blob/bfbbc14dc803c5a1550c9f211d2e436a560c463b/tests/packet_trimming/packet_trimming_helper.py#L3222),
@@ -436,15 +443,18 @@ All cases of this section write CONFIG_DB with the CLI unless the step says `son
 
 Runs on: KVM `vs`, HW.
 
-- **Precondition:** this case needs a DUT where `SWITCH_TRIMMING|GLOBAL` does not exist at module start, or runs
-  after a `config reload` from a saved configuration without the row. On the hardware DUT the existing fixtures add
-  the row, so this case runs before them and is skipped (with the row content in the reason) when the row exists.
+- **Precondition:** this case needs a DUT where `SWITCH_TRIMMING|GLOBAL` does not exist at module start. TC-1.2
+  step 1 writes the row, and orchagent cannot remove it (B1, B5), so this case is the first test function of
+  `test_packet_trimming_dynamic_queue_config.py`, before TC-1.1. It is gated by the STATE_DB read at module start
+  and is skipped (with the row content in the reason) only when the row exists at module start.
 - **Steps:** `config switch-trimming global --queue dynamic`; read the row and `trim_attrs()`.
 - **Expected:** the row has only `queue_index` = `dynamic`. `trim_attrs()` has
   `SAI_SWITCH_ATTR_PACKET_TRIM_QUEUE_RESOLUTION_MODE` = `SAI_PACKET_TRIM_QUEUE_RESOLUTION_MODE_DYNAMIC` and no
   `SAI_SWITCH_ATTR_PACKET_TRIM_QUEUE_INDEX`, `..._SIZE` or `..._DSCP_*`: a SET with one field programs one attribute
-  (B3, B4, B5). `trim_log()` has no line. The time until ASIC_DB changes is recorded and sets `T_NEG`.
-- **Fails when:** the mode is not set, other attributes appear, or an error is logged.
+  (B3, B4, B5). `trim_log()` has no `ERR` line; the `NOTICE` line `Set switch trimming in SAI`
+  ([switchorch.cpp L1514](https://github.com/sonic-net/sonic-swss/blob/7bccf36f21bad27895f52c6872675f07a3640fb5/orchagent/switchorch.cpp#L1514))
+  is expected. The time until ASIC_DB changes is recorded and sets `T_NEG`.
+- **Fails when:** the mode is not set, other attributes appear, or an `ERR` line is logged.
 
 #### TC-3.2 Static to dynamic keeps the index
 
@@ -561,7 +571,11 @@ Runs on: KVM `vs`, HW; master and 202611 only. On 202605 and 202511 a reload wit
 
 - **Steps:** Edit `/etc/sonic/config_db.json` so that `SWITCH_TRIMMING.GLOBAL` is `{"size": "<SIZE>", "dscp_value":
   "<DSCP_SYM>", "queue_index": "dyn"}`. Record the running `SWITCH_TRIMMING|GLOBAL` row and the `StartedAt` time of
-  the `swss` container (`docker inspect -f '{{.State.StartedAt}}' swss`). Run `config reload -y`.
+  the `swss` container (`docker inspect -f '{{.State.StartedAt}}' swss`). Run `config reload -y` directly with
+  `duthost.shell(..., module_ignore_errors=True)`, not with the `config_reload()` helper: the helper adds `-f` when
+  `config reload -h` lists it
+  ([config_reload.py L137-L141, L448-L457](https://github.com/sonic-net/sonic-mgmt/blob/bfbbc14dc803c5a1550c9f211d2e436a560c463b/tests/common/config_reload.py#L137-L141)),
+  and `-f` skips the check under test (B19).
 - **Expected:** the command exits with 1 and its output contains `fails YANG validation` and `Aborted!` (B19, B13:
   `dyn` is neither `uint8` nor `dynamic`). The running row and the `swss` `StartedAt` time are unchanged: no service
   was stopped.
@@ -595,8 +609,13 @@ Runs on: KVM `vs` (the t0 KVM job already runs `test_advanced_reboot.py::test_wa
 
 Runs on: KVM `vs`, HW; all four branches.
 
-- **Steps:** Edit the saved file as in TC-4.2. Run `config reload -y -f` (on master and 202611 `-f` skips the YANG
-  check of the default file, B19; on 202605 and 202511 `config reload -y` behaves the same).
+- **Steps:** Edit the saved file as in TC-4.2. Reload with `config_reload(duthost, safe_reload=True,
+  yang_validate=False)`. The helper runs `config reload -y -f` on all four branches (on master and 202611 `-f` skips
+  the YANG check of the default file, B19; on 202605 and 202511 the default file is not checked anyway). With the
+  default `yang_validate=True` the helper then applies an empty GCU patch, which fails while CONFIG_DB has
+  `queue_index` = `dyn`, so the helper would fail with `Yang validation failed after config_reload` on a correct DUT
+  ([config_reload.py L540-L544](https://github.com/sonic-net/sonic-mgmt/blob/bfbbc14dc803c5a1550c9f211d2e436a560c463b/tests/common/config_reload.py#L540-L544),
+  [multi_asic.py L990-L1002](https://github.com/sonic-net/sonic-mgmt/blob/bfbbc14dc803c5a1550c9f211d2e436a560c463b/tests/common/devices/multi_asic.py#L990-L1002)).
 - **Expected:** the reload completes, `swss`, `syncd` and `bgp` are `active`, the row is loaded as written,
   `trim_log()` has `Failed to parse field(queue_index)`, and the switch object has no trim attribute: the whole SET
   is dropped (B3), so `size` is not applied either.
@@ -759,6 +778,26 @@ master and 202611 (B15); multi-ASIC has no usable CLI (N1).
   (B19). Section 4 and TC-3.1 change the whole DUT state and are separate test functions so that a skip or a mark
   covers one check only.
 - Add the control-plane module to the `t0` job and the `t0-vpp` job of `.azure-pipelines/pr_test_scripts.yaml`.
+- Log analyzer: both new modules keep the autouse `loganalyzer` fixture enabled (the existing GCU modules disable it
+  for the whole module,
+  [test_packet_trimming_config_symmetric.py L9-L14](https://github.com/sonic-net/sonic-mgmt/blob/bfbbc14dc803c5a1550c9f211d2e436a560c463b/tests/packet_trimming/test_packet_trimming_config_symmetric.py#L9-L14)).
+  It fails a case on every new line with ` ERR `
+  ([loganalyzer_common_match.txt L6](https://github.com/sonic-net/sonic-mgmt/blob/bfbbc14dc803c5a1550c9f211d2e436a560c463b/ansible/roles/test/files/tools/loganalyzer/loganalyzer_common_match.txt#L6)),
+  and the common ignore list has only the trimming capability query errors
+  ([loganalyzer_common_ignore.txt L441-L452](https://github.com/sonic-net/sonic-mgmt/blob/bfbbc14dc803c5a1550c9f211d2e436a560c463b/ansible/roles/test/files/tools/loganalyzer/loganalyzer_common_ignore.txt#L441-L452)).
+  A case that expects `ERR` lines adds exactly these regexes to `loganalyzer[duthost.hostname].ignore_regex` before
+  its first step, so any other `ERR` line still fails it:
+  - TC-2.2, TC-4.2 (GCU `validate_patch()` and `config_file_yang_validation()` call `loadData()` without `quiet`,
+    sonic-utilities
+    [generic_config_updater/main.py L195-L244](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/generic_config_updater/main.py#L195-L244),
+    [config/main.py L1923-L1953](https://github.com/sonic-net/sonic-utilities/blob/02bbb60e76b013e0bfbadec35d257444a2d68f0f/config/main.py#L1923-L1953)):
+    `.* ERR sonic_yang: Data Loading Failed.*`
+  - TC-3.5: `.* ERR swss#orchagent: .*Failed to remove switch trimming queue configuration: operation is not supported.*`
+    and `.* ERR swss#orchagent: .*Failed to set switch trimming: ASIC and CONFIG DB are diverged.*`
+  - TC-3.6, TC-4.5: `.* ERR swss#orchagent: .*Failed to parse field\(queue_index\): .*`
+  - TC-3.7: `.* ERR swss#orchagent: .*Failed to validate queue resolution mode: value\(SAI_PACKET_TRIM_QUEUE_RESOLUTION_MODE_DYNAMIC\) is not supported.*`,
+    `.* ERR swss#orchagent: .*Failed to validate switch trimming queue mode: capability is not supported.*` and
+    `.* ERR swss#orchagent: .*Failed to set switch trimming: ASIC and CONFIG DB are diverged.*`
 - Capability gating reads STATE_DB at module start; it never infers support from the HWSKU.
 
 ## Open Questions for Reviewers
@@ -770,7 +809,7 @@ master and 202611 (B15); multi-ASIC has no usable CLI (N1).
 | Q3 | Which hardware SKUs advertise `DYNAMIC` today (Mellanox SN5640, Arista 7060X6)? Without one, section 5 cannot run. |
 | Q4 | After STATIC then DYNAMIC and a warm reboot, the restored ASIC_DB has `SAI_SWITCH_ATTR_PACKET_TRIM_QUEUE_INDEX`, which the new orchagent never sets. Does syncd's view comparison keep it, remove it, or set it to the default 0 while the mode is DYNAMIC (N5)? |
 | Q5 | Should orchagent accept only `dynamic`, like the CLI and YANG (N2)? |
-| Q6 | Should the trimming CLI get a `-n` option for multi-ASIC (N1), and should this plan then add multi-ASIC rows? |
+| Q6 | Should the trimming CLI get a `-n` option for multi-ASIC (N1, [sonic-utilities issue 5242](https://github.com/sonic-net/sonic-utilities/issues/5242)), and should this plan then add multi-ASIC rows? |
 
 ## References
 
