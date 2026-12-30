@@ -320,7 +320,8 @@ class GenerateGoldenConfigDBModule(object):
         ori_config_db["FEATURE"]["dhcp_server"]["state"] = "enabled"
         gold_config_db = {
             "FEATURE": copy.deepcopy(ori_config_db["FEATURE"]),
-            "PORT": copy.deepcopy(ori_config_db["PORT"])
+            "PORT": copy.deepcopy(ori_config_db["PORT"]),
+            "VLAN": copy.deepcopy(ori_config_db.get("VLAN", {}))
         }
 
         # Generate dhcp_server related configuration
