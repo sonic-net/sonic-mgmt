@@ -373,7 +373,9 @@ def cancel_scheduled_ssh_accept_rule(duthost):
     Returns:
         None.
     """
-    duthost.command("systemctl stop {0}.timer {0}.service".format(SSH_ACCEPT_UNIT), module_ignore_errors=True)
+    # A failed unit stays loaded, and systemd-run refuses its name then. So reset it too.
+    duthost.shell("systemctl stop {0}.timer {0}.service; systemctl reset-failed {0}.timer {0}.service"
+                  .format(SSH_ACCEPT_UNIT), module_ignore_errors=True)
 
 
 def insert_ssh_accept_rule(duthost):
@@ -1118,6 +1120,9 @@ def generate_scale_rules(duthost, ip_type):
     # add ACCEPT rule for SSH to make sure testbed access
     insert_ssh_accept_rule(duthost)
     cancel_scheduled_ssh_accept_rule(duthost)
+    if ip_type == "ipv6":
+        # On a slow DUT, the timer can fire before it is canceled. The IPv6 test does not expect the rule of the timer.
+        duthost.command("ip6tables -D INPUT -p tcp -m tcp --dport 22 -j ACCEPT", module_ignore_errors=True)
 
 
 def verify_cacl_show_acl_rule(duthost, acl_file):
