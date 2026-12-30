@@ -27,6 +27,7 @@ PROFILES = {
         for upstream, downstream in ((True, False), (False, True), (True, True))
     )),
     "ft2-64_unnumber": ("confed_internal", ((("LT2", True),), (("LT2", False),))),
+    "ft2-cpo-16_unnumber": ("confed_internal", ((("LT2", True),), (("LT2", False),))),
 }
 
 

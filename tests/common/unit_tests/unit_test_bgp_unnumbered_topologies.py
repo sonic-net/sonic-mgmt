@@ -44,6 +44,7 @@ def _render_eos_template(base, profile, topology, name):
     "base, suffixes, counts",
     [
         ("ft2-64", ("LT2",), (31,)),
+        ("ft2-cpo-16", ("LT2",), (8,)),
         ("lt2-p32o64", ("UT2", "FT2"), (4, 12)),
         ("lma", ("UMA", "M2", "M3"), (1, 1, 1)),
         ("uma", ("LMA",), (2,)),
@@ -206,6 +207,7 @@ def test_unnumbered_override_preserves_existing_ports_and_rejects_missing_refere
     ("uma", {("LMA", "M1"): {(True, False), (False, False)}}),
     ("lt2-p32o64", {("FT2", "UT2"): {(True, False), (False, True), (True, True)}}),
     ("ft2-64", {("LT2",): {(True,), (False,)}}),
+    ("ft2-cpo-16", {("LT2",): {(True,), (False,)}}),
 ])
 def test_nightly_ping_matrix_uses_deployed_peer_modes(base, expected):
     profile = f"{base}_unnumber"

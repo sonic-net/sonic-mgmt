@@ -243,15 +243,23 @@ def _split_as_path(path):
     return confed, normal
 
 
+def _parse_as_list(text):
+    """Expand AS lists separated by spaces or commas, including EOS ranges."""
+    asns = set()
+    for first, last in re.findall(r"(\d+)(?:-(\d+))?", text):
+        asns.update(range(int(first), int(last or first) + 1))
+    return asns
+
+
 def _bgp_config(text, device):
     member = re.search(r"^router bgp (\d+)\b", text, re.MULTILINE)
     pytest_assert(member, "Cannot identify {} local ASN".format(device))
     identifier = re.search(r"^\s*bgp confederation identifier (\d+)\s*$", text, re.MULTILINE)
-    members = re.search(r"^\s*bgp confederation peers ([\d ]+)\s*$", text, re.MULTILINE)
+    members = re.search(r"^\s*bgp confederation peers (\d[\d ,-]*)\s*$", text, re.MULTILINE)
     return {
         "member": int(member.group(1)),
         "identifier": int(identifier.group(1)) if identifier else None,
-        "peers": {int(asn) for asn in members.group(1).split()} if members else set(),
+        "peers": _parse_as_list(members.group(1)) if members else set(),
     }
 
 

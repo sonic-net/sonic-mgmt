@@ -52,7 +52,8 @@ def setup_functions():
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MODULE), "exec"), namespace)
     helpers = MODULE.with_name("bgp_unnumbered_helpers.py")
     nodes = [node for node in ast.parse(helpers.read_text()).body
-             if isinstance(node, ast.FunctionDef) and node.name in ("_bgp_config", "_validate_scenario")]
+             if isinstance(node, ast.FunctionDef)
+             and node.name in ("_parse_as_list", "_bgp_config", "_validate_scenario")]
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(helpers), "exec"), namespace)
     return namespace
 

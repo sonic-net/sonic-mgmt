@@ -11,6 +11,21 @@ import pytest
 MODULE = Path(__file__).resolve().parents[1] / "bgp_unnumbered_helpers.py"
 
 
+@pytest.mark.parametrize("peers", [
+    "4200200000 4200400000", "4200200000,4200400000", "4200200000, 4200400000", "4200200000-4200200001,4200400000",
+])
+def test_confed_peers_accepts_frr_and_eos_list_formats(peers):
+    nodes = [node for node in ast.parse(MODULE.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name in ("_parse_as_list", "_bgp_config")]
+    namespace = {"re": re, "pytest_assert": Mock()}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MODULE), "exec"), namespace)
+    config = f"router bgp 4200300000\n bgp confederation identifier 4200100000\n bgp confederation peers {peers}\n"
+    expected = {4200200000, 4200400000} | ({4200200001} if "-" in peers else set())
+    assert namespace["_bgp_config"](config, "peer") == {
+        "member": 4200300000, "identifier": 4200100000, "peers": expected,
+    }
+
+
 @pytest.fixture
 def route_uses_peer():
     names = {"_address", "_best_paths", "_route_uses_peer"}

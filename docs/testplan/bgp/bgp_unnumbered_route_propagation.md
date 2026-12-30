@@ -257,6 +257,7 @@ topologies are unchanged, and unselected links remain numbered.
 | `uma_unnumber` | First 2 LMA (`VM02LMA`, `VM03LMA`) | Last 2 LMA; M1, RWA, MB |
 | `lt2-p32o64_unnumber` | First 4 UT2 and first 12 FT2 | Last 4 UT2 and last 12 FT2; T1 |
 | `ft2-64_unnumber` | First 31 LT2 | Last 32 LT2 |
+| `ft2-cpo-16_unnumber` | First 8 LT2 | Last 8 LT2 |
 
 The split follows the YAML VM order within each role and rounds down for odd
 counts. For LMA, list only interface-BGP-capable M2/M3 peers in
