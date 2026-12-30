@@ -9,6 +9,7 @@
 | 0.3 | 12/19/2026 | Khozema Miyaji | Link the filed issues of N3, N4 and Q9 (TC-5.3, TC-6.4, TC-7.7) |
 | 0.4 | 12/21/2026 | Khozema Miyaji | Address review: `syncd`, restore and polling checks of TC-5.3 moved to the new TC-5.5 without a mark; TC-6.4 peaks about 1.9 R after each restore (182, 198, 197) and 10 or 11 polls in step 2.3; empty line after the applicability matrix |
 | 0.5 | 12/30/2026 | Khozema Miyaji | Address review: `config rate smoothing-interval` is implemented. Rates HLD row, N6, N7, scope, Q4, and Q7 corrected; new source row, CLI row, and R8 source; new TC-1.6 sets `5 rif` and checks `RATES:RIF`, the EMA update, the range, and the restore |
+| 0.6 | 12/30/2026 | Khozema Miyaji | Address review: TC-5.5 sends test traffic through `PortChannel101` during its poll check, as in TC-5.2 step 3, and uses the sampler; own matrix row with no traffic step on KVM `vs` |
 
 ## Table of Contents
 
@@ -294,7 +295,7 @@ No permanent configuration is needed. Cases that create a RIF use the scratch na
 ### Standard checks
 
 - **Counter read:** `sonic-db-cli COUNTERS_DB hgetall COUNTERS:<oid>` gives the raw integers and is the reference. The CLI is compared with it in TC-3.7.
-- **Sampler:** every read at a fixed period below 1 s (settle, TC-5.2, TC-6.1 to TC-6.4) is done by one loop that runs on the DUT in a single `duthost.shell` call (for example `redis-cli -n 2` in a `bash` loop with `date +%s.%N`, writing one line per sample to a file under the test's private directory), and the file is fetched and parsed after the loop ends. One `duthost.shell` call through Ansible takes about 0.5 to 1.5 s, so it cannot sample at 0.1 s. `COUNTERS:<oid>` and `RATES:<oid>` are read in the same `MULTI`/`EXEC` block so that both come from the same poll.
+- **Sampler:** every read at a fixed period below 1 s (settle, TC-5.2, TC-5.5, TC-6.1 to TC-6.4) is done by one loop that runs on the DUT in a single `duthost.shell` call (for example `redis-cli -n 2` in a `bash` loop with `date +%s.%N`, writing one line per sample to a file under the test's private directory), and the file is fetched and parsed after the loop ends. One `duthost.shell` call through Ansible takes about 0.5 to 1.5 s, so it cannot sample at 0.1 s. `COUNTERS:<oid>` and `RATES:<oid>` are read in the same `MULTI`/`EXEC` block so that both come from the same poll.
 - **Settle:** after the last packet, sample every 0.5 s until two samples one `POLL_INTERVAL` apart are equal, at most 10 s. A counter that is still growing after 10 s fails the test.
 - **Background check:** before the traffic step, read the counters of the RIFs under test over an idle window of the same length as the traffic step. `extra = max(10, 2 * background)` packets. Routing protocol packets to the DUT (BGP, BFD) can be counted on a RIF by some platforms.
 - **Packet check:** `N <= delta_packets <= N + extra`.
@@ -616,10 +617,10 @@ All cases in this section use the `restore_rif_flex_counter` fixture.
 
 #### TC-5.5 `syncd` keeps polling after an out-of-range poll interval
 
-**Not run on a DUT.** Runs on KVM and on any DUT, like TC-5.3. This case has no `xfail` mark: its checks hold with the current code (the value is written and then restored) and after the fix of N3 (the value is rejected and the restore changes nothing).
+**Not run on a DUT.** Runs on KVM and on any DUT, like TC-5.3. The traffic step needs the gate. This case has no `xfail` mark: its checks hold with the current code (the value is written and then restored) and after the fix of N3 (the value is rejected and the restore changes nothing).
 
-- **Steps:** Record the PID of `syncd` (`docker exec syncd pgrep -x syncd`). For each value of `99` and `30001`: run `counterpoll rif interval <value>`, log the exit code and whether `POLL_INTERVAL` was written (not checked, see TC-5.3), and restore `FLEX_COUNTER_TABLE|RIF` at once with the fixture.
-- **Expected:** after each restore, the group table has the old `POLL_INTERVAL` again, the `syncd` PID is the one recorded at the start (syncd did not restart), and on supported platforms `COUNTERS:<oid>` of `PortChannel101` changes again within 3 polls. syncd parses the value with `stoi` (sonic-sairedis `syncd/FlexCounter.cpp` [L4424-L4427](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L4424-L4427)); `99` and `30001` are valid integers for it.
+- **Steps:** Record the PID of `syncd` (`docker exec syncd pgrep -x syncd`). For each value of `99` and `30001`: run `counterpoll rif interval <value>`, log the exit code and whether `POLL_INTERVAL` was written (not checked, see TC-5.3), and restore `FLEX_COUNTER_TABLE|RIF` at once with the fixture. On supported platforms, after the restore, read `COUNTERS:<oid>` of `PortChannel101`. Then PTF sends 100 packets per second through `PortChannel101` for 3 P + 1 s, as in TC-5.2 step 3, where P is the restored `POLL_INTERVAL`. During the traffic, the [sampler](#standard-checks) reads `COUNTERS:<oid>` every 0.25 s and records the time when `SAI_ROUTER_INTERFACE_STAT_IN_PACKETS` changes.
+- **Expected:** after each restore, the group table has the old `POLL_INTERVAL` again, the `syncd` PID is the one recorded at the start (syncd did not restart), and on supported platforms `IN_PACKETS` of `PortChannel101` is higher than in the read after the restore within 3 polls (3 P) of the start of the traffic. The test traffic is needed: without it, only control packets can change the counter, and only some platforms count them on a RIF ([background check](#standard-checks)). syncd parses the value with `stoi` (sonic-sairedis `syncd/FlexCounter.cpp` [L4424-L4427](https://github.com/sonic-net/sonic-sairedis/blob/dde9cf925de0bd6d864d1321c91c08e54560606d/syncd/FlexCounter.cpp#L4424-L4427)); `99` and `30001` are valid integers for it.
 
 ### 6. Rates
 
@@ -869,8 +870,9 @@ The cases in this section back up the saved configuration with `save_backup_test
 | TC-3.7 | Y | Y | Y | Y | Y (values `0`) | Y |
 | TC-4.1, TC-4.2 | Y (4.1) | Y | Y | Y | N | N (not checked which drops VPP counts) |
 | TC-5.1, TC-5.2 | Y | Y | Y | Y | Y (no traffic steps) | Y |
-| TC-5.3, TC-5.5 | Y | Y | Y | Y | Y | Y |
+| TC-5.3 | Y | Y | Y | Y | Y | Y |
 | TC-5.4 | Y | Y | Y | Y | Y (step 4: 8 fields, values `0`) | Y |
+| TC-5.5 | Y | Y | Y | Y | Y (no traffic step) | Y |
 | TC-6.1 | Y | Y | Y | Y | Y (rates `0`) | Y |
 | TC-6.2 to TC-6.4 | Y | Y | Y | Y | N | Y |
 | TC-7.1 to TC-7.7 | Y | Y | Y | Y (host only, N7) | Y (no value checks) | Y |
