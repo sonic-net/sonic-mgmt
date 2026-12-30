@@ -393,6 +393,14 @@ bfd/test_bfd_bgp.py::test_cacl_without_rule:
       - "release in ['202511', '202605']"
       - "https://github.com/sonic-net/sonic-host-services/issues/571"
 
+bfd/test_bfd_bgp.py::test_invalid_control_packets:
+  skip:
+    reason: "FRR before 10.7.0 does not report controlPacketBadInput in show bfd peers counters json, so the test
+             cannot show that bfdd receives and drops the invalid packets. 202511 uses FRR 10.4.1 and 202605 uses
+             FRR 10.5.4."
+    conditions:
+      - "release in ['202511', '202605']"
+
 bfd/test_bfd_bgp.py::test_timer_change_packet_rate:
   xfail:
     reason: "FRR before 10.6 keeps the old transmit interval when the interval increases while the session is Up

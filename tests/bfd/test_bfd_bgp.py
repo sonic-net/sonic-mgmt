@@ -997,8 +997,9 @@ def test_invalid_control_packets(bfd_cacl_allow, ptfadapter, tbinfo, version):
     pytest_require(ptf_port is not None, '{}: the topology has no PTF port for {}'.format(peer, peer.name))
     session = bfd.session(peer)
     counters = bfd.counters()[peer.ip]
-    # FRR 10.7.1 reports controlPacketBadInput, FRR 10.4.1 does not
-    bad_input = 'controlPacketBadInput' in counters
+    # FRR 10.7.0 and later always report controlPacketBadInput; a release mark skips the branches with older FRR
+    pytest_assert('controlPacketBadInput' in counters,
+                  '{}: show bfd peers counters json has no controlPacketBadInput: {}'.format(peer, counters))
     router_mac = duthost.facts['router_mac']
     src_mac = ptfadapter.dataplane.get_mac(0, ptf_port).decode()
     # The ptfadapter replaces the UDP payload of injected packets with the test name,
@@ -1006,14 +1007,11 @@ def test_invalid_control_packets(bfd_cacl_allow, ptfadapter, tbinfo, version):
     ptfadapter.payload_pattern = ''
     not_counted = []
     for name, invalid in INVALID_CONTROL_PACKETS:
-        bad_before = bfd.counters()[peer.ip].get('controlPacketBadInput')
+        bad_before = bfd.counters()[peer.ip]['controlPacketBadInput']
         logger.info('{}: send {} from PTF port {}'.format(peer, name, ptf_port))
         testutils.send(ptfadapter, ptf_port, _bfd_control_packet(router_mac, src_mac, peer, session, invalid))
-        if bad_input and not wait_until(10, 1, 0, lambda: bfd.counters()[peer.ip]['controlPacketBadInput'] ==
-                                        bad_before + 1):
+        if not wait_until(10, 1, 0, lambda: bfd.counters()[peer.ip]['controlPacketBadInput'] == bad_before + 1):
             not_counted.append(name)
-    if not bad_input:
-        logger.info('This FRR version does not report controlPacketBadInput, the counter is not checked')
     pytest_assert(bfd.bfdd_running(), 'bfdd is not running after the invalid control packets')
     after = bfd.session(peer)
     pytest_assert(after['status'] == 'up' and after['id'] == session['id'],
