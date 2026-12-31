@@ -25,6 +25,8 @@ import pytest
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
 from tests.common.config_reload import config_reload
+from tests.common.helpers.bgp import flatten_bgp_neighbors
+from tests.common.helpers.frr.bgp_config_writer import write_bgp_config
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +93,7 @@ def setup_info(request, duthosts, rand_one_dut_hostname, nbrhosts, tbinfo):
             pytest.skip("dut_asn not found in testbed configuration_properties or DEVICE_METADATA")
 
     config_facts = duthost.config_facts(host=duthost.hostname, source="running")['ansible_facts']
-    bgp_neighbors = config_facts.get('BGP_NEIGHBOR', {})
+    bgp_neighbors = flatten_bgp_neighbors(config_facts.get('BGP_NEIGHBOR', {}))
     portchannels = config_facts.get('PORTCHANNEL', {})
     dev_nbrs = config_facts.get('DEVICE_NEIGHBOR', {})
     portchannel_members = config_facts.get('PORTCHANNEL_MEMBER', {})
@@ -683,16 +685,14 @@ def configure_unnumbered_bgp(request, setup_info):
                       "Failed to configure unnumbered BGP on {}: {}".format(
                           dut_intf, result.get('stderr', '')))
     else:
-        # Full-stack path: configure via CONFIG_DB (bgpcfgd should push to FRR)
+        # Full-stack path: configure via CONFIG_DB (the config daemon should push to FRR)
         logger.info("Configure unnumbered BGP on DUT via CONFIG_DB on %s", dut_intf)
-        duthost.shell(
-            'sonic-db-cli CONFIG_DB HSET "BGP_NEIGHBOR|{}" "asn" "{}" "name" "{}"'.format(
-                dut_intf, neigh_asn, setup_info['neigh_name']),
-            module_ignore_errors=True)
-        # Give bgpcfgd time to process the CONFIG_DB change
+        write_bgp_config(duthost, {"BGP_NEIGHBOR": {dut_intf: {
+            "asn": str(neigh_asn), "name": setup_info['neigh_name']}}})
+        # Give the config daemon time to process the CONFIG_DB change
         time.sleep(10)
         logger.info("CONFIG_DB BGP_NEIGHBOR entry added for %s "
-                    "(bgpcfgd should configure FRR)", dut_intf)
+                    "(the config daemon should configure FRR)", dut_intf)
 
     # Configure unnumbered BGP on EOS
     eos_peer_group = configure_unnumbered_eos(
@@ -707,7 +707,7 @@ def configure_unnumbered_bgp(request, setup_info):
 
 
 @pytest.mark.disable_loganalyzer
-def test_bgp_link_local(setup_info, configure_unnumbered_bgp):
+def test_bgp_link_local(frr_config_mode, setup_info, configure_unnumbered_bgp):
     """
     Test BGP peering over IPv6 link-local addresses (unnumbered).
 
