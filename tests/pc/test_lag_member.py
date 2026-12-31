@@ -48,7 +48,36 @@ DISABLE_ARP_REPLY = 8
 ENABLE_ARP_REPLY = 0
 
 
-def transfer_vlan_member(duthost, src_vlan_id, dst_vlan_id, member_name):
+def config_cmd(asic, group, args):
+    """
+    Build a 'config <group> <args>' command, with the ASIC namespace option on multi-ASIC DUTs
+
+    Args:
+        asic: ASIC instance on multi-ASIC DUTs, None on single-ASIC DUTs
+        group: config command group, e.g. 'vlan'
+        args: arguments after the command group
+    """
+    if asic is None:
+        return "config {} {}".format(group, args)
+    return "config {} {} {}".format(group, asic.cli_ns_option, args)
+
+
+def del_member_from_vlan(duthost, vlan_id, member_name, asic=None):
+    if asic is None:
+        duthost.del_member_from_vlan(vlan_id, member_name)
+    else:
+        duthost.command(config_cmd(asic, "vlan", "member del {} {}".format(vlan_id, member_name)))
+
+
+def add_member_to_vlan(duthost, vlan_id, member_name, is_tagged=True, asic=None):
+    if asic is None:
+        duthost.add_member_to_vlan(vlan_id, member_name, is_tagged)
+    else:
+        duthost.command(config_cmd(asic, "vlan", "member add {}{} {}".format(
+            "" if is_tagged else "-u ", vlan_id, member_name)))
+
+
+def transfer_vlan_member(duthost, src_vlan_id, dst_vlan_id, member_name, asic=None):
     """
     Transfer vlan member from src to dst
 
@@ -57,12 +86,13 @@ def transfer_vlan_member(duthost, src_vlan_id, dst_vlan_id, member_name):
         src_vlan_id: src vlan id
         dst_vlan_id: dst vlan id
         member_name: name of member to be transfered
+        asic: ASIC instance on multi-ASIC DUTs, None on single-ASIC DUTs
     """
-    duthost.del_member_from_vlan(src_vlan_id, member_name)
-    duthost.add_member_to_vlan(dst_vlan_id, member_name, False)
+    del_member_from_vlan(duthost, src_vlan_id, member_name, asic)
+    add_member_to_vlan(duthost, dst_vlan_id, member_name, False, asic)
 
 
-def fast_dut_restore(duthost, dut_ports, src_vlan_id, vlan):
+def fast_dut_restore(duthost, dut_ports, src_vlan_id, vlan, asic=None):
     """
     Restore DUT configuration by reverse operation of adding lag
     This function wouldn't recover acl table deleted in previous step!!!
@@ -71,20 +101,24 @@ def fast_dut_restore(duthost, dut_ports, src_vlan_id, vlan):
         duthost: DUT host object
         dut_lag_map: imformation about lag in dut
         src_vlan_id: src vlan id
+        asic: ASIC instance on multi-ASIC DUTs, None on single-ASIC DUTs
     """
     # Del port channel member
     for dut_lag_member in dut_ports[ATTR_PORT_BEHIND_LAG].values():
-        duthost.shell("config portchannel member del {} {}".format(DUT_LAG_NAME, dut_lag_member))
-        duthost.add_member_to_vlan(src_vlan_id, dut_lag_member, False)
+        duthost.shell(config_cmd(asic, "portchannel", "member del {} {}".format(DUT_LAG_NAME, dut_lag_member)))
+        add_member_to_vlan(duthost, src_vlan_id, dut_lag_member, False, asic)
 
-    duthost.del_member_from_vlan(vlan["id"], DUT_LAG_NAME)
-    duthost.shell("config portchannel del {}".format(DUT_LAG_NAME))
-    transfer_vlan_member(duthost, vlan["id"], src_vlan_id, dut_ports[ATTR_PORT_NOT_BEHIND_LAG]["port_name"])
-    duthost.remove_ip_from_port("Vlan{}".format(vlan["id"]), vlan["ip"])
-    duthost.shell("config vlan del {}".format(vlan["id"]))
+    del_member_from_vlan(duthost, vlan["id"], DUT_LAG_NAME, asic)
+    duthost.shell(config_cmd(asic, "portchannel", "del {}".format(DUT_LAG_NAME)))
+    transfer_vlan_member(duthost, vlan["id"], src_vlan_id, dut_ports[ATTR_PORT_NOT_BEHIND_LAG]["port_name"], asic)
+    if asic is None:
+        duthost.remove_ip_from_port("Vlan{}".format(vlan["id"]), vlan["ip"])
+    else:
+        duthost.shell(config_cmd(asic, "interface", "ip remove Vlan{} {}".format(vlan["id"], vlan["ip"])))
+    duthost.shell(config_cmd(asic, "vlan", "del {}".format(vlan["id"])))
 
 
-def dut_teardown(duthost, dut_ports, src_vlan_id, vlan):
+def dut_teardown(duthost, dut_ports, src_vlan_id, vlan, asic=None):
     """
     Restore dut configuration
 
@@ -92,11 +126,12 @@ def dut_teardown(duthost, dut_ports, src_vlan_id, vlan):
         duthost: DUT host object
         dut_lag_map: imformation about lag in dut
         src_vlan_id: id of vlan members is used for testing
+        asic: ASIC instance on multi-ASIC DUTs, None on single-ASIC DUTs
     """
     if IS_DEBUG:
         # To save time, try a fast restore first, wouldn't restore the acl table
         try:
-            fast_dut_restore(duthost, dut_ports, src_vlan_id, vlan)
+            fast_dut_restore(duthost, dut_ports, src_vlan_id, vlan, asic)
         except Exception:
             config_reload(duthost)
     else:
@@ -145,7 +180,7 @@ def ptf_teardown(ptfhost, ptf_ports):
     ptfhost.file(path=ARP_RESPONDER_DEFAULT_CONFIG, state="absent")
 
 
-def setup_dut_lag(duthost, dut_ports, vlan, src_vlan_id):
+def setup_dut_lag(duthost, dut_ports, vlan, src_vlan_id, asic=None):
     """
     Setup dut lag
 
@@ -154,31 +189,39 @@ def setup_dut_lag(duthost, dut_ports, vlan, src_vlan_id):
         dut_ports: ports need to configure
         vlan: information about vlan configuration
         src_vlan_id: ip of vlan whose member is used for testing
+        asic: ASIC instance to configure on multi-ASIC DUTs, None on single-ASIC DUTs
 
     Returns:
         information about dut lag
     """
     # Port in acl table can't be added to port channel, and acl table can only be updated by json file
-    duthost.remove_acl_table("EVERFLOW")
-    duthost.remove_acl_table("EVERFLOWV6")
+    if asic is None:
+        duthost.remove_acl_table("EVERFLOW")
+        duthost.remove_acl_table("EVERFLOWV6")
+    else:
+        for acl_table in ["EVERFLOW", "EVERFLOWV6"]:
+            duthost.command("config acl remove table {} {}".format(acl_table, asic.cli_ns_option))
     # Create port channel
-    duthost.shell("config portchannel add {}".format(DUT_LAG_NAME))
+    duthost.shell(config_cmd(asic, "portchannel", "add {}".format(DUT_LAG_NAME)))
 
     port_list_idx = 0
     port_list = list(dut_ports[ATTR_PORT_BEHIND_LAG].values())
     # Add ports to port channel
     for port_list_idx in range(0, len(dut_ports[ATTR_PORT_BEHIND_LAG])):
         port_name = port_list[port_list_idx]
-        duthost.del_member_from_vlan(src_vlan_id, port_name)
-        duthost.shell("config portchannel member add {} {}".format(DUT_LAG_NAME, port_name))
+        del_member_from_vlan(duthost, src_vlan_id, port_name, asic)
+        duthost.shell(config_cmd(asic, "portchannel", "member add {} {}".format(DUT_LAG_NAME, port_name)))
         port_list_idx += 1
 
-    duthost.shell("config vlan add {}".format(vlan["id"]))
-    duthost.shell("config interface ip add Vlan{} {}".format(vlan["id"], vlan["ip"]))
-    duthost.add_member_to_vlan(vlan["id"], DUT_LAG_NAME, False)
-    transfer_vlan_member(duthost, src_vlan_id, vlan["id"], dut_ports[ATTR_PORT_NOT_BEHIND_LAG]["port_name"])
+    duthost.shell(config_cmd(asic, "vlan", "add {}".format(vlan["id"])))
+    duthost.shell(config_cmd(asic, "interface", "ip add Vlan{} {}".format(vlan["id"], vlan["ip"])))
+    add_member_to_vlan(duthost, vlan["id"], DUT_LAG_NAME, False, asic)
+    transfer_vlan_member(duthost, src_vlan_id, vlan["id"], dut_ports[ATTR_PORT_NOT_BEHIND_LAG]["port_name"], asic)
     duthost.shell("sonic-clear fdb all")
-    duthost.shell("sonic-clear arp")
+    if asic is None:
+        duthost.shell("sonic-clear arp")
+    else:
+        duthost.shell("sonic-clear arp {}".format(asic.cli_ns_option))
     time.sleep(5)
 
 
@@ -236,7 +279,7 @@ def setup_arp_responder(ptf_ports, ptfhost):
     ptfhost.shell("supervisorctl restart arp_responder")
 
 
-def generate_port_config(duthost, tbinfo, most_common_port_speed):
+def generate_port_config(duthost, tbinfo, most_common_port_speed, asic=None):
     """
     Setup dut and ptf based on ports available in dut vlan
 
@@ -244,6 +287,7 @@ def generate_port_config(duthost, tbinfo, most_common_port_speed):
         ptfhost: PTF host object
         duthost: DUT host object
         tbinfo: fixture provides information about testbed
+        asic: ASIC instance whose VLAN ports are used on multi-ASIC DUTs, None on single-ASIC DUTs
 
     Returns:
         information about lag of ptf and dut
@@ -253,7 +297,7 @@ def generate_port_config(duthost, tbinfo, most_common_port_speed):
     number_of_lag_member = HWSKU_INTF_NUMBERS_DICT.get(dut_hwsku, DEAFULT_NUMBER_OF_MEMBER_IN_LAG)
 
     # Get id of vlan that concludes enough up ports as src_vlan_id, port in this vlan is used for testing
-    cfg_facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
+    cfg_facts = (asic or duthost).config_facts(host=duthost.hostname, source="running")["ansible_facts"]
     port_status = cfg_facts["PORT"]
     src_vlan_id = get_vlan_id(cfg_facts, number_of_lag_member)
     pytest_require(src_vlan_id != -1, "Can't get usable vlan concluding enough member")
@@ -266,11 +310,17 @@ def generate_port_config(duthost, tbinfo, most_common_port_speed):
     # specific LAG interface from t0-56-po2vlan topo, which can't be tested
     src_vlan_members.pop('PortChannel201', None)
     # Get the port correspondence between DUT and PTF
-    port_index_map = cfg_facts["port_index_map"]
+    if asic is None:
+        port_index_map = cfg_facts["port_index_map"]
+    else:
+        # The per-ASIC port_index_map of config_facts is not guaranteed to match the PTF port indices
+        port_index_map = duthost.get_extended_minigraph_facts(tbinfo)["minigraph_ptf_indices"]
     port_speed, ports_num = most_common_port_speed
     number_of_lag_member = ports_num if ports_num < number_of_lag_member else number_of_lag_member
     # Get dut_ports (behind / not behind lag) used for creating dut lag by src_vlan_members and port_index_map
     for port_name, _ in list(src_vlan_members.items()):
+        if asic is not None and port_name not in port_index_map:
+            continue
         port_id = port_index_map[port_name]
         if port_status[port_name]['speed'] == port_speed and \
                 len(dut_ports[ATTR_PORT_BEHIND_LAG]) < number_of_lag_member:
@@ -292,7 +342,8 @@ def generate_port_config(duthost, tbinfo, most_common_port_speed):
     host_interfaces = tbinfo["topo"]["ptf_map"][str(dut_indx)]
     ptf_ports_available_in_topo = {}
     for key in host_interfaces:
-        ptf_ports_available_in_topo[host_interfaces[key]] = "eth{}".format(key)
+        ptf_ports_available_in_topo[host_interfaces[key]] = "eth{}".format(
+            host_interfaces[key] if asic is not None else key)
 
     # Get ptf_ports (behind / not behind lag) used for creating ptf lag by ptf_ports_available_in_topo and dut_ports
     for port_id in ptf_ports_available_in_topo:
@@ -357,7 +408,32 @@ def get_vlan_id(cfg_facts, number_of_lag_member):
 
 
 @pytest.fixture(scope="module")
-def ptf_dut_setup_and_teardown(duthost, ptfhost, tbinfo, most_common_port_speed):
+def lag_test_asic(duthost):
+    """
+    Get the front-end ASIC used by the test on a multi-ASIC DUT.
+
+    The ASICs of a multi-ASIC DUT may not be connected to each other (isolated topologies), so the test
+    LAG, VLAN and PTF ports are all taken from the first front-end ASIC with a usable VLAN.
+
+    Returns:
+        The SonicAsic instance, or None on single-ASIC DUTs
+    """
+    if not duthost.is_multi_asic:
+        return None
+    number_of_lag_member = HWSKU_INTF_NUMBERS_DICT.get(duthost.facts["hwsku"], DEAFULT_NUMBER_OF_MEMBER_IN_LAG)
+    selected_asic = None
+    for asic in duthost.frontend_asics:
+        cfg_facts = asic.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
+        if cfg_facts.get("VLAN_MEMBER") and get_vlan_id(cfg_facts, number_of_lag_member) != -1:
+            selected_asic = asic
+            break
+    pytest_require(selected_asic is not None, "Can't get usable vlan concluding enough member on any ASIC")
+    logger.info("Use {} for the LAG member test".format(selected_asic.namespace))
+    return selected_asic
+
+
+@pytest.fixture(scope="module")
+def ptf_dut_setup_and_teardown(duthost, ptfhost, tbinfo, most_common_port_speed, lag_test_asic):
     """
     Setup and teardown of ptf and dut
 
@@ -366,9 +442,10 @@ def ptf_dut_setup_and_teardown(duthost, ptfhost, tbinfo, most_common_port_speed)
         ptfhost: PTF host object
         tbinfo: fixture provides information about testbed
     """
-    dut_ports, ptf_ports, src_vlan_id, vlan = generate_port_config(duthost, tbinfo, most_common_port_speed)
+    dut_ports, ptf_ports, src_vlan_id, vlan = generate_port_config(duthost, tbinfo, most_common_port_speed,
+                                                                   lag_test_asic)
     try:
-        setup_dut_lag(duthost, dut_ports, vlan, src_vlan_id)
+        setup_dut_lag(duthost, dut_ports, vlan, src_vlan_id, lag_test_asic)
         setup_ptf_lag(ptfhost, ptf_ports)
 
         yield dut_ports, ptf_ports, vlan
@@ -376,11 +453,11 @@ def ptf_dut_setup_and_teardown(duthost, ptfhost, tbinfo, most_common_port_speed)
         pytest.fail("Setup failed with error: {}".format(err))
     finally:
         ptf_teardown(ptfhost, ptf_ports)
-        dut_teardown(duthost, dut_ports, src_vlan_id, vlan)
+        dut_teardown(duthost, dut_ports, src_vlan_id, vlan, lag_test_asic)
 
 
 @pytest.fixture(scope="module")
-def most_common_port_speed(duthost):
+def most_common_port_speed(duthost, lag_test_asic):
     """
     Determine ports with most common speed
 
@@ -389,7 +466,7 @@ def most_common_port_speed(duthost):
     Returns:
         Ports with most common speed and amount of such ports
     """
-    cfg_facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
+    cfg_facts = (lag_test_asic or duthost).config_facts(host=duthost.hostname, source="running")["ansible_facts"]
     port_status = cfg_facts["PORT"]
     number_of_lag_member = HWSKU_INTF_NUMBERS_DICT.get(duthost.facts["hwsku"], DEAFULT_NUMBER_OF_MEMBER_IN_LAG)
     src_vlan_id = get_vlan_id(cfg_facts, number_of_lag_member)
@@ -413,7 +490,15 @@ def check_arp(duthost, port_name, ip_address):
     return False
 
 
-def test_lag_member_status(duthost, most_common_port_speed, ptf_dut_setup_and_teardown):
+def get_port_channel_status(duthost, asic=None):
+    if asic is None:
+        return duthost.get_port_channel_status(DUT_LAG_NAME)
+    teamd_docker = asic.get_docker_name("teamd")
+    res = duthost.command("docker exec -i {} teamdctl {} state dump".format(teamd_docker, DUT_LAG_NAME))
+    return json.loads(res["stdout"])
+
+
+def test_lag_member_status(duthost, most_common_port_speed, lag_test_asic, ptf_dut_setup_and_teardown):
     """
     Test ports' status of members in a lag
 
@@ -421,7 +506,7 @@ def test_lag_member_status(duthost, most_common_port_speed, ptf_dut_setup_and_te
         1.) Setup DUT and PTF
         2.) Get status of port channel new added and verify number of member and members' status is correct
     """
-    port_channel_status = duthost.get_port_channel_status(DUT_LAG_NAME)
+    port_channel_status = get_port_channel_status(duthost, lag_test_asic)
     dut_hwsku = duthost.facts["hwsku"]
     number_of_lag_member = HWSKU_INTF_NUMBERS_DICT.get(dut_hwsku, DEAFULT_NUMBER_OF_MEMBER_IN_LAG)
     _, ports_num = most_common_port_speed
@@ -436,7 +521,7 @@ def test_lag_member_status(duthost, most_common_port_speed, ptf_dut_setup_and_te
                           .format(status["runner"]["partner_retry_count"]))
 
 
-def run_lag_member_traffic_test(duthost, dut_vlan, ptf_ports, ptfhost):
+def run_lag_member_traffic_test(duthost, dut_vlan, ptf_ports, ptfhost, asic=None):
     """
     Run lag member traffic test
 
@@ -445,6 +530,7 @@ def run_lag_member_traffic_test(duthost, dut_vlan, ptf_ports, ptfhost):
         dut_vlan: vlan information in dut
         ptf_lag_map: information about lag in ptf
         ptfhost: PTF host object
+        asic: ASIC instance of the test ports on multi-ASIC DUTs, None on single-ASIC DUTs
     """
     ptf_lag = {
         "port_list": list(ptf_ports[ATTR_PORT_BEHIND_LAG].values()),
@@ -453,7 +539,7 @@ def run_lag_member_traffic_test(duthost, dut_vlan, ptf_ports, ptfhost):
     ptf_not_lag = ptf_ports[ATTR_PORT_NOT_BEHIND_LAG]
     ptf_not_lag["ip"] = ptf_ports["ip"][ATTR_PORT_NOT_BEHIND_LAG]
     params = {
-        "dut_mac": duthost.facts["router_mac"],
+        "dut_mac": duthost.facts["router_mac"] if asic is None else asic.get_router_mac(),
         "dut_vlan": dut_vlan,
         "ptf_lag": ptf_lag,
         ATTR_PORT_NOT_BEHIND_LAG: ptf_not_lag,
@@ -462,7 +548,8 @@ def run_lag_member_traffic_test(duthost, dut_vlan, ptf_ports, ptfhost):
     ptf_runner(ptfhost, 'acstests', "lag_test.LagMemberTrafficTest", "/root/ptftests", params=params, is_python3=True)
 
 
-def test_lag_member_traffic(copy_acstests_directory, ptfhost, duthost, ptf_dut_setup_and_teardown):  # noqa: F811
+def test_lag_member_traffic(copy_acstests_directory, ptfhost, duthost, lag_test_asic,  # noqa: F811
+                            ptf_dut_setup_and_teardown):
     """
     Test traffic about ports in a lag
 
@@ -492,4 +579,4 @@ def test_lag_member_traffic(copy_acstests_directory, ptfhost, duthost, ptf_dut_s
                              ptf_ports["ip"][ATTR_PORT_NOT_BEHIND_LAG].split("/")[0]),
                   "Arp info for port not behind lag is not correct")
 
-    run_lag_member_traffic_test(duthost, vlan, ptf_ports, ptfhost)
+    run_lag_member_traffic_test(duthost, vlan, ptf_ports, ptfhost, lag_test_asic)
