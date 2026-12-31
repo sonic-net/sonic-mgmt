@@ -104,6 +104,20 @@ unchanged propagation of `SystemExit`, `KeyboardInterrupt`, and `pytest.exit`.
 Mixed-group coverage also checks independent same-scope finalizers and errors
 raised before the group, so completing ancestor scopes alone is not sufficient.
 
+
+## SpyTest Redis callers
+
+`unit_test_spytest_redis_cli.py` checks scan endpoints for all three CLI settings
+over TCP and Unix sockets, along with named writes and dumps. The transaction
+tests run the generated Unix command in Bash with a test double for the native
+connector. They check command bytes, reply formatting, and disconnects after
+success and failure.
+
+```bash
+python3 -m pytest --noconftest --confcutdir=tests/common/unit_tests \
+  tests/common/unit_tests/unit_test_spytest_redis_cli.py -q
+```
+
 ## Ansible Redis callers
 
 `unit_test_ansible_redis_callers.py` checks the configured native endpoints used
