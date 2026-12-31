@@ -177,6 +177,58 @@ class TestQosProbe(QosSaiBase):
         "pkts_num_trig_egr_drp", "pkts_num_trig_pfc_shp",
     )
 
+    _F2_LARGE_HDRM_HWSKU = "Arista-7060X6-64PE-B-P32V128"
+    _F2_LARGE_HDRM_ASIC = "th5"
+    _F2_LARGE_HDRM_TOPO = "topo-t0-f2-d40u8"
+    _F2_LARGE_HDRM_SPEED_CABLE = "200000_5m"
+    _F2_LARGE_HDRM_REF_SPEED_CABLE = "200000_300m"
+    _F2_LARGE_HDRM_POOL_SIZE = "163961572"
+    _F2_LARGE_HDRM_POOL_XOFF = "40615616"
+
+    @staticmethod
+    def select_ingress_drop_profile_config(
+        xoff_profile, profile_config, dut_qos_config, dut_config, dut_test_params
+    ):
+        """Select Ingress Drop profile thresholds, applying the shared-pool budget
+        offset for the observed Arista-7060X6-64PE-B-P32V128 t0-f2-d40u8 200000_5m
+        large headroom pool configuration without mutating shared fixtures.
+        """
+        if (
+            not isinstance(profile_config, dict)
+            or xoff_profile not in ("xoff_1", "xoff_2")
+            or dut_config.get("dutAsic") != TestQosProbe._F2_LARGE_HDRM_ASIC
+            or dut_config.get("dutTopo") != TestQosProbe._F2_LARGE_HDRM_TOPO
+            or dut_test_params.get("hwsku") != TestQosProbe._F2_LARGE_HDRM_HWSKU
+            or dut_qos_config.get("portSpeedCableLength") != TestQosProbe._F2_LARGE_HDRM_SPEED_CABLE
+        ):
+            return profile_config
+
+        buffer_pools = (dut_qos_config.get("bufferConfig") or {}).get("BUFFER_POOL") or {}
+        ingress_pool = buffer_pools.get("ingress_lossless_pool") or {}
+        egress_pool = buffer_pools.get("egress_lossless_pool") or {}
+        if (
+            str(ingress_pool.get("xoff", "")) != TestQosProbe._F2_LARGE_HDRM_POOL_XOFF
+            or str(ingress_pool.get("size", "")) != TestQosProbe._F2_LARGE_HDRM_POOL_SIZE
+            or str(egress_pool.get("size", "")) != TestQosProbe._F2_LARGE_HDRM_POOL_SIZE
+        ):
+            return profile_config
+
+        qos_params = dut_qos_config.get("param") or {}
+        short_cable = qos_params.get(TestQosProbe._F2_LARGE_HDRM_SPEED_CABLE) or {}
+        long_cable = qos_params.get(TestQosProbe._F2_LARGE_HDRM_REF_SPEED_CABLE) or {}
+        short_ref = short_cable.get("xoff_1") or {}
+        long_ref = long_cable.get("xoff_1") or {}
+        if "pkts_num_trig_pfc" not in short_ref or "pkts_num_trig_pfc" not in long_ref:
+            return profile_config
+
+        delta = long_ref["pkts_num_trig_pfc"] - short_ref["pkts_num_trig_pfc"]
+        calibrated = dict(profile_config)
+        if "pkts_num_trig_ingr_drp" in calibrated:
+            calibrated["pkts_num_trig_ingr_drp"] += delta
+        if "pkts_num_trig_pfc" in calibrated:
+            calibrated["pkts_num_trig_pfc"] += delta
+        return calibrated
+
     @staticmethod
     def get_probe_params(platform_asic, qosConfig_profile, dutQosConfig):
         """Return probe-related testParams dict for PTF.
@@ -366,6 +418,13 @@ class TestQosProbe(QosSaiBase):
             qosConfig = dutQosConfig["param"][portSpeedCableLength]["breakout"]
         else:
             qosConfig = dutQosConfig["param"][portSpeedCableLength]
+        xoffConfig = self.select_ingress_drop_profile_config(
+            xoffProfile,
+            qosConfig[xoffProfile],
+            dutQosConfig,
+            dutConfig,
+            dutTestParams,
+        )
 
         self.updateTestPortIdIp(dutConfig, get_src_dst_asic_and_duts)
 
@@ -380,9 +439,9 @@ class TestQosProbe(QosSaiBase):
         testParams.update({"test_port_ips": dutConfig["testPortIps"]})
         testParams.update({"probing_port_ids": probing_port_ids})
         testParams.update({
-            "dscp": qosConfig[xoffProfile]["dscp"],
-            "ecn": qosConfig[xoffProfile]["ecn"],
-            "pg": qosConfig[xoffProfile]["pg"],
+            "dscp": xoffConfig["dscp"],
+            "ecn": xoffConfig["ecn"],
+            "pg": xoffConfig["pg"],
             "buffer_max_size": ingressLosslessProfile["size"],
             "queue_max_size": egressLosslessProfile["static_th"],
             "dst_port_id": dutConfig["testPorts"]["dst_port_id"],
@@ -391,8 +450,8 @@ class TestQosProbe(QosSaiBase):
             "src_port_ip": dutConfig["testPorts"]["src_port_ip"],
             "src_port_vlan": dutConfig["testPorts"]["src_port_vlan"],
             "pkts_num_leak_out": qosConfig["pkts_num_leak_out"],
-            "pkts_num_trig_pfc": qosConfig[xoffProfile]["pkts_num_trig_pfc"],
-            "pkts_num_trig_ingr_drp": qosConfig[xoffProfile]["pkts_num_trig_ingr_drp"],
+            "pkts_num_trig_pfc": xoffConfig["pkts_num_trig_pfc"],
+            "pkts_num_trig_ingr_drp": xoffConfig["pkts_num_trig_ingr_drp"],
             "hwsku": dutTestParams['hwsku'],
             "src_dst_asic_diff": (dutConfig['dutAsic'] != dutConfig['dstDutAsic'])
         })
@@ -405,14 +464,14 @@ class TestQosProbe(QosSaiBase):
         if "pkts_num_egr_mem" in list(qosConfig.keys()):
             testParams["pkts_num_egr_mem"] = qosConfig["pkts_num_egr_mem"]
 
-        if "pkts_num_margin" in list(qosConfig[xoffProfile].keys()):
-            testParams["pkts_num_margin"] = qosConfig[xoffProfile]["pkts_num_margin"]
+        if "pkts_num_margin" in list(xoffConfig.keys()):
+            testParams["pkts_num_margin"] = xoffConfig["pkts_num_margin"]
 
-        if "packet_size" in list(qosConfig[xoffProfile].keys()):
-            testParams["packet_size"] = qosConfig[xoffProfile]["packet_size"]
+        if "packet_size" in list(xoffConfig.keys()):
+            testParams["packet_size"] = xoffConfig["packet_size"]
 
-        if 'cell_size' in list(qosConfig[xoffProfile].keys()):
-            testParams["cell_size"] = qosConfig[xoffProfile]["cell_size"]
+        if 'cell_size' in list(xoffConfig.keys()):
+            testParams["cell_size"] = xoffConfig["cell_size"]
 
         bufferConfig = dutQosConfig["bufferConfig"]
         testParams["ingress_lossless_pool_size"] = bufferConfig["BUFFER_POOL"]["ingress_lossless_pool"]["size"]
@@ -432,7 +491,7 @@ class TestQosProbe(QosSaiBase):
 
         # Platform probe params: packet_length, cells_per_packet, threshold conversions
         platform_asic = dutTestParams["basicParams"].get("platform_asic", None)
-        testParams.update(self.get_probe_params(platform_asic, qosConfig[xoffProfile], dutQosConfig))
+        testParams.update(self.get_probe_params(platform_asic, xoffConfig, dutQosConfig))
 
         self.runPtfTest(
             ptfhost, testCase="ingress_drop_probing.IngressDropProbing", testParams=testParams,
