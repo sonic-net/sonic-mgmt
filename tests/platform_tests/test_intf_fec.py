@@ -383,14 +383,24 @@ def validate_fec_histogram(duthost, intf_name, init, prev=None, critical_bins=ra
                 )
             )
 
+    def parse_codewords(snapshot, bin_index, snapshot_name):
+        value = snapshot[bin_index].get('codewords')
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            pytest.fail(
+                f"Invalid FEC histogram codewords for interface {intf_name}, "
+                f"{snapshot_name} snapshot, bin {bin_index}: {value!r}"
+            )
+
     error_bins = []
     for bin_index in critical_bins:
-        bin_value = int(fec_hist[bin_index].get('codewords', 0))
+        bin_value = parse_codewords(fec_hist, bin_index, "current")
         if init:
             if bin_value > 0:
                 error_bins.append((bin_index, bin_value))
         else:
-            prev_bin_value = int(prev[bin_index].get('codewords', 0))
+            prev_bin_value = parse_codewords(prev, bin_index, "previous")
             if bin_value - prev_bin_value > 0:
                 error_bins.append((bin_index, bin_value))
 
