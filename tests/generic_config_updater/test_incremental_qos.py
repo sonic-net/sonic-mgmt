@@ -2,7 +2,7 @@ import logging
 import json
 import pytest
 
-from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.utilities import wait_until
 from tests.common.helpers.dut_utils import verify_orchagent_running_or_assert
 from tests.common.gu_utils import apply_patch, expect_op_success, \
@@ -15,7 +15,6 @@ from tests.common.mellanox_data import is_mellanox_device
 
 pytestmark = [
     pytest.mark.topology('t0'),
-    pytest.mark.asic('mellanox', 'marvell-teralynx')
 ]
 
 logger = logging.getLogger(__name__)
@@ -214,6 +213,7 @@ def ensure_application_of_updated_config(duthost, configdb_field, value):
     )
 
 
+@pytest.mark.asic('mellanox', 'marvell-teralynx')
 @pytest.mark.parametrize("configdb_field", ["ingress_lossless_pool/xoff",
                                             "ingress_lossless_pool/size", "egress_lossy_pool/size"])
 @pytest.mark.parametrize("op", ["add", "replace", "remove"])
@@ -260,9 +260,10 @@ def test_incremental_qos_config_updates(duthost, tbinfo, ensure_dut_readiness, c
         delete_tmpfile(duthost, tmpfile)
 
 
-def test_buffer_profile_create_remove_rollback(duthost, ensure_dut_readiness, cli_namespace_prefix):
+@pytest.mark.asic('mellanox', 'marvell-teralynx', 'broadcom')
+def test_buffer_profile_create_remove_rollback(duthost, ensure_dut_readiness):
     """
-    Test creating and removing a buffer profile via jsonpatch and rollback to checkpoint.
+    Test creating and removing a buffer profile in each ASIC namespace with configured pools.
     Steps:
     1. Take checkpoint
     2. Create new profile using jsonpatch, check operation success
@@ -277,53 +278,67 @@ def test_buffer_profile_create_remove_rollback(duthost, ensure_dut_readiness, cl
             pytest.skip("Test requires SONiC version >= {} (chassis: {}), current version: {}"
                         .format(min_version, bool(is_chassis), os_version))
 
-    tmpfile = generate_tmpfile(duthost)
-    profile_name = "pg_lossless_99999_99m_profile"
-    profile_data = {
+    lossless_profile = {
         "dynamic_th": "-2",
         "pool": "ingress_lossless_pool",
         "size": "0",
         "xoff": "1020672",
         "xon": "0"
     }
+    profiles = []
+    add_patch = []
+    for asic in duthost.asics:
+        namespace = asic.namespace or "localhost"
+        config_facts = asic.config_facts(source="running")["ansible_facts"]
+        buffer_pools = config_facts.get("BUFFER_POOL", {})
+        if not buffer_pools:
+            logger.info("No configured buffer pools in %s; not patching this namespace", namespace)
+            continue
+
+        profile_name = "pg_lossless_99999_99m_profile"
+        profile_data = lossless_profile
+        if profile_data["pool"] not in buffer_pools:
+            buffer_profiles = config_facts.get("BUFFER_PROFILE", {})
+            template = buffer_profiles.get("egress_lossy_profile")
+            pytest_assert(template and template.get("pool") in buffer_pools,
+                          f"No configured egress lossy buffer profile in {namespace}")
+            profile_name = "egress_lossy_test_profile"
+            pytest_assert(profile_name not in buffer_profiles,
+                          f"Buffer profile {profile_name} already exists in {namespace}")
+            profile_data = template.copy()
+
+        profiles.append((asic, profile_name, profile_data))
+        add_patch.extend(format_json_patch_for_multiasic(
+            duthost=duthost, is_asic_specific=True, asic_namespaces=[asic.namespace],
+            json_data=[{"op": "add", "path": f"/BUFFER_PROFILE/{profile_name}", "value": profile_data}]))
+    pytest_require(profiles, "No configured buffer pools available for this test")
+
+    tmpfile = generate_tmpfile(duthost)
     # Step 1: Take checkpoint done by ensure_dut_readiness fixture, verify checkpoint creation
     try:
         # Step 2: Create new profile
-        logger.info("Step 2: Creating new buffer profile {}".format(profile_name))
-        json_patch = [{
-            "op": "add",
-            "path": "/BUFFER_PROFILE/{}".format(profile_name),
-            "value": profile_data
-        }]
-        json_patch = format_json_patch_for_multiasic(
-            duthost=duthost, json_data=json_patch, is_asic_specific=True)
-        output = apply_patch(duthost, json_data=json_patch, dest_file=tmpfile)
+        logger.info("Step 2: Creating buffer profiles at %s", [operation["path"] for operation in add_patch])
+        output = apply_patch(duthost, json_data=add_patch, dest_file=tmpfile)
         expect_op_success(duthost, output)
 
         # Verify profile exists in CONFIG_DB
-        result = duthost.shell(
-            'sonic-db-cli {} CONFIG_DB hget "BUFFER_PROFILE|{}" xon'.format(
-                cli_namespace_prefix, profile_name),
-            module_ignore_errors=True)
-        pytest_assert(result["stdout"] == profile_data["xon"], "Profile creation failed in CONFIG_DB")
+        for asic, profile_name, profile_data in profiles:
+            verify_field = "xon" if "xon" in profile_data else "pool"
+            result = asic.run_sonic_db_cli_cmd(f'CONFIG_DB hget "BUFFER_PROFILE|{profile_name}" {verify_field}')
+            pytest_assert(result["stdout"] == profile_data[verify_field],
+                          f"Profile creation failed in CONFIG_DB for {asic.namespace or 'localhost'}")
 
         # Step 3: Remove new profile
-        logger.info("Step 3: Removing buffer profile {}".format(profile_name))
-        json_patch = [{
-            "op": "remove",
-            "path": "/BUFFER_PROFILE/{}".format(profile_name)
-        }]
-        json_patch = format_json_patch_for_multiasic(
-            duthost=duthost, json_data=json_patch, is_asic_specific=True)
-        output = apply_patch(duthost, json_data=json_patch, dest_file=tmpfile)
+        logger.info("Step 3: Removing the created buffer profiles")
+        remove_patch = [{"op": "remove", "path": operation["path"]} for operation in add_patch]
+        output = apply_patch(duthost, json_data=remove_patch, dest_file=tmpfile)
         expect_op_success(duthost, output)
 
         # Verify profile no longer exists in CONFIG_DB
-        result = duthost.shell(
-            'sonic-db-cli {} CONFIG_DB exists "BUFFER_PROFILE|{}"'.format(
-                cli_namespace_prefix, profile_name),
-            module_ignore_errors=True)
-        pytest_assert(result["stdout"] == "0", "Profile removal failed in CONFIG_DB")
+        for asic, profile_name, _ in profiles:
+            result = asic.run_sonic_db_cli_cmd(f'CONFIG_DB exists "BUFFER_PROFILE|{profile_name}"')
+            pytest_assert(result["stdout"] == "0",
+                          f"Profile removal failed in CONFIG_DB for {asic.namespace or 'localhost'}")
 
         # Step 4: Rollback checkpoint done by ensure_dut_readiness fixture, verify rollback
 
