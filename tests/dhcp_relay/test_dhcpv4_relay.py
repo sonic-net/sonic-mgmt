@@ -927,13 +927,19 @@ def test_dhcp_relay_with_different_non_default_vrf(
         duthost.shell("sudo config save -y")
 
 
-@pytest.mark.parametrize("max_hop_count", [CONFIG_HOP_COUNT, MAX_HOP_COUNT])
+@pytest.mark.parametrize("max_hop_count,incoming_hop_count,expected_forward", [
+    # Each limit forwards a request one hop below it and drops one at it.
+    (CONFIG_HOP_COUNT, CONFIG_HOP_COUNT - 1, True),
+    (CONFIG_HOP_COUNT, CONFIG_HOP_COUNT, False),
+    (MAX_HOP_COUNT, MAX_HOP_COUNT - 1, True),
+    (MAX_HOP_COUNT, MAX_HOP_COUNT, False),
+])
 def test_dhcp_max_hop_count(ptfhost, dut_dhcp_relay_data, validate_dut_routes_exist, testing_config,
                             setup_standby_ports_on_rand_unselected_tor,
                             rand_unselected_dut,
                             toggle_all_simulator_ports_to_rand_selected_tor_m, relay_agent,    # noqa: F811
-                            max_hop_count):
-
+                            max_hop_count, incoming_hop_count, expected_forward):
+    """Verify that the configured max_hop_count forwards a request below the limit and drops one at it."""
     testing_mode, duthost = testing_config
 
     try:
@@ -974,10 +980,12 @@ def test_dhcp_max_hop_count(ptfhost, dut_dhcp_relay_data, validate_dut_routes_ex
                     "relay_agent": relay_agent,
                     "agent_relay_mode": "append",
                     "max_hop_count": max_hop_count,
+                    "incoming_hop_count": incoming_hop_count,
+                    "expected_forward": expected_forward,
                     "downlink_vlan_iface_name": str(dhcp_relay['downlink_vlan_iface']['name']),
                 },
-                log_file=("/tmp/test_dhcp_max_hop_count.DHCPTest.{}.{}.log"
-                          .format(max_hop_count, vlan)),
+                log_file=("/tmp/test_dhcp_max_hop_count.DHCPTest.{}.{}.{}.log"
+                          .format(max_hop_count, incoming_hop_count, vlan)),
                 is_python3=True
             )
 
