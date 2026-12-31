@@ -1,0 +1,36 @@
+# ansible/roles/juniper/tasks/crpd_config.yml
+
+- name: Set variables for the current host
+  set_fact:
+    host_config: "{{ configuration[hostname] }}"
+
+# The salt is seeded from the host name, so the hash and with it the rendered
+# configuration stay the same from one run to the next.
+- name: Generate Junos root password hash
+  set_fact:
+    junos_root_hash: "{{ ansible_password | password_hash('sha512', 65534 | random(seed=inventory_hostname) | string) }}"
+
+- name: Create directory for the cRPD configuration
+  become: yes
+  file:
+    path: "/data/crpd/crpd_{{ vm_set_name }}_{{ inventory_hostname }}"
+    state: directory
+  delegate_to: "{{ VM_host[0] }}"
+
+- name: Render the Junos configuration
+  become: yes
+  vars:
+    _configdb_role: "{{ 'spine' if props.swrole == 'core' else props.swrole }}"
+    _configdb_template: >-
+      {{ lookup('first_found', {
+        'files': [
+          'configdb-' ~ (topo | default('t0_crpd')) ~ '-' ~ _configdb_role ~ '.j2',
+          'configdb-t0_crpd-' ~ _configdb_role ~ '.j2',
+          'configdb-t1_crpd-' ~ _configdb_role ~ '.j2'
+        ],
+        'paths': [role_path ~ '/templates']
+      }) | basename }}
+  template:
+    src: "{{ _configdb_template }}"
+    dest: "/data/crpd/crpd_{{ vm_set_name }}_{{ inventory_hostname }}/junos.conf"
+  delegate_to: "{{ VM_host[0] }}"
