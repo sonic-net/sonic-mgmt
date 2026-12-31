@@ -488,19 +488,19 @@ bgp/test_bgp_gr_helper.py::test_bgp_gr_helper_routes_perserved:
     conditions:
       - "'t0-isolated-d256u256s2' in topo_name and platform in ['x86_64-nvidia_sn5640-r0']"
       - "https://github.com/sonic-net/sonic-mgmt/issues/27135 and topo_name in ['t1-d96u4']"
-      - "https://github.com/sonic-net/sonic-mgmt/issues/27135 and topo_name in ['t1-isolated-d448u15-lag', 't1-isolated-v6-d448u15-lag'] and topo_is_multi_vrf"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/27135 and topo_is_multi_vrf"
 
 bgp/test_bgp_gr_suppress_fib.py::test_bgp_gr_suppress_fib_neighbor_restart:
   xfail:
     reason: "Converged topo timeout in setup_bgp_graceful_restart on scale neighbors https://github.com/sonic-net/sonic-mgmt/issues/27135"
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/27135 and topo_name in ['t0-isolated-d256u256s2', 't0-isolated-v6-d256u256s2'] and topo_is_multi_vrf"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/27135 and topo_is_multi_vrf"
 
 bgp/test_bgp_gr_suppress_fib.py::test_bgp_gr_with_suppress_fib:
   xfail:
     reason: "Converged topo timeout in setup_bgp_graceful_restart on scale neighbors https://github.com/sonic-net/sonic-mgmt/issues/27135"
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/27135 and topo_name in ['t0-isolated-d256u256s2', 't0-isolated-v6-d256u256s2'] and topo_is_multi_vrf"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/27135 and topo_is_multi_vrf"
 
 bgp/test_bgp_max_route.py::test_bgp_max_prefix_behavior:
   xfail:
@@ -992,7 +992,7 @@ crm/test_crm.py::test_crm_nexthop:
   xfail:
     reason: "On multi-VRF (converged) cEOS, IPv6 is disabled on remapped neighbor iface; Linux ip addr add fails. https://github.com/sonic-net/sonic-mgmt/issues/27131"
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/27131 and topo_name in ['t0-isolated-d256u256s2', 't1-isolated-d448u15-lag'] and topo_is_multi_vrf"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/27131 and topo_is_multi_vrf"
 
 crm/test_crm_available.py:
   xfail:
@@ -5198,7 +5198,7 @@ route/test_route_flap.py:
     conditions_logical_operator: or
     conditions:
       - "https://github.com/sonic-net/sonic-mgmt/issues/21571 and 't0-isolated-d256u256s2' in topo_name"
-      - "https://github.com/sonic-net/sonic-mgmt/issues/27134 and topo_name in ['t1-isolated-d448u15-lag', 't1-isolated-v6-d448u15-lag'] and topo_is_multi_vrf"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/27134 and topo_is_multi_vrf"
 
 route/test_route_flow_counter.py:
   skip:
@@ -5972,7 +5972,7 @@ test_nbr_health.py:
     conditions_logical_operator: or
     conditions:
       - "'t0-isolated-d256u256s2' in topo_name and platform in ['x86_64-nvidia_sn5640-r0']"
-      - "https://github.com/sonic-net/sonic-mgmt/issues/27135 and topo_name in ['t1-isolated-d448u15-lag', 't1-isolated-v6-d448u15-lag'] and topo_is_multi_vrf"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/27135 and topo_is_multi_vrf"
 
 #######################################
 #####         pktgen              #####
@@ -6079,7 +6079,7 @@ vlan/test_vlan_ping.py:
   xfail:
     reason: "xfail on converged (multi-VRF) topo due to https://github.com/sonic-net/sonic-mgmt/issues/27133"
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/27133 and topo_name in ['t0-isolated-d256u256s2', 't0-isolated-v6-d256u256s2'] and topo_is_multi_vrf"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/27133 and topo_is_multi_vrf"
 
 #######################################
 #####             voq             #####
@@ -6274,7 +6274,7 @@ vxlan/test_vxlan_bfd_tsa.py:
   xfail:
     reason: "xfail on converged (multi-VRF) topo due to https://github.com/sonic-net/sonic-mgmt/issues/27136"
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/27136 and topo_name in ['t1-isolated-d448u15-lag', 't1-isolated-v6-d448u15-lag'] and topo_is_multi_vrf"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/27136 and topo_is_multi_vrf"
 
 vxlan/test_vxlan_bfd_tsa.py::Test_VxLAN_BFD_TSA::test_tsa_case4:
   skip:
@@ -6429,7 +6429,7 @@ vxlan/test_vxlan_ecmp.py:
   xfail:
     reason: "xfail on converged (multi-VRF) topo due to https://github.com/sonic-net/sonic-mgmt/issues/27136"
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/27136 and topo_name in ['t1-isolated-d448u15-lag', 't1-isolated-v6-d448u15-lag'] and topo_is_multi_vrf"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/27136 and topo_is_multi_vrf"
 
 vxlan/test_vxlan_ecmp_switchover.py:
   skip:
@@ -6439,7 +6439,7 @@ vxlan/test_vxlan_ecmp_switchover.py:
   xfail:
     reason: "xfail on converged (multi-VRF) topo due to https://github.com/sonic-net/sonic-mgmt/issues/27136"
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/27136 and topo_name in ['t1-isolated-d448u15-lag', 't1-isolated-v6-d448u15-lag'] and topo_is_multi_vrf"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/27136 and topo_is_multi_vrf"
 
 vxlan/test_vxlan_ecmp_switchover.py::Test_VxLAN_ECMP_Priority_endpoints::test_vxlan_priority_multi_pri_sec_switchover[v4_in_v4]:
   skip:
@@ -6529,7 +6529,7 @@ vxlan/test_vxlan_underlay_ecmp.py:
   xfail:
     reason: "xfail on converged (multi-VRF) topo due to https://github.com/sonic-net/sonic-mgmt/issues/27136"
     conditions:
-      - "https://github.com/sonic-net/sonic-mgmt/issues/27136 and topo_name in ['t1-isolated-d448u15-lag', 't1-isolated-v6-d448u15-lag'] and topo_is_multi_vrf"
+      - "https://github.com/sonic-net/sonic-mgmt/issues/27136 and topo_is_multi_vrf"
 
 vxlan/test_vxlan_vnet_bgp_subintf.py:
   skip:
