@@ -11,7 +11,7 @@ from tests.common.utilities import wait_until
 from ptf.mask import Mask
 
 
-pytestmark = [pytest.mark.topology("t0", "t1")]
+pytestmark = [pytest.mark.topology("t0", "t1", "lt2")]
 
 logger = logging.getLogger(__name__)
 
