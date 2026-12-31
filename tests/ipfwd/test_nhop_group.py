@@ -11,6 +11,7 @@ from collections import defaultdict
 from ptf.mask import Mask
 import ptf.packet as scapy
 import ptf.testutils as testutils
+from tests.common.fixtures.duthost_utils import check_orch_cpu_utilization
 from tests.common.helpers.assertions import pytest_require, pytest_assert
 from tests.common.cisco_data import is_cisco_device
 from tests.common.mellanox_data import is_mellanox_device, get_chip_type
@@ -476,6 +477,43 @@ def test_nhop_group_member_count(duthost, tbinfo, loganalyzer):
         )
 
 
+def _ebgp_counts(asic):
+    host = asic.sonichost
+    if host.is_multi_asic:
+        # Query the same FRR instance whose BGP service the test restarts.
+        summaries = []
+        for family in ("ip", "ipv6"):
+            result = asic.run_vtysh(f'-c "show {family} route summary"')
+            summaries.append(host._parse_route_summary(result["stdout_lines"]))
+    else:
+        summaries = host.get_ip_route_summary()
+
+    counts = []
+    for summary in summaries:
+        if "Totals" not in summary:
+            return None
+        ebgp = summary.get("ebgp", {"routes": 0, "FIB": 0})
+        counts.append((ebgp["routes"], ebgp["FIB"]))
+    logger.info("ASIC %s IPv4 and IPv6 eBGP (routes, FIB): %s", asic.asic_index, counts)
+    return counts
+
+
+def _ebgp_routes_recovered(asic, baseline):
+    current = _ebgp_counts(asic)
+    if current is None:
+        return False
+
+    # Match check_ebgp_routes' tolerance, but require small counts to recover exactly.
+    max_diff = 5
+    for counts, expected_counts in zip(current, baseline):
+        for actual, expected in zip(counts, expected_counts):
+            if expected < max_diff and actual != expected:
+                return False
+            if abs(actual - expected) >= max_diff:
+                return False
+    return True
+
+
 def test_nhop_group_member_order_capability(duthost, tbinfo, ptfadapter, gather_facts,
                                             enum_rand_one_frontend_asic_index, fanouthosts):
     """
@@ -545,6 +583,9 @@ def test_nhop_group_member_order_capability(duthost, tbinfo, ptfadapter, gather_
             recvd_pkt_result[flow_count].add(scapy.Ether(recv_pkt).dst)
             logger.info("for flow_count {} Received Packet on {}".format(flow_count, scapy.Ether(recv_pkt).dst))
 
+    baseline = _ebgp_counts(asic)
+    pytest_assert(baseline is not None, "Unable to read pre-flap route summaries")
+
     # Test/Iteration Scenario 1: Verify After ecmp member remove/add flow order remains same.
     # Test/Iteration Scenario 2: Verify Neighbor created in different order but flow order remains same.
     for iter_count in range(2):
@@ -591,15 +632,28 @@ def test_nhop_group_member_order_capability(duthost, tbinfo, ptfadapter, gather_
                               "Error flow {} received on different nexthop in iteration {}"
                               .format(flow_count, iter_count))
         finally:
-            asic.start_service("bgp")
-            config_facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
-            bgp_neighbors = config_facts.get("BGP_NEIGHBOR", {}).keys()
-            pytest_assert(wait_until(60, 5, 0, duthost.check_bgp_session_state, bgp_neighbors),
-                          "bgp did not come up in expected time")
-            nhop.delete_routes()
-            pytest_assert(wait_until(60, 5, 0, validate_asic_route, duthost, ip_prefix, False),
-                          f"Static route: {ip_prefix} is failed to be removed!")
-            arplist.clean_up()
+            try:
+                asic.start_service("bgp")
+                config_facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
+                bgp_neighbors = config_facts.get("BGP_NEIGHBOR", {}).keys()
+                bgp_timeout = max(60, len(bgp_neighbors) * 3)
+                pytest_assert(wait_until(bgp_timeout, 5, 0, duthost.check_bgp_session_state, bgp_neighbors),
+                              "bgp did not come up in expected time")
+                if iter_count == 0:
+                    # Sessions can establish while routes are still being replayed to SWSS.
+                    pytest_assert(wait_until(120, 10, 0, _ebgp_routes_recovered, asic, baseline),
+                                  f"IPv4/IPv6 eBGP route and FIB counts did not recover near baseline {baseline}")
+                    # The CPU helper samples every orchagent on the host, including unrelated ASICs.
+                    if not duthost.is_multi_asic:
+                        pytest_assert(check_orch_cpu_utilization(duthost, 10, 120),
+                                      "Orchagent CPU did not settle to 10% or below after BGP restart")
+            finally:
+                try:
+                    nhop.delete_routes()
+                    pytest_assert(wait_until(60, 5, 0, validate_asic_route, duthost, ip_prefix, False),
+                                  f"Static route: {ip_prefix} is failed to be removed!")
+                finally:
+                    arplist.clean_up()
 
     th_asic_flow_map = {0: 'c0:ff:ee:00:00:12', 1: 'c0:ff:ee:00:00:10',
                         2: 'c0:ff:ee:00:00:11',
