@@ -14,6 +14,10 @@ def setup_gnmi_tls(duthosts, rand_one_dut_hostname, backup_and_restore_config_db
 
     Keep credentials under the container-mounted telemetry directory across
     enable_zmq's config reloads. The backup fixture restores the startup config.
+
+    The gNMI client authenticates with neither a client certificate nor a
+    password, so request user_auth "none" explicitly. Leaving it unset makes
+    the server default to cert mode, which is rejected without a ca_crt.
     """
     duthost = duthosts[rand_one_dut_hostname]
     service = gnmi_container(duthost)
@@ -25,7 +29,7 @@ def setup_gnmi_tls(duthosts, rand_one_dut_hostname, backup_and_restore_config_db
         state="directory", path="/etc/sonic/telemetry", prefix="zmq-gnmi-",
     )["path"]
     settings = {
-        "GNMI|gnmi": {"port": "8080", "client_auth": "false"},
+        "GNMI|gnmi": {"port": "8080", "client_auth": "false", "user_auth": "none"},
         "GNMI|certs": {
             "server_crt": tls_dir + "/server.crt",
             "server_key": tls_dir + "/server.key",
