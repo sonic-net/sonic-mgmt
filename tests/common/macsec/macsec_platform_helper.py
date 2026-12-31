@@ -107,6 +107,7 @@ def get_portchannel(host):
         0002  PortChannel0002  LACP(A)(Up)  Ethernet116(S)
         0003  PortChannel0003  LACP(A)(Up)  Ethernet120(S)
         0004  PortChannel0004  LACP(A)(Up)  N/A
+        0005  PortChannel0005  LACP(A)(N/A)
     '''
     lines = host.command("show interfaces portchannel")["stdout_lines"]
     lines = lines[4:]  # Remove the output header
@@ -117,6 +118,15 @@ def get_portchannel(host):
         portchannel_list[portchannel] = {
             "name": portchannel, "status": None, "members": []}
         if items[-1] == "N/A":
+            continue
+        # "(N/A)" in the Protocol column, e.g. "LACP(A)(N/A)" with an empty
+        # Ports column, is printed while the LAG is being (re)created: teamd is
+        # already up and tlm_teamd has republished its runner state, but
+        # teamsyncd has not written oper_status to APPL_DB yet and no member
+        # is enslaved. There is no status or member list to parse in that
+        # window, so report the LAG the same way as the "N/A" Ports case above
+        # instead of failing on the regex below.
+        if "(N/A)" in items[2]:
             continue
         portchannel_list[portchannel]["status"] = re.search(
             r"\((Up|Dw)\)", items[2]).group(1)

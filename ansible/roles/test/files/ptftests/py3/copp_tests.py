@@ -42,6 +42,7 @@ import ptf.testutils as testutils
 
 from ptf.base_tests import BaseTest
 from ptf import config
+from ptf.mask import Mask
 
 
 class ControlPlaneBaseTest(BaseTest):
@@ -193,8 +194,16 @@ class ControlPlaneBaseTest(BaseTest):
         window_end_time = datetime.datetime.now()
         # Wait a little bit for all the packets to make it through
         time.sleep(self.DEFAULT_RECEIVE_WAIT_TIME)
+        # On a MACsec link the PTF sends with the neighbour's MAC as the outer
+        # source (Broadcom derives the ingress SCI from it), so the trapped
+        # copy comes back with that MAC: match everything but Ether.src.
+        # `packet` is bytes; an eth_type below 0x0600 (UDLD) parses as Dot3,
+        # so the mask is set on whatever the outermost layer parsed to.
+        parsed = scapy.Ether(packet)
+        match_pkt = Mask(parsed)
+        match_pkt.set_do_not_care_scapy(type(parsed), "src")
         recv_count = testutils.count_matched_packets_all_ports(
-            self, packet, [recv_intf[1]], recv_intf[0], timeout=self.PTF_TIMEOUT)
+            self, match_pkt, [recv_intf[1]], recv_intf[0], timeout=self.PTF_TIMEOUT)
         self.log("Received %d packets after sleep %ds" % (recv_count, self.DEFAULT_RECEIVE_WAIT_TIME))
 
         # Content-matched PPS: recv_count only counts packets that match the packet template

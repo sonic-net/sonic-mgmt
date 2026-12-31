@@ -65,7 +65,7 @@ _CONFIG_DB = "/etc/sonic/config_db.json"
 _TEMP_CONFIG_DB = "/home/admin/config_db_copp_backup.json"
 
 
-def limit_policer(dut, pps_limit, nn_target_namespace, neighbor_miss_trap_supported):
+def limit_policer(dut, pps_limit, nn_target_namespace, neighbor_miss_trap_supported, isolate_macsec=False):
     """
         Updates the COPP configuration in the SWSS container to respect a given rate limit.
 
@@ -74,7 +74,10 @@ def limit_policer(dut, pps_limit, nn_target_namespace, neighbor_miss_trap_suppor
 
         Args:
             dut (SonicHost): The target device.
-            pps_limit (int): The rate limit for COPP to enforce on ALL trap groups.
+            pps_limit (int): The rate limit for COPP to enforce on the rate-limited trap groups.
+            nn_target_namespace (str): The namespace of the target interface.
+            neighbor_miss_trap_supported (bool): Keep the neighbor_miss group at its stock rate.
+            isolate_macsec (bool): Keep the EAPOL trap at its stock rate in a group of its own.
     """
 
     asichost = dut.asic_instance_from_namespace(nn_target_namespace)
@@ -90,13 +93,15 @@ def limit_policer(dut, pps_limit, nn_target_namespace, neighbor_miss_trap_suppor
         config_format = "config_db"
 
     dut.script(
-        cmd="{} {} {} {} {} {} {}".format(_UPDATE_COPP_SCRIPT,
-                                          pps_limit,
-                                          _BASE_COPP_CONFIG,
-                                          _TEMP_COPP_CONFIG,
-                                          config_format,
-                                          dut.facts["asic_type"],
-                                          neighbor_miss_trap_supported)
+        cmd="{} {} {} {} --config-format {} --asic-type '{}'{}{}".format(
+            _UPDATE_COPP_SCRIPT,
+            pps_limit,
+            _BASE_COPP_CONFIG,
+            _TEMP_COPP_CONFIG,
+            config_format,
+            dut.facts["asic_type"],
+            " --neighbor-miss-trap-supported" if neighbor_miss_trap_supported else "",
+            " --isolate-macsec" if isolate_macsec else "")
     )
 
     if config_format == "app_db":

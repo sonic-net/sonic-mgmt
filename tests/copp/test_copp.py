@@ -61,7 +61,8 @@ _COPPTestParameters = namedtuple("_COPPTestParameters",
                                   "send_rate_limit",
                                   "nn_target_vlanid",
                                   "topo_type",
-                                  "neighbor_miss_trap_supported"])
+                                  "neighbor_miss_trap_supported",
+                                  "macsec_enabled"])
 
 _TOR_ONLY_PROTOCOL = ["DHCP", "DHCP6"]
 _TEST_RATE_LIMIT_DEFAULT = 600
@@ -417,14 +418,15 @@ def copp_testbed(
     tbinfo,
     duts_minigraph_facts,
     request,
-    is_backend_topology
+    is_backend_topology,
+    is_macsec_enabled_for_test
 ):
     """
         Pytest fixture to handle setup and cleanup for the COPP tests.
     """
     upStreamDuthost = None
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
-    test_params = _gather_test_params(tbinfo, duthost, request, duts_minigraph_facts)
+    test_params = _gather_test_params(tbinfo, duthost, request, duts_minigraph_facts, is_macsec_enabled_for_test)
 
     # Store test_params in the TestCOPP class
     TestCOPP.test_params = test_params
@@ -522,7 +524,7 @@ def _copp_runner(dut, ptf, protocol, test_params, dut_type, has_trap=True,
     return True
 
 
-def _gather_test_params(tbinfo, duthost, request, duts_minigraph_facts):
+def _gather_test_params(tbinfo, duthost, request, duts_minigraph_facts, macsec_enabled):
     """
         Fetches the test parameters from pytest.
     """
@@ -591,7 +593,8 @@ def _gather_test_params(tbinfo, duthost, request, duts_minigraph_facts):
                                send_rate_limit=send_rate_limit,
                                nn_target_vlanid=nn_target_vlanid,
                                topo_type=topo_type,
-                               neighbor_miss_trap_supported=neighbor_miss_trap_supported)
+                               neighbor_miss_trap_supported=neighbor_miss_trap_supported,
+                               macsec_enabled=macsec_enabled)
 
 
 def _setup_testbed(dut, creds, ptf, test_params, tbinfo, upStreamDuthost, is_backend_topology):
@@ -606,7 +609,9 @@ def _setup_testbed(dut, creds, ptf, test_params, tbinfo, upStreamDuthost, is_bac
         rate_limit = _TEST_RATE_LIMIT_MARVELL
 
     logging.info("Update the rate limit for the COPP policer")
-    copp_utils.limit_policer(dut, rate_limit, test_params.nn_target_namespace, test_params.neighbor_miss_trap_supported)
+    # Keeps MKA out of the flooded policer, otherwise MACsec links re-key mid-test.
+    copp_utils.limit_policer(dut, rate_limit, test_params.nn_target_namespace, test_params.neighbor_miss_trap_supported,
+                             isolate_macsec=test_params.macsec_enabled)
 
     if not is_backend_topology:
         # make sure traffic goes over management port by shutdown bgp toward upstream neigh that gives default route

@@ -4,12 +4,26 @@ import argparse
 import os.path
 from collections import defaultdict
 import logging
+import pickle
 import scapy.all as scapy
 import ipaddress
 scapy.MTU = 1280
 scapy.conf.use_pcap = True
 # Callers: Expect to wait 10-15 seconds here, as scapy reinitializes everything to use libpcap
 logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
+
+# On a MACsec link the DUT's ARP/ND request arrives as an 0x88E5 frame the
+# kernel cannot read. The docker-ptf codec plus the keys the harness pickles
+# to the PTF let the responder decrypt the request and answer on the DUT's SA.
+try:
+    import ptf_macsec
+except ImportError:
+    ptf_macsec = None
+
+ETH_P_MACSEC = 0x88E5
+# Encrypted ARP/ND requests are at most ~120 B; larger encrypted frames on
+# the port never reach the responder.
+MACSEC_REQUEST_MAX_LEN = 160
 
 
 # Canonical default config path for the arp_responder helper. Kept in lock-step
@@ -19,13 +33,79 @@ logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
 DEFAULT_CONFIG_PATH = '/tmp/from_t1.json'
 
 
+def ptf_port_index(iface):
+    """PTF port index of a container interface ('eth9' -> 9), None otherwise."""
+    return int(iface[3:]) if iface.startswith("eth") and iface[3:].isdigit() else None
+
+
+class MacsecCodec(object):
+    """Encrypt and decrypt per PTF port with the keys in the harness pickle.
+
+    The pickle holds the MACSEC_INFO tuple ptf_macsec documents, keyed by PTF
+    port index. It is re-read whenever its mtime changes, so an MKA rekey the
+    harness picks up reaches a running responder. A port with no entry is
+    cleartext. The PN starts at the pickled value; the DUT accepts PTF's PNs
+    wherever they fall (the always-on topology runs with replay protection off).
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.mtime = None
+        self.tx = {}
+        self.rx = {}
+        self.next_pn = {}
+
+    def refresh(self):
+        try:
+            mtime = os.path.getmtime(self.path)
+        except OSError:
+            mtime = None
+        if mtime == self.mtime:
+            return
+        self.mtime = mtime
+        tx, rx, next_pn = {}, {}, {}
+        if mtime is not None:
+            # A bad pickle must not take the cleartext ports down with it: keep
+            # serving the last good keys and try again on the next rewrite.
+            try:
+                with open(self.path, "rb") as f:
+                    infos = pickle.load(f, encoding="bytes")
+                for port, info in infos.items():
+                    if not (isinstance(info, (tuple, list)) and len(info) == 12 and isinstance(info[-1], int)):
+                        continue
+                    # ptf_macsec builds its SA bundles from this module-level table.
+                    ptf_macsec.MACSEC_INFOS[port] = info
+                    tx[port] = ptf_macsec._build_tx_sa(port)
+                    rx[port] = ptf_macsec._build_rx_sa(port)
+                    next_pn[port] = max(info[-1], 1)   # PN 0 is reserved
+            except Exception as e:
+                logging.error("arp_responder: cannot load MACsec keys from %s: %r", self.path, e)
+                return
+        self.tx, self.rx, self.next_pn = tx, rx, next_pn
+
+    def has(self, port):
+        return port in self.tx
+
+    def decap(self, port, wire):
+        return ptf_macsec._decap(self.rx[port], wire)
+
+    def encap(self, port, eth_bytes):
+        pn = self.next_pn[port]
+        self.next_pn[port] = pn + 1
+        return ptf_macsec._encap(self.tx[port], eth_bytes, pn)
+
+
 class ARPResponder(object):
     ARP_OP_REQUEST = 1
     ip_sets = {}
     sockets = {}
+    codec = None
 
     @staticmethod
     def action(packet):
+        packet = ARPResponder.decrypt(packet)
+        if packet is None:
+            return
         if "ARP" in packet:  # IPv4
             return ARPResponder.reply_to_arp(packet)
         elif "ICMPv6ND_NS" in packet and "ICMPv6NDOptSrcLLAddr" in packet:  # IPv6
@@ -33,6 +113,34 @@ class ARPResponder(object):
         else:
             # Handle other Ethernet types
             pass
+
+    @staticmethod
+    def decrypt(packet):
+        """The cleartext frame behind a MACsec one, or None if it is not ours."""
+        if scapy.Ether not in packet or packet[scapy.Ether].type != ETH_P_MACSEC:
+            return packet
+        codec, port = ARPResponder.codec, ptf_port_index(packet.sniffed_on)
+        if codec is None:
+            return None
+        codec.refresh()
+        if not codec.has(port):
+            return None
+        plain, ok = codec.decap(port, bytes(packet))
+        if not ok:
+            return None
+        inner = scapy.Ether(plain)
+        inner.sniffed_on = packet.sniffed_on
+        inner.macsec_rx = True
+        return inner
+
+    @staticmethod
+    def send(interface, pkt, request):
+        """Answer the way the request came: encrypted only for a MACsec request,
+        so a port whose keys are stale in the pickle still gets clear replies."""
+        codec, port = ARPResponder.codec, ptf_port_index(interface)
+        if getattr(request, "macsec_rx", False) and codec is not None and codec.has(port):
+            pkt = scapy.Raw(codec.encap(port, bytes(pkt)))
+        scapy.sendp(pkt, socket=ARPResponder.sockets[interface])
 
     @staticmethod
     def reply_to_arp(data):
@@ -59,7 +167,7 @@ class ARPResponder(object):
         for vlan_id in vlan_list:
             arp_reply = ARPResponder.generate_arp_reply(ARPResponder.ip_sets[interface][request_ip],
                                                         remote_mac, request_ip, remote_ip, vlan_id)
-            scapy.sendp(arp_reply, socket=ARPResponder.sockets[interface])
+            ARPResponder.send(interface, arp_reply, data)
 
     @staticmethod
     def reply_to_ndp(data):
@@ -75,7 +183,7 @@ class ARPResponder(object):
 
         ndp_reply = ARPResponder.generate_neigh_adv(ARPResponder.ip_sets[interface][request_ip],
                                                     remote_mac, request_ip, remote_ip)
-        scapy.sendp(ndp_reply, socket=ARPResponder.sockets[interface])
+        ARPResponder.send(interface, ndp_reply, data)
 
     @staticmethod
     def generate_arp_reply(local_mac, remote_mac, local_ip, remote_ip, vlan_id):
@@ -102,6 +210,9 @@ def parse_args():
                         default=DEFAULT_CONFIG_PATH, help='path to json file with configuration')
     parser.add_argument('--extended', '-e', action='store_true',
                         dest='extended', default=False, help='enable extended mode')
+    parser.add_argument('--macsec-info', type=str, dest='macsec_info',
+                        default=ptf_macsec.MACSEC_INFO_FILE if ptf_macsec else None,
+                        help='MACsec key pickle written by the harness; ports listed in it are answered encrypted')
     parser.add_argument('--ready-file', type=str,
                         help='create this file when packet capture is ready')
     args = parser.parse_args()
@@ -140,6 +251,11 @@ def main():
         if vlan is not None:
             ip_sets[iface]['vlan'].append(vlan_tag)
 
+    codec = None
+    if ptf_macsec is not None and args.macsec_info:
+        codec = MacsecCodec(args.macsec_info)
+        codec.refresh()
+
     for iface in ip_sets:
         arp_filter_entries = []
         icmp_filter_entries = []
@@ -165,11 +281,18 @@ def main():
         elif len(icmp_filter_entries) > 0:
             pcap_filter = f"icmp6 and ({' or '.join(icmp_filter_entries)})"
 
+        # Admitted whenever a codec exists, not only for ports keyed now: keys
+        # written later (ptf_runner, a rekey) then reach the running responder.
+        if codec is not None and ptf_port_index(iface) is not None:
+            pcap_filter = "({}) or (ether proto 0x{:x} and less {})".format(
+                pcap_filter, ETH_P_MACSEC, MACSEC_REQUEST_MAX_LEN)
+
         sockets[iface] = scapy.conf.L2socket(iface=iface, filter=pcap_filter)
         inverse_sockets[sockets[iface]] = iface
 
     ARPResponder.ip_sets = ip_sets
     ARPResponder.sockets = sockets
+    ARPResponder.codec = codec
 
     def notify_ready():
         if args.ready_file:
