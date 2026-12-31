@@ -236,17 +236,12 @@ def get_alpha(duthost, dynamic_th):
     return alpha
 
 
-def get_itm_count(duthost):
-    """Number of ITMs on the DUT, used to estimate the size of shared pools."""
-    return ITM_COUNT.get(duthost.get_asic_name(), ITM_COUNT["default"])
-
-
 def get_pool_size(duthost, pool_name):
-    """Reported pool size in bytes per ITM, read from APPL_DB."""
+    """Device-wide pool size in bytes, read from APPL_DB."""
     if not pool_name:
         return 0
     size = _db_hget(duthost, "APPL_DB", f"BUFFER_POOL_TABLE:{pool_name}", "size")
-    return int(size) / get_itm_count(duthost) if size.isdigit() else 0
+    return int(size) if size.isdigit() else 0
 
 
 def index_count_in_key(suffix):
@@ -294,7 +289,14 @@ def get_pool_reservation_deduction(duthost, config_facts, pool_name):
 def get_available_shared_pool(duthost, profile, pool_deduction):
     """Shared pool available to a PG/queue after any reservation deduction not already reflected in APPL_DB."""
     pool_size = get_pool_size(duthost, normalize(profile.get("pool", "")))
-    return max(pool_size - pool_deduction, 0)
+    if not pool_size:
+        return 0
+    asic = duthost.get_asic_name()
+    if asic == "th":
+        # A single Tomahawk flow uses one of four XPEs. Both the pool and reservations are device-wide.
+        return max(pool_size - pool_deduction, 0) / 4
+    itm_count = ITM_COUNT.get(asic, ITM_COUNT["default"])
+    return max(pool_size / itm_count - pool_deduction, 0)
 
 
 def get_pg_headroom_bytes(profile):
