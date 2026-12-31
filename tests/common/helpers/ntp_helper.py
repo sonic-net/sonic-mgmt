@@ -240,8 +240,21 @@ def run_ntp(duthost, ntp_daemon_in_use):
         duthost.command("timeout 20 ntpd -gq -u {}".format(ntp_uid))
         duthost.service(name='ntp', state='restarted')
     elif ntp_daemon_in_use == NtpDaemon.CHRONY:
-        duthost.service(name='chrony', state='stopped')
-        duthost.command("timeout 20 chronyd -q -F 1")
-        duthost.service(name='chrony', state='restarted')
+        # In theory, we shouldn't need this once all NTP infra changes are in, and the
+        # PTF container is always running a NTP server that the DUT can use, since the
+        # time will always be synchronized. Until then, have an opportunistic makestep
+        # (after a fixed 10-second sleep to let Chrony start and get the current time).
+        time.sleep(10)
+        # Any clock step, even one of zero seconds, makes the kernel mark the clock as
+        # unsynchronized, so timedatectl reports NTPSynchronized=no until Chrony processes
+        # its next NTP response, one polling interval later. Step only if Chrony still has
+        # more than one second to correct.
+        tracking = duthost.command("chronyc -c tracking", module_ignore_errors=True)["stdout"].split(",")
+        try:
+            step_needed = abs(float(tracking[4])) > 1
+        except (IndexError, ValueError):
+            step_needed = True
+        if step_needed:
+            duthost.command("sudo chronyc makestep", module_ignore_errors=True)
     pytest_assert(wait_until(720, 10, 0, check_ntp_status, duthost, ntp_daemon_in_use),
                   "NTP not in sync")

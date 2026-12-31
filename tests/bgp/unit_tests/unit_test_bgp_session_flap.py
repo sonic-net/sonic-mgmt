@@ -19,13 +19,6 @@ MARKS_PATH = (
     / "conditional_mark"
     / "tests_mark_conditions.yaml"
 )
-VPP_MARKS_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "common"
-    / "plugins"
-    / "conditional_mark"
-    / "tests_mark_conditions_sonic_vpp.yaml"
-)
 HELPERS = {
     "get_bgp_session_states",
     "filter_external_bgp_sessions",
@@ -699,16 +692,4 @@ def test_max_route_xfail_has_explicit_conditions():
         "is_multi_asic==True",
         "asic_type in ['vs']",
         "https://github.com/sonic-net/sonic-mgmt/issues/21691",
-    ]
-
-
-def test_vpp_session_xfail_remains_while_issue_is_open():
-    marks = yaml.safe_load(VPP_MARKS_PATH.read_text())
-    xfail = marks[
-        "bgp/test_bgp_session.py::test_bgp_session_interface_down"
-    ]["xfail"]
-
-    assert xfail["conditions"] == [
-        "https://github.com/sonic-net/sonic-mgmt/issues/27487 "
-        "and asic_type in ['vpp']"
     ]

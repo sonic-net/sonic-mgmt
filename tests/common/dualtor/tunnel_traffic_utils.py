@@ -221,6 +221,10 @@ def tunnel_traffic_monitor(ptfadapter, tbinfo):
 
         def _check_queue(self, packet):
             """Check queue for encap packet."""
+            if self.asic_type == "vpp":
+                # SONiC-VPP has no per-queue counters, so every queue reads zero.
+                logging.info("Skip the queue check on VPP platforms.")
+                return ""
 
             def _disassemble_ip_tos(tos):
                 return tos >> 2, tos & 0x3

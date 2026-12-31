@@ -36,6 +36,11 @@ DUT_CERT_DIR = "/etc/sonic/credentials"
 DUT_CERT_BAK = f"{DUT_CERT_DIR}.bak"
 DUT_HOSTS_FILE = "/etc/hosts"
 DUT_PAUSE_IMAGE = "k8s.gcr.io/pause:3.5"
+BRIDGE_NF_SYSCTLS = (
+    "net.bridge.bridge-nf-call-arptables",
+    "net.bridge.bridge-nf-call-iptables",
+    "net.bridge.bridge-nf-call-ip6tables",
+)
 
 
 def check_dut_k8s_version_supported(duthost):
@@ -73,8 +78,42 @@ def remove_minikube(vmhost):
     logger.info("Minikube is removed")
 
 
+def get_bridge_nf_sysctls(vmhost):
+    """Snapshot effective pre-minikube bridge netfilter sysctl values.
+
+    If br_netfilter is not yet loaded, /proc/sys/net/bridge/bridge-nf-call-*
+    does not exist and bridged frames bypass netfilter (effective value "0").
+    """
+    values = {}
+    for key in BRIDGE_NF_SYSCTLS:
+        res = vmhost.shell(f"sysctl -n {key}", module_ignore_errors=True)
+        val = res.get("stdout", "").strip() if res.get("rc") == 0 else ""
+        values[key] = val if val in ("0", "1") else "0"
+    return values
+
+
+def restore_bridge_nf_sysctls(vmhost, bridge_nf_values):
+    """Restore bridge netfilter sysctls if minikube loaded or flipped br_netfilter.
+
+    Starting minikube can dynamically load br_netfilter, which initializes
+    net.bridge.bridge-nf-call-* to 1 even when /etc/sysctl.conf sets them to 0.
+    On VM hosts where Docker sets ip6tables FORWARD policy to DROP,
+    bridge-nf-call-ip6tables=1 drops bridged IPv6 BGP/NDP traffic across all
+    testbeds sharing the host.
+    """
+    updates = []
+    for key, val in bridge_nf_values.items():
+        res = vmhost.shell(f"sysctl -n {key}", module_ignore_errors=True)
+        if res.get("rc") == 0 and res.get("stdout", "").strip() != val:
+            updates.append(f"{key}={val}")
+    if updates:
+        logger.info(f"Restoring vmhost bridge netfilter sysctls: {' '.join(updates)}")
+        vmhost.shell(f"sysctl -w {' '.join(updates)}")
+
+
 def setup_k8s_master(vmhost, creds):
     logger.info("Start to setup k8s master on vmhost")
+    bridge_nf_before = get_bridge_nf_sysctls(vmhost)
     http_proxy = creds.get("proxy_env", {}).get("http_proxy", "")
     https_proxy = creds.get("proxy_env", {}).get("https_proxy", "")
     http_proxy_param = f"http_proxy={http_proxy}" if http_proxy else ""
@@ -91,7 +130,20 @@ def setup_k8s_master(vmhost, creds):
         --apiserver-ips={vmhost.mgmt_ip} \
         --force \
     '''
-    vmhost.shell(k8s_master_setup_cmd)
+    setup_failed = False
+    try:
+        vmhost.shell(k8s_master_setup_cmd)
+    except Exception:
+        setup_failed = True
+        raise
+    finally:
+        try:
+            restore_bridge_nf_sysctls(vmhost, bridge_nf_before)
+        except Exception:
+            if setup_failed:
+                logger.exception("Failed to restore vmhost bridge netfilter sysctls after minikube start error")
+            else:
+                raise
     logger.info("K8s master setup is done")
 
 

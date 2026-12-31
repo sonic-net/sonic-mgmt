@@ -14,6 +14,16 @@ __all__ = ["BYPASS_METADATA", "build_native_set_request", "gnmi_connection",
            "collect_resource_snapshot", "route_resources"]
 
 BYPASS_METADATA = (("x-sonic-ss-bypass-validation", "true"),)
+_REDIS_CLEANUP_CLIENT = (
+    "import redis\n"
+    "from swsscommon.redis import connection_pool\n"
+    "r = redis.Redis(connection_pool=connection_pool("
+    "unix_socket_path='/var/run/redis/redis.sock', db=4, authenticate=True))\n"
+)
+
+
+class BenchmarkCleanupError(RuntimeError):
+    """The benchmark could not verify cleanup access or restore its resources."""
 
 
 def collect_resource_snapshot(host):
@@ -37,12 +47,10 @@ def route_resources(host, distribution, routes_per_request, stub, timeout):
     if host.is_multi_asic:
         raise ValueError("generated VNET routes require a single-ASIC DUT")
     total = sum(routes * count for routes, count in distribution.items())
-    existing = host.shell(
-        "python3 -c " + shlex.quote(
-            "import redis; r=redis.Redis(unix_socket_path='/var/run/redis/redis.sock',db=4); "
-            "print(sum(1 for _ in r.scan_iter(match='VNET_ROUTE_TUNNEL|*')))"))
-    if existing.get("rc") != 0:
-        raise RuntimeError("Unable to count existing VNET routes")
+    # Count through the cleanup client so import, login and socket failures occur before any writes.
+    count_routes = _REDIS_CLEANUP_CLIENT + "print(sum(1 for _ in r.scan_iter(match='VNET_ROUTE_TUNNEL|*')))"
+    existing = _run_cleanup_command(
+        host, "python3 -c " + shlex.quote(count_routes), "Unable to check the benchmark Redis cleanup client")
     if int(existing["stdout"].strip()) + total > 256000:
         raise ValueError("existing plus generated VNET_ROUTE_TUNNEL routes would exceed 256000")
     facts = host.get_running_config_facts()
@@ -101,8 +109,7 @@ def route_resources(host, distribution, routes_per_request, stub, timeout):
 
 def _remove_routes(host, name, tunnel):
     prefix = "VNET_ROUTE_TUNNEL|" + name + "_*"
-    script = (
-        "import redis; r=redis.Redis(unix_socket_path='/var/run/redis/redis.sock',db=4); "
+    script = _REDIS_CLEANUP_CLIENT + (
         "keys=list(r.scan_iter(match=" + repr(prefix) + ")); "
         "[r.delete(*keys[i:i+500]) for i in range(0,len(keys),500)]; "
         "assert not list(r.scan_iter(match=" + repr(prefix) + ")); "
@@ -110,15 +117,22 @@ def _remove_routes(host, name, tunnel):
         "[r.delete(*vnets[i:i+500]) for i in range(0,len(vnets),500)]; "
         "r.delete(" + repr("VXLAN_TUNNEL|" + tunnel) + ")"
     )
-    removed = host.shell("python3 -c " + shlex.quote(script), module_ignore_errors=True)
-    if removed.get("rc") != 0:
-        raise RuntimeError("Unable to remove generated benchmark routes: {}".format(removed))
+    _run_cleanup_command(host, "python3 -c " + shlex.quote(script), "Unable to remove generated benchmark routes")
+
+
+def _run_cleanup_command(host, command, failure_message):
+    try:
+        result = host.shell(command, module_ignore_errors=True)
+    except Exception as error:
+        raise BenchmarkCleanupError("{}: {}".format(failure_message, error)) from error
+    if result.get("rc") != 0 or result.get("failed") or result.get("unreachable"):
+        raise BenchmarkCleanupError("{}: {}".format(failure_message, result))
+    return result
 
 
 def _restore_config(host, backup):
-    restored = host.shell(
+    command = (
         "cp -a --remove-destination {0} /etc/sonic/config_db.json && "
-        "cmp -s {0} /etc/sonic/config_db.json && rm {0}".format(shlex.quote(backup)),
-        module_ignore_errors=True)
-    if restored.get("rc") != 0:
-        raise RuntimeError("Unable to restore persistent config backup {}".format(backup))
+        "cmp -s {0} /etc/sonic/config_db.json && rm {0}".format(shlex.quote(backup))
+    )
+    _run_cleanup_command(host, command, "Unable to restore persistent config backup {}".format(backup))

@@ -433,8 +433,9 @@ def setup_po2vlan(duthosts, ptfhost, rand_one_dut_hostname, rand_selected_dut, p
                 pytest.skip("OS Version of fanout is older than 202205, unsupported")
             asic_type = fanouthost.facts['asic_type']
             platform = fanouthost.facts["platform"]
-            if not (asic_type in ["broadcom", "mellanox", "cisco-8000", "marvell", "marvell-teralynx"] or platform in
-                    ["armhf-nokia_ixs7215_52x-r0", "arm64-nokia_ixs7215_52xb-r0"]):
+            if not (
+                    asic_type in ["broadcom", "mellanox", "cisco", "cisco-8000", "marvell", "marvell-teralynx"]
+                    or platform in ["armhf-nokia_ixs7215_52x-r0", "arm64-nokia_ixs7215_52xb-r0"]):
                 pytest.skip("Not supported on SONiC leaf-fanout platform")
 
     duthost = duthosts[rand_one_dut_hostname]
@@ -454,9 +455,11 @@ def setup_po2vlan(duthosts, ptfhost, rand_one_dut_hostname, rand_selected_dut, p
         yield
     # --------------------- Teardown -----------------------
     finally:
-        config_reload(duthost, safe_reload=True)
-        if ptf_lag_map is not None:
-            ptf_teardown(ptfhost, ptf_lag_map)
+        try:
+            config_reload(duthost, safe_reload=True)
+        finally:
+            if ptf_lag_map is not None:
+                ptf_teardown(ptfhost, ptf_lag_map)
 
 
 def has_portchannels(duthosts, rand_one_dut_hostname):

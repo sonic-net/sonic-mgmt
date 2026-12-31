@@ -272,8 +272,8 @@ class PfcXonProbing(ProbingBase):
             vlan=port_ips[holder_port_id].get("vlan_id", None),
         )
 
-        # Platform-independent: 64-byte packets = 1 cell
-        packet_length = 64
+        # Probe packet config (resolved by ProbeParamsResolver in test_qos_probe.py)
+        packet_length = self.probe_packet_length
         ttl = 64
 
         is_dualtor = getattr(self, "is_dualtor", False)
@@ -302,10 +302,15 @@ class PfcXonProbing(ProbingBase):
 
         self.stream_mgr.generate_packets()
 
+        # On a LAG the flows egress on the member that get_rx_port() resolved:
+        # hold and drain those ports, not the ones that were passed in.
+        self.probing_port_ids = [self.probing_port_ids[0], dst_drain.port_id, dst_holder.port_id]
+
         log_message(
             f"[PfcXonProbing] Traffic setup: src={self.probing_port_ids[0]} "
-            f"dst_drain={drain_port_id} dst_holder={holder_port_id} "
-            f"pfcxoff_point={self.pfcxoff_point} pg={self.pg} dscp={self.dscp}",
+            f"dst_drain={self.probing_port_ids[1]} dst_holder={self.probing_port_ids[2]} "
+            f"pfcxoff_point={self.pfcxoff_point} pg={self.pg} dscp={self.dscp} "
+            f"packet_length={packet_length}",
             to_stderr=True,
         )
 
@@ -384,7 +389,7 @@ class PfcXonProbing(ProbingBase):
         physical regression on each. Tracked in
         cortex/sessions/mmu-probe-status-0507/STATUS.md follow-ups.
         """
-        pool_size = self.get_pool_size()
+        pool_size = self.get_pool_size() // self.probe_cells_per_packet
 
         ProbingObserver.console("=" * 80)
         ProbingObserver.console(

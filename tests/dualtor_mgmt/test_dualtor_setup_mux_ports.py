@@ -73,6 +73,30 @@ def test_dualtor_setup_enum_duthost(cable_type, duthosts, enum_frontend_dut_host
     pytest_assert(not setup_dualtor_mux_ports)
 
 
+def test_dualtor_setup_enum_asic_index(active_standby_ports, cable_type,                                    # noqa:F811
+                                       enum_frontend_asic_index, upper_tor_host, lower_tor_host,            # noqa:F811
+                                       setup_dualtor_mux_ports):
+    """Verify setup_dualtor_mux_ports runs when only an ASIC-index enum fixture is used."""
+    pytest_assert(setup_dualtor_mux_ports)
+    pytest_assert(check_target_dut_mux_port_status(upper_tor_host, active_standby_ports, "active"),
+                  "%s mux ports are not active" % upper_tor_host.hostname)
+    pytest_assert(check_target_dut_mux_port_status(lower_tor_host, active_standby_ports, "standby"),
+                  "%s mux ports are not standby" % lower_tor_host.hostname)
+
+
+@pytest.mark.dualtor_active_standby_toggle_to_upper_tor
+def test_dualtor_setup_enum_duthost_with_toggle_to_upper_marker(
+    active_standby_ports, cable_type, enum_frontend_dut_hostname,                                           # noqa:F811
+    upper_tor_host, lower_tor_host, setup_dualtor_mux_ports                                                 # noqa:F811
+):
+    """Verify explicit upper-ToR toggle marker is honored when duthost is enumerated."""
+    pytest_assert(setup_dualtor_mux_ports)
+    pytest_assert(check_target_dut_mux_port_status(upper_tor_host, active_standby_ports, "active"),
+                  "%s mux ports are not active" % upper_tor_host.hostname)
+    pytest_assert(check_target_dut_mux_port_status(lower_tor_host, active_standby_ports, "standby"),
+                  "%s mux ports are not standby" % lower_tor_host.hostname)
+
+
 def test_dualtor_setup_random_duthost(active_standby_ports, cable_type,                                     # noqa:F811
                                       rand_selected_dut, rand_unselected_dut,
                                       setup_dualtor_mux_ports):

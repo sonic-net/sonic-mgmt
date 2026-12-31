@@ -48,7 +48,8 @@ SERVER_NIC_INTERFACE_PATTERN = r"nic-[\w-]+-\d+"
 OVS_VERSION_PATTERN = r"ovs-vsctl \(Open vSwitch\) (.*)"
 
 # gRPC settings
-GRPC_TIMEOUT = 0.5
+# Internal MgmtServer -> NiCServer RPCs may wait on ovs-ofctl subprocesses (>0.5s on busy VM hosts)
+GRPC_TIMEOUT = 5
 GRPC_SERVER_OPTIONS = [
     ('grpc.http2.min_ping_interval_without_data_ms', 1000),
     ('grpc.http2.max_ping_strikes',  0)
@@ -579,7 +580,13 @@ class OVSBridge(object):
         if len(tor_ports) != 2:
             raise ValueError("Unhealthy bridge: %s, could not parse existing ports: %s"
                              % (self.bridge_name, self.ports))
-        tor_ports.sort()
+        # Sort interface names naturally so VLAN subinterfaces are ordered by
+        # their numeric VLAN IDs (for example, .4 before .36). A plain string
+        # sort reverses some upper/lower ToR pairs and misroutes gRPC replies.
+        tor_ports.sort(key=lambda port: tuple(
+            int(part) if part.isdigit() else part
+            for part in re.split(r"(\d+)", port)
+        ))
         self.upper_tor_port = tor_ports[0]
         self.lower_tor_port = tor_ports[1]
         logging.info(
@@ -1073,7 +1080,7 @@ class MgmtServer(nic_simulator_grpc_mgmt_service_pb2_grpc.DualTorMgmtServiceServ
                 context.set_code(grpc.StatusCode.ABORTED)
                 context.set_details(
                     "Error in SetAdminForwardingPortState to %s: %s" % (nic_address, repr(e)))
-                return nic_simulator_grpc_mgmt_service_pb2.ListOfAdminRequest()
+                return nic_simulator_grpc_mgmt_service_pb2.ListOfAdminReply()
         response = nic_simulator_grpc_mgmt_service_pb2.ListOfAdminReply(
             nic_addresses=nic_addresses,
             admin_replies=set_responses

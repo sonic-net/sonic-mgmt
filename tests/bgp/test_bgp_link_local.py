@@ -684,10 +684,6 @@ def configure_unnumbered_bgp(request, setup_info):
                           dut_intf, result.get('stderr', '')))
     else:
         # Full-stack path: configure via CONFIG_DB (bgpcfgd should push to FRR)
-        # CONFIG_DB BGP_NEIGHBOR table uses IP keys — there is currently no
-        # schema support for interface-based (unnumbered) neighbors.
-        # This path exercises the production stack and is expected to fail
-        # until sonic-buildimage#26960 is implemented.
         logger.info("Configure unnumbered BGP on DUT via CONFIG_DB on %s", dut_intf)
         duthost.shell(
             'sonic-db-cli CONFIG_DB HSET "BGP_NEIGHBOR|{}" "asn" "{}" "name" "{}"'.format(

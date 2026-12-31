@@ -19,8 +19,10 @@ import yaml  # noqa: E402
 from constant import (  # noqa: E402
     CONTROL_PLANE_DEDUP_RULES,
     MULTI_ASIC_T1_CHECKER,
+    OPTIONAL_PR_JOBS,
     PR_CHECKER_JOBS,
     PR_TOPOLOGY_TYPE,
+    REQUIRED_PR_CHECKER_JOBS,
 )
 from get_test_scripts import (  # noqa: E402
     VPP_TOPOLOGY_CHECKERS,
@@ -661,6 +663,8 @@ class TestDedupIncludeJobs:
         "t1_job",
         "t1_job,t1_multi_asic_job,t2_job",
         "t0_2vlans_job,t0_sonic_job,t0_vpp_job,t1_job",
+        # cSONiC runs t0_checker but with continueOnError: true.
+        "t0_csonic_job,t1_job",
         "",
     ])
     def test_t1_kept_when_t0_job_not_included(
@@ -676,6 +680,7 @@ class TestDedupIncludeJobs:
         "ALL",
         "t0_job",
         "t0_job,t1_job,t1_multi_asic_job",
+        "t0_job,t0_csonic_job,t1_job",
         "T1_JOB, T0_JOB",
     ])
     def test_t1_deduped_when_t0_job_included(
@@ -746,6 +751,14 @@ class TestDedupKeepsMultiAsicT1:
 
 # ── PR_CHECKER_JOBS matches pr_test_template.yml ──────────
 
+def _include_job_names(job):
+    """INCLUDE_JOBS names that enable a pr_test_template.yml job."""
+    run_by = (job.get("variables") or {}).get("RUN_BY_INCLUDE_JOBS", "")
+    return re.findall(
+        r"contains\(parameters\.INCLUDE_JOBS, '([^']+)'\)", run_by
+    )
+
+
 class TestPrCheckerJobs:
 
     @pytest.fixture
@@ -759,12 +772,7 @@ class TestPrCheckerJobs:
     def test_matches_job_conditions(self, template_jobs):
         jobs_by_checker = {}
         for job in template_jobs:
-            run_by = (job.get("variables") or {}).get(
-                "RUN_BY_INCLUDE_JOBS", ""
-            )
-            names = re.findall(
-                r"contains\(parameters\.INCLUDE_JOBS, '([^']+)'\)", run_by
-            )
+            names = _include_job_names(job)
             checkers = re.findall(
                 r"PR_CHECKERS'\], '([^']+)'\)", job.get("condition", "")
             )
@@ -774,6 +782,13 @@ class TestPrCheckerJobs:
         assert {k: sorted(v) for k, v in jobs_by_checker.items()} == {
             k: sorted(v) for k, v in PR_CHECKER_JOBS.items()
         }
+
+    def test_optional_jobs_match_continue_on_error(self, template_jobs):
+        optional = {
+            name for job in template_jobs if job.get("continueOnError")
+            for name in _include_job_names(job)
+        }
+        assert optional == set(OPTIONAL_PR_JOBS)
 
     def test_multi_asic_t1_job_reads_its_own_list(self, template_jobs):
         job = next(
@@ -788,9 +803,9 @@ class TestPrCheckerJobs:
         )
         assert step["parameters"]["CHECKER"] == MULTI_ASIC_T1_CHECKER
 
-    def test_every_keep_in_checker_has_a_job(self):
+    def test_every_keep_in_checker_has_a_required_job(self):
         for keep_in, _ in CONTROL_PLANE_DEDUP_RULES:
-            assert PR_CHECKER_JOBS.get(keep_in), keep_in
+            assert REQUIRED_PR_CHECKER_JOBS.get(keep_in), keep_in
 
     def test_checker_names_are_not_substrings(self):
         """Job conditions match checkers with contains() on PR_CHECKERS."""

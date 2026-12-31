@@ -39,9 +39,6 @@ def setup_env(duthost):
         duthost: DUT.
         golden_config_exists_on_dut: Check if golden config exists on DUT.
     """
-    if duthost.is_multi_asic:
-        pytest.skip("Skip test on multi-asic platforms as it is designed for single asic.")
-
     # Backup configDB
     backup_config(duthost, CONFIG_DB, CONFIG_DB_BACKUP)
     if file_exists_on_dut(duthost, GOLDEN_CONFIG):

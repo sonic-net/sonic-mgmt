@@ -21,10 +21,10 @@ from netaddr import valid_ipv4, valid_ipv6
 _self_dir = os.path.dirname(os.path.abspath(__file__))
 base_path = os.path.realpath(os.path.join(_self_dir, ".."))
 if base_path not in sys.path:
-    sys.path.append(base_path)
+    sys.path.insert(0, base_path)
 ansible_path = os.path.realpath(os.path.join(_self_dir, "../ansible"))
 if ansible_path not in sys.path:
-    sys.path.append(ansible_path)
+    sys.path.insert(0, ansible_path)
 
 from devutil.devices.factory import init_host, init_localhost, init_sonichosts  # noqa: E402
 from devutil.devices.ansible_hosts import HostsUnreachable, RunAnsibleModuleFailed  # noqa: E402
@@ -137,7 +137,7 @@ class TestbedHealthChecker:
     def _get_dut_basic_facts(self, sonichosts):
         """Gather DUT facts without waiting indefinitely for CONFIG_DB."""
         config_db_status = sonichosts.command(
-            "sonic-db-cli CONFIG_DB GET CONFIG_DB_INITIALIZED",
+            "sonic-db-cli -s CONFIG_DB GET CONFIG_DB_INITIALIZED",
             module_attrs={
                 "async": CONFIG_DB_CHECK_TIMEOUT_SECONDS,
                 "poll": ANSIBLE_POLL_INTERVAL_SECONDS,

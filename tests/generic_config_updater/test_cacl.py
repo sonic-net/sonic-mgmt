@@ -26,6 +26,8 @@ from tests.common.config_reload import (
 
 pytestmark = [
     pytest.mark.topology('t0', 'm0', 'mx', 'm1', 'uma', 'lma', 't1', 't2', 'lrh', 'urh', 'lt2', 'ft2', 'bmc'),
+    # disable_port_toggle sets mux mode to manual at module scope, so skip per-test mux setup toggles.
+    pytest.mark.dualtor_skip_setup_mux_ports,
 ]
 
 logger = logging.getLogger(__name__)
@@ -92,7 +94,8 @@ def disable_port_toggle(duthosts, tbinfo, restore_test_env):
 
 
 @pytest.fixture(autouse=True)
-def setup_env(duthosts, rand_one_dut_front_end_hostname, enum_rand_one_frontend_asic_index, ip_netns_namespace_prefix):
+def setup_env(request, duthosts, rand_one_dut_front_end_hostname,
+              enum_rand_one_frontend_asic_index, ip_netns_namespace_prefix):
     """
     Setup/teardown fixture for acl config
     Args:
@@ -101,6 +104,11 @@ def setup_env(duthosts, rand_one_dut_front_end_hostname, enum_rand_one_frontend_
         enum_rand_one_frontend_asic_index: The fixture returns a randomly selected asic index.
     """
     duthost = duthosts[rand_one_dut_front_end_hostname]
+
+    # Skip before checkpoint setup. Otherwise this fixture runs before the
+    # BMC-only test body can skip non-BMC DUTs.
+    if request.node.originalname == "test_cacl_redfish_feature_gating" and not duthost.is_bmc():
+        pytest.skip("REDFISH CACL gating test requires a BMC DUT")
 
     original_iptable_rules = get_iptable_rules(duthost, ip_netns_namespace_prefix)
     original_cacl_tables = get_cacl_tables(duthost, ip_netns_namespace_prefix)

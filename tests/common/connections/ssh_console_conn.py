@@ -13,8 +13,7 @@ try:
     from netmiko.ssh_exception import NetMikoAuthenticationException
 except ImportError:
     from netmiko.exceptions import NetMikoAuthenticationException
-from netmiko.exceptions import ReadTimeout
-from paramiko.ssh_exception import SSHException
+from netmiko.exceptions import ReadException, ReadTimeout, WriteException
 
 
 # Bootloader / autoboot prompts seen on the serial console across SONiC platforms.
@@ -203,14 +202,6 @@ class SSHConsoleConn(BaseConsoleConn):
         # (e.g. the reboot collector) could detect a deferred boot-stage login if needed.
         self._bootloader_deferred = False
 
-        if re.search(
-            r"(Port is in use. Closing connection...|Cannot connect: line \[\d{2}\] is busy|Sorry, port is busy!)",
-            session_init_msg,
-            flags=re.M
-        ):
-            console_port = self.username.split(':')[-1]
-            raise PortInUseException(f"Host closed connection, as console port '{console_port}' is currently occupied.")
-
         if self.console_type.endswith("config"):
             # We can skip stage 2 login for config menu connections
             self.session_preparation_finalise()
@@ -393,7 +384,8 @@ class SSHConsoleConn(BaseConsoleConn):
                     for _ in range(4):
                         time.sleep(0.5 * delay_factor)
                         output += self.read_channel()
-            except Exception as e:
+            except (OSError, EOFError, ReadException, WriteException) as e:
+                # Only a dropped channel ends the probe; a busy line or the reboot guard goes to the caller.
                 self.logger.warning(f"Error probing console state: {e}")
                 return False
             # Never send Ctrl-C / keys while the DUT is in a bootloader or boot
@@ -687,8 +679,3 @@ class SSHConsoleConn(BaseConsoleConn):
         # and any other login is prevented
         self.remote_conn.close()
         del self.remote_conn
-
-
-class PortInUseException(SSHException):
-    '''Exception to denote a console port is in use.'''
-    pass

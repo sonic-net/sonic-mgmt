@@ -1,0 +1,22 @@
+[
+    {
+        "op": "add",
+        "path": "/ACL_RULE/DYNAMIC_ACL_TABLE|ICMP_IPV4_DST_IP",
+        "value": {
+            "IP_PROTOCOL": "1",
+            "DST_IP": "{{ ipv4_subnet }}",
+            "PRIORITY": "900",
+            "PACKET_ACTION": "FORWARD"
+        }
+    },
+    {
+        "op": "add",
+        "path": "/ACL_RULE/DYNAMIC_ACL_TABLE|ICMP_IPV6_DST_IP",
+        "value": {
+            "IP_PROTOCOL": "58",
+            "DST_IPV6": "{{ ipv6_subnet }}",
+            "PRIORITY": "899",
+            "PACKET_ACTION": "FORWARD"
+        }
+    }
+]

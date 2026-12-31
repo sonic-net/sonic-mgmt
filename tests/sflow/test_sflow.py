@@ -21,6 +21,7 @@ from tests.common.utilities import wait_until
 from tests.common.utilities import get_upstream_neigh_type
 from tests.common.utilities import get_neighbor_port_list
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.dualtor import mux_simulator_control
 
 SFLOW_RATE_DEFAULT = 512
 # Seconds to wait for hsflowd to quiesce counter polling after it is disabled.
@@ -93,18 +94,23 @@ def setup(rand_selected_dut, ptfhost, tbinfo, config_sflow_feature):
         var['collector%s' % i]['port'] = udp_port
         udp_port += 1
     collector_ports = var['ptf_test_indices'][0:2]
-    setup_ptf(ptfhost, collector_ports)
+    try:
+        setup_ptf(ptfhost, collector_ports)
 
-    # -------- Testing ----------
-    yield
-    # -------- Teardown ----------
-    config_reload(
-        duthost,
-        config_source='running_golden_config',
-        wait=120,
-        safe_reload=True
-    )
-    duthost.command('sudo config save -y')
+        # -------- Testing ----------
+        yield
+    finally:
+        # -------- Teardown ----------
+        try:
+            teardown_ptf(ptfhost, collector_ports)
+        finally:
+            config_reload(
+                duthost,
+                config_source='running_golden_config',
+                wait=120,
+                safe_reload=True
+            )
+            duthost.command('sudo config save -y')
 
 # ----------------------------------------------------------------------------------
 
@@ -120,6 +126,17 @@ def setup_ptf(ptfhost, collector_ports):
         ptfhost.shell('ifconfig eth%s %s/24' %
                       (collector_ports[i], var['collector%s' % i]['ip_addr']))
     ptfhost.copy(content=var['portmap'], dest="/tmp/sflow_ports.json")
+
+# ----------------------------------------------------------------------------------
+
+
+def teardown_ptf(ptfhost, collector_ports):
+    # Undo setup_ptf: stale collector IPs on the PTF ports break later modules (e.g. bgp/test_bgp_dual_asn.py)
+    for i in range(len(collector_ports)):
+        ptfhost.shell('ip addr del %s/24 dev eth%s' %
+                      (var['collector%s' % i]['ip_addr'], collector_ports[i]), module_ignore_errors=True)
+    ptfhost.file(path="/etc/supervisor/conf.d/arp_responder.conf", state="absent")
+    ptfhost.shell('supervisorctl reread && supervisorctl update', module_ignore_errors=True)
 
 # ----------------------------------------------------------------------------------
 
@@ -415,11 +432,83 @@ def verify_show_sflow(duthost, status, **kwargs):
 
 
 def verify_sflow_config_apply(duthost):
-    sflow_sai_config_list = duthost.shell('redis-cli -n 1 keys *SAI_OBJECT_TYPE_SAMPLEPACKET*')['stdout_lines']
+    sflow_sai_config_list = duthost.shell('sonic-db-cli -s ASIC_DB keys *SAI_OBJECT_TYPE_SAMPLEPACKET*')['stdout_lines']
     for sflow_sai_config in sflow_sai_config_list:
         if 'SAI_OBJECT_TYPE_SAMPLEPACKET' in sflow_sai_config:
             return True
     return False
+
+
+def are_mux_ports_initialized(duthost, interfaces):
+    """Check that linkmgrd has populated APPL_DB state for the required MUX ports."""
+    for intf in interfaces:
+        result = duthost.shell(
+            'sonic-db-cli -s APPL_DB HGET "MUX_CABLE_TABLE:{}" "state"'.format(intf),
+            module_ignore_errors=True
+        )
+        if result['rc'] != 0 or result['stdout'].strip() not in ('active', 'standby'):
+            return False
+    return True
+
+
+def are_mux_ports_active(duthost, interfaces):
+    """Check that all required MUX ports are fully active and consistent."""
+    result = duthost.shell('show muxcable status --json', module_ignore_errors=True)
+    if result['rc'] != 0:
+        return False
+
+    try:
+        mux_status = json.loads(result['stdout'])['MUX_CABLE']
+        return all(
+            mux_status[intf]['STATUS'] == 'active'
+            and mux_status[intf]['SERVER_STATUS'] == 'active'
+            and mux_status[intf]['HWSTATUS'] == 'consistent'
+            for intf in interfaces
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def are_mux_ports_forwarding(duthost, interfaces):
+    """Check that the required ports are forwarding on an active-active ToR."""
+    result = duthost.shell('show muxcable status --json', module_ignore_errors=True)
+    if result['rc'] != 0:
+        return False
+
+    try:
+        mux_status = json.loads(result['stdout'])['MUX_CABLE']
+        return all(mux_status[intf]['STATUS'] == 'active' for intf in interfaces)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def restore_mux_ports_after_reboot(duthost, duthosts, target_dut_hostname,
+                                   tbinfo, mux_server_url, interfaces,
+                                   force_active_tor):
+    """Restore and verify the dual-ToR MUX path to the rebooted DUT."""
+    if 'dualtor' not in tbinfo['topo']['name']:
+        return
+
+    pytest_assert(
+        wait_until(120, 5, 0, are_mux_ports_initialized, duthost, interfaces),
+        "Required MUX ports were not initialized after reboot: {}".format(interfaces)
+    )
+
+    if 'dualtor-aa' in tbinfo['topo']['name']:
+        force_active_tor(duthost, interfaces)
+        pytest_assert(
+            wait_until(120, 5, 0, are_mux_ports_forwarding, duthost, interfaces),
+            "Required MUX ports did not become active after reboot: {}".format(interfaces)
+        )
+        return
+
+    mux_simulator_control._toggle_all_simulator_ports_to_target_dut(
+        target_dut_hostname, duthosts, mux_server_url, tbinfo
+    )
+    pytest_assert(
+        wait_until(120, 5, 0, are_mux_ports_active, duthost, interfaces),
+        "Required MUX ports did not become active after reboot: {}".format(interfaces)
+    )
 
 
 def verify_sflow_interfaces(duthost, intf, status, sampling_rate):
@@ -801,8 +890,9 @@ class TestAgentId():
 class TestReboot():
 
     def testRebootSflowEnable(self, sflowbase_config, config_sflow_agent,
-                              duthosts, rand_one_dut_hostname, force_active_tor,
-                              localhost, partial_ptf_runner, ptfhost):
+                              duthosts, rand_one_dut_hostname, localhost,
+                              partial_ptf_runner, ptfhost, tbinfo, mux_server_url,
+                              force_active_tor):
         duthost = duthosts[rand_one_dut_hostname]
         duthost.command("config sflow polling-interval 80")
         verify_show_sflow(duthost, status='up', polling_int=80)
@@ -810,7 +900,10 @@ class TestReboot():
         reboot(duthost, localhost)
         assert wait_until(
             300, 20, 0, duthost.critical_services_fully_started), "Not all critical services are fully started"
-        force_active_tor(duthost, "all")
+        restore_mux_ports_after_reboot(
+            duthost, duthosts, rand_one_dut_hostname,
+            tbinfo, mux_server_url, var['test_ports'], force_active_tor
+        )
         assert wait_until(60, 5, 0, verify_sflow_config_apply, duthost)
         verify_show_sflow(duthost, status='up', collector=[
                           'collector0', 'collector1'], polling_int=80)
@@ -830,7 +923,8 @@ class TestReboot():
             active_collectors="['collector0','collector1']")
 
     def testRebootSflowDisable(self, sflowbase_config, duthosts, rand_one_dut_hostname,
-                               force_active_tor, localhost, partial_ptf_runner, ptfhost):
+                               localhost, partial_ptf_runner, ptfhost, tbinfo, mux_server_url,
+                               force_active_tor):
         duthost = duthosts[rand_one_dut_hostname]
         config_sflow(duthost, sflow_status='disable')
         verify_show_sflow(duthost, status='down')
@@ -841,7 +935,10 @@ class TestReboot():
         reboot(duthost, localhost)
         assert wait_until(
             300, 20, 0, duthost.critical_services_fully_started), "Not all critical services are fully started"
-        force_active_tor(duthost, "all")
+        restore_mux_ports_after_reboot(
+            duthost, duthosts, rand_one_dut_hostname,
+            tbinfo, mux_server_url, var['test_ports'], force_active_tor
+        )
         verify_show_sflow(duthost, status='down')
         for intf in var['sflow_ports']:
             var['sflow_ports'][intf]['ifindex'] = get_ifindex(duthost, intf)

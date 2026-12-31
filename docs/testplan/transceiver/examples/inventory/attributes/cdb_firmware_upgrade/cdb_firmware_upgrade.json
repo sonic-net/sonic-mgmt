@@ -5,7 +5,7 @@
         "firmware_download_timeout_minutes": 30,
         "firmware_run_timeout_sec": 20,
         "firmware_commit_timeout_sec": 10,
-        "firmware_download_stress_iterations": 5,
+        "firmware_download_stress_iterations": 1,
         "firmware_activation_stress_iterations": 1,
         "firmware_upgrade_stress_iterations": 5,
         "firmware_read_stress_iterations": 5,

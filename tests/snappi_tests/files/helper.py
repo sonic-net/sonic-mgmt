@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 def skip_warm_reboot(duthost, reboot_type):
     """
-    Skip warm/fast reboot tests for TD2 asics and Cisco devices
+    Skip unsupported warm/fast reboot tests
 
     Args:
         duthost (pytest fixture): device under test
@@ -46,6 +46,9 @@ def skip_warm_reboot(duthost, reboot_type):
         skip_reason = "Reboot type {} is not supported on Cisco switches".format(reboot_type)
     elif (reboot_type == "warm" or reboot_type == "fast") and is_nokia_device(duthost):
         skip_reason = "Reboot type {} is not supported on Nokia switches".format(reboot_type)
+    elif reboot_type in ("warm", "fast") and duthost.facts["hwsku"] == "M2-W6940-64X1-FR4":
+        skip_reason = "Reboot type {} is not supported on hwsku {}".format(
+            reboot_type, duthost.facts["hwsku"])
     elif reboot_type in ("warm", "fast") and \
             not NexthopPlatform(duthost).supports("{}_reboot".format(reboot_type)):
         skip_reason = "Reboot type {} is not supported on hwsku {}".format(

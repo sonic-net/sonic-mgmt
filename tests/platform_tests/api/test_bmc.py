@@ -929,21 +929,21 @@ class TestBMCSessionNonBMC:
         """
         Test BMC session commands on a Non-BMC switch
 
-        Expected output: "BMC is not available on this platform"
+        Expected output: "Error: Operation only supported on Switch-Host" on stderr
 
         Steps:
         1. Run 'config bmc open-session' and verify error returned
         2. Run 'config bmc close-session' and verify error returned
         """
         duthost = duthosts[enum_rand_one_per_hwsku_hostname]
-        expected_error = "BMC is not available"
+        expected_error = "Operation only supported on Switch-Host"
 
         with allure.step("Test 'config bmc open-session' returns error"):
             open_result = duthost.command(BMC_OPEN_SESSION_COMMAND, module_ignore_errors=True)
-            logger.info(f"open-session output: {open_result['stdout']}")
+            logger.info(f"open-session output: {open_result['stderr']}")
             pytest_assert(
-                expected_error in open_result["stdout"],
-                f"Expected '{expected_error}' in stdout, got: {open_result['stdout']}"
+                expected_error in open_result["stderr"],
+                f"Expected '{expected_error}' in stderr, got: {open_result['stderr']}"
             )
 
         with allure.step("Test 'config bmc close-session' returns error"):
@@ -952,8 +952,8 @@ class TestBMCSessionNonBMC:
                 BMC_CLOSE_SESSION_COMMAND.format(invalid_session_id),
                 module_ignore_errors=True
             )
-            logger.info(f"close-session output: {close_result['stdout']}")
+            logger.info(f"close-session output: {close_result['stderr']}")
             pytest_assert(
-                expected_error in close_result["stdout"],
-                f"Expected '{expected_error}' in stdout, got: {close_result['stdout']}"
+                expected_error in close_result["stderr"],
+                f"Expected '{expected_error}' in stderr, got: {close_result['stderr']}"
             )

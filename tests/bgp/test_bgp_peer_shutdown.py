@@ -207,8 +207,11 @@ def _flush_route(duthost, neighbor, prefix):
 
 def get_bgp_down_timestamp(duthost, namespace, peer_ip, timestamp_before_teardown):
     # get the bgp session down timestamp from syslog in the format of seconds (with ms precision) since the Unix Epoch
+    # logrotate can move the message from syslog to syslog.1 before it is read; syslog.1 stays
+    # uncompressed until the next rotation (delaycompress), so grep both, oldest first
     cmd = (
-        "grep \"[b]gp{}#bgpcfgd: Peer 'default|{}' admin state is set to 'down'\" /var/log/syslog | tail -1"
+        "grep -h \"[b]gp{}#bgpcfgd: Peer 'default|{}' admin state is set to 'down'\" "
+        "/var/log/syslog.1 /var/log/syslog 2>/dev/null | tail -1"
     ).format(namespace.split("asic")[1] if namespace else "", peer_ip)
 
     bgp_down_msg_list = duthost.shell(cmd, module_ignore_errors=True)['stdout'].split()

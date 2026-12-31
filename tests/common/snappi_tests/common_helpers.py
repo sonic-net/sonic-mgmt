@@ -163,22 +163,17 @@ def get_pg_dropped_packets(duthost, phys_intf, prio, asic_value=None):
         total number of dropped packets (int)
     """
     if asic_value is None:
-        oid_cmd = "sonic-db-cli COUNTERS_DB HGET COUNTERS_QUEUE_NAME_MAP " + phys_intf + ":" + str(prio)
+        cli = ["sonic-db-cli", "-s"]
     else:
-        oid_cmd = "sudo ip netns exec {} sonic-db-cli COUNTERS_DB HGET COUNTERS_QUEUE_NAME_MAP ".format(asic_value) \
-                  + phys_intf + ":" + str(prio)
-    oid_out = duthost.command(oid_cmd)
+        cli = ["sudo", "sonic-db-cli", "-n", asic_value]
+    counter_read = ["COUNTERS_DB", "HGET"]
+    oid_out = duthost.command(argv=cli + counter_read + ["COUNTERS_QUEUE_NAME_MAP", "{}:{}".format(phys_intf, prio)])
     oid_str = str(oid_out["stdout_lines"][0] or 1)
 
     if oid_str == "1":
         return None
 
-    if asic_value is None:
-        cmd = "sonic-db-cli COUNTERS_DB HGET COUNTERS:" + oid_str + " SAI_QUEUE_STAT_DROPPED_PACKETS"
-    else:
-        cmd = "sudo ip netns exec {} sonic-db-cli COUNTERS_DB HGET COUNTERS:".format(asic_value) \
-              + oid_str + " SAI_QUEUE_STAT_DROPPED_PACKETS"
-    out = duthost.command(cmd)
+    out = duthost.command(argv=cli + counter_read + ["COUNTERS:" + oid_str, "SAI_QUEUE_STAT_DROPPED_PACKETS"])
     dropped_packets = int(out["stdout_lines"][0] or -1)
 
     if dropped_packets == -1:
@@ -1577,8 +1572,10 @@ def get_queue_scheduler_weight_dict(host_ans, asic_value=None, port=None,
 
     Args:
         host_ans: Ansible host instance of the device.
-        asic_value: asic namespace; pass ``None`` (default) or the string
-            ``"None"`` for single-asic devices.
+            Supports both interface-keyed QUEUE facts and VOQ system-port
+            facts keyed by hostname and ``ASIC|interface|queue``.
+        asic_value: ASIC namespace. With ``None`` (default) or ``"None"``,
+            VOQ entries must identify an unambiguous ASIC for the interface.
         port (str, optional): interface name to read ``QUEUE`` for. Defaults
             to the first interface present in ``QUEUE``.
         qos_map_profile (str, optional): name of the profile inside
@@ -1626,6 +1623,32 @@ def get_queue_scheduler_weight_dict(host_ans, asic_value=None, port=None,
 
     if not queue_cfg_all:
         return result
+
+    if host_ans.hostname in queue_cfg_all:
+        system_port_queues = queue_cfg_all[host_ans.hostname]
+        asic_name = asic_value if asic_value not in (None, "None") else None
+        queue_cfg_all = {}
+        interface_asics = {}
+        for key, value in system_port_queues.items():
+            fields = key.split("|")
+            if len(fields) != 3 or not all(fields):
+                raise ValueError("Invalid QUEUE key {!r} for host {}; expected ASIC|interface|queue".
+                                 format(key, host_ans.hostname))
+            queue_asic, interface, queue = fields
+            if asic_name is not None and queue_asic.lower() != asic_name.lower():
+                continue
+            if port is not None and interface != port:
+                continue
+            previous_asic = interface_asics.setdefault(interface, queue_asic.lower())
+            if previous_asic != queue_asic.lower():
+                raise ValueError("Ambiguous QUEUE entries for port {}; specify an ASIC namespace".format(interface))
+            interface_queues = queue_cfg_all.setdefault(interface, {})
+            if queue in interface_queues:
+                raise ValueError("Ambiguous QUEUE entries for port {}; specify an ASIC namespace".format(interface))
+            interface_queues[queue] = value
+        if not queue_cfg_all:
+            raise KeyError("No QUEUE entries found for host {} ASIC {} port {}".
+                           format(host_ans.hostname, asic_name, port))
 
     if port is None:
         port = next(iter(queue_cfg_all))

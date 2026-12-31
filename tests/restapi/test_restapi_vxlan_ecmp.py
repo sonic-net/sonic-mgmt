@@ -21,7 +21,7 @@ SHOW_VNET_ROUTES_CMD = "show vnet routes tunnel"
 SHOW_VNET_ALIAS_CMD = "show vnet alias"
 # orchagent publishes every VNET tunnel route it has programmed in STATE_DB (DB 6) as
 # VNET_ROUTE_TUNNEL_TABLE|<vnet>|<prefix> with field "state", and removes it when the route is deleted.
-VNET_ROUTE_STATE_DUMP_CMD = "redis-dump -d 6 -k 'VNET_ROUTE_TUNNEL_TABLE|{}|*'"
+VNET_ROUTE_STATE_DUMP_CMD = "sonic-db-dump -t unix_socket -n STATE_DB -k 'VNET_ROUTE_TUNNEL_TABLE|{}|*'"
 VNET_ROUTE_STATE_TIMEOUT = 30
 
 ROUTES_DATA = [

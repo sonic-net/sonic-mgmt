@@ -208,6 +208,75 @@ def remove_max_prefix_config(duthost, neighbor, use_frr=None):
         return result['rc'] == 0
 
 
+def get_peer_group_warning_only_max_prefix(duthost, neighbor):
+    """Get the warning-only maximum-prefix command of the peer group of a BGP neighbor.
+
+    FRR applies warning-only of a peer group also to a member that configures its own
+    maximum-prefix without warning-only, so the session of that member stays up when it
+    exceeds its limit.
+
+    Args:
+        duthost: DUT host object
+        neighbor (str): BGP neighbor IP address
+
+    Returns:
+        str: The command of the peer group in the address family of the neighbor, for example
+             "neighbor PEER_V4 maximum-prefix 12000 90 warning-only", or None if there is none
+    """
+    config_facts = duthost.get_running_config_facts()
+    local_asn = config_facts['DEVICE_METADATA']['localhost']['bgp_asn']
+    af = "ipv4" if ipaddress.ip_address(neighbor).version == 4 else "ipv6"
+
+    peer_group = None
+    max_prefix_commands = {}
+    in_router_bgp = in_af = False
+    for line in duthost.shell("vtysh -c 'show running-config'", verbose=False)['stdout'].splitlines():
+        words = line.split()
+        if not words:
+            continue
+        if not line.startswith(" "):
+            in_router_bgp = words == ["router", "bgp", str(local_asn)]
+            in_af = False
+        elif in_router_bgp:
+            if words == ["address-family", af, "unicast"]:
+                in_af = True
+            elif words == ["exit-address-family"]:
+                in_af = False
+            elif in_af and words[0] == "neighbor" and words[2:3] == ["maximum-prefix"]:
+                max_prefix_commands[words[1]] = " ".join(words)
+            elif not in_af and words[:3] == ["neighbor", neighbor, "peer-group"] and len(words) == 4:
+                peer_group = words[3]
+
+    command = max_prefix_commands.get(peer_group)
+    return command if command and "warning-only" in command.split() else None
+
+
+def run_bgp_af_command(duthost, neighbor, command):
+    """Run a BGP configuration command in the address family of a neighbor through vtysh.
+
+    Args:
+        duthost: DUT host object
+        neighbor (str): BGP neighbor IP address that selects the address family
+        command (str): The command to run
+
+    Returns:
+        bool: True if the command was successful
+    """
+    config_facts = duthost.get_running_config_facts()
+    local_asn = config_facts['DEVICE_METADATA']['localhost']['bgp_asn']
+    af = "ipv4" if ipaddress.ip_address(neighbor).version == 4 else "ipv6"
+
+    commands = [
+        "configure terminal",
+        f"router bgp {local_asn}",
+        f"address-family {af} unicast",
+        command,
+        "end"
+    ]
+    result = duthost.shell("vtysh -c '" + "' -c '".join(commands) + "'")
+    return result['rc'] == 0
+
+
 def check_bgp_session_state(duthost, neighbor, state="established"):
     """Check if BGP session is in the specified state.
 
@@ -258,8 +327,19 @@ def test_bgp_max_prefix_behavior(duthosts, rand_one_dut_hostname, af):
     pytest_assert(target_neighbor is not None,
                   f"No suitable {af} neighbor found with more than 1 route")
 
+    # A warning-only limit of the peer group would also make the strict limit of the neighbor
+    # warning-only, so remove it for the test and restore it afterwards.
+    group_max_prefix = get_peer_group_warning_only_max_prefix(duthost, target_neighbor)
+
     try:
         # Test 1: Strict max-prefix behavior
+        if group_max_prefix:
+            peer_group = group_max_prefix.split()[1]
+            pytest_assert(
+                run_bgp_af_command(duthost, target_neighbor, f"no neighbor {peer_group} maximum-prefix"),
+                f"Failed to remove max-prefix limit of peer group {peer_group}"
+            )
+
         max_prefix_limit = max(1, route_count - 100)
         pytest_assert(
             configure_max_prefix(duthost, target_neighbor, max_prefix_limit, use_frr=use_frr),
@@ -324,6 +404,12 @@ def test_bgp_max_prefix_behavior(duthosts, rand_one_dut_hostname, af):
 
     finally:
         # Cleanup
-        remove_max_prefix_config(duthost, target_neighbor, use_frr=use_frr)
-        restart_bgp_session(duthost, neighbor=target_neighbor)
-        wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor)
+        try:
+            remove_max_prefix_config(duthost, target_neighbor, use_frr=use_frr)
+        finally:
+            try:
+                if group_max_prefix:
+                    run_bgp_af_command(duthost, target_neighbor, group_max_prefix)
+            finally:
+                restart_bgp_session(duthost, neighbor=target_neighbor)
+                wait_until(30, 1, 0, check_bgp_session_state, duthost, target_neighbor)

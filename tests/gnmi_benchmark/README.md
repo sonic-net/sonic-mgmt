@@ -96,9 +96,14 @@ response decoding; explicit SetResponse error inspection is outside the timer.
 Failed calls have no successful-latency sample. Warmup data is excluded; warmup
 drops allow measurement, but warmup RPC/response errors stop the run.
 
-The entrypoint logs ordinary exceptions and explicit `pytest.fail` outcomes from
-dynamic TLS setup, Runner execution/cleanup and report writing, without re-raising.
-Runner contexts unwind before logging. Skips and interrupts propagate normally.
+Before writing VNETs or routes, the benchmark counts existing routes through the
+authenticated Redis client it uses for cleanup. If the client check or per-case
+cleanup fails, pytest fails that case and skips the rest of the module.
+The module-end configuration restore and reload still run.
+
+The entrypoint logs other exceptions and explicit `pytest.fail` outcomes from
+dynamic TLS setup, runner execution and report writing. Runner contexts unwind
+before logging. Skips and interrupts propagate normally.
 Collection and fixture setup/teardown outside the test body remain pytest-managed.
 No report is fabricated when execution or restoration prevents its generation.
 **A green pytest outcome is not evidence of performance compliance or restored

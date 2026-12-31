@@ -1,3 +1,4 @@
+import contextlib
 import threading
 import time
 import re
@@ -439,12 +440,17 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
     # writing to the DUT serial line (see below): console_thread_res.get(timeout=)
     # does NOT cancel the ThreadPool task, so the worker can outlive the timeout.
     reboot_started_event = threading.Event()
+    # The worker and this thread share localhost, whose Ansible dispatcher is not
+    # thread-safe: concurrent calls can run the other call's module. The worker holds
+    # this lock across its cancel check and localhost call; we take it to set
+    # reboot_started_event, so no worker localhost call can overlap the reboot.
+    localhost_lock = threading.Lock()
     console_thread_res = pool.apply_async(
         collect_console_log, args=(duthost, localhost),
-        kwds={"cancel_event": reboot_started_event})
+        kwds={"cancel_event": reboot_started_event, "localhost_lock": localhost_lock})
 
     # Block and wait for console to be ready before starting reboot
-    console_wait_max_seconds = 10
+    console_wait_max_seconds = 20
     logger.info(f"Waiting up to {console_wait_max_seconds}s for console connection before reboot...")
     try:
         console_obj = console_thread_res.get(timeout=console_wait_max_seconds)
@@ -456,7 +462,9 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
     # session preparation (the get(timeout=) above did not cancel it) to stop
     # writing to the DUT: a late login/wake-up CR must not land in the bootloader
     # autoboot window and trap the DUT -- the exact race this fix guards against.
-    reboot_started_event.set()
+    # Blocks only while the worker is inside its localhost call.
+    with localhost_lock:
+        reboot_started_event.set()
 
     # Capture a monotonic timestamp on the test host right before issuing the reboot.
     reboot_start_time = time.monotonic()
@@ -520,7 +528,7 @@ def reboot(duthost, localhost, reboot_type='cold', delay=10,
             pytest_assert(wait_until(wait + 300, 20, 0, check_interface_status_of_up_ports, duthost),
                           "{}: Not all ports that are admin up on are operationally up".format(hostname))
 
-        if duthost.facts['asic_type'] == "cisco-8000":
+        if duthost.facts['asic_type'] in ("cisco", "cisco-8000"):
             # Wait dshell initialization finish
             pytest_assert(wait_until(wait + 300, 20, 0, check_dshell_ready, duthost),
                           "dshell not ready")
@@ -616,7 +624,7 @@ def get_reboot_cause(dut):
             cause = match.groups()[0]
 
     for type, ctrl in list(reboot_ctrl_dict.items()):
-        if dut.facts['asic_type'] == "cisco-8000" and dut.get_facts().get("modular_chassis") \
+        if dut.facts['asic_type'] in ("cisco", "cisco-8000") and dut.get_facts().get("modular_chassis") \
            and type == REBOOT_TYPE_SUPERVISOR_HEARTBEAT_LOSS:
             # Skip the check for SUP heartbeat loss on T2 chassis
             if re.search(r"Heartbeat|headless|Power Loss", cause):
@@ -628,10 +636,21 @@ def get_reboot_cause(dut):
     # On Arista-7260CX3 platforms, power-loss detection hardware occasionally
     # reports "CPU (cpu-s3, description: gpi 2 detailed fault - CPU state S3" instead of "Power Loss".
     # This is a confirmed hardware limitation. See https://github.com/sonic-net/sonic-mgmt/issues/24475
-    if "7260CX3" in dut.facts.get("platform", "") and re.search(r"CPU.*cpu-s3.*gpi 2 detailed fault", cause):
+    if is_7260cx3_cpu_s3_power_loss(dut, cause):
         return REBOOT_TYPE_POWEROFF
 
     return REBOOT_TYPE_UNKNOWN
+
+
+def is_7260cx3_cpu_s3_power_loss(dut, cause):
+    """
+    @summary: Check whether a reboot cause string is the 7260CX3 "cpu-s3" report of a power loss.
+    @param dut: The AnsibleHost object of DUT.
+    @param cause: The reboot cause string from 'show reboot-cause [history]'.
+    """
+    # The platform string is lowercase (e.g. x86_64-arista_7260cx3_64), so compare case-insensitively.
+    return "7260cx3" in dut.facts.get("platform", "").lower() and \
+        bool(re.search(r"CPU.*cpu-s3.*gpi 2 detailed fault", cause))
 
 
 def check_reboot_cause(dut, reboot_cause_expected):
@@ -777,11 +796,12 @@ def check_reboot_cause_history(dut, reboot_type_history_queue):
             logger.info("index:  %d, reboot cause: %s, reboot cause from DUT: %s" %
                         (index, reboot_ctrl_dict[reboot_type]["cause"],
                          reboot_cause_history_got[reboot_type_history_len - index - 1]["cause"]))
-            if not re.search(reboot_ctrl_dict[reboot_type]["cause"],
-                             reboot_cause_history_got[reboot_type_history_len - index - 1]["cause"]):
+            actual_cause = reboot_cause_history_got[reboot_type_history_len - index - 1]["cause"]
+            if not re.search(reboot_ctrl_dict[reboot_type]["cause"], actual_cause):
+                if reboot_type == REBOOT_TYPE_POWEROFF and is_7260cx3_cpu_s3_power_loss(dut, actual_cause):
+                    continue
                 logger.error("The {} reboot-cause not match. expected_reboot type={}, actual_reboot_cause={}".format(
-                    index, reboot_ctrl_dict[reboot_type]["cause"],
-                    reboot_cause_history_got[reboot_type_history_len - index - 1]["cause"]))
+                    index, reboot_ctrl_dict[reboot_type]["cause"], actual_cause))
                 return False
         return True
     logger.error("The number of expected reboot-cause:{} is more than that of actual reboot-cuase:{}".format(
@@ -820,7 +840,7 @@ def try_create_dut_console(duthost, localhost, conn_graph_facts, creds, cancel_e
     return dut_console
 
 
-def collect_console_log(duthost, localhost, cancel_event=None):
+def collect_console_log(duthost, localhost, cancel_event=None, localhost_lock=None):
     """
     Collect console log during reboot.
 
@@ -832,13 +852,22 @@ def collect_console_log(duthost, localhost, cancel_event=None):
         localhost: localhost object
         cancel_event: optional threading.Event the caller sets right before it
             reboots the DUT. Once set, the console connection stops writing to the
-            DUT serial line so a late CR cannot interrupt bootloader autoboot.
+            DUT serial line so a late CR cannot interrupt bootloader autoboot, and
+            no new localhost Ansible call is started.
+        localhost_lock: optional threading.Lock the caller takes to set cancel_event.
+            Held across the cancel check and the localhost call, so the caller
+            cannot start the reboot while that call is in flight.
 
     Returns:
         ConsoleHost object if successful, None otherwise
     """
     creds = creds_on_dut(duthost)
-    conn_graph_facts = get_graph_facts(duthost, localhost, [duthost.hostname])
+
+    with localhost_lock or contextlib.nullcontext():
+        if cancel_event is not None and cancel_event.is_set():
+            logger.warning("Reboot already started, skipping console log collection")
+            return None
+        conn_graph_facts = get_graph_facts(duthost, localhost, [duthost.hostname])
     dut_console = try_create_dut_console(duthost, localhost, conn_graph_facts, creds,
                                          cancel_event=cancel_event)
     if dut_console:

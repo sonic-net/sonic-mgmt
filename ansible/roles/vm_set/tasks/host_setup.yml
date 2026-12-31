@@ -46,13 +46,19 @@
 
 - name: Install br_netfilter kernel module
   become: yes
-  modprobe: name=br_netfilter state=present
+  modprobe:
+    name: br_netfilter
+    state: present
+    persistent: present
 
 - name: Set sysctl bridge parameters for testbed
   sysctl:
+    sysctl_file: /etc/sysctl.d/99-sonic-testbed-bridge.conf
     name: "{{ item }}"
     value: "0"
+    state: present
     sysctl_set: yes
+    reload: yes
   become: yes
   with_items:
    - net.bridge.bridge-nf-call-arptables

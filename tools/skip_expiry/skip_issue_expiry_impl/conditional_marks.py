@@ -231,7 +231,9 @@ def collect_issue_test_mapping_from_conditional_marks(
     return issue_to_tests
 
 
-def collect_report_entries_from_conditional_marks(conditional_mark_dir: Path) -> List[Dict[str, Any]]:
+def collect_report_entries_from_conditional_marks(
+    conditional_mark_dir: Path, strict: bool = False
+) -> List[Dict[str, Any]]:
     """Scan conditional mark files and return normalized report entries per test mark."""
     files = []
     for pattern in CONDITIONAL_MARK_GLOB_PATTERNS:
@@ -239,6 +241,8 @@ def collect_report_entries_from_conditional_marks(conditional_mark_dir: Path) ->
 
     files = sorted(set(files))
     if not files:
+        if strict:
+            raise ValueError(f"No conditional mark files found under {conditional_mark_dir}")
         logger.warning("No conditional mark files found under %s", conditional_mark_dir)
         return []
 
@@ -248,12 +252,18 @@ def collect_report_entries_from_conditional_marks(conditional_mark_dir: Path) ->
     for mark_file in files:
         try:
             with mark_file.open("r", encoding="utf-8") as file_obj:
-                payload = yaml.safe_load(file_obj) or {}
+                payload = yaml.safe_load(file_obj)
         except Exception as exc:  # pragma: no cover - runtime protection
+            if strict:
+                raise ValueError(f"Failed to parse {mark_file}: {exc}") from exc
             logger.exception("Failed to parse %s: %s", mark_file, exc)
             continue
 
+        if payload is None:
+            payload = {}
         if not isinstance(payload, dict):
+            if strict:
+                raise ValueError(f"Non-mapping YAML root in {mark_file}")
             logger.warning("Ignoring non-dict YAML root in %s", mark_file)
             continue
 
