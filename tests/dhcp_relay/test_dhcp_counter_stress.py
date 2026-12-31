@@ -72,7 +72,7 @@ def test_dhcpmon_relay_counters_stress(ptfhost, relay_agent, enable_sonic_dhcpv4
             "hostname": duthost.hostname,
             "client_port_index": client_port_id,
             "client_iface_alias": str(dhcp_relay['client_iface']['alias']),
-            "other_client_ports": repr(dhcp_relay['other_client_ports']),
+            "other_client_port": repr(dhcp_relay['other_client_ports']),
             "leaf_port_indices": repr(dhcp_relay['uplink_port_indices']),
             "num_dhcp_servers": len(dhcp_relay['downlink_vlan_iface']['dhcp_server_addrs']),
             "server_ip": dhcp_relay['downlink_vlan_iface']['dhcp_server_addrs'],
