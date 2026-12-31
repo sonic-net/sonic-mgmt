@@ -90,15 +90,17 @@ def test_console_stress_input(duthost_console):
     # Netmiko's read_timeout does not apply while Paramiko is writing. A serial
     # console can drain 100 KB more slowly than Paramiko's default 20-second
     # channel timeout, so extend the write timeout for this operation.
+    # The wrapped echo can't be verified and may pause, so wait for the prompt pattern.
     is_ssh_console = isinstance(duthost_console, SSHConsoleConn)
     if is_ssh_console:
         original_write_timeout = duthost_console.remote_conn.gettimeout()
         duthost_console.remote_conn.settimeout(stress_timeout)
     try:
-        output = duthost_console.send_command_timing(
+        output = duthost_console.send_command(
             f"echo -n '{large_string}' | md5sum",
             read_timeout=stress_timeout,
-            last_read=2.0
+            expect_string=PROMPT_PATTERN,
+            cmd_verify=False,
         )
     finally:
         if is_ssh_console:
