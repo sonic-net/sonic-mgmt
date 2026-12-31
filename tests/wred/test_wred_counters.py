@@ -535,7 +535,10 @@ def create_congestion(ptfadapter, router_mac, ip_version, neigh_ip, dscp, ingres
     pkt_len = len(pkt)
     num_packets = ((20000 + pkt_len - 1) // pkt_len) * egress_port_count
     logger.info(f"Sending {num_packets} congestion packets to ingress port {ingress_port_index}.")
-    testutils.send(ptfadapter, ingress_port_index, pkt, count=num_packets)
+    # Vary the TCP source port so congestion traffic can hash across LAG members.
+    for i in range(num_packets):
+        pkt[packet.TCP].sport = 1024 + i % (65536 - 1024)
+        testutils.send(ptfadapter, ingress_port_index, pkt)
 
 
 def restore_original_schedulers(duthost, queue, prev_schedulers):
