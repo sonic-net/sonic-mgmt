@@ -395,7 +395,9 @@ def verify_prefix_present(duthost, asic_index, target, neighbor_ctx, should_exis
     """
     Route-level check for a target from pick_prefix_for_neighbor.
     * forwarded via the neighbor: the FIB path must include the neighbor (should_exist) or
-      no longer include it (ECMP) / be gone entirely (exclusive) when not should_exist;
+      no longer include it when not should_exist. An exclusive prefix is not required to
+      disappear: the FIB only shows the best paths, and a backup path through another
+      neighbor can take over once this one is removed;
     * merely received: the prefix must be present in / absent from the BGP table entries
       received from the neighbor.
     """
@@ -407,9 +409,7 @@ def verify_prefix_present(duthost, asic_index, target, neighbor_ctx, should_exis
         return present == should_exist
     route_body = get_route(duthost, asic_index, target["prefix"])
     via_neighbor = bool(route_body) and bool(forwarding_nexthops(route_body) & neighbor_ips)
-    if should_exist:
-        return via_neighbor
-    return not via_neighbor if target["ecmp"] else not route_body
+    return via_neighbor == should_exist
 
 
 PROBE_FLOWS = 256
@@ -1322,11 +1322,16 @@ def apply_patch_or_assert(duthost, patch):
 
 def macsec_session_state(duthost, port):
     """
-    Whether a MACsec session is up on ``port``, plus the observed detail. Up means the
+    Whether a MACsec session is up or down on ``port``, plus the observed detail. Up means the
     controlled port is enabled and an egress and an ingress SA are installed, all in APPL_DB
-    where wpa_supplicant writes them through macsecmgrd, so they follow the MKA session.
-    STATE_DB MACSEC_PORT_TABLE only says a profile is bound to the port and stays ``ok`` while
-    the port is admin down, so it cannot tell a torn-down session from a live one.
+    where wpa_supplicant writes them through its SONiC driver, so they follow the MKA session.
+    Down is not merely "not up": it needs the controlled port disabled (or the row gone) and no
+    egress SA, so a session that still encrypts, or one whose teardown only lost the ingress
+    side, does not pass as down. The ingress SA is not part of the down condition: with the
+    controlled port off and no transmit SA the DUT is out of the session, whatever receive
+    state is still being cleaned up. STATE_DB MACSEC_PORT_TABLE is written by
+    macsecorch once the SAI MACsec port exists and stays ``ok`` while the port is admin down,
+    so it cannot tell a torn-down session from a live one.
     """
     asic = duthost.get_port_asic_instance(port)
     controlled_port = asic.run_sonic_db_cli_cmd(
@@ -1338,35 +1343,47 @@ def macsec_session_state(duthost, port):
         "ingress_sa": get_macsec_sa_name(asic, port, egress=False),
     }
     up = controlled_port == "true" and bool(detail["egress_sa"]) and bool(detail["ingress_sa"])
-    return up, detail
+    down = controlled_port != "true" and not detail["egress_sa"]
+    return up, down, detail
 
 
 def refresh_macsec_send_key(duthost, ptf_indices, ptf_port):
     """
-    Reload the SAK macsec_helper encrypts with for frames sent from ``ptf_port`` when the DUT
-    port behind it runs MACsec. The keys are cached once per module while every config_reload
-    in this flow re-keys the links, so a later parametrization would otherwise send with a
-    stale key and the DUT would drop the probes.
+    Load the SAK macsec_helper encrypts with for frames sent from ``ptf_port`` when the DUT
+    port behind it runs MACsec. With ``--enable_macsec`` the MACsec plugin loads MACSEC_INFO
+    once per module, and without it nothing loads it; neither case survives the
+    ``config_reload`` that ends each parametrization, which restarts the macsec container and
+    re-keys every link. Reloading before each probe gives the first probe a key and the probes
+    after a reload the current one.
     """
     port = next((p for p, idx in ptf_indices.items() if idx == ptf_port), None)
     if port and macsec_session_state(duthost, port)[0]:
         load_macsec_info_for_ptf_id(duthost, ptf_port, port, force_reload=True)
 
 
+def macsec_configured(duthost, port):
+    """Whether ``port`` has a MACsec profile bound in CONFIG_DB (the ``macsec`` field of PORT)."""
+    asic = duthost.get_port_asic_instance(port)
+    profile = asic.run_sonic_db_cli_cmd(f"CONFIG_DB HGET 'PORT|{port}' macsec")["stdout"].strip()
+    return profile not in ("", "None")
+
+
 def get_macsec_validation_context(duthost, neighbor_ctx):
     """
     Return a MACsec validation context for the selected neighbor, or None when none of its
-    DUT member ports has a MACsec session up.
+    DUT member ports has a MACsec profile configured.
 
-    Detection reads the session state, so the test adapts to whatever the testbed has
-    configured (for example through --enable_macsec) without extra options. MKA session
+    Detection reads the PORT config rather than the live session: the previous
+    parametrization ends with a config_reload after which MKA is still renegotiating, so a
+    session-state probe at the start of the next test would see no session and run plaintext
+    checks on an encrypted link. The caller waits for the session afterwards. MKA session
     inspection via ``ip macsec show`` only exists on the virtual switch, so it is added on
     KVM platforms only.
     """
-    protected_ports = [p for p in neighbor_ctx["member_ports"] if macsec_session_state(duthost, p)[0]]
+    protected_ports = [p for p in neighbor_ctx["member_ports"] if macsec_configured(duthost, p)]
     if not protected_ports:
         logger.info(
-            "Neighbor %s has no member port with a MACsec session up; plaintext validation only.",
+            "Neighbor %s has no member port with MACsec configured; plaintext validation only.",
             neighbor_ctx["neighbor_name"],
         )
         return None
@@ -1387,9 +1404,9 @@ def verify_dut_macsec_session_state(duthost, ports, should_exist=True):
     observed = {}
     matched = True
     for port in ports:
-        up, detail = macsec_session_state(duthost, port)
+        up, down, detail = macsec_session_state(duthost, port)
         observed[port] = detail
-        matched = matched and up == should_exist
+        matched = matched and (up if should_exist else down)
     logger.info("Observed DUT MACsec session state: %s", observed)
     return matched
 
@@ -1480,13 +1497,15 @@ def run_remove_and_readd_cycle(
       3. Remove the neighbor via GCU, peering first and interface/port once its routes are
          withdrawn (see ``remove_peer_via_gcu``); assert: neighbor config removed
          from all relevant tables, PORT/CABLE_LENGTH reflect the reduced state, the prefixes
-         are withdrawn and traffic towards them is dropped.
+         are no longer forwarded via the neighbor (a prefix with a backup path through another
+         neighbor stays installed and its traffic follows the backup) and no traffic towards
+         them egresses via the neighbor.
       4. Re-add the same neighbor via GCU; assert: config restored across the same tables,
-         the prefixes are relearned and traffic recovers.
+         the prefixes are forwarded via the neighbor again and traffic towards them recovers.
       5. ``config save`` on success; ``config_reload`` always runs in ``finally`` so a
          mid-test failure never leaves the DUT with the neighbor removed.
 
-    With ``validate_macsec`` (uplink tests), MACsec is detected from the session state on the
+    With ``validate_macsec`` (uplink tests), MACsec is detected from the PORT config of the
     neighbor's member ports. On MACsec links the PTF ports only see encrypted frames, so the
     dataplane checks are replaced by MACsec session checks (plus MKA session checks on KVM):
     up before removal, down after the remove patch, up again after the re-add patch, each
@@ -1526,7 +1545,8 @@ def run_remove_and_readd_cycle(
     )
 
     # MACsec first: BGP runs over the MACsec link, so a session that did not come back would
-    # otherwise surface as a BGP timeout. Detection is automatic; no test option is needed.
+    # otherwise surface as a BGP timeout. The wait also covers the MKA renegotiation that the
+    # previous parametrization's config_reload leaves in flight.
     macsec_ctx = get_macsec_validation_context(duthost, neighbor_ctx) if validate_macsec else None
     if macsec_ctx:
         assert_macsec_state(duthost, macsec_ctx, True, "before removal")
