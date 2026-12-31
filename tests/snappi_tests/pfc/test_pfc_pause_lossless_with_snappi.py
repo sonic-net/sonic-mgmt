@@ -10,7 +10,7 @@ from tests.snappi_tests.files.helper import reboot_duts, \
     reboot_duts_and_disable_wd                                              # noqa: F401
 from tests.common.snappi_tests.qos_fixtures import prio_dscp_map, all_prio_list, lossless_prio_list, \
     lossy_prio_list, disable_pfcwd          # noqa: F401
-from tests.snappi_tests.pfc.files.helper import run_pfc_test
+from tests.snappi_tests.pfc.files.helper import run_pfc_test, snappi_macsec_marks
 import logging
 from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
 from tests.snappi_tests.cisco.helper import disable_voq_watchdog                  # noqa: F401
@@ -18,7 +18,7 @@ from tests.snappi_tests.cisco.helper import disable_voq_watchdog                
 
 logger = logging.getLogger(__name__)
 
-pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')]
+pytestmark = [pytest.mark.topology('multidut-tgen', 'tgen')] + snappi_macsec_marks()
 
 
 @pytest.fixture(autouse=True, scope='module')
