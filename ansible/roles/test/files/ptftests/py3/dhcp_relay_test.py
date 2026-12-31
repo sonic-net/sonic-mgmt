@@ -1404,3 +1404,92 @@ class DHCPBroadcastNotFloodedTest(DHCPTest):
         # Verify DHCP Request broadcast is not flooded
         dhcp_request = self.create_dhcp_request_packet(self.BROADCAST_MAC, self.DHCP_CLIENT_PORT)
         self.verify_broadcast_not_flooded(dhcp_request, "Request")
+
+
+class DHCPExistingOption82Test(DHCPTest):
+    """
+    Send one DISCOVER that is first-hop (giaddr 0) or already relayed (nonzero giaddr),
+    carrying zero, one or two Option 82 copies, and verify what reaches the DHCP servers.
+
+    scenario:
+        first_hop_option82   - giaddr 0, one Option 82: expect nothing relayed
+        chained_no_option82  - downstream giaddr, no Option 82
+        chained_two_option82 - downstream giaddr, two Option 82 copies
+    expected_option82_count: None when nothing should be relayed, otherwise the number of
+        Option 82 copies in each relayed packet (0 or 1); a single copy must be this relay's.
+    """
+
+    TEST_XID = 0x0820C0DE
+    DOWNSTREAM_OPTION82 = [
+        b'\x01\x07Vlan100' + b'\x02\x06' + bytes.fromhex("112233445566"),
+        b'\x01\x07Vlan200' + b'\x02\x06' + bytes.fromhex("665544332211"),
+    ]
+    COLLECT_TIMEOUT = 5
+
+    def setUp(self):
+        DHCPTest.setUp(self)
+        self.scenario = self.test_params['scenario']
+        self.expected_option82_count = self.test_params['expected_option82_count']
+
+    def create_test_discover(self):
+        pkt = testutils.dhcp_discover_packet(eth_client=self.client_mac, set_broadcast_bit=True)
+        pkt[scapy.BOOTP].xid = self.TEST_XID
+        if self.scenario == "first_hop_option82":
+            pkt[scapy.BOOTP].hops = 0
+            pkt[scapy.BOOTP].giaddr = self.DEFAULT_ROUTE_IP
+            copies = self.DOWNSTREAM_OPTION82[:1]
+        else:
+            # A downstream relay unicasts to Loopback0 through the receiving interface's router MAC.
+            pkt[scapy.Ether].dst = self.relay_iface_mac if self.dual_tor else self.uplink_mac
+            pkt[scapy.IP].src = self.client_ip
+            pkt[scapy.IP].dst = self.switch_loopback_ip
+            pkt[scapy.BOOTP].hops = 1
+            pkt[scapy.BOOTP].giaddr = self.downstream_relay_giaddr
+            copies = self.DOWNSTREAM_OPTION82 if self.scenario == "chained_two_option82" else []
+        options = pkt[scapy.DHCP].options
+        for value in copies:
+            options.insert(options.index("end"), (82, value))
+        return pkt
+
+    def collect_relayed_discovers(self):
+        relayed = []
+        deadline = time.time() + self.COLLECT_TIMEOUT
+        while time.time() < deadline:
+            res = testutils.dp_poll(self, timeout=0.5)
+            if not isinstance(res, self.dataplane.PollSuccess) or res.port not in self.server_port_indices:
+                continue
+            pkt = scapy.Ether(res.packet)
+            if scapy.BOOTP in pkt and pkt[scapy.BOOTP].op == 1 and pkt[scapy.BOOTP].xid == self.TEST_XID:
+                relayed.append(pkt)
+        return relayed
+
+    @staticmethod
+    def option82_values(pkt):
+        return [opt[1] for opt in pkt[scapy.DHCP].options
+                if isinstance(opt, tuple) and opt[0] in ("relay_agent_information", 82)]
+
+    def runTest(self):
+        self.dataplane.flush()
+        discover = self.create_test_discover()
+        logger.info("Scenario %s, expected Option 82 copies %s", self.scenario, self.expected_option82_count)
+        log_dhcp_packet_info(discover)
+        testutils.send_packet(self, self.client_port_index, discover)
+        relayed = self.collect_relayed_discovers()
+        logger.info("Relayed DISCOVER copies received on server ports: %d", len(relayed))
+
+        if self.expected_option82_count is None:
+            self.assertEqual(len(relayed), 0, "%d DISCOVER copies relayed, expected none" % len(relayed))
+            return
+
+        self.assertEqual(len(relayed), self.num_dhcp_servers,
+                         "%d DISCOVER copies relayed, expected %d" % (len(relayed), self.num_dhcp_servers))
+        for pkt in relayed:
+            values = self.option82_values(pkt)
+            logger.info("Relayed giaddr %s hops %d Option 82 %s",
+                        pkt[scapy.BOOTP].giaddr, pkt[scapy.BOOTP].hops, values)
+            self.assertEqual(pkt[scapy.BOOTP].giaddr, self.downstream_relay_giaddr)
+            self.assertEqual(pkt[scapy.BOOTP].hops, 2)
+            self.assertEqual(len(values), self.expected_option82_count,
+                             "Expected %d Option 82 copies, got %s" % (self.expected_option82_count, values))
+            if values:
+                self.assertEqual(values[0], self.option82, "Option 82 is not this relay's")
