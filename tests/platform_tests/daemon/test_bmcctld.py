@@ -36,7 +36,6 @@ from tests.common.platform.bmc_utils import (
     CAUSE_POWER_LOSS,
     PSU_POWER_CYCLE_HANDLERS,
     get_host_boot_id,
-    get_host_uptime,
     get_switch_host_or_skip_test,
     is_major_leak_supported,
     make_bmc_loganalyzer,
@@ -46,6 +45,7 @@ from tests.common.platform.bmc_utils import (
     pause_pmon_daemon,
     recover_switch_host_after_power_off,
     verify_bmc_initiated_reboot,
+    verify_host_no_reboot,
     wait_host_off,
     wait_host_on,
 )
@@ -364,7 +364,11 @@ class TestBmcctldDaemon:
             logger.info("Trigger 2a: system_major_leak_action is not syslog_only - skipping")
         else:
             major_host = get_switch_host_or_skip_test(self.duthost)
-            major_pre_boot = get_host_uptime(major_host)
+            major_pre_boot = get_host_boot_id(major_host)
+            pytest_assert(
+                major_pre_boot,
+                "Could not read valid Switch-Host boot_id before MAJOR leak trigger",
+            )
             la.marker_prefix = "bmcctld_event_trigger_major_leak"
             marker = la.init(log_target='syslog')
             ev_marker = la.init()
@@ -386,9 +390,10 @@ class TestBmcctldDaemon:
             pytest_assert(trigger_results['SYSTEM_LEAK_STATUS_MAJOR'],
                           "bmcctld did not log the MAJOR_SYSTEM_LEAK event in syslog")
             # MAJOR is syslog-only (default): must NOT power off the Switch-Host.
-            pytest_assert(
-                get_host_uptime(major_host) == major_pre_boot,
-                "Switch-Host must NOT reboot on a MAJOR leak (default action is syslog_only)"
+            verify_host_no_reboot(
+                major_host,
+                major_pre_boot,
+                context="MAJOR leak (default action is syslog_only)",
             )
             # MAJOR detection is written to event.log (as for CRITICAL).
             la.match_regex = [r"(?i).*leak.*"]
@@ -406,7 +411,11 @@ class TestBmcctldDaemon:
         # CRITICAL dispatches system_critical_leak_action (default: power_off); verify paired
         # Switch-Host powered OFF and stays off (it does NOT reboot / come back on its own).
         host = get_switch_host_or_skip_test(self.duthost)
-        critical_pre_boot = get_host_uptime(host)
+        critical_pre_boot = get_host_boot_id(host)
+        pytest_assert(
+            critical_pre_boot,
+            "Could not read valid Switch-Host boot_id before CRITICAL leak trigger",
+        )
 
         def restore_leak():
             result = redis_hset(self.duthost, STATE_DB,
@@ -461,7 +470,11 @@ class TestBmcctldDaemon:
                             alert_severity.lower())
                 continue
             alert_key = 'test_trigger_alert'
-            rack_alert_pre_boot = get_host_uptime(rack_alert_host)
+            rack_alert_pre_boot = get_host_boot_id(rack_alert_host)
+            pytest_assert(
+                rack_alert_pre_boot,
+                f"Could not read valid Switch-Host boot_id before {alert_severity} rack-manager alert",
+            )
             la.marker_prefix = f"bmcctld_event_trigger_rack_mgr_{alert_severity.lower()}_alert"
             marker = la.init(log_target='syslog')
             ev_marker = la.init()
@@ -478,10 +491,10 @@ class TestBmcctldDaemon:
                 r3.get("total", {}).get("match", 0) > 0
             pytest_assert(trigger_results[f'RACK_MANAGER_ALERT_{alert_severity}'],
                           f"bmcctld did not log RACK_MGR_{alert_severity}_EVENT in syslog")
-            pytest_assert(
-                get_host_uptime(rack_alert_host) == rack_alert_pre_boot,
-                f"Switch-Host must NOT reboot on a {alert_severity} rack-manager alert "
-                f"(default action is syslog_only)"
+            verify_host_no_reboot(
+                rack_alert_host,
+                rack_alert_pre_boot,
+                context=f"{alert_severity} rack-manager alert (default action is syslog_only)",
             )
             # Rack MAJOR (like CRITICAL) is written to event.log; MINOR is syslog-only.
             la.match_regex = [r"(?i).*rack mgr alert.*"]
@@ -541,7 +554,8 @@ class TestBmcctldDaemon:
 
         # --- Scenario 1: POWER_OFF then POWER_ON ---
         off_key, on_key = 'test_power_off', 'test_power_on'
-        pre_boot = get_host_uptime(host)
+        pre_boot = get_host_boot_id(host)
+        pytest_assert(pre_boot, "Could not read valid Switch-Host boot_id before POWER_OFF")
         try:
             hset_cmd(off_key, 'POWER_OFF')
             pytest_assert(wait_host_off(self.duthost, host),
@@ -562,7 +576,8 @@ class TestBmcctldDaemon:
 
         # --- Scenario 2: GRACEFUL_SHUT then POWER_ON ---
         gs_key, on2_key = 'test_graceful_shut', 'test_power_on2'
-        pre_boot = get_host_uptime(host)
+        pre_boot = get_host_boot_id(host)
+        pytest_assert(pre_boot, "Could not read valid Switch-Host boot_id before GRACEFUL_SHUT")
         try:
             hset_cmd(gs_key, 'GRACEFUL_SHUT')
             pytest_assert(wait_host_off(self.duthost, host),
@@ -586,7 +601,8 @@ class TestBmcctldDaemon:
 
         # --- Scenario 3: POWER_CYCLE (single command round-trip) ---
         pc_key = 'test_power_cycle'
-        pre_boot = get_host_uptime(host)
+        pre_boot = get_host_boot_id(host)
+        pytest_assert(pre_boot, "Could not read valid Switch-Host boot_id before POWER_CYCLE")
         try:
             hset_cmd(pc_key, 'POWER_CYCLE')
             wait_host_on(host)
@@ -632,17 +648,15 @@ class TestBmcctldDaemon:
         # --- Scenario 5: Unknown command rejected without dispatching power action ---
         # Handler logs "Unknown Rack Manager command: ..." and sets status=FAILED; paired Switch-Host must stay up.
         unknown_key = 'test_unknown_cmd'
-        pre_boot = get_host_uptime(host)
+        pre_boot = get_host_boot_id(host)
+        pytest_assert(pre_boot, "Could not read valid Switch-Host boot_id before unknown command")
         try:
             hset_cmd(unknown_key, 'TEST_UNKNOWN_COMMAND')
             wait_until(30, 3, 0, lambda: hget_status(unknown_key) == 'FAILED')
             pytest_assert(hget_status(unknown_key) == 'FAILED',
                           f"Unknown RACK_MANAGER_COMMAND expected status=FAILED, "
                           f"got {hget_status(unknown_key)!r}")
-            post_boot = get_host_uptime(host)
-            pytest_assert(post_boot == pre_boot,
-                          f"Switch-Host must not reboot for unknown command: "
-                          f"pre={pre_boot!r} post={post_boot!r}")
+            verify_host_no_reboot(host, pre_boot, context="unknown RACK_MANAGER_COMMAND")
         finally:
             del_cmd(unknown_key)
 

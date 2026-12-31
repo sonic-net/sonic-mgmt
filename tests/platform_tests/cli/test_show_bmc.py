@@ -18,6 +18,7 @@ from tests.common.helpers.assertions import pytest_assert
 from tests.common.platform.bmc_utils import (
     CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC,
     CAUSE_POWER_DOWN_FROM_BMC,
+    get_host_boot_id,
     get_host_uptime,
     get_switch_host_or_skip_test,
     verify_bmc_initiated_reboot,
@@ -204,7 +205,12 @@ class TestBmcCliCommands:
             return oper == 'online' and is_admin_on(admin)
 
         host = get_switch_host_or_skip_test(self.duthost)
-        pre_boot = get_host_uptime(host)
+        pre_boot_id = get_host_boot_id(host)
+        pre_uptime = get_host_uptime(host)
+        pytest_assert(
+            pre_boot_id,
+            f"Could not read valid Switch-Host boot_id before shutdown: {pre_boot_id!r}",
+        )
 
         try:
             oper_before, admin_before = get_switch_host_status()
@@ -266,8 +272,10 @@ class TestBmcCliCommands:
             # power_off() if GNOI times out/fails, so accept either the graceful or the
             # hard power-down cause.
             verify_bmc_initiated_reboot(
-                host, pre_boot,
-                (CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC, CAUSE_POWER_DOWN_FROM_BMC))
+                host, pre_boot_id,
+                (CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC, CAUSE_POWER_DOWN_FROM_BMC),
+                pre_uptime=pre_uptime,
+            )
         finally:
             self.duthost.shell("config chassis modules startup SWITCH-HOST",
                                module_ignore_errors=True)
