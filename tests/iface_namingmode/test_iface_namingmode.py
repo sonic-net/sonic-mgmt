@@ -1,6 +1,8 @@
+import ast
 import logging
 import pytest
 import re
+import shlex
 import ipaddress
 from copy import deepcopy
 
@@ -1142,6 +1144,218 @@ class TestShowVlan():
         ).format(v_intf, show_vlan)
 
 
+# CMIS host-side electrical interface identifiers (application_advertisement's
+# host_electrical_interface_id) that indicate 40G/100G host-side support, per
+# https://github.com/sonic-net/sonic-mgmt/issues/27568. Only the canonical
+# families named in that issue are recognized; matching is done against the
+# uppercased identifier so e.g. "40GBASE-CR4" matches the "40GBASE" token.
+CMIS_HOST_INTERFACE_SPEED_TOKENS = {
+    '40000': ('XLAUI', 'XLPPI', '40GBASE'),
+    '100000': ('CAUI-4', '100GAUI', '100GBASE'),
+}
+
+
+def parse_port_lane_count(lanes):
+    """
+    Count the lanes in a CONFIG_DB PORT|<interface> 'lanes' value, a
+    comma-separated list of lane ids such as "0,1,2,3".
+
+    Returns None (lane count unknown) for an empty, non-string or malformed
+    value (blank or non-numeric entries, duplicate lane ids).
+    """
+    if not isinstance(lanes, str):
+        return None
+    entries = [entry.strip() for entry in lanes.split(',')]
+    if not all(re.fullmatch(r'[0-9]+', entry) for entry in entries):
+        return None
+    if len(set(entries)) != len(entries):
+        return None
+    return len(entries)
+
+
+def scan_asic_gearbox_line_lanes(duthost, db_cli, interface):
+    """
+    Scan one ASIC's APPL_DB _GEARBOX_TABLE:interface:* entries (db_cli is that
+    ASIC's sonic-db-cli prefix) for the entry whose 'name' field is `interface`
+    (the key suffix is the gearbox alias or index, not the port name).
+
+    Returns (matched, line_lane_count, complete). matched is True when an entry
+    names the port; line_lane_count is then the count of its comma-separated
+    'line_lanes', or None if missing or malformed. complete is False when the
+    scan could not rule out a mapping for the port: the key listing failed, or
+    an entry's name could not be read.
+    """
+    result = duthost.shell('sudo {} APPL_DB KEYS "_GEARBOX_TABLE:interface:*"'.format(db_cli),
+                           module_ignore_errors=True)
+    if result.get('rc', 0) != 0:
+        logger.warning('Could not list gearbox interfaces with "%s" for %s: %s',
+                       db_cli, interface, result.get('stderr', ''))
+        return False, None, False
+
+    def hget(key, field):
+        field_result = duthost.shell('sudo {} APPL_DB HGET {} {}'.format(db_cli, shlex.quote(key), field),
+                                     module_ignore_errors=True)
+        if field_result.get('rc', 0) != 0:
+            return None
+        return field_result.get('stdout', '').strip()
+
+    complete = True
+    for key in result.get('stdout', '').split():
+        name = hget(key, 'name')
+        if not name:
+            complete = False
+            continue
+        if name != interface:
+            continue
+        line_lanes = hget(key, 'line_lanes')
+        line_lane_count = parse_port_lane_count(line_lanes)
+        if line_lane_count is None:
+            logger.warning('Gearbox entry %s for %s has missing or malformed line_lanes: %r',
+                           key, interface, line_lanes)
+        return True, line_lane_count, complete
+    return False, None, complete
+
+
+def get_gearbox_line_lane_count(duthost, asic_index, interface):
+    """
+    Look up the line-side lane count of `interface` the way xcvrd does
+    (xcvr_table_helper.get_gearbox_line_lanes_dict): xcvrd merges the APPL_DB
+    _GEARBOX_TABLE of every front-end ASIC namespace into one name -> line
+    lane count map, so the mapping may be in any front-end ASIC's APPL_DB, not
+    only that of the port's ASIC. The port's own ASIC is read first and the
+    scan stops at the first entry naming the port, so single-ASIC DUTs and
+    ports whose mapping is local cost no more than one ASIC's reads.
+
+    Returns (gearbox_info, line_lane_count):
+      (False, None) -- every front-end ASIC was scanned and no gearbox entry
+          names this port; the CONFIG_DB PORT lanes are the host lanes.
+      (True, n)     -- the port has a gearbox mapping with n line lanes.
+      (True, None)  -- a gearbox entry names the port but its line_lanes are
+          missing or malformed, or the discovery could not be completed on
+          some ASIC (failed command, or an entry whose name can't be read) so
+          a gearbox mapping for this port can't be ruled out. Either way the
+          CONFIG_DB PORT lanes, which may be NPU-side lanes, must not be used.
+    """
+    # Resolve ASIC ids to their DB access prefix: on a single-ASIC DUT the
+    # frontend id list is [None] while the port's asic_index is 0, both the
+    # same database.
+    db_clis = []
+    for index in [asic_index] + list(duthost.get_frontend_asic_ids()):
+        db_cli = duthost.asic_instance(index).sonic_db_cli
+        if db_cli not in db_clis:
+            db_clis.append(db_cli)
+    lookup_complete = True
+    for db_cli in db_clis:
+        matched, line_lane_count, complete = scan_asic_gearbox_line_lanes(duthost, db_cli, interface)
+        if matched:
+            return True, line_lane_count
+        lookup_complete = lookup_complete and complete
+    return not lookup_complete, None
+
+
+def get_port_lane_count(duthost, asic_index, interface):
+    """
+    Return the number of host-side lanes of `interface`, or None when unknown.
+
+    A port with a gearbox mapping uses its APPL_DB line_lanes count, as xcvrd
+    does; CONFIG_DB PORT|<interface> lanes describe the NPU side there. If the
+    port has (or may have) a gearbox mapping but the line lanes can't be
+    determined the count is unknown (None), never the NPU-side count. Without
+    a gearbox mapping the CONFIG_DB PORT lanes are used, or None when that
+    field is absent or malformed.
+    """
+    gearbox_info, line_lane_count = get_gearbox_line_lane_count(duthost, asic_index, interface)
+    if gearbox_info:
+        return line_lane_count
+    db_cmd = 'sudo {} CONFIG_DB HGET "PORT|{}" lanes'\
+        .format(duthost.asic_instance(asic_index).sonic_db_cli, interface)
+    result = duthost.shell(db_cmd, module_ignore_errors=True)
+    return parse_port_lane_count(result.get('stdout', '').strip())
+
+
+def parse_cmis_advertised_speeds(application_advertisement, port_lane_count=None):
+    """
+    Parse a STATE_DB application_advertisement dict into SONiC speed strings
+    ('40000'/'100000'), inspecting only host_electrical_interface_id and
+    host_lane_count per #27568.
+
+    Returns None if the schema can't be understood (not a dict, or no entry
+    has a usable host_electrical_interface_id) so callers preserve old
+    behavior. Otherwise returns (confirmed, undecided), two sets of speeds:
+
+    confirmed -- speeds with an application whose own
+        host_electrical_interface_id matches the speed's family and, when
+        port_lane_count is known, whose own host_lane_count is valid and equal
+        to port_lane_count (e.g. a 100GAUI-2 application does not make a
+        4-lane port 100G capable). When port_lane_count is None the lane
+        count can't be checked and the speed family alone confirms.
+    undecided -- speeds, not already confirmed, with an application of the
+        matching family whose host_lane_count is missing, zero or malformed
+        while port_lane_count is known: support for that speed can't be
+        determined from the advertisement.
+
+    A speed in neither set was definitively rejected: no application matches
+    its family, or those that do have a different lane count.
+    """
+    if not isinstance(application_advertisement, dict):
+        return None
+    confirmed = set()
+    undecided = set()
+    usable = False
+    for app in application_advertisement.values():
+        if not isinstance(app, dict):
+            continue
+        host_if = str(app.get('host_electrical_interface_id') or '').upper()
+        if not host_if:
+            continue
+        usable = True
+        lanes_known = True
+        if port_lane_count is not None:
+            try:
+                host_lane_count = int(str(app.get('host_lane_count')).strip())
+            except ValueError:
+                host_lane_count = 0
+            if host_lane_count <= 0:
+                lanes_known = False
+            elif host_lane_count != port_lane_count:
+                continue
+        for speed, tokens in CMIS_HOST_INTERFACE_SPEED_TOKENS.items():
+            if host_if.startswith(tokens):
+                (confirmed if lanes_known else undecided).add(speed)
+    if not usable:
+        return None
+    return confirmed, undecided - confirmed
+
+
+def get_cmis_advertised_speeds(duthost, asic_index, interface):
+    """
+    Read and parse STATE_DB TRANSCEIVER_INFO|<interface> application_advertisement
+    for the transceiver currently inserted in `interface`, matching each
+    application against the port's host-side lane count (the gearbox
+    line_lanes in APPL_DB for a gearbox port, otherwise CONFIG_DB
+    PORT|<interface> lanes).
+
+    Returns the (confirmed, undecided) speed sets from
+    parse_cmis_advertised_speeds(), or None when the field is absent, empty,
+    or cannot be parsed -- callers should preserve pre-#27568 behavior (i.e.
+    not skip on account of this check) when None is returned. If the port's
+    host lane count is unavailable, applications are matched on speed family only.
+    """
+    db_cmd = 'sudo {} STATE_DB HGET "TRANSCEIVER_INFO|{}" application_advertisement'\
+        .format(duthost.asic_instance(asic_index).sonic_db_cli, interface)
+    result = duthost.shell(db_cmd, module_ignore_errors=True)
+    raw = result.get('stdout', '').strip()
+    if not raw:
+        return None
+    try:
+        application_advertisement = ast.literal_eval(raw)
+    except (SyntaxError, ValueError):
+        logger.warning('Could not parse application_advertisement for %s: %s', interface, raw)
+        return None
+    port_lane_count = get_port_lane_count(duthost, asic_index, interface)
+    return parse_cmis_advertised_speeds(application_advertisement, port_lane_count)
+
+
 # Tests to be run in t1 topology
 @pytest.mark.topology('t1', 'lt2', 'ft2')
 class TestConfigInterface():
@@ -1430,6 +1644,22 @@ class TestConfigInterface():
             pytest.skip(f"Supported speeds for {interface} are None on fanout")
         if (native_speed not in supported_speeds_fanout or target_speed not in supported_speeds_fanout):
             pytest.skip(f"Native speed {native_speed} or target speed {target_speed} is not supported on fanout")
+
+        # The DUT/fanout supported_speeds checks above only reflect NPU and fanout
+        # port capability -- they don't account for the inserted CMIS transceiver,
+        # which may not advertise a host-side application for target_speed (see
+        # https://github.com/sonic-net/sonic-mgmt/issues/27568). If the advertisement
+        # is unavailable or unparsable, cmis_support is None and behavior is
+        # unchanged; otherwise skip only when target_speed is neither confirmed nor
+        # undecidable (e.g. a matching application with no host_lane_count).
+        cmis_support = get_cmis_advertised_speeds(duthost, asic_index, interface)
+        if cmis_support is not None:
+            cmis_confirmed_speeds, cmis_undecided_speeds = cmis_support
+            if target_speed not in cmis_confirmed_speeds and target_speed not in cmis_undecided_speeds:
+                pytest.skip(
+                    "Transceiver on {} does not advertise a CMIS host application for target speed {} "
+                    "(advertised: {})".format(interface, target_speed, sorted(cmis_confirmed_speeds))
+                )
 
         def _set_speed(speed):
             # Configure speed on the DUT and Fanout
