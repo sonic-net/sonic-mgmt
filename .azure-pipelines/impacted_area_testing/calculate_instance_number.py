@@ -24,24 +24,23 @@ def parse_list_from_str(s):
 def get_access_token():
     managed_identity_id = os.environ.get("SONIC_AUTOMATION_UMI")
 
-    # 1. Run az login with re-try
-    az_login_cmd = f"az login --identity --client-id {managed_identity_id}"
-    az_login_attempts = 0
-    while az_login_attempts < MAX_GET_TOKEN_RETRY_TIMES:
-        try:
-            result = os.popen(az_login_cmd)
-            result.read()
-            break
-        except Exception as exception:
-            az_login_attempts += 1
-            raise Exception(
-                f"Failed to az login with exception: {repr(exception)}. "
-                f"Retry {MAX_GET_TOKEN_RETRY_TIMES - az_login_attempts} times to login."
-            )
+    if managed_identity_id:
+        az_login_cmd = f"az login --identity --client-id {managed_identity_id}"
+        az_login_attempts = 0
+        while az_login_attempts < MAX_GET_TOKEN_RETRY_TIMES:
+            try:
+                result = os.popen(az_login_cmd)
+                result.read()
+                break
+            except Exception as exception:
+                az_login_attempts += 1
+                raise Exception(
+                    f"Failed to az login with exception: {repr(exception)}. "
+                    f"Retry {MAX_GET_TOKEN_RETRY_TIMES - az_login_attempts} times to login."
+                )
 
-    # If az login failed, return with exception
-    if az_login_attempts >= MAX_GET_TOKEN_RETRY_TIMES:
-        raise Exception(f"Failed to az login after {MAX_GET_TOKEN_RETRY_TIMES} attempts.")
+        if az_login_attempts >= MAX_GET_TOKEN_RETRY_TIMES:
+            raise Exception(f"Failed to az login after {MAX_GET_TOKEN_RETRY_TIMES} attempts.")
 
     # 2. Get access token with re-try
     get_token_cmd = "az account get-access-token --resource https://api.kusto.windows.net --query accessToken -o tsv"

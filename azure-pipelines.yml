@@ -51,7 +51,7 @@ stages:
     displayName: "Detect skip_expiry changes"
     timeoutInMinutes: 10
     continueOnError: false
-    pool: sonic-ubuntu-1c
+    pool: sonicso1ES-ubuntu-1
     steps:
     - checkout: self
       clean: true
@@ -85,7 +85,7 @@ stages:
     displayName: "Detect GoBGP shim changes"
     timeoutInMinutes: 10
     continueOnError: false
-    pool: sonic-ubuntu-1c
+    pool: sonicso1ES-ubuntu-1
     steps:
     - checkout: self
       clean: true
@@ -124,7 +124,7 @@ stages:
     displayName: "Impacted area unit tests"
     timeoutInMinutes: 10
     continueOnError: false
-    pool: sonic-ubuntu-1c
+    pool: sonicso1ES-ubuntu-1
     steps:
     - checkout: self
       clean: true
@@ -195,7 +195,7 @@ stages:
     displayName: "Run tools/skip_expiry unit tests"
     timeoutInMinutes: 15
     continueOnError: false
-    pool: sonic-ubuntu-1c
+    pool: sonicso1ES-ubuntu-1
     steps:
     - checkout: self
       clean: true
@@ -225,7 +225,7 @@ stages:
     displayName: "Run GoBGP shim and speaker manager unit tests"
     timeoutInMinutes: 15
     continueOnError: false
-    pool: sonic-ubuntu-1c
+    pool: sonicso1ES-ubuntu-1
     steps:
     - checkout: self
       clean: true
