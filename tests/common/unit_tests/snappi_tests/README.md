@@ -45,9 +45,9 @@ ongoing traffic. Running engines, invalid or changing counters, missing flows,
 and RX greater than TX still fail. Hardware validation of this readiness
 correction is pending.
 
-For MACsec RX subnet selection and configuration restoration:
+For MACsec fixture configuration and RDMA port selection:
 ```bash
-python3 -m pytest --noconftest \
+python3 -m pytest --noconftest --confcutdir=tests/common/unit_tests \
   tests/common/unit_tests/snappi_tests/unit_test_snappi_fixtures.py -v
 ```
 
@@ -59,6 +59,11 @@ shared by the DUT and all receiver stacks, and cleanup restores the RX port's
 original address. Regressions cover routed interface types, larger and
 consecutive conflicts, IPv6 coexistence, and single- and multi-ASIC restoration.
 This correction still requires hardware validation.
+
+The RDMA tests cover disjoint TX/RX allocation with identical, overlapping, and
+disjoint candidate pools, preserving scarce RX ports, and skipping infeasible
+requests. The PR pipeline's impacted-area unit-test job runs this file without
+testbed dependencies.
 
 ### Run a specific test case
 ```bash
