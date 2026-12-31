@@ -270,7 +270,7 @@ class PFCStorm(object):
                 self.peer_device.shell(cmd)
         self._deployed_peer = self.peer_info['peerdevice']
 
-    def _ensure_pfc_gen_deployed(self):
+    def ensure_pfc_gen_deployed(self):
         """
         Deploy the generator if the fanout changed since the last deploy.
 
@@ -425,7 +425,7 @@ class PFCStorm(object):
         """
         Starts PFC storm on the fanout interfaces
         """
-        self._ensure_pfc_gen_deployed()
+        self.ensure_pfc_gen_deployed()
         self._prepare_start_template()
         if self.asic_type == 'vs':
             return
@@ -439,7 +439,7 @@ class PFCStorm(object):
         """
         Stops PFC storm on the fanout interfaces
         """
-        self._ensure_pfc_gen_deployed()
+        self.ensure_pfc_gen_deployed()
         self._prepare_stop_template()
         if self.asic_type == 'vs':
             return
