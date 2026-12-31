@@ -266,6 +266,9 @@ def sanity_check_full(ptfhost, prepare_parallel_run, localhost, duthosts, reques
 
         post_check = customized_sanity_check.kwargs.get("post_check", True)
 
+    native = hasattr(request.config, 'native_first_boot_bundle')
+    if native and (skip_sanity or allow_recover):
+        raise pytest.UsageError("Native first-boot sanity cannot be skipped or recover a failed device")
     if skip_sanity:
         logger.info("Skip sanity check according to configuration of test script.")
         yield
@@ -321,6 +324,8 @@ def sanity_check_full(ptfhost, prepare_parallel_run, localhost, duthosts, reques
     else:
         post_check_items = set()
 
+    if native and 'check_bgp' not in post_check_items:
+        raise pytest.UsageError("Native first-boot qualification requires the post-test BGP check")
     logger.info("Sanity check settings: skip_sanity=%s, skip_pre_sanity=%s, pre_check_items=%s, "
                 "allow_recover=%s, recover_method=%s, post_check=%s, post_check_items=%s" %
                 (skip_sanity, skip_pre_sanity, pre_check_items, allow_recover,

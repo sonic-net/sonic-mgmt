@@ -14,6 +14,7 @@ import glob
 import pytest
 
 from tests.common.cache import FactsCache
+from tests.common.native_first_boot import first_boot_facts
 from tests.common.testbed import TestbedInfo
 from .issue import check_issues
 from tests.common.utilities import get_duts_from_host_pattern
@@ -197,6 +198,8 @@ def get_testbed_info(session):
     """Reuse the same testbed cache as the tbinfo fixture."""
     testbed_name = session.config.option.testbed
     testbed_file = session.config.option.testbed_file
+    if hasattr(session.config, 'native_first_boot_testbed'):
+        return session.config.native_first_boot_testbed
     cache = FactsCache()
     testbed_info = cache.read(testbed_name, 'tbinfo')
     if testbed_info is cache.NOTEXIST:
@@ -218,11 +221,15 @@ def get_dut_name(session):
 
 def get_basic_facts(session):
     dut_name = get_dut_name(session)
+    if hasattr(session.config, 'native_first_boot_bundle'):
+        return load_basic_facts(dut_name, session)
     cached_facts_name = f'BASIC_FACTS_{dut_name}'
     basic_facts_cached = session.config.cache.get(cached_facts_name, None)
     if not basic_facts_cached:
         basic_facts = load_basic_facts(dut_name, session)
         session.config.cache.set(cached_facts_name, basic_facts)
+        return basic_facts
+    return basic_facts_cached
 
 
 def get_http_proxies(inv_name):
@@ -451,7 +458,10 @@ def load_basic_facts(dut_name, session):
             results.update(_facts)
 
         # Load minigraph basic facts
-        _facts = load_minigraph_facts(inv_name, dut_name)
+        if hasattr(session.config, 'native_first_boot_bundle'):
+            _facts, _, _ = first_boot_facts(session.config.native_first_boot_bundle, tbinfo, dut_name, results)
+        else:
+            _facts = load_minigraph_facts(inv_name, dut_name)
         if _facts:
             results.update(_facts)
 
@@ -727,11 +737,7 @@ def pytest_collection_modifyitems(session, config, items):
         return
 
     # Lazily load DUT facts now that we know they are actually needed.
-    get_basic_facts(session)
-
-    dut_name = get_dut_name(session)
-    cached_facts_name = f'BASIC_FACTS_{dut_name}'
-    basic_facts = config.cache.get(cached_facts_name, None)
+    basic_facts = get_basic_facts(session)
     if not basic_facts:
         logger.debug('No basic facts')
         return

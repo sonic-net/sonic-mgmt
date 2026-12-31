@@ -18,6 +18,7 @@ from tests.common.vs_data import is_vs_device
 logger = logging.getLogger(__name__)
 
 config_sources = ['config_db', 'minigraph', 'running_golden_config']
+MINIGRAPH_RELOAD_POLICY_ENV = 'SONIC_MGMT_MINIGRAPH_RELOAD_POLICY'
 
 # Number of times to re-issue a config reload if critical services/processes do
 # not converge after a safe_reload. On virtual (KVM) DUTs this convergence check
@@ -213,6 +214,11 @@ def _wait_for_smartswitch_dpu_states(sonic_host):
     logger.info("Smartswitch DPU state wait completed")
 
 
+def _require_minigraph_reload_allowed(is_dut):
+    if is_dut and os.environ.get(MINIGRAPH_RELOAD_POLICY_ENV) == 'golden_native':
+        raise ValueError("Explicit minigraph restore is not allowed on a golden_native DUT")
+
+
 def config_reload_minigraph_with_rendered_golden_config_override(
         sonic_host, wait=120, start_bgp=True, start_dynamic_buffer=True,
         safe_reload=False, wait_before_force_reload=0, wait_for_bgp=False,
@@ -234,6 +240,7 @@ def config_reload_minigraph_with_rendered_golden_config_override(
     :param dut_golden_config_template: template that located in remote DUT if there is any.
     :param remote_src: Whether `src` is on the remote host or on the calling device.
     """
+    _require_minigraph_reload_allowed(is_dut)
     # If dut_template_path is being set, we can directly generate Golden Config from there.
     # Otherwise, we can copy and parse the template in sonic-mgmt repo
     if dut_golden_config_template:
@@ -390,6 +397,8 @@ def config_reload(sonic_host, config_source='config_db', wait=120, start_bgp=Tru
             ' or '.join(['"{}"'.format(src) for src in config_sources])
         ))
 
+    if config_source == 'minigraph':
+        _require_minigraph_reload_allowed(is_dut)
     logger.info('reloading {}'.format(config_source))
 
     if is_dut:

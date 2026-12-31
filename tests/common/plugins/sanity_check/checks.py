@@ -2,11 +2,13 @@ import re
 import json
 import logging
 import threading
+from ipaddress import ip_address
 
 import pytest
 import time
 
 from tests.common.helpers.multi_thread_utils import SafeThreadPoolExecutor
+from tests.common.native_first_boot import first_boot_facts, native_router_ids_match
 from tests.common.utilities import wait, wait_until, is_ipv4_address, is_ipv6_address
 from tests.common.dualtor.mux_simulator_control import get_mux_status, reset_simulator_port     # noqa: F401
 from tests.common.dualtor.mux_simulator_control import restart_mux_simulator                    # noqa: F401
@@ -185,8 +187,15 @@ def check_interfaces(duthosts, tbinfo):
 
 
 @pytest.fixture(scope="module")
-def check_bgp(duthosts, tbinfo):
-    init_result = {"failed": False, "check_item": "bgp"}
+def check_bgp(duthosts, tbinfo, request):
+    bundle = getattr(request.config, 'native_first_boot_bundle', None)
+    if bundle is not None:
+        if len(duthosts.frontend_nodes) != 1:
+            raise ValueError("Native first-boot BGP check requires exactly one frontend DUT")
+        host = duthosts.frontend_nodes[0]
+        identity = host.sonic_basic_facts()['ansible_facts']['basic_facts']
+        _, expected_peers, router_id = first_boot_facts(bundle, tbinfo, host.hostname, identity)
+    init_result = {"failed": bundle is not None, "check_item": "bgp"}
 
     def _check(*args, **kwargs):
         result = parallel_run(_check_bgp_on_dut, args, kwargs, duthosts.frontend_nodes,
@@ -200,6 +209,12 @@ def check_bgp(duthosts, tbinfo):
 
         def _check_default_route(version, dut):
             # Return True if successfully get default route
+            if bundle is not None:
+                prefix = '0.0.0.0/0' if version == 4 else '::/0'
+                family = 'ip' if version == 4 else 'ipv6'
+                res = dut.shell(f"show {family} route {prefix} json", module_ignore_errors=True)
+                rows = json.loads(res['stdout']).get(prefix) if not res['rc'] else None
+                return isinstance(rows, list) and bool(rows)
             res = dut.shell("show ip{} route {}/0".format("" if version == 4 else "v6",
                             "0.0.0.0" if version == 4 else "::"), module_ignore_errors=True)
             return not res["rc"] and len(res["stdout"].strip()) != 0
@@ -254,10 +269,10 @@ def check_bgp(duthosts, tbinfo):
                                         if neigh_detail['ip_version'] == 4])
                 num_v6_neighbors = len([neigh_addr for neigh_addr, neigh_detail in list(a_asic_neighbors.items())
                                         if neigh_detail['ip_version'] == 6])
+                asic_key = 'bgp' if bundle is not None or dut.facts['num_asic'] == 1 else 'bgp' + str(asic_index)
                 if a_asic_neighbors is not None and len(a_asic_neighbors) > 0:
                     down_neighbors = [k for k, v in list(a_asic_neighbors.items())
                                       if v['state'] != 'established']
-                    asic_key = 'bgp' if dut.facts['num_asic'] == 1 else 'bgp' + str(asic_index)
                     if down_neighbors:
                         check_result[asic_key] = {'down_neighbors': down_neighbors}
                         a_asic_result = True
@@ -268,18 +283,30 @@ def check_bgp(duthosts, tbinfo):
                 else:
                     a_asic_result = True
 
+                if bundle is not None:
+                    observed = {ip_address(addr) for addr in a_asic_neighbors}
+                    if len(bgp_facts) != 1 or observed != expected_peers:
+                        check_result['peer_set'] = {
+                            'missing': sorted(map(str, expected_peers - observed)),
+                            'unexpected': sorted(map(str, observed - expected_peers)),
+                            'asic_count': len(bgp_facts),
+                        }
+                        a_asic_result = True
+                    else:
+                        check_result.pop('peer_set', None)
+
                 # Add default route check for default route missing issue in below scenario:
                 # 1) Loopbackv4 ip address replace, it would cause all bgp routes missing
                 # 2) Announce or withdraw routes in some test cases and doesn't recover it
                 # Chassis and multi_asic is not supported for now
-                if not dut.is_multi_asic and not (dut.get_facts().get("modular_chassis") is True or
-                                                  dut.get_facts().get("modular_chassis") == "True"):
-                    if (num_v4_neighbors > 0) and not _check_default_route(4, dut):
+                if bundle is not None or (not dut.is_multi_asic and dut.get_facts().get("modular_chassis")
+                                          not in (True, "True")):
+                    if (bundle is not None or num_v4_neighbors > 0) and not _check_default_route(4, dut):
                         if asic_key not in check_result:
                             check_result[asic_key] = {}
                         check_result[asic_key]["no_v4_default_route"] = True
                         a_asic_result = True
-                    if (num_v6_neighbors > 0) and not _check_default_route(6, dut):
+                    if (bundle is not None or num_v6_neighbors > 0) and not _check_default_route(6, dut):
                         if asic_key not in check_result:
                             check_result[asic_key] = {}
                         check_result[asic_key]["no_v6_default_route"] = True
@@ -321,8 +348,12 @@ def check_bgp(duthosts, tbinfo):
             max_timeout = max(max_timeout, 600)
         timeout = max(max_timeout, 1)
         interval = 20
-        wait_until(timeout, interval, 0, _check_bgp_status_helper)
-        if (check_result['failed']):
+        converged = wait_until(timeout, interval, 0, _check_bgp_status_helper)
+        if bundle is not None:
+            if not converged:
+                check_result['failed'] = True
+                logger.error("Native BGP check failed on %s; not restarting BGP", dut.hostname)
+        elif check_result['failed']:
             # try restart bgp and verify again
             _restart_bgp(dut)
             wait_until(300, interval, 0, _check_bgp_status_helper)
@@ -340,10 +371,16 @@ def check_bgp(duthosts, tbinfo):
         else:
             logger.info('No BGP neighbors are down or default route missing on %s' % dut.hostname)
 
-        mgFacts = dut.get_extended_minigraph_facts(tbinfo)
-        if dut.num_asics() == 1 and tbinfo['topo']['type'] != 't2' and \
-           not wait_until(timeout, interval, 0, check_bgp_router_id, dut, mgFacts):
+        if bundle is not None:
+            id_failed = not wait_until(timeout, interval, 0, native_router_ids_match, dut, router_id)
+        else:
+            mgFacts = dut.get_extended_minigraph_facts(tbinfo)
+            id_failed = dut.num_asics() == 1 and tbinfo['topo']['type'] != 't2' and \
+                not wait_until(timeout, interval, 0, check_bgp_router_id, dut, mgFacts)
+        if id_failed:
             check_result['failed'] = True
+            if bundle is not None:
+                check_result['expected_router_id'] = router_id
             logger.info("Failed to verify BGP router identifier is Loopback0 address on %s" % dut.hostname)
 
         logger.info("Done checking bgp status on %s" % dut.hostname)

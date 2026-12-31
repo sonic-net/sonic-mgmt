@@ -77,7 +77,8 @@ from tests.common.helpers.dut_utils import is_supervisor_node, is_frontend_node,
     is_enabled_nat_for_dpu, get_dpu_names_and_ssh_ports, enable_nat_for_dpus, is_macsec_capable_node, \
     get_supervisor_for_linecard, create_linecard_console
 from tests.common.cache import FactsCache
-from tests.common.config_reload import config_reload
+from tests.common.config_reload import config_reload, MINIGRAPH_RELOAD_POLICY_ENV
+from tests.common.native_first_boot import read_first_boot_bundle
 from tests.common.helpers.assertions import pytest_assert as pt_assert
 from pytest_ansible.errors import AnsibleConnectionFailure
 from tests.common.helpers.inventory_utils import trim_inventory
@@ -180,6 +181,11 @@ fix_logging_handler_fork_lock()
 def pytest_addoption(parser):
     parser.addoption("--testbed", action="store", default=None, help="testbed name")
     parser.addoption("--testbed_file", action="store", default=None, help="testbed file name")
+    parser.addoption("--minigraph_reload_policy", choices=["legacy", "golden_native"], default="legacy",
+                     help="Reject explicit DUT minigraph restores when qualifying native boot")
+    parser.addoption("--expected_dut_image", help="Require this current SONiC image before and after each module")
+    parser.addoption("--topology_facts_file", help="Controller-side v1 facts for the native T0 run")
+    parser.addoption("--topology_facts_sha256", help="Expected facts digest from the independent testbed assignment")
     parser.addoption("--ipv6_only_mgmt", action="store_true", default=False,
                      help="Use IPv6-only management network. DUT mgmt_ip will be set to IPv6 address.")
     parser.addoption("--uhd_config", action="store", help="Enable UHD config mode")
@@ -486,6 +492,34 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    policy = config.getoption("minigraph_reload_policy")
+    path = config.getoption("topology_facts_file")
+    digest = config.getoption("topology_facts_sha256")
+    if policy == "golden_native":
+        if not (config.getoption("expected_dut_image") or "").strip():
+            raise pytest.UsageError("golden_native requires --expected_dut_image")
+        if config.getoption("recover_method") == "load_minigraph":
+            raise pytest.UsageError("golden_native is incompatible with --recover_method=load_minigraph")
+        if any(config.getoption(opt, default=False) for opt in
+               ("allow_recover", "skip_sanity", "skip_post_check", "ignore_conditional_mark", "target_hostname")):
+            raise pytest.UsageError("Run native checks serially, without recovery or disabled sanity/conditional marks")
+        if not path or not digest or not config.getoption("testbed") or not config.getoption("testbed_file"):
+            raise pytest.UsageError("Native qualification requires the testbed, testbed file, "
+                                    "--topology_facts_file and --topology_facts_sha256")
+        try:
+            config.native_first_boot_bundle = read_first_boot_bundle(path, digest)
+            config.native_first_boot_testbed = TestbedInfo(config.getoption("testbed_file"))
+            bed = config.native_first_boot_testbed.testbed_topo.get(config.getoption("testbed"), {})
+            if bed.get('topo', {}).get('name') != 't0' or len(bed.get('duts', ())) != 1:
+                raise ValueError("Native first-boot qualification requires a single-DUT T0 testbed")
+            if bed.get('use_converged_peers'):
+                raise ValueError("Native first-boot qualification cannot rewrite the pinned peer topology")
+        except (OSError, ValueError) as exc:
+            raise pytest.UsageError(str(exc)) from exc
+    elif path or digest:
+        raise pytest.UsageError("First-boot topology facts require golden_native")
+    os.environ[MINIGRAPH_RELOAD_POLICY_ENV] = policy
+
     # Parsed here rather than in the pfcwd conftest because mode-sensitive fixtures shared
     # with other suites (setup_pfc_test) read it through the pfcwd_recovery_mode fixture.
     option = config.getoption('--pfcwd-recovery-modes')
@@ -501,7 +535,28 @@ def pytest_configure(config):
             config.pluginmanager.register(MacsecPluginT2())
         else:
             config.pluginmanager.register(MacsecPluginT0())
-    converge_topo_if_needed(config)
+    if policy == "legacy":
+        converge_topo_if_needed(config)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def check_expected_dut_image(request):
+    expected = request.config.getoption("expected_dut_image")
+    if not expected:
+        yield
+        return
+    hosts = request.getfixturevalue("duthosts")
+
+    def verify():
+        for dut in hosts:
+            actual = dut.get_image_info().get("current")
+            pt_assert(actual == expected, "{}: expected image {!r}, found {!r}".format(dut.hostname, expected, actual))
+
+    verify()
+    try:
+        yield
+    finally:
+        verify()
 
 
 def _load_testbed_config(tbfile, tbname):
@@ -757,6 +812,8 @@ def get_tbinfo(request, load_generic=False):
     if tbname is None or tbfile is None:
         raise ValueError("testbed and testbed_file are required!")
 
+    if hasattr(request.config, 'native_first_boot_testbed'):
+        return tbname, request.config.native_first_boot_testbed.testbed_topo[tbname]
     testbedinfo = cache.read(tbname, 'tbinfo')
     cached_generic = testbedinfo is not cache.NOTEXIST and \
         testbedinfo.testbed_topo.get(tbname, {}).get("topo", {}).get("type") == "generic"
@@ -3747,6 +3804,9 @@ def core_dump_and_config_check(duthosts, tbinfo, parallel_run_context, request,
                         config_db_check_failed = True
 
             if core_dump_check_failed or config_db_check_failed:
+                if request.config.getoption("minigraph_reload_policy") == "golden_native":
+                    pytest.fail(f"Native first-boot health check failed: new core={core_dump_check_failed}, "
+                                f"config changed={config_db_check_failed}; startup was not restored")
                 check_result = {
                     "core_dump_check": {
                         "failed": core_dump_check_failed,
@@ -4331,8 +4391,10 @@ def update_golden_config_tsa_enabled(duthost, tsa_enabled=True):
 
 
 @pytest.fixture(scope="module", autouse=True)
-def restore_golden_config_db(duthost):
+def restore_golden_config_db(duthost, request):
     if file_exists_on_dut(duthost, GOLDEN_CONFIG_DB_PATH_ORI):
+        if request.config.getoption("minigraph_reload_policy") == "golden_native":
+            pytest.fail("Found a golden config backup on the native first-boot target; refusing to restore it")
         duthost.shell("cp {} {}".format(GOLDEN_CONFIG_DB_PATH_ORI, GOLDEN_CONFIG_DB_PATH))
         logger.info("[restore_golden_config_db] Restored {}".format(GOLDEN_CONFIG_DB_PATH))
     yield
