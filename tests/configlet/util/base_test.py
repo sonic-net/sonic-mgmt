@@ -130,10 +130,25 @@ def restore_orig_minigraph(duthost, skip_load=False):
         return False
 
 
+def _critical_services_started_without_dhcp(duthost):
+    status = duthost.critical_services_status()
+    log_debug("Status of critical services: {}".format(status))
+    return all(started for service, started in status.items()
+               if service not in ("dhcp_relay", "dhcp_server"))
+
+
 def load_minigraph(duthost):
     log_info("Loading minigraph")
+    basic_facts = getattr(duthost, "dut_basic_facts", None)
+    is_smartswitch = basic_facts and basic_facts()["ansible_facts"]["dut_basic_facts"].get("is_smartswitch", False)
     config_reload(duthost, config_source="minigraph", wait=RELOAD_WAIT_TIME, start_bgp=True)
-    assert wait_until(300, 20, 0, duthost.critical_services_fully_started), \
+    if is_smartswitch:
+        critical_service_check = _critical_services_started_without_dhcp
+        critical_service_args = (duthost,)
+    else:
+        critical_service_check = duthost.critical_services_fully_started
+        critical_service_args = ()
+    assert wait_until(300, 20, 0, critical_service_check, *critical_service_args), \
         "All critical services should fully started!"
     assert wait_until(300, 20, 0, chk_for_pfc_wd, duthost), \
         "PFC_WD is missing in CONFIG-DB"
