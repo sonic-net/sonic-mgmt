@@ -26,6 +26,7 @@ NO_QOS_HWSKUS = []
 SIMX_UNSUPPORTED_PLATFORM_EMULATION = ['x86_64-mlnx_msn2700_simx-r0',
                                        'x86_64-nvidia_sn4280_simx-r0',
                                        'x86_64-nvidia_sn5600_simx-r0']
+
 PSU_CAPABILITIES = [
     ['psu{}_curr', 'psu{}_curr_in', 'psu{}_power', 'psu{}_power_in', 'psu{}_volt', 'psu{}_volt_in', 'psu{}_volt_out'],
     ['psu{}_curr', 'psu{}_curr_in', 'psu{}_power', 'psu{}_power_in', 'psu{}_volt', 'psu{}_volt_in', 'psu{}_volt_out2']
