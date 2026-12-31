@@ -329,25 +329,26 @@ def test_dpu_check_post_dpu_mem_exhaustion(duthosts, dpuhosts,
                                                  platform_api_conn,
                                                  num_dpu_modules)
 
-    triggered_dpu_on_list = []
+    targets = []
     triggered_ip_list = []
-    for index in range(len(dpu_on_list)):
-        logging.info(
-                "Triggering Memory Exhaustion on %s" % (dpu_on_list[index])
-                )
-        dpu_on = dpu_on_list[index]
+    for index, dpu_on in enumerate(dpu_on_list):
         dpu_id = int(re.search(r'\d+', dpu_on).group())
         dpuhost = get_dpuhost_for_dpu(dpuhosts, dpu_id)
         if dpuhost is None:
             logging.warning("DPU%d not in dpuhosts (len=%d); skipping memory exhaustion trigger", dpu_id, len(dpuhosts))
             continue
-        dpuhost.shell(memory_exhaustion_cmd, executable="/bin/bash")
-        triggered_dpu_on_list.append(dpu_on)
+        targets.append((dpu_on, dpuhost))
         triggered_ip_list.append(ip_address_list[index])
+
+    triggered_dpu_on_list = [dpu_on for dpu_on, _ in targets]
+    pytest_assert(triggered_dpu_on_list, "No DPUs were triggered; all skipped due to missing dpuhosts")
 
     logging.info("Recording DPU boot times before DPU memory exhaustion")
     pre_boot_times = get_all_dpu_uptimes(dpuhosts, triggered_dpu_on_list)
-    pytest_assert(triggered_dpu_on_list, "No DPUs were triggered; all skipped due to missing dpuhosts")
+
+    for dpu_on, dpuhost in targets:
+        logging.info("Triggering Memory Exhaustion on %s", dpu_on)
+        dpuhost.shell(memory_exhaustion_cmd, executable="/bin/bash")
 
     logging.info("Checking DPUs are not pingable")
     check_dpus_are_not_pingable(duthost, triggered_ip_list)
