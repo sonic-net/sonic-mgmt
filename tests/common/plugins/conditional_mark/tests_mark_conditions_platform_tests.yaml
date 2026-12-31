@@ -1160,6 +1160,12 @@ platform_tests/counterpoll/:
     conditions:
       - "'bmc' in topo_type"
 
+platform_tests/counterpoll/test_counterpoll_phy_serdes_attr.py:
+  skip:
+    reason: "PORT_PHY_SERDES_ATTR validation is currently limited to Broadcom TH5"
+    conditions:
+      - "asic_type != 'broadcom' or asic_gen != 'th5'"
+
 platform_tests/counterpoll/test_counterpoll_watermark.py::test_counterpoll_queue_watermark_pg_drop:
   skip:
     reason: "Unsupported topology"
