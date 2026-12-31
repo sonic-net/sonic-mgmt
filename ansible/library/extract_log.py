@@ -208,17 +208,24 @@ def filename_comparator(left, right):
         return -1
 
 
+def is_valid_log_file(filename, prefixname):
+    """Returns True if @filename is the active log (@prefixname) or a
+    rotated log file (@prefixname.<N> or @prefixname.<N>.gz)."""
+    pattern = r'^{}(?:\.\d+(?:\.gz)?)?$'.format(re.escape(prefixname))
+    return re.match(pattern, filename) is not None
+
+
 def list_files(directory, prefixname):
     """Returns a sorted list(sort order is from newer to older)
-    of files in @directory starting with @prefixname
+    of log files in @directory matching @prefixname
     (Comparator used is @filename_comparator)"""
 
+    matched_files = [filename for filename in os.listdir(directory)
+                     if is_valid_log_file(filename, prefixname)]
     if sys.version_info < (3, 0):
-        return sorted([filename for filename in os.listdir(directory)
-                       if filename.startswith(prefixname)], cmp=filename_comparator)
+        return sorted(matched_files, cmp=filename_comparator)
     else:
-        return sorted([filename for filename in os.listdir(directory)
-                       if filename.startswith(prefixname)], key=cmp_to_key(filename_comparator))
+        return sorted(matched_files, key=cmp_to_key(filename_comparator))
 
 
 def extract_latest_line_with_string(directory, filenames, start_string):
