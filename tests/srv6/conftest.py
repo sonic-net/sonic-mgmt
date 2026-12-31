@@ -187,16 +187,16 @@ def setup_uN(duthosts, enum_frontend_dut_hostname, enum_frontend_asic_index, tbi
     # add a uN sid configuration entry
     duthost.command(sonic_db_cli +
                     " CONFIG_DB HSET SRV6_MY_SIDS\\|loc1\\|fcbb:bbbb:1::/48 action uN decap_dscp_mode pipe")
+    # Do not advertise test routes back to their next-hop neighbor.
+    static_route_commands = [
+        f"{sonic_db_cli} CONFIG_DB HSET STATIC_ROUTE\\|default\\|fcbb:bbbb:2::/48 "
+        f"nexthop {neighbor_ip} ifname {dut_port} advertise false",
+        f"{sonic_db_cli} CONFIG_DB HSET STATIC_ROUTE\\|default\\|fcbb:bbbb::/32 blackhole true advertise false",
+    ]
     random.seed(time.time())
-    # add the static route for IPv6 forwarding towards PTF's uSID and the blackhole route in a random order
-    if random.randint(0, 1) == 0:
-        duthost.command(sonic_db_cli + " CONFIG_DB HSET STATIC_ROUTE\\|default\\|fcbb:bbbb:2::/48 nexthop {} ifname {}"
-                        .format(neighbor_ip, dut_port))
-        duthost.command(sonic_db_cli + " CONFIG_DB HSET STATIC_ROUTE\\|default\\|fcbb:bbbb::/32 blackhole true")
-    else:
-        duthost.command(sonic_db_cli + " CONFIG_DB HSET STATIC_ROUTE\\|default\\|fcbb:bbbb::/32 blackhole true")
-        duthost.command(sonic_db_cli + " CONFIG_DB HSET STATIC_ROUTE\\|default\\|fcbb:bbbb:2::/48 nexthop {} ifname {}"
-                        .format(neighbor_ip, dut_port))
+    random.shuffle(static_route_commands)
+    for command in static_route_commands:
+        duthost.command(command)
     duthost.command("config save -y")
     # Verify that the ASIC DB has the SRv6 SID entries
     assert wait_until(20, 5, 0, verify_asic_db_sid_entry_exist, duthost, sonic_db_cli), \
