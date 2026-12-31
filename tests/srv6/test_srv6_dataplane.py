@@ -209,7 +209,7 @@ def test_srv6_dataplane_after_config_reload(setup_uN, ptfadapter, ptfhost, with_
     duthost.command("config reload -y -f")
     time.sleep(180)
 
-    sonic_db_cli = "sonic-db-cli" + setup_uN['cli_options']
+    sonic_db_cli = "sonic-db-cli -s" + setup_uN['cli_options']
     # wait for the config to be reprogrammed
     assert wait_until(180, 2, 0, verify_appl_db_sid_entry_exist, duthost, sonic_db_cli,
                       "SRV6_MY_SID_TABLE:32:16:0:0:fcbb:bbbb:1::", True), "SID is missing in APPL_DB"
@@ -243,7 +243,7 @@ def test_srv6_dataplane_after_bgp_restart(setup_uN, ptfadapter, ptfhost, with_sr
         duthost.command("systemctl restart bgp")
     time.sleep(180)
 
-    sonic_db_cli = "sonic-db-cli" + setup_uN['cli_options']
+    sonic_db_cli = "sonic-db-cli -s" + setup_uN['cli_options']
     # wait for the config to be reprogrammed
     assert wait_until(180, 2, 0, verify_appl_db_sid_entry_exist, duthost, sonic_db_cli,
                       "SRV6_MY_SID_TABLE:32:16:0:0:fcbb:bbbb:1::", True), "SID is missing in APPL_DB"
@@ -275,7 +275,7 @@ def test_srv6_dataplane_after_reboot(setup_uN, ptfadapter, ptfhost, localhost, w
     # reboot DUT
     reboot(duthost, localhost, wait=300, safe_reboot=True, check_intf_up_ports=True, wait_for_bgp=True)
 
-    sonic_db_cli = "sonic-db-cli" + setup_uN['cli_options']
+    sonic_db_cli = "sonic-db-cli -s" + setup_uN['cli_options']
     # wait for the config to be reprogrammed
     assert wait_until(180, 2, 0, verify_appl_db_sid_entry_exist, duthost, sonic_db_cli,
                       "SRV6_MY_SID_TABLE:32:16:0:0:fcbb:bbbb:1::", True), "SID is missing in APPL_DB"

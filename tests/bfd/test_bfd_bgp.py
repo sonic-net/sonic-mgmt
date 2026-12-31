@@ -274,12 +274,12 @@ def bgp_bfd(duthosts, enum_rand_one_per_hwsku_frontend_hostname, nbrhosts, tbinf
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     pytest_require(not duthost.is_multi_asic, 'Multi-ASIC is not covered by this module yet')
 
-    metadata = duthost.shell("sonic-db-cli CONFIG_DB HGETALL 'DEVICE_METADATA|localhost'")['stdout']
-    mode = duthost.shell("sonic-db-cli CONFIG_DB HGET 'DEVICE_METADATA|localhost' docker_routing_config_mode")[
+    metadata = duthost.shell("sonic-db-cli -s CONFIG_DB HGETALL 'DEVICE_METADATA|localhost'")['stdout']
+    mode = duthost.shell("sonic-db-cli -s CONFIG_DB HGET 'DEVICE_METADATA|localhost' docker_routing_config_mode")[
         'stdout'].strip()
-    frrcfgd = duthost.shell("sonic-db-cli CONFIG_DB HGET 'DEVICE_METADATA|localhost' frr_mgmt_framework_config")[
+    frrcfgd = duthost.shell("sonic-db-cli -s CONFIG_DB HGET 'DEVICE_METADATA|localhost' frr_mgmt_framework_config")[
         'stdout'].strip()
-    software_bfd = duthost.shell("sonic-db-cli CONFIG_DB HGET 'SYSTEM_DEFAULTS|software_bfd' status")[
+    software_bfd = duthost.shell("sonic-db-cli -s CONFIG_DB HGET 'SYSTEM_DEFAULTS|software_bfd' status")[
         'stdout'].strip()
     logger.info('DEVICE_METADATA: {}'.format(metadata))
     pytest_require(mode in ('', 'separated') and frrcfgd != 'true',
@@ -384,7 +384,7 @@ def _peers(bfd, peer_type=None):
 def _ecmp_state(duthost, version, peers):
     """Next hops of the default route in APPL_DB, and the next-hop group member count of its ASIC route."""
     prefix = '0.0.0.0/0' if version == 4 else '::/0'
-    appl = duthost.shell("sonic-db-cli APPL_DB HGET 'ROUTE_TABLE:{}' nexthop".format(prefix))['stdout'].strip()
+    appl = duthost.shell("sonic-db-cli -s APPL_DB HGET 'ROUTE_TABLE:{}' nexthop".format(prefix))['stdout'].strip()
     script = (
         "import json\n"
         "from swsscommon.swsscommon import SonicV2Connector\n"
@@ -461,10 +461,10 @@ def test_session_follows_bgp_config(bfd_cacl_allow, ignore_bfd_down_logs):
     peer = bfd.peers[0]
     key = 'BGP_NEIGHBOR|{}'.format(peer.ip)
     fields = json.loads(duthost.shell(
-        "sonic-db-cli CONFIG_DB HGETALL '{}' | python3 -c "
+        "sonic-db-cli -s CONFIG_DB HGETALL '{}' | python3 -c "
         "\"import ast,json,sys; print(json.dumps(ast.literal_eval(sys.stdin.read())))\"".format(key))['stdout'])
     try:
-        duthost.shell("sonic-db-cli CONFIG_DB DEL '{}'".format(key))
+        duthost.shell("sonic-db-cli -s --authenticate CONFIG_DB DEL '{}'".format(key))
         pytest_assert(wait_until(30, 2, 0, lambda: not bfd.bgp(peer)),
                       '{}: the BGP neighbor is not removed'.format(peer))
         pytest_assert(wait_until(10, 1, 0, lambda: peer.ip not in bfd.sessions()),
@@ -472,7 +472,7 @@ def test_session_follows_bgp_config(bfd_cacl_allow, ignore_bfd_down_logs):
     finally:
         # Only restore the entry here, so that a failure above is not hidden by a check of the restore
         args = ' '.join("'{}' '{}'".format(k, v) for k, v in fields.items())
-        duthost.shell("sonic-db-cli CONFIG_DB HSET '{}' {}".format(key, args))
+        duthost.shell("sonic-db-cli -s --authenticate CONFIG_DB HSET '{}' {}".format(key, args))
     pytest_assert(wait_until(30, 2, 0, lambda: bool(bfd.bgp(peer))),
                   '{}: the BGP neighbor is not restored'.format(peer))
     bfd.ensure_timers([peer])
@@ -662,7 +662,7 @@ def test_cacl_without_rule(bfd_cacl_allow):
     """
     bfd = bfd_cacl_allow
     duthost = bfd.duthost
-    pytest_assert(not duthost.shell("sonic-db-cli STATE_DB KEYS 'BFD_SESSION_TABLE|*'")['stdout'].strip(),
+    pytest_assert(not duthost.shell("sonic-db-cli -s STATE_DB KEYS 'BFD_SESSION_TABLE|*'")['stdout'].strip(),
                   'A HW BFD session exists, so caclmgrd allows BFD for its lifetime')
     try:
         _cacl_rule(duthost, 'remove')
@@ -728,13 +728,13 @@ def test_sessions_recover_after_cacl_rerender(bfd_cacl_allow, ignore_bfd_down_lo
     key = 'ACL_TABLE|{}'.format(table)
     try:
         # 'config acl add table' has no option for the services of a CTRLPLANE table
-        duthost.shell("sonic-db-cli CONFIG_DB HSET '{}' type CTRLPLANE policy_desc {} stage ingress "
+        duthost.shell("sonic-db-cli -s --authenticate CONFIG_DB HSET '{}' type CTRLPLANE policy_desc {} stage ingress "
                       "'services@' SNMP".format(key, table))
         time.sleep(10)
-        duthost.shell("sonic-db-cli CONFIG_DB DEL '{}'".format(key))
+        duthost.shell("sonic-db-cli -s --authenticate CONFIG_DB DEL '{}'".format(key))
         time.sleep(10)
     finally:
-        duthost.shell("sonic-db-cli CONFIG_DB DEL '{}'".format(key), module_ignore_errors=True)
+        duthost.shell("sonic-db-cli -s --authenticate CONFIG_DB DEL '{}'".format(key), module_ignore_errors=True)
         _cacl_rule(duthost, 'add')
     bfd.wait_all_up(timeout=30)
 

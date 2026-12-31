@@ -452,7 +452,7 @@ def _restart_sampling_runtime(duthost, up_ports, bgp_neighbors):
         service = unit.partition('.')[0]
         running = active in ('active', 'activating', 'reloading', 'refreshing')
         if service in ('dhcp_relay', 'macsec'):
-            state = duthost.command(f'sonic-db-cli CONFIG_DB HGET "FEATURE|{service}" state')['stdout'].strip()
+            state = duthost.command(f'sonic-db-cli -s CONFIG_DB HGET "FEATURE|{service}" state')['stdout'].strip()
         else:
             state = duthost.command(f'systemctl is-enabled {unit}', module_ignore_errors=True)['stdout'].strip()
         if state.startswith('enabled') or (running and (state == 'static' or service == 'macsec')):
@@ -710,22 +710,22 @@ def erspan_session(request, duthosts, rand_one_dut_hostname, mirror_session_clea
 
     def _session_ready():
         status = duthost.shell(
-            "sonic-db-cli STATE_DB HGET 'MIRROR_SESSION_TABLE|{}' status".format(ERSPAN_SESSION_NAME),
+            "sonic-db-cli -s STATE_DB HGET 'MIRROR_SESSION_TABLE|{}' status".format(ERSPAN_SESSION_NAME),
             module_ignore_errors=True
         )['stdout'].strip()
         monitor = duthost.shell(
-            "sonic-db-cli STATE_DB HGET 'MIRROR_SESSION_TABLE|{}' monitor_port".format(ERSPAN_SESSION_NAME),
+            "sonic-db-cli -s STATE_DB HGET 'MIRROR_SESSION_TABLE|{}' monitor_port".format(ERSPAN_SESSION_NAME),
             module_ignore_errors=True
         )['stdout'].strip()
         return status == 'active' and monitor in expected_monitors
 
     ready = wait_until(30, 2, 0, _session_ready)
     state_dump = duthost.shell(
-        "sonic-db-cli STATE_DB HGETALL 'MIRROR_SESSION_TABLE|{}'".format(ERSPAN_SESSION_NAME),
+        "sonic-db-cli -s STATE_DB HGETALL 'MIRROR_SESSION_TABLE|{}'".format(ERSPAN_SESSION_NAME),
         module_ignore_errors=True
     )['stdout']
     config_dump = duthost.shell(
-        "sonic-db-cli CONFIG_DB HGETALL 'MIRROR_SESSION|{}'".format(ERSPAN_SESSION_NAME),
+        "sonic-db-cli -s CONFIG_DB HGETALL 'MIRROR_SESSION|{}'".format(ERSPAN_SESSION_NAME),
         module_ignore_errors=True
     )['stdout']
     logger.info("STATE_DB MIRROR_SESSION_TABLE|%s \n%s", ERSPAN_SESSION_NAME, state_dump)

@@ -10,6 +10,7 @@ from .vnet_constants import TEMPLATE_DIR, VXLAN_UDP_SPORT_KEY, VXLAN_UDP_SPORT_M
     DUT_VNET_NBR_JSON, DUT_VNET_ROUTE_JSON, APPLY_NEW_CONFIG_KEY, VXLAN_RANGE_ENABLE_KEY, IPV6_VXLAN_TEST_KEY
 from .vnet_constants import VXLAN_PORT, VXLAN_MAC
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.helpers.sonic_db import redis_cli_command
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
@@ -210,27 +211,27 @@ def cleanup_dut_vnets(duthost, vnet_config):
 
     for intf in vnet_config['vlan_intf_list']:
         duthost.shell(
-            "redis-cli -n 4 del \"VLAN_INTERFACE|{}|{}\"".format(intf['ifname'], intf['ip']))
+            "sonic-db-cli -s --authenticate CONFIG_DB del \"VLAN_INTERFACE|{}|{}\"".format(intf['ifname'], intf['ip']))
 
     for intf in vnet_config['vlan_intf_list']:
         duthost.shell(
-            "redis-cli -n 4 del \"VLAN_INTERFACE|{}\"".format(intf['ifname']))
+            "sonic-db-cli -s --authenticate CONFIG_DB del \"VLAN_INTERFACE|{}\"".format(intf['ifname']))
 
     for intf in vnet_config['vlan_intf_list']:
         duthost.shell(
-            "redis-cli -n 4 del \"VLAN_MEMBER|{}|{}\"".format(intf['ifname'], intf['port']))
+            "sonic-db-cli -s --authenticate CONFIG_DB del \"VLAN_MEMBER|{}|{}\"".format(intf['ifname'], intf['port']))
 
     for intf in vnet_config['vlan_intf_list']:
-        duthost.shell("redis-cli -n 4 del \"VLAN|{}\"".format(intf['ifname']))
+        duthost.shell("sonic-db-cli -s --authenticate CONFIG_DB del \"VLAN|{}\"".format(intf['ifname']))
 
     for vnet in vnet_config['vnet_id_list']:
-        duthost.shell("redis-cli -n 4 del \"VNET|{}\"".format(vnet))
+        duthost.shell("sonic-db-cli -s --authenticate CONFIG_DB del \"VNET|{}\"".format(vnet))
 
     for intf in vnet_config['intf_list']:
         duthost.shell(
-            "redis-cli -n 4 del \"INTERFACE|{}|{}\"".format(intf['ifname'], intf['ip']))
+            "sonic-db-cli -s --authenticate CONFIG_DB del \"INTERFACE|{}|{}\"".format(intf['ifname'], intf['ip']))
         duthost.shell(
-            "redis-cli -n 4 del \"INTERFACE|{}\"".format(intf['ifname']))
+            "sonic-db-cli -s --authenticate CONFIG_DB del \"INTERFACE|{}\"".format(intf['ifname']))
 
 
 def cleanup_vxlan_tunnels(duthost, vnet_test_params):
@@ -247,7 +248,7 @@ def cleanup_vxlan_tunnels(duthost, vnet_test_params):
         tunnels.append("tunnel_v6")
 
     for tunnel in tunnels:
-        duthost.shell("redis-cli -n 4 del \"VXLAN_TUNNEL|{}\"".format(tunnel))
+        duthost.shell("sonic-db-cli -s --authenticate CONFIG_DB del \"VXLAN_TUNNEL|{}\"".format(tunnel))
 
 
 def cleanup_vnet_routes(duthost, vnet_config, num_routes, route_keys=None):
@@ -297,14 +298,14 @@ def get_vnet_route_keys(duthost):
 
 def verify_vnet_route_keys(duthost, route_keys, present=True):
     current_keys = set(duthost.shell(
-        "redis-cli -n 0 --scan --pattern 'VNET_ROUTE_*'")["stdout_lines"])
+        redis_cli_command(duthost, 'APPL_DB', use_tcp=False) + " --scan --pattern 'VNET_ROUTE_*'")["stdout_lines"])
     if present:
         return route_keys.issubset(current_keys)
     return route_keys.isdisjoint(current_keys)
 
 
 def count_routes_from_asic_db(duthost):
-    num_routes = int(duthost.shell("redis-cli -n 1 keys *ROUTE_ENTRY* | wc -l")['stdout_lines'][0])
+    num_routes = int(duthost.shell("sonic-db-cli -s ASIC_DB keys *ROUTE_ENTRY* | wc -l")['stdout_lines'][0])
     return num_routes
 
 

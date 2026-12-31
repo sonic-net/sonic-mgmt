@@ -4,13 +4,14 @@ Helper functions for ERSPAN sampled port mirroring with truncation tests.
 
 import time
 import logging
+import shlex
 from contextlib import contextmanager
 from socket import IPPROTO_GRE, IPPROTO_TCP
 
 import pytest
 
 from tests.common.helpers.assertions import pytest_assert
-from tests.common.helpers.sonic_db import AsicDbCli, SonicDbCli
+from tests.common.helpers.sonic_db import AsicDbCli, SonicDbCli, redis_cli_command
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
@@ -281,8 +282,8 @@ def wait_for_lag_sample_detach(duthost, portchannel, direction):
 
 def config_db_key_exists(duthost, key):
     '''Return True if the CONFIG_DB key exists.'''
-    output = duthost.shell(
-        'redis-cli -n 4 exists "{}"'.format(key))
+    command = redis_cli_command(duthost, 'CONFIG_DB', use_tcp=False)
+    output = duthost.shell(f'{command} exists {shlex.quote(key)}')
     return output['stdout'].strip() == '1'
 
 

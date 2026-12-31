@@ -83,7 +83,7 @@ def lag_members_selected(duthost, portchannel, members, namespace, expected=True
 def lag_oper_status(duthost, portchannel, namespace):
     """Operational state of the LAG as programmed in the ASIC's APPL_DB ("up" / "down")."""
     ns_option = "" if namespace is None else f"-n {namespace} "
-    out = duthost.shell(f'sonic-db-cli {ns_option}APPL_DB HGET "LAG_TABLE:{portchannel}" oper_status',
+    out = duthost.shell(f'sonic-db-cli -s {ns_option}APPL_DB HGET "LAG_TABLE:{portchannel}" oper_status',
                         module_ignore_errors=True)
     status = out["stdout"].strip().lower()
     logger.info("LAG %s oper_status=%s", portchannel, status or "<missing>")

@@ -23,13 +23,18 @@ import ast, json, subprocess, sys
 af = sys.argv[1]  # 'ipv4' or 'ipv6'
 ns = sys.argv[2] if len(sys.argv) > 2 else ''  # ASIC namespace (multi-ASIC)
 
-db_cmd = ['sonic-db-cli', '-n', ns, 'APPL_DB'] if ns else ['sonic-db-cli', 'APPL_DB']
+db_cmd = ['sonic-db-cli', '-s', '-n', ns, 'APPL_DB'] if ns else ['sonic-db-cli', '-s', 'APPL_DB']
 
-result = subprocess.run(
-    db_cmd + ['KEYS', 'ROUTE_TABLE:*'],
-    capture_output=True, text=True
-)
-all_keys = [k for k in result.stdout.strip().split('\\n') if k]
+def redis_stdout(args):
+    command = db_cmd + args
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or 'no command output'
+        sys.exit('{} failed (exit {}): {}'.format(' '.join(command), result.returncode, detail))
+    return result.stdout
+
+
+all_keys = [k for k in redis_stdout(['KEYS', 'ROUTE_TABLE:*']).strip().split('\\n') if k]
 checked = 0
 missing = []
 mismatched = []
@@ -45,13 +50,10 @@ for key in all_keys:
         if ':' not in prefix or prefix == '::/0' or prefix.lower().startswith('fe80'):
             continue
 
-    r = subprocess.run(
-        db_cmd + ['HGETALL', key],
-        capture_output=True, text=True
-    )
+    output = redis_stdout(['HGETALL', key])
     # Parse the python dict string output safely
     try:
-        entry = ast.literal_eval(r.stdout.strip())
+        entry = ast.literal_eval(output.strip())
     except Exception:
         continue
 

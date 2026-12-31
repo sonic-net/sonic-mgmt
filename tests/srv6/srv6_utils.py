@@ -820,7 +820,7 @@ def _normalize_asic_db_mysid_key(key):
     return entry
 
 
-def get_asic_db_mysid_entries(duthost, sonic_db_cli="sonic-db-cli"):
+def get_asic_db_mysid_entries(duthost, sonic_db_cli="sonic-db-cli -s"):
     """
     Collect the SRv6 MY_SID entries programmed in the ASIC DB.
 
@@ -841,7 +841,7 @@ def get_asic_db_mysid_entries(duthost, sonic_db_cli="sonic-db-cli"):
 
 
 def verify_static_route_installed(duthost, prefix, nexthop=None, ifname=None, blackhole=False,
-                                  sonic_db_cli="sonic-db-cli", cli_options=""):
+                                  sonic_db_cli="sonic-db-cli -s", cli_options=""):
     """
     Verify that a static route is installed all the way down to the ASIC.
 
@@ -941,7 +941,7 @@ def verify_reboot_cause_warm(duthost):
     return "warm-reboot" in reboot_cause
 
 
-def collect_warmboot_diagnostics(duthost, sonic_db_cli="sonic-db-cli"):
+def collect_warmboot_diagnostics(duthost, sonic_db_cli="sonic-db-cli -s"):
     """Collect the warm restart state, to be called when a warm boot test fails."""
     commands = [
         "show reboot-cause",
@@ -980,7 +980,7 @@ def run_srv6_no_sid_blackhole_test(setup_uN, ptfadapter, ptfhost, with_srh):
         ports_by_device[port_device].append(port_id)
 
     # Verify that the ASIC DB has the SRv6 SID entries
-    sonic_db_cli = "sonic-db-cli" + setup_uN['cli_options']
+    sonic_db_cli = "sonic-db-cli -s" + setup_uN['cli_options']
     assert wait_until(20, 5, 0, verify_asic_db_sid_entry_exist, duthost, sonic_db_cli), \
         "ASIC_STATE:SAI_OBJECT_TYPE_MY_SID_ENTRY entries are missing in ASIC_DB before blackhole test"
 
