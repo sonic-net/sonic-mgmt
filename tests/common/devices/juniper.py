@@ -1400,6 +1400,58 @@ class JuniperHost(AnsibleHostBase):
             return False, "Failed to check prod tacacs server due to {}".format(str(e))
 
     """
+    Interface status
+    """
+
+    def get_interfaces_status(self):
+        """
+        get interface status
+        """
+        try:
+            command = "show interfaces terse"
+            json_output = self.commands(commands=[command], display="json")
+            if not json_output["failed"]:
+                json_output_dict = json_output["stdout"][0]["interface-information"][0]["physical-interface"]
+                intf_status = {}
+                for intf_name in json_output_dict:
+                    intf_status.update({intf_name["name"][0]["data"]: intf_name["oper-status"][0]["data"]})
+                return intf_status
+            return "Failed to get interface status from device {} due to {}".format(self.hostname, json_output)
+        except Exception as e:
+            logger.error(str(e))
+            return "Failed to get interface status due to {}".format(str(e))
+
+    """
+    Interface Shutdown
+    """
+
+    def shutdown(self, ifname):
+        """
+            Shutdown interface specified by ifname
+            Args:
+                ifname: the interface to shutdown
+        """
+        commands = [f"set interfaces {ifname} disable"]
+        logger.info("Shutting down {}".format(ifname))
+        output = self.config(lines=commands, comment=f"disable interface {ifname}")
+        if not output["failed"]:
+            return True, output
+        return False, "Failed to disable interface due to {}".format(output)
+
+    def no_shutdown(self, ifname):
+        """
+            Bring up interface specified by ifname
+            Args:
+                ifname: the interface to bring up
+        """
+        commands = [f"delete interfaces {ifname} disable"]
+        logger.info("Bringing up {}".format(ifname))
+        output = self.config(lines=commands, comment=f"bring up interface {ifname}")
+        if not output["failed"]:
+            return True, output
+        return False, "Failed to bring up interface due to {}".format(output)
+
+    """
     BGP
     """
 
