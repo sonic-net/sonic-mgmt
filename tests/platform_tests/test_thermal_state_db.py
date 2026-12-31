@@ -20,11 +20,17 @@ def get_expected_num_thermals(duts, dutname=None):
     if dutname:
         dut = duts[dutname]
         therm_out = dut.show_and_parse(cmd)
-        num_of_therms = len(therm_out)
+        # exclude SFP sensors from the list of sensors validated by this test as their thresholds
+        # and naming conventions don't match with the other sensors validated by this test.
+        # In addition the SFP sensor validation is already handled in test_sfp_thermal_state_db.py
+        num_of_therms = len([sensor for sensor in therm_out if not sensor['sensor'].startswith('xSFP module')])
     else:
         for dut in duts:
             therm_out = dut.show_and_parse(cmd)
-            num_of_therms += len(therm_out)
+            # exclude SFP sensors from the list of sensors validated by this test as their thresholds
+            # and naming conventions don't match with the other sensors validated by this test.
+            # In addition the SFP sensor validation is already handled in test_sfp_thermal_state_db.py
+            num_of_therms += len([sensor for sensor in therm_out if not sensor['sensor'].startswith('xSFP module')])
 
     return num_of_therms
 
