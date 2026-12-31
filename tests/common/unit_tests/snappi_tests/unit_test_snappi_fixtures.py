@@ -27,7 +27,7 @@ def _pytest_assert(condition, message):
 def _load(*names, **dependencies):
     nodes = [node for node in ast.parse(MODULE_PATH.read_text()).body
              if isinstance(node, ast.FunctionDef) and node.name in names]
-    namespace = {"pytest_assert": _pytest_assert, "logger": MagicMock(),
+    namespace = {"pytest": pytest, "pytest_assert": _pytest_assert, "logger": MagicMock(),
                  "set_macsec_profile": MagicMock(), "delete_macsec_profile": MagicMock()}
     namespace.update(dependencies)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MODULE_PATH), "exec"), namespace)
@@ -61,7 +61,7 @@ def test_incompatible_bound_profile_fails_without_modifying_other_ports(field, v
     }}
     namespace = _load("_ensure_macsec_profile")
 
-    with pytest.raises(AssertionError, match="while bound to.*Ethernet20"):
+    with pytest.raises(pytest.skip.Exception, match="while bound to.*Ethernet20"):
         namespace["_ensure_macsec_profile"](host, PROFILE_NAME, PROFILE)
 
     namespace["delete_macsec_profile"].assert_not_called()
@@ -87,6 +87,58 @@ def test_unused_incompatible_profile_requires_successful_deletion(deletion_succe
             namespace["_ensure_macsec_profile"](host, PROFILE_NAME, PROFILE)
         namespace["set_macsec_profile"].assert_not_called()
     namespace["delete_macsec_profile"].assert_called_once_with(host, PROFILE_NAME)
+
+
+@pytest.mark.parametrize("replay_protect, replay_window, db_extra, expect_reuse", [
+    ("false", 100, {"enable_replay_protect": "false"}, True),
+    ("true", None, {"enable_replay_protect": "true"}, True),
+    ("true", 100, {"enable_replay_protect": "true", "replay_window": "100"}, True),
+    ("true", 100, {"enable_replay_protect": "true", "replay_window": "50"}, False),
+    ("true", None, {"enable_replay_protect": "false"}, False),
+])
+def test_ensure_macsec_profile_replay_protect_matching(replay_protect, replay_window, db_extra, expect_reuse):
+    desired = dict(PROFILE, replay_protect=replay_protect)
+    if replay_window is not None:
+        desired["replay_window"] = replay_window
+    existing = dict({key: str(value) for key, value in PROFILE.items()}, **db_extra)
+    host = MagicMock(hostname="test_dut", is_multi_asic=False)
+    if expect_reuse:
+        host.config_facts.return_value = {"ansible_facts": {
+            "MACSEC_PROFILE": {PROFILE_NAME: existing}, "PORT": {},
+        }}
+    else:
+        host.config_facts.side_effect = [
+            {"ansible_facts": {"MACSEC_PROFILE": {PROFILE_NAME: existing}, "PORT": {}}},
+            {"ansible_facts": {"MACSEC_PROFILE": {}, "PORT": {}}},
+        ]
+    namespace = _load("_ensure_macsec_profile")
+
+    created = namespace["_ensure_macsec_profile"](host, PROFILE_NAME, desired)
+
+    assert created is (not expect_reuse)
+    if expect_reuse:
+        namespace["delete_macsec_profile"].assert_not_called()
+        namespace["set_macsec_profile"].assert_not_called()
+    else:
+        expected_kwargs = {"replay_protect": replay_protect}
+        if replay_protect == "true" and replay_window is not None:
+            expected_kwargs["replay_window"] = replay_window
+        namespace["delete_macsec_profile"].assert_called_once_with(host, PROFILE_NAME)
+        namespace["set_macsec_profile"].assert_called_once_with(
+            host, PROFILE_NAME, 16, "GCM-AES-XPN-256", "test-cak", "test-ckn", "security", "true", 0,
+            **expected_kwargs)
+
+
+def test_ensure_macsec_profile_ignores_replay_window_when_disabled():
+    desired = dict(PROFILE, replay_protect="false", replay_window=100)
+    host = MagicMock(hostname="test_dut", is_multi_asic=False)
+    host.config_facts.return_value = {"ansible_facts": {"MACSEC_PROFILE": {}, "PORT": {}}}
+    namespace = _load("_ensure_macsec_profile")
+
+    assert namespace["_ensure_macsec_profile"](host, PROFILE_NAME, desired) is True
+    namespace["set_macsec_profile"].assert_called_once_with(
+        host, PROFILE_NAME, 16, "GCM-AES-XPN-256", "test-cak", "test-ckn", "security", "true", 0,
+        replay_protect="false")
 
 
 def _macsec_fixture_context(original_profile):
