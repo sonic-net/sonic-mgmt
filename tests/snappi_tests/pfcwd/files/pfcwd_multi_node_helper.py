@@ -108,7 +108,12 @@ def run_pfcwd_multi_node_test(api,
     detect_time_sec = timers['detection_time']
 
     if trigger_pfcwd:
-        pfc_storm_dur_sec = poll_interval_sec + detect_time_sec
+        # The first poll after storm onset only sets PAUSE_STATUS_last; the
+        # detect plugin then needs at least two qualifying polls (sonic-swss#4881).
+        detect_polls = max(2, ceil(round(detect_time_sec / poll_interval_sec, 6)))
+        worst_detect_sec = (detect_polls + 1) * poll_interval_sec
+        pfc_storm_dur_sec = max(poll_interval_sec + detect_time_sec,
+                                ceil(worst_detect_sec + 0.1))
     else:
         pfc_storm_dur_sec = 0.5 * detect_time_sec
 
