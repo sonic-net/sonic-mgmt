@@ -550,8 +550,9 @@ def test_proxy_arp_for_standby_neighbor(proxy_arp_enabled, ip_and_intf_info, res
     pytest_assert(intf_name, "Target neighbor {} is not learned on {}".format(target_ip, duthost.hostname))
     mux_mode_cmd = "sudo config mux mode standby {}".format(intf_name)
     duthost.shell(mux_mode_cmd)
+    # One "show muxcable status" takes 4 to 6 seconds on dualtor-120, so allow several samples.
     pytest_assert(
-        wait_until(5, 1, 0, lambda: show_muxcable_status(duthost)[intf_name]['status'] == "standby"),
+        wait_until(30, 1, 0, lambda: show_muxcable_status(duthost)[intf_name]['status'] == "standby"),
         "Interface {} not standby on {}".format(intf_name, duthost)
     )
     ptfadapter.dataplane.flush()
