@@ -11,7 +11,10 @@ from tests.common.utilities import wait_until
 from ptf.mask import Mask
 
 
-pytestmark = [pytest.mark.topology("t0", "t1")]
+pytestmark = [
+    pytest.mark.topology("t0", "t1"),
+    pytest.mark.dualtor_setup_mux_port_manual_mode,
+]
 
 logger = logging.getLogger(__name__)
 
@@ -231,17 +234,35 @@ def select_egress_interface(duthost, minigraph_facts, ipv4=True):
         return select_egress_interface_ipv6(duthost, portchannel_info)
 
 
-def select_ingress_port(duthost, exclude_ports=[]):
+def select_ingress_port(duthost, minigraph_facts, tbinfo, exclude_ports=None):
     """
-        Returns the name of an oper UP Ethernet interface that is not in the exclude_ports list.
-        PTF will send traffic to this interface.
+    Select an up ingress outside the egress ports.
+
+    On active-active Dual-ToR, use a PTF port connected only to duthost.
+    Shared server ports can hash TCP congestion and UDP test traffic to different DUTs.
     """
+    exclude_ports = set(exclude_ports or [])
+    direct_ptf_ports = None
+    if "dualtor-aa" in tbinfo["topo"]["name"]:
+        dut_index = tbinfo["duts"].index(duthost.hostname)
+        direct_ptf_ports = {
+            int(ptf_port)
+            for ptf_port, dut_ports in tbinfo["topo"].get("ptf_dut_intf_map", {}).items()
+            if len(dut_ports) == 1 and dut_index in {int(index) for index in dut_ports}
+        }
+
     interfaces_status = duthost.show_interface(command="status")["ansible_facts"]["int_status"]
     for intf, info in interfaces_status.items():
-        if info["oper_state"].lower() == "up" and intf.startswith("Ethernet") and intf not in exclude_ports:
-            logger.info(f"Selected '{intf}' as ingress port.")
-            return intf
-    pytest.skip("No suitable ingress port found on the DUT.")
+        if info["oper_state"].lower() != "up" or not intf.startswith("Ethernet") or intf in exclude_ports:
+            continue
+        ptf_index = minigraph_facts["minigraph_ptf_indices"].get(intf)
+        if direct_ptf_ports is not None and ptf_index not in direct_ptf_ports:
+            continue
+        logger.info("Selected '%s' (PTF%s) as ingress port on %s.", intf, ptf_index, duthost.hostname)
+        return intf
+    if direct_ptf_ports is not None:
+        return pytest.skip(f"No up PTF ingress connected only to {duthost.hostname} outside the egress ports.")
+    return pytest.skip("No suitable ingress port found on the DUT.")
 
 
 def find_qos_mapping_table_name(duthost, egress_ports, qos_mapping):
@@ -324,7 +345,7 @@ def setup(duthost, tbinfo, request, enable_wred_counters, create_blocking_schedu
                                                      ipv4=(test_params["ip_version"] == "ipv4"))
     test_params["neigh_ip"] = neigh_ip
     test_params["egress_ports"] = {port: ptf_indices[port] for port in egress_ports}
-    ingress_port = select_ingress_port(duthost, exclude_ports=egress_ports)
+    ingress_port = select_ingress_port(duthost, minigraph_facts, tbinfo, exclude_ports=egress_ports)
     test_params["ingress_port_index"] = ptf_indices[ingress_port]
     policy, wred_profile_name = create_wred_profile
     test_params["policy"] = policy
@@ -481,11 +502,17 @@ def get_expected_packet_mask_ipv6(pkt, expected_dest_ip):
     return exp_pkt_mask
 
 
-def get_expected_packet_mask(pkt, ip_version, expected_dest_ip):
+def get_expected_packet_mask(pkt, ip_version, expected_dest_ip, expect_ecn=True):
     if ip_version == "ipv4":
-        return get_expected_packet_mask_ipv4(pkt, expected_dest_ip)
+        exp_pkt_mask = get_expected_packet_mask_ipv4(pkt, expected_dest_ip)
+        ip_layer, traffic_class_field = packet.IP, "tos"
     else:
-        return get_expected_packet_mask_ipv6(pkt, expected_dest_ip)
+        exp_pkt_mask = get_expected_packet_mask_ipv6(pkt, expected_dest_ip)
+        ip_layer, traffic_class_field = packet.IPv6, "tc"
+    if not expect_ecn:
+        # A drop test must reject leaked packets regardless of ECN or DSCP rewriting.
+        exp_pkt_mask.set_do_not_care_packet(ip_layer, traffic_class_field)
+    return exp_pkt_mask
 
 
 def get_wred_counters(duthost, port, queue):
@@ -566,7 +593,12 @@ def restore_queue_config(duthost, queue, prev_config):
 
 
 @pytest.mark.parametrize("ect_enabled", [False, True], ids=["ect_disabled", "ect_enabled"])
-def test_wred_counters(duthost, ptfadapter, setup, ect_enabled):
+def test_wred_counters(duthost, ptfadapter, setup, ect_enabled, tbinfo, setup_dualtor_mux_ports):
+    topo_name = tbinfo["topo"]["name"]
+    if "dualtor" in topo_name and "dualtor-aa" not in topo_name:
+        pytest_assert(setup_dualtor_mux_ports,
+                      f"Dual-ToR mux setup was skipped for WRED DUT {duthost.hostname}.")
+
     test_params = setup
     expect_ecn = ect_enabled and test_params["policy"] == "ecn"
     router_mac = duthost.facts["router_mac"]
@@ -574,7 +606,7 @@ def test_wred_counters(duthost, ptfadapter, setup, ect_enabled):
                           ect_enabled, test_params["dscp"], test_params["srv6"], test_params["with_srh"])
     logger.info(f"Test packet: {pkt}")
     expected_dest_ip = SRV6_SHIFTED_DIP if test_params["srv6"] else test_params["neigh_ip"]
-    exp_pkt_mask = get_expected_packet_mask(pkt, test_params["ip_version"], expected_dest_ip)
+    exp_pkt_mask = get_expected_packet_mask(pkt, test_params["ip_version"], expected_dest_ip, expect_ecn)
     clear_queue_wred_counters(duthost, list(test_params["egress_ports"].keys()), test_params["queue"],
                               expect_drop=not expect_ecn)
 
