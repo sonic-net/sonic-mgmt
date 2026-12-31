@@ -1,9 +1,7 @@
 import pytest
 import ipaddress
 import logging
-import psutil
 import threading
-import time
 
 from tests.common.storage_backend.backend_utils import skip_test_module_over_backend_topologies     # noqa F401
 from tests.common.helpers.assertions import pytest_assert, pytest_require
@@ -223,55 +221,63 @@ def test_default_ipv6_route_next_hop_global_address(duthosts, tbinfo):
                       "use link local address {} for nexthop".format(nh[0]))
 
 
-def get_memory_usage(process_name):
-    total_memory_usage = 0
-    for proc in psutil.process_iter():
+def get_memory_usage(duthost, process_names):
+    """Return the total RSS in KiB for each named process running on the DUT."""
+    memory_usage = {process_name: 0 for process_name in process_names}
+    result = duthost.command(
+        "ps -C {} -o comm=,rss=".format(",".join(process_names)),
+        module_ignore_errors=True
+    )
+
+    pytest_assert(result["rc"] == 0,
+                  "Failed to read process memory on DUT {}: {}"
+                  .format(duthost.hostname, result.get("stderr", "")))
+
+    for line in result["stdout_lines"]:
+        fields = line.split()
+        if len(fields) != 2 or fields[0] not in memory_usage:
+            continue
         try:
-            if proc.name().lower() == process_name.lower():
-                mem_info = proc.memory_info()
-                total_memory_usage += mem_info.rss
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            pass
+            memory_usage[fields[0]] += int(fields[1])
+        except ValueError:
+            pytest.fail("Unexpected RSS value from DUT {}: {}".format(duthost.hostname, line))
 
-    logging.debug(f"get_memory_usage for process {process_name} returns {total_memory_usage} bytes")
-    return total_memory_usage
+    missing_processes = [name for name, rss in memory_usage.items() if rss == 0]
+    pytest_assert(not missing_processes,
+                  "Could not find process(es) {} on DUT {}"
+                  .format(", ".join(missing_processes), duthost.hostname))
+    return memory_usage
 
 
-def monitor_memory(process_name, initial_memory, interval, stop_event):
+def monitor_memory(duthost, process_names, initial_memory, interval, stop_event, monitor_errors):
+    """Monitor DUT process memory and pass any error back to the pytest thread."""
     while not stop_event.is_set():
-        memory_usage = get_memory_usage(process_name)
-        logging.info("Monitor Memory usage for {}: {} bytes".format(process_name, memory_usage))
-        if memory_usage >= 2 * initial_memory:
-            pytest_assert(False,
-                          "{} exceeded double the initial memory usage: {} bytes".format(process_name, initial_memory))
-        time.sleep(interval)
+        try:
+            current_memory = get_memory_usage(duthost, process_names)
+            for process_name in process_names:
+                logging.info("Memory usage on DUT %s for %s: %s KiB",
+                             duthost.hostname, process_name, current_memory[process_name])
+                if current_memory[process_name] >= 2 * initial_memory[process_name]:
+                    monitor_errors.append(
+                        "{} memory on DUT {} reached {} KiB; initial memory was {} KiB"
+                        .format(process_name, duthost.hostname, current_memory[process_name],
+                                initial_memory[process_name])
+                    )
+                    stop_event.set()
+                    return
+        except (Exception, pytest.fail.Exception) as error:
+            monitor_errors.append(str(error))
+            stop_event.set()
+            return
+
+        stop_event.wait(interval)
 
 
 def test_default_route_with_bgp_flap(duthosts, tbinfo):
-    # Define bmp related processes
-    bmp_processes = ['openbmpd', 'bgpd']
-
-    # Get the initial memory usage of the bmp_processes
-    initial_memory = {}
-    for process_name in bmp_processes:
-        initial_memory[process_name] = get_memory_usage(process_name)
-
-    # Create stop event for graceful thread termination
-    stop_event = threading.Event()
-
-    # Create and start the memory monitoring threads
-    bmp_monitor_threads = []
-    for process_name in bmp_processes:
-        bmp_thread = threading.Thread(
-            target=monitor_memory,
-            args=(process_name, initial_memory[process_name], 30, stop_event)
-        )
-        bmp_thread.start()
-        bmp_monitor_threads.append(bmp_thread)
-
     """
     Check the default route present in app_db has the correct nexthops ip
     Check the default route is removed when the bgp sessions are shutdown
+    When BMP is enabled, check bgpd and openbmpd do not reach twice their initial memory usage
 
     """
 
@@ -297,6 +303,29 @@ def test_default_route_with_bgp_flap(duthosts, tbinfo):
     af_list = ['ipv6'] if ipv6_only else ['ipv4', 'ipv6']
     logger.info("IPv6-only topology: {}, testing address families: {}".format(ipv6_only, af_list))
 
+    # The BMP memory check applies only when the BMP feature is enabled.
+    feature_status, status_ok = duthost.get_feature_status()
+    pytest_assert(status_ok, "Failed to read feature status on DUT {}".format(duthost.hostname))
+    bmp_enabled = feature_status.get('bmp') == 'enabled'
+    monitor_errors = []
+    stop_event = None
+    bmp_monitor_thread = None
+    if bmp_enabled:
+        # A short interval takes useful samples during a fast BGP flap.
+        bmp_processes = ['openbmpd', 'bgpd']
+        initial_memory = get_memory_usage(duthost, bmp_processes)
+        stop_event = threading.Event()
+        bmp_monitor_thread = threading.Thread(
+            target=monitor_memory,
+            args=(duthost, bmp_processes, initial_memory, 2, stop_event, monitor_errors),
+            daemon=True
+        )
+    else:
+        logger.info("BMP is not enabled on DUT %s; skipping the BMP memory check", duthost.hostname)
+
+    bgp_recovered = False
+    if bmp_monitor_thread:
+        bmp_monitor_thread.start()
     try:
         # verify the default route is correct in the app db
         for af in af_list:
@@ -313,14 +342,19 @@ def test_default_route_with_bgp_flap(duthosts, tbinfo):
             pytest.fail(
                 'Default route is not removed from APP_DB')
     finally:
-        duthost.command("sudo config bgp startup all")
-        if not wait_until(300, 10, 0, duthost.check_bgp_session_state, list(bgp_neighbors.keys())):
-            pytest.fail("not all bgp sessions are up after config reload")
+        try:
+            duthost.command("sudo config bgp startup all")
+            bgp_recovered = wait_until(
+                300, 10, 0, duthost.check_bgp_session_state, list(bgp_neighbors.keys()))
+        finally:
+            if bmp_monitor_thread:
+                stop_event.set()
+                bmp_monitor_thread.join(timeout=10)
+                if bmp_monitor_thread.is_alive():
+                    monitor_errors.append("DUT process memory monitor did not stop within 10 seconds")
 
-        # Signal threads to stop and wait for them to finish
-        stop_event.set()
-        for bmp_thread in bmp_monitor_threads:
-            bmp_thread.join()
+    pytest_assert(bgp_recovered, "not all bgp sessions are up after config reload")
+    pytest_assert(not monitor_errors, "DUT process memory check failed: {}".format("; ".join(monitor_errors)))
 
 
 def test_ipv6_default_route_table_enabled_for_mgmt_interface(duthosts, tbinfo):
