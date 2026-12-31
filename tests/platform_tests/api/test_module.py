@@ -2,13 +2,14 @@ import logging
 import re
 
 import pytest
-from time import sleep
 from tests.common.helpers.platform_api import chassis, module
 from tests.platform_tests.cli.util import get_skip_mod_list
 from .platform_api_test_base import PlatformApiTestBase
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.dut_utils import ignore_t2_syslog_msgs
 from tests.common.platform.device_utils import platform_api_conn, start_platform_api_service    # noqa: F401
+from pytest_ansible.errors import AnsibleConnectionFailure
+from tests.common.utilities import wait_until
 
 ###################################################
 # TODO: Remove this after we transition to Python 3
@@ -77,6 +78,22 @@ ONIE_TLVINFO_TYPE_CODE_DIAG_VERSION = '0x2E'    # Diag Version
 ONIE_TLVINFO_TYPE_CODE_SERVICE_TAG = '0x2F'     # Service Tag
 ONIE_TLVINFO_TYPE_CODE_VENDOR_EXT = '0xFD'      # Vendor Extension
 ONIE_TLVINFO_TYPE_CODE_CRC32 = '0xFE'           # CRC-32
+
+
+def platform_api_server_is_running(duthost, expect_running=True):
+    try:
+        out = duthost.shell('docker exec pmon supervisorctl status platform_api_server', module_ignore_errors=True)
+        if out['stderr'] and "Error response from daemon" in out['stderr']:
+            # pmon docker not up
+            return False if expect_running else True
+        platform_api_service_state = out['stdout'].split()[1]
+        if platform_api_service_state == 'RUNNING':
+            return True if expect_running else False
+        else:
+            return False if expect_running else True
+    except AnsibleConnectionFailure:
+        # If we get a connection error the dut is down so the platform_api_server isn't running
+        return False if expect_running else True
 
 
 class TestModuleApi(PlatformApiTestBase):
@@ -517,13 +534,10 @@ class TestModuleApi(PlatformApiTestBase):
 
     def test_reboot(self, duthosts, enum_rand_one_per_hwsku_hostname, localhost, platform_api_conn):    # noqa: F811
         reboot_type = 'default'
-        reboot_timeout = 300
-
-        if duthosts[enum_rand_one_per_hwsku_hostname].get_facts().get("modular_chassis"):
-            reboot_timeout = 360
+        duthost = duthosts[enum_rand_one_per_hwsku_hostname]
 
         # Extend ignore fabric port msgs for T2 chassis with DNX chipset on Linecards
-        ignore_t2_syslog_msgs(duthosts[enum_rand_one_per_hwsku_hostname])
+        ignore_t2_syslog_msgs(duthost)
 
         for mod_idx in range(self.num_modules):
             mod_name = module.get_name(platform_api_conn, mod_idx)
@@ -534,6 +548,9 @@ class TestModuleApi(PlatformApiTestBase):
             else:
                 module_reboot = module.reboot(platform_api_conn, mod_idx, reboot_type)
                 pytest_assert(module_reboot == bool(True), "module {} reboot failed".format(mod_idx))
-                sleep(reboot_timeout)
+                # Confirm the platform_api_server goes away during reboot first
+                wait_until(180, 10, 0, platform_api_server_is_running, duthost, False)
+                # Wait for platform_api_server to come back after the reboot
+                wait_until(480, 10, 0, platform_api_server_is_running, duthost, True)
                 mod_status = module.get_oper_status(platform_api_conn, mod_idx)
                 pytest_assert(mod_status == "Online", "module {} boot up successful".format(mod_idx))
