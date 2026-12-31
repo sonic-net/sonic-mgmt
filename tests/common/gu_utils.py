@@ -3,6 +3,7 @@ import logging
 import pytest
 import os
 import re
+import time
 from jsonpointer import JsonPointer
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.utilities import wait_until
@@ -116,6 +117,47 @@ def format_json_patch_for_multiasic(duthost, json_data,
     return json_data
 
 
+def _wait_for_async_result(async_result, timeout, log_interval=10):
+    """Wait for an AsyncResult with immediate wake-up on completion.
+
+    Uses ``async_result.wait(slice)`` bounded by a single monotonic deadline so
+    command completion returns immediately instead of sleeping out a fixed
+    polling interval, while preserving periodic progress logging and exact
+    timeout semantics.
+    """
+    deadline = time.monotonic() + timeout
+    start = time.monotonic()
+    wait_fn = getattr(async_result, "wait", None)
+    next_log = start + log_interval if log_interval > 0 else deadline
+
+    while True:
+        if async_result.ready():
+            return True
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0:
+            return async_result.ready()
+
+        wait_slice = min(log_interval, remaining) if log_interval > 0 else remaining
+        if callable(wait_fn):
+            wait_fn(wait_slice)
+        else:
+            time.sleep(min(0.1, wait_slice))
+
+        if async_result.ready():
+            return True
+
+        now = time.monotonic()
+        if log_interval > 0 and now >= next_log:
+            elapsed = now - start
+            logger.debug(
+                "apply-patch still running after %.1fs (timeout=%ss)",
+                elapsed,
+                timeout,
+            )
+            next_log = now + log_interval
+
+
 def apply_patch(duthost, json_data, dest_file):
     """Run apply-patch on target duthost
 
@@ -133,16 +175,13 @@ def apply_patch(duthost, json_data, dest_file):
     logger.info("Commands: {}".format(cmds))
     gcu_timeout = get_gcu_timeout(duthost)
 
-    # Run the command asynchronously so we can poll for completion and
-    # time out without blocking the test runner indefinitely.  This
-    # uses wait_until (the standard polling helper used across the repo)
-    # instead of an ad-hoc bash 'timeout' wrapper, giving us periodic
-    # logging and Python-level control over the thread.
+    # Run the command asynchronously so we can wait for completion with
+    # immediate wake-up and still enforce gcu_timeout without blocking
+    # indefinitely.
     pool, async_result = duthost.shell(cmds, module_ignore_errors=True,
                                        module_async=True)
     try:
-        completed = wait_until(gcu_timeout, 10, 0,
-                               lambda: async_result.ready())
+        completed = _wait_for_async_result(async_result, gcu_timeout, log_interval=10)
         if not completed:
             logger.error("apply-patch did not complete within {} seconds, "
                          "terminating".format(gcu_timeout))
