@@ -15,6 +15,9 @@ topology:
   {%- endfor %}
 {%- endif %}
   DUT:
+{%- if inter_asic_forwarding is not none %}
+    inter_asic_forwarding: {{ inter_asic_forwarding | lower }}
+{%- endif %}
     vlan_configs:
       default_vlan_config: {{ vlan_group_list[0].name }}
 {%- for vlan_group in vlan_group_list %}
