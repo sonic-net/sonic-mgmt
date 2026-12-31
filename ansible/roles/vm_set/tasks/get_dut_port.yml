@@ -4,6 +4,7 @@
     vlan_ids: "{{ device_vlan_map_list[dut_name] | filter_by_dut_interfaces(dut_interfaces | default('')) }}"
     cmd: "list"
   become: yes
+  register: dut_port_vlan_result
   when: external_port is defined
 
 - name: Setup mgmt port for physical dut
@@ -39,18 +40,50 @@
     inband_port_aliases: "{{ inband_port_alias }}"
   when: external_port is not defined and hostvars[dut_name].type is defined and hostvars[dut_name]['type'] == 'kvm'
   become: yes
+  register: dut_port_kvm_result
 
 - name: Get front panel and mgmt port for SID
   mellanox_simx_port:
     vmname: "{{ dut_name }}"
   when: external_port is not defined and hostvars[dut_name].type is defined and hostvars[dut_name]['type'] == 'simx'
   become: yes
+  register: dut_port_simx_result
 
 - name: Get front panel and mgmt port for 8000e-sonic device
   cisco_8000e_port:
     vmname: "{{ dut_name }}"
   when: external_port is not defined and hostvars[dut_name].type is defined and hostvars[dut_name]['type'] == '8000e'
   become: yes
+  register: dut_port_8000e_result
+
+# Ordinary module facts have lower precedence than set_fact values (including
+# stale values from earlier operations). Removal must use the selected current
+# producer's result, never bare dut_* facts, to overwrite that high-priority copy.
+# Separate registers prevent skipped alternative producers from replacing it.
+- name: Normalize current producer port facts for removal
+  when: remove_topo_normalize_port_facts | default(false) | bool
+  vars:
+    removal_port_result: >-
+      {{ dut_port_vlan_result if external_port is defined else
+         {'kvm': dut_port_kvm_result | default({}),
+          'simx': dut_port_simx_result | default({}),
+          '8000e': dut_port_8000e_result | default({})}.get(hostvars[dut_name].type | default(''), {}) }}
+  block:
+    - name: Require a successful current port producer for removal
+      assert:
+        that:
+          - not (removal_port_result.skipped | default(false) | bool)
+          - not (removal_port_result.failed | default(false) | bool)
+          - removal_port_result.ansible_facts is defined
+          - removal_port_result.ansible_facts.dut_fp_ports is mapping
+        fail_msg: "No successful DUT port producer returned front-panel facts for {{ dut_name }}"
+
+    - name: Replace removal port facts from the selected producer
+      set_fact:
+        dut_fp_ports: "{{ removal_port_result.ansible_facts.dut_fp_ports }}"
+        dut_mgmt_port: "{{ removal_port_result.ansible_facts.dut_mgmt_port | default('') }}"
+        dut_midplane_ports: "{{ removal_port_result.ansible_facts.dut_midplane_ports | default([]) }}"
+        dut_inband_ports: "{{ removal_port_result.ansible_facts.dut_inband_ports | default([]) }}"
 
 - set_fact:
     duts_fp_ports: "{{ duts_fp_ports|default({}) | combine( { dut_name: dut_fp_ports } ) }}"

@@ -12,6 +12,16 @@
     container_type: "IxANVL-CONF-TESTER"
   when: ptf_imagename is defined and ptf_imagename == "docker-ptf-anvl"
 
+# Port facts are host-scoped; do not reuse a previous removal's maps or failure state.
+- name: Initialize removal DUT port state
+  set_fact:
+    duts_fp_ports: {}
+    duts_midplane_ports: {}
+    duts_inband_ports: {}
+    duts_mgmt_port: []
+    remove_topo_failed_kvm_duts: []
+  when: container_type in ["PTF", "IxANVL-CONF-TESTER"]
+
 - block:
 
   - name: Recover Generic bindings from the existing PTF container
@@ -86,7 +96,7 @@
           '>=')
 
   - name: Get duts ports
-    include_tasks: get_dut_port.yml
+    include_tasks: get_dut_port_for_removal.yml
     when: "'bmc' not in topo"
     loop: "{{ duts_name.split(',') }}"
     loop_control:
@@ -119,6 +129,7 @@
       multi_vrf: "{{ topo_is_multi_vrf }}"
       multi_vrf_data: "{{ convergence_data|default({}) }}"
     become: yes
+    ignore_errors: "{{ remove_topo_failed_kvm_duts | length > 0 }}"
     when: (not enable_async or VM_targets | length == 0) and "bmc" not in topo
 
   - name: Unbind topology {{ topo }} to VMs. base vm = {{ VM_base }} (async mode)
@@ -148,6 +159,21 @@
     poll: 0
     throttle: 50
     register: async_unbind_vm
+    ignore_errors: "{{ remove_topo_failed_kvm_duts | length > 0 }}"
+    when: enable_async and VM_targets | length > 0 and "bmc" not in topo
+
+  # A failed launch has no job to poll. Missing IDs on otherwise successful
+  # launches are errors too, rather than silently skipped work.
+  - name: Check unbind launches returned job IDs
+    assert:
+      that:
+        - async_unbind_vm_item.ansible_job_id is defined
+        - async_unbind_vm_item.ansible_job_id | default('', true) | string | length > 0
+      fail_msg: "Unbind launch did not return a job ID: {{ async_unbind_vm_item }}"
+    loop: "{{ async_unbind_vm.results }}"
+    loop_control:
+      loop_var: async_unbind_vm_item
+    ignore_errors: "{{ remove_topo_failed_kvm_duts | length > 0 }}"
     when: enable_async and VM_targets | length > 0 and "bmc" not in topo
 
   - name: Wait for unbind tasks to complete
@@ -158,10 +184,16 @@
     loop_control:
       loop_var: async_unbind_vm_item
     register: async_unbind_topology_poll_results
-    until: async_unbind_topology_poll_results.finished
+    until: >-
+      async_unbind_topology_poll_results.finished | default(false) | bool
+      or async_unbind_topology_poll_results is failed
     retries: 30
     delay: 60
-    when: enable_async and VM_targets | length > 0 and "bmc" not in topo
+    ignore_errors: "{{ remove_topo_failed_kvm_duts | length > 0 }}"
+    when:
+      - enable_async and VM_targets | length > 0 and "bmc" not in topo
+      - async_unbind_vm_item.ansible_job_id is defined
+      - async_unbind_vm_item.ansible_job_id | default('', true) | string | length > 0
 
   - name: Unbind topology {{ topo }} to DPU VMs. base vm = {{ VM_base }}
     vm_topology:
@@ -232,7 +264,7 @@
 
 - block:
   - name: Get dut ports
-    include_tasks: get_dut_port.yml
+    include_tasks: get_dut_port_for_removal.yml
     loop: "{{ duts_name.split(',') }}"
     loop_control:
       loop_var: dut_name
@@ -250,6 +282,7 @@
       duts_name: "{{ duts_name.split(',') }}"
       max_fp_num: "{{ max_fp_num }}"
     become: yes
+    ignore_errors: "{{ remove_topo_failed_kvm_duts | length > 0 }}"
 
   - name: Remove duts ports
     include_tasks: remove_dut_port.yml
