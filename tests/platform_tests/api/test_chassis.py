@@ -511,7 +511,8 @@ class TestChassisApi(PlatformApiTestBase):
 
         if duthost.facts.get("chassis"):
             thermal_skip_list = get_skip_mod_list(duthost, ['thermals'])
-            expected_num_thermals = len(duthost.facts.get("chassis").get('thermals')) - len(thermal_skip_list)
+            expected_thermals = duthost.facts.get("chassis").get('thermals')
+            expected_num_thermals = sum(thermal['name'] not in thermal_skip_list for thermal in expected_thermals)
             pytest_assert(num_thermals == expected_num_thermals,
                           "Number of thermals ({}) does not match expected number ({})"
                           .format(num_thermals, expected_num_thermals))
