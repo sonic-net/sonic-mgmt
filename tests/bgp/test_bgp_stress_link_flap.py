@@ -8,7 +8,7 @@ from jinja2 import Template
 from tests.common.platform.device_utils import fanout_switch_port_lookup
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.bgp import get_asic_config_facts, map_bgp_neighbor_to_interfaces
-from tests.common.utilities import wait_until, wait_tcp_connection, get_upstream_neigh_type
+from tests.common.utilities import wait_until, wait_tcp_connection, get_image_type, get_upstream_neigh_type
 from tests.common.config_reload import config_reload
 from bgp_helpers import BGPMON_TEMPLATE_FILE, BGP_MONITOR_NAME
 from bgp_helpers import BGPSENTINEL_CONFIG_FILE
@@ -162,7 +162,12 @@ def get_bgp_monitor_backplane(tbinfo):
     if not ptf_backplanes:
         return ptf_bp_v4, ptf_bp_v6, spine_bp_addr, False
 
-    logical_peer = sorted(ptf_backplanes)[0]
+    upstream_peers = sorted(set(spine_bp_addr) & set(ptf_backplanes))
+    pytest_assert(
+        upstream_peers,
+        "No converged upstream backplane available for BGP Monitor",
+    )
+    logical_peer = upstream_peers[0]
     selected = ptf_backplanes[logical_peer]
 
     def _link_endpoints(prefix):
@@ -208,8 +213,13 @@ def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
                 probe_cmd = "ping {} -c 3 -I backplane".format(lo_ipv4_addr)
             ptfhost.shell(route_cmd, module_ignore_errors=True)
             time.sleep(5)
-            ipv4_res = ptfhost.shell(probe_cmd, module_ignore_errors=True)
-            if ipv4_res['rc'] != 0:
+            if use_converged_backplane:
+                ipv4_reachable = wait_until(
+                    60, 5, 0,
+                    lambda: ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0)
+            else:
+                ipv4_reachable = ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0
+            if not ipv4_reachable:
                 ptfhost.shell("ip route del {} via {}".format(lo_ipv4_addr, v['ipv4']), module_ignore_errors=True)
             else:
                 ipv4_nh = v['ipv4']
@@ -226,8 +236,13 @@ def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
                 probe_cmd = "ping {} -c 3 -I backplane".format(lo_ipv6_addr)
             ptfhost.shell(route_cmd, module_ignore_errors=True)
             time.sleep(5)
-            ipv6_res = ptfhost.shell(probe_cmd, module_ignore_errors=True)
-            if ipv6_res['rc'] != 0:
+            if use_converged_backplane:
+                ipv6_reachable = wait_until(
+                    60, 5, 0,
+                    lambda: ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0)
+            else:
+                ipv6_reachable = ptfhost.shell(probe_cmd, module_ignore_errors=True)['rc'] == 0
+            if not ipv6_reachable:
                 ptfhost.shell("ip -6 route del {} via {}".format(lo_ipv6_addr, v['ipv6']), module_ignore_errors=True)
             else:
                 ipv6_nh = v['ipv6']
@@ -236,25 +251,58 @@ def add_route_to_dut_lo(ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
     return ipv4_nh, ipv6_nh
 
 
-def is_bgp_monitor_session_established(duthost, monitor_ips):
-    """Check if BGP Monitor sessions are established"""
+def is_bgp_monitor_session_established(duthost, monitor_ips, require_all=False):
+    """Check requested BGP Monitor readiness without changing legacy semantics."""
     bgp_summary = duthost.shell('vtysh -c "show bgp summary json"', module_ignore_errors=True)['stdout']
     if not bgp_summary:
         return False
 
     bgp_data = json.loads(bgp_summary)
+    established = set()
+    peer_states = {}
 
-    for ip in monitor_ips:
-        # Check both IPv4 and IPv6 BGP instances
-        for af in ['ipv4Unicast', 'ipv6Unicast']:
-            if af in bgp_data:
-                peers = bgp_data[af].get('peers', {})
-                if ip in peers:
-                    state = peers[ip].get('state', '')
-                    if state.lower() == 'established':
-                        logger.info("BGP Monitor session established for {}".format(ip))
-                        return True
+    for af in ['ipv4Unicast', 'ipv6Unicast']:
+        peers = bgp_data.get(af, {}).get('peers', {})
+        for ip in monitor_ips:
+            if ip in peers:
+                state = peers[ip].get('state', '')
+                peer_states[ip] = state
+                if state.lower() == 'established':
+                    established.add(ip)
+
+    if require_all:
+        missing = sorted(set(monitor_ips) - established)
+        if missing:
+            logger.info("BGP Monitor sessions not established: %s; observed states: %s", missing, peer_states)
+            return False
+        logger.info("All BGP Monitor sessions established: %s", sorted(established))
+        return True
+
+    if established:
+        logger.info("A BGP Monitor session is established: %s", sorted(established))
+        return True
+    logger.info("No BGP Monitor session is established; observed states: %s", peer_states)
     return False
+
+
+def configure_bgp_monitor_v6_passive(duthost, dut_asn, monitor_ip, enable=True):
+    """Let the IPv6 ExaBGP monitor initiate on non-internal images.
+
+    Non-internal images do not preconfigure BGP Monitor peers as passive. This
+    matches the established IPv6 BGP Monitor test behavior and avoids relying
+    on two simultaneous active opens. Return whether runtime state changed so
+    the caller can undo only changes made by this test.
+    """
+    if get_image_type(duthost) == "internal":
+        return False
+
+    action = "" if enable else "no "
+    duthost.run_vtysh(
+        "-c 'configure terminal' -c 'router bgp {}' -c '{}neighbor {} passive'".format(
+            dut_asn, action, monitor_ip),
+        asic_index='all',
+    )
+    return True
 
 
 def setup_bgp_sentinel(duthost, ipv4_subnet, ipv6_subnet, lo_ipv4_addr, lo_ipv6_addr, ptf_bp_v4, ptf_bp_v6):
@@ -848,6 +896,7 @@ def test_bgp_stress_link_flap_with_monitor(duthosts, enum_frontend_dut_hostname,
 
     bgp_monitor_ips = []
     bgp_monitor_routes = {}
+    bgp_monitor_v6_passive = False
     dut_lo_addr = (lo_ipv4_addr, lo_ipv6_addr)
 
     try:
@@ -856,18 +905,28 @@ def test_bgp_stress_link_flap_with_monitor(duthosts, enum_frontend_dut_hostname,
             ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
             ptf_bp_v4, ptf_bp_v6, use_converged_backplane)
         bgp_monitor_routes = {'ipv4_nh': ipv4_nh, 'ipv6_nh': ipv6_nh}
+        if use_converged_backplane:
+            pytest_assert(
+                ipv4_nh is not None and ipv6_nh is not None,
+                "Both converged BGP Monitor transport paths must be reachable before session setup")
 
-        # Setup BGP Monitor
+        # Setup BGP Monitor. Non-internal images require passive DUT
+        # peering so the IPv6 ExaBGP process can initiate the session.
         bgp_monitor_ips = setup_bgp_monitor(duthost, ptfhost, ptf_bp_v4, ptf_bp_v6,
                                             lo_ipv4_addr, lo_ipv6_addr, dut_asn)
+        if use_converged_backplane:
+            bgp_monitor_v6_passive = configure_bgp_monitor_v6_passive(
+                duthost, dut_asn, ptf_bp_v6)
 
         # Start ExaBGP processes on PTF
         start_exabgp_monitors(ptfhost, ptf_bp_v4, ptf_bp_v6, lo_ipv4_addr, lo_ipv6_addr, dut_asn)
 
         # Wait for BGP Monitor sessions to establish
         logger.info("Waiting for BGP Monitor sessions to establish...")
-        pytest_assert(wait_until(300, 10, 0, is_bgp_monitor_session_established, duthost, bgp_monitor_ips),
-                      "BGP Monitor sessions did not establish within timeout")
+        pytest_assert(wait_until(
+            300, 10, 0, is_bgp_monitor_session_established,
+            duthost, bgp_monitor_ips, use_converged_backplane),
+            "BGP Monitor sessions did not establish within timeout")
         logger.info("BGP Monitor sessions established successfully")
 
         # Run the stress link flap test
@@ -879,12 +938,15 @@ def test_bgp_stress_link_flap_with_monitor(duthosts, enum_frontend_dut_hostname,
                       "Not all BGP sessions are established on DUT after test")
 
         # Verify BGP Monitor sessions are still established
-        pytest_assert(is_bgp_monitor_session_established(duthost, bgp_monitor_ips),
-                      "BGP Monitor sessions not established after stress test")
+        pytest_assert(is_bgp_monitor_session_established(
+            duthost, bgp_monitor_ips, use_converged_backplane),
+            "BGP Monitor sessions not established after stress test")
         logger.info("BGP Monitor sessions remain established after stress test")
 
     finally:
         # Cleanup BGP Monitor configuration
+        if bgp_monitor_v6_passive:
+            configure_bgp_monitor_v6_passive(duthost, dut_asn, ptf_bp_v6, enable=False)
         cleanup_bgp_monitor(duthost, ptfhost, bgp_monitor_ips=bgp_monitor_ips,
                             bgp_monitor_routes=bgp_monitor_routes, dut_lo_addr=dut_lo_addr)
 
@@ -940,6 +1002,7 @@ def test_bgp_stress_link_flap_with_sentinel_and_monitor(duthosts, enum_frontend_
 
     bgp_monitor_ips = []
     bgp_monitor_routes = {}
+    bgp_monitor_v6_passive = False
     dut_lo_addr = (lo_ipv4_addr, lo_ipv6_addr)
 
     try:
@@ -951,18 +1014,28 @@ def test_bgp_stress_link_flap_with_sentinel_and_monitor(duthosts, enum_frontend_
             ptfhost, spine_bp_addr, lo_ipv4_addr, lo_ipv6_addr,
             ptf_bp_v4, ptf_bp_v6, use_converged_backplane)
         bgp_monitor_routes = {'ipv4_nh': ipv4_nh, 'ipv6_nh': ipv6_nh}
+        if use_converged_backplane:
+            pytest_assert(
+                ipv4_nh is not None and ipv6_nh is not None,
+                "Both converged BGP Monitor transport paths must be reachable before session setup")
 
-        # Setup BGP Monitor
+        # Setup BGP Monitor. Non-internal images require passive DUT
+        # peering so the IPv6 ExaBGP process can initiate the session.
         bgp_monitor_ips = setup_bgp_monitor(duthost, ptfhost, ptf_bp_v4, ptf_bp_v6,
                                             lo_ipv4_addr, lo_ipv6_addr, dut_asn)
+        if use_converged_backplane:
+            bgp_monitor_v6_passive = configure_bgp_monitor_v6_passive(
+                duthost, dut_asn, ptf_bp_v6)
 
         # Start ExaBGP processes on PTF
         start_exabgp_monitors(ptfhost, ptf_bp_v4, ptf_bp_v6, lo_ipv4_addr, lo_ipv6_addr, dut_asn)
 
         # Wait for BGP Monitor sessions to establish
         logger.info("Waiting for BGP Monitor sessions to establish...")
-        pytest_assert(wait_until(300, 10, 0, is_bgp_monitor_session_established, duthost, bgp_monitor_ips),
-                      "BGP Monitor sessions did not establish within timeout")
+        pytest_assert(wait_until(
+            300, 10, 0, is_bgp_monitor_session_established,
+            duthost, bgp_monitor_ips, use_converged_backplane),
+            "BGP Monitor sessions did not establish within timeout")
         logger.info("BGP Monitor sessions established successfully")
 
         # Run the stress link flap test
@@ -974,12 +1047,15 @@ def test_bgp_stress_link_flap_with_sentinel_and_monitor(duthosts, enum_frontend_
                       "Not all BGP sessions are established on DUT after test")
 
         # Verify BGP Monitor sessions are still established
-        pytest_assert(is_bgp_monitor_session_established(duthost, bgp_monitor_ips),
-                      "BGP Monitor sessions not established after stress test")
+        pytest_assert(is_bgp_monitor_session_established(
+            duthost, bgp_monitor_ips, use_converged_backplane),
+            "BGP Monitor sessions not established after stress test")
         logger.info("BGP Monitor sessions remain established after stress test")
 
     finally:
         # Cleanup both BGP Sentinel and Monitor configurations
+        if bgp_monitor_v6_passive:
+            configure_bgp_monitor_v6_passive(duthost, dut_asn, ptf_bp_v6, enable=False)
         cleanup_bgp_sentinel(duthost)
         cleanup_bgp_monitor(duthost, ptfhost, bgp_monitor_ips=bgp_monitor_ips,
                             bgp_monitor_routes=bgp_monitor_routes, dut_lo_addr=dut_lo_addr)
