@@ -10,6 +10,7 @@
 | 0.4 | 12/06/2026 | Khozema Miyaji | Self-review against master: `bfd_cacl_allow` used by every test case, TC-3.3 COPP policer rates, TC-7.4 echo interval and IPv6 echo peers, TC-1.2 timers by neighbor type, TC-7.1 `bfdd` memory sampling |
 | 0.5 | 12/19/2026 | Khozema Miyaji | TC-2.3 and the BGP reset note: with FRR 10.5 and later, a Cease that the DUT sends shows only as `lastResetDueTo` `BFD down initiated` |
 | 0.6 | 12/21/2026 | Khozema Miyaji | Address review comments: FRR version note wording; TC-2.7 and TC-6.1 name the known issues ([sonic-buildimage#31686](https://github.com/sonic-net/sonic-buildimage/issues/31686) and [sonic-buildimage#31848](https://github.com/sonic-net/sonic-buildimage/issues/31848)) that the automation marks as expected failures; TC-3.1 and TC-3.2 link [sonic-host-services#571](https://github.com/sonic-net/sonic-host-services/issues/571) for the default mode; link [sonic-mgmt#18370](https://github.com/sonic-net/sonic-mgmt/pull/18370) |
+| 0.7 | 12/24/2026 | Khozema Miyaji | Address review comments: TC-6.1 states that the extra BGP reset after a `bfdd` restart shows as `BFD down initiated` only on FRR 10.5 and later, and links the FRR version dependencies |
 
 ## Table of Contents
 
@@ -747,7 +748,7 @@ In default mode, `bfdd` and the BFD configuration are not restored after a `bgp`
 - **Expected:**
   - All sessions return to Up within 30 seconds.
   - Each BGP neighbor is reset at most once.
-    - On all branches, bgpd keeps the cached BFD state Up while `bfdd` is down. When `bfdd` is back, the first Down of each new session resets BGP once more for every neighbor that re-established BGP while `bfdd` was down (`BFD down initiated`). The automation marks this check as an expected failure with [sonic-net/sonic-buildimage#31848](https://github.com/sonic-net/sonic-buildimage/issues/31848), and removes the mark when the issue is fixed.
+    - On all branches, bgpd keeps the cached BFD state Up while `bfdd` is down. When `bfdd` is back, the first Down of each new session resets BGP once more for every neighbor that re-established BGP while `bfdd` was down (`BFD down initiated` on FRR 10.5 and later; see [FRR version dependencies](#frr-version-dependencies)). The automation marks this check as an expected failure with [sonic-net/sonic-buildimage#31848](https://github.com/sonic-net/sonic-buildimage/issues/31848), and removes the mark when the issue is fixed.
   - No stale sessions remain.
 
 #### TC-6.2 bgp container restart
