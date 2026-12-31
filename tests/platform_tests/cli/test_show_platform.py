@@ -791,3 +791,32 @@ def test_show_platform_pcieinfo(duthosts, enum_rand_one_per_hwsku_hostname):
     for line in pcieinfo_output_lines[1:]:
         error_message = "Failed to validate output of command '{}' line: '{}'".format(cmd, line)
         pytest_assert(re.search(passed_check_regexp, line), error_message)
+
+
+def test_show_platform_sensor_thresholds(duthosts, enum_rand_one_per_hwsku_hostname):
+    """
+    @summary: Verify warning thresholds sit inside critical ones (high <= crit high, low >= crit low)
+              for every sensor in `show platform temperature|voltage|current`.
+    """
+    duthost = duthosts[enum_rand_one_per_hwsku_hostname]
+
+    def value(cell):
+        try:
+            return float(cell)
+        except (TypeError, ValueError):
+            return None
+
+    failures = []
+    for kind in ("temperature", "voltage", "current"):
+        rows = duthost.show_and_parse(" ".join([CMD_SHOW_PLATFORM, kind]))
+        for row in rows:
+            high, crit_high = value(row.get("high th")), value(row.get("crit high th"))
+            low, crit_low = value(row.get("low th")), value(row.get("crit low th"))
+            sensor = "{} sensor {}".format(kind, row.get("sensor"))
+            if None not in (high, crit_high) and high > crit_high:
+                failures.append("{}: high threshold {} > crit high {}".format(sensor, high, crit_high))
+            if None not in (low, crit_low) and low < crit_low:
+                failures.append("{}: low threshold {} < crit low {}".format(sensor, low, crit_low))
+
+    pytest_assert(not failures,
+                  "Sensor threshold violations on '{}':\n  {}".format(duthost.hostname, "\n  ".join(failures)))
