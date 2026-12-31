@@ -958,6 +958,7 @@ def verify_insertion(duthost, port_attributes_dict, lport_to_first_subport_mappi
         lport_to_first_subport_mapping=lport_to_first_subport_mapping,
         port_peers=port_peers,
         stability_window_sec=flap_monitor_sec(port_attributes_dict, lports, attribute_key),
+        require_config_success=True,
     )
     failures = []
     if not port_recovery["passed"]:
