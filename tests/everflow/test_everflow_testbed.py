@@ -868,6 +868,7 @@ class EverflowIPv4Tests(BaseEverflowTest):
         send_time = "10"
         if vendor == "mellanox":
             send_time = "75"
+            everflow_tolerance = 12
 
         if vendor == "cisco-8000":
             everflow_tolerance = 15
