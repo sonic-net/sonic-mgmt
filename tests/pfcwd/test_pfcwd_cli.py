@@ -391,6 +391,14 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         test_ports_info = {self.pfc_wd['rx_port'][0]: self.pfc_wd}
         queues = [self.storm_hndle.pfc_queue_idx]
 
+        if self.is_hw_recovery:
+            before = parser_show_pfcwd_stat(dut, port, self.storm_hndle.pfc_queue_idx)
+            detected_before = int(before[0]['storm_detect_count']) if before else 0
+
+        def hardware_storm_detected():
+            current = parser_show_pfcwd_stat(dut, port, self.storm_hndle.pfc_queue_idx)
+            return bool(current and int(current[0]['storm_detect_count']) > detected_before)
+
         with send_background_traffic(dut, self.ptf, queues, selected_test_ports, test_ports_info):
             if action != "dontcare":
                 start_wd_on_ports(dut, port, restore_time, detect_time, action)
@@ -400,10 +408,14 @@ class TestPfcwdFunc(SetupPfcwdFunc):
             # For devices that require traffic, the detection loop must be within the
             # send_background_traffic context to continue sending traffic.
             logger.info("Verify if PFC storm is detected on port {}".format(port))
-            pytest_assert(
-                wait_until(30, 2, 5, verify_pfc_storm_in_expected_state, dut, port, self.storm_hndle.pfc_queue_idx, "storm"),  # noqa: E501
-                "PFC storm state did not change as expected"
-            )
+            if self.is_hw_recovery:
+                # Automatic recovery can return to operational while PFC continues.
+                detected = wait_until(30, 2, 5, hardware_storm_detected)
+            else:
+                detected = wait_until(
+                    30, 2, 5, verify_pfc_storm_in_expected_state,
+                    dut, port, self.storm_hndle.pfc_queue_idx, "storm")
+            pytest_assert(detected, "PFC storm state did not change as expected")
 
     def storm_restore_path(self, dut, port):
         """
@@ -444,7 +456,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
         pfcwd_stat_init = parser_show_pfcwd_stat(dut, port, self.pfc_wd['queue_index'])
         logger.debug("pfcwd_stat_init {}".format(pfcwd_stat_init))
 
-        if asic_type != 'vs':
+        if asic_type != 'vs' and not self.is_hw_recovery:
             pytest_assert(("storm" in pfcwd_stat_init[0]['status']), "PFC storm status not detected")
             pytest_assert(
                 ((int(pfcwd_stat_init[0]['storm_detect_count']) - int(pfcwd_stat_init[0]['restored_count'])) == 1),
@@ -452,14 +464,15 @@ class TestPfcwdFunc(SetupPfcwdFunc):
             )
 
         # send traffic to egress port
-        send_tx_egress(self.traffic_inst, self.tx_action, False,
+        verify_packets = self.is_hw_recovery
+        send_tx_egress(self.traffic_inst, self.tx_action, verify=verify_packets,
                        pkt_count=int(self.traffic_inst.pfc_wd_test_pkt_count *
                                      self.traffic_inst.get_lag_pkt_scale_factor()))
         time.sleep(10)  # wait for the traffic to be processed
         pfcwd_stat_after_tx = parser_show_pfcwd_stat(dut, port, self.pfc_wd['queue_index'])
         logger.debug("pfcwd_stat_after_tx {}".format(pfcwd_stat_after_tx))
 
-        if asic_type != 'vs':
+        if asic_type != 'vs' and not self.is_hw_recovery:
             # check count, drop: tx_drop_count; forward: tx_ok_count
             if self.tx_action == "drop":
                 tx_drop_count_init = int(pfcwd_stat_init[0]['tx_drop_count'])
@@ -480,7 +493,7 @@ class TestPfcwdFunc(SetupPfcwdFunc):
 
         # send traffic to ingress port
         time.sleep(3)
-        self.traffic_inst.send_rx_ingress(self.rx_action, False)
+        self.traffic_inst.send_rx_ingress(self.rx_action, verify=verify_packets)
         time.sleep(10)  # wait for the traffic to be processed
         pfcwd_stat_after_rx = parser_show_pfcwd_stat(dut, port, self.pfc_wd['queue_index'])
         logger.debug("pfcwd_stat_after_rx {}".format(pfcwd_stat_after_rx))
