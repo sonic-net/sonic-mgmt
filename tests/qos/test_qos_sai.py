@@ -231,11 +231,6 @@ def check_skip_xon_hysteresis_test(xonHysteresisKey, dutQosConfig,
             " Pls see qos.yaml for the port idx's that are needed.")
 
 
-def skip_test_on_no_lossless_pg(portSpeedCableLength):
-    if portSpeedCableLength == "0_0m":
-        pytest.skip("skip the test due to no buffer lossless pg")
-
-
 class TestQosSai(QosSaiBase):
     """TestQosSai derives from QosSaiBase and contains collection of QoS SAI test cases.
 
@@ -408,7 +403,7 @@ class TestQosSai(QosSaiBase):
                 "Additional DSCPs are not supported on non-dual ToR ports")
 
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
-        skip_test_on_no_lossless_pg(portSpeedCableLength)
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
         if dutTestParams['hwsku'] in self.BREAKOUT_SKUS and 'backend' not in dutTestParams['topo']:
             qosConfig = dutQosConfig["param"][portSpeedCableLength]["breakout"]
         else:
@@ -501,7 +496,7 @@ class TestQosSai(QosSaiBase):
             pytest.skip("Shared Headroom has to be enabled for this test")
 
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
-        skip_test_on_no_lossless_pg(portSpeedCableLength)
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
         if xonProfile in list(dutQosConfig["param"][portSpeedCableLength].keys()):
             qosConfig = dutQosConfig["param"][portSpeedCableLength]
         else:
@@ -677,7 +672,7 @@ class TestQosSai(QosSaiBase):
                 "Additional DSCPs are not supported on non-dual ToR ports")
 
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
-        skip_test_on_no_lossless_pg(portSpeedCableLength)
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
         if xonProfile in list(dutQosConfig["param"][portSpeedCableLength].keys()):
             qosConfig = dutQosConfig["param"][portSpeedCableLength]
         else:
@@ -860,7 +855,7 @@ class TestQosSai(QosSaiBase):
         """
 
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
-        skip_test_on_no_lossless_pg(portSpeedCableLength)
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
         qosConfig = dutQosConfig["param"][portSpeedCableLength]
         testPortIps = dutConfig["testPortIps"]
 
@@ -1705,7 +1700,7 @@ class TestQosSai(QosSaiBase):
                 RunAnsibleModuleFail if ptf test fails
         """
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
-        skip_test_on_no_lossless_pg(portSpeedCableLength)
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
         qosConfig = dutQosConfig["param"]
         if "wrr" in qosConfig[portSpeedCableLength]:
             qosConfigWrr = qosConfig[portSpeedCableLength]["wrr"]
@@ -1788,7 +1783,7 @@ class TestQosSai(QosSaiBase):
 
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
         if pgProfile == "wm_pg_shared_lossless":
-            skip_test_on_no_lossless_pg(portSpeedCableLength)
+            self.skip_test_on_no_lossless_pg(portSpeedCableLength)
 
         if pgProfile in list(dutQosConfig["param"][portSpeedCableLength].keys()):
             qosConfig = dutQosConfig["param"][portSpeedCableLength]
@@ -1882,7 +1877,7 @@ class TestQosSai(QosSaiBase):
                 RunAnsibleModuleFail if ptf test fails
         """
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
-        skip_test_on_no_lossless_pg(portSpeedCableLength)
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
         if dutTestParams['hwsku'] in self.BREAKOUT_SKUS and 'backend' not in dutTestParams['topo']:
             qosConfig = dutQosConfig["param"][portSpeedCableLength]["breakout"]
         else:
@@ -2081,7 +2076,7 @@ class TestQosSai(QosSaiBase):
         """
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
         if queueProfile == "wm_q_shared_lossless":
-            skip_test_on_no_lossless_pg(portSpeedCableLength)
+            self.skip_test_on_no_lossless_pg(portSpeedCableLength)
 
         if queueProfile == "wm_q_shared_lossless":
             if dutTestParams["basicParams"]["sonic_asic_type"] == 'cisco-8000' and \
@@ -2189,7 +2184,7 @@ class TestQosSai(QosSaiBase):
 
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
         if queueProfile == "wm_q_shared_quant_lossless":
-            skip_test_on_no_lossless_pg(portSpeedCableLength)
+            self.skip_test_on_no_lossless_pg(portSpeedCableLength)
 
         qosConfig = dutQosConfig["param"][portSpeedCableLength]
         if queueProfile not in list(qosConfig.keys()):
@@ -2258,7 +2253,7 @@ class TestQosSai(QosSaiBase):
         """
         disableTest = request.config.getoption("--disable_test")
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
-        skip_test_on_no_lossless_pg(portSpeedCableLength)
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
         if dutTestParams["basicParams"]["sonic_asic_type"] == 'cisco-8000' or \
                 ('platform_asic' in dutTestParams["basicParams"] and
                  dutTestParams["basicParams"]["platform_asic"] in ["broadcom-dnx", "broadcom",
@@ -2851,7 +2846,7 @@ class TestQosSai(QosSaiBase):
         """
         duthost = dutConfig["dstDutInstance"]
         portSpeedCableLength = dutQosConfig["portSpeedCableLength"]
-        skip_test_on_no_lossless_pg(portSpeedCableLength)
+        self.skip_test_on_no_lossless_pg(portSpeedCableLength)
         if dutTestParams['hwsku'] in self.BREAKOUT_SKUS and 'backend' not in dutTestParams['topo']:
             qosConfig = dutQosConfig["param"][portSpeedCableLength]["breakout"]
         else:
