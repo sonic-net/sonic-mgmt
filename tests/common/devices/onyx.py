@@ -1,9 +1,12 @@
 import json
 import logging
+import re
 from tests.common.devices.base import AnsibleHostBase
 from tests.common.helpers.drop_counters.fanout_drop_counter import FanoutOnyxDropCounter
 
 logger = logging.getLogger(__name__)
+
+ETH_STATUS_RE = re.compile(r'^\s*Eth(\d+(?:/\d+)+)\s+(\S+)')
 
 
 class OnyxHost(AnsibleHostBase):
@@ -63,6 +66,62 @@ class OnyxHost(AnsibleHostBase):
             commands=['show interfaces ethernet {} | include "Operational state"'
                       .format(interface_name)])[self.hostname]
         return 'Up' in show_int_result['stdout'][0]
+
+    def _get_ports_oper_state(self):
+        """Get the operational state of all the ports on this fanout.
+
+        Port names are converted from 'Eth1/1' to the connection graph format.
+
+        Returns:
+            dict: e.g. {'ethernet 1/1': 'Up', 'ethernet 1/2': 'Down'}
+        """
+        show_int_result = self.onyx_command(commands=['show interfaces status'])
+        oper_state = {}
+        for output_line in show_int_result['stdout_lines'][0]:
+            # Only rows like 'Eth1/1  Up  Enabled ...' are ports, anything else
+            # (blank lines, header, mgmt ports, truncated rows) does not match and is skipped
+            match = ETH_STATUS_RE.match(output_line)
+            if match:
+                oper_state['ethernet {}'.format(match.group(1))] = match.group(2)
+        return oper_state
+
+    def links_status_down(self, ports):
+        """Check whether all the given ports are down.
+
+        Args:
+            ports (set): Interfaces on this fanout
+        Returns:
+            True: if all interfaces are down
+            False: if any interface is up, in another state or missing from the output
+        """
+        oper_state = self._get_ports_oper_state()
+        for port in ports:
+            port_state = oper_state.get(port)
+            if port_state != 'Down':
+                logging.info("Interface {} on {} is not down, state: {}"
+                             .format(port, self.hostname, port_state))
+                return False
+            logging.info("Interface {} is down on {}".format(port, self.hostname))
+        return True
+
+    def links_status_up(self, ports):
+        """Check whether all the given ports are up.
+
+        Args:
+            ports (set): Interfaces on this fanout
+        Returns:
+            True: if all interfaces are up
+            False: if any interface is down, in another state or missing from the output
+        """
+        oper_state = self._get_ports_oper_state()
+        for port in ports:
+            port_state = oper_state.get(port)
+            if port_state != 'Up':
+                logging.info("Interface {} on {} is not up, state: {}"
+                             .format(port, self.hostname, port_state))
+                return False
+            logging.info("Interface {} is up on {}".format(port, self.hostname))
+        return True
 
     def command(self, cmd):
         out = self.host.onyx_command(commands=[cmd])
