@@ -38,6 +38,8 @@ def get_expected_baud_rate(duthost):
 
 
 def test_console_baud_rate_config(duthost):
+    global pass_config_test
+
     expected_baud_rate = get_expected_baud_rate(duthost)
     if duthost.facts['platform'] == "arm64-c8220tg_48a_o-r0":
         res = duthost.shell("cat /proc/cmdline | grep -Eo 'console=tty[A-Z]*[0-9]+,[0-9]+' | cut -d ',' -f2")
@@ -46,9 +48,34 @@ def test_console_baud_rate_config(duthost):
 
     pytest_require(res["stdout"] != "", "Cannot get baud rate")
     if res["stdout"] != str(expected_baud_rate):
-        global pass_config_test
         pass_config_test = False
         pytest.fail("Device baud rate is {}, expected {}".format(res["stdout"], expected_baud_rate))
+
+    console_device = duthost.shell(
+        "cat /proc/cmdline | grep -Eo 'console=tty[A-Z]*[0-9]+,[0-9]+' | head -1 | "
+        "cut -d '=' -f2 | cut -d ',' -f1"
+    )["stdout"]
+    if not console_device:
+        pass_config_test = False
+    pytest_assert(console_device != "", "Cannot get serial console device")
+
+    getty_exec_start = duthost.shell(
+        "systemctl show --property=ExecStart --value serial-getty@{}.service".format(console_device)
+    )["stdout"]
+    stty_output = duthost.shell("sudo stty -F /dev/{}".format(console_device))["stdout"]
+
+    checks = (
+        (getty_exec_start != "", "Cannot get serial-getty ExecStart"),
+        ("--keep-baud" not in getty_exec_start, "serial-getty still uses --keep-baud"),
+        (" {} ".format(expected_baud_rate) in " {} ".format(getty_exec_start),
+         "serial-getty ExecStart does not use the configured baud rate"),
+        ("speed {} baud;".format(expected_baud_rate) in stty_output,
+         "Serial console speed does not match the configured baud rate"),
+    )
+    for passed, message in checks:
+        if not passed:
+            pass_config_test = False
+        pytest_assert(passed, message)
 
 
 @pytest.fixture(scope="module")
