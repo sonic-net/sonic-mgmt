@@ -10,7 +10,6 @@ A patch that adds a neighbor with the wrong speed, wrong MTU, wrong BGP AS, or a
 missing PORTCHANNEL_INTERFACE will happily satisfy an existence check.
 """
 
-import json
 import logging
 
 logger = logging.getLogger(__name__)
@@ -117,7 +116,15 @@ def patch_pushed_lossless_pgs(patch_data, profile_prefix):
         parts = _path_segments(entry.get('path', ''))
         if not parts or parts[0] != 'BUFFER_PG':
             continue
-        if profile_prefix in json.dumps(entry.get('value', '')):
+        value = entry.get('value')
+        if len(parts) == 1 and isinstance(value, dict):
+            fields = value.values()
+        elif len(parts) == 3 and parts[2] == 'profile':
+            fields = [{'profile': value}]
+        else:
+            fields = [value]
+        if any(isinstance(item, dict) and normalize_profile_reference(item.get('profile')).startswith(profile_prefix)
+               for item in fields):
             pushed.append(entry.get('path'))
 
     return pushed
@@ -209,6 +216,9 @@ def patch_touched_entries(patch_data):
     complete expected ACL_TABLE entry, so that a patch which clobbers 'type' or
     drops a pre-existing binding is caught.
 
+    Whole-table operations include every entry key in their value. Operations
+    without a mapping value still mark the table, with no entry keys.
+
     A leading 'localhost' namespace segment is skipped. 'localhost' is matched by
     name rather than guessed at, because guessing from capitalisation would
     misclassify any table that is not spelled in upper case.
@@ -218,9 +228,13 @@ def patch_touched_entries(patch_data):
         segments = [s for s in operation.get('path', '').split('/') if s != '']
         if segments and segments[0] == 'localhost':
             segments = segments[1:]
-        if len(segments) < 2:
+        if not segments:
             continue
         table = unescape_json_pointer(segments[0])
+        if len(segments) == 1:
+            value = operation.get('value')
+            touched.setdefault(table, set()).update(value if isinstance(value, dict) else ())
+            continue
         key = unescape_json_pointer(segments[1])
         touched.setdefault(table, set()).add(key)
 
@@ -230,6 +244,9 @@ def patch_touched_entries(patch_data):
 def compare_touched_entries(baseline_config, actual_config, patch_data, ignore_fields=None):
     """Compare every entry the patch touched against the baseline configuration.
 
+    Whole-table operations also compare all baseline and actual keys, so missing
+    or unexpected entries cannot escape verification.
+
     Args:
         baseline_config: Known-good configuration, captured while the neighbor was present
         actual_config: Configuration read back after applying the patch
@@ -237,22 +254,34 @@ def compare_touched_entries(baseline_config, actual_config, patch_data, ignore_f
         ignore_fields: Field names to skip, for values that legitimately vary
 
     Returns:
-        list: Human readable descriptions of each difference. Empty means the applied
+        list: Difference locations without field values. Empty means the applied
             configuration matches the baseline for everything the patch claimed to change.
     """
     ignored = set(ignore_fields or ())
     baseline = normalize_config(baseline_config)
     actual = normalize_config(actual_config)
+    touched = patch_touched_entries(patch_data)
+    removed = patch_touched_entries([
+        operation for operation in patch_data
+        if operation.get('op') == 'remove' and len(_path_segments(operation.get('path', ''))) <= 2
+    ])
+    for operation in patch_data:
+        segments = _path_segments(operation.get('path', ''))
+        if len(segments) == 1:
+            table = segments[0]
+            touched[table].update(baseline.get(table, {}))
+            touched[table].update(actual.get(table, {}))
 
     differences = []
-    for table, keys in sorted(patch_touched_entries(patch_data).items()):
+    for table, keys in sorted(touched.items()):
         baseline_table = baseline.get(table, {})
         actual_table = actual.get(table, {})
 
         for key in sorted(keys):
             if key not in baseline_table:
-                # The patch adds something the baseline never had. That points at patch
-                # generation rather than at the applied result.
+                if key not in actual_table and table in removed and (
+                        not removed[table] or key in removed[table]):
+                    continue
                 differences.append(
                     "{}|{}: touched by the patch but absent from the baseline "
                     "configuration".format(table, key))
@@ -267,7 +296,7 @@ def compare_touched_entries(baseline_config, actual_config, patch_data, ignore_f
 
             if not isinstance(expected, dict) or not isinstance(got, dict):
                 if expected != got:
-                    differences.append("{}|{}: expected {!r}, got {!r}".format(table, key, expected, got))
+                    differences.append("{}|{}: value differs".format(table, key))
                 continue
 
             for field in sorted(set(expected) | set(got)):
@@ -277,8 +306,7 @@ def compare_touched_entries(baseline_config, actual_config, patch_data, ignore_f
                 got_value = _comparable(table, field, got.get(field), field in got)
                 if expected_value != got_value:
                     differences.append(
-                        "{}|{} field '{}': expected {!r}, got {!r}".format(
-                            table, key, field, expected.get(field), got.get(field)))
+                        "{}|{} field '{}': value differs".format(table, key, field))
 
     return differences
 
@@ -337,6 +365,54 @@ def expected_lossless_profile_name(speed, cable_length):
     100G over 20km. Mirrors the naming used by the port-speed-change test.
     """
     return 'pg_lossless_{}_{}_profile'.format(speed, cable_length)
+
+
+def buffer_pg_priorities(entries):
+    """Expand a port's BUFFER_PG keys into their non-overlapping priority coverage."""
+    priorities = set()
+    for key in entries:
+        bounds = key.rsplit('|', 1)[-1].split('-')
+        if len(bounds) not in (1, 2) or not all(value.isdigit() for value in bounds):
+            raise ValueError("Invalid BUFFER_PG priority range: {}".format(key))
+        first, last = int(bounds[0]), int(bounds[-1])
+        if not 0 <= first <= last <= 7:
+            raise ValueError("Invalid BUFFER_PG priority range: {}".format(key))
+        covered = set(range(first, last + 1))
+        if priorities & covered:
+            raise ValueError("Overlapping BUFFER_PG priorities: {}".format(key))
+        priorities.update(covered)
+    return priorities
+
+
+def validate_lossless_pgs(config, ports, baseline=None):
+    """Check nonzero-cable affected-port PGs against QoS intent, including overlaps."""
+    config = normalize_config(config)
+    baseline = config if baseline is None else normalize_config(baseline)
+    expected = {}
+    for port in sorted(ports):
+        cable = baseline.get('CABLE_LENGTH', {}).get('AZURE', {}).get(port)
+        if cable == '0m':
+            expected[port] = set()
+            continue
+        pgs = {key: fields for key, fields in config.get('BUFFER_PG', {}).items()
+               if key.startswith(port + '|')}
+        buffer_pg_priorities(pgs)
+        found = {key: fields for key, fields in pgs.items()
+                 if normalize_profile_reference(fields.get('profile')).startswith('pg_lossless_')}
+        speed = baseline.get('PORT', {}).get(port, {}).get('speed')
+        qos = baseline.get('PORT_QOS_MAP', {}).get(port, {})
+        priorities = [value.strip() for value in qos.get('pfc_enable', '').split(',')]
+        if not cable or not speed or not all(value.isdigit() and 0 <= int(value) <= 7 for value in priorities):
+            raise ValueError("Incomplete BUFFER_PG baseline speed/cable/PFC requirements for {}".format(port))
+        required = {int(value) for value in priorities}
+        profile = expected_lossless_profile_name(speed, cable)
+        if (buffer_pg_priorities(found) != required
+                or any(normalize_profile_reference(fields.get('profile')) != profile for fields in found.values())
+                or profile not in config.get('BUFFER_PROFILE', {})):
+            raise ValueError("Incorrect BUFFER_PG coverage/profile for {}: expected PGs {} using {}".format(
+                port, sorted(required), profile))
+        expected[port] = required
+    return expected
 
 
 def get_lossless_pg_entries(duthost, port, profile_prefix):
