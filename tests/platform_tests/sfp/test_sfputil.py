@@ -60,7 +60,7 @@ class LogicalInterfaceDisabler:
     Disable the given logical interface and restore afterwards.
     """
     def __init__(self, duthost, enum_frontend_asic_index, logical_intf, phy_intf,
-                 is_admin_up, skip_dom_polling_handle=False):
+                 toggle_admin, skip_dom_polling_handle=False):
         self.duthost = duthost
         self.logical_intf = logical_intf
         self.phy_intf = phy_intf
@@ -81,7 +81,7 @@ class LogicalInterfaceDisabler:
             self.namespace_cmd_opt, "HDEL", logical_intf, "")
         self.db_cmd_dom_polling_get = db_cmd_dom_polling_read.format(self.namespace_cmd_opt, logical_intf)
         self.orig_dom_polling_value = None
-        self.is_admin_up = is_admin_up
+        self.toggle_admin = toggle_admin
 
 
 class DisablePhysicalInterface:
@@ -93,18 +93,20 @@ class DisablePhysicalInterface:
         * Disable/enable DOM polling
         * Shutdown/startup port
     """
-    def __init__(self, duthost, enum_frontend_asic_index, phy_intf, logical_intfs_dict):
+    def __init__(self, duthost, enum_frontend_asic_index, phy_intf, logical_intfs_dict, dom_intf):
         self.duthost = duthost
         self.phy_intf = phy_intf
         self.wait_after_dom_config = 5
+        # A filtered primary handles DOM only. Toggle admin state only for selected, admin-up ports.
+        admin_actions = {dom_intf: False, **logical_intfs_dict}
         self.logical_intf_disablers = \
             [LogicalInterfaceDisabler(duthost,
                                       enum_frontend_asic_index,
                                       logical_intf,
                                       phy_intf,
-                                      is_admin_up,
-                                      skip_dom_polling_handle=(i != 0))
-             for i, (logical_intf, is_admin_up) in enumerate(logical_intfs_dict.items())]
+                                      toggle_admin,
+                                      skip_dom_polling_handle=(logical_intf != dom_intf))
+             for logical_intf, toggle_admin in admin_actions.items()]
 
     def __enter__(self):
         """
@@ -133,7 +135,7 @@ class DisablePhysicalInterface:
         # Batch shutdown all logical interfaces that are admin up
         interfaces_to_shutdown = []
         for logical_intf_disabler in self.logical_intf_disablers:
-            if logical_intf_disabler.is_admin_up:
+            if logical_intf_disabler.toggle_admin:
                 interfaces_to_shutdown.append(logical_intf_disabler.logical_intf)
 
         if interfaces_to_shutdown:
@@ -157,7 +159,7 @@ class DisablePhysicalInterface:
         # Batch startup all logical interfaces that were admin up
         interfaces_to_startup = []
         for logical_intf_disabler in self.logical_intf_disablers:
-            if logical_intf_disabler.is_admin_up:
+            if logical_intf_disabler.toggle_admin:
                 interfaces_to_startup.append(logical_intf_disabler.logical_intf)
         if interfaces_to_startup:
             # Batch startup command
@@ -357,22 +359,27 @@ def get_phy_intfs_to_test_per_asic(duthost,
     return:
         dict of all physical interfaces to test (key: physical port number,
         value: dict of logical interfaces under this physical port whose value
-        is True if the interface is admin-up)
+        is True if the interface is admin-up), and the DOM interface per physical port.
     """
     portmap, dev_conn = get_dev_conn(duthost,
                                      conn_graph_facts,
                                      enum_frontend_asic_index)
+    # xcvrd reads dom_polling on the first subport in natural order, even when
+    # that subport is absent from the connection graph or in xcvr_skip_list.
+    physical_port_idx_map = get_physical_port_indices(duthost, logical_intfs=portmap)
+    dom_intfs = {}
+    for intf in natsorted(physical_port_idx_map):
+        dom_intfs.setdefault(physical_port_idx_map[intf], intf)
+
     if limited_ports and len(portmap) > PARTIAL_INTERFACES_MAX_COUNT:
         # Take first PARTIAL_INTERFACES_MAX_COUNT interfaces (natsorted so cut is sequential).
         # At most the last physical port is incomplete truncated; drop it using the same phy index
         partial_interfaces = natsorted(portmap.keys())[:PARTIAL_INTERFACES_MAX_COUNT]
-        physical_port_idx_map = get_physical_port_indices(duthost, logical_intfs=list(portmap.keys()))
         last_phy = physical_port_idx_map[partial_interfaces[-1]]
         last_phy_logicals = [lintf for lintf, phy in physical_port_idx_map.items() if phy == last_phy]
         if not set(last_phy_logicals).issubset(partial_interfaces):
             partial_interfaces = [lintf for lintf in partial_interfaces if lintf not in last_phy_logicals]
         dev_conn = {k: dev_conn[k] for k in partial_interfaces if k in dev_conn}
-    physical_port_idx_map = get_physical_port_indices(duthost, logical_intfs=dev_conn)
     phy_intfs_to_test_per_asic = {}
 
     pre_test_intf_status_dict = duthost.show_interface(command="status")["ansible_facts"]["int_status"]
@@ -381,6 +388,7 @@ def get_phy_intfs_to_test_per_asic(duthost,
         if logical_intf in xcvr_skip_list[ans_host.hostname]:
             continue
         physical_port_idx = physical_port_idx_map[logical_intf]
+        assert physical_port_idx is not None, "Missing physical port index for {}".format(logical_intf)
         phy_intfs_to_test_per_asic.setdefault(physical_port_idx, {})[logical_intf] = \
             pre_test_intf_status_dict.get(logical_intf, {}).get("admin_state", "down") == "up"
     # sort physical interfaces
@@ -390,7 +398,7 @@ def get_phy_intfs_to_test_per_asic(duthost,
                                                 for lintf in natsorted(logical_intfs_dict)}
     logging.info("Interfaces to test for asic {}: {}".format(enum_frontend_asic_index,
                                                              phy_intfs_to_test_per_asic))
-    return phy_intfs_to_test_per_asic
+    return phy_intfs_to_test_per_asic, dom_intfs
 
 
 def test_check_sfputil_presence(duthosts, enum_rand_one_per_hwsku_frontend_hostname,
@@ -553,14 +561,13 @@ def test_check_sfputil_reset(duthosts, enum_rand_one_per_hwsku_frontend_hostname
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     global ans_host
     ans_host = duthost
-    phy_intfs_to_test_per_asic = get_phy_intfs_to_test_per_asic(duthost,
-                                                                conn_graph_facts,
-                                                                enum_frontend_asic_index,
-                                                                xcvr_skip_list, limited_ports)
+    phy_intfs_to_test_per_asic, dom_intfs = get_phy_intfs_to_test_per_asic(
+        duthost, conn_graph_facts, enum_frontend_asic_index, xcvr_skip_list, limited_ports)
     for phy_intf, logical_intfs_dict in phy_intfs_to_test_per_asic.items():
         # Only reset the first logical interface, since sfputil command acts on this physical port entirely.
         logical_intf = list(logical_intfs_dict.keys())[0]
-        with DisablePhysicalInterface(duthost, enum_frontend_asic_index, phy_intf, logical_intfs_dict):
+        with DisablePhysicalInterface(duthost, enum_frontend_asic_index, phy_intf, logical_intfs_dict,
+                                      dom_intfs[phy_intf]):
             cmd_sfp_presence_per_intf = cmd_sfp_presence + " -p {}".format(logical_intf)
 
             cmd_sfp_reset_intf = "{} {}".format(cmd_sfp_reset, logical_intf)
