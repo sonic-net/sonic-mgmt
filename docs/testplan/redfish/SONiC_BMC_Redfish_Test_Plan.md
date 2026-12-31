@@ -9,6 +9,7 @@
 | 3   | 8th October 2026 | Chinmoy Dey    | Align with the sonic-mgmt test code: ComputerSystem, Chassis leak detection, event subscriptions, Rack Manager alert, pmon interaction, concurrency and restart recovery |
 | 4   | 28th October 2026 | Shreyansh Jain | Align the certificate section with `test_redfish_certificates.py` and the Redfish certificate provisioning HLD |
 | 5   | 18th November 2026 | Chinmoy Dey   | Add leak sensor fault, late leak sensor, unknown switch-host power state, reset queue limit and bridge-unavailable reset cases (\#93 to \#100); four-field MessageIds; `Retry-After` on 503; service root Chassis link; owning D-Bus bus names (sonic-mgmt issue 28186); inventory source precedence; fixture scopes and `LEAK_CONTROL_POLICY` database corrected |
+| 6   | 15th December 2026 | Chinmoy Dey   | Add the STATE_DB to Redfish propagation latency case (\#101) with a 5 second bound (sonic-mgmt issue 29009) |
 
 # Related documents
 
@@ -82,6 +83,7 @@ This test plan covers:
 - Event service, push subscriptions, leak events and switch-host power events (`/redfish/v1/EventService`)
 - Faulted leak sensors, leak sensors published after sonic-dbus-bridge started, and the unknown switch-host power state before bmcctld publishes `HOST_STATE`
 - Refusal of requests the bridge cannot take: `409` beyond the reset command queue, `503` with `Retry-After` while the bridge is off the bus
+- Propagation of a STATE\_DB change to Redfish within a 5 second bound
 - Redfish to pmon (bmcctld) interaction over STATE\_DB, including the CRITICAL alert power-on interlock
 - Behaviour under concurrent rack manager requests
 - Recovery after restarting sonic-dbus-bridge, bmcweb, bmcctld and the `redfish` container
@@ -90,7 +92,9 @@ This test plan covers:
 
 This test plan is functional. Each Redfish endpoint is tested with a single BMC DUT. The concurrency tests (Section 10) issue a handful of parallel requests and the restart tests (Section 11) restart one service at a time; both prove functional correctness, not throughput or endurance. The reset queue case (\#93) checks the one documented limit, 10 queued commands.
 
-Not measured here, and listed under Open Items: response time of the read endpoints, the propagation latency from STATE_DB to Redfish, and the maximum number of concurrent EventService subscriptions or HTTPS sessions.
+The sonic-redfish design (section 5.2) gives event-driven updates a typical propagation latency below 1 second. That is not a hard limit, so the propagation case (\#101) checks a looser bound: a STATE_DB change must be visible over Redfish within 5 seconds. The bound is far below the bridge's 30 second polling fallback, so it fails when event-driven updates stop working and not when a busy BMC takes a little longer than typical.
+
+Not measured here, and listed under Open Items: response time of the read endpoints, and the maximum number of concurrent EventService subscriptions or HTTPS sessions.
 
 # Test Infrastructure
 
@@ -1128,6 +1132,22 @@ A `MessageId` has the Redfish form `<Registry>.<Major>.<Minor>.<Key>`, for examp
 6. Start `bmcctld`, validate it republishes `HOST_STATE|switch-host` within 120s and the host settles on, then validate both resources report `PowerState` `On` with `Status.State` `Enabled` and the subscriber receives `ResourceEvent.1.3.ResourcePoweredOn`.
 7. Teardown removes any command row bmcctld did not consume, starts `bmcctld` if the test did not, and powers the host back on if it is not settled on.
 
+### Test Case \#101: A STATE_DB change is visible over Redfish within the propagation bound
+
+| Field        | Value |
+| :----------- | :---- |
+| **Test ID**  | `test_leak_state_propagation_latency` |
+| **Priority** | P1 |
+| **Endpoint** | `GET /redfish/v1/Chassis/chassis/ThermalSubsystem/LeakDetection/LeakDetectors/rmc_test_leak` |
+
+**Steps:**
+
+1. Use the seeded `rmc_test_leak` sensor reset to OK with no subscriptions, and validate `GET .../LeakDetectors/rmc_test_leak` reports `DetectorState` OK.
+2. Set the sensor row to a MINOR leak. Once the STATE_DB write has returned, send `GET .../LeakDetectors/rmc_test_leak` every 0.2s and validate a GET sent within 5s reports `DetectorState` Warning.
+3. Set the sensor row back to OK and validate in the same way that a GET sent within 5s reports `DetectorState` OK.
+
+The 5 second bound is the agreed limit for this case, looser than the typical sub-second latency of the design. The clock starts after the write command returns, so the time the test harness needs to reach the BMC is not counted against the BMC. Nothing CRITICAL is injected.
+
 ---
 
 ## Section 9: Redfish to pmon (bmcctld) Interaction
@@ -1893,12 +1913,12 @@ Counts are test functions; parametrized cases expand to the collected total in t
 | Computer System Reset                | 8        | 8         | P0/P1    | NA     |
 | Rack Manager Alert                   | 5        | 10        | P0/P1    | NA     |
 | Rack Manager Telemetry               | 6        | 16        | P0/P1    | NA     |
-| Event Service and Subscriptions      | 18       | 29        | P0/P1    | NA     |
+| Event Service and Subscriptions      | 19       | 30        | P0/P1    | NA     |
 | Redfish to pmon Interaction          | 4        | 4         | P0/P1    | NA     |
 | Concurrency                          | 3        | 3         | P1       | NA     |
 | Restart Recovery                     | 2        | 2         | P1       | NA     |
 | Certificates and Client Authentication | 37     | 37        | P0/P1    | NA     |
-| **Total**                            | **100**  | **133**   |          |        |
+| **Total**                            | **101**  | **134**   |          |        |
 
 # Open Items
 
@@ -1907,7 +1927,7 @@ Counts are test functions; parametrized cases expand to the collected total in t
 3. Standalone error handling tests (404 on an unknown resource, 405 on an unsupported method) are covered inside the leak detection unknown-id cases and the alert/telemetry bad-request cases rather than as separate tests.
 4. `SubmitTestEvent`, SSE, subscription PATCH and delivery retry policies of the EventService are not exercised.
 5. The `bios` firmware entry reports `Version: N/A` in the current BMC build, so only its schema shape is asserted.
-6. The sub-second propagation latency of the sonic-redfish design (section 5.2) is not asserted; every timing check here is a settling upper bound. No read endpoint has a response-time bound, and the maximum number of concurrent subscriptions or HTTPS sessions is neither stated nor tested (sonic-mgmt issues 29009, 27291).
+6. Propagation latency is asserted for one path only, a leak sensor row to its LeakDetector resource, and against a 5 second bound rather than the typical sub-second latency of the sonic-redfish design (section 5.2) (\#101). Every other timing check here is a settling upper bound. No read endpoint has a response-time bound, and the maximum number of concurrent subscriptions or HTTPS sessions is neither stated nor tested (sonic-mgmt issue 27291).
 7. Test Case \#46 waits for `ResourcePoweredOff` straight after the `ForceOff` `204`, without checking the `RACK_MANAGER_COMMAND` row or `HOST_STATE` in between as \#21 does, so a failure cannot be localised to command execution, state publication or event delivery (sonic-mgmt issue 29198).
 8. No case disables and re-enables `FEATURE|redfish` to prove the toggle stops and starts the container; the `redfish_feature_enabled` fixture only enables it.
 9. No case proves the provisioned certificate state survives `config reload` or a BMC reboot; Section 12 restarts bmcweb or recreates the container only.
