@@ -669,6 +669,26 @@ def add_delete_auto_techsupport_feature(duthost, feature, action=None, state=DEF
         duthost.shell(command)
 
 
+def get_feature_container_name(duthost, feature):
+    """
+    Get the name of a running container of the feature
+    :param duthost: duthost object
+    :param feature: feature name, example: 'swss'
+    :return: container name, on multi-ASIC DUTs per-ASIC features run as '<feature><asic_index>', example: 'swss0'
+    """
+    if not duthost.is_multi_asic:
+        return feature
+
+    running_containers = duthost.get_running_containers()
+    if feature in running_containers:
+        return feature
+    for asic in duthost.frontend_asics:
+        container_name = '{}{}'.format(feature, asic.asic_index)
+        if container_name in running_containers:
+            return container_name
+    return feature
+
+
 def create_core_file(duthost, docker_name=None):
     """
     Create .core file in SONiC or inside in docker container
@@ -677,7 +697,7 @@ def create_core_file(duthost, docker_name=None):
     """
     cmd = 'bash /etc/sonic/core_file_generator.sh'
     if docker_name:
-        cmd = 'docker exec {} {}'.format(docker_name, cmd)
+        cmd = 'docker exec {} {}'.format(get_feature_container_name(duthost, docker_name), cmd)
 
     available_core_files = duthost.shell('ls /var/core/')['stdout_lines']
     duthost.shell(cmd)
