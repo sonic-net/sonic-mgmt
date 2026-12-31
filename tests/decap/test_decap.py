@@ -220,6 +220,12 @@ def launch_ptf_runner(
     log_file = "/tmp/decap.{}.log".format(
         datetime.now().strftime("%Y-%m-%d-%H:%M:%S")
     )
+    # nic_simulator duplicates packets to Loopback2 to both ToRs, whatever the mux state is, and both ToRs
+    # decapsulate and forward them. So expect the packets on the uplinks of both ToRs.
+    active_active_ports_mux_status = {
+        port_index: {port_id: True for port_id in port_status}
+        for port_index, port_status in mux_status_from_nic_simulator().items()
+    }
     ptf_runner(
         ptfhost,
         "ptftests",
@@ -246,7 +252,7 @@ def launch_ptf_runner(
                 mux_server_url,
                 duts_running_config_facts,
                 duts_minigraph_facts,
-                mux_status_from_nic_simulator(),
+                active_active_ports_mux_status,
             ),
             "topo": tbinfo["topo"]["type"],
             "qos_remap_enabled": is_tunnel_qos_remap_enabled(duthosts[0]),
