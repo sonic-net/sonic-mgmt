@@ -36,14 +36,6 @@
   become: yes
   when: "'mellanox' in fanout_sonic_version.asic_type"
 
-- name: Ensure TPID enabled in SAI
-  lineinfile:
-    path: /usr/share/sonic/device/{{ fanout_platform }}/{{ fanout_hwsku }}/ivm.sai.config.yaml
-    line: 'IVM_SAI_PARAM_A0057: "TRUE"'
-    state: present
-  become: yes
-  when: "'marvell-teralynx' in fanout_sonic_version.asic_type"
-
 - name: Override topo.conf file with def_lossy content
   copy:
     content: "def_lossy\n"
