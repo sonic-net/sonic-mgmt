@@ -189,6 +189,11 @@ class CsonicHost(NeighborDevice):
         self.intf_map = intf_map
         self.bgp_prime_asn = bgp_prime_asn
         self.is_local = vm_host_ip is None or vm_host_ip in ('localhost', '127.0.0.1')
+        # An attribute, as on SonicHost, so it is available before the first
+        # docker exec: the macsec helpers read it on every host they touch, and a
+        # cSONiC neighbor is always single-ASIC.
+        self.is_multi_asic = False
+        self._facts = None
 
     def __str__(self):
         return '<CsonicHost {}>'.format(self.container_name)
@@ -381,6 +386,98 @@ class CsonicHost(NeighborDevice):
                                    module_ignore_errors=True)
         self._set_ovs_bond_member_link(ifname, "up")
         return result
+
+    @property
+    def facts(self):
+        """The basic facts SonicHost.facts carries that the macsec helpers read.
+
+        Built from the same sources as ``ansible/library/sonic_basic_facts.py``
+        and gathered on first access. Raises when the container cannot be read,
+        as that module fails, rather than caching empty values: the helpers
+        branch on ``platform_asic`` (the DNX PortChannel path) and
+        ``asic_type`` (the VS cleanup path).
+        """
+        if self._facts is None:
+            self._facts = self._gather_facts()
+        return self._facts
+
+    def _gather_facts(self):
+        out = self._docker_exec("sonic-cfggen -d --var-json DEVICE_METADATA",
+                                module_ignore_errors=True, timeout=60)
+        try:
+            meta = json.loads(out["stdout"]).get("localhost", {}) if out["rc"] == 0 else None
+        except ValueError:
+            meta = None
+        if meta is None:
+            raise RuntimeError("CsonicHost [{}] could not read DEVICE_METADATA: {}".format(
+                self.container_name, out.get("stderr") or out.get("stdout")))
+
+        # sonic_basic_facts takes the platform from the environment
+        # (device_info.get_platform_info); a container started without a
+        # config has none in DEVICE_METADATA either.
+        platform = meta.get("platform", "")
+        if not platform:
+            env = self._docker_exec("printenv PLATFORM", module_ignore_errors=True)
+            platform = env["stdout"] if env["rc"] == 0 else ""
+
+        asic = self._docker_exec("sonic-cfggen -y /etc/sonic/sonic_version.yml -v asic_type",
+                                 module_ignore_errors=True, timeout=60)
+        if asic["rc"] != 0 or not asic["stdout"]:
+            raise RuntimeError("CsonicHost [{}] could not read asic_type: {}".format(
+                self.container_name, asic.get("stderr")))
+
+        facts = {
+            "hostname": meta.get("hostname", ""),
+            "hwsku": meta.get("hwsku", ""),
+            "platform": platform,
+            "router_mac": meta.get("mac", "").lower(),
+            "router_type": meta.get("type", ""),
+            "router_subtype": meta.get("subtype", ""),
+            "switch_type": meta.get("switch_type", ""),
+            "asic_type": asic["stdout"],
+            "num_asic": 1,
+            "modular_chassis": False,
+        }
+        # Optional on a device too: sonic_basic_facts leaves it unset when the
+        # platform ships no platform_asic file.
+        if platform:
+            res = self._docker_exec(
+                "cat /usr/share/sonic/device/{}/platform_asic".format(platform),
+                module_ignore_errors=True)
+            if res["rc"] == 0 and res["stdout"]:
+                facts["platform_asic"] = res["stdout"]
+        return facts
+
+    def get_dut_iface_mac(self, iface_name):
+        """The MAC address of an interface, or None if it cannot be read.
+
+        Mirrors ``SonicHost.get_dut_iface_mac``. The macsec helpers derive each
+        end's SCI from it.
+        """
+        iface = self._interface_name(iface_name)
+        result = self._docker_exec("cat /sys/class/net/{}/address".format(iface),
+                                   module_ignore_errors=True)
+        if result["rc"] != 0 or not result["stdout"]:
+            logger.error('CsonicHost [%s] failed to get MAC address for interface "%s": %s',
+                         self.container_name, iface, result.get("stderr"))
+            return None
+        return result["stdout"]
+
+    def iface_macsec_ok(self, interface_name):
+        """Whether MACsec is up on an interface.
+
+        Mirrors ``SonicHost.iface_macsec_ok``: orchagent sets
+        ``MACSEC_PORT_TABLE|<port>`` state to "ok" once it has created the MACsec
+        port.
+        """
+        iface = self._interface_name(interface_name)
+        cmd = 'sonic-db-cli STATE_DB HGET "MACSEC_PORT_TABLE|{}" state'.format(iface)
+        result = self._docker_exec(cmd, module_ignore_errors=True)
+        if result["rc"] != 0:
+            logger.error('CsonicHost [%s] failed to get macsec status for interface "%s": %s',
+                         self.container_name, iface, result.get("stderr"))
+            return False
+        return result["stdout"] == "ok"
 
     def _ovs_bond_member(self, interface_name, bond):
         """Return the kernel device of interface_name that bond actually enslaves.
