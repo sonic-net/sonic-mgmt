@@ -15,7 +15,11 @@ show_acl_rule_qa.tmpl, .*, sonic, show acl rule
 show_mac_aging_time.tmpl, .*, sonic, show mac aging-time
 show_ip_interfaces.tmpl, .*, sonic, show (ip|ipv6) interface
 show_qos_map_tc_dscp.tmpl, .*, sonic, show qos map tc-dscp
-show_vxlan_tunnel.tmpl, .*, sonic, show vxlan (tunnel|remotevtep)
+show_vxlan_tunnel.tmpl, .*, sonic, show vxlan tunnel
+show_vxlan_remotevtep.tmpl, .*, sonic, show vxlan remotevtep
+show_vxlan_vlanvnimap.tmpl, .*, sonic, show vxlan vlanvnimap
+show_vxlan_vrfvnimap.tmpl, .*, sonic, show vxlan vrfvnimap
+show_vxlan_remotemac_all.tmpl, .*, sonic, show vxlan remotemac all
 show_mac_address_table.tmpl, .*, sonic, show mac address-table
 linux/ip_route_list_dev.tmpl, .*,sonic, /sbin/ip route list dev eth0
 linux/ip_route_list_dev.tmpl, .*,sonic, ip route list dev eth0
