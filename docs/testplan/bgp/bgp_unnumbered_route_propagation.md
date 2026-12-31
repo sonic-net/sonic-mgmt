@@ -29,7 +29,7 @@ required link mode instead of substituting another path.
 ### Requirements
 
 - A single-ASIC DUT, the default VRF, and cEOS neighbors. Deployment rejects
-  vEOS, multi-VRF, and multi-ASIC setups.
+  vEOS, multi-VRF, multi-ASIC, MACsec, and `init_cfg_profile` setups.
 - SONiC and EOS images with dual-stack interface BGP, including the
   interface-name forms of `show ip bgp neighbor`, `show ipv6 bgp neighbor`, and
   `config bgp shutdown|startup neighbor`.
@@ -44,13 +44,14 @@ required link mode instead of substituting another path.
 - **SONiC:** The minigraph still describes the numbered topology. The golden
   CONFIG_DB overrides the complete `BGP_NEIGHBOR` and `INTERFACE` tables, plus
   the `PORT` table that their references need. Always load the minigraph with
-  the override.
+  the override. Where deployment loads the minigraph once before generating the
+  golden config, it uses `config load_minigraph -n` for these topologies.
 
 ### Routing policy on the cEOS neighbors
 
 | Topology | Neighbor | Additional configuration | Reason |
 | --- | --- | --- | --- |
-| `lma_unnumber` | Both UMA | Loopbacks tagged with `8075:316`, `send-community`, static dual-stack defaults redistributed into BGP | LMA accepts the UMA Loopbacks by community and needs an upstream default |
+| `lma_unnumber` | Both UMA | Loopbacks tagged with `8075:316`, `send-community`, static dual-stack defaults redistributed into BGP | Some images accept UMA Loopbacks only with this community; LMA also needs an upstream default |
 | `uma_unnumber` | RWA, MB | Static dual-stack defaults redistributed into BGP | UMA needs an upstream default |
 | `ft2-cpo-16_unnumber` | All LT2 | `allowas-in 1` and an inbound AS-path filter that accepts only routes originated by the FT2 or LT2 member AS | All LT2 share one member AS and advertise the same synthetic prefixes |
 
@@ -97,7 +98,8 @@ The test checks, for IPv4 and IPv6:
    actual link-local address on the correct interface, and the interface-name
    neighbor query returns only that neighbor. An unknown interface is rejected.
 3. For the representative paths below, routes propagate with the expected next
-   hops, and 20 of 20 source-specific Loopback pings succeed in each direction.
+   hops. After the first reply shows that forwarding is ready, 20 of 20
+   source-specific Loopback pings must succeed in each direction.
 4. In confederations, the presented AS and exported AS paths are correct.
 5. One unnumbered neighbor is shut down by interface name. Its routes are
    withdrawn while the link and all other sessions stay up. After startup, all
@@ -111,9 +113,13 @@ The test checks, for IPv4 and IPv6:
 | FT2 | FT2 to LT2 | Unnumbered; numbered |
 | FT2 | LT2 to LT2 | Unnumbered / unnumbered, unnumbered / numbered |
 
-Each path uses the first peer, by name, of the required role and link mode. At
-the LMA and UMA confederation boundary, an endpoint can reach the other Loopback
-through a default route only if that route points to the DUT.
+Each path uses the first peer, by name, of the required role and link mode.
+
+At the LMA and UMA confederation boundary, some images apply an outbound policy
+that advertises only the default route and the DUT's own Loopback. The test
+evaluates the DUT's outbound route-map for each peer. If the policy permits the
+Loopback, it must be advertised with the correct AS path. Only if the policy
+withholds it may the peer use a default route, which must point to the DUT.
 
 The test does not cover forwarding on every link, physical link failures,
 reboot or configuration reload, throughput, or direct ASIC table inspection.

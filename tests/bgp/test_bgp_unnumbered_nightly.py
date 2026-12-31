@@ -75,7 +75,7 @@ def _uses_link_local(path, interface, address):
     peer_interface = path.get("peer", {}).get("interface")
     return peer_interface in (None, interface) and any(
         hop.get("ip") and _address(hop["ip"]) == address
-        and hop.get("interfaceName", peer_interface) == interface
+        and hop.get("interface", peer_interface) == interface
         for hop in path.get("nexthops", [])
     )
 
@@ -119,6 +119,9 @@ def _admin_cycle(dut, peer, baseline, verify):
             for version, prefix in prefixes.items()
         )
 
+    def restored():
+        return _established(dut) == baseline
+
     def link_up():
         flags = json.loads(_command(dut, "ip", "-j", "link", "show", "dev", interface))[0]["flags"]
         return {"UP", "LOWER_UP"} <= set(flags)
@@ -131,7 +134,7 @@ def _admin_cycle(dut, peer, baseline, verify):
         pytest_assert(link_up(), f"BGP shutdown also brought down {interface}")
     finally:
         _command(dut, "sudo", "config", "bgp", "startup", "neighbor", interface)
-        pytest_assert(wait_until(TIMEOUT, INTERVAL, 0, lambda: _established(dut) == baseline),
+        pytest_assert(wait_until(TIMEOUT, INTERVAL, 0, restored),
                       f"{interface}: BGP startup did not restore the original established sessions")
         verify()
 

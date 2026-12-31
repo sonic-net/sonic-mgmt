@@ -6,7 +6,7 @@ from runpy import run_path
 
 import pytest
 import yaml
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 
 ANSIBLE = Path(__file__).resolve().parents[3] / "ansible"
@@ -16,7 +16,8 @@ render_sonic = run_path(str(ANSIBLE / "module_utils" / "bgp_unnumbered.py"))["un
 
 def _render_eos_template(base, profile, topology, name):
     templates = ANSIBLE / "roles" / "eos" / "templates"
-    env = Environment(loader=FileSystemLoader(templates), trim_blocks=True, keep_trailing_newline=True)
+    env = Environment(loader=FileSystemLoader(templates), autoescape=select_autoescape(),
+                      trim_blocks=True, keep_trailing_newline=True)
     env.filters.update({
         "bool": bool,
         "ansible.utils.ipaddr": lambda value, _: str(ipaddress.ip_interface(value).ip),

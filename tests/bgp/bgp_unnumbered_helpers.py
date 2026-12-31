@@ -113,8 +113,8 @@ def _route_uses_peer(route, peer):
                 hop.get("ip") and _address(hop["ip"]).version == 6
                 and _address(hop["ip"]).is_link_local
                 and (
-                    hop.get("interfaceName") == interface
-                    or hop.get("interfaceName") is None and peer_interface == interface
+                    hop.get("interface") == interface
+                    or hop.get("interface") is None and peer_interface == interface
                 )
                 for hop in path.get("nexthops", [])
             )
@@ -215,6 +215,19 @@ def _eos_default_uses_dut(peer, prefix):
     return _eos_vias_use_dut(peer, vias, _dut_next_hops(peer, version))
 
 
+def _export_withheld(duthost, recipient, prefix, version):
+    """Return whether the DUT's outbound policy, rather than a fault, keeps a selected prefix from a peer."""
+    key = recipient["keys"][version]
+    neighbor = _vtysh_json(duthost, "show bgp neighbors {} json".format(key))
+    pytest_assert(key in neighbor, "Cannot read the outbound policy toward {}".format(recipient["name"]))
+    policy = neighbor[key].get("addressFamilyInfo", {}).get(_af(version), {}).get("routeMapForOutgoingAdvertisements")
+    if not policy:
+        return False
+    permitted = _vtysh_json(duthost, "show bgp ipv{} unicast route-map {} json".format(version, policy))
+    pytest_assert("routes" in permitted, "Cannot evaluate route-map {}: {}".format(policy, permitted))
+    return prefix not in permitted["routes"]
+
+
 def _routes_ready(duthost, peers, version, scenario="plain"):
     if not _sessions_ready(duthost, peers, version):
         return False
@@ -230,12 +243,14 @@ def _routes_ready(duthost, peers, version, scenario="plain"):
                 version, recipient["keys"][version],
             ),
         ).get("advertisedRoutes", {})
+        # A default route alone cannot tell a policy decision from a broken export, so check the policy first.
         if (prefix not in advertised and scenario == "confed_boundary"
-                and _eos_route_entry(recipient, prefix) is None):
+                and _export_withheld(duthost, recipient, prefix, version)):
             if not _eos_default_uses_dut(recipient, prefix):
                 logger.info("%s has no default route through DUT for %s", recipient["name"], prefix)
                 return False
-            logger.info("%s reaches %s via a default route through DUT", recipient["name"], prefix)
+            logger.info("DUT policy withholds %s from %s, which uses a default route through DUT",
+                        prefix, recipient["name"])
             continue
         if prefix not in advertised or not _eos_uses_dut(recipient, prefix):
             logger.info("Prefix %s has not propagated through DUT to %s", prefix, recipient["name"])
@@ -491,15 +506,10 @@ def check_loopback_reachability(duthost, unnumbered_transit, ip_version):
         "Required Loopback routes or next hops were not ready before testing traffic",
     )
     for source, destination in (peers, peers[::-1]):
-        source_ip = source["loopbacks"][ip_version][0]
-        destination_ip = destination["loopbacks"][ip_version][0]
-        command = "ping {}{} source {} repeat {}".format(
-            "ipv6 " if ip_version == 6 else "", destination_ip, source_ip, PING_COUNT,
+        _check_eos_ping(
+            source, destination["loopbacks"][ip_version][0], ip_version,
+            "{} -> {}".format(source["name"], destination["name"]),
         )
-        result = source["host"].eos_command(commands=[command])
-        pytest_assert(not result.get("failed"), "Ping command failed: {}".format(result))
-        output = result["stdout"][0]
-        _assert_ping_statistics(output, "{} -> {}".format(source["name"], destination["name"]))
 
 
 def check_direct_reachability(duthost, view, dut_loopback, version):
@@ -532,26 +542,42 @@ def check_direct_reachability(duthost, view, dut_loopback, version):
             peer["name"], version, peer_prefix, dut_prefix,
         ),
     )
-    result = duthost.command(
-        argv=["ping", "-{}".format(version), "-I", dut_ip, "-c", str(PING_COUNT), "-W", "1", peer_ip],
-        module_ignore_errors=True,
-    )
-    _assert_ping_statistics(result.get("stdout", ""), "DUT -> {}".format(peer["name"]))
-    reply = peer["host"].eos_command(commands=[
-        "ping {}{} source {} repeat {}".format("ipv6 " if version == 6 else "", dut_ip, peer_ip, PING_COUNT),
-    ])
-    pytest_assert(not reply.get("failed"), "Ping command failed: {}".format(reply))
-    _assert_ping_statistics(reply["stdout"][0], "{} -> DUT".format(peer["name"]))
+
+    def ping_from_dut(count):
+        return duthost.command(
+            argv=["ping", "-{}".format(version), "-I", dut_ip, "-c", str(count), "-W", "1", peer_ip],
+            module_ignore_errors=True,
+        ).get("stdout", "")
+
+    _check_ping(ping_from_dut, "DUT -> {}".format(peer["name"]))
+    _check_eos_ping(peer, dut_ip, version, "{} -> DUT".format(peer["name"]))
     if view["confed"]:
         _check_confed_export(view["confed"], peer, dut_prefix)
 
 
-def _assert_ping_statistics(output, direction):
-    statistics = re.search(r"(\d+) packets transmitted,\s*(\d+)(?: packets)? received", output)
+def _check_eos_ping(source, destination_ip, version, direction):
+    def ping(count):
+        result = source["host"].eos_command(commands=["ping {}{} source {} repeat {}".format(
+            "ipv6 " if version == 6 else "", destination_ip, source["loopbacks"][version][0], count,
+        )])
+        pytest_assert(not result.get("failed"), "Ping command failed: {}".format(result))
+        return result["stdout"][0]
+
+    _check_ping(ping, direction)
+
+
+def _check_ping(ping, direction):
+    """Wait for one reply, because BGP can be ready before the FIB, then require every reply."""
+    def complete(output, count):
+        statistics = re.search(r"(\d+) packets transmitted,\s*(\d+)(?: packets)? received", output)
+        return bool(statistics) and statistics.groups() == (str(count), str(count))
+
     pytest_assert(
-        statistics and int(statistics.group(1)) == PING_COUNT and int(statistics.group(2)) == PING_COUNT,
-        "{} failed source-specific ping: {}".format(direction, output),
+        wait_until(TIMEOUT, INTERVAL, 0, lambda: complete(ping(1), 1)),
+        "{} never replied to a source-specific ping".format(direction),
     )
+    output = ping(PING_COUNT)
+    pytest_assert(complete(output, PING_COUNT), "{} failed source-specific ping: {}".format(direction, output))
 
 
 def check_confed_as_presentation(duthost, unnumbered_transit, ip_version):
@@ -575,9 +601,7 @@ def check_confed_path_propagation(duthost, unnumbered_transit, ip_version):
     )
     for origin, recipient in (peers, peers[::-1]):
         prefix = origin["loopbacks"][ip_version][1]
-        if scenario == "confed_boundary" and _eos_route_entry(recipient, prefix) is None:
-            pytest_assert(_eos_default_uses_dut(recipient, prefix),
-                          "{} no longer reaches {} via the DUT default route".format(recipient["name"], prefix))
+        if scenario == "confed_boundary" and _export_withheld(duthost, recipient, prefix, ip_version):
             continue
         _check_confed_export(confed, recipient, prefix)
 

@@ -49,14 +49,17 @@ def test_shared_member_scenario_requires_one_common_peer_as(asns, valid):
             namespace["_validate_scenario"]("confed_shared_member", dut, peers)
 
 
-@pytest.mark.parametrize("fault", [None, "not-selected", "not-advertised", "not-received", "dut-loss", "peer-loss"])
+@pytest.mark.parametrize("fault", [
+    None, "not-selected", "not-advertised", "not-received", "dut-loss", "peer-loss", "dut-unreachable",
+])
 def test_direct_check_covers_routes_and_ping_in_both_directions(fault):
-    names = {"check_direct_reachability", "_assert_ping_statistics"}
+    names = {"check_direct_reachability", "_check_eos_ping", "_check_ping"}
     nodes = [node for node in ast.parse(MODULE.read_text()).body
              if isinstance(node, ast.FunctionDef) and node.name in names]
 
-    def ping(loss):
-        return f"20 packets transmitted, {19 if loss else 20} received"
+    def ping(count, loss):
+        received = 0 if fault == "dut-unreachable" else count - (loss and count > 1)
+        return f"{count} packets transmitted, {received} received"
 
     advertised = {} if fault == "not-advertised" else {"fc00:1::/64": {}}
     export = Mock()
@@ -68,8 +71,10 @@ def test_direct_check_covers_routes_and_ping_in_both_directions(fault):
         "_eos_uses_dut": Mock(return_value=fault != "not-received"), "_check_confed_export": export,
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MODULE), "exec"), namespace)
-    host = Mock(eos_command=Mock(return_value={"stdout": [ping(fault == "peer-loss")]}))
-    dut = Mock(command=Mock(return_value={"rc": 0, "stdout": ping(fault == "dut-loss")}))
+    host = Mock(eos_command=Mock(side_effect=lambda commands: {
+        "stdout": [ping(int(commands[0].split()[-1]), fault == "peer-loss")]}))
+    dut = Mock(command=Mock(side_effect=lambda argv, **_: {
+        "stdout": ping(int(argv[argv.index("-c") + 1]), fault == "dut-loss")}))
     peer = {"name": "peer", "host": host, "keys": {6: "Ethernet0"},
             "loopbacks": {6: ("2001:db8::1", "2001:db8::1/128")}}
     view = {"peers": [peer], "confed": {"member": 65001}}
@@ -79,11 +84,12 @@ def test_direct_check_covers_routes_and_ping_in_both_directions(fault):
 
     if fault is None:
         check()
-        host.eos_command.assert_called_once_with(
-            commands=["ping ipv6 fc00:1::32 source 2001:db8::1 repeat 20"])
+        assert [call.kwargs["commands"] for call in host.eos_command.call_args_list] == [
+            [f"ping ipv6 fc00:1::32 source 2001:db8::1 repeat {count}"] for count in (1, 20)]
         export.assert_called_once_with(view["confed"], peer, "fc00:1::/64")
         return
-    message = {"dut-loss": "DUT -> peer failed", "peer-loss": "peer -> DUT failed"}.get(fault, "not exchanged")
+    message = {"dut-loss": "DUT -> peer failed", "peer-loss": "peer -> DUT failed",
+               "dut-unreachable": "DUT -> peer never replied"}.get(fault, "not exchanged")
     with pytest.raises(pytest.fail.Exception, match=message):
         check()
 
@@ -141,7 +147,7 @@ def test_frr_peer_interface_without_nexthop_interface(route_uses_peer, route, pe
 def test_explicit_nexthop_interface_remains_supported(route_uses_peer, route, peer):
     del route["paths"][0]["peer"]["interface"]
     for nexthop in route["paths"][0]["nexthops"]:
-        nexthop["interfaceName"] = "Ethernet0"
+        nexthop["interface"] = "Ethernet0"
     assert route_uses_peer(route, peer)
 
 
@@ -153,13 +159,13 @@ def test_missing_interface_evidence_is_rejected(route_uses_peer, route, peer):
 def test_conflicting_peer_interface_is_rejected(route_uses_peer, route, peer):
     route["paths"][0]["peer"]["interface"] = "Ethernet4"
     for nexthop in route["paths"][0]["nexthops"]:
-        nexthop["interfaceName"] = "Ethernet0"
+        nexthop["interface"] = "Ethernet0"
     assert not route_uses_peer(route, peer)
 
 
 def test_conflicting_nexthop_interface_is_rejected(route_uses_peer, route, peer):
     for nexthop in route["paths"][0]["nexthops"]:
-        nexthop["interfaceName"] = "Ethernet4"
+        nexthop["interface"] = "Ethernet4"
     assert not route_uses_peer(route, peer)
 
 
@@ -186,11 +192,30 @@ def test_identical_link_local_on_other_interface_is_rejected(route_uses_peer, ro
     assert route_uses_peer(route, peer)
 
 
+@pytest.mark.parametrize("policy, permitted, withheld", [
+    (None, None, False),
+    ("TO_PEER", {"0.0.0.0/0": [], "192.0.2.9/32": []}, True),
+    ("TO_PEER", {"0.0.0.0/0": [], "198.51.100.1/32": []}, False),
+])
+def test_export_is_withheld_only_by_the_outbound_policy(policy, permitted, withheld):
+    nodes = [node for node in ast.parse(MODULE.read_text()).body
+             if isinstance(node, ast.FunctionDef) and node.name in ("_af", "_export_withheld")]
+    family = {} if policy is None else {"routeMapForOutgoingAdvertisements": policy}
+    replies = {
+        "show bgp neighbors Ethernet0 json": {"Ethernet0": {"addressFamilyInfo": {"ipv4Unicast": family}}},
+        "show bgp ipv4 unicast route-map TO_PEER json": {"routes": permitted},
+    }
+    namespace = {"pytest_assert": _fail, "_vtysh_json": lambda _, command: replies[command]}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MODULE), "exec"), namespace)
+    recipient = {"name": "peer", "keys": {4: "Ethernet0"}}
+    assert namespace["_export_withheld"](None, recipient, "198.51.100.1/32", 4) is withheld
+
+
 @pytest.mark.parametrize(("scenario", "missing", "ready"), [
     ("confed_boundary", "external-export", True),
     ("confed_boundary", "external-default", False),
     ("confed_boundary", "external-exact-next-hop", False),
-    ("confed_boundary", "external-exact-not-advertised", False),
+    ("confed_boundary", "external-export-not-withheld", False),
     ("confed_boundary", "internal-export", True),
     ("confed_boundary", "both-exports", True),
     ("confed_boundary", "both-exports-wrong-internal-default", False),
@@ -211,7 +236,7 @@ def test_boundary_exact_export_takes_precedence_over_default(scenario, missing, 
     internal["unnumbered"] = True
     no_internal_export = missing in ("internal-export", "both-exports", "both-exports-wrong-internal-default")
     no_external_export = missing in (
-        "external-export", "external-default", "external-exact-not-advertised",
+        "external-export", "external-default", "external-export-not-withheld",
         "both-exports", "both-exports-wrong-internal-default",
     )
 
@@ -229,7 +254,7 @@ def test_boundary_exact_export_takes_precedence_over_default(scenario, missing, 
     namespace = {
         "_sessions_ready": Mock(return_value=True), "_vtysh_json": Mock(side_effect=vtysh),
         "_route_uses_peer": lambda route, peer: bool(route["paths"]), "_eos_uses_dut": eos_uses_dut,
-        "_eos_route_entry": Mock(return_value={} if missing == "external-exact-not-advertised" else None),
+        "_export_withheld": Mock(return_value=missing != "external-export-not-withheld"),
         "_eos_default_uses_dut": default_uses_dut,
         "logger": Mock(),
     }
