@@ -134,6 +134,7 @@ tests/transceiver/
 │   │                                        #   repo helpers (tests/common/reboot.py, config_reload) — never inlined
 │   ├── db_helpers.py                        # CONFIG_DB, STATE_DB, APPL_DB query wrappers
 │   ├── dmesg_helpers.py                     # dmesg watermark + cumulative error scan (caller passes grep pattern)
+│   ├── syslog_helpers.py                    # syslog line watermark + scan of lines logged since it (caller passes pattern)
 │   ├── cli_helpers.py                       # CLI command wrappers (sfputil, config interface)
 │   ├── cli_parser_helper.py                 # CLI output parsers: presence / hexdump / read-eeprom (+ RC_FAILURE);
 │   │                                        #   baseline parse_eeprom remains in utils/cli_parser_helper.py
@@ -203,6 +204,8 @@ tests/transceiver/
 │   │
 │   ├── event_handling/
 │   │   ├── __init__.py
+│   │   ├── conftest.py                      # Autouse fixture requests presence_verified, gold_fw_verified,
+│   │   │                                    #   links_verified
 │   │   ├── test_transceiver_reset.py        # TC 1: Transceiver reset validation
 │   │   ├── test_low_power_mode.py           # TC 2-3: Low power mode tests
 │   │   ├── test_tx_disable.py               # TC 4: Tx disable DataPath validation
@@ -290,10 +293,11 @@ tests/transceiver/
 │  state_management.py      │  │                        presence/gold_fw) │
 │  db_helpers.py            │  │  dom/conftest.py     — requests presence,│
 │  dmesg_helpers.py         │  │                        gold_fw, links    │
-│  cli_helpers.py           │  │  system/conftest.py  — requests presence,│
-│  cli_parser_helper.py     │  │                        gold_fw, links    │
-│  cmis_helper.py           │  │  cdb_fw/conftest.py  — requests presence,│
-│  eeprom_decode.py         │  │                        links             │
+│  syslog_helpers.py        │  │  system/conftest.py  — requests presence,│
+│  cli_helpers.py           │  │                        gold_fw, links    │
+│  cli_parser_helper.py     │  │  cdb_fw/conftest.py  — requests presence,│
+│  cmis_helper.py           │  │                        links             │
+│  eeprom_decode.py         │  │                                          │
 └──────────┬────────────────┘  └──────────────────┬───────────────────────┘
            │ uses                                 │ uses
            ▼                                      ▼
