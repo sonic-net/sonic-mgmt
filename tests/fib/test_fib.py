@@ -728,6 +728,10 @@ def test_ipinip_hash(add_default_route_to_dut, duthost, duthosts,               
                                             duts_running_config_facts,
                                             duts_minigraph_facts,
                                             tbinfo, request)
+
+    outer_ipver = "ipv6" if is_ipv6_only_topology(tbinfo) else "ipv4"
+    skip_if_no_ecmp_to_hash_over(ptfhost, fib_files, outer_ipver)
+
     timestamp = datetime.now().strftime('%Y-%m-%d-%H:%M:%S')
     log_file = "/tmp/hash_test.IPinIPHashTest.{}.{}.log".format(
         ipver, timestamp)
@@ -893,6 +897,10 @@ def test_nvgre_hash(add_default_route_to_dut, duthost, duthosts,                
 
     fib_files = fib_info_files_per_function(duthosts, ptfhost, duts_running_config_facts, duts_minigraph_facts,
                                             tbinfo, request)
+
+    outer_ipver = nvgre_ipver.split('-', 1)[0]
+    skip_if_no_ecmp_to_hash_over(ptfhost, fib_files, outer_ipver)
+
     # For NVGRE, default hash key is inner 5-tuple.
     # Due to current limitation, NVGRE hash keys are updated for different vendors.
     # Hash-key will be updated once we get the full support.
