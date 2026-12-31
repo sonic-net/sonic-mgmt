@@ -495,6 +495,8 @@ def configure_unnumbered_bgp(request, setup_info):
     intf_type = param.replace('-frrtest', '')
 
     duthost = setup_info['duthost']
+    if not stop_bgpcfgd and duthost.get_frr_mgmt_framework_config():
+        pytest.skip("FRR management framework enabled; frrcfgd ignores the BGP_NEIGHBOR|<interface> key used here")
     neigh_host = setup_info['neigh_host']
     portchannel = setup_info['portchannel']
     dut_asn = setup_info['dut_asn']
