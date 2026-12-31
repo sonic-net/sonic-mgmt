@@ -45,7 +45,7 @@ class ForwardingState(object):
 
 
 GRPC_CLIENT_TIMEOUT_MAX = 60
-NIC_SIMULATOR_READY_TIMEOUT = 180
+NIC_SIMULATOR_READY_TIMEOUT = 330
 
 
 def call_grpc(func, args=None, kwargs=None, timeout=5, retries=3, ignore_errors=False):
