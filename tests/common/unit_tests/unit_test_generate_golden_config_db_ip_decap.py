@@ -23,6 +23,8 @@ def _load_golden_module():
     module_utils = types.ModuleType("ansible.module_utils")
     basic = types.ModuleType("ansible.module_utils.basic")
     basic.AnsibleModule = object
+    bgp_unnumbered = types.ModuleType("ansible.module_utils.bgp_unnumbered")
+    bgp_unnumbered.unnumbered_tables = None
     smartswitch_utils = types.ModuleType("ansible.module_utils.smartswitch_utils")
     smartswitch_utils.smartswitch_hwsku_config = {}
     smartswitch_utils.smartswitch_vlan_config = {}
@@ -41,6 +43,7 @@ def _load_golden_module():
         "ansible": ansible,
         "ansible.module_utils": module_utils,
         "ansible.module_utils.basic": basic,
+        "ansible.module_utils.bgp_unnumbered": bgp_unnumbered,
         "ansible.module_utils.smartswitch_utils": smartswitch_utils,
         "sonic_py_common": sonic_py_common,
         "sonic_py_common.device_info": device_info,

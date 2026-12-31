@@ -850,6 +850,11 @@ def pytest_addoption(parser):
     """
 
     parser.addoption(
+        "--bgp-unnumbered-ceos-docker",
+        action="store_true",
+        help="Run the unnumbered nightly EOS commands through docker exec on the inventory VM host",
+    )
+    parser.addoption(
         "--bgp_suppress_fib_pending",
         action="store_true",
         dest="bgp_suppress_fib_pending",

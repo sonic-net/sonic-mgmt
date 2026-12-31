@@ -190,9 +190,14 @@ class TopologyValidator(GlobalValidator):
             # This is not necessarily an error - some topologies might not use swroles
             return
 
+        template_topo = topo_name
+        if topo_name.endswith("_unnumber") and topology_data.get("bgp_unnumbered_peers"):
+            # These cEOS profiles render interface peers from the base topology's templates.
+            template_topo = topo_name.split("_", 1)[0]
+
         # Validate template files exist for each swrole
         for swrole in swroles:
-            template_filename = f"{topo_name}-{swrole}.j2"
+            template_filename = f"{template_topo}-{swrole}.j2"
             template_path = self.templates_path / template_filename
 
             if not template_path.exists():

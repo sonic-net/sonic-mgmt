@@ -136,6 +136,28 @@ stages:
         python3 -m pytest -q -p no:cacheprovider .azure-pipelines/impacted_area_testing
       displayName: "Run impacted area unit tests"
 
+  # The mixed BGP unnumbered topologies are copies of their base topologies. Run on every PR so that
+  # a change to a base topology or shared EOS template cannot silently leave them out of date.
+  - job: bgp_unnumbered_unit_tests
+    displayName: "BGP unnumbered unit tests"
+    timeoutInMinutes: 10
+    continueOnError: false
+    pool: sonic-ubuntu-1c
+    steps:
+    - checkout: self
+      clean: true
+
+    - script: |
+        set -euo pipefail
+        sudo uv pip install --system pytest PyYAML jinja2 ansible-core
+        python3 -m pytest -q -p no:cacheprovider --noconftest --import-mode=importlib \
+          -o log_format='%(message)s' \
+          tests/common/unit_tests/unit_test_bgp_unnumbered_topologies.py \
+          tests/bgp/unit_tests/unit_test_bgp_facts.py \
+          tests/bgp/unit_tests/unit_test_bgp_unnumbered_neighbors.py \
+          tests/bgp/unit_tests/unit_test_bgp_unnumbered_routes.py
+      displayName: "Run BGP unnumbered unit tests"
+
   - job: static_analysis
     displayName: "Static Analysis"
     timeoutInMinutes: 10

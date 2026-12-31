@@ -226,6 +226,18 @@ router bgp {{ conv_config['bgp']['asn'] }}
  exit
     {% endfor %}
 {% else %}
+{# LT2 peers share a member AS and advertise the same synthetic routes. From FT2, accept only routes
+   originated by FT2 or an LT2 (Loopbacks); accepting the synthetic ones back makes peers oscillate. #}
+{% set mixed_ft2 = topo | default('') == 'ft2-cpo-16_unnumber' %}
+{% if mixed_ft2 %}
+{% for origin in [host['bgp']['asn']] + (host['bgp']['peers'].keys() | list) %}
+ip as-path access-list FT2_LT2_ORIGIN permit _{{ origin }}_$
+{% endfor %}
+!
+route-map FROM_FT2 permit 10
+ match as-path FT2_LT2_ORIGIN
+!
+{% endif %}
 router bgp {{ host['bgp']['asn'] }}
  vrf MGMT
   rd 1:1
@@ -242,6 +254,10 @@ router bgp {{ host['bgp']['asn'] }}
  neighbor {{ remote_ip }} remote-as {{ asn }}
  neighbor {{ remote_ip }} description {{ asn }}
  neighbor {{ remote_ip }} next-hop-self
+{% if mixed_ft2 %}
+ neighbor {{ remote_ip }} allowas-in 1
+ neighbor {{ remote_ip }} route-map FROM_FT2 in
+{% endif %}
 {# set LT2/FT2 as reflector to advertise route to DUT #}
 {% if props.swrole is defined and props.swrole in ("lowerspine", "fabricspine") and host['bgp']['confed_asn'] is not defined %}
  neighbor {{ remote_ip }} route-reflector-client
