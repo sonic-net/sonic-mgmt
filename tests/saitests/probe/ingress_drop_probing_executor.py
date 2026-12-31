@@ -185,6 +185,11 @@ class IngressDropProbingExecutor:
                     self.ptftest.buffer_ctrl.hold_buffer([dst_port])     # Simulate congestion condition
                     time.sleep(PORT_TX_CTRL_DELAY)
 
+                # Restore the buffers of earlier PGs before the baseline. In port_drop mode, all PGs of a port share
+                # one counter, so a drop during the restoration would count for the PG under test.
+                if value > 0 and self.ptftest.buffer_ctrl.restore_buffers():
+                    time.sleep(PFC_TRIGGER_DELAY)
+
                 # ===== Step 2: Baseline measurement =====
                 if self.counter_mode == 'pg_drop':
                     # Level 1: Per-PG drop counter via sai_thrift_read_pg_drop_counters

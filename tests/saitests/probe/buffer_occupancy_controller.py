@@ -227,13 +227,28 @@ class BufferOccupancyController:
         log_message(f"Persisted buffer: expected={count}, actual={actual} "
                     f"(port {src_port_id}->{dst_port_id}, keys={traffic_keys})")
 
+    def restore_buffers(self) -> bool:
+        """
+        Restore the persisted buffer states now instead of with the next send_traffic call.
+
+        Call this before reading a baseline counter. Otherwise, packets that are dropped during the restoration
+        are counted for the traffic under test.
+
+        Returns:
+            bool: True if packets were sent, so that the counters need time to settle
+        """
+        return self._auto_restore_buffers()
+
     # ========== Internal Methods ==========
 
-    def _auto_restore_buffers(self) -> None:
+    def _auto_restore_buffers(self) -> bool:
         """
         Automatically restore buffer gaps between expected and actual cached packets.
 
         For each flow where actual < expected, send additional packets to restore the gap.
+
+        Returns:
+            bool: True if a gap was found
         """
         restoration_needed = []
         for key, expected in self._expected_cached_packets.items():
@@ -269,3 +284,5 @@ class BufferOccupancyController:
                 else:
                     log_message(f"  WARNING: Skip recording restoration - port {item['dst_port']} "
                                 f"TX is enabled (buffer drained)")
+
+        return bool(restoration_needed)
