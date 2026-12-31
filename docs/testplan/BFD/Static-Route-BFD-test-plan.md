@@ -5,6 +5,8 @@
 | Rev | Date       | Author | Change Description           |
 | --- | ---------- | ------ | ---------------------------- |
 | 0.1 | 12/05/2026 | Khozema Miyaji | Initial version of test plan |
+| 0.2 | 12/19/2026 | Khozema Miyaji | The `APPL_DB` table written by `staticroutebfd` is `STATIC_ROUTE`, not `STATIC_ROUTE_TABLE` |
+| 0.3 | 12/21/2026 | Khozema Miyaji | Add N8 (on the hardware path, a removed BFD session leaves its next hops marked down, [sonic-net/sonic-buildimage#31853](https://github.com/sonic-net/sonic-buildimage/issues/31853)), and the current-master behavior with N8 to TC-2.2 and TC-2.3 |
 
 ## Table of Contents
 
@@ -33,7 +35,7 @@
 | BFD | Bidirectional Forwarding Detection (RFC 5880) |
 | Static route BFD | A `STATIC_ROUTE` entry with `bfd` set to `true`. Each next hop is monitored by a BFD session, and only next hops with an Up session are installed |
 | staticroutebfd | The process in the `bgp` container that owns static routes with `bfd` set to `true` (sonic-buildimage `src/sonic-bgpcfgd/staticroutebfd/main.py`) |
-| StaticRouteMgr | The bgpcfgd manager that renders static routes into FRR (`bgpcfgd/managers_static_rt.py`). One instance reads `CONFIG_DB STATIC_ROUTE`, and one reads `APPL_DB STATIC_ROUTE_TABLE` (`bgpcfgd/main.py`) |
+| StaticRouteMgr | The bgpcfgd manager that renders static routes into FRR (`bgpcfgd/managers_static_rt.py`). One instance reads `CONFIG_DB STATIC_ROUTE`, and one reads `APPL_DB STATIC_ROUTE` (`bgpcfgd/main.py`) |
 | HW path | BFD sessions created in the ASIC by orchagent `BfdOrch`, used when SAI reports BFD offload support |
 | Software path | BFD sessions run by FRR `bfdd`, used when SAI reports no BFD offload. `BfdOrch` writes them to `STATE_DB BFD_SOFTWARE_SESSION_TABLE` |
 | Hold state | The state of a route whose `bfd` field changed from `false` to `true`. The route keeps its full next-hop list until the first BFD session comes up (`bfd_nh_hold`) |
@@ -73,7 +75,7 @@ This plan covers these gaps:
 | # | Gap |
 | - | --- |
 | G1 | No static route BFD test on T0 or T1, or on a single-ASIC device. |
-| G2 | No check of the session fields that `staticroutebfd` writes (key, `local_addr`, timers) or of the `APPL_DB STATIC_ROUTE_TABLE` entry it writes. |
+| G2 | No check of the session fields that `staticroutebfd` writes (key, `local_addr`, timers) or of the `APPL_DB STATIC_ROUTE` entry it writes. |
 | G3 | No test of the runtime change of the `bfd` field, including the hold state. |
 | G4 | No test of a BFD session shared by several static routes, of next-hop list updates, or of a non-default VRF. |
 | G5 | No test of IPv6 next hops. |
@@ -104,7 +106,7 @@ This plan covers these gaps:
 
 This section describes the behavior on master that the test cases check, and names its source.
 
-**Ownership of a static route.** StaticRouteMgr (CONFIG_DB) skips a route with `bfd` set to `true` (`managers_static_rt.py`, `set_handler`). `staticroutebfd` handles it and writes the route to `APPL_DB STATIC_ROUTE_TABLE`. StaticRouteMgr (APPL_DB) then renders that entry into FRR.
+**Ownership of a static route.** StaticRouteMgr (CONFIG_DB) skips a route with `bfd` set to `true` (`managers_static_rt.py`, `set_handler`). `staticroutebfd` handles it and writes the route to `APPL_DB STATIC_ROUTE`. StaticRouteMgr (APPL_DB) then renders that entry into FRR.
 
 **BFD session per next hop.** For each next hop, `staticroutebfd` writes `APPL_DB BFD_SESSION_TABLE:<nexthop-vrf>:default:<nexthop>` with these fields (`BFD_DEFAULT_CFG` in `main.py`, and `vars.py`):
 
@@ -124,7 +126,7 @@ The DUT timers are constants in `vars.py`. They cannot be configured. The sessio
 
 **Local address.** `staticroutebfd` learns interface addresses from `CONFIG_DB INTERFACE` and `PORTCHANNEL_INTERFACE` (`prepare_selector`), and from `LOOPBACK_INTERFACE` during `reconciliation` only. It keeps one address per family per interface (`interface_set_handler`), so a second address of the same family replaces the first. If the interface has no address of that family, the session is put in a pending table and is created when an address is added (`update_bfd_pending`).
 
-**Route entry.** `staticroutebfd` writes `APPL_DB STATIC_ROUTE_TABLE:<vrf>:<prefix>` (`reconstruct_static_route_config`):
+**Route entry.** `staticroutebfd` writes `APPL_DB STATIC_ROUTE:<vrf>:<prefix>` (`reconstruct_static_route_config`). The `APPL_DB` table is `STATIC_ROUTE` (`STATIC_ROUTE_TABLE_NAME` in `staticroutebfd/main.py`, and the table of StaticRouteMgr (APPL_DB) in `bgpcfgd/main.py`), not `STATIC_ROUTE_TABLE`:
 
 - `nexthop`, `ifname`, `nexthop-vrf`, `distance`, and `blackhole` contain only the entries of the next hops whose session is Up, in the configured order.
 - The `bfd` field is not written.
@@ -154,6 +156,7 @@ These notes describe behavior on master that the test cases expose. The related 
 | N5 | On the software path, `BfdMgr.get_def_res_fields()` sets `passive-mode`, and clears it only when `type` is `async_active`. `staticroutebfd` does not set `type`, so FRR runs the session in passive mode. Two SONiC devices that use static route BFD toward each other never start the session. Issue: [sonic-net/sonic-buildimage#31418](https://github.com/sonic-net/sonic-buildimage/issues/31418). | TC-6.1 |
 | N6 | On the software path, `caclmgrd` adds the BFD accept rule only after a `SET` in `STATE_DB BFD_SESSION_TABLE` ([sonic-net/sonic-host-services#538](https://github.com/sonic-net/sonic-host-services/issues/538), fix in review: [sonic-net/sonic-host-services#542](https://github.com/sonic-net/sonic-host-services/pull/542)). Without a HW session, BFD packets to the DUT test address hit the ip2me drop rules, and the FRR session stays Down even with an active peer. | TC-6.1 |
 | N7 | `bfd_state_set_handler` removes a next hop only when `state` is `Down`. When the peer signals AdminDown, `BfdOrch` reports `Admin_Down`, and the next hop stays installed. RFC 5882 section 3.2 says that a client with no independent means of liveness detection, such as a static route, SHOULD assume the semantics of Down when the local or remote session state changes to AdminDown. Issue: [sonic-net/sonic-buildimage#31419](https://github.com/sonic-net/sonic-buildimage/issues/31419). | TC-1.9 |
+| N8 | On the hardware path, `BfdOrch::create_bfd_session` reports a new session Down, and `NeighOrch::updateNextHop` sets `NHFLAGS_IFDOWN` on every next hop with the peer address. `BfdOrch::remove_bfd_session` does not clear it. After a session is removed, its next hop stays out of every ECMP group (also the BGP ones), and a route whose next hops are all marked is not programmed in ASIC_DB until the interface goes oper down and up. Issue: [sonic-net/sonic-buildimage#31853](https://github.com/sonic-net/sonic-buildimage/issues/31853). | TC-2.2, TC-2.3 |
 
 ## Preconditions
 
@@ -326,7 +329,7 @@ The testbed announces a default route to the DUT through the other neighbors (`a
 | BFD sessions written by `staticroutebfd` | `sonic-db-cli APPL_DB keys 'BFD_SESSION_TABLE:*'`, `sonic-db-cli APPL_DB hgetall 'BFD_SESSION_TABLE:default:default:<peer>'` |
 | HW session state | `show bfd summary`, `show bfd peer <peer>`, `sonic-db-cli STATE_DB hgetall 'BFD_SESSION_TABLE\|default\|default\|<peer>'` |
 | Software sessions | `sonic-db-cli STATE_DB keys 'BFD_SOFTWARE_SESSION_TABLE\|*'`, `docker exec bgp vtysh -c 'show bfd peers'` |
-| Route written by `staticroutebfd` | `sonic-db-cli APPL_DB hgetall 'STATIC_ROUTE_TABLE:default:192.0.2.0/24'` |
+| Route written by `staticroutebfd` | `sonic-db-cli APPL_DB hgetall 'STATIC_ROUTE:default:192.0.2.0/24'` |
 | Route in FRR | `show ip route 192.0.2.0/24`, `show ipv6 route 2001:db8:2::/64`, `docker exec bgp vtysh -c 'show running-config'` |
 | Route in the ASIC | `sonic-db-cli ASIC_DB keys 'ASIC_STATE:SAI_OBJECT_TYPE_ROUTE_ENTRY:*192.0.2.0/24*'` and the next hop or next-hop group members |
 | Process state and logs | `docker exec bgp supervisorctl status staticroutebfd`, `grep staticroutebfd /var/log/syslog` |
@@ -341,7 +344,7 @@ Unless a test case says otherwise:
 - Each wait for a session to come up uses a limit of 120 seconds, the limit that `test_bfd.py` uses for the PTF peer (L479, L537).
 - Each wait for a route change after a session state change uses a limit of 10 seconds (a choice of this plan). This covers `staticroutebfd`, bgpcfgd, FRR, and orchagent.
 - Each check of a route includes:
-  - **APPL_DB:** `STATIC_ROUTE_TABLE:<vrf>:<prefix>` has the expected `nexthop`, `ifname`, and `nexthop-vrf` lists in the configured order, and `expiry` `false`. The `bfd` field is absent, except after a runtime change from `false` to `true` (TC-2.1, TC-2.2): `handle_bfd_change()` writes `bfd` `false`, and the later updates use `Table::set()` (HSET), which keeps that field until the entry is deleted. In the hold state, before the first session is Up, the entry is written from the CONFIG_DB fields before `nexthop-vrf` is filled in, so it has no `nexthop-vrf` field when CONFIG_DB has none. Or the entry is absent.
+  - **APPL_DB:** `STATIC_ROUTE:<vrf>:<prefix>` has the expected `nexthop`, `ifname`, and `nexthop-vrf` lists in the configured order, and `expiry` `false`. The `bfd` field is absent, except after a runtime change from `false` to `true` (TC-2.1, TC-2.2): `handle_bfd_change()` writes `bfd` `false`, and the later updates use `Table::set()` (HSET), which keeps that field until the entry is deleted. In the hold state, before the first session is Up, the entry is written from the CONFIG_DB fields before `nexthop-vrf` is filled in, so it has no `nexthop-vrf` field when CONFIG_DB has none. Or the entry is absent.
   - **FRR:** `show ip route` (or `show ipv6 route`) shows the route as static with the expected next hops, or does not show it.
   - **ASIC_DB:** the route entry points to the expected next hop or next-hop group, or is absent.
   - **Data plane:** as described in [Data plane check](#data-plane-check).
@@ -369,7 +372,7 @@ Unless a test case says otherwise:
   2. Wait 10 seconds.
   3. Start the PTF session.
 - **Expected:**
-  - After step 2: the session is in `APPL_DB`, and `STATE_DB` has `state` `Down`. The route is not in `APPL_DB STATIC_ROUTE_TABLE`, FRR, or ASIC_DB, and no packet is received on the PTF interface of intf1.
+  - After step 2: the session is in `APPL_DB`, and `STATE_DB` has `state` `Down`. The route is not in `APPL_DB STATIC_ROUTE`, FRR, or ASIC_DB, and no packet is received on the PTF interface of intf1.
   - After step 3: the session comes up, and the route is installed with next hop A.
 
 #### TC-1.3 ECMP and partial failure
@@ -465,13 +468,13 @@ Unless a test case says otherwise:
 
 - **Objective:** Check that traffic is not interrupted when BFD is enabled on an installed route.
 - **Steps:**
-  1. Add a route with next hops A and B and `bfd` set to `false`. Check that there is no `APPL_DB STATIC_ROUTE_TABLE` entry for it.
+  1. Add a route with next hops A and B and `bfd` set to `false`. Check that there is no `APPL_DB STATIC_ROUTE` entry for it.
   2. Start the PTF sessions for A and B, and start the continuous send.
   3. Set `bfd` to `true`.
 - **Expected:**
   - Sessions for A and B are created and come up.
   - When the first session comes up, the route leaves the hold state and can have only that next hop for a short time, until the second session comes up (`bfd_state_set_handler`).
-  - After both sessions are Up, `APPL_DB STATIC_ROUTE_TABLE:default:<prefix>` has next hops A and B and `expiry` `false`, and FRR and ASIC_DB have next hops A and B.
+  - After both sessions are Up, `APPL_DB STATIC_ROUTE:default:<prefix>` has next hops A and B and `expiry` `false`, and FRR and ASIC_DB have next hops A and B.
   - The route is present in FRR and ASIC_DB with at least one of A and B at every check, and no packet is lost.
 
 #### TC-2.2 From false to true with the peers Down (hold state)
@@ -484,6 +487,7 @@ Unless a test case says otherwise:
 - **Expected:**
   - Step 2: the sessions are created, and `STATE_DB` has `state` `Down`. The route keeps next hops A and B in `APPL_DB`, FRR, and ASIC_DB (hold state), and no packet is lost.
   - Step 3: when the session for A comes up, the route leaves the hold state and has only next hop A.
+- **Current master (hardware path):** if a session for A or B was removed earlier, the route of step 1 is in FRR and `APPL_DB ROUTE_TABLE` but not in ASIC_DB (N8). The test marks this `xfail`, and flaps the next-hop interfaces at the end of the module to clear the mark.
 
 #### TC-2.3 From true to false
 
@@ -493,8 +497,9 @@ Unless a test case says otherwise:
   2. Set `bfd` to `false`.
 - **Expected:**
   - The sessions for A and B are removed from `APPL_DB` and `STATE_DB`.
-  - The `APPL_DB STATIC_ROUTE_TABLE` entry is deleted.
+  - The `APPL_DB STATIC_ROUTE` entry is deleted.
   - StaticRouteMgr (CONFIG_DB) installs the route with next hops A and B. The route is never removed from FRR or ASIC_DB during the change, and no packet is lost.
+- **Current master (hardware path):** the sessions are removed, but their next hops stay marked down, so the route is in FRR and `APPL_DB ROUTE_TABLE` but not in ASIC_DB (N8). The test marks this `xfail`.
 
 ### 3. Failure Detection
 
