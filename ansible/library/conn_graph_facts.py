@@ -55,6 +55,14 @@ options:
         device entry in graph facts.
         required: False
 
+    skip_vlan_mapping:
+        Skip building the HWSKU-dependent device_vlan_map_list for SONiC devices.
+        Use for management lookups, such as PDU discovery, that do not need data-plane port indices.
+        Does not suppress missing-device errors or change power wiring facts.
+        required: False
+        type: bool
+        default: False
+
     Mutually exclusive options: host, hosts, anchor
 
 Ansible_facts:
@@ -167,6 +175,7 @@ def main():
             group=dict(required=False),
             anchor=dict(required=False, type='list'),
             ignore_errors=dict(required=False, type='bool', default=False),
+            skip_vlan_mapping=dict(required=False, type='bool', default=False),
             forced_mgmt_routes=dict(required=False, type='list'),
         ),
         mutually_exclusive=[['host', 'hosts', 'anchor']],
@@ -222,7 +231,8 @@ def main():
                 'device_port_vlans': lab_graph.graph_facts["port_vlans"]
             }
             module.exit_json(ansible_facts=results)
-        succeed, results = lab_graph.build_results(hostnames, m_args['ignore_errors'])
+        succeed, results = lab_graph.build_results(
+            hostnames, m_args['ignore_errors'], skip_vlan_mapping=m_args['skip_vlan_mapping'])
         if succeed:
             module.exit_json(ansible_facts=results)
         else:

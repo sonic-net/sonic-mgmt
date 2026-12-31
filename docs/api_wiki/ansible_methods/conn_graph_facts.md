@@ -32,6 +32,13 @@ def test_fun(localhost):
 - `filename` - name of the connection graph xml file.
     - Required: `False`
     - Type: `String`
+- `skip_vlan_mapping` - Skip the HWSKU-dependent `device_vlan_map_list` for SONiC devices.
+    Management-only callers such as on-demand PDU discovery can use this when they do not
+    need data-plane port indices. Missing-device errors and power-wiring facts are unchanged;
+    this is not equivalent to `ignore_errors`.
+    - Required: `False`
+    - Type: `Boolean`
+    - Default: `False`
 
 `host`, `hosts`, and `anchor` are mutually exclusive.
 

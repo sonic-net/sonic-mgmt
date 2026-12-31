@@ -154,7 +154,8 @@ def get_pdu_controller(conn_graph_facts, localhost):
             if require_complete:
                 _validate_power_graph(facts)
             if duthost.hostname not in facts.get('device_pdu_links', {}):
-                facts = get_graph_facts(duthost, localhost, [duthost.hostname])
+                # Power wiring does not depend on the chassis data-plane port map.
+                facts = get_graph_facts(duthost, localhost, [duthost.hostname], skip_vlan_mapping=True)
             if require_complete:
                 _validate_power_graph(facts)
             # Successful no-match/no-PDU facts are absence. Configured inventory
