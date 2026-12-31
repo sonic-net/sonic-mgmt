@@ -22,6 +22,7 @@ budgets) and ``poll_ports_recovered`` (the verifier recovery-poll loop).
 """
 
 import logging
+import re
 import time
 
 import pytest
@@ -433,3 +434,21 @@ def perform_lpmode_set(duthost, port, low_power=True):
     if err:
         return [err]
     return verify_lpmode(duthost, port, low_power)
+
+
+def verify_low_power_state(duthost, primary_ports):
+    """Return failures for modules whose TRANSCEIVER_STATUS is not ModuleLowPwr
+    with every ``DP{lane}State`` DataPathDeactivated.
+    """
+    rows, failures = db_helpers.read_state_db_table_for_ports(
+        duthost, primary_ports, db_helpers.TRANSCEIVER_STATUS_TABLE,
+    )
+    for port in primary_ports:
+        row = rows.get(port) or {}
+        problems = [] if row.get("module_state") == "ModuleLowPwr" else [
+            "module_state={}".format(row.get("module_state"))]
+        problems += ["{}={}".format(field, value) for field, value in sorted(row.items())
+                     if re.fullmatch(r"DP\d+State", field) and value != "DataPathDeactivated"]
+        if problems:
+            failures.append("{}: not in low power: {}".format(port, ", ".join(problems)))
+    return failures
