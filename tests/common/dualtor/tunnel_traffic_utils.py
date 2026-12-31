@@ -7,7 +7,9 @@ import re
 import json
 
 from functools import reduce
-from ptf import mask, testutils
+from itertools import cycle
+from time import monotonic
+from ptf import mask, ptfutils, testutils
 from scapy.all import IP, IPv6, Ether
 from tests.common.dualtor import dual_tor_utils
 from tests.common.utilities import dump_scapy_packet_show_output
@@ -254,12 +256,13 @@ def tunnel_traffic_monitor(ptfadapter, tbinfo):
             return " ,".join(check_res)
 
         def __init__(self, standby_tor, active_tor=None, existing=True, inner_packet=None,
-                     check_items=("ttl", "tos", "queue"), packet_count=10):
+                     check_items=("ttl", "tos", "queue"), packet_count=10, poll_uplinks_only=False):
             """
             Init the tunnel traffic monitor.
 
             @param standby_tor: standby ToR that does the encap.
             @param active_tor: active ToR that decaps the tunnel traffic.
+            @param poll_uplinks_only: Limit expected tunnel packet checks to T1 uplinks.
             """
             self.active_tor = active_tor
             self.standby_tor = standby_tor
@@ -283,6 +286,7 @@ def tunnel_traffic_monitor(ptfadapter, tbinfo):
                 ][0]
 
             self.existing = existing
+            self.poll_uplinks_only = poll_uplinks_only
             self.inner_packet = inner_packet
             self.exp_pkt = self._build_tunnel_packet(self.standby_tor_lo_addr, self.active_tor_lo_addr,
                                                      inner_packet=self.inner_packet)
@@ -294,6 +298,28 @@ def tunnel_traffic_monitor(ptfadapter, tbinfo):
             self.standby_tor.shell("sonic-clear queuecounters")
             self.ptfadapter.dataplane.flush()
 
+        def _verify_tunnel_packet(self):
+            if not self.existing or not self.poll_uplinks_only:
+                return testutils.verify_packet_any_port(
+                    self.ptfadapter, self.exp_pkt, ports=self.listen_ports
+                )
+
+            deadline = monotonic() + ptfutils.default_timeout
+            for port_index, port in cycle(enumerate(self.listen_ports)):
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    break
+                result = testutils.dp_poll(
+                    self.ptfadapter, port_number=port,
+                    timeout=min(0.01, remaining), exp_pkt=self.exp_pkt
+                )
+                if isinstance(result, self.ptfadapter.dataplane.PollSuccess):
+                    return port_index, result.packet
+
+            raise AssertionError(
+                f"Did not receive expected packet on any of ports {self.listen_ports} for device 0."
+            )
+
         def __exit__(self, *exc_info):
             if exc_info[0]:
                 return
@@ -301,11 +327,7 @@ def tunnel_traffic_monitor(ptfadapter, tbinfo):
                 logging.info("Skipping traffic check on VS platform.")
                 return
             try:
-                port_index, rec_pkt = testutils.verify_packet_any_port(
-                    ptfadapter,
-                    self.exp_pkt,
-                    ports=self.listen_ports
-                )
+                port_index, rec_pkt = self._verify_tunnel_packet()
             except AssertionError as detail:
                 logging.debug("Error occurred in polling for tunnel traffic", exc_info=True)
                 if "Did not receive expected packet on any of ports" in str(detail):
