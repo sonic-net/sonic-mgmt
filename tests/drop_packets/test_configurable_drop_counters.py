@@ -341,7 +341,8 @@ def testbed_params(duthosts, rand_one_dut_hostname, tbinfo):
 
     return {"physical_port_map": physical_port_map,
             "vlan_ports": vlan_ports,
-            "vlan_interface": vlan_interface}
+            "vlan_interface": vlan_interface,
+            "used_vlan_ips": _get_used_vlan_ips(duthost)}
 
 
 @pytest.fixture(scope="module")
@@ -463,7 +464,7 @@ def arp_responder(ptfhost, testbed_params, tbinfo, setup_counters):
     is_storage_backend = "backend" in tbinfo["topo"]["name"]
 
     logging.info("Generating simulated servers under VLAN network %s", vlan_network)
-    vlan_host_map = _generate_vlan_servers(vlan_network, testbed_params["vlan_ports"])
+    vlan_host_map = _generate_vlan_servers(vlan_network, testbed_params["vlan_ports"], testbed_params["used_vlan_ips"])
 
     logging.info("Generating ARP responder topology")
     if is_storage_backend:
@@ -595,7 +596,24 @@ def generate_dropped_packet(duthosts, tbinfo, rand_one_dut_hostname, testbed_par
     return _get_simple_ip_packet
 
 
-def _generate_vlan_servers(vlan_network, vlan_ports):
+def _get_used_vlan_ips(duthost):
+    """
+    Get the VLAN addresses that a mock server must not use.
+
+    Returns:
+        A set of the VLAN interface addresses and, on dual-ToR, of the mux cable server and SoC addresses,
+        which the PTF or nic_simulator already answers for.
+
+    """
+    config_facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
+    addresses = [addr for vlan in config_facts.get("VLAN_INTERFACE", {}).values() for addr in vlan if "/" in addr]
+    for mux_cable in config_facts.get("MUX_CABLE", {}).values():
+        addresses.extend(mux_cable[key] for key in ("server_ipv4", "server_ipv6", "soc_ipv4", "soc_ipv6")
+                         if key in mux_cable)
+    return {ipaddress.ip_interface(addr).ip for addr in addresses}
+
+
+def _generate_vlan_servers(vlan_network, vlan_ports, used_ips):
     vlan_host_map = defaultdict(dict)
 
     # Each physical port maps to a set of IP address and their associated MAC addresses
@@ -603,9 +621,13 @@ def _generate_vlan_servers(vlan_network, vlan_ports):
     # - IP addresses are randomly selected from the given VLAN network
     # - "Hosts" (IP/MAC pairs) are distributed evenly amongst the ports in the VLAN
     network = ipaddress.ip_network(vlan_network, strict=False)
-    # Limit range size to avoid len error in random.sample with large IPv6 networks in Python < 3.9
-    max_range = min(network.num_addresses - 1, VLAN_HOSTS * 1000)
-    offsets = random.sample(range(1, max_range + 1), VLAN_HOSTS)
+    used_offsets = {int(ip) - int(network.network_address) for ip in used_ips if ip in network}
+    # Leave out the broadcast address, and limit the range size to avoid len error in random.sample with
+    # large IPv6 networks in Python < 3.9
+    max_range = min(network.num_addresses - 2, VLAN_HOSTS * 1000)
+    # Draw enough extra offsets to have VLAN_HOSTS left without the used ones
+    offsets = random.sample(range(1, max_range + 1), VLAN_HOSTS + len(used_offsets))
+    offsets = [offset for offset in offsets if offset not in used_offsets]
 
     for counter, i in enumerate(range(2, VLAN_HOSTS + 2)):
         mac = VLAN_BASE_MAC_PATTERN.format(counter)
