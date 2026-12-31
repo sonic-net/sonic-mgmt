@@ -8,10 +8,15 @@ from tests.common.platform.device_utils import (  # noqa: F401
     platform_api_conn,
     start_platform_api_service
 )
+from tests.common.utilities import wait_until
 
 from .platform_api_test_base import PlatformApiTestBase
 
 logger = logging.getLogger(__name__)
+
+# This polls direct sensor readback, not the thermalctld state DB update.
+LEAK_STATE_TIMEOUT_SEC = 30
+LEAK_STATE_POLL_INTERVAL_SEC = 1
 
 pytestmark = [
     pytest.mark.topology('bmc')
@@ -159,6 +164,28 @@ class TestLeakSensorApi(PlatformApiTestBase):
         sensor_names = [leak_sensor.get_name(platform_api_conn, i) for i in range(self.num_leak_sensors)]
         leak_sensor_test.withdraw_all_test_leaks(platform_api_conn, sensor_names)
 
+    def _expect_leak_state(self, conn, sensor_index, name, test_leak_enabled):
+        last_state = None
+
+        def leak_state_matches():
+            nonlocal last_state
+            # The other accessors report the state from the last is_leak() poll.
+            last_state = (
+                leak_sensor.is_leak(conn, sensor_index),
+                leak_sensor.is_test_leak(conn, sensor_index),
+                leak_sensor.get_leak_severity(conn, sensor_index),
+            )
+            is_leak, is_test_leak, severity = last_state
+            return (is_leak is test_leak_enabled and is_test_leak is test_leak_enabled
+                    and (severity is not None) == test_leak_enabled)
+
+        matched = wait_until(LEAK_STATE_TIMEOUT_SEC, LEAK_STATE_POLL_INTERVAL_SEC, 0, leak_state_matches)
+        expected_severity = "non-None" if test_leak_enabled else "None"
+        self.expect(matched,
+                    f"Sensor {name} did not reach (is_leak, is_test_leak, severity)="
+                    f"({test_leak_enabled}, {test_leak_enabled}, {expected_severity}) "
+                    f"within {LEAK_STATE_TIMEOUT_SEC}s; last complete readback: {last_state!r}")
+
     @pytest.mark.disable_loganalyzer
     @pytest.mark.parametrize("severity", [None, "MINOR", "CRITICAL"])
     def test_leak_sensor_test_leak(self, platform_api_conn, leak_test_injection, severity):  # noqa: F811
@@ -176,12 +203,7 @@ class TestLeakSensorApi(PlatformApiTestBase):
             self.expect(ret is True, f"set_test_leak({name}, True) should return True, got {ret!r}")
             self.expect(leak_sensor_test.is_test_leak_enabled(platform_api_conn, name) is True,
                         f"is_test_leak_enabled({name}) should be True after injection")
-            self.expect(leak_sensor.is_leak(platform_api_conn, sensor_index) is True,
-                        f"is_leak() for {name} should be True while a test leak is injected")
-            self.expect(leak_sensor.is_test_leak(platform_api_conn, sensor_index) is True,
-                        f"is_test_leak() for {name} should be True while a test leak is injected")
-            self.expect(leak_sensor.get_leak_severity(platform_api_conn, sensor_index) is not None,
-                        f"get_leak_severity() for {name} should not be None while a test leak is injected")
+            self._expect_leak_state(platform_api_conn, sensor_index, name, True)
 
             # Idempotent injection
             ret = leak_sensor_test.set_test_leak(platform_api_conn, name, True, severity=severity)
@@ -191,12 +213,7 @@ class TestLeakSensorApi(PlatformApiTestBase):
             self.expect(ret is True, f"set_test_leak({name}, False) should return True, got {ret!r}")
             self.expect(leak_sensor_test.is_test_leak_enabled(platform_api_conn, name) is False,
                         f"is_test_leak_enabled({name}) should be False after withdrawal")
-            # is_test_leak() and get_leak_severity() report the state of the last is_leak() poll
-            leak_sensor.is_leak(platform_api_conn, sensor_index)
-            self.expect(leak_sensor.is_test_leak(platform_api_conn, sensor_index) is False,
-                        f"is_test_leak() for {name} should be False after withdrawal")
-            self.expect(leak_sensor.get_leak_severity(platform_api_conn, sensor_index) is None,
-                        f"get_leak_severity() for {name} should be None after withdrawal")
+            self._expect_leak_state(platform_api_conn, sensor_index, name, False)
 
             # Idempotent withdrawal
             ret = leak_sensor_test.set_test_leak(platform_api_conn, name, False)
