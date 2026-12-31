@@ -107,7 +107,7 @@ def run_pfcwd_burst_storm_test(api,
     flows = testbed_config.flows
 
     all_flow_names = [flow.name for flow in flows]
-    exp_dur_sec = BURST_EVENTS * poll_interval_sec + 1
+    exp_dur_sec = WARM_UP_TRAFFIC_DUR + data_flow_dur_sec + 1
 
     flow_stats = __run_traffic(api=api,
                                config=testbed_config,
