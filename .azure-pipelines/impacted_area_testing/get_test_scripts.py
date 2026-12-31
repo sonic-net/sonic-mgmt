@@ -159,12 +159,10 @@ def collect_scripts_by_topology_type(features: str, location: str) -> dict:
 
         try:
             with open(s, 'r') as script:
-                for line in script:
-                    # Get topology type of script from mark `pytest.mark.topology`
-                    match = pattern.search(line)
-                    if match:
-                        distribute_scripts_to_PR_checkers(match, script_name, test_scripts_per_topology_checker)
-                        break
+                # Search the whole file: a long `pytest.mark.topology` mark wraps across lines.
+                match = pattern.search(script.read())
+                if match:
+                    distribute_scripts_to_PR_checkers(match, script_name, test_scripts_per_topology_checker)
         except Exception as e:
             raise Exception('Exception occurred while trying to get topology in {}, error {}'.format(s, e))
 
