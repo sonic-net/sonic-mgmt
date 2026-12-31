@@ -489,32 +489,46 @@ def check_dpu_health_status(duthost, dpu_name,
                             expected_oper_status,
                             expected_state_value):
     """
-    Parse, checks and asserts expected system-health of DPU.
+    Wait for the DPU to report the expected system-health state.
     Args:
        duthost: Host handle
        dpu_name: Name of the DPU
        expected_oper_status: (Online/Offline)
-       expected_oper_value: (up/down)
+       expected_state_value: (up/down)
     Returns:
        Returns: None
     """
     logging.info(f"Checking system-health status of {dpu_name}")
-    output_dpu_health_status = duthost.show_and_parse(f"show system-health dpu {dpu_name}")
-    for status in output_dpu_health_status:
-        if status['name'] == dpu_name:
-            pytest_assert(expected_oper_status.lower() in status['oper-status'].lower(),
-                          f"DPU status is not {expected_oper_status}")
-            if status['state-detail'] == "dpu_midplane_link_state":
-                pytest_assert(status['state-value'].lower() == expected_state_value,
-                              f"midplane link state is not {expected_state_value}")
-            if 'online' in expected_oper_status.lower():
-                if status['state-detail'] == "dpu_control_plane_state":
-                    pytest_assert(status['state-value'].lower() == expected_state_value,
-                                  f"control plane state is not {expected_state_value}")
-                if status['state-detail'] == "dpu_data_plane_state":
-                    pytest_assert(status['state-value'].lower() == expected_state_value,
-                                  f"data plane state is not {expected_state_value}")
-    return
+    required_states = {"dpu_midplane_link_state"}
+    if expected_oper_status.lower() == "online":
+        required_states.update({"dpu_control_plane_state", "dpu_data_plane_state"})
+    last_rows = []
+
+    def health_matches():
+        nonlocal last_rows
+        last_rows = duthost.show_and_parse(f"show system-health dpu {dpu_name}")
+        current_dpu = None
+        seen = set()
+        for row in last_rows:
+            # The CLI leaves the name and oper-status blank on continuation rows.
+            if row['name']:
+                current_dpu = row['name']
+                if current_dpu == dpu_name and row['oper-status'].lower() != expected_oper_status.lower():
+                    return False
+            if current_dpu != dpu_name:
+                continue
+            detail = row['state-detail']
+            if detail in required_states:
+                if row['state-value'].lower() != expected_state_value:
+                    return False
+                seen.add(detail)
+        return seen == required_states
+
+    pytest_assert(
+        wait_until(DPU_TIMEOUT, DPU_TIME_INT, 0, health_matches),
+        f"{dpu_name}: expected system-health status {expected_oper_status} with "
+        f"{sorted(required_states)} {expected_state_value}. Last output: {last_rows}"
+    )
 
 
 def get_dpu_id_from_hostname(hostname):
