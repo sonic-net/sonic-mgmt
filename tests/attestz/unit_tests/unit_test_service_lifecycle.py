@@ -1447,11 +1447,11 @@ class ServiceLifecycleTests(unittest.TestCase):
                                          'attestz_existing_service.exists | default(false)'])
         self.assertEqual(guard["assert"]["that"], [
             "attestz_existing_service.container.Mounts | "
-            "selectattr('Destination', 'equalto', '/var/lib/sonic-attestz') | "
-            "map(attribute='Source') | list == [attestz_data_dir]",
+            + "selectattr('Destination', 'equalto', '/var/lib/sonic-attestz') | "
+            + "map(attribute='Source') | list == [attestz_data_dir]",
             "attestz_existing_service.container.Mounts | "
-            "selectattr('Destination', 'equalto', '/var/lib/sonic-attestz') | "
-            "map(attribute='Type') | list == ['bind']",
+            + "selectattr('Destination', 'equalto', '/var/lib/sonic-attestz') | "
+            + "map(attribute='Type') | list == ['bind']",
         ])
         self.assertLess(tasks.index(inspect), tasks.index(guard))
         self.assertLess(tasks.index(guard), tasks.index(parent))
@@ -1476,6 +1476,103 @@ class ServiceLifecycleTests(unittest.TestCase):
         plays = yaml.safe_load(connect.read_text())
         self.assertTrue(any(role.get("role") == "vm_set" and role.get("vm_set_action") == "add_topo"
                             for play in plays for role in play.get("roles", []) if isinstance(role, dict)))
+
+    @staticmethod
+    def wire_message(field, payload):
+        """Independent short length-delimited envelope for decoder controls."""
+        require(0 < field < 16 and len(payload) < 128)
+        return bytes([(field << 3) | 2, len(payload)]) + payload
+
+    def test_wire_reported_missing_card_payload_is_rejected_before_yield(self):
+        reported = bytes.fromhex("0a01")
+        with self.assertRaisesRegex(ValueError, "Truncated protobuf length-delimited"):
+            self.ns["_decode_card_results"](reported)
+        fields = self.ns["_parse_fields"](reported)
+        with self.assertRaisesRegex(ValueError, "Truncated protobuf length-delimited"):
+            next(fields)
+
+    def test_wire_truncated_lengths_at_each_consumed_message_depth(self):
+        for malformed in (b"\x12\x01", b"\x12\x03ab", b"\x12\x80", b"\x12\xff\x7f"):
+            messages = (malformed, self.wire_message(1, malformed),
+                        self.wire_message(1, self.wire_message(2, malformed)))
+            for depth, message in enumerate(messages):
+                with self.subTest(depth=depth, malformed=malformed):
+                    with self.assertRaisesRegex(ValueError, "Truncated protobuf"):
+                        self.ns["_decode_card_results"](message)
+
+    def test_wire_truncated_fixed_fields_at_each_consumed_depth(self):
+        for tag, width, label in ((0x1d, 4, "fixed32"), (0x19, 8, "fixed64")):
+            for size in range(width):
+                malformed = bytes([tag]) + b"x" * size
+                messages = (malformed, self.wire_message(1, malformed),
+                            self.wire_message(1, self.wire_message(2, malformed)))
+                for depth, message in enumerate(messages):
+                    with self.subTest(label=label, size=size, depth=depth):
+                        with self.assertRaisesRegex(ValueError, "Truncated protobuf " + label):
+                            self.ns["_decode_card_results"](message)
+                with self.assertRaisesRegex(ValueError, "Truncated protobuf " + label):
+                    next(self.ns["_parse_fields"](malformed))
+
+    def test_wire_varint_truncation_overflow_and_valid_boundaries(self):
+        for malformed in (b"", b"\x80", b"\xff" * 9):
+            with self.subTest(malformed=malformed):
+                with self.assertRaisesRegex(ValueError, "Truncated protobuf varint"):
+                    self.ns["_decode_varint"](malformed, 0)
+        for malformed in (b"\x80" * 10, b"\xff" * 9 + b"\x02", b"\x80" * 10 + b"\x00"):
+            with self.subTest(malformed=malformed):
+                with self.assertRaisesRegex(ValueError, "exceeds 64 bits"):
+                    self.ns["_decode_varint"](malformed, 0)
+        for wire, expected in ((b"\x00", 0), (b"\x7f", 127), (b"\x80\x01", 128),
+                               (b"\x80\x00", 0), (b"\x80" * 9 + b"\x00", 0),
+                               (b"\xff" * 9 + b"\x01", (1 << 64) - 1)):
+            with self.subTest(wire=wire):
+                self.assertEqual(self.ns["_decode_varint"](wire, 0), (expected, len(wire)))
+                self.assertEqual(self.ns["_decode_varint"](b"prefix" + wire + b"tail", 6),
+                                 (expected, 6 + len(wire)))
+
+    def test_wire_varint_failures_at_tag_value_and_length_positions(self):
+        for malformed in (b"\x80", b"\x08", b"\x08\x80", b"\x12\x80", b"\x08" + b"\x80" * 10):
+            messages = (malformed, self.wire_message(1, malformed),
+                        self.wire_message(1, self.wire_message(2, malformed)))
+            for depth, message in enumerate(messages):
+                with self.subTest(depth=depth, malformed=malformed):
+                    with self.assertRaises(ValueError):
+                        self.ns["_decode_card_results"](message)
+
+    def test_wire_empty_messages_and_omitted_zero_defaults_remain_valid(self):
+        expected = [{"control_card_role": 0, "status_code": 0, "status_message": ""}]
+        self.assertEqual(self.ns["_decode_card_results"](b""), [])
+        self.assertEqual(list(self.ns["_parse_fields"](b"")), [])
+        for wire in (b"\x0a\x00", b"\x0a\x02\x12\x00", b"\x0a\x04\x12\x02\x08\x00",
+                     b"\x0a\x06\x12\x04\x08\x00\x12\x00"):
+            with self.subTest(wire=wire):
+                self.assertEqual(self.ns["_decode_card_results"](wire), expected)
+        self.assertEqual(self.ns["_decode_card_results"](b"\x0a\x02\x08\x01"),
+                         [{"control_card_role": 1, "status_code": 0, "status_message": ""}])
+
+    def test_wire_exact_boundaries_and_supported_unknown_fields(self):
+        unknown = b"\x18\x96\x01\x22\x02xy\x2dABCD\x31abcdefgh"
+        self.assertEqual(list(self.ns["_parse_fields"](unknown)),
+                         [(3, 0, 150), (4, 2, b"xy"), (5, 5, b"ABCD"), (6, 1, b"abcdefgh")])
+        self.assertEqual(list(self.ns["_parse_fields"](b"\x0a\x00\x12\x02ab")),
+                         [(1, 2, b""), (2, 2, b"ab")])
+        status = b"\x08\x09" + self.wire_message(2, b"not ready") + unknown
+        card = b"\x08\x01" + self.wire_message(2, status) + unknown
+        response = self.wire_message(1, card) + unknown
+        self.assertEqual(self.ns["_decode_card_results"](response),
+                         [{"control_card_role": 1, "status_code": 9, "status_message": "not ready"}])
+        ok = self.wire_message(1, b"\x08\x01" + self.wire_message(2, b"\x08\x00" + unknown) + unknown)
+        self.assertEqual(self.ns["_decode_card_results"](ok + response), [
+            {"control_card_role": 1, "status_code": 0, "status_message": ""},
+            {"control_card_role": 1, "status_code": 9, "status_message": "not ready"},
+        ])
+
+    def test_wire_truncated_tail_does_not_return_partial_card_results(self):
+        valid_card = b"\x0a\x02\x08\x01"
+        for tail in (b"\x0a\x01", b"\x1dabc", b"\x19abcdefg", b"\x18\x80"):
+            with self.subTest(tail=tail):
+                with self.assertRaises(ValueError):
+                    self.ns["_decode_card_results"](valid_card + tail)
 
     def test_role_private_owned_directory_and_identity_bound_readiness(self):
         tasks = yaml.safe_load(ROLE.read_text())

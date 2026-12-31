@@ -90,14 +90,18 @@ def _encode_varint(value):
 
 def _decode_varint(buf, pos):
     result = 0
-    shift = 0
-    while True:
+    # Protobuf varints carry at most 64 bits in ten bytes. Keep valid
+    # non-minimal encodings, but reject missing terminators and overflow.
+    for shift in range(0, 70, 7):
+        if pos >= len(buf):
+            raise ValueError("Truncated protobuf varint")
         b = buf[pos]
         pos += 1
+        if shift == 63 and b > 1:
+            raise ValueError("Protobuf varint exceeds 64 bits")
         result |= (b & 0x7F) << shift
         if not (b & 0x80):
             return result, pos
-        shift += 7
 
 
 def _encode_tag(field_number, wire_type):
@@ -129,12 +133,18 @@ def _parse_fields(buf):
             val, pos = _decode_varint(buf, pos)
         elif wire_type == 2:
             length, pos = _decode_varint(buf, pos)
+            if length > end - pos:
+                raise ValueError("Truncated protobuf length-delimited field")
             val = buf[pos:pos + length]
             pos += length
         elif wire_type == 5:
+            if end - pos < 4:
+                raise ValueError("Truncated protobuf fixed32 field")
             val = buf[pos:pos + 4]
             pos += 4
         elif wire_type == 1:
+            if end - pos < 8:
+                raise ValueError("Truncated protobuf fixed64 field")
             val = buf[pos:pos + 8]
             pos += 8
         else:
