@@ -12,12 +12,15 @@ Before upgrade to the target image, this script may upgrade to a previous image 
 devices are already running the target image. Then image upgrading could be skipped. The problem is that the current
 image may has been updated by people for debugging purpose. Upgrade to a previous image firstly can ensure that the
 target image is clean.
+
+After upgrading and any post-upgrade reboot, synchronize DUT clocks with the management container's UTC time.
 """
 import argparse
 import logging
 import os
 import requests
 import sys
+import time
 
 from setuptools import distutils
 from common import get_pdu_managers, check_reachability
@@ -50,6 +53,7 @@ RC_SHUTDOWN_FAILED = 6
 RC_HOSTS_UNREACHABLE = 7
 RC_DPU_UPGRADE_PREV_FAILED = 8
 RC_DPU_UPGRADE_FAILED = 9
+RC_TIME_SYNC_FAILED = 10
 
 
 def validate_args(args):
@@ -176,6 +180,19 @@ def reboot_without_pdu(sonichosts, hostname):
         logger.error("Failed to request SSH reboot for %s: %s", hostname, e)
         return False
     return True
+
+
+def sync_dut_time(sonichosts):
+    """Set each DUT clock from the management container after it is SSH-ready."""
+    sonichosts.wait_for_connection(timeout=300)
+    for hostname in sonichosts.hostnames:
+        container_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        logger.info("Synchronizing %s clock to management container UTC time %s", hostname, container_time)
+        sonichosts.command(
+            'date -u -s "{}"'.format(container_time),
+            target_hosts=[hostname],
+            module_attrs={"become": True}
+        )
 
 
 def main(args):
@@ -406,6 +423,12 @@ def main(args):
             except Exception as e:
                 logger.error("Failed to shutdown: {}".repr(e))
                 sys.exit(RC_SHUTDOWN_FAILED)
+
+    try:
+        sync_dut_time(sonichosts)
+    except (RunAnsibleModuleFailed, HostsUnreachable) as e:
+        logger.error("Failed to synchronize DUT clocks with management container: %s", e)
+        sys.exit(RC_TIME_SYNC_FAILED)
 
     logger.info("===== UPGRADE IMAGE DONE =====")
 
