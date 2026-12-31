@@ -6,6 +6,7 @@ it explicitly with --noconftest to avoid inheriting lab autouse fixtures.
 """
 
 import ast
+from contextlib import nullcontext
 import hashlib
 import importlib.util
 import json
@@ -256,7 +257,8 @@ def test_local_retry_preserves_readiness_and_reexecutes_only_on_missing():
     names = ["change_and_wait_aaa_config_update", "cleanup_tacacs_log", "capture_logs",
              "ssh_run_command", "LogCursor", "logger"]
     namespace = {name: Mock() for name in names}
-    namespace.update(MissingAccounting=accounting.MissingAccounting, LOCAL_TIMEOUT=120)
+    namespace.update(MissingAccounting=accounting.MissingAccounting, LOCAL_TIMEOUT=120,
+                     DisableLogrotateCronContext=nullcontext)
     namespace["LogCursor"].return_value.pending = ""
     namespace["verify_accounting"] = Mock(side_effect=[accounting.MissingAccounting("missing"), None])
     exec(compile(ast.Module(body=[node], type_ignores=[]), "local helper", "exec"), namespace)
@@ -294,6 +296,7 @@ def test_missing_positive_cannot_retry_away_partial_record(clock, local, user):
 
     namespace = {name: Mock() for name in ["change_and_wait_aaa_config_update", "ssh_run_command", "logger"]}
     namespace.update(MissingAccounting=accounting.MissingAccounting, LOCAL_TIMEOUT=10,
+                     DisableLogrotateCronContext=nullcontext,
                      LogCursor=make_cursor, capture_logs=accounting.capture_logs,
                      cleanup_tacacs_log=Mock(side_effect=cleanup))
     namespace["verify_accounting"] = lambda logs, username, commands, timeout: accounting.verify_accounting(
@@ -447,6 +450,7 @@ def local_helper(clock, execute, tacacs=True):
 
     namespace = {name: Mock() for name in ["change_and_wait_aaa_config_update", "logger"]}
     namespace.update(MissingAccounting=accounting.MissingAccounting, LOCAL_TIMEOUT=10,
+                     DisableLogrotateCronContext=nullcontext,
                      LogCursor=make_cursor, capture_logs=accounting.capture_logs,
                      cleanup_tacacs_log=Mock(side_effect=cleanup))
     namespace["ssh_run_command"] = Mock(side_effect=lambda *args: execute(hosts, namespace))
