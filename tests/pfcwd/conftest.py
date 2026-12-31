@@ -1,7 +1,9 @@
+import ast
 import logging
 import pytest
 import os
 import os.path
+import shlex
 
 from tests.common.fixtures.conn_graph_facts import conn_graph_facts         # noqa: F401
 from tests.common.fixtures.ptfhost_utils import copy_ptftests_directory     # noqa: F401
@@ -16,6 +18,9 @@ from tests.common.utilities import str2bool, wait_until
 from tests.common.helpers.pfcwd_helper import HARDWARE, NATIVE, SOFTWARE, get_pfcwd_recovery_mode
 from tests.common.helpers.pfcwd_recovery import SOFTWARE_STATE, RecoveryModeUnsupported, \
     available_recovery_modes, native_recovery_mode, recovery_state, restore_recovery_mode, set_recovery_mode
+from tests.common.helpers.assertions import pytest_assert as pt_assert  # a pytest_* name here would be taken for a hook
+from tests.common.helpers.pfcwd_helper import pfcwd_cli, set_pfcwd_poll_interval_or_default, stop_pfcwd_safely
+from tests.common.helpers.pfcwd_platform import pfcwd_platform
 from tests.common.helpers.sonic_db import redis_hdel
 
 logger = logging.getLogger(__name__)
@@ -428,3 +433,97 @@ def create_ptf_test_port_map(
     ptf_test_port_map_active_active(
         ptfhost, tbinfo, duthosts, mux_server_url, duts_running_config_facts, duts_minigraph_facts,
         mux_status_from_nic_simulator())
+
+
+@pytest.fixture(scope="module")
+def pfcwd_dut(duthosts, enum_rand_one_per_hwsku_frontend_hostname):
+    return duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+
+
+@pytest.fixture(scope="module")
+def pfcwd_values(pfcwd_dut):
+    """The DUT's PFC watchdog platform values (tests/pfcwd/files/pfcwd_platform_values.yaml)."""
+    return pfcwd_platform(pfcwd_dut)
+
+
+@pytest.fixture
+def pfcwd_mechanism(pfcwd_dut, pfcwd_recovery_mode):
+    """The mechanism the DUT runs in this phase (HARDWARE or SOFTWARE); a native phase reads it from STATE_DB."""
+    return pfcwd_recovery_mode if pfcwd_recovery_mode in (HARDWARE, SOFTWARE) else get_pfcwd_recovery_mode(pfcwd_dut)
+
+
+def config_db_cli(duthost, *args):
+    """stdout of plain sonic-db-cli on CONFIG_DB, which every image takes (some lack --authenticate); fails on error."""
+    cmd = "sonic-db-cli CONFIG_DB -- " + " ".join(shlex.quote(str(arg)) for arg in args)
+    result = duthost.shell(cmd, module_ignore_errors=True)
+    pt_assert(result["rc"] == 0, "{} failed: {}".format(cmd, result["stderr"] or result["stdout"]))
+    return result["stdout"].strip()
+
+
+def pfcwd_rows(duthost):
+    """{key: fields} of every CONFIG_DB PFC_WD row; fails if a read fails."""
+    rows = {}
+    for key in config_db_cli(duthost, "KEYS", "PFC_WD|*").splitlines():
+        out = config_db_cli(duthost, "HGETALL", key.strip())
+        fields = ast.literal_eval(out) if out.startswith("{") else None
+        pt_assert(isinstance(fields, dict), "HGETALL {} gave no dict: {}".format(key, out))
+        rows[key.strip()] = {str(k): str(v) for k, v in fields.items()}
+    return rows
+
+
+def restore_pfcwd_rows(duthost, original, software):
+    """Put CONFIG_DB PFC_WD back as recorded by pfcwd_rows, once the watchdog is stopped on every port."""
+    glob = original.get("PFC_WD|GLOBAL", {})
+    current = pfcwd_rows(duthost).get("PFC_WD|GLOBAL", {})
+    if software and current.get("POLL_INTERVAL") != glob.get("POLL_INTERVAL"):
+        # the software watchdog keeps its last interval after the field goes, so it is set first
+        rc, out = set_pfcwd_poll_interval_or_default(duthost, glob.get("POLL_INTERVAL"))
+        pt_assert(rc == 0, "putting the poll interval back failed: {}".format(out))
+        current = pfcwd_rows(duthost).get("PFC_WD|GLOBAL", {})
+    added = sorted(set(current) - set(glob))
+    if added:
+        config_db_cli(duthost, "HDEL", "PFC_WD|GLOBAL", *added)
+    changed = [item for k, v in sorted(glob.items()) if current.get(k) != v for item in (k, v)]
+    if changed:
+        config_db_cli(duthost, "HSET", "PFC_WD|GLOBAL", *changed)
+    for key, fields in sorted(original.items()):
+        if key != "PFC_WD|GLOBAL" and fields:
+            config_db_cli(duthost, "HSET", key, *[item for k, v in sorted(fields.items()) for item in (k, v)])
+    now = pfcwd_rows(duthost)
+    pt_assert(now == {k: v for k, v in original.items() if v},
+              "CONFIG_DB PFC_WD not restored: {} recorded, {} now".format(original, now))
+
+
+@pytest.fixture
+def clean_pfcwd(request, pfcwd_dut, pfcwd_mechanism):
+    """
+    No watchdog around each case, and CONFIG_DB PFC_WD put back as recorded before it. A module's
+    PFCWD_SOFTWARE_POLL_MS sets the software poll interval, and its stop_pfcwd_storms(dut) runs before and after.
+    """
+    dut = pfcwd_dut
+    if dut.is_multi_asic:
+        pytest.skip("the checks read the default DB namespace only")
+    poll_ms = getattr(request.module, "PFCWD_SOFTWARE_POLL_MS", None)
+    module_stop = getattr(request.module, "stop_pfcwd_storms", None)
+    software = pfcwd_mechanism != HARDWARE
+
+    def stop_storms():
+        if module_stop:
+            module_stop(dut)
+    stop_storms()
+    original = pfcwd_rows(dut)
+    logger.info("PFC_WD before the case: %s", original)
+    stop_pfcwd_safely(dut)
+    if software and poll_ms:
+        rc, out = pfcwd_cli(dut, "pfcwd interval {}".format(poll_ms))
+        pt_assert(rc == 0, "pfcwd interval {} failed: {}".format(poll_ms, out))
+    yield
+    errors = []
+    for step in (stop_storms, lambda: stop_pfcwd_safely(dut), lambda: restore_pfcwd_rows(dut, original, software)):
+        try:
+            step()
+        except (Exception, pytest.fail.Exception) as exc:
+            logger.error("clean_pfcwd teardown: %s", exc)
+            errors.append(exc)
+    if errors:
+        raise errors[0]
