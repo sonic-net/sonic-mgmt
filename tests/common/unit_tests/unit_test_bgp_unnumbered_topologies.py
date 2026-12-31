@@ -14,7 +14,7 @@ render_eos = run_path(str(ANSIBLE / "plugins" / "filter" / "bgp_unnumbered.py"))
 render_sonic = run_path(str(ANSIBLE / "module_utils" / "bgp_unnumbered.py"))["unnumbered_tables"]
 
 
-def _render_eos_template(base, profile, topology, name):
+def _render_eos_template(base, profile, topology, name, **lab_vars):
     templates = ANSIBLE / "roles" / "eos" / "templates"
     env = Environment(loader=FileSystemLoader(templates), autoescape=select_autoescape(),
                       trim_blocks=True, keep_trailing_newline=True)
@@ -37,7 +37,7 @@ def _render_eos_template(base, profile, topology, name):
     return env.get_template(template.name).render(
         topo=profile, hostname=name, configuration=topology["configuration"], props=props,
         vm_type="ceos", bp_ifname="Ethernet2", mgmt_ip="192.0.2.1",
-        mgmt_prefixlen=24, mgmt_if_index=0, snmp_rocommunity="test",
+        mgmt_prefixlen=24, mgmt_if_index=0, snmp_rocommunity="test", **lab_vars,
     )
 
 
@@ -110,23 +110,29 @@ def test_unnumbered_profile_renders_both_endpoints(base, suffixes, counts):
         assert not any(key.startswith(f"{dut_port}|") for key in result["INTERFACE"])
 
 
+@pytest.mark.parametrize("community", [None, "64512:100"])
 @pytest.mark.parametrize("name, prefixes, recipients", [
     ("VM01UMA", ("100.1.0.1/32", "2064:100::1/128"), ("SONIC_UNNUMBERED",)),
     ("VM02UMA", ("100.1.0.2/32", "2064:100::2/128"), ("10.0.0.2", "fc00::5")),
 ])
-def test_mixed_lma_uma_advertises_tagged_loopbacks_and_defaults(name, prefixes, recipients):
+def test_mixed_lma_uma_advertises_loopbacks_and_defaults(name, prefixes, recipients, community):
     variant = yaml.safe_load((ANSIBLE / "vars" / "topo_lma_unnumber.yml").read_text())
     host = variant["configuration"][name]
-    config = _render_eos_template("lma", "lma_unnumber", variant, name)
+    lab_vars = {"uma_loopback_community": community} if community else {}
+    config = _render_eos_template("lma", "lma_unnumber", variant, name, **lab_vars)
     if name in variant["bgp_unnumbered_peers"]:
         config = render_eos(config, host)
 
-    assert "\nroute-map ADD_COMMUNITY permit 10\n set community 8075:316 additive\n" in config
     assert "\nip route 0.0.0.0/0 Null0\nipv6 route ::/0 Null0\n" in config
     assert re.search(r"^router bgp 64588\n(?: [^\n]*\n)* redistribute static$", config, re.MULTILINE)
-    assert set(re.findall(r"^ neighbor (\S+) send-community$", config, re.MULTILINE)) == set(recipients)
-    for family, prefix in zip(("ipv4", "ipv6"), prefixes):
-        assert f"\n address-family {family}\n  network {prefix} route-map ADD_COMMUNITY\n exit\n" in config
+    if community:
+        assert f"\nroute-map ADD_COMMUNITY permit 10\n set community {community} additive\n" in config
+        assert set(re.findall(r"^ neighbor (\S+) send-community$", config, re.MULTILINE)) == set(recipients)
+        for family, prefix in zip(("ipv4", "ipv6"), prefixes):
+            assert f"\n address-family {family}\n  network {prefix} route-map ADD_COMMUNITY\n exit\n" in config
+    else:
+        assert "community" not in re.sub(r"(?m)^snmp-server .*$", "", config).lower()
+        assert all(f"\n network {prefix}\n" in config for prefix in prefixes)
     if name not in variant["bgp_unnumbered_peers"]:
         assert "SONIC_UNNUMBERED" not in config
         assert all(f"\n neighbor {address} remote-as 64589\n" in config for address in recipients)
@@ -135,7 +141,7 @@ def test_mixed_lma_uma_advertises_tagged_loopbacks_and_defaults(name, prefixes, 
 @pytest.mark.parametrize("profile, name", [("lma", "VM01UMA"), ("lma_unnumber", "VM03M2")])
 def test_uma_advertisement_policy_is_scoped_to_mixed_lma_core(profile, name):
     topology = yaml.safe_load((ANSIBLE / "vars" / f"topo_{profile}.yml").read_text())
-    config = _render_eos_template("lma", profile, topology, name)
+    config = _render_eos_template("lma", profile, topology, name, uma_loopback_community="64512:100")
     assert not any(token in config for token in ("ADD_COMMUNITY", "send-community", "Null0", "redistribute static"))
 
 

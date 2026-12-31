@@ -51,7 +51,7 @@ required link mode instead of substituting another path.
 
 | Topology | Neighbor | Additional configuration | Reason |
 | --- | --- | --- | --- |
-| `lma_unnumber` | Both UMA | Loopbacks tagged with `8075:316`, `send-community`, static dual-stack defaults redistributed into BGP | Some images accept UMA Loopbacks only with this community; LMA also needs an upstream default |
+| `lma_unnumber` | Both UMA | Static dual-stack defaults redistributed into BGP; optional Loopback community | LMA needs an upstream default |
 | `uma_unnumber` | RWA, MB | Static dual-stack defaults redistributed into BGP | UMA needs an upstream default |
 | `ft2-cpo-16_unnumber` | All LT2 | `allowas-in 1` and an inbound AS-path filter that accepts only routes originated by the FT2 or LT2 member AS | All LT2 share one member AS and advertise the same synthetic prefixes |
 
@@ -59,6 +59,10 @@ required link mode instead of substituting another path.
 static Null0 routes keep the defaults available without ExaBGP and are
 preferred on the cEOS neighbor. Only control-plane reachability of the default
 is tested, not forwarding to destinations behind it.
+
+If the DUT image accepts UMA Loopbacks only with a specific BGP community, set
+`uma_loopback_community` in the lab's Ansible variables before `add-topo`. Both
+UMA peers then tag their Loopbacks with it. By default, no community is added.
 
 Without the FT2 filter, LT2 peers can replace and withdraw their own copies of
 the synthetic prefixes, which causes continuous route oscillation on the DUT.
@@ -126,17 +130,19 @@ reboot or configuration reload, throughput, or direct ASIC table inspection.
 
 ## Hardware validation
 
-All results are from the nightly test on deployed mixed topologies.
+All four topologies were deployed with `add-topo` and `deploy-mg`, then passed
+the nightly at commit `8201335`. The post-test sanity check reported no BGP
+neighbors down on any of them.
 
-| Topology | Result | Notes |
+| Topology | Nightly | Post-test BGP sanity |
 | --- | --- | --- |
-| `m1-128_unnumber` | Passed | |
-| `lma_unnumber` | Passed | Also passed after redeployment from the templates. The first run after redeployment lost one of 20 ping replies after neighbor recovery; the cause was not identified and a rerun passed. |
-| `uma_unnumber` | Passed | Also passed after redeployment from the templates |
-| `ft2-cpo-16_unnumber` | Passed | Also passed after redeployment from the templates |
+| `m1-128_unnumber` | Passed | Passed |
+| `lma_unnumber` | Passed | Passed |
+| `uma_unnumber` | Passed | Passed |
+| `ft2-cpo-16_unnumber` | Passed | Passed |
 
-These runs predate the removal of the separate runtime-conversion tests from
-this change. The topology rendering and nightly checks were kept.
+An earlier LMA run lost one of 20 ping replies after neighbor recovery. The
+cause was not confirmed. The test now waits for the first reply before counting.
 
 ## Unit tests
 
