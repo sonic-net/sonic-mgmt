@@ -217,7 +217,11 @@ class PygnmiClient:
         """
         if self._client is None:
             client = self._build_client()
-            client.connect()
+            try:
+                client.connect()
+            except Exception:
+                client.close()
+                raise
             self._client = client
         return self._client
 

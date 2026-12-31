@@ -77,8 +77,8 @@ def test_gnmi_capabilities(pygnmi_client: PygnmiClient):
 
 
 @pytest.fixture(scope="function")
-def setup_crl_server_on_ptf(ptfhost, duthosts, rand_one_dut_hostname):
-    duthost = duthosts[rand_one_dut_hostname]
+def setup_crl_server_on_ptf(ptfhost, duthosts, enum_rand_one_per_hwsku_frontend_hostname):
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     # Determine which address to bind the CRL server to
     dut_facts = duthost.dut_basic_facts()["ansible_facts"]["dut_basic_facts"]
@@ -118,11 +118,11 @@ def setup_crl_server_on_ptf(ptfhost, duthosts, rand_one_dut_hostname):
     ptfhost.shell("pkill -9 -f '/root/env-python3/bin/python /root/crl_server.py'", module_ignore_errors=True)
 
 
-def test_gnmi_subscribe_sample(rand_selected_dut, pygnmi_client: PygnmiClient):
+def test_gnmi_subscribe_sample(duthosts, enum_rand_one_per_hwsku_frontend_hostname, pygnmi_client: PygnmiClient):
     """
     Verify GNMI subscribe sample request
     """
-    duthost = rand_selected_dut
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     # Skip test for supervisor nodes as they don't have Ethernet0 frontpanel port
     if duthost.is_supervisor_node():
@@ -177,14 +177,15 @@ def test_gnmi_subscribe_sample(rand_selected_dut, pygnmi_client: PygnmiClient):
 
 
 def test_gnmi_authorize_failed_with_revoked_cert(
-    rand_selected_dut, pygnmi_client: PygnmiClient, setup_crl_server_on_ptf
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, pygnmi_client: PygnmiClient, setup_crl_server_on_ptf
 ):
     """
     Verify the gNMI server rejects a Set from a client whose cert is revoked by the CRL
     """
     # setup_gnmi_rotated_server already waited for the server to accept the rotated certs; the
     # revoked client can't check that itself, as every RPC it makes is rejected.
-    revoked_client = build_pygnmi_client(rand_selected_dut, "gnmiclient.revoked")
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+    revoked_client = build_pygnmi_client(duthost, "gnmiclient.revoked")
     vnet = {"Vnet1": {"vni": "1000", "guid": "559c6ce8-26ab-4193-b946-ccc6e8f930b2"}}
     error: PygnmiClientError | None = None
 
@@ -196,7 +197,7 @@ def test_gnmi_authorize_failed_with_revoked_cert(
         except PygnmiClientError as e:
             error = e
         # The server replies with a generic Unauthenticated; only its log has the reason.
-        return error is not None and "desc = Peer certificate revoked" in dump_gnmi_log(rand_selected_dut)
+        return error is not None and "desc = Peer certificate revoked" in dump_gnmi_log(duthost)
 
     # Retry in case the server failed to download the CRL from PTF.
     assert wait_until(
@@ -253,11 +254,11 @@ def test_sysuptime(pygnmi_client: PygnmiClient):
     ), f"system uptime did not advance by at least 10s: {uptime_first} -> {uptime_second}"
 
 
-def test_on_change_updates(rand_selected_dut, pygnmi_client: PygnmiClient):
+def test_on_change_updates(duthosts, enum_rand_one_per_hwsku_frontend_hostname, pygnmi_client: PygnmiClient):
     """
     Verify GNMI subscribe ON_CHANGE reports a change made with a gNMI Set.
     """
-    duthost = rand_selected_dut
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     # A test-only APPL_DB table, written with gNMI Set so no Ansible call (which forks this process)
     # runs while the subscription's gRPC channel is open. The server writes APPL_DB through a
     # ProducerStateTable, which keeps entries under "_<table>" until a consumer takes them; this
@@ -304,12 +305,12 @@ def test_on_change_updates(rand_selected_dut, pygnmi_client: PygnmiClient):
     )
 
 
-def test_mem_spike(rand_selected_dut, pygnmi_client: PygnmiClient):
+def test_mem_spike(duthosts, enum_rand_one_per_hwsku_frontend_hostname, pygnmi_client: PygnmiClient):
     """
     The gnmi container memory must stay under threshold when a client continuously
     creates channels with the gnmi server.
     """
-    duthost = rand_selected_dut
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
     creds = creds_on_dut(duthost)
     stop = threading.Event()
@@ -348,13 +349,13 @@ def test_telemetry_show_non_get(pygnmi_client: PygnmiClient, skip_non_container_
 
 
 def test_telemetry_show_get(
-    duthosts, rand_one_dut_hostname, request, pygnmi_client: PygnmiClient, skip_non_container_test
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, request, pygnmi_client: PygnmiClient, skip_non_container_test
 ):
     """
     Test all SHOW GET paths from cli_paths.json: run each path's setup, gnmi GET
     against the SHOW target, and verify.
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     # Resolve "duthost" to the DUT selected for this test so setup/verify act on
     # the same host the GET queries (request.getfixturevalue("duthost") would

@@ -39,17 +39,20 @@ def get_first_interface(duthost):
     return None
 
 
-def test_gnmi_latency_01(duthosts, rand_one_dut_hostname, ptfhost, gnmi_tls):  # noqa: F811
+def test_gnmi_latency_01(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, gnmi_tls):  # noqa: F811
     """
     Verify GNMI native write latency
     Update interface description repeatedly and check latency
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     if duthost.is_supervisor_node():
-        pytest.skip("gnmi test relies on port data not present on supervisor card '%s'" % rand_one_dut_hostname)
+        pytest.skip(
+            "gnmi test relies on port data not present on supervisor card"
+            " '%s'" % enum_rand_one_per_hwsku_frontend_hostname
+        )
     interface = get_first_interface(duthost)
     if interface is None:
-        pytest.skip("No valid interface found on DUT '%s'" % rand_one_dut_hostname)
+        pytest.skip("No valid interface found on DUT '%s'" % enum_rand_one_per_hwsku_frontend_hostname)
 
     test_loop = 10
     text = '"down"'

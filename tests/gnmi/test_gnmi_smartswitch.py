@@ -26,12 +26,12 @@ def get_vnet_proto(vni, guid):
     return pb.SerializeToString()
 
 
-def test_gnmi_appldb_01(duthosts, rand_one_dut_hostname, ptfhost, gnmi_tls):  # noqa: F811
+def test_gnmi_appldb_01(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, gnmi_tls):  # noqa: F811
     """
     Verify GNMI native write with ApplDB
     Update DASH_VNET_TABLE
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     cfg_facts = duthost.config_facts(host=duthost.hostname, source="running")["ansible_facts"]
     metadata = cfg_facts["DEVICE_METADATA"]["localhost"]
     subtype = metadata.get("subtype", None)

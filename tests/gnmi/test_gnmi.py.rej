@@ -1,0 +1,352 @@
+diff a/tests/gnmi/test_gnmi.py b/tests/gnmi/test_gnmi.py	(rejected hunks)
+@@ -55,37 +55,11 @@ pytestmark = [
+ ]
+ 
+ 
+-def test_gnmi_capabilities(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost):
+-    '''
++def test_gnmi_capabilities(pygnmi_client: PygnmiClient):
++    """
+     Verify GNMI capabilities
+-    '''
+-    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+-    ret, msg = gnmi_capabilities(duthost, localhost)
+-    assert ret == 0, ("GNMI capabilities command failed (non-zero return code).\n" "- Error message: {}").format(msg)
+-
+-    assert "sonic-db" in msg, (
+-        "'sonic-db' not found in GNMI capabilities response message.\n" "- Actual message: {}"
+-    ).format(msg)
+-
+-    assert "JSON_IETF" in msg, (
+-        "'JSON_IETF' not found in GNMI capabilities response message.\n" "- Actual message: {}"
+-    ).format(msg)
+-
+-
+-def gnmi_create_vnet(duthost, ptfhost, cert=None):
+-    file_name = "vnet.txt"
+-    text = '{"Vnet1": {"vni": "1000", "guid": "559c6ce8-26ab-4193-b946-ccc6e8f930b2"}}'
+-    with open(file_name, "w") as file:
+-        file.write(text)
+-    ptfhost.copy(src=file_name, dest="/root")
+-    # Add DASH_VNET_TABLE
+-    update_list = ["/sonic-db:APPL_DB/localhost/DASH_VNET_TABLE:@/root/%s" % (file_name)]
+-    msg = ""
+-    try:
+-        gnmi_set(duthost, ptfhost, [], update_list, [], cert)
+-    except Exception as e:
+-        logger.info("Failed to set: " + str(e))
+-        msg = str(e)
++    """
++    result = pygnmi_client.capabilities()
+ 
+     model_names = [model.get("name") for model in result.get("supported_models", [])]
+     assert "sonic-db" in model_names, (
+@@ -144,10 +118,10 @@ def setup_crl_server_on_ptf(ptfhost, duthosts, enum_rand_one_per_hwsku_frontend_
+     ptfhost.shell("pkill -9 -f '/root/env-python3/bin/python /root/crl_server.py'", module_ignore_errors=True)
+ 
+ 
+-def test_gnmi_subscribe_sample(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost):
+-    '''
++def test_gnmi_subscribe_sample(duthosts, enum_rand_one_per_hwsku_frontend_hostname, pygnmi_client: PygnmiClient):
++    """
+     Verify GNMI subscribe sample request
+-    '''
++    """
+     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+ 
+     # Skip test for supervisor nodes as they don't have Ethernet0 frontpanel port
+@@ -202,43 +176,49 @@ def test_gnmi_subscribe_sample(duthosts, enum_rand_one_per_hwsku_frontend_hostna
+         validates_subscribe_sample("sonic-db:COUNTERS_DB/localhost/COUNTERS")
+ 
+ 
+-def test_gnmi_authorize_failed_with_revoked_cert(duthosts,
+-                                                 enum_rand_one_per_hwsku_frontend_hostname,
+-                                                 ptfhost,
+-                                                 setup_crl_server_on_ptf):
+-    '''
+-    Verify GNMI native write, incremental config for configDB
+-    GNMI set request with invalid path
+-    '''
++def test_gnmi_authorize_failed_with_revoked_cert(
++    duthosts, enum_rand_one_per_hwsku_frontend_hostname, pygnmi_client: PygnmiClient, setup_crl_server_on_ptf
++):
++    """
++    Verify the gNMI server rejects a Set from a client whose cert is revoked by the CRL
++    """
+     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+-
+-    retry = 3
+-    msg = ""
+-    gnmi_log = ""
+-    while retry > 0:
+-        retry -= 1
+-        msg, gnmi_log = gnmi_create_vnet(duthost, ptfhost, "gnmiclient.revoked")
+-        # retry when download crl failed, ptf device network not stable
+-        if "desc = Peer certificate revoked" in gnmi_log:
+-            break
+-
+-    assert "Unauthenticated" in msg, (
+-        "'Unauthenticated' error message not found in GNMI response. " "- Actual message: '{}'"
+-    ).format(msg)
+-
+-    assert "desc = Peer certificate revoked" in gnmi_log, (
+-        "'desc = Peer certificate revoked' message not found in GNMI log. " "- Actual GNMI log: '{}'"
+-    ).format(gnmi_log)
+-
+-
+-def test_osbuild_version(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost):
+-    '''
++    # setup_gnmi_rotated_server already waited for the server to accept the rotated certs; the
++    # revoked client can't check that itself, as every RPC it makes is rejected.
++    revoked_client = build_pygnmi_client(duthost, "gnmiclient.revoked")
++    vnet = {"Vnet1": {"vni": "1000", "guid": "559c6ce8-26ab-4193-b946-ccc6e8f930b2"}}
++    error: PygnmiClientError | None = None
++
++    def set_rejected_as_revoked() -> bool:
++        nonlocal error
++        error = None
++        try:
++            revoked_client.set(update=[("sonic-db:APPL_DB/localhost/DASH_VNET_TABLE", vnet)])
++        except PygnmiClientError as e:
++            error = e
++        # The server replies with a generic Unauthenticated; only its log has the reason.
++        return error is not None and "desc = Peer certificate revoked" in dump_gnmi_log(duthost)
++
++    # Retry in case the server failed to download the CRL from PTF.
++    assert wait_until(
++        30, 10, 0, set_rejected_as_revoked
++    ), f"Set with a revoked cert was not rejected as revoked (see the gNMI log above); last error: {error}"
++    assert "Unauthenticated" in str(error), f"expected an Unauthenticated error, got: {error}"
++
++
++def test_osbuild_version(pygnmi_client: PygnmiClient):
++    """
+     Verify GNMI GET of the OTHERS/osversion/build non-DB path returns a valid
+     SONiC build_version.
+-    '''
+-    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+-    msg_list = gnmi_get(duthost, ptfhost, ["osversion/build"], target="OTHERS", origin=None)
+-    result = "\n".join(msg_list)
++    """
++    result = _get_val(pygnmi_client, "osversion/build", "OTHERS")
++    assert "build_version" in result, f"build_version value not found in gNMI response: {result}"
++    build_version = result["build_version"]
++
++    assert build_version.startswith("SONiC."), f"build_version is not a SONiC version: {build_version}"
++    assert not build_version.upper().startswith(
++        "SONIC.NA"
++    ), f"invalid build_version value in gnmi output: {build_version}"
+ 
+ 
+ def _get_val(client: PygnmiClient, path: str, target: str) -> dict[str, Any]:
+@@ -260,67 +240,60 @@ def _get_sysuptime_total(client: PygnmiClient) -> float:
+     return float(result["total"])
+ 
+ 
+-def test_sysuptime(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost):
+-    '''
++def test_sysuptime(pygnmi_client: PygnmiClient):
++    """
+     Verify GNMI GET of the OTHERS/proc/uptime non-DB path returns a float that
+     increases over time.
+-    '''
+-    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+-
+-    uptime_first = _get_sysuptime_total(duthost, ptfhost)
++    """
++    uptime_first = _get_sysuptime_total(pygnmi_client)
+     time.sleep(10)
+     uptime_second = _get_sysuptime_total(pygnmi_client)
+ 
+-    assert uptime_second - uptime_first >= 10, "system uptime did not advance by at least 10s: {} -> {}".format(
+-        uptime_first, uptime_second
+-    )
+-
+-
+-def _gnmi_client_connected(ptfhost,gnmi_port):
+-    res = ptfhost.shell('netstat -tn | grep ":{} .*ESTABLISHED"'.format(gnmi_port),
+-                        module_ignore_errors=True)
+-    return res["rc"] == 0
++    assert (
++        uptime_second - uptime_first >= 10
++    ), f"system uptime did not advance by at least 10s: {uptime_first} -> {uptime_second}"
+ 
+ 
+-def test_on_change_updates(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost):
+-    '''
+-    Verify GNMI subscribe ON_CHANGE on STATE_DB NEIGH_STATE_TABLE reports a BGP
+-    neighbor state change.
+-    '''
++def test_on_change_updates(duthosts, enum_rand_one_per_hwsku_frontend_hostname, pygnmi_client: PygnmiClient):
++    """
++    Verify GNMI subscribe ON_CHANGE reports a change made with a gNMI Set.
++    """
+     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+-    if duthost.is_supervisor_node():
+-        pytest.skip("Skipping test as no Ethernet0 frontpanel port on supervisor")
+-
+-    ns = random.choice(duthost.get_asic_namespace_list())
+-    bgp_neighbor = random.choice(list(duthost.get_bgp_neighbors(ns).keys()))
+-    asic_id = duthost.get_asic_id_from_namespace(ns)
+-    original_state = duthost.get_bgp_neighbor_info(bgp_neighbor, asic_id)["bgpState"]
+-    new_state = "Established" if original_state.lower() == "active" else "Active"
+-
+-    namespace_name = ns if ns else "localhost"
+-    path_list = ["/sonic-db:STATE_DB/{}/NEIGH_STATE_TABLE".format(namespace_name)]
+-
+-    result_holder = {}
+-    env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
+-    gnmi_ip = duthost.facts.get('dut_ip_ptfnet_add', duthost.mgmt_ip)
+-
+-    def subscribe_worker():
+-        msg, _ = gnmi_subscribe_streaming_onchange(duthost, ptfhost, path_list, 2, ip=gnmi_ip)
+-        result_holder["msg"] = msg
+-
+-    client_thread = threading.Thread(target=subscribe_worker)
+-    client_thread.start()
++    # A test-only APPL_DB table, written with gNMI Set so no Ansible call (which forks this process)
++    # runs while the subscription's gRPC channel is open. The server writes APPL_DB through a
++    # ProducerStateTable, which keeps entries under "_<table>" until a consumer takes them; this
++    # table has no consumer.
++    table, key, field = "GNMI_ON_CHANGE_TEST", "test_key", "test_field"
++    set_path = f"sonic-db:APPL_DB/localhost/{table}/{key}"
++    subscribe_path = f"sonic-db:APPL_DB/localhost/_{table}/{key}"
++    value = f"value-{int(time.time())}"
++    # A second client: a call on pygnmi_client would close the subscription's channel.
++    mutating_client = build_pygnmi_client(duthost)
++
++    # One window for the whole exchange, starting at the first next(): the snapshot,
++    # the Set below and our update must all arrive within it.
++    total_subscription_timeout = timedelta(seconds=60)
++    # Other changes to this key can arrive before ours.
++    others: list[dict[str, Any]] = []
++    msg: dict[str, Any] | None = None
+     try:
+-        # Wait for the subscribe client to connect before triggering the change,
+-        # otherwise the on-change update can be missed.
+-        connected = wait_until(60, 1, 0, _gnmi_client_connected, ptfhost, env.gnmi_port)
+-        assert connected, (
+-            "gNMI subscribe client did not connect to {}:{} within 60s".format(
+-                gnmi_ip, env.gnmi_port))
+-        cmd = "sonic-db-cli STATE_DB HSET \"NEIGH_STATE_TABLE|{}\" \"state\" {}".format(bgp_neighbor, new_state)
+-        cmd = duthost.get_cli_cmd_for_namespace(cmd, ns)
+-        duthost.shell(cmd)
+-        client_thread.join(60)  # max timeout of 60s, expect update to come in <=30s
++        subscription = pygnmi_client.subscribe(
++            subscribe_path, stream_mode=StreamMode.ON_CHANGE, collect_seconds=total_subscription_timeout.total_seconds()
++        )
++        with contextlib.closing(subscription) as notifications:
++            # Wait for the initial snapshot, so the subscription is live before triggering the change;
++            # otherwise the on-change update can be missed.
++            snapshot = next(notifications, None)
++            assert (
++                snapshot is not None
++            ), f"No initial ON_CHANGE snapshot for {subscribe_path} within {total_subscription_timeout}"
++
++            mutating_client.set(update=[(set_path, {field: value})])
++            for notification in notifications:
++                if value in str(notification):
++                    msg = notification
++                    break
++                others.append(notification)
+     finally:
+         # Without a consumer, a gNMI delete would leave the ProducerStateTable's key sets behind.
+         duthost.shell(f"sonic-db-cli APPL_DB DEL _{table}:{key} {table}_KEY_SET {table}_DEL_SET")
+@@ -332,55 +305,57 @@ def test_on_change_updates(duthosts, enum_rand_one_per_hwsku_frontend_hostname,
+     )
+ 
+ 
+-def test_mem_spike(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost):
+-    '''
++def test_mem_spike(duthosts, enum_rand_one_per_hwsku_frontend_hostname, pygnmi_client: PygnmiClient):
++    """
+     The gnmi container memory must stay under threshold when a client continuously
+     creates channels with the gnmi server.
+-    '''
++    """
+     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+     env = GNMIEnvironment(duthost, GNMIEnvironment.GNMI_MODE)
+-
+-    def client_worker():
+-        gnmi_subscribe_stream_connections(
+-            duthost,
+-            ptfhost,
+-            ["DOCKER_STATS"],
+-            target="STATE_DB",
+-            create_connections=2000,
+-            update_count=1,
+-            port=env.gnmi_port,
+-        )
+-
+-    client_thread = threading.Thread(target=client_worker)
+-    client_thread.start()
+-
+-    for _ in range(MEMORY_CHECKER_CYCLES):
+-        ret = duthost.shell(
+-            "python3 /usr/bin/memory_checker %s 419430400" % env.gnmi_container, module_ignore_errors=True
+-        )
+-        assert ret["rc"] == 0, "Memory utilization has exceeded threshold"
+-        time.sleep(MEMORY_CHECKER_WAIT)
+-
+-    client_thread.join()
+-
+-
+-def test_telemetry_show_non_get(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, skip_non_container_test):
+-    '''
++    creds = creds_on_dut(duthost)
++    stop = threading.Event()
++
++    def open_connections() -> None:
++        # Each subscribe() opens a new channel and closes it before returning.
++        for _ in range(MEMORY_SPIKE_CONNECTIONS):
++            if stop.is_set():
++                return
++            list(pygnmi_client.subscribe("DOCKER_STATS", target="STATE_DB", count=1))
++
++    # Check memory over paramiko, not duthost.shell: Ansible forks this process, which is unsafe
++    # while the worker thread has a gRPC channel open.
++    with paramiko_ssh(
++        duthost.mgmt_ip, creds["sonicadmin_user"], creds["sonicadmin_password"]
++    ) as ssh, ThreadPoolExecutor(max_workers=1) as executor:
++        connections = executor.submit(open_connections)
++        try:
++            for _ in range(MEMORY_CHECKER_CYCLES):
++                _, stdout, _ = ssh.exec_command(f"sudo python3 /usr/bin/memory_checker {env.gnmi_container} 419430400")
++                output = stdout.read().decode()
++                assert stdout.channel.recv_exit_status() == 0, f"Memory utilization has exceeded threshold: {output}"
++                time.sleep(MEMORY_CHECKER_WAIT)
++        except BaseException:
++            stop.set()  # don't wait for the remaining connections
++            raise
++        connections.result()  # re-raises an exception from the worker
++
++
++def test_telemetry_show_non_get(pygnmi_client: PygnmiClient, skip_non_container_test):
++    """
+     The SHOW target only supports GET; a SUBSCRIBE must fail.
+-    '''
+-    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+-    msg, _ = gnmi_subscribe_streaming_sample(duthost, ptfhost, ["reboot-cause"], 0, 1,
+-                                             origin=None, target="SHOW")
+-    assert "error" in msg.lower(), (
+-        "SHOW subscribe should fail, but got: {}".format(msg))
++    """
++    with pytest.raises(PygnmiClientCallError, match="SHOW does not support subscribe"):
++        list(pygnmi_client.subscribe("reboot-cause", target="SHOW", count=1))
+ 
+ 
+-def test_telemetry_show_get(duthosts, localhost, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, request,
+-                            skip_non_container_test):
+-    '''
++def test_telemetry_show_get(
++    duthosts, enum_rand_one_per_hwsku_frontend_hostname, request, pygnmi_client: PygnmiClient,
++    skip_non_container_test
++):
++    """
+     Test all SHOW GET paths from cli_paths.json: run each path's setup, gnmi GET
+     against the SHOW target, and verify.
+-    '''
++    """
+     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+ 
+     # Resolve "duthost" to the DUT selected for this test so setup/verify act on

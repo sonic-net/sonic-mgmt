@@ -20,7 +20,8 @@ from tests.common.utilities import get_image_type, wait_until
 def _rotate_gnmi_certs(duthost, localhost, ptfhost):
     """Regenerate the GNMI PKI and push the fresh certs to the DUT and ptf."""
     prepare_root_cert(localhost)
-    prepare_server_cert(duthost, localhost)
+    dut_ip = duthost.mgmt_ip
+    prepare_server_cert(duthost, localhost, dut_ip=dut_ip)
     prepare_client_cert(localhost)
     copy_certificate_to_ptf(ptfhost)
     create_revoked_cert_and_crl(localhost, ptfhost, duthost)
@@ -42,15 +43,14 @@ def check_gnmi_status(duthost):
 
 
 def test_mimic_hwproxy_cert_rotation(
-    duthosts, rand_one_dut_hostname, localhost, ptfhost, gnmi_tls, loganalyzer  # noqa: F811
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost, ptfhost, loganalyzer
 ):
     """Verify gnmi cert rotation across a feature restart: disable the gnmi feature,
     rotate the server cert and rewrite the GNMI cert config, re-enable the feature,
     and confirm the server comes back and serves (gnmi capabilities succeed).
     Complements test_gnmi_cert_rotation.py::test_gnmi_cert_rotate, which hot-rotates
     certs on a running server (no feature restart) and checks a data GET."""
-    duthost = duthosts[rand_one_dut_hostname]
-
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     # Use bash -c to run the pipeline properly
     cmd_feature = 'bash -c "show feature status | awk \'$1==\\"gnmi\\" {print $1, $2}\'"'
     logging.debug("show feature status command is: {}".format(cmd_feature))
@@ -121,4 +121,5 @@ def test_mimic_hwproxy_cert_rotation(
                         r" - failed: return code - 1, output:\s*$"
                     )
             finally:
+                duthost.command("sudo config feature state gnmi enabled", module_ignore_errors=True)
                 delete_gnmi_certs(localhost)

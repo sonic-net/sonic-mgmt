@@ -45,7 +45,15 @@ def test_file_transfer_to_remote(gnmi_tls, ptfhost, duthosts, rand_one_dut_hostn
         ptfhost.shell(f"echo '{test_content}' > /tmp/{test_filename}")
         # 2. Start HTTP server on PTF host
         logger.info(f"Starting HTTP server on PTF host port {http_port}")
-        ptfhost.command(f"cd /tmp && python -m http.server {http_port}", module_async=True)
+        # `python -m http.server` uses HTTPServer, whose server_bind() calls socket.getfqdn()
+        # before listen(); that blocks for a long time when PTF DNS is unreachable.
+        server_cmd = (
+            "import functools, http.server, socketserver; "
+            "socketserver.TCPServer.allow_reuse_address = True; "
+            "socketserver.TCPServer(('', {port}), functools.partial("
+            "http.server.SimpleHTTPRequestHandler, directory='/tmp')).serve_forever()"
+        ).format(port=http_port)
+        ptfhost.shell(f'nohup /root/env-python3/bin/python -c "{server_cmd}" </dev/null >/tmp/http_server.log 2>&1 &')
         # 3. Wait for HTTP server to start
         ptf_ip = ptfhost.mgmt_ip
         logger.info("Waiting for HTTP server to start at {}:{}".format(ptf_ip, http_port))
@@ -59,7 +67,7 @@ def test_file_transfer_to_remote(gnmi_tls, ptfhost, duthosts, rand_one_dut_hostn
             except Exception:
                 return False
 
-        wait_until(30, 2, 2, server_ready)
+        pytest_assert(wait_until(30, 2, 2, server_ready), "HTTP server on PTF did not start")
         logger.info("HTTP server is ready")
         # 4. Test TransferToRemote
         remote_url = "http://{}:{}/{}".format(ptf_ip, http_port, test_filename)

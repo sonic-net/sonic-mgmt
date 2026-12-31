@@ -55,9 +55,9 @@ def setup_vrf_configuration(vrf_config):
 
 
 @pytest.fixture(scope="module")
-def setup_gnmi_ntp_client_server(duthosts, rand_one_dut_hostname, ptfhost):
+def setup_gnmi_ntp_client_server(duthosts, enum_rand_one_per_hwsku_frontend_hostname, ptfhost):
     """Auto-setup NTP for all gNMI tests using existing helper."""
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     if duthost.facts["platform"] == "x86_64-kvm_x86_64-r0":
         logger.info("check_system_time_sync is skipped for this platform, so skip ntp setup")
@@ -80,11 +80,13 @@ def setup_gnmi_ntp_client_server(duthosts, rand_one_dut_hostname, ptfhost):
 
 
 @pytest.fixture(scope="module")
-def setup_gnmi_server(duthosts, rand_one_dut_hostname, localhost, ptfhost, vrf_config, setup_vrf_configuration):
+def setup_gnmi_server(
+    duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost, ptfhost, vrf_config, setup_vrf_configuration
+):
     """
     Setup GNMI server with client certificates
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     # Check if GNMI is enabled on the device
     pyrequire(
@@ -123,11 +125,11 @@ def rotate_gnmi_certs(duthost, localhost, ptfhost):
 
 
 @pytest.fixture(scope="module")
-def setup_gnmi_rotated_server(duthosts, rand_one_dut_hostname, localhost, ptfhost, setup_gnmi_server):
+def setup_gnmi_rotated_server(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost, ptfhost):
     """
     Create GNMI client certificates
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     # Check if GNMI is enabled on the device
     pyrequire(
@@ -140,23 +142,26 @@ def setup_gnmi_rotated_server(duthosts, rand_one_dut_hostname, localhost, ptfhos
 
 @pytest.fixture(scope="module")  # type: ignore[misc]
 def pygnmi_client(
-    duthosts: DutHosts, rand_one_dut_hostname: str, setup_gnmi_server: None, setup_gnmi_rotated_server: None
+    duthosts: DutHosts,
+    enum_rand_one_per_hwsku_frontend_hostname: str,
+    setup_gnmi_server: None,
+    setup_gnmi_rotated_server: None,
 ) -> Iterator[PygnmiClient]:
     """
     PygnmiClient for the gNMI server configured by setup_gnmi_server, using the certs from
     setup_gnmi_rotated_server.
     """
-    client = build_pygnmi_client(duthosts[rand_one_dut_hostname])
+    client = build_pygnmi_client(duthosts[enum_rand_one_per_hwsku_frontend_hostname])
     yield client
     client.close()
 
 
 @pytest.fixture(scope="module")
-def check_dut_timestamp(duthosts, rand_one_dut_hostname, localhost):
+def check_dut_timestamp(duthosts, enum_rand_one_per_hwsku_frontend_hostname, localhost):
     """
     Check DUT time to detect NTP issue
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
     # Seconds since 1970-01-01 00:00:00 UTC
     time_cmd = "date +%s"
     dut_res = duthost.shell(time_cmd, module_ignore_errors=True)
@@ -188,12 +193,12 @@ def do_init(duthost):
 
 
 @pytest.fixture(scope="module")
-def test_eventd_healthy(duthosts, tbinfo, rand_one_dut_hostname, ptfhost, ptfadapter, gnxi_path):
+def test_eventd_healthy(duthosts, tbinfo, enum_rand_one_per_hwsku_frontend_hostname, ptfhost, ptfadapter, gnxi_path):
     """
     @summary: Verify eventd heartbeat before running the events testcases against
     the gnmi container (via the gnmi setup fixtures).
     """
-    duthost = duthosts[rand_one_dut_hostname]
+    duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     if duthost.is_multi_asic:
         pytest.skip("Skip eventd testing on multi-asic")
