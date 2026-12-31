@@ -111,8 +111,7 @@ def setup_env(duthosts, rand_one_dut_hostname, original_syslog_servers):
         # runs while rsyslog is stopped, Monit keeps reporting it as 'Does not exist' until a later cycle,
         # and the post-test sanity check fails on that stale status. Refresh Monit after the last restart.
         memory_monitor = MemoryMonitor(ansible_host=duthost)
-        validate_output = memory_monitor.execute_command("sudo monit validate")
-        memory_monitor.record_monit_baseline_from_validate_output(validate_output)
+        memory_monitor.request_monit_refresh()
         memory_monitor.read_monit_status_with_freshness_retry("sudo monit status", enable_retry=True)
 
 
