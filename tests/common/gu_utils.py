@@ -13,7 +13,11 @@ logger = logging.getLogger(__name__)
 CONTAINER_SERVICES_LIST = ["swss", "syncd", "radv", "lldp", "dhcp_relay", "teamd", "bgp", "pmon", "acms"]
 DEFAULT_CHECKPOINT_NAME = "test"
 GCU_FIELD_OPERATION_CONF_FILE = "gcu_field_operation_validators.conf.json"
-GET_HWSKU_CMD = "sonic-cfggen -d -v DEVICE_METADATA.localhost.hwsku"
+GET_ASIC_NAME_CMD = ('python3 -c "from generic_config_updater.field_operation_validators import get_asic_name; '
+                     'print(get_asic_name())"')
+GET_DUT_HWSKU_CMD = ('python3 -c "import subprocess, sys; '
+                     'from generic_config_updater.field_operation_validators import GET_HWSKU_CMD; '
+                     'sys.exit(subprocess.call(GET_HWSKU_CMD, shell=True))"')
 GCUTIMEOUT_MAP = {
     'armhf-nokia_ixs7215_52x-r0': 1200,
     'x86_64-nvidia_sn5640-r0': 3600,  # Increase timeout due to issue #22370
@@ -417,38 +421,28 @@ def get_gcu_field_operations_conf(duthost):
 
 
 def get_asic_name(duthost):
-    asic_type = duthost.facts["asic_type"]
-    asic = "unknown"
-    gcu_conf = get_gcu_field_operations_conf(duthost)
-    asic_mapping = gcu_conf["helper_data"]["rdma_config_update_validator"]
+    """Return GCU's ASIC name, including an explicit "unknown", or fail if the lookup fails."""
+    output = duthost.shell(GET_ASIC_NAME_CMD, module_ignore_errors=True)
+    if output.get('rc', 1) != 0:
+        error = output.get('stderr') or output.get('msg') or f"rc={output.get('rc', 'missing')}"
+        pytest.fail(f"Failed to resolve ASIC name on {duthost.hostname}: {error}")
+    asic = (output.get('stdout') or '').strip()
+    if not asic:
+        pytest.fail(f"Empty ASIC lookup output on {duthost.hostname}")
 
-    def _get_asic_name(asic_type):
-        cur_hwsku = duthost.shell(GET_HWSKU_CMD)['stdout'].rstrip('\n')
-        # The key name is like "mellanox_asics" or "broadcom_asics"
-        asic_key_name = asic_type + "_asics"
-        if asic_key_name not in asic_mapping:
-            return "unknown"
-        asic_hwskus = asic_mapping[asic_key_name]
-        for asic_name, hwskus in asic_hwskus.items():
-            if cur_hwsku.lower() in [hwsku.lower() for hwsku in hwskus]:
-                return asic_name
-        return "unknown"
+    # Older GCU versions return "unknown" whether sonic-cfggen failed, returned an empty HWSKU, or read an unmapped SKU.
+    # Retry once to distinguish these cases if the original condition persists.
+    if asic == "unknown" and duthost.facts["asic_type"] in ("mellanox", "broadcom", "vs"):
+        output = duthost.shell(GET_DUT_HWSKU_CMD, module_ignore_errors=True)
+        # Fail the test if the direct sonic-cfggen read fails.
+        if output.get('rc', 1) != 0:
+            error = output.get('stderr') or output.get('msg') or f"rc={output.get('rc', 'missing')}"
+            pytest.fail(f"Failed to retrieve HWSKU on {duthost.hostname}: {error}")
+        # Fail the test if sonic-cfggen succeeds but returns no usable HWSKU.
+        if not (output.get('stdout') or '').strip():
+            pytest.fail(f"Empty HWSKU on {duthost.hostname}")
 
-    if asic_type in ('cisco', 'cisco-8000'):
-        asic = "cisco-8000"
-    elif asic_type in ('mellanox', 'broadcom'):
-        asic = _get_asic_name(asic_type)
-    elif asic_type == 'marvell-teralynx':
-        asic = "marvell-teralynx"
-    elif asic_type == 'vs':
-        # We need to check both mellanox and broadcom asics for vs platform
-        dummy_asic_list = ['broadcom', 'mellanox', 'cisco', 'cisco-8000']
-        for dummy_asic in dummy_asic_list:
-            tmp_asic = _get_asic_name(dummy_asic)
-            if tmp_asic != "unknown":
-                asic = tmp_asic
-                break
-
+    logger.info(f"GCU resolved ASIC name on {duthost.hostname}: {asic}")
     return asic
 
 

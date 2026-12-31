@@ -1,4 +1,4 @@
-"""Offline checks for the 400G GCU member-add baseline and restore flow."""
+"""Offline GCU checks for 400G member-add, PFCWD patch handling and ASIC lookup."""
 
 import ast
 from contextlib import nullcontext
@@ -416,3 +416,50 @@ def test_peer_restore_can_remove_a_setting_that_was_originally_absent(peer_harne
     harness["restore_peer_portchannel_min_links"](context)
     assert state["min_links"] is None
     peer.eos_config.assert_called_once_with(lines=["no port-channel min-links"], parents=["interface Port-Channel1"])
+
+
+@pytest.mark.parametrize("lookup, expectation", [
+    pytest.param({"rc": 1, "stderr": "validator import failed"},
+                 pytest.raises(pytest.fail.Exception, match="validator import failed"), id="lookup-failed"),
+    pytest.param({"rc": 0, "stdout": "unknown"}, nullcontext(), id="unknown-asic"),
+])
+def test_start_pfcwd_failed_patch(harness, lookup, expectation):
+    """Accept a failed PFCWD patch for an explicit unknown ASIC, not a failed lookup."""
+    tests = Path(__file__).parents[2]
+    _load_functions(tests / "common/gu_utils.py", {
+        "generate_tmpfile", "delete_tmpfile", "get_asic_name", "is_valid_platform_and_version",
+        "expect_op_success", "expect_op_failure",
+    }, harness)
+    _load_functions(tests / "generic_config_updater/test_pfcwd_status.py", {"test_start_pfcwd"}, harness)
+    harness.update(GET_ASIC_NAME_CMD="lookup", FLEXDB_COUNTERS_PER_PORT=3,
+                   apply_patch=Mock(return_value={"rc": 1, "stderr": "patch failed"}))
+    dut = Mock(is_multi_asic=False, facts={"asic_type": "other"})
+    dut.shell.side_effect = [{"stdout": "patch.json"}, lookup]
+    config = {"Ethernet0": {"action": "drop", "detect_time": "100", "restore_time": "100"}}
+    with expectation:
+        harness["test_start_pfcwd"](dut, None, config, None, None, "single")
+    harness["apply_patch"].assert_called_once()
+
+
+# Match only gu_utils' failure reason. Redis and Ansible diagnostics vary by version and failure.
+@pytest.mark.parametrize("asic_type, hwsku, expectation", [
+    pytest.param("mellanox", {
+        "rc": 1, "stdout": "", "msg": "non-zero return code",
+        "stderr": "RuntimeError: Unable to connect to redis (unix-socket) - "
+                  "Connection refused(1): Cannot assign requested address",
+    }, pytest.raises(pytest.fail.Exception, match="^Failed to retrieve HWSKU on "), id="hwsku-read-failed"),
+    pytest.param("broadcom", {"rc": 0, "stdout": ""},
+                 pytest.raises(pytest.fail.Exception, match="^Empty HWSKU on "), id="empty-hwsku"),
+    pytest.param("broadcom", {"rc": 0, "stdout": "  "},
+                 pytest.raises(pytest.fail.Exception, match="^Empty HWSKU on "), id="whitespace-hwsku"),
+    pytest.param("vs", {"rc": 0, "stdout": "Unmapped-SKU"}, nullcontext(), id="unmapped-hwsku"),
+])
+def test_get_asic_name_unknown(harness, asic_type, hwsku, expectation):
+    """Preserve an unknown ASIC only when GCU's HWSKU command returns a readable SKU."""
+    _load_functions(Path(__file__).parents[2] / "common/gu_utils.py", {"get_asic_name"}, harness)
+    harness.update(GET_ASIC_NAME_CMD="lookup", GET_DUT_HWSKU_CMD="hwsku")
+    dut = Mock(facts={"asic_type": asic_type})
+    dut.shell.side_effect = [{"rc": 0, "stdout": "unknown"}, hwsku]
+    with expectation:
+        assert harness["get_asic_name"](dut) == "unknown"
+    dut.shell.assert_called_with("hwsku", module_ignore_errors=True)
