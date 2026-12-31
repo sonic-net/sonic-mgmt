@@ -102,15 +102,20 @@ def verify_iptables_rules_exist(duthost, asic=None):
 
 
 def verify_port_accessibility_for_other_users(duthost, port, restrict=True, asic=None):
-    command = ('timeout 5s bash -c "until </dev/tcp/localhost/{}; do sleep 0.1; done" '
-               '&& echo "success" || echo "fail"'.format(port))
+    command = 'timeout 5s bash -c "until </dev/tcp/localhost/{}; do sleep 0.1; done"'.format(port)
     if asic and asic.ns_arg:
         command = '{} {}'.format(asic.ns_arg.strip(), command)
-    output = duthost.shell(command)["stdout"]
+    rc = duthost.shell(command, module_ignore_errors=True)["rc"]
     if restrict:
-        pytest_assert("fail" in output, "Port {} is accessible by users other than FRR_USER_UID".format(port))
+        pytest_assert(
+            rc == 124,
+            "Port {} is accessible by users other than FRR_USER_UID (rc={})".format(port, rc)
+        )
     else:
-        pytest_assert("success" in output, "Port {} is not accessible".format(port))
+        pytest_assert(
+            rc == 0,
+            "Port {} is not accessible (rc={})".format(port, rc)
+        )
 
 
 def verify_port_accessibility_fpmsyncd(duthost, asic=None):
