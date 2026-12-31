@@ -117,6 +117,32 @@ options:
         type: bool
         default: true
 
+    num_fp_links:
+        description:
+            - Number of front panel links of this neighbor (the number of topology vlans of the VM)
+            - One front panel interface is created per link
+        required: false
+        type: int
+        default: 1
+
+    fp_int_names:
+        description:
+            - Names of the front panel interfaces inside the container, one per front panel link
+            - Overrides the eth<N> / Ethernet<N> naming selected by sonic_naming
+            - For neighbors that use the Linux interfaces as they are (for example cRPD), where
+              the names have to match the interface names of the neighbor configuration
+            - The number of names has to be equal to num_fp_links
+        required: false
+        type: list
+        elements: str
+
+    bp_int_name:
+        description:
+            - Name of the backplane interface inside the container
+            - Overrides the backplane name selected by sonic_naming
+        required: false
+        type: str
+
 notes:
     - This module creates interfaces only. You must separately start the SONiC container.
     - The SONiC container must use network_mode pointing to the base container.
@@ -160,6 +186,18 @@ EXAMPLES = '''
     mgmt_bridge:    br-mgmt
     sonic_naming:   false
   # Creates: eth0 (mgmt), eth1-4 (FP), eth5 (BP)
+
+# Create interfaces with explicit names for a neighbor that uses the Linux interfaces directly (cRPD)
+- name: Create network for cRPD container
+  csonic_network:
+    name:           net_{{ vm_set_name }}_{{ vm_name }}
+    vm_name:        "{{ vm_name }}"
+    mgmt_bridge:    "{{ mgmt_bridge }}"
+    sonic_naming:   false
+    num_fp_links:   1
+    fp_int_names:   ["Ethernet0"]
+    bp_int_name:    eth_bp
+  # Creates: eth0 (mgmt), Ethernet0 (FP), eth_bp (BP)
 
 # Verify interfaces were created
 - name: Check interfaces in container
@@ -226,7 +264,8 @@ class CsonicNetwork(object):
     """
 
     def __init__(self, ctn_name, vm_name, mgmt_br_name, fp_mtu, max_fp_num,
-                 vm_offset=0, sonic_naming=True, bp_bridge=None, num_fp_links=1):
+                 vm_offset=0, sonic_naming=True, bp_bridge=None, num_fp_links=1,
+                 fp_int_names=None, bp_int_name=None):
         self.ctn_name = ctn_name
         self.vm_name = vm_name
         self.fp_mtu = fp_mtu
@@ -239,10 +278,34 @@ class CsonicNetwork(object):
         # vlans for the VM). Multi-link (LAG) neighbors on T1-LAG/T2 need one
         # front-panel interface per link.
         self.num_fp_links = max(1, int(num_fp_links))
+        # Optional explicit interface names inside the container. Neighbors that
+        # use the Linux interfaces as they are (e.g. cRPD) do not go through the
+        # sonic-vs eth<N> -> Ethernet<N> mapping, so the caller names the
+        # front-panel links (one name per link) and the backplane itself.
+        self.fp_int_names = list(fp_int_names) if fp_int_names else None
+        self.bp_int_name = bp_int_name
+        self.validate_int_names()
 
         self.pid = CsonicNetwork.get_pid(self.ctn_name)
         if self.pid is None:
             raise Exception("cannot find pid for %s" % (self.ctn_name))
+
+    def validate_int_names(self):
+        """Check the explicitly requested interface names, if any."""
+        if self.fp_int_names is None and self.bp_int_name is None:
+            return
+
+        if self.fp_int_names is not None and len(self.fp_int_names) != self.num_fp_links:
+            raise Exception("%s: got %d front panel interface name(s) %s for %d front panel link(s)" %
+                            (self.vm_name, len(self.fp_int_names), self.fp_int_names, self.num_fp_links))
+
+        names = [INT_TAP_TEMPLATE % 0] + (self.fp_int_names or [])
+        if self.bp_int_name:
+            names.append(self.bp_int_name)
+        duplicates = sorted(set(name for name in names if names.count(name) > 1))
+        if duplicates:
+            raise Exception("%s: interface name(s) %s used more than once (%s is the management interface)" %
+                            (self.vm_name, duplicates, INT_TAP_TEMPLATE % 0))
 
     def init_network(self):
         """Create SONiC network interfaces
@@ -282,7 +345,9 @@ class CsonicNetwork(object):
             fp_name = FP_TAP_TEMPLATE % (self.vm_name, i)  # VM0100-t<i>
             fp_br_name = OVS_FP_BRIDGE_TEMPLATE % (self.vm_name, i)  # br-VM0100-<i>
 
-            if self.sonic_naming:
+            if self.fp_int_names:
+                int_if_name = self.fp_int_names[i]
+            elif self.sonic_naming:
                 int_if_name = SONIC_INT_TEMPLATE % i
             else:
                 int_if_name = INT_TAP_TEMPLATE % (i + 1)  # eth1..ethK
@@ -295,7 +360,10 @@ class CsonicNetwork(object):
             self.add_if_to_ovs_bridge(fp_name, fp_br_name)
 
         # Create backplane link (eth{K+1}) past the last front-panel port.
-        bp_int_name = SONIC_BP_TEMPLATE if self.sonic_naming else INT_TAP_TEMPLATE % (num_fp + 1)
+        if self.bp_int_name:
+            bp_int_name = self.bp_int_name
+        else:
+            bp_int_name = SONIC_BP_TEMPLATE if self.sonic_naming else INT_TAP_TEMPLATE % (num_fp + 1)
         bp_name = BP_TAP_TEMPLATE % (self.vm_name)
         self.add_veth_if_to_docker(
             bp_name,
@@ -586,6 +654,8 @@ def main():
             sonic_naming=dict(required=False, type='bool', default=True),
             bp_bridge=dict(required=False, type='str', default=None),
             num_fp_links=dict(required=False, type='int', default=1),
+            fp_int_names=dict(required=False, type='list', elements='str', default=None),
+            bp_int_name=dict(required=False, type='str', default=None),
         ),
         supports_check_mode=False)
 
@@ -598,12 +668,14 @@ def main():
     sonic_naming = module.params['sonic_naming']
     bp_bridge = module.params['bp_bridge']
     num_fp_links = module.params['num_fp_links']
+    fp_int_names = module.params['fp_int_names']
+    bp_int_name = module.params['bp_int_name']
 
     config_module_logging('csonic_net_' + vm_name)
 
     try:
         cnet = CsonicNetwork(name, vm_name, mgmt_bridge, fp_mtu, max_fp_num, vm_offset,
-                             sonic_naming, bp_bridge, num_fp_links)
+                             sonic_naming, bp_bridge, num_fp_links, fp_int_names, bp_int_name)
         cnet.init_network()
 
     except Exception as error:
