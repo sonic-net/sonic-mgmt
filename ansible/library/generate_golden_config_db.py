@@ -1082,6 +1082,13 @@ class GenerateGoldenConfigDBModule(object):
         ori_config_db.setdefault("CHASSIS_MODULE", {}).setdefault("SWITCH-HOST", {})["admin_status"] = "up"
         return json.dumps(ori_config_db, indent=4)
 
+    def set_switch_host_power_on_delay(self, config):
+        """Set the Switch-Host power-on delay to zero for BMC testbeds."""
+        config_db = json.loads(config)
+        switch_host = config_db.setdefault("CHASSIS_MODULE", {}).setdefault("SWITCH-HOST", {})
+        switch_host["power_on_delay"] = "0"
+        return json.dumps(config_db, indent=4)
+
     def generate_default_init_config_db(self):
         rc, out, err = self.module.run_command("sonic-cfggen -H -m -j /etc/sonic/init_cfg.json --print-data")
         if rc != 0:
@@ -1593,6 +1600,7 @@ class GenerateGoldenConfigDBModule(object):
         # set switch-host admin_up by default for BMC
         if "bmc" in self.topo_name:
             config = self.set_switch_host_admin_up_config(config)
+            config = self.set_switch_host_power_on_delay(config)
 
         config = self.apply_link_training_from_device_conn(config)
 
