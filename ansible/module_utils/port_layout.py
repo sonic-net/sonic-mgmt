@@ -387,7 +387,12 @@ def select_modes(cages, cables, connections, base_ports, vlans, min_subports=0, 
 def generate_port_config(cages, lookup, base_ports, connections, vlan_map, min_subports=0, current_ports=None,
                          fanouts=None, dut_name=None, vlan_config=None):
     """Return ordinary PORT/CABLE_LENGTH/BREAKOUT_CFG data and PTF VLAN indices."""
-    cables = read_lookup(lookup)
+    if lookup is None:
+        # Full-lossy ports need no headroom, but the native templates still expect a cable length.
+        cables = {int(port["speed"]): ["0m"] for choices in cages.values()
+                  for choice in choices for port in choice["ports"].values()}
+    else:
+        cables = read_lookup(lookup)
     vlans = {int(index): vlan for index, vlan in vlan_map.items()}
     base_indices = {name: index for index, name in enumerate(sorted(base_ports, key=natural_key))}
     selected = select_modes(cages, cables, connections, base_ports, vlans, min_subports,
