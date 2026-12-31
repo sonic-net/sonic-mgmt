@@ -55,6 +55,8 @@ There are 7 main sections in testbed.yaml that need to be edited:
 6. testbed
 7. topology
 
+There are also optional sections: testbed_config, pdu_links and lab_config.
+
 Each of the sections above contribute to the files that need to be written into in order for the test cases to run. For more information about what each file does, please reference [Testbed Inventory](#testbed-inventory) and [Testbed Physical Topology](#testbed-physical-topology).
 
 Within the testbed.yaml file:
@@ -75,12 +77,14 @@ The devices section is a dictionary that contains all devices and hosts. This se
 
 For each device that you add, add the following:
 
-| Hostname        | ansible_host | ansible_ssh_user | ansible_ssh_pass | HwSKU            | device_type |
-| --------------- | ------------ | ---------------- | ---------------- | ---------------- | ----------- |
-| str-msn2700-01  | [IP Address] | [username]       | [password]       | DevSonic         | DevSonic    |
-| str-7260-10     | [IP Address] | [username]       | [password]       | Arista-7260QX-64 | FanoutRoot  |
-| str-7260-10     | [IP Address] | [username]       | [password]       | Arista-7260QX-64 | FanoutLeaf  |
-| str-acs-serv-01 | [IP Address] | [username]       | [password]       | TestServ         | Server      |
+| Hostname        | ansible_host | ansible_ssh_user | ansible_ssh_pass | HwSKU            | device_type   | protocol | os     | auth_type |
+| --------------- | ------------ | ---------------- | ---------------- | ---------------- | ------------- | -------- | ------ | --------- |
+| str-msn2700-01  | [IP Address] | [username]       | [password]       | DevSonic         | DevSonic      |          | sonic  |           |
+| str-7260-10     | [IP Address] | [username]       | [password]       | Arista-7260QX-64 | FanoutRoot    |          | eos    |           |
+| str-7260-10     | [IP Address] | [username]       | [password]       | Arista-7260QX-64 | FanoutLeaf    |          | sonic  |           |
+| str-acs-serv-01 | [IP Address] | [username]       | [password]       | TestServ         | Server        |          | ubuntu |           |
+| pdu1            | [IP Address] |                  |                  | Sentry           | Pdu           | snmp     |        |           |
+| console-1       | [IP Address] |                  |                  | Cisco            | ConsoleServer | ssh      | sonic  | tacacs    |
 
 - hostname - names the devices you will use
 - ansible_host - this is the managementIP where you can connect to to the device
@@ -88,6 +92,11 @@ For each device that you add, add the following:
 - ansible_ssh_pass - this is your password to login to the device
 - hwsku - this is the look up value for credentials in /group_vars/all/labinfo.json. Without this section, things will fail. Make sure this field is filled out and verify labinfo.json is accurate.
 - device type - the type of device. If you only have 4 devices, you can leave the provided labels alone
+- protocol - (optional) the protocol used to manage the device, written to the `Protocol` column. For a PDU, set it to `snmp`: the PDU controller is created only when `Protocol` is `snmp`. For a console server, the `devutils` tool reads it as the console type, for example `ssh` or `telnet`.
+- os - (optional) the OS of the device, for example `sonic`, `eos` or `ubuntu`, written to the `Os` column.
+- auth_type - (optional) the console login type, for example `tacacs`, written to the `AuthType` column
+
+
 
 The lab server section requires different fields to be entered: ansible_become_pass, sonicadmin_user, sonicadmin_password, sonicadmin_initial_password. Sonicadmin_user is still just the username. The other fields is the password. These fields were selected because they are variables taken directly group_var/lab/secrets.yml. For more information related to authentication, take a look at the [credentials section below](#credentials-management). So for convenience, this section of the config file takes a copy of the variable labels.
 
@@ -225,6 +234,60 @@ docker_registry_username: root
 docker_registry_password: root
 ```
 
+### (OPTIONAL) pdu_links section:
+**USAGE**: files/sonic_lab_pdu_links.csv
+
+This section defines which PDU outlet is connected to which device PSU. Each top-level key is a PDU device name, and each key under `interfaces` is an outlet on that PDU. For every outlet, define:
+- EndDevice - the device that is powered by this outlet
+- EndPort - the PSU of the device, for example PSU1
+- EndFeed - (optional) the feed of the PSU, when one PSU is connected to more than one outlet. Leave it out if the PSU has only one feed.
+
+If one outlet powers more than one device, for example a switch and its BMC that share the same PSU, write a list of links for that outlet. Each item in the list generates one row.
+
+EndDevice and EndPort are required for every link. If an outlet has no value, or EndDevice or EndPort is missing, the script prints an error for each such outlet and stops. `files/sonic_lab_pdu_links.csv` is not changed.
+
+Example:
+```
+pdu_links:
+    pdu1:
+        interfaces:
+            10:
+                EndDevice: t0-dut
+                EndPort: PSU1
+            11:
+                EndDevice: t0-dut
+                EndPort: PSU0
+            12:
+                - EndDevice: switch01
+                  EndPort: PSU1
+                - EndDevice: switch01-bmc
+                  EndPort: PSU1
+```
+
+The example above generates:
+```
+StartDevice,StartPort,EndDevice,EndPort,EndFeed
+pdu1,10,t0-dut,PSU1,
+pdu1,11,t0-dut,PSU0,
+pdu1,12,switch01,PSU1,
+pdu1,12,switch01-bmc,PSU1,
+```
+
+If this section is missing or empty, `files/sonic_lab_pdu_links.csv` is not changed. For details about PDU configuration, check doc [pdu wiring](./README.testbed.PDUWiring.md).
+
+### (OPTIONAL) lab_config section:
+**USAGE**: group_vars/lab/lab.yml
+
+This section defines lab-wide variables for the `lab` group. The script updates only the keys listed in this section. All other keys, comments and formatting in `group_vars/lab/lab.yml` stay the same. Keys that are not in the file yet are added at the end of the file. If the file does not exist, it is created.
+
+Example:
+```
+lab_config:
+    <key>: <value>
+```
+
+If this section is missing or empty, `group_vars/lab/lab.yml` is not changed.
+
 ### inventory file:
 
 The inventory file contains all device host/IP information for testbeds within its inventory.
@@ -327,10 +390,10 @@ Ensure that these configurations are correct to facilitate proper communication 
 
 # Credentials management
 
-This section briefly describes how sonic-mgmt manages credentials for authentication purposes. `Pytest` will also use these variables to execute tests. 
+This section briefly describes how sonic-mgmt manages credentials for authentication purposes. `Pytest` will also use these variables to execute tests.
 
 
-Variables are stored in [`ansible/group_vars/<group_name>/*.(yml|json)`](https://github.com/sonic-net/sonic-mgmt/tree/master/ansible/group_vars) where `<group_name>` is the name of the group declared in your inventory files. 
+Variables are stored in [`ansible/group_vars/<group_name>/*.(yml|json)`](https://github.com/sonic-net/sonic-mgmt/tree/master/ansible/group_vars) where `<group_name>` is the name of the group declared in your inventory files.
 
 The default ansible group name `all` refers to all the groups. Therefore, we store the shared configs in `ansible/group_vars/all` folder.
 For more information related to variable encryptions and how to use, please refer to [official Ansible variable documentation](https://docs.ansible.com/ansible/latest/playbook_guide/playbooks_variables.html) and [official Ansible encryption and decryption guide](https://docs.ansible.com/ansible/latest/vault_guide/vault_encrypting_content.html#encrypting-individual-variables-with-ansible-vault).
@@ -367,7 +430,7 @@ For explanations on how sonic-mgmt works with these variables, refer to [Fanout 
 - `fanout_tacacs_sonic_password`
 
 ### Local credentials
-These local credentials can be used in substitution of TACACS account. 
+These local credentials can be used in substitution of TACACS account.
 
 #### Network credential
 - `fanout_network_user`
