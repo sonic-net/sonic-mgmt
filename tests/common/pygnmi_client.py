@@ -134,8 +134,7 @@ class PygnmiClient:
         Initialize PygnmiClient.
 
         Args:
-            host: Target host (IPv4/IPv6 literal or name); IPv6 is bracketed by
-                pygnmi as needed.
+            host: Target host (IPv4/IPv6 literal or name).
             port: Target gNMI port.
             plaintext: If True, connect insecurely instead of using mTLS certs.
             ca_cert: Path to the CA certificate (required unless plaintext).
@@ -194,7 +193,11 @@ class PygnmiClient:
             An unconnected ``gNMIclient`` configured for either an insecure
             (plaintext) channel or mutual TLS using the configured cert paths.
         """
-        kwargs = {"target": (self.host, self.port), "gnmi_timeout": self.timeout}
+        host = self.host
+        # pygnmi's channel target needs brackets even though its socket target adds them.
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        kwargs = {"target": (host, self.port), "gnmi_timeout": self.timeout}
         if self.plaintext:
             kwargs["insecure"] = True
         else:
