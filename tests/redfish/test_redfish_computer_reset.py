@@ -70,6 +70,8 @@ CMD_POWER_OFF = "POWER_OFF"
 COMMAND_ROW_TIMEOUT = 30
 COMMAND_POLL = 1
 CMD_POWER_ON = "POWER_ON"
+CMD_GRACEFUL_SHUT = "GRACEFUL_SHUT"
+CMD_POWER_CYCLE = "POWER_CYCLE"
 
 # sonic-redfish keeps one host power command in flight and queues at most this
 # many behind it. Mirrors StateManager::MAX_QUEUE_SIZE in sonic-dbus-bridge
@@ -202,6 +204,27 @@ def _ensure_system_in_reset(redfish_client, cpu_running):
     )
 
 
+def _assert_one_command_row(bmc_duthost, keys_before, reset_type, expected_command):
+    """Assert the accepted reset became exactly one new RACK_MANAGER_COMMAND row carrying expected_command."""
+    def _new_command_keys():
+        return command_keys(bmc_duthost) - keys_before
+
+    pytest_assert(
+        wait_until(COMMAND_ROW_TIMEOUT, COMMAND_POLL, 0, _new_command_keys),
+        "No RACK_MANAGER_COMMAND row appeared within {}s of {}".format(COMMAND_ROW_TIMEOUT, reset_type)
+    )
+    new_keys = _new_command_keys()
+    pytest_assert(len(new_keys) == 1,
+                  "One {} must create one command row, got: {}".format(reset_type, sorted(new_keys)))
+    key = new_keys.pop()
+    command = redis_hgetall(bmc_duthost, STATE_DB, key).get("command")
+    pytest_assert(
+        command == expected_command,
+        "{} command must be {} for ResetType={}, got: {!r}".format(key, expected_command, reset_type, command)
+    )
+    logger.info("{} became {} command={}".format(reset_type, key, command))
+
+
 def _restart_bridge(redfish_client, bmc_duthost):
     """Restart sonic-dbus-bridge and wait until bmcweb serves the system it exports again."""
     logger.info("Restarting %s", BRIDGE_SERVICE)
@@ -311,20 +334,24 @@ class TestRedfishComputerReset:
         pytest_assert(reached, "x86 CPU did not come out of reset within {}s".format(
             POWER_ON_TIMEOUT))
 
-    def test_reset_graceful_shutdown(self, redfish_client, cpu_running):
+    def test_reset_graceful_shutdown(self, redfish_client, bmc_duthost, cpu_running):
         """
         Reset with valid ResetType "GracefulShutdown".
 
-        Verifies the x86 CPU is held in reset after graceful shutdown, then
-        restores it to running.
+        Verifies the request becomes exactly one RACK_MANAGER_COMMAND row with
+        command=GRACEFUL_SHUT (not the POWER_OFF of ForceOff) and that the x86
+        CPU is held in reset after graceful shutdown, then restores it to
+        running.
         """
         _ensure_system_on(redfish_client, cpu_running)
+        keys_before = command_keys(bmc_duthost)
 
         response = redfish_client.post(RESET_PATH, json={"ResetType": "GracefulShutdown"})
         logger.info("POST {} ResetType=GracefulShutdown -> {}".format(
             RESET_PATH, response.status_code))
 
         assert_no_content(response, RESET_PATH)
+        _assert_one_command_row(bmc_duthost, keys_before, "GracefulShutdown", CMD_GRACEFUL_SHUT)
 
         reached = wait_until(POWER_OFF_TIMEOUT, POLL_INTERVAL, 0,
                              _cpu_state_matches, cpu_running, False)
@@ -350,22 +377,7 @@ class TestRedfishComputerReset:
 
         assert_no_content(response, RESET_PATH)
 
-        def _new_command_keys():
-            return command_keys(bmc_duthost) - keys_before
-
-        pytest_assert(
-            wait_until(COMMAND_ROW_TIMEOUT, COMMAND_POLL, 0, _new_command_keys),
-            "No RACK_MANAGER_COMMAND row appeared within {}s of ForceOff".format(COMMAND_ROW_TIMEOUT)
-        )
-        new_keys = _new_command_keys()
-        pytest_assert(len(new_keys) == 1, "One ForceOff must create one command row, got: {}".format(sorted(new_keys)))
-        key = new_keys.pop()
-        command = redis_hgetall(bmc_duthost, STATE_DB, key).get("command")
-        pytest_assert(
-            command == CMD_POWER_OFF,
-            "{} command must be {} for ResetType=ForceOff, got: {!r}".format(key, CMD_POWER_OFF, command)
-        )
-        logger.info("ForceOff became {} command={}".format(key, command))
+        _assert_one_command_row(bmc_duthost, keys_before, "ForceOff", CMD_POWER_OFF)
 
         reached = wait_until(POWER_OFF_TIMEOUT, POLL_INTERVAL, 0,
                              _cpu_state_matches, cpu_running, False)
@@ -374,12 +386,14 @@ class TestRedfishComputerReset:
 
         _ensure_system_on(redfish_client, cpu_running)
 
-    def test_reset_power_cycle(self, redfish_client, cpu_running, switch_host):
+    def test_reset_power_cycle(self, redfish_client, bmc_duthost, cpu_running, switch_host):
         """
         Reset with valid ResetType "PowerCycle".
 
-        Proves the cycle by the switch host's boot id changing, which happens
-        only on an actual restart, so a BMC that no-ops the API still fails.
+        The request must become exactly one RACK_MANAGER_COMMAND row with
+        command=POWER_CYCLE. The cycle itself is proved by the switch host's
+        boot id changing, which happens only on an actual restart, so a BMC
+        that no-ops the API still fails.
         """
         _ensure_system_on(redfish_client, cpu_running)
 
@@ -388,10 +402,13 @@ class TestRedfishComputerReset:
         pytest_assert(boot_id_before is not None,
                       "Could not read the switch host boot id before PowerCycle")
 
+        keys_before = command_keys(bmc_duthost)
+
         response = redfish_client.post(RESET_PATH, json={"ResetType": "PowerCycle"})
         logger.info("POST {} ResetType=PowerCycle -> {}".format(RESET_PATH, response.status_code))
 
         assert_no_content(response, RESET_PATH)
+        _assert_one_command_row(bmc_duthost, keys_before, "PowerCycle", CMD_POWER_CYCLE)
 
         def _host_rebooted():
             boot_id = _host_boot_id(host)
