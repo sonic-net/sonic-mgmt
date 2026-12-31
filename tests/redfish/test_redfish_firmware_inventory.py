@@ -4,7 +4,11 @@ Tests for Redfish Firmware Inventory endpoints.
 import logging
 import pytest
 
+from ansible.errors import AnsibleConnectionFailure
+from pytest_ansible.errors import AnsibleConnectionFailure as PytestAnsibleConnectionFailure
+
 from tests.common.helpers.assertions import pytest_assert
+from tests.common.utilities import wait_until
 from tests.redfish.redfish_utils import (
     assert_field_contains, assert_field_equals, assert_field_nonempty,
     assert_member_count, assert_status_ok,
@@ -22,6 +26,41 @@ BIOS_FIRMWARE_PATH = "{}/bios".format(FIRMWARE_COLLECTION_PATH)
 SWITCH_FIRMWARE_PATH = "{}/switch".format(FIRMWARE_COLLECTION_PATH)
 
 EXPECTED_MEMBERS = {"bmc", "bios", "switch"}
+
+# The Switch-Host publishes its NOS and BIOS versions to BMC_FW_INVENTORY in the
+# BMC's STATE_DB (thermalctld, once per thermal polling round), and the BMC
+# serves them from there. Allow a couple of rounds for a version to show up.
+HOST_VERSION_TIMEOUT = 180
+HOST_VERSION_POLL = 10
+BIOS_VERSION_FILE = "/sys/class/dmi/id/bios_version"
+
+
+@pytest.fixture(scope="module")
+def switch_host(bmc_duthost, tbinfo):
+    """Return the host-side switch, the source of the switch and BIOS versions.
+
+    Skips when the testbed names no host-side switch or it does not answer,
+    because there is then nothing to compare the BMC's answer with.
+    """
+    if not tbinfo.get("bmc_host"):
+        pytest.skip("Testbed has no bmc_host, the switch host versions cannot be read")
+    try:
+        return bmc_duthost.get_bmc_host()
+    except (AnsibleConnectionFailure, PytestAnsibleConnectionFailure) as e:
+        pytest.skip("Switch host is not reachable, its versions cannot be read: {}".format(e))
+
+
+def _assert_version_from_host(redfish_client, path, expected):
+    """The entry at path must report the version read on the switch host."""
+    def _version():
+        return redfish_client.get(path).json().get("Version")
+
+    wait_until(HOST_VERSION_TIMEOUT, HOST_VERSION_POLL, 0, lambda: _version() == expected)
+    version = _version()
+    pytest_assert(
+        version == expected,
+        "{} Version must be {!r} as read on the switch host, got: {!r}".format(path, expected, version)
+    )
 
 
 def _assert_software_inventory_shape(body, component_id):
@@ -111,13 +150,14 @@ class TestRedfishFirmwareInventory:
                 related_ids)
         )
 
-    def test_firmware_bios(self, redfish_client):
+    def test_firmware_bios(self, redfish_client, switch_host):
         """
         BIOS firmware inventory entry.
 
         GET /redfish/v1/UpdateService/FirmwareInventory/bios — validates the BIOS
-        SoftwareInventory entry. Version is currently "N/A" and there is no
-        RelatedItem in this BMC build, so only schema shape is asserted.
+        SoftwareInventory entry and that Version is the BIOS version the switch
+        host reads from DMI, not the "N/A" placeholder. Skipped when the switch
+        host has no DMI BIOS version to publish.
         """
         response = redfish_client.get(BIOS_FIRMWARE_PATH)
         logger.info("GET {} -> {}".format(BIOS_FIRMWARE_PATH, response.status_code))
@@ -129,13 +169,20 @@ class TestRedfishFirmwareInventory:
         assert_field_equals(body, "Description", "Other image")
         logger.info("BIOS Version: {!r}".format(body.get("Version")))
 
-    def test_firmware_switch(self, redfish_client):
+        res = switch_host.shell("cat {}".format(BIOS_VERSION_FILE), module_ignore_errors=True)
+        bios_version = res["stdout"].strip()
+        if res["rc"] != 0 or not bios_version:
+            pytest.skip("Switch host has no BIOS version in {}".format(BIOS_VERSION_FILE))
+        _assert_version_from_host(redfish_client, BIOS_FIRMWARE_PATH, bios_version)
+
+    def test_firmware_switch(self, redfish_client, switch_host):
         """
         Switch (host) firmware inventory entry.
 
         GET /redfish/v1/UpdateService/FirmwareInventory/switch — validates the
         switch SoftwareInventory entry links back to /redfish/v1/Systems/system/Bios
-        via RelatedItem.
+        via RelatedItem and that Version is the SONiC build version running on
+        the switch host, not the "N/A" placeholder.
         """
         response = redfish_client.get(SWITCH_FIRMWARE_PATH)
         logger.info("GET {} -> {}".format(SWITCH_FIRMWARE_PATH, response.status_code))
@@ -153,3 +200,5 @@ class TestRedfishFirmwareInventory:
             "Switch RelatedItem must contain '/redfish/v1/Systems/system/Bios', got: {}".format(
                 related_ids)
         )
+
+        _assert_version_from_host(redfish_client, SWITCH_FIRMWARE_PATH, switch_host.os_version)

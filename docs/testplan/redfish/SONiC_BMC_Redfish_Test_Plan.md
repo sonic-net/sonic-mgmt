@@ -492,7 +492,8 @@ Module: `test_redfish_firmware_inventory.py` — `GET /redfish/v1/UpdateService/
 
 1. Send `GET /redfish/v1/UpdateService/FirmwareInventory/bios` and validate the status is `200`.
 2. Validate `@odata.id` is the requested path, `Id` is `bios`, `@odata.type` contains `SoftwareInventory`, `Name` is `Software Inventory` and `Description` is `Other image`.
-3. Validate `Status.State` is `Enabled`, `Status.Health` and `Status.HealthRollup` are `OK`, `Updateable` is a boolean, and `Version` is a non-empty string (`N/A` accepted).
+3. Validate `Status.State` is `Enabled`, `Status.Health` and `Status.HealthRollup` are `OK`, `Updateable` is a boolean, and `Version` is a non-empty string.
+4. Read `/sys/class/dmi/id/bios_version` on the switch host and validate `Version` reports it within 180 seconds. Skipped when the testbed has no reachable switch host or the host has no DMI BIOS version.
 
 ### Test Case \#17: Switch host firmware inventory entry
 
@@ -508,6 +509,7 @@ Module: `test_redfish_firmware_inventory.py` — `GET /redfish/v1/UpdateService/
 2. Validate `@odata.id` is the requested path, `Id` is `switch`, `@odata.type` contains `SoftwareInventory`, `Name` is `Software Inventory` and `Description` is `Host image`.
 3. Validate `Status.State` is `Enabled`, `Status.Health` and `Status.HealthRollup` are `OK`, `Updateable` is a boolean, and `Version` is a non-empty string.
 4. Validate `RelatedItem` includes `/redfish/v1/Systems/system/Bios`.
+5. Read the SONiC build version of the switch host and validate `Version` reports it within 180 seconds. Skipped when the testbed has no reachable switch host.
 
 ---
 
