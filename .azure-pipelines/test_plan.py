@@ -402,7 +402,6 @@ class TestPlanManager(object):
             "extra_params": {},
             "priority": 10
         }
-        print(f"Creating test plan with payload:\n{json.dumps(payload, indent=4)}")
         headers = {
             "Authorization": f"Bearer {self.get_token()}",
             "Content-Type": "application/json"
@@ -1148,7 +1147,7 @@ if __name__ == "__main__":
         # https://github.com/microsoft/azure-pipelines-tasks/issues/10331
         args.test_plan_id = args.test_plan_id.replace("'", "")
 
-    print(f"Test plan utils parameters: {args}")
+    print(f"Test plan operation: {args.action}")
 
     required_env = ["ELASTICTEST_SCHEDULER_BACKEND_URL", "CLIENT_ID", "SONIC_AUTOMATION_UMI"]
 

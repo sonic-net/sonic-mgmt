@@ -18,7 +18,7 @@ parameters:
 
 steps:
 - script: |
-    set -ex
+    set -e
 
     if ! command -v jq >/dev/null 2>&1; then
       sudo apt-get -o DPkg::Lock::Timeout=600 update || true
@@ -32,15 +32,19 @@ steps:
     fi
     echo "TEST_SCRIPTS script count per checker:"
     jq -r 'to_entries[] | "  \(.key): \(.value | length)"' /tmp/ts.json
-    TEST_SCRIPTS=$(jq -r -c --arg checker "${{ parameters.CHECKER }}" '.[$checker] // ."${{ parameters.TOPOLOGY }}_checker"' /tmp/ts.json)
+    TEST_SCRIPTS=$(jq -r -c --arg checker "$INPUT_CHECKER" --arg fallback "${INPUT_TOPOLOGY}_checker" \
+      '.[$checker] // .[$fallback]' /tmp/ts.json)
     rm /tmp/ts.json
     if [[ -z "$TEST_SCRIPTS" ]]; then
       echo "##vso[task.complete result=Failed;]Get test scripts of specfic topology fails."
       exit 1
     fi
-    SCRIPTS=$(echo "$TEST_SCRIPTS" | jq -r '. | join(",")')
-    echo -n "##vso[task.setvariable variable=SCRIPTS]$SCRIPTS"
+    SCRIPTS=$(printf '%s' "$TEST_SCRIPTS" | jq -r '. | join(",")')
+    printf '##vso[task.setvariable variable=SCRIPTS]%s\n' "$SCRIPTS"
   displayName: "Get ${{ parameters.TOPOLOGY }} test scripts"
+  env:
+    INPUT_CHECKER: ${{ parameters.CHECKER }}
+    INPUT_TOPOLOGY: ${{ parameters.TOPOLOGY }}
 
 - script: |
     set -x
@@ -81,9 +85,9 @@ steps:
 
     sudo uv pip install --system azure-kusto-data azure-identity
 
-    INSTANCE_NUMBER=$(python3 ./.azure-pipelines/impacted_area_testing/calculate_instance_number.py --scripts $(SCRIPTS) --topology ${{ parameters.TOPOLOGY }} --branch ${{ parameters.BUILD_BRANCH }} --prepare_time ${{ parameters.PREPARE_TIME }} --target_pr_test_time $(TARGET_PR_TEST_TIME))
-
-    if [[ $? -ne 0 ]]; then
+    if ! INSTANCE_NUMBER=$(python3 ./.azure-pipelines/impacted_area_testing/calculate_instance_number.py \
+      --scripts="$INPUT_SCRIPTS" --topology="$INPUT_TOPOLOGY" --branch="$INPUT_BUILD_BRANCH" \
+      --prepare_time="$INPUT_PREPARE_TIME" --target_pr_test_time="$INPUT_TARGET_TEST_TIME"); then
       echo "##vso[task.complete result=Failed;]Get instances number fails."
       exit 1
     fi
@@ -91,3 +95,9 @@ steps:
     INSTANCE_NUMBER=$(echo $INSTANCE_NUMBER | tr -d '\r' | tr -d ' ')
     echo -n "##vso[task.setvariable variable=INSTANCE_NUMBER; isOutput=true]$INSTANCE_NUMBER"
   displayName: "Calculate instance number"
+  env:
+    INPUT_SCRIPTS: $(SCRIPTS)
+    INPUT_TOPOLOGY: ${{ parameters.TOPOLOGY }}
+    INPUT_BUILD_BRANCH: ${{ parameters.BUILD_BRANCH }}
+    INPUT_PREPARE_TIME: ${{ parameters.PREPARE_TIME }}
+    INPUT_TARGET_TEST_TIME: $(TARGET_PR_TEST_TIME)
