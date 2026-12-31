@@ -256,8 +256,9 @@ def setup_trimming(duthost, test_params, trim_counter_params, request):
     with allure.step("Create scheduler used for blocking egress queues"):
         create_blocking_scheduler(duthost)
 
-    with allure.step("Configure TC_TO_DSCP_MAP for asymmetric DSCP"):
-        configure_tc_to_dscp_map(duthost, test_params['egress_ports'])
+    if request.module.__name__ == "tests.packet_trimming.test_packet_trimming_asymmetric":
+        with allure.step("Configure TC_TO_DSCP_MAP for asymmetric DSCP"):
+            configure_tc_to_dscp_map(duthost, test_params['egress_ports'])
 
     with allure.step("Configure counterpoll interval"):
         for counter_level, stat_type, interval in COUNTER_TYPE:
