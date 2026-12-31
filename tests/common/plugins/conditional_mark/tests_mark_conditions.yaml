@@ -1368,6 +1368,18 @@ dhcp_relay/test_dhcpv4_relay.py:
       - "release < '202511'"
       - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-mgmt/issues/26645"
 
+dhcp_relay/test_dhcpv4_relay.py::test_dhcp_relay_with_different_non_default_vrf:
+  skip:
+    reason: "Skip on 202611 because the required sonic-swss RIF VRF rehome fixes are not available in this release"
+    conditions:
+      - "release in ['202611']"
+
+dhcp_relay/test_dhcpv4_relay.py::test_dhcp_relay_with_non_default_vrf:
+  skip:
+    reason: "Skip on 202611 because the required sonic-swss RIF VRF rehome fixes are not available in this release"
+    conditions:
+      - "release in ['202611']"
+
 dhcp_relay/test_dhcpv6_relay.py:
   skip:
     reason: "Need to skip for platform x86_64-8111_32eh_o-r0 / Test is not stable for KVM PR checks"
