@@ -1093,6 +1093,20 @@ def flush_permanent_neighbors(duthost):
     )
 
 
+def is_ptf_emulated_lacp_hosts_topology(tbinfo):
+    """
+    @summary: Check if the topology uses hosts emulated in the PTF container over LACP LAGs (L3 EVPN multihoming).
+              PTF ports there are LAG members with hosts in per-host netns, so the
+              dualtor/T0 PTF responders and MAC/IP rewrites must not run on them.
+    @param tbinfo: Testbed information dictionary
+    @return: bool
+    """
+    if not tbinfo or "topo" not in tbinfo:
+        return False
+    topology = tbinfo["topo"].get("properties", {}).get("topology", {})
+    return bool(topology.get("ptf_emulated_lacp_hosts"))
+
+
 def is_ipv6_only_topology(tbinfo):
     """
     @summary: Check if the current topology is IPv6-only based on testbed info.
