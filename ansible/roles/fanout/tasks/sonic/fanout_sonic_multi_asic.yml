@@ -1,0 +1,168 @@
+# Deploy a multi-ASIC SONiC fanout.
+#
+# On a multi-ASIC SONiC image the front panel ports, VLANs and VLAN members of each ASIC are configured in
+# /etc/sonic/config_db<N>.json (namespace asic<N>), and /etc/sonic/config_db.json only holds the global (host)
+# config. Each ASIC only gets the VLANs of its own ports, so the ASICs do not need to be connected to each other.
+
+- name: collect fanout port config
+  port_config_gen:
+    hwsku: "{{ device_info[inventory_hostname]['HwSku'] }}"
+    hwsku_type: "{{ device_info[inventory_hostname]['HwSkuType'] | default('predefined') }}"
+    device_conn: "{{ device_conn[inventory_hostname] }}"
+  become: yes
+
+- name: get the ports of each ASIC
+  shell: "awk '!/^#/ && NF {print $1}' /usr/share/sonic/device/{{ fanout_platform }}/{{ fanout_hwsku }}/{{ item }}/port_config.ini"
+  register: fanout_asic_port_lists
+  changed_when: false
+  loop: "{{ range(fanout_num_asic | int) | list }}"
+
+- name: keep the port config and VLANs of the whole fanout
+  set_fact:
+    fanout_all_port_config: "{{ fanout_port_config }}"
+    fanout_all_port_vlans: "{{ device_port_vlans[inventory_hostname] | default({}) }}"
+
+# The BUFFER_QUEUE/BUFFER_PG entries of the template use the buffer profiles of the hwsku buffer template.
+# Without a buffer template the profiles do not exist, orchagent keeps retrying the buffer config and never
+# sets the ports admin up, so leave the buffer tables out.
+- name: check if the hwsku has a buffer template
+  shell: "ls /usr/share/sonic/device/{{ fanout_platform }}/{{ fanout_hwsku }}/buffers.json.j2 /usr/share/sonic/device/{{ fanout_platform }}/{{ fanout_hwsku }}/[0-9]*/buffers.json.j2"
+  register: fanout_buffer_template
+  failed_when: false
+  changed_when: false
+
+- name: build fanout host startup config (no front panel ports)
+  template:
+    src: "sonic_deploy_202511.j2"
+    dest: "/tmp/base_config.json"
+  vars:
+    fanout_config_scope: "host"
+    fanout_port_config: {}
+    device_port_vlans: "{{ {inventory_hostname: {}} }}"
+    device_vlan_list: "{{ {inventory_hostname: []} }}"
+
+- name: build fanout startup config of each ASIC
+  template:
+    src: "sonic_deploy_202511.j2"
+    dest: "/tmp/base_config_asic{{ item.item }}.json"
+  vars:
+    fanout_config_scope: "asic"
+    fanout_buffer_tables: "{{ fanout_buffer_template.stdout_lines | length > 0 }}"
+    asic_port_vlans: "{{ fanout_all_port_vlans | dict2items | selectattr('key', 'in', item.stdout_lines) | items2dict }}"
+    fanout_port_config: "{{ fanout_all_port_config | dict2items | selectattr('key', 'in', item.stdout_lines) | items2dict }}"
+    device_port_vlans: "{{ {inventory_hostname: asic_port_vlans} }}"
+    device_vlan_list: "{{ {inventory_hostname: asic_port_vlans.values() | map(attribute='vlanlist') | flatten | unique | list} }}"
+  loop: "{{ fanout_asic_port_lists.results }}"
+  loop_control:
+    label: "asic{{ item.item }}"
+
+- name: generate host config_db.json
+  shell: |
+    set -e
+    tmp="$(mktemp /etc/sonic/config_db.json.XXXXXX)"
+    trap 'rm -f "$tmp"' EXIT
+    sonic-cfggen -H -j /tmp/base_config.json --print-data > "$tmp"
+    mv -f "$tmp" /etc/sonic/config_db.json
+    trap - EXIT
+  args:
+    executable: /bin/bash
+  become: yes
+
+- name: generate config_db.json of each ASIC
+  shell: |
+    set -e
+    tmp="$(mktemp /etc/sonic/config_db{{ item }}.json.XXXXXX)"
+    trap 'rm -f "$tmp"' EXIT
+    # Keep the ASIC identity (sub_role, asic_id) of the current config, the multi-ASIC CLIs and syncd need it
+    sub_role="$(sonic-cfggen -n asic{{ item }} -d -v DEVICE_METADATA.localhost.sub_role 2>/dev/null || true)"
+    asic_id="$(sonic-cfggen -n asic{{ item }} -d -v DEVICE_METADATA.localhost.asic_id 2>/dev/null || true)"
+    meta="\"asic_name\": \"asic{{ item }}\", \"sub_role\": \"${sub_role:-FrontEnd}\""
+    [ -n "$asic_id" ] && meta="$meta, \"asic_id\": \"$asic_id\""
+    sonic-cfggen -H -n asic{{ item }} -j /tmp/base_config_asic{{ item }}.json \
+      -a "{\"DEVICE_METADATA\": {\"localhost\": {$meta}}}" \
+      --print-data > "$tmp"
+    mv -f "$tmp" /etc/sonic/config_db{{ item }}.json
+    trap - EXIT
+  args:
+    executable: /bin/bash
+  become: yes
+  loop: "{{ range(fanout_num_asic | int) | list }}"
+
+- name: disable all copp rules
+  copy:
+    content: "{}"
+    dest: "/usr/share/sonic/templates/copp_cfg.j2"
+  become: yes
+
+- name: Disable feature teamd and remove teamd containers (avoid swss crash after config reload)
+  block:
+    - name: Check if teamd containers exist
+      shell: "docker ps -a -q -f name=teamd"
+      register: teamd_container
+      become: true
+
+    - name: disable feature teamd and remove containers
+      block:
+        - name: disable feature teamd
+          shell: config feature state teamd disabled
+          become: true
+        - name: ensure teamd containers are stopped
+          docker_container:
+            name: "teamd{{ item }}"
+            state: stopped
+          become: true
+          ignore_errors: yes
+          loop: "{{ range(fanout_num_asic | int) | list }}"
+        - name: remove teamd containers
+          docker_container:
+            name: "teamd{{ item }}"
+            state: absent
+          become: true
+          loop: "{{ range(fanout_num_asic | int) | list }}"
+      when: teamd_container.stdout != ""
+
+- name: SONiC update config db
+  shell: config reload -y -f
+  become: true
+
+- name: wait for SONiC update config db finish
+  pause:
+    seconds: 300
+
+- name: Shutdown arp_update process in swss of each ASIC (avoid fanout broadcasting it's MAC address)
+  shell: "docker exec -i swss{{ item }} supervisorctl stop arp_update"
+  become: yes
+  loop: "{{ range(fanout_num_asic | int) | list }}"
+  register: fanout_arp_update_stop
+  # arp_update only exists in swss when the ASIC has VLANs
+  failed_when: >
+    fanout_arp_update_stop.rc != 0 and
+    'no such process' not in fanout_arp_update_stop.stdout | lower and
+    'not running' not in fanout_arp_update_stop.stdout | lower
+
+- name: Setup broadcom based fanouts
+  shell: "bcmcmd -n {{ item }} 'fp detach' && bcmcmd -n {{ item }} 'fp init'"
+  become: yes
+  loop: "{{ range(fanout_num_asic | int) | list }}"
+  when: "'broadcom' in fanout_sonic_version.asic_type"
+
+- block:
+  - name: Remove ipv6 parameter
+    lineinfile:
+      path: /usr/lib/sysctl.d/90-sonic.conf
+      line: 'net.ipv6.conf.all.disable_ipv6 = 0'
+      state: absent
+    become: yes
+
+  - name: Update IPv6 parameter
+    lineinfile:
+      path: /usr/lib/sysctl.d/90-sonic.conf
+      line: 'net.ipv6.conf.all.disable_ipv6 = 1'
+      state: present
+    become: yes
+
+  - name: Apply parameter to disable IPv6 function
+    shell: "sysctl -p /usr/lib/sysctl.d/90-sonic.conf"
+    become: yes
+
+  when: "fanout_sonic_version.asic_type in ['broadcom']"
