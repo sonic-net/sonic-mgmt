@@ -4,8 +4,10 @@ import pytest
 import re
 
 from tests.common.helpers.constants import DEFAULT_ASIC_ID
+from tests.common.helpers.dut_utils import is_frontend_node
 from tests.common.helpers.multi_thread_utils import SafeThreadPoolExecutor
 from tests.common.utilities import (
+    get_inventory_files,
     get_mgmt_ipv6,
     check_output,
     run_show_features,
@@ -22,6 +24,7 @@ from tests.common.helpers.gnmi_utils import GNMIEnvironment
 from tests.common.fixtures.duthost_utils import duthosts_ipv6_mgmt_only  # noqa: F401
 from tests.common.fixtures.tacacs import tacacs_creds  # noqa: F401
 from tests.conftest import get_hosts_per_hwsku
+from tests.ip.ipv6_dns import validate_profile, verify_ipv6_dns
 
 
 pytestmark = [
@@ -132,6 +135,24 @@ def test_show_features_ipv6_only(duthosts_ipv6_mgmt_only):  # noqa: F411, F811
     with SafeThreadPoolExecutor(max_workers=8) as executor:
         for duthost in duthosts_ipv6_mgmt_only:
             executor.submit(run_show_features, duthosts_ipv6_mgmt_only, duthost.hostname)
+
+
+@pytest.mark.device_type("physical")
+def test_dns_ipv6_only(request, enum_dut_hostname, tbinfo, ipv6_only_mgmt_enabled):
+    """Resolve a known name from the selected workload on IPv6-only management."""
+    # The device type filter also inherits the module's VS marker.
+    if request.config.getoption("--device_type") != "physical":
+        pytest.skip("IPv6 management DNS requires --device_type=physical")
+    if not ipv6_only_mgmt_enabled:
+        pytest.skip("Requires pre-provisioned IPv6-only management (--ipv6_only_mgmt)")
+    if "ipv6_dns_probe" not in tbinfo:
+        pytest.skip("Testbed has not opted in with ipv6_dns_probe")
+    if not is_frontend_node(get_inventory_files(request), enum_dut_hostname):
+        pytest.skip("IPv6 management DNS is checked on frontend DUTs only")
+    profile = tbinfo["ipv6_dns_probe"]
+    validate_profile(profile)
+    dut = request.getfixturevalue("duthosts")[enum_dut_hostname]
+    verify_ipv6_dns(dut, profile)
 
 
 def test_image_download_ipv6_only(creds, duthosts_ipv6_mgmt_only):  # noqa: F411, F811
