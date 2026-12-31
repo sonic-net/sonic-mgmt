@@ -9,7 +9,6 @@
               "service.version": "1.0.0",
               "telemetry.sdk.language": "python",
               "telemetry.sdk.name": "opentelemetry",
-              "telemetry.sdk.version": "1.33.1",
               "test.file": "test_histogram_metric.py",
               "test.job.id": "unknown",
               "test.os.version": "unknown",
