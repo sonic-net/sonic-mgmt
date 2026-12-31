@@ -8,8 +8,6 @@ This test validates the ICMP orchestrator functionality which:
 3. Updates STATE_DB with session state
 4. Detects session state changes based on reply packets
 
-Test Pattern based on dualtor tests with proper mocking.
-
 IMPORTANT: RX StreamImplementation Note
 ===========================================
 - Creates genuine ICMP Echo Reply packets (Type 0) with correct structure
@@ -96,24 +94,6 @@ def check_snappi_versions():
 # Check versions at module load time
 _skip_required, _skip_reason = check_snappi_versions()
 
-# Import dualtor mock fixtures for proper orchagent mocking
-from tests.common.dualtor.dual_tor_mock import (  # noqa: F401, E402
-    apply_active_state_to_orchagent,
-    apply_dual_tor_neigh_entries,
-    apply_dual_tor_peer_switch_route,
-    apply_mock_dual_tor_kernel_configs,
-    apply_mock_dual_tor_tables,
-    apply_mux_cable_table_to_dut,
-    apply_peer_switch_table_to_dut,
-    apply_tunnel_table_to_dut,
-    cleanup_mocked_configs,
-    mock_peer_switch_loopback_ip,
-    mock_server_base_ip_addr,
-    mock_server_ip_mac_map,
-    mock_server_ipv6_mac_map,
-)
-from tests.common.dualtor.dual_tor_utils import tor_mux_intfs  # noqa: F401, E402
-
 # Import Snappi/IXIA fixtures and utilities
 from tests.common.snappi_tests.snappi_fixtures import (  # noqa: F401, E402
     snappi_api_serv_ip, snappi_api_serv_port,
@@ -143,9 +123,22 @@ ICMP_GUID_DUMMY = "0x55555557"  # RX session ID (different)
 
 pytestmark = [
     pytest.mark.topology('t0'),
-    pytest.mark.usefixtures('apply_mock_dual_tor_tables',
-                            'apply_mock_dual_tor_kernel_configs')
 ]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def skip_if_icmp_offload_unsupported(duthost):
+    """
+    Skip this module unless the DUT advertises ICMP hardware offload capability.
+
+    Without this capability the SAI session create fails, so the sessions never
+    reach Up and every test in this module would fail rather than skip.
+    """
+    icmp_offload_capable = duthost.command(
+        'redis-cli -n 6 HGET "SWITCH_CAPABILITY|switch" "ICMP_OFFLOAD_CAPABLE"')['stdout'].strip()
+    if icmp_offload_capable.lower() != 'true':
+        pytest.skip("ICMP hardware offload is not supported on this DUT "
+                    "(ICMP_OFFLOAD_CAPABLE={})".format(icmp_offload_capable or 'not set'))
 
 
 class ICMPSessionManager:

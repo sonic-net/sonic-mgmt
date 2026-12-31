@@ -1,6 +1,7 @@
 import pytest
 import random
 from tests.common.snappi_tests.common_helpers import enable_packet_aging, start_pfcwd
+from tests.common.snappi_tests.snappi_fixtures import is_pfc_enabled  # noqa: F401
 from tests.conftest import generate_priority_lists
 from tests.common.helpers.parallel import parallel_run
 from tests.common.helpers.xml_utils import modify_minigraph
