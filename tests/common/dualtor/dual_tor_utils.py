@@ -1061,6 +1061,7 @@ def count_matched_packets_all_ports(ptfadapter, exp_packet, exp_tunnel_pkt,
                                     ports=[], device_number=0, timeout=None, count=1):
     """
     Receive all packets on all specified ports and count how many expected packets were received.
+    Pass exp_packet=None to count only tunneled packets.
     """
     if timeout is None:
         timeout = ptf.ptfutils.default_timeout
@@ -1077,7 +1078,7 @@ def count_matched_packets_all_ports(ptfadapter, exp_packet, exp_tunnel_pkt,
         result = testutils.dp_poll(ptfadapter, device_number=device_number, timeout=timeout)
         if isinstance(result, ptfadapter.dataplane.PollSuccess):
             if ((result.port in ports) and
-                (ptf.dataplane.match_exp_pkt(exp_packet, result.packet) or
+                ((exp_packet is not None and ptf.dataplane.match_exp_pkt(exp_packet, result.packet)) or
                  ptf.dataplane.match_exp_pkt(exp_tunnel_pkt, result.packet))):
                 port_packet_count[result.port] = port_packet_count.get(result.port, 0) + 1
                 packet_count += 1
@@ -1160,17 +1161,27 @@ def check_nexthops_balance(rand_selected_dut, ptfadapter, dst_server_addr,
                     pc))
 
 
-def check_nexthops_single_uplink(portchannel_ports, port_packet_count, expect_packet_num):
-    for pc, intfs in portchannel_ports.items():
-        count = 0
-        # Collect the packets count within a single portchannel
-        for member in intfs:
-            uplink_int = int(member.strip("eth"))
-            count = count + port_packet_count.get(uplink_int, 0)
-        logging.info("Packets received on portchannel {}: {}".format(pc, count))
+def _check_single_destination(destination_counts, expect_packet_num, description):
+    """Require all received packets on exactly one destination, allowing 10% loss."""
+    receiving = {dest: count for dest, count in destination_counts.items() if count > 0}
+    pt_assert(len(receiving) == 1,
+              "Expected packets on a single {}, got {}".format(description, destination_counts))
+    count = next(iter(receiving.values()))
+    pt_assert(expect_packet_num * 0.9 <= count <= expect_packet_num,
+              "Expected about {} packets on a single {}, got {}".format(
+                  expect_packet_num, description, destination_counts))
 
-        if count > 0 and count != expect_packet_num:
-            pytest.fail("Packets not sent up single standby port {}".format(pc))
+
+def check_nexthops_tunneled_to_uplinks(portchannel_ports, port_packet_count, expect_packet_num):
+    pc_counts = {
+        pc: sum(port_packet_count.get(int(member.strip("eth")), 0) for member in intfs)
+        for pc, intfs in portchannel_ports.items()
+    }
+    logging.info("Tunneled packets received on portchannels: {}".format(pc_counts))
+    # Underlay ECMP may spread tunnel traffic over several portchannels (e.g. VPP hashes on the inner header)
+    total = sum(pc_counts.values())
+    pt_assert(expect_packet_num * 0.9 <= total <= expect_packet_num,
+              "Expected about {} packets tunneled to portchannels, got {}".format(expect_packet_num, pc_counts))
 
 
 # verify nexthops are only sent to single active or standby mux
@@ -1179,12 +1190,11 @@ def check_nexthops_single_downlink(rand_selected_dut, ptfadapter, dst_server_add
     asic_type = rand_selected_dut.facts["asic_type"]
     HASH_KEYS = ["src-port", "dst-port", "src-ip"]
     expect_packet_num = 1000
-    expect_packet_num_high = expect_packet_num * (0.90)
-    expect_packet_num_low = expect_packet_num * (1.1)
 
     # expect this packet to be sent to downlinks (active mux) and uplink (stanby mux)
     expected_downlink_ports = [get_ptf_server_intf_index(rand_selected_dut, tbinfo, iface) for iface in downlink_ints]
     portchannel_ports = get_t1_ptf_pc_ports(rand_selected_dut, tbinfo)
+    uplink_ports = [int(member.strip("eth")) for intfs in portchannel_ports.values() for member in intfs]
     logging.info("Expecting packets in downlink ports {}".format(expected_downlink_ports))
 
     ptf_t1_intf = random.choice(get_t1_ptf_ports(rand_selected_dut, tbinfo))
@@ -1196,28 +1206,29 @@ def check_nexthops_single_downlink(rand_selected_dut, ptfadapter, dst_server_add
     packets_to_send = generate_hashed_packet_to_server(ptfadapter, rand_selected_dut, HASH_KEYS, dst_server_addr,
                                                        expect_packet_num)
 
+    # Listen on uplinks too: a packet on an unlisted port is ignored and costs the full poll timeout.
+    all_allowed_ports = expected_downlink_ports + uplink_ports
     for send_packet, exp_pkt, exp_tunnel_pkt in packets_to_send:
         testutils.send(ptfadapter, int(ptf_t1_intf.strip("eth")), send_packet, count=1)
-        # expect multi-mux nexthops to focus packets to one downlink
-        all_allowed_ports = expected_downlink_ports
-        ptf_port_count = count_matched_packets_all_ports(ptfadapter, exp_packet=exp_pkt, exp_tunnel_pkt=exp_tunnel_pkt,
+        # With all muxes standby, only encapsulated packets prove traffic was tunneled to the peer
+        ptf_port_count = count_matched_packets_all_ports(ptfadapter,
+                                                         exp_packet=exp_pkt if downlink_ints else None,
+                                                         exp_tunnel_pkt=exp_tunnel_pkt,
                                                          ports=all_allowed_ports, timeout=1, count=1)
 
         for ptf_idx, pkt_count in ptf_port_count.items():
             port_packet_count[ptf_idx] = port_packet_count.get(ptf_idx, 0) + pkt_count
 
     logging.info("Received packets in ports: {}".format(str(port_packet_count)))
-    for downlink_int in expected_downlink_ports:
-        # packets should be either 0 or expect_packet_num:
-        count = port_packet_count.get(downlink_int, 0)
-        logging.info("Packets received on downlink port {}: {}".format(downlink_int, count))
-        if count > 0 and count <= expect_packet_num_high and count >= expect_packet_num_low:
-            pytest.fail("Packets not sent down single active port {}".format(downlink_int))
 
-    if len(downlink_ints) == 0:
-        # All nexthops are now connected to standby mux, and the packets will be sent towards a single portchanel int
-        # Check if uplink distribution is towards a single portchannel
-        check_nexthops_single_uplink(portchannel_ports, port_packet_count, expect_packet_num)
+    if downlink_ints:
+        # expect multi-mux nexthops to focus packets to one active downlink
+        downlink_counts = {port: port_packet_count.get(port, 0) for port in expected_downlink_ports}
+        logging.info("Packets received on downlink ports: {}".format(downlink_counts))
+        _check_single_destination(downlink_counts, expect_packet_num, "active downlink")
+    else:
+        # All nexthops are now connected to standby mux, and the packets will be tunneled to the peer ToR via uplinks
+        check_nexthops_tunneled_to_uplinks(portchannel_ports, port_packet_count, expect_packet_num)
 
 
 def verify_upstream_traffic(host, ptfadapter, tbinfo, itfs, server_ip,

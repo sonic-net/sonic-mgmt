@@ -839,6 +839,11 @@ t0-vpp:
   - drop_packets/test_configurable_drop_counter_monitor.py
   - drop_packets/test_configurable_drop_counters.py
   - drop_packets/test_drop_counters.py
+  - dualtor/test_orch_stress.py
+  - dualtor/test_orchagent_active_tor_downstream.py
+  - dualtor/test_orchagent_mac_move.py
+  - dualtor/test_orchagent_standby_tor_downstream.py
+  - dualtor/test_standby_tor_upstream_mux_toggle.py
   - ecmp/inner_hashing/test_inner_hashing.py
   - ecmp/inner_hashing/test_inner_hashing_lag.py
   - ecmp/test_ecmp_balance.py
