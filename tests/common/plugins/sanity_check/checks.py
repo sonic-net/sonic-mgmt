@@ -15,7 +15,7 @@ from tests.common.dualtor.constants import UPPER_TOR, LOWER_TOR, NIC
 from tests.common.dualtor.dual_tor_common import CableType, active_standby_ports                # noqa: F401
 from tests.common.cache import FactsCache
 from tests.common.plugins.sanity_check.constants import STAGE_PRE_TEST, STAGE_POST_TEST
-from tests.common.helpers.parallel import parallel_run, reset_ansible_local_tmp
+from tests.common.helpers.parallel import parallel_run, reset_ansible_local_tmp, SanityWorkerError
 from tests.common.dualtor.mux_simulator_control import _probe_mux_ports
 from tests.common.fixtures.duthost_utils import check_bgp_router_id
 from tests.common.errors import RunAnsibleModuleFail
@@ -1258,15 +1258,45 @@ def check_neighbor_macsec_empty(ctrl_links):
 
     def _check(*args, **kwargs):
         init_check_result = {"failed": False, "check_item": "neighbor_macsec_empty", "unhealthy_nbrs": []}
-        check_results = parallel_run(_check_macsec_empty, args, kwargs, nodes, timeout=300)
         unhealthy_dut = set()
-        for nbr_name, check_result in list(check_results.items()):
-            if check_result:
+
+        def _collect_completed(completed_results):
+            for nbr_name, check_result in list(completed_results.items()):
+                if check_result:
+                    init_check_result["failed"] = True
+                    init_check_result["unhealthy_nbrs"].append(nbr_name)
+                    unhealthy_dut.add(dut_nbr_mapping[nbr_name])
+            if len(unhealthy_dut) > 0:
+                init_check_result["hosts"] = list(unhealthy_dut)
+
+        try:
+            check_results = parallel_run(_check_macsec_empty, args, kwargs, nodes, timeout=300)
+        except SanityWorkerError as error:
+            _collect_completed(error.results)
+            completed = {"neighbor_macsec_empty": init_check_result} if init_check_result["failed"] else {}
+            if not error.failures or not all(
+                    isinstance(failure, dict) and failure.get("operational") is True
+                    for failure in error.failures):
+                raise SanityWorkerError(error.failures, completed) from error
+
+            for failure in error.failures:
+                nbr_name = failure.get("host")
+                dut_name = dut_nbr_mapping.get(nbr_name)
+                if not isinstance(dut_name, str) or not dut_name.strip():
+                    raise ValueError("Unmapped neighbor host in check_neighbor_macsec_empty") from error
+                # Keep neighbor failures on the existing neighbor restore path,
+                # rather than the generic operational-exception DUT reboot path.
                 init_check_result["failed"] = True
                 init_check_result["unhealthy_nbrs"].append(nbr_name)
-                unhealthy_dut.add(dut_nbr_mapping[nbr_name])
-        if len(unhealthy_dut) > 0:
+                exception_type = failure.get("exception_type")
+                if not isinstance(exception_type, str) or not exception_type.isidentifier():
+                    exception_type = "UnknownWorkerError"
+                init_check_result.setdefault("nbr_errors", {})[nbr_name] = exception_type[:128]
+                unhealthy_dut.add(dut_name)
             init_check_result["hosts"] = list(unhealthy_dut)
+            return init_check_result
+
+        _collect_completed(check_results)
         return init_check_result
 
     return _check
