@@ -1,6 +1,7 @@
 import pytest
 import logging
 import re
+import time
 
 from tests.common.fixtures.duthost_utils import stop_route_checker_on_duthost
 from tests.common.helpers.assertions import pytest_assert
@@ -8,6 +9,7 @@ from tests.common.helpers.multi_thread_utils import SafeThreadPoolExecutor
 from tests.common.utilities import wait_until
 from tests.common import config_reload
 from tests.common.plugins.loganalyzer.loganalyzer import DisableLogrotateAndWaitSyslogContext, LogAnalyzer
+from tests.pc.test_lag_2 import config_and_delete_multip_process
 
 pytestmark = [
     pytest.mark.disable_route_check,
@@ -179,13 +181,16 @@ def check_kernel_po_interface_cleaned(duthost, asic_index):
                         module_ignore_errors=True)["stdout_lines"][0]
     return res == '0'
 
-
-def test_po_cleanup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_asic_index, tbinfo):
+@pytest.mark.parametrize("testcase", ["unified", "multi_process"])
+def test_po_cleanup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_asic_index, tbinfo, testcase):
     """
     test port channel are cleaned up correctly and teammgrd and teamsyncd process
     handle  SIGTERM gracefully
     """
+
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+    if testcase == "multi_process":
+        config_and_delete_multip_process(duthost, True)
     logging.info("Disable swss/teamd Feature in all asics")
     # Following will call "sudo systemctl stop swss@0", same for swss@1 ..
     duthost.stop_service("swss")
@@ -194,11 +199,15 @@ def test_po_cleanup(duthosts, enum_rand_one_per_hwsku_frontend_hostname, enum_as
         if not wait_until(10, 1, 0, check_kernel_po_interface_cleaned, duthost, asic_id):
             fail_msg = "PortChannel interface still exists in kernel"
             pytest.fail(fail_msg)
+
+    if testcase == "multi_process":
+        config_and_delete_multip_process(duthost, False)
+
     # Restore config services
     config_reload(duthost, safe_reload=True, wait_for_bgp=True)
 
-
-def test_po_cleanup_after_reload(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo):
+@pytest.mark.parametrize("testcase", ["unified", "multi_process"])
+def test_po_cleanup_after_reload(duthosts, enum_rand_one_per_hwsku_frontend_hostname, tbinfo, testcase):
     """
     test port channel are cleaned up correctly after config reload, with system under stress.
 
@@ -208,6 +217,8 @@ def test_po_cleanup_after_reload(duthosts, enum_rand_one_per_hwsku_frontend_host
     gone, and each PortChannel must have a new teamd process and a kernel interface.
     """
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
+    if testcase == "multi_process":
+        config_and_delete_multip_process(duthost, True)
     host_facts = duthost.setup()['ansible_facts']
 
     # Get the cpu information.
@@ -227,7 +238,14 @@ def test_po_cleanup_after_reload(duthosts, enum_rand_one_per_hwsku_frontend_host
 
     # Add start marker to the DUT syslog
     loganalyzer = LogAnalyzer(ansible_host=duthost, marker_prefix='port_channel_cleanup')
-    if n_pc <= LAG_LOG_STRICT_PER_PC_MAX:
+    if testcase == "unified":
+        # In unified mode there is a single teamd-unified process for all LAGs, so one
+        # SIGTERM log line is expected regardless of the LAG count.
+        loganalyzer.expect_regex = [LOG_EXPECT_PO_CLEANUP_RE.format("teamd-unified")]
+        logging.info(
+            "test_po_cleanup_after_reload: unified mode; loganalyzer requires one SIGTERM line "
+            "for teamd-unified")
+    elif n_pc <= LAG_LOG_STRICT_PER_PC_MAX:
         loganalyzer.expect_regex = [LOG_EXPECT_PO_CLEANUP_RE.format(pc) for pc in port_channel_intfs]
         logging.info(
             "test_po_cleanup_after_reload: {} port channels; loganalyzer requires SIGTERM "
@@ -285,6 +303,8 @@ def test_po_cleanup_after_reload(duthosts, enum_rand_one_per_hwsku_frontend_host
                 cleanup=lambda: duthost.shell("killall yes", module_ignore_errors=True),
             ):
                 logging.info("Reloading config..")
+                if testcase == "multi_process":
+                    config_and_delete_multip_process(duthost, False)
                 if n_pc > LAG_LOG_STRICT_PER_PC_MAX:
                     # Scale LAG + per-vCPU `yes` keeps CPUs busy during reload; `config_reload`'s
                     # BGP wait would then time out. Keep stress for reload/teammgrd path, then drop
@@ -321,4 +341,6 @@ def test_po_cleanup_after_reload(duthosts, enum_rand_one_per_hwsku_frontend_host
         duthost.shell("killall yes", module_ignore_errors=True)
         if watchdog_pid:
             duthost.shell("kill {} 2>/dev/null || true".format(watchdog_pid), module_ignore_errors=True)
+        if testcase == "multi_process":
+            config_and_delete_multip_process(duthost, False)
         raise
