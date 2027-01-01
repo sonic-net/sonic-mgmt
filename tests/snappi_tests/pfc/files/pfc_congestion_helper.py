@@ -1,6 +1,8 @@
 import logging
-import time
 import os
+import random
+import sys
+import time
 
 from tests.common.helpers.assertions import pytest_assert
 from tests.common.fixtures.conn_graph_facts import conn_graph_facts, \
@@ -13,10 +15,12 @@ from tests.common.snappi_tests.traffic_generation import generate_pause_flows, \
     verify_pause_frame_count_dut, verify_in_flight_buffer_pkts, \
     verify_unset_cev_pause_frame_count, run_traffic_and_collect_stats, \
     multi_base_traffic_config, generate_test_flows, generate_background_flows, \
-    verify_egress_queue_frame_count
+    verify_egress_queue_frame_count, verify_background_flow_stats_for_macsec, \
+    verify_test_flow_stats_for_macsec, verify_pause_flow_for_macsec, verify_macsec_stats
 from tests.common.snappi_tests.snappi_test_params import SnappiTestParams
 from tests.common.snappi_tests.read_pcap import validate_pfc_frame
 from tests.snappi_tests.files.helper import get_number_of_streams
+from tests.snappi_tests.pfc.files.m2o_oversubscribe_lossless_helper import macsec_egress_rate_scale
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,12 @@ CONTINUOUS_MODE = -5
 ANSIBLE_POLL_DELAY_SEC = 4
 global DATA_FLOW_DURATION_SEC
 global data_flow_delay_sec
+
+
+def select_lossy_prios(lossy_prio_list, count):
+    """Select lossy priorities, excluding priority 7 when --snappi_macsec is active."""
+    eligible = [p for p in lossy_prio_list if p < 7] if "--snappi_macsec" in sys.argv else list(lossy_prio_list)
+    return random.sample(eligible, count)
 
 
 def _get_bgp_neighbor_name_for_port(duthost, peer_port, tbinfo):
@@ -192,12 +202,11 @@ def run_pfc_test(api,
     rx_port = snappi_extra_params.multi_dut_params.multi_dut_ports[0]
     egress_duthost = rx_port['duthost']
 
-    tx_port = snappi_extra_params.multi_dut_params.multi_dut_ports[1]
+    tx_ports = snappi_extra_params.multi_dut_params.multi_dut_ports[1:]
+    tx_port = tx_ports[0]
     ingress_duthost = tx_port['duthost']
 
-    dut_list = []
-    dut_list.append(egress_duthost)
-    dut_list.append(ingress_duthost)
+    dut_list = list(dict.fromkeys(p['duthost'] for p in snappi_extra_params.multi_dut_params.multi_dut_ports))
 
     if (test_traffic_pause):
         logger.info("PFC receiving DUT is {}".format(egress_duthost.hostname))
@@ -330,22 +339,25 @@ def run_pfc_test(api,
     # Generate test flow config based on number of ingress ports
     # Every ingress port will be used as index. Example - test flow stream 0 - for first ingress.
     for m in range(port_map[2]):
+        cur_tx_port = tx_ports[m]
         generate_test_flows(testbed_config=testbed_config,
                             test_flow_prio_list=test_prio_list,
                             prio_dscp_map=prio_dscp_map,
                             snappi_extra_params=snappi_extra_params,
-                            number_of_streams=get_number_of_streams(ingress_duthost, tx_port, rx_port),
+                            number_of_streams=get_number_of_streams(cur_tx_port['duthost'], cur_tx_port, rx_port),
                             flow_index=m)
 
     if (test_def['background_traffic']):
         for m in range(port_map[2]):
             if snappi_extra_params.gen_background_traffic:
+                cur_tx_port = tx_ports[m]
                 # Generate background flow config
                 generate_background_flows(testbed_config=testbed_config,
                                           bg_flow_prio_list=bg_prio_list,
                                           prio_dscp_map=prio_dscp_map,
                                           snappi_extra_params=snappi_extra_params,
-                                          number_of_streams=get_number_of_streams(ingress_duthost, tx_port, rx_port),
+                                          number_of_streams=get_number_of_streams(
+                                              cur_tx_port['duthost'], cur_tx_port, rx_port),
                                           flow_index=m)
 
     # Generate pause storm config
@@ -414,12 +426,24 @@ def run_pfc_test(api,
         pytest_assert((lossy_drop*100) <= test_check['lossy'], 'Lossy packet drop outside tolerance limit')
 
     # Checking if the actual line rate on egress is within tolerable limit of egress line speed.
-    if not (((1 - test_stats['tgen_rx_rate'] / float(port_map[0]*port_map[1]))*100) <= test_check['speed_tol']):
+    ptype = "--snappi_macsec" in sys.argv
+    expected_egress_gbps = float(port_map[0] * port_map[1])
+    if ptype:
+        offered_per_ingress = TEST_FLOW_AGGR_RATE_PERCENT + (
+            BG_FLOW_AGGR_RATE_PERCENT if test_def['background_traffic'] else 0
+        )
+        total_offered_gbps = port_map[2] * port_map[3] * (offered_per_ingress / 100.0)
+        scale = macsec_egress_rate_scale(data_flow_pkt_size)
+        if total_offered_gbps * scale <= expected_egress_gbps:
+            expected_egress_gbps *= scale
+
+    if not (((1 - test_stats['tgen_rx_rate'] / expected_egress_gbps) * 100) <= test_check['speed_tol']):
         # Fallback: derive rate from packet counts when rx_l1_rate_bps is unavailable.
         total_pkts_received = test_stats['tgen_lossless_rx_pkts'] + test_stats['tgen_lossy_rx_pkts']
-        tgen_rx_rate = round((total_pkts_received * data_flow_pkt_size * 8) /
+        bytes_per_pkt = (data_flow_pkt_size - 12) if ptype else data_flow_pkt_size
+        tgen_rx_rate = round((total_pkts_received * bytes_per_pkt * 8) /
                              (DATA_FLOW_DURATION_SEC * (10**9)), 2)
-        pytest_assert(((1 - tgen_rx_rate / float(port_map[0]*port_map[1]))*100) <= test_check['speed_tol'],
+        pytest_assert(((1 - tgen_rx_rate / expected_egress_gbps) * 100) <= test_check['speed_tol'],
                       'Egress speed beyond tolerance range')
 
     # Checking for PFC counts on DUT
@@ -445,28 +469,55 @@ def run_pfc_test(api,
 
     # Verify pause flows
     if (test_traffic_pause):
-        for metric in tgen_flow_stats:
-            if PAUSE_FLOW_NAME in metric.name:
-                pause_flow_name = metric.name
-        verify_pause_flow(flow_metrics=tgen_flow_stats,
-                          pause_flow_name=pause_flow_name)
+        if ptype:
+            verify_pause_flow_for_macsec(
+                flow_metrics=tgen_flow_stats,
+                pause_flow_tx_port_name=snappi_extra_params.base_flow_config_list[0]["rx_port_name"],
+            )
+        else:
+            for metric in tgen_flow_stats:
+                if PAUSE_FLOW_NAME in metric.name:
+                    pause_flow_name = metric.name
+            verify_pause_flow(flow_metrics=tgen_flow_stats,
+                              pause_flow_name=pause_flow_name)
 
     # Check for the flows ONLY if normal packet size (non-imix) is used.
     if (test_def['background_traffic'] and test_def['verify_flows'] and not test_def['imix']):
         if snappi_extra_params.gen_background_traffic:
             # Verify background flows
-            verify_background_flow(flow_metrics=tgen_flow_stats,
-                                   speed_gbps=speed_gbps,
-                                   tolerance=TOLERANCE_THRESHOLD,
-                                   snappi_extra_params=snappi_extra_params)
+            if ptype:
+                verify_background_flow_stats_for_macsec(flow_metrics=tgen_flow_stats,
+                                                        speed_gbps=speed_gbps,
+                                                        tolerance=TOLERANCE_THRESHOLD,
+                                                        snappi_extra_params=snappi_extra_params)
+            else:
+                verify_background_flow(flow_metrics=tgen_flow_stats,
+                                       speed_gbps=speed_gbps,
+                                       tolerance=TOLERANCE_THRESHOLD,
+                                       snappi_extra_params=snappi_extra_params)
 
     # Verify basic test flows metrics from ixia
     if (test_def['verify_flows'] and not test_def['imix']):
-        verify_basic_test_flow(flow_metrics=tgen_flow_stats,
-                               speed_gbps=speed_gbps,
-                               tolerance=TOLERANCE_THRESHOLD,
-                               test_flow_pause=test_traffic_pause,
-                               snappi_extra_params=snappi_extra_params)
+        if ptype:
+            verify_test_flow_stats_for_macsec(flow_metrics=tgen_flow_stats,
+                                              speed_gbps=speed_gbps,
+                                              tolerance=TOLERANCE_THRESHOLD,
+                                              test_flow_pause=test_traffic_pause,
+                                              snappi_extra_params=snappi_extra_params)
+            for cur_tx_port in tx_ports:
+                verify_macsec_stats(flow_metrics=tgen_flow_stats,
+                                    ingress_duthost=cur_tx_port['duthost'],
+                                    egress_duthost=egress_duthost,
+                                    ingress_port=cur_tx_port,
+                                    egress_port=rx_port,
+                                    api=api,
+                                    snappi_extra_params=snappi_extra_params)
+        else:
+            verify_basic_test_flow(flow_metrics=tgen_flow_stats,
+                                   speed_gbps=speed_gbps,
+                                   tolerance=TOLERANCE_THRESHOLD,
+                                   test_flow_pause=test_traffic_pause,
+                                   snappi_extra_params=snappi_extra_params)
 
     if (test_traffic_pause and test_def['verify_flows']):
         verify_pause_frame_count_dut(rx_dut=ingress_duthost,

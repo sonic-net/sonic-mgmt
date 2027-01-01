@@ -219,12 +219,30 @@ def generate_test_flows(testbed_config,
         ptype = "--snappi_macsec" in sys.argv
         # Assign TX and RX port names to the flow
         if ptype:
-            test_flow.tx_rx.device.tx_names = [
-                testbed_config.devices[len(testbed_config.devices)-1].ethernets[0].ipv4_addresses[0].name
-            ]
-            test_flow.tx_rx.device.rx_names = [
-                testbed_config.devices[prio].ethernets[0].ipv4_addresses[0].name
-            ]
+            src_index = flow_index if flow_index is not None else 0
+            num_src_ports = len(snappi_extra_params.base_flow_config_list) or 1
+            tx_ip_name = None
+            rx_ip_name = None
+            if isinstance(testbed_config.devices, (list, tuple)):
+                target_tx_ip = "ip_{}".format(base_flow_config.get("tx_port_id", src_index + 1))
+                target_rx_ip = "Ipv4 Port {}_{}".format(src_index, prio)
+                for dev in testbed_config.devices:
+                    for eth_dev in getattr(dev, "ethernets", []):
+                        for ip_dev in getattr(eth_dev, "ipv4_addresses", []):
+                            if ip_dev.name == target_tx_ip:
+                                tx_ip_name = ip_dev.name
+                            elif ip_dev.name == target_rx_ip:
+                                rx_ip_name = ip_dev.name
+            if tx_ip_name is None:
+                tx_ip_name = testbed_config.devices[
+                    len(testbed_config.devices) - num_src_ports + src_index
+                ].ethernets[0].ipv4_addresses[0].name
+            if rx_ip_name is None:
+                rx_ip_name = testbed_config.devices[
+                    src_index * 7 + prio
+                ].ethernets[0].ipv4_addresses[0].name
+            test_flow.tx_rx.device.tx_names = [tx_ip_name]
+            test_flow.tx_rx.device.rx_names = [rx_ip_name]
             test_flow.tx_rx.device.mode = test_flow.tx_rx.device.ONE_TO_ONE
             test_flow.packet.ethernet().ipv4()
             ip = test_flow.packet[-1]
@@ -240,6 +258,13 @@ def generate_test_flows(testbed_config,
                 ip.priority.dscp.ecn.CAPABLE_TRANSPORT_1
             )
             snappi_extra_params.flow_name_prio_map[test_flow_name] = prio
+            identity_map = getattr(snappi_extra_params, "flow_name_stats_identity_map", None)
+            if isinstance(identity_map, dict):
+                identity_map[test_flow_name] = (
+                    base_flow_config["tx_port_name"],
+                    base_flow_config["rx_port_name"],
+                    src_index * 7 + prio,
+                )
         else:
             test_flow.tx_rx.port.tx_name = base_flow_config["tx_port_name"]
             test_flow.tx_rx.port.rx_name = base_flow_config["rx_port_name"]
@@ -352,12 +377,30 @@ def generate_background_flows(testbed_config,
         ptype = "--snappi_macsec" in sys.argv
         # Assign TX and RX port names to the flow
         if ptype:
-            bg_flow.tx_rx.device.tx_names = [
-                testbed_config.devices[len(testbed_config.devices)-1].ethernets[0].ipv4_addresses[0].name
-            ]
-            bg_flow.tx_rx.device.rx_names = [
-                testbed_config.devices[prio].ethernets[0].ipv4_addresses[0].name
-            ]
+            src_index = flow_index if flow_index is not None else 0
+            num_src_ports = len(snappi_extra_params.base_flow_config_list) or 1
+            tx_ip_name = None
+            rx_ip_name = None
+            if isinstance(testbed_config.devices, (list, tuple)):
+                target_tx_ip = "ip_{}".format(base_flow_config.get("tx_port_id", src_index + 1))
+                target_rx_ip = "Ipv4 Port {}_{}".format(src_index, prio)
+                for dev in testbed_config.devices:
+                    for eth_dev in getattr(dev, "ethernets", []):
+                        for ip_dev in getattr(eth_dev, "ipv4_addresses", []):
+                            if ip_dev.name == target_tx_ip:
+                                tx_ip_name = ip_dev.name
+                            elif ip_dev.name == target_rx_ip:
+                                rx_ip_name = ip_dev.name
+            if tx_ip_name is None:
+                tx_ip_name = testbed_config.devices[
+                    len(testbed_config.devices) - num_src_ports + src_index
+                ].ethernets[0].ipv4_addresses[0].name
+            if rx_ip_name is None:
+                rx_ip_name = testbed_config.devices[
+                    src_index * 7 + prio
+                ].ethernets[0].ipv4_addresses[0].name
+            bg_flow.tx_rx.device.tx_names = [tx_ip_name]
+            bg_flow.tx_rx.device.rx_names = [rx_ip_name]
             bg_flow.tx_rx.device.mode = bg_flow.tx_rx.device.ONE_TO_ONE
             bg_flow.packet.ethernet().ipv4()
             ip = bg_flow.packet[-1]
@@ -371,6 +414,13 @@ def generate_background_flows(testbed_config,
             ip.priority.dscp.ecn.value = (
                 ip.priority.dscp.ecn.CAPABLE_TRANSPORT_1)
             snappi_extra_params.flow_name_prio_map[bg_flow_name] = prio
+            identity_map = getattr(snappi_extra_params, "flow_name_stats_identity_map", None)
+            if isinstance(identity_map, dict):
+                identity_map[bg_flow_name] = (
+                    base_flow_config["tx_port_name"],
+                    base_flow_config["rx_port_name"],
+                    src_index * 7 + prio,
+                )
         else:
             bg_flow.tx_rx.port.tx_name = base_flow_config["tx_port_name"]
             bg_flow.tx_rx.port.rx_name = base_flow_config["rx_port_name"]
@@ -1278,21 +1328,40 @@ def verify_background_flow_stats_for_macsec(flow_metrics,
 
     """
     bg_flow_config = snappi_extra_params.traffic_flow_config.background_flow_config
+    identity_map = getattr(snappi_extra_params, "flow_name_stats_identity_map", None) or {}
     for flow_name, prio in snappi_extra_params.flow_name_prio_map.items():
         if bg_flow_config["flow_name"] not in flow_name:
             logger.info("Skipping flow {} as it does not match background flow name {}".
                         format(flow_name, bg_flow_config["flow_name"]))
             continue
+        expected_identity = identity_map.get(flow_name)
+        if expected_identity is None:
+            if snappi_extra_params.base_flow_config:
+                tx_port_name = snappi_extra_params.base_flow_config["tx_port_name"]
+            else:
+                stream_match = re.search(r'Stream (\d+)', flow_name)
+                stream_idx = int(stream_match.group(1)) if stream_match else 0
+                tx_port_name = snappi_extra_params.base_flow_config_list[stream_idx]["tx_port_name"]
+        matched_flow = False
         for metric in flow_metrics:
-            if int(metric['PGID']) == int(prio) and metric['Tx Port'] == \
-               snappi_extra_params.base_flow_config["tx_port_name"]:
+            if expected_identity is not None:
+                is_match = (metric['Tx Port'], metric['Rx Port'], int(metric['PGID'])) == expected_identity
+            else:
+                is_match = int(metric['PGID']) == int(prio) and metric['Tx Port'] == tx_port_name
+            if is_match:
+                matched_flow = True
                 tx_frames = int(metric['Tx Frames'])
                 rx_frames = int(metric['Rx Frames'])
+
+                if isinstance(bg_flow_config["flow_rate_percent"], dict):
+                    flow_rate_percent = bg_flow_config["flow_rate_percent"].get(prio, 0)
+                else:
+                    flow_rate_percent = bg_flow_config["flow_rate_percent"]
 
                 if bg_flow_config["flow_traffic_type"] == traffic_flow_mode.FIXED_PACKETS:
                     exp_bg_flow_rx_pkts = bg_flow_config["flow_pkt_count"]
                 else:
-                    exp_bg_flow_rx_pkts = bg_flow_config["flow_rate_percent"] / 100.0 * speed_gbps \
+                    exp_bg_flow_rx_pkts = flow_rate_percent / 100.0 * speed_gbps \
                         * 1e9 * bg_flow_config["flow_dur_sec"] / 8.0 / bg_flow_config["flow_pkt_size"]
                 deviation = (rx_frames - exp_bg_flow_rx_pkts) / float(exp_bg_flow_rx_pkts)
 
@@ -1304,6 +1373,7 @@ def verify_background_flow_stats_for_macsec(flow_metrics,
                               format(flow_name, exp_bg_flow_rx_pkts, rx_frames))
             else:
                 continue
+        pytest_assert(matched_flow, "No MACsec statistics found for {}".format(flow_name))
 
 
 def verify_test_flow_stats_for_macsec(flow_metrics,
@@ -1322,13 +1392,25 @@ def verify_test_flow_stats_for_macsec(flow_metrics,
     """
     test_tx_frames = []
     data_flow_config = snappi_extra_params.traffic_flow_config.data_flow_config
+    identity_map = getattr(snappi_extra_params, "flow_name_stats_identity_map", None) or {}
     for flow_name, prio in snappi_extra_params.flow_name_prio_map.items():
         if data_flow_config["flow_name"] not in flow_name:
             continue
+        expected_identity = identity_map.get(flow_name)
+        if expected_identity is None:
+            if snappi_extra_params.base_flow_config:
+                tx_port_name = snappi_extra_params.base_flow_config["tx_port_name"]
+            else:
+                stream_match = re.search(r'Stream (\d+)', flow_name)
+                stream_idx = int(stream_match.group(1)) if stream_match else 0
+                tx_port_name = snappi_extra_params.base_flow_config_list[stream_idx]["tx_port_name"]
         matched_flow = False
         for metric in flow_metrics:
-            if int(metric['PGID']) == int(prio) and \
-                    metric['Tx Port'] == snappi_extra_params.base_flow_config["tx_port_name"]:
+            if expected_identity is not None:
+                is_match = (metric['Tx Port'], metric['Rx Port'], int(metric['PGID'])) == expected_identity
+            else:
+                is_match = int(metric['PGID']) == int(prio) and metric['Tx Port'] == tx_port_name
+            if is_match:
                 matched_flow = True
                 tx_frames = int(metric['Tx Frames'])
                 rx_frames = int(metric['Rx Frames'])
@@ -2014,17 +2096,89 @@ def run_traffic_and_collect_stats(rx_duthost,
     def check_absence(flow_name, prio_list):
         return all(m not in flow_name for m in prio_list)
 
+    def _setup_macsec_session():
+        ixnet = api._ixnetwork
+        for topology in ixnet.Topology.find():
+            for device_group in topology.DeviceGroup.find():
+                for ethernet in device_group.Ethernet.find():
+                    for mka in ethernet.Mka.find():
+                        mka.DelayProtect.Single(False)
+                    for static_macsec in ethernet.StaticMacsec.find():
+                        static_macsec.SendGratArp = False
+        _configure_macsec_dut_sci_macs(
+            ixnet, snappi_extra_params.multi_dut_params.multi_dut_ports)
+        for ti in ixnet.Traffic.TrafficItem.find():
+            ti.EnableMacsecEgressOnlyAutoConfig = False
+            ti.Tracking.find()[0].TrackBy = []
+        ixnet.Traffic.EgressOnlyTracking.find().SignatureLengthType = 'twelveByte'
+        rx_dev = next(
+            (d for d in config.devices if str(getattr(d, 'name', '')).startswith("Device Port 0_")),
+            config.devices[0],
+        )
+        mac_bytes = rx_dev.ethernets[0].mac.split(':')[-3:]
+        final_bytes = ['00'] + mac_bytes + ['00'] * 6 + ['08', '00']
+        for index, et in enumerate(ixnet.Traffic.EgressOnlyTracking.find()):
+            et.SignatureValue = ' '.join(final_bytes)
+            et.SignatureOffset = 2
+            et.SignatureMask = 'FF 00 00 00 FF FF FF FF FF FF 00 00'
+            et.Egress = [{'arg1': 0, 'arg2': 'FF 00 FF FF' if index == 0 else 'FF 03 FF FF'}]
+
+        for dut in {p['duthost'] for p in snappi_extra_params.multi_dut_params.multi_dut_ports}:
+            clear_macsec_counters(dut)
+
+        logger.info("Starting all protocols ...")
+        cs = api.control_state()
+        cs.protocol.all.state = cs.protocol.all.START
+        api.set_control_state(cs)
+        wait(30, "For Protocols To start")
+
+        protocols_summary = StatViewAssistant(ixnet, 'Protocols Summary')
+        protocol_fields = ("Protocol Type", "Sessions Total", "Sessions Up",
+                           "Sessions Down", "Sessions Not Started")
+        protocol_rows = [{field: row[field] for field in protocol_fields}
+                         for row in protocols_summary.Rows]
+        logger.info("MACsec protocol session statistics: %s", protocol_rows)
+        for row in protocol_rows:
+            if row['Sessions Not Started'] != '0' or row['Sessions Down'] != '0':
+                pytest_assert(False, "Not all protocol sessions are up: {}".format(row))
+
+        rx_port_info = snappi_extra_params.multi_dut_params.multi_dut_ports[0]
+        rx_dut = rx_port_info['duthost']
+        rx_dut_port = rx_port_info['peer_port']
+        rx_devices = [d for d in config.devices if str(getattr(d, 'name', '')).startswith("Device Port 0_")]
+        if not rx_devices:
+            rx_devices = config.devices[:7 * (len(config.ports) - 1)]
+        for dev in rx_devices:
+            eth_stack = dev.ethernets[0]
+            mac_address = eth_stack.mac
+            ip_address = eth_stack.ipv4_addresses[0].address
+            if rx_dut.facts["num_asic"] > 1:
+                asic_value = rx_dut.get_port_asic_instance(rx_dut_port).namespace
+                cmd = "sudo ip netns exec {} arp -i {} -s {} {}".format(
+                    asic_value, rx_dut_port, ip_address, mac_address)
+            else:
+                cmd = "sudo arp -i {} -s {} {}".format(rx_dut_port, ip_address, mac_address)
+            logger.info(cmd)
+            rx_dut.command(cmd)
+        return ixnet
+
+    ptype = "--snappi_macsec" in sys.argv
     api.set_config(config)
 
-    logger.info("Wait for Arp to Resolve ...")
-    wait_for_arp(api, max_attempts=30, poll_interval_sec=2)
+    if ptype:
+        ixnet = _setup_macsec_session()
+    else:
+        logger.info("Wait for Arp to Resolve ...")
+        wait_for_arp(api, max_attempts=30, poll_interval_sec=2)
 
     pcap_type = snappi_extra_params.packet_capture_type
 
     dutport_list = []
 
     for m in snappi_extra_params.multi_dut_params.multi_dut_ports:
-        if m['peer_device'] == snappi_extra_params.multi_dut_params.duthost1.hostname:
+        if m.get('duthost') is not None:
+            dutport_list.append([m['duthost'], m['peer_port']])
+        elif m['peer_device'] == snappi_extra_params.multi_dut_params.duthost1.hostname:
             dutport_list.append([snappi_extra_params.multi_dut_params.duthost1, m['peer_port']])
         else:
             dutport_list.append([snappi_extra_params.multi_dut_params.duthost2, m['peer_port']])
@@ -2062,9 +2216,16 @@ def run_traffic_and_collect_stats(rx_duthost,
         ixnet_rest_api.Traffic.Apply()
 
     logger.info("Starting transmit on all flows ...")
-    cs = api.control_state()
-    cs.traffic.flow_transmit.state = cs.traffic.flow_transmit.START
-    api.set_control_state(cs)
+    if ptype:
+        for trafficItem in ixnet.Traffic.TrafficItem.find():
+            trafficItem.Generate()
+        _apply_ixnetwork_traffic(ixnet)
+        ixnet.Traffic.StartStatelessTrafficBlocking()
+        logger.info("Deferring MACsec Flow Statistics reads until the traffic engine has completed")
+    else:
+        cs = api.control_state()
+        cs.traffic.flow_transmit.state = cs.traffic.flow_transmit.START
+        api.set_control_state(cs)
 
     stormed = False
     if tx_duthost.facts["platform_asic"] == 'cisco-8000' and enable_pfcwd_drop:
@@ -2104,13 +2265,14 @@ def run_traffic_and_collect_stats(rx_duthost,
         now = datetime.now()
         logger.info('----------- Collecting Stats for Iteration : {} ------------'.format(m+1))
         f_stats[m] = {'Date': datetime.now().strftime('%Y-%m-%d-%H-%M-%S')}
-        flow_metrics = fetch_snappi_flow_metrics(api, data_flow_names)
-        traf_metrics = StatViewAssistant(ixnet_rest_api, 'Traffic Item Statistics').Rows if imix else []
-        tx_frame = sum([metric.frames_tx for metric in flow_metrics if metric.name in data_flow_names])
-        f_stats[m]['tgen_tx_frames'] = tx_frame
-        rx_frame = sum([metric.frames_rx for metric in flow_metrics if metric.name in data_flow_names])
-        f_stats[m]['tgen_rx_frames'] = rx_frame
-        f_stats = update_dict(m, f_stats, tgen_curr_stats(traf_metrics, flow_metrics, data_flow_names))
+        if not ptype:
+            flow_metrics = fetch_snappi_flow_metrics(api, data_flow_names)
+            traf_metrics = StatViewAssistant(ixnet_rest_api, 'Traffic Item Statistics').Rows if imix else []
+            tx_frame = sum([metric.frames_tx for metric in flow_metrics if metric.name in data_flow_names])
+            f_stats[m]['tgen_tx_frames'] = tx_frame
+            rx_frame = sum([metric.frames_rx for metric in flow_metrics if metric.name in data_flow_names])
+            f_stats[m]['tgen_rx_frames'] = rx_frame
+            f_stats = update_dict(m, f_stats, tgen_curr_stats(traf_metrics, flow_metrics, data_flow_names))
         for dut, port in dutport_list:
             f_stats = update_dict(m, f_stats, flatten_dict(get_interface_stats(dut, port)))
             f_stats = update_dict(m, f_stats, flatten_dict(get_interface_counters_detailed(dut, port)))
@@ -2144,23 +2306,36 @@ def run_traffic_and_collect_stats(rx_duthost,
 
     while attempts < max_attempts:
         logger.info("Checking if all flows have stopped. Attempt #{}".format(attempts + 1))
-        flow_metrics = fetch_snappi_flow_metrics(api, data_flow_names)
-
-        # If all the data flows have stopped
-        transmit_states = [metric.transmit for metric in flow_metrics]
-        if len(flow_metrics) == len(data_flow_names) and\
-           list(set(transmit_states)) == ['stopped']:
-            logger.info("All test and background traffic flows stopped")
-            time.sleep(SNAPPI_POLL_DELAY_SEC)
-            break
-        else:
-            if (attempts == 4):
-                logger.info("Stopping transmit on all remaining flows")
-                cs = api.control_state()
-                cs.traffic.flow_transmit.state = cs.traffic.flow_transmit.STOP
-                api.set_control_state(cs)
-            time.sleep(stats_interval/4)
+        if ptype:
+            traffic_state = ixnet.Traffic.State
+            logger.info("IxNetwork traffic engine state before first statistics read: %s", traffic_state)
+            if traffic_state in ('stopped', 'stoppedWaitingForStats'):
+                logger.info("MACsec traffic engine completed without an in-flight Flow Statistics read")
+                time.sleep(SNAPPI_POLL_DELAY_SEC)
+                break
+            if attempts == 6:
+                logger.info("Stopping MACsec traffic after completion grace window")
+                ixnet.Traffic.StopStatelessTrafficBlocking()
+            time.sleep(max(SNAPPI_POLL_DELAY_SEC, stats_interval / 4))
             attempts += 1
+        else:
+            flow_metrics = fetch_snappi_flow_metrics(api, data_flow_names)
+
+            # If all the data flows have stopped
+            transmit_states = [metric.transmit for metric in flow_metrics]
+            if len(flow_metrics) == len(data_flow_names) and\
+               list(set(transmit_states)) == ['stopped']:
+                logger.info("All test and background traffic flows stopped")
+                time.sleep(SNAPPI_POLL_DELAY_SEC)
+                break
+            else:
+                if (attempts == 4):
+                    logger.info("Stopping transmit on all remaining flows")
+                    cs = api.control_state()
+                    cs.traffic.flow_transmit.state = cs.traffic.flow_transmit.STOP
+                    api.set_control_state(cs)
+                time.sleep(stats_interval/4)
+                attempts += 1
 
     pytest_assert(attempts < max_attempts,
                   "Flows do not stop in {} seconds".format(max_attempts*stats_interval))
@@ -2200,20 +2375,43 @@ def run_traffic_and_collect_stats(rx_duthost,
     logger.info("Dumping per-flow statistics for final row")
     m = iter_count
     f_stats[m] = {'Date': datetime.now().strftime('%Y-%m-%d-%H-%M-%S')}
-    flow_metrics = fetch_snappi_flow_metrics(api, data_flow_names)
-    traf_metrics = StatViewAssistant(ixnet_rest_api, 'Traffic Item Statistics').Rows if imix else []
-    tx_frame = sum([metric.frames_tx for metric in flow_metrics if metric.name in data_flow_names])
-    rx_frame = sum([metric.frames_rx for metric in flow_metrics if metric.name in data_flow_names])
-    f_stats[m]['tgen_tx_frames'] = tx_frame
-    f_stats[m]['tgen_rx_frames'] = rx_frame
-    f_stats = update_dict(m, f_stats, tgen_curr_stats(traf_metrics, flow_metrics, data_flow_names))
+    if ptype:
+        if ixnet.Traffic.State not in ('stopped', 'stoppedWaitingForStats'):
+            ixnet.Traffic.StopStatelessTrafficBlocking()
+        identity_map = getattr(snappi_extra_params, "flow_name_stats_identity_map", None) or {}
+        if identity_map:
+            raw_flow_metrics = _wait_for_macsec_flow_statistics(api, identity_map)
+        else:
+            raw_flow_metrics = fetch_flow_metrics_for_macsec(api).Rows
+        fields = ('Tx Port', 'Rx Port', 'PGID', 'Tx Frames', 'Rx Frames')
+        flow_metrics = [{field: row[field] for field in fields} for row in raw_flow_metrics]
+        macsec_rows_by_id = {_macsec_row_identity(row): row for row in flow_metrics}
+        tx_frame = sum(
+            int(macsec_rows_by_id[identity_map[name]]['Tx Frames'])
+            for name in data_flow_names if name in identity_map and identity_map[name] in macsec_rows_by_id
+        )
+        rx_frame = sum(
+            int(macsec_rows_by_id[identity_map[name]]['Rx Frames'])
+            for name in data_flow_names if name in identity_map and identity_map[name] in macsec_rows_by_id
+        )
+        f_stats[m]['tgen_tx_frames'] = tx_frame
+        f_stats[m]['tgen_rx_frames'] = rx_frame
+    else:
+        flow_metrics = fetch_snappi_flow_metrics(api, data_flow_names)
+        traf_metrics = StatViewAssistant(ixnet_rest_api, 'Traffic Item Statistics').Rows if imix else []
+        tx_frame = sum([metric.frames_tx for metric in flow_metrics if metric.name in data_flow_names])
+        rx_frame = sum([metric.frames_rx for metric in flow_metrics if metric.name in data_flow_names])
+        f_stats[m]['tgen_tx_frames'] = tx_frame
+        f_stats[m]['tgen_rx_frames'] = rx_frame
+        f_stats = update_dict(m, f_stats, tgen_curr_stats(traf_metrics, flow_metrics, data_flow_names))
     for dut, port in dutport_list:
         f_stats = update_dict(m, f_stats, flatten_dict(get_interface_stats(dut, port)))
         f_stats = update_dict(m, f_stats, flatten_dict(get_pfc_count(dut, port)))
         f_stats = update_dict(m, f_stats, flatten_dict(get_queue_count_all_prio(dut, port)))
 
-    flow_metrics = fetch_snappi_flow_metrics(api, all_flow_names)
-    time.sleep(10)
+    if not ptype:
+        flow_metrics = fetch_snappi_flow_metrics(api, all_flow_names)
+        time.sleep(10)
 
     df = pd.DataFrame(f_stats)
     df_t = df.T
@@ -2236,46 +2434,75 @@ def run_traffic_and_collect_stats(rx_duthost,
         test_stats['tgen_lossless_tx_pkts'] = 0
         test_stats['tgen_rx_rate'] = 0
         test_stats['tgen_tx_rate'] = 0
-        for flow in flow_list:
-            rx_rate = 0
-            tx_rate = 0
-            for item in results:
-                if (flow in item and item.split(flow)[1] == '_avg_latency_ns'):
-                    avg_latency = round(df_t[item].mean(), 2)
-                if (flow in item and item.split(flow)[1] == '_rx_pkts'):
-                    rx_pkts = df_t[item].max()
-                # Incrementing TGEN lossless priority Rx packets.
-                if (flow in item and item.split(flow)[1] == '_rx_pkts' and (check_presence(flow, prio_list))):
-                    test_stats['tgen_lossless_rx_pkts'] += rx_pkts
-                # Incrementing TGEN lossy priority Rx packets.
-                if (flow in item and item.split(flow)[1] == '_rx_pkts'
-                        and (check_absence(flow, prio_list))):
-                    test_stats['tgen_lossy_rx_pkts'] += rx_pkts
-                if (flow in item and item.split(flow)[1] == '_tx_pkts'):
-                    tx_pkts = df_t[item].max()
-                # Incrementing lossless priority Tx packets.
-                if ((flow in item and item.split(flow)[1] == '_tx_pkts')
-                        and (check_presence(flow, prio_list))):
-                    test_stats['tgen_lossless_tx_pkts'] += tx_pkts
-                # Incrementing lossy priority Tx packets.
-                if ((flow in item and item.split(flow)[1] == '_tx_pkts')
-                        and (check_absence(flow, prio_list))):
-                    test_stats['tgen_lossy_tx_pkts'] += tx_pkts
-                if (flow in item and item.split(flow)[1] == '_rxrate_Gbps'):
-                    if (df_t[item].sum() != 0):
-                        rx_rate = round(df_t.loc[df_t[item] != 0, item].mean(), 2)
+        if ptype:
+            data_cfg = snappi_extra_params.traffic_flow_config.data_flow_config
+            pkt_size = data_cfg["flow_pkt_size"]
+            flow_dur_sec = data_cfg["flow_dur_sec"]
+            for orig_flow_name in all_flow_names:
+                flow = orig_flow_name.replace(' ', '_').lower()
+                row = macsec_rows_by_id.get(identity_map.get(orig_flow_name))
+                pytest_assert(row is not None or 'pause' in flow,
+                              "Missing MACsec flow statistics for {}".format(orig_flow_name))
+                rx_pkts = int(row['Rx Frames']) if row is not None else 0
+                tx_pkts = int(row['Tx Frames']) if row is not None else 0
+                loss = round(((tx_pkts - rx_pkts) / float(tx_pkts)) * 100, 2) if tx_pkts > 0 else 0
+                rx_rate = round((rx_pkts * (pkt_size - 32 + 20) * 8) / (flow_dur_sec * 1e9), 2)
+                tx_rate = round((tx_pkts * (pkt_size + 20) * 8) / (flow_dur_sec * 1e9), 2)
+                if 'pause' not in flow:
+                    test_stats['tgen_loss_pkts'] += (tx_pkts - rx_pkts)
+                    test_stats['tgen_rx_rate'] += rx_rate
+                    test_stats['tgen_tx_rate'] += tx_rate
+                    if check_presence(flow, prio_list):
+                        test_stats['tgen_lossless_rx_pkts'] += rx_pkts
+                        test_stats['tgen_lossless_tx_pkts'] += tx_pkts
                     else:
-                        rx_rate = 0
-                    test_stats['tgen_rx_rate'] += round(rx_rate, 2)
-                if (flow in item and item.split(flow)[1] == '_txrate_Gbps'):
-                    tx_rate = round(df_t.loc[df_t[item] != 0, item].mean(), 2)
-                    test_stats['tgen_tx_rate'] += round(tx_rate, 2)
-                if (flow in item and item.split(flow)[1] == '_loss'):
-                    loss = df_t[item].max()
-            if ('pause' not in flow):
-                test_stats['tgen_loss_pkts'] += (int(tx_pkts) - int(rx_pkts))
-            f.write('For {} - Avg_Latency:{}, rx_pkts:{}, tx_pkts:{}, rx_thrput:{}, tx_thrput:{} and loss prcnt:{} \n'
-                    .format(flow, avg_latency, rx_pkts, tx_pkts, rx_rate, tx_rate, loss))
+                        test_stats['tgen_lossy_rx_pkts'] += rx_pkts
+                        test_stats['tgen_lossy_tx_pkts'] += tx_pkts
+                f.write('For {} - Avg_Latency:{}, rx_pkts:{}, tx_pkts:{}, rx_thrput:{}, tx_thrput:{} '
+                        'and loss prcnt:{} \n'.format(flow, 'n/a', rx_pkts, tx_pkts, rx_rate, tx_rate, loss))
+            test_stats['tgen_rx_rate'] = round(test_stats['tgen_rx_rate'], 2)
+            test_stats['tgen_tx_rate'] = round(test_stats['tgen_tx_rate'], 2)
+        else:
+            for flow in flow_list:
+                rx_rate = 0
+                tx_rate = 0
+                for item in results:
+                    if (flow in item and item.split(flow)[1] == '_avg_latency_ns'):
+                        avg_latency = round(df_t[item].mean(), 2)
+                    if (flow in item and item.split(flow)[1] == '_rx_pkts'):
+                        rx_pkts = df_t[item].max()
+                    # Incrementing TGEN lossless priority Rx packets.
+                    if (flow in item and item.split(flow)[1] == '_rx_pkts' and (check_presence(flow, prio_list))):
+                        test_stats['tgen_lossless_rx_pkts'] += rx_pkts
+                    # Incrementing TGEN lossy priority Rx packets.
+                    if (flow in item and item.split(flow)[1] == '_rx_pkts'
+                            and (check_absence(flow, prio_list))):
+                        test_stats['tgen_lossy_rx_pkts'] += rx_pkts
+                    if (flow in item and item.split(flow)[1] == '_tx_pkts'):
+                        tx_pkts = df_t[item].max()
+                    # Incrementing lossless priority Tx packets.
+                    if ((flow in item and item.split(flow)[1] == '_tx_pkts')
+                            and (check_presence(flow, prio_list))):
+                        test_stats['tgen_lossless_tx_pkts'] += tx_pkts
+                    # Incrementing lossy priority Tx packets.
+                    if ((flow in item and item.split(flow)[1] == '_tx_pkts')
+                            and (check_absence(flow, prio_list))):
+                        test_stats['tgen_lossy_tx_pkts'] += tx_pkts
+                    if (flow in item and item.split(flow)[1] == '_rxrate_Gbps'):
+                        if (df_t[item].sum() != 0):
+                            rx_rate = round(df_t.loc[df_t[item] != 0, item].mean(), 2)
+                        else:
+                            rx_rate = 0
+                        test_stats['tgen_rx_rate'] += round(rx_rate, 2)
+                    if (flow in item and item.split(flow)[1] == '_txrate_Gbps'):
+                        tx_rate = round(df_t.loc[df_t[item] != 0, item].mean(), 2)
+                        test_stats['tgen_tx_rate'] += round(tx_rate, 2)
+                    if (flow in item and item.split(flow)[1] == '_loss'):
+                        loss = df_t[item].max()
+                if ('pause' not in flow):
+                    test_stats['tgen_loss_pkts'] += (int(tx_pkts) - int(rx_pkts))
+                f.write('For {} - Avg_Latency:{}, rx_pkts:{}, tx_pkts:{}, rx_thrput:{}, tx_thrput:{} '
+                        'and loss prcnt:{} \n'.format(flow, avg_latency, rx_pkts, tx_pkts, rx_rate, tx_rate, loss))
         f.write('Total Lossless Rx pkts:{} and Tx pkts:{} \n'.
                 format(test_stats['tgen_lossless_rx_pkts'], test_stats['tgen_lossless_tx_pkts']))
         f.write('Total Lossy Rx pkts:{} and Tx pkts:{} \n'.
