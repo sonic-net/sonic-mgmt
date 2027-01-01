@@ -32,19 +32,22 @@ def test_host_command_preserves_explicit_transport(use_tcp):
     host.command.assert_called_once_with(expected, verbose=False)
 
 
-@pytest.mark.parametrize('authenticate', [False, True])
-def test_asic_command_preserves_namespace_and_writer_opt_in(authenticate):
+@pytest.mark.parametrize('use_tcp,authenticate', [(False, False), (False, True), (True, False)])
+def test_asic_command_preserves_namespace_transport_and_writer_opt_in(use_tcp, authenticate):
     method = load_function('common/devices/sonic_asic.py', 'run_sonic_db_cli_cmd', 'SonicAsic')
-    host = SimpleNamespace(sonichost=SimpleNamespace(command=Mock()), sonic_db_cli='sonic-db-cli -n asic3')
+    host = SimpleNamespace(sonichost=SimpleNamespace(command=Mock()),
+                           sonic_db_cli='sonic-db-cli -s -n asic3', cli_ns_option='-n asic3')
     command = 'STATE_DB HSET key field value' if authenticate else 'STATE_DB PING'
-    method(host, command, authenticate=authenticate)
-    prefix = 'sonic-db-cli -n asic3 --authenticate' if authenticate else 'sonic-db-cli -n asic3'
+    method(host, command, use_tcp=use_tcp, authenticate=authenticate)
+    prefix = 'sonic-db-cli -n asic3' if use_tcp else 'sonic-db-cli -s -n asic3'
+    if authenticate:
+        prefix += ' --authenticate'
     host.sonichost.command.assert_called_once_with(prefix + ' ' + command, verbose=False)
 
 
 @pytest.mark.parametrize('asic,cli', [
     (None, ['sonic-db-cli', '-s']),
-    ('asic3', ['sudo', 'sonic-db-cli', '-n', 'asic3']),
+    ('asic3', ['sudo', 'sonic-db-cli', '-s', '-n', 'asic3']),
 ])
 def test_snappi_counter_reads_use_the_selected_socket(asic, cli):
     get_pg_dropped_packets = load_function('common/snappi_tests/common_helpers.py', 'get_pg_dropped_packets')

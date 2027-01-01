@@ -281,8 +281,7 @@ def wait_for_lag_sample_detach(duthost, portchannel, direction):
 
 def config_db_key_exists(duthost, key):
     '''Return True if the CONFIG_DB key exists.'''
-    output = duthost.shell(
-        'redis-cli -n 4 exists "{}"'.format(key))
+    output = duthost.command(argv=["sonic-db-cli", "-s", "CONFIG_DB", "exists", key])
     return output['stdout'].strip() == '1'
 
 

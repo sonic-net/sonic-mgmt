@@ -165,7 +165,7 @@ def get_pg_dropped_packets(duthost, phys_intf, prio, asic_value=None):
     if asic_value is None:
         cli = ["sonic-db-cli", "-s"]
     else:
-        cli = ["sudo", "sonic-db-cli", "-n", asic_value]
+        cli = ["sudo", "sonic-db-cli", "-s", "-n", asic_value]
     counter_read = ["COUNTERS_DB", "HGET"]
     oid_out = duthost.command(argv=cli + counter_read + ["COUNTERS_QUEUE_NAME_MAP", "{}:{}".format(phys_intf, prio)])
     oid_str = str(oid_out["stdout_lines"][0] or 1)

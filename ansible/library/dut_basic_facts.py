@@ -3,12 +3,14 @@
 #
 # Example output:
 try:
+    from ansible.module_utils.multi_asic_utils import redis_uses_unix_socket
     from ansible.module_utils.parse_utils import parse_tabular_output
     from ansible.module_utils.sonic_release_utils import guess_release_from_build_version
 except ImportError:
     # Add parent dir for using outside Ansible
     import sys
     sys.path.append('..')
+    from module_utils.multi_asic_utils import redis_uses_unix_socket
     from module_utils.parse_utils import parse_tabular_output
     from module_utils.sonic_release_utils import guess_release_from_build_version
 
@@ -42,7 +44,12 @@ def main():
     results = {}
 
     try:
-        results['platform'], results['hwsku'] = device_info.get_platform_and_hwsku()
+        if redis_uses_unix_socket('CONFIG_DB'):
+            platform_info = device_info.get_platform_info(use_tcp=False)
+            results['platform'] = platform_info['platform']
+            results['hwsku'] = platform_info['hwsku']
+        else:
+            results['platform'], results['hwsku'] = device_info.get_platform_and_hwsku()
         results['is_multi_asic'] = device_info.is_multi_npu()
         results['num_asic'] = device_info.get_num_npus()
         results.update(device_info.get_sonic_version_info())
