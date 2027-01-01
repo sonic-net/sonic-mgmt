@@ -93,6 +93,13 @@ def setup(request, duthosts, rand_one_dut_hostname, tbinfo, inner_ip_version, ou
     if platform in ['x86_64-mlnx_msn2700-r0', 'x86_64-mlnx_msn2700a1-r0']:
         pytest.skip("Mellanox msn2700 switches do not support VNET decapsulation.")
 
+    ip_decap_status = duthost.shell(
+        "sonic-cfggen -d -v 'SYSTEM_DEFAULTS.ip_decap.status'",
+        module_ignore_errors=True
+    ).get("stdout", "").strip().lower()
+    if ip_decap_status == "disabled":
+        pytest.skip("IP-in-IP decapsulation is disabled on this DUT")
+
     # Should I keep the temporary files copied to DUT?
     ecmp_utils.Constants["KEEP_TEMP_FILES"] = request.config.option.keep_temp_files
     # Is debugging going on, or is it a production run? If it is a
