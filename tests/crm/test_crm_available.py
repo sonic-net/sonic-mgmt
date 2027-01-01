@@ -12,6 +12,10 @@ NEXTHOP_GROUP_TOTAL = 256
 
 SKU_NEXTHOP_THRESHOLDS = {
     'arista-720dt-g48s4': 15,
+    'arista-720dt-48s': 15,
+    'arista-720dt-48s-mgx': 15,
+    'arista-720dt-mgx-g48s4': 15,
+    'arista-720dt-dc-g48s4': 15,
     'nokia-m0-7215': 126,
     'nokia-7215-a1': 126,
     'nokia-7215-a1-g48s4': 126,
