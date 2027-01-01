@@ -6,7 +6,6 @@ import time
 
 import pytest
 
-from tests.common.helpers.assertions import pytest_assert
 from tests.common.helpers.dut_utils import (
     get_container_processes,
     kill_container_processes,
@@ -183,28 +182,6 @@ def build_pygnmi_client(duthost, cert_name: str = "gnmiclient", timeout: int = 3
         client_key=os.path.abspath(f"{cert_name}.key"),
         timeout=timeout,
         connect=False,
-    )
-
-
-def wait_for_gnmi_server(duthost) -> None:
-    """
-    Wait until the gNMI server completes a TLS handshake and an RPC with the client certs.
-
-    The server restarts its listener as it notices each new cert file, so after certs are copied
-    or the server is restarted, retry until a request succeeds. A port check (wait_tcp_connection)
-    isn't enough: the old server listens too, so it can pass before the reload.
-    """
-    # A short timeout, so a failed attempt returns in time for wait_until to retry: pygnmi waits
-    # up to twice the timeout for a channel before failing.
-    client = build_pygnmi_client(duthost, timeout=3)
-
-    def server_accepts_certs() -> bool:
-        client.capabilities()
-        return True
-
-    pytest_assert(
-        wait_until(GNMI_SERVER_START_WAIT_TIME * 2, 3, 0, server_accepts_certs),
-        "gNMI server did not accept the client certs",
     )
 
 

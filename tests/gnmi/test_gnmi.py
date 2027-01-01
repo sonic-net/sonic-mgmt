@@ -14,7 +14,11 @@ import pytest
 
 from tests.common.helpers import gnmi_cli_helpers as helper
 from tests.common.helpers.dut_utils import creds_on_dut
-from tests.common.helpers.gnmi_utils import GNMIEnvironment, dump_gnmi_log
+from tests.common.helpers.gnmi_utils import (
+    GNMIEnvironment,
+    dump_gnmi_log,
+    wait_for_gnmi_server,
+)
 from tests.common.plugins.allure_wrapper import allure_step_wrapper as allure
 from tests.common.pygnmi_client import (
     PygnmiClient,
@@ -24,11 +28,7 @@ from tests.common.pygnmi_client import (
 )
 from tests.common.utilities import paramiko_ssh, wait_until
 
-from .helper import (
-    apply_cert_config,
-    build_pygnmi_client,
-    wait_for_gnmi_server,
-)
+from .helper import apply_cert_config, build_pygnmi_client
 
 logger = logging.getLogger(__name__)
 allure.logger = logger
