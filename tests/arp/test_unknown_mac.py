@@ -7,6 +7,8 @@ import random
 import re
 import time
 
+from ipaddress import ip_address
+
 import ptf.testutils as testutils
 import ptf.mask as mask
 import ptf.packet as packet
@@ -29,6 +31,13 @@ TEST_PKT_CNT = 10
 # Locally administered unicast MAC. Nothing on the testbed ever sources it, so once the FDB is
 # flushed the DUT can never re-learn it while the test is running.
 UNKNOWN_DST_MAC = "02:00:00:11:22:33"
+
+
+def get_ns_option(asic):
+    """
+    Return the CLI namespace option of the ASIC with a leading space (" -n asic0"), or "" on single-ASIC DUTs
+    """
+    return " {}".format(asic.cli_ns_option) if asic.cli_ns_option else ""
 
 
 def initClassVars(func):
@@ -104,14 +113,19 @@ def dut_disable_arp_update(rand_selected_dut):
         rand_selected_dut(AnsibleHost) : dut instance
     """
     duthost = rand_selected_dut
-    if duthost.shell("docker exec -t swss supervisorctl stop arp_update")['stdout_lines'][0] \
-            == 'arp_update: ERROR (not running)':
-        logger.warning("arp_update not running, already disabled")
+    # arp_update runs in the swss container of every ASIC on multi-ASIC DUTs
+    asics = duthost.frontend_asics if duthost.is_multi_asic else [duthost.asic_instance()]
+    swss_dockers = [asic.get_docker_name("swss") for asic in asics]
+    for swss in swss_dockers:
+        if duthost.shell("docker exec -t {} supervisorctl stop arp_update".format(swss))['stdout_lines'][0] \
+                == 'arp_update: ERROR (not running)':
+            logger.warning("arp_update not running, already disabled")
 
     yield
 
-    assert duthost.shell("docker exec -t swss supervisorctl start arp_update")['stdout_lines'][0] \
-        == 'arp_update: started'
+    for swss in swss_dockers:
+        assert duthost.shell("docker exec -t {} supervisorctl start arp_update".format(swss))['stdout_lines'][0] \
+            == 'arp_update: started'
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -125,7 +139,7 @@ def unknownMacSetup(duthosts, rand_one_dut_hostname, tbinfo):
         tbinfo(TestbedInfo) : testbed info
 
     Yields:
-        setup(dict): dict of vlan, ptf, portchannel intf mappings
+        setup(dict): dict of vlan, ptf, portchannel intf mappings and the ASIC under test
 
     """
     duthost = duthosts[rand_one_dut_hostname]
@@ -134,7 +148,17 @@ def unknownMacSetup(duthosts, rand_one_dut_hostname, tbinfo):
     asic_type = duthost.facts["asic_type"]
     pytest_require(asic_type not in ["mellanox"], "Test is not supported for platform {}".format(asic_type))
 
-    mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
+    if duthost.is_multi_asic:
+        # Every ASIC has its own VLAN, uplinks and neighbors, and the ASICs may not be connected to each other
+        # (isolated topologies): keep the VLAN, the source ports and the neighbor of the test on one ASIC
+        asic_mg_facts = [(asic, asic.get_extended_minigraph_facts(tbinfo)) for asic in duthost.frontend_asics]
+        asic_mg_facts = [(asic, facts) for asic, facts in asic_mg_facts if facts.get('minigraph_vlans')]
+        pytest_require(asic_mg_facts, "No front-end ASIC with a VLAN on {}".format(duthost.hostname))
+        asic, mg_facts = random.choice(asic_mg_facts)
+        logger.info("Test VLAN and ports are on {}".format(asic.namespace))
+    else:
+        asic = duthost.asic_instance()
+        mg_facts = duthost.get_extended_minigraph_facts(tbinfo)
     is_backend_topology = mg_facts.get(constants.IS_BACKEND_TOPOLOGY_KEY, False)
     server_ips = []
     if 'dualtor' in tbinfo['topo']['name']:
@@ -195,18 +219,27 @@ def unknownMacSetup(duthosts, rand_one_dut_hostname, tbinfo):
                         ptf_ports[member] = tuple(tmp_list)
                     break
 
+        if not intfs and duthost.is_multi_asic:
+            # No PortChannels on the ASIC: send from its routed uplinks
+            for element in mg_facts['minigraph_interfaces']:
+                intf = element['attachto']
+                if intf in ptf_portmap and ip_address(str(element['peer_addr'])).version == 4:
+                    intfs.append(intf)
+                    ptf_ports[intf] = (ptf_portmap[intf], intf, element['peer_addr'], None)
+
     setup = {'vlan': vlan,
              'dst_port': dst_port,
              'ptf_dst_port': ptf_dst_port,
              'ptf_vlan_ports': ptf_vlan_ports,
              'intfs': intfs,
-             'ptf_ports': ptf_ports
+             'ptf_ports': ptf_ports,
+             'asic': asic
              }
     yield setup
 
 
 @pytest.fixture
-def flushArpFdb(duthosts, rand_one_dut_hostname, dut_disable_arp_update):
+def flushArpFdb(duthosts, rand_one_dut_hostname, dut_disable_arp_update, unknownMacSetup):
     """
     Fixture to flush all ARP and FDB entries
 
@@ -214,17 +247,19 @@ def flushArpFdb(duthosts, rand_one_dut_hostname, dut_disable_arp_update):
         duthosts(AnsibleHost) : multi dut instance
         rand_one_dut_hostname(string) : one of the dut instances from the multi dut
         dut_disable_arp_update(fixture) : module scope fixture to disable arp update
+        unknownMacSetup(fixture) : module scope autouse fixture for test setup
     """
     duthost = duthosts[rand_one_dut_hostname]
+    ns_option = get_ns_option(unknownMacSetup['asic'])
     logger.info("Clear all ARP and FDB entries on the DUT")
     duthost.shell("sonic-clear fdb all")
-    duthost.shell("ip neigh flush all")
+    duthost.shell("ip{} neigh flush all".format(ns_option))
 
     yield
 
     logger.info("Clear all ARP and FDB entries on the DUT")
     duthost.shell("sonic-clear fdb all")
-    duthost.shell("ip neigh flush all")
+    duthost.shell("ip{} neigh flush all".format(ns_option))
 
 
 @pytest.fixture(autouse=True)
@@ -251,28 +286,31 @@ def populateArp(unknownMacSetup, flushArpFdb, duthosts, rand_one_dut_hostname,
     duthost = duthosts[rand_one_dut_hostname]
     dst_ip = setup['vlan']['hostip']
     vlan_intf = setup['vlan']['intf']
+    ns_option = get_ns_option(setup['asic'])
 
     logger.info("Populate ARP entry {} -> {} on {}".format(dst_ip, UNKNOWN_DST_MAC, vlan_intf))
-    duthost.shell("sudo ip neigh replace {} lladdr {} nud permanent dev {}"
-                  .format(dst_ip, UNKNOWN_DST_MAC, vlan_intf))
+    duthost.shell("sudo ip{} neigh replace {} lladdr {} nud permanent dev {}"
+                  .format(ns_option, dst_ip, UNKNOWN_DST_MAC, vlan_intf))
 
     yield
 
-    duthost.shell("sudo ip neigh del {} dev {}".format(dst_ip, vlan_intf), module_ignore_errors=True)
+    duthost.shell("sudo ip{} neigh del {} dev {}".format(ns_option, dst_ip, vlan_intf), module_ignore_errors=True)
 
 
 class PreTestVerify(object):
     """ Verify ARP and FDB entries are populated correctly """
-    def __init__(self, duthost, dst_ip, dst_port):
+    def __init__(self, duthost, dst_ip, dst_port, asic):
         """
         Args:
             duthost(AnsibleHost) : dut instance
             dst_ip(string): traffic dest ip
             dst_port(int): ptf id for the dest port
+            asic(SonicAsic) : ASIC of the test VLAN
         """
         self.duthost = duthost
         self.dst_ip = dst_ip
         self.dst_port = dst_port
+        self.ns_option = get_ns_option(asic)
         self.arp_entry = dict()
 
     def _checkArpEntryExist(self):
@@ -280,10 +318,10 @@ class PreTestVerify(object):
         Check if the ARP entry is present and populate the ARP to mac mapping
         """
         logger.info("Verify if the ARP entry is present for {}".format(self.dst_ip))
-        result = self.duthost.command("show arp {}".format(self.dst_ip))
+        result = self.duthost.command("show arp {}{}".format(self.dst_ip, self.ns_option))
         pytest_assert("Total number of entries 1" in result['stdout'],
                       "ARP entry for {} missing in ASIC".format(self.dst_ip))
-        result = self.duthost.shell("ip neigh show {}".format(self.dst_ip))
+        result = self.duthost.shell("ip{} neigh show {}".format(self.ns_option, self.dst_ip))
         pytest_assert(result['stdout_lines'], "{} not in arp table".format(self.dst_ip))
         match = re.match(r"{}.*lladdr\s+(.*)\s+[A-Z]+".format(self.dst_ip),
                          result['stdout_lines'][0])
@@ -295,7 +333,7 @@ class PreTestVerify(object):
         """
         Check if the FDB entry is missing for the port
         """
-        result = self.duthost.command("show mac")
+        result = self.duthost.command("show mac{}".format(self.ns_option))
         out = result['stdout']
         pytest_assert(self.arp_entry[self.dst_ip].lower() not in out.lower(), "{} present in FDB"
                       .format(self.arp_entry[self.dst_ip]))
@@ -320,7 +358,7 @@ class TrafficSendVerify(object):
     """ Send traffic and check interface counters and ptf ports """
     @initClassVars
     def __init__(self, duthost, ptfadapter, dst_ip, ptf_dst_port, ptf_vlan_ports,
-                 intfs, ptf_ports, arp_entry, dscp):     # noqa: F811
+                 intfs, ptf_ports, arp_entry, dscp, asic):     # noqa: F811
         """
         Args:
             duthost(AnsibleHost) : dut instance
@@ -332,12 +370,13 @@ class TrafficSendVerify(object):
             ptf_ports(dict) : mapping of pc member/sub interface to ptf id, peer addr
             arp_entry(dict) : ARP to mac mapping
             dscp(int) : dscp value to be used for the packet that gets send out
+            asic(SonicAsic) : ASIC of the test VLAN and source ports
         """
         self.pkts = list()
         self.exp_pkts = list()
         self.pkt_map = dict()
         self.pre_rx_drops = dict()
-        self.dut_mac = duthost.facts['router_mac']
+        self.dut_mac = asic.get_router_mac() if duthost.is_multi_asic else duthost.facts['router_mac']
 
     def _constructPacket(self):
         """
@@ -382,7 +421,7 @@ class TrafficSendVerify(object):
         Returns:
                stats(dict) : mapping of interface to interface counters
         """
-        result = self.duthost.command("portstat -j")["stdout"]
+        result = self.duthost.command("portstat -j{}".format(get_ns_option(self.asic)))["stdout"]
         match = re.search("Last cached time was.*\n", result)
         if match:
             result = re.sub("Last cached time was.*\n", "", result)
@@ -474,6 +513,7 @@ class TestUnknownMac(object):
         self.ptf_vlan_ports = setup['ptf_vlan_ports']
         self.intfs = setup['intfs']
         self.ptf_ports = setup['ptf_ports']
+        self.asic = setup['asic']
         self.validateEntries()
         self.run()
 
@@ -481,7 +521,7 @@ class TestUnknownMac(object):
         """
         Validate ARP and FDB prior to the test run
         """
-        pre_handle = PreTestVerify(self.duthost, self.dst_ip, self.dst_port)
+        pre_handle = PreTestVerify(self.duthost, self.dst_ip, self.dst_port, self.asic)
         self.arp_entry = pre_handle.verifyArpFdb()
 
     def run(self):
@@ -491,5 +531,5 @@ class TestUnknownMac(object):
         thandle = TrafficSendVerify(self.duthost, self.ptfadapter, self.dst_ip, self.ptf_dst_port,
                                     self.ptf_vlan_ports,
                                     self.intfs, self.ptf_ports,
-                                    self.arp_entry, self.dscp)
+                                    self.arp_entry, self.dscp, self.asic)
         thandle.runTest()
