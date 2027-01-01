@@ -865,8 +865,10 @@ def _event_context(namespace, present, major_supported=False):
 
     def analyze(*args, **kwargs):
         messages = {
-            "bmcctld_event_trigger_major_leak": ["MAJOR SYSTEM LEAK detected"],
-            "bmcctld_event_trigger_rack_mgr_major_alert": ["MAJOR RACK MGR ALERT"],
+            "bmcctld_event_trigger_major_leak": ["pmon#bmcctld: MAJOR SYSTEM LEAK detected"],
+            "bmcctld_event_trigger_rack_mgr_major_alert": [
+                "pmon#bmcctld: MAJOR RACK MGR ALERT key=test_trigger_alert"
+            ],
         }.get(analyzer.marker_prefix, [])
         return {"total": {"match": 1}, "match_messages": {"/host/bmc/event.log": messages}}
 
@@ -882,7 +884,9 @@ def _event_context(namespace, present, major_supported=False):
         redis_hset=Mock(return_value={"rc": 0}), redis_hdel=Mock(return_value={"rc": 0}), redis_del=Mock(),
         make_bmc_loganalyzer=Mock(return_value=analyzer),
         get_switch_host_or_skip_test=Mock(return_value=host), get_host_uptime=Mock(return_value="before"),
+        require_liquid_cooling_publisher=Mock(return_value="None"),
         is_major_leak_supported=Mock(return_value=major_supported), action_is_syslog_only=Mock(return_value=True),
+        get_power_on_block_reason=Mock(return_value="POWER_DOWN_POLICY_CONFIGURED_EVENT_ACTIVE"),
         pause_pmon_daemon=Mock(side_effect=lambda *args: nullcontext()),
         wait_host_off=Mock(return_value=True), recover_switch_host_after_power_off=Mock(),
         verify_bmc_initiated_reboot=Mock(), time=Mock(),
@@ -944,11 +948,12 @@ def test_power_actions_require_reboot_with_supported_cause(startup_namespace, sc
     """Accept platform hard-power-loss reporting without accepting other causes or stale boots."""
     instance = _power_action_context(startup_namespace, scenario, cause, post_boot)
     run = startup_namespace[f"test_bmcctld_{scenario}"]
+    args = (instance, "critical_leak") if scenario == "event_trigger" else (instance,)
     if error:
         with pytest.raises(AssertionError, match=error):
-            run(instance)
+            run(*args)
     else:
-        run(instance)
+        run(*args)
         assert startup_namespace["verify_bmc_initiated_reboot"].call_count == (
             1 if scenario == "event_trigger" else 3)
 
@@ -1023,9 +1028,9 @@ def test_event_trigger_restores_only_original_policy_field(startup_namespace, pr
     if failure:
         error = RuntimeError if failure in ("configure", "recover-host", "verify") else AssertionError
         with pytest.raises(error):
-            startup_namespace["test_bmcctld_event_trigger"](instance)
+            startup_namespace["test_bmcctld_event_trigger"](instance, "critical_leak")
     else:
-        startup_namespace["test_bmcctld_event_trigger"](instance)
+        startup_namespace["test_bmcctld_event_trigger"](instance, "critical_leak")
     if present:
         policy_calls = [c for c in startup_namespace["redis_hset"].call_args_list
                         if c.args[2] == "LEAK_CONTROL_POLICY|policy"]
@@ -1058,8 +1063,11 @@ def test_event_trigger_preserves_cleanup_order(production_assert_namespace, pres
     operations.attach_mock(instance.duthost.shell, "shell")
     operations.attach_mock(namespace["recover_switch_host_after_power_off"], "recover")
     operations.attach_mock(namespace["verify_bmc_initiated_reboot"], "verify")
+    namespace["test_bmcctld_event_trigger"](instance, "system_leak")
     with pytest.raises(pytest.fail.Exception, match="Switch-Host did not power OFF") if failure else nullcontext():
-        namespace["test_bmcctld_event_trigger"](instance)
+        namespace["test_bmcctld_event_trigger"](instance, "critical_leak")
+    if not failure:
+        namespace["test_bmcctld_event_trigger"](instance, "rack_alert")
     injected = call.hset(instance.duthost, "STATE_DB", "SYSTEM_LEAK_STATUS|system", device_leak_status="CRITICAL")
     restored = (
         call.hset(instance.duthost, "CONFIG_DB", "LEAK_CONTROL_POLICY|policy",
@@ -1208,7 +1216,7 @@ def test_event_trigger_primary_error_survives_all_cleanup_failures(startup_names
     startup_namespace["recover_switch_host_after_power_off"].side_effect = RuntimeError("recovery failed")
     startup_namespace["redis_hdel"].return_value = {"rc": 1}
     with pytest.raises(AssertionError, match="Switch-Host did not power OFF"):
-        startup_namespace["test_bmcctld_event_trigger"](instance)
+        startup_namespace["test_bmcctld_event_trigger"](instance, "critical_leak")
     assert instance.duthost.shell.call_args_list.count(
         call("docker exec pmon supervisorctl start thermalctld")) == 1
     startup_namespace["recover_switch_host_after_power_off"].assert_called_once_with(
@@ -1420,7 +1428,7 @@ def test_event_cleanup_preserves_real_pytest_failure(production_assert_namespace
         "restore-policy": "Failed to restore original system_critical_leak_action",
     }[cleanup_stage]
     with pytest.raises(pytest.fail.Exception, match=message):
-        namespace["test_bmcctld_event_trigger"](instance)
+        namespace["test_bmcctld_event_trigger"](instance, "critical_leak")
     assert instance.duthost.shell.call_args_list.count(
         call("docker exec pmon supervisorctl start thermalctld")) == 1
     namespace["recover_switch_host_after_power_off"].assert_called_once_with(
@@ -1442,7 +1450,7 @@ def test_checked_thermal_stop_failure_aborts_injection(production_assert_namespa
 
     instance.duthost.shell.side_effect = stop_failure
     with pytest.raises(pytest.fail.Exception, match="Failed to stop thermalctld"):
-        namespace["test_bmcctld_event_trigger"](instance)
+        namespace["test_bmcctld_event_trigger"](instance, "critical_leak")
     assert not any(c.kwargs.get("device_leak_status") == "CRITICAL"
                    for c in namespace["redis_hset"].call_args_list)
     assert instance.duthost.shell.call_args_list.count(
