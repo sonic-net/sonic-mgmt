@@ -18,6 +18,7 @@ from tests.common.helpers.assertions import pytest_assert
 from tests.common.platform.bmc_utils import (
     CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC,
     CAUSE_POWER_DOWN_FROM_BMC,
+    CAUSE_POWER_LOSS,
     get_host_uptime,
     get_switch_host_or_skip_test,
     verify_bmc_initiated_reboot,
@@ -267,7 +268,7 @@ class TestBmcCliCommands:
             # hard power-down cause.
             verify_bmc_initiated_reboot(
                 host, pre_boot,
-                (CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC, CAUSE_POWER_DOWN_FROM_BMC))
+                (CAUSE_GRACEFUL_SHUTDOWN_FROM_BMC, CAUSE_POWER_DOWN_FROM_BMC, CAUSE_POWER_LOSS))
         finally:
             self.duthost.shell("config chassis modules startup SWITCH-HOST",
                                module_ignore_errors=True)
