@@ -1209,7 +1209,8 @@ class GenerateGoldenConfigDBModule(object):
         sonic-buildimage PR #28693 generates in minigraph.py.
 
         IP-in-IP decap is disabled for DPU switches, the lossy
-        Arista-7060X6-64PE-B-C512S2 / -C448O16 hwskus, and NVIDIA/Mellanox
+        Arista-7060X6-64PE-B-C512S2 / -C448O16 hwskus, the
+        Arista-7060XE7-64PRS-P128X4 / -P64O128X4 hwskus, and NVIDIA/Mellanox
         non-storage backend devices; it is enabled everywhere else. The knob is
         consumed by ipinip.json.j2 in swss, which runs per ASIC, so on multi-ASIC
         platforms the entry is injected into each ASIC namespace's CONFIG_DB.
@@ -1230,7 +1231,8 @@ class GenerateGoldenConfigDBModule(object):
         enable_ip_decap = True
         if switch_type == "dpu":
             enable_ip_decap = False
-        elif hwsku in ("Arista-7060X6-64PE-B-C512S2", "Arista-7060X6-64PE-B-C448O16"):
+        elif hwsku in ("Arista-7060X6-64PE-B-C512S2", "Arista-7060X6-64PE-B-C448O16",
+                       "Arista-7060XE7-64PRS-P128X4", "Arista-7060XE7-64PRS-P64O128X4"):
             enable_ip_decap = False
         elif (platform and platform.startswith(("x86_64-nvidia", "x86_64-mlnx"))
                 and device_type in ("BackEndToRRouter", "BackEndLeafRouter", "BackEndSpineRouter")
