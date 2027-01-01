@@ -366,6 +366,9 @@ class ReloadTest(BaseTest):
         self.sender_thr = threading.Thread(target=self.send_in_background)
         self.sniff_thr = threading.Thread(target=self.sniff_in_background)
         self.start_sender_delay = 60
+        self.io_thread_start_timeout = 120
+        self.sender_started = threading.Event()
+        self.sniffer_thread_started = threading.Event()
 
         # Check if platform type is kvm
         self.platform_type = self.get_dut_platform_type()
@@ -1284,6 +1287,22 @@ class ReloadTest(BaseTest):
         # TODO: add timestamp
         self.log("Service has restarted")
 
+    def is_io_capture_enabled(self):
+        if self.kvm_test:
+            return False
+        if self.reboot_type == 'service-warm-restart':
+            return self.test_params['other_vendor_flag'] is True
+        return self.reboot_type == 'fast-reboot' or 'warm-reboot' in self.reboot_type
+
+    def wait_for_io_threads_to_start(self):
+        for name, started in (('sniffer', self.sniffer_thread_started),
+                              ('sender', self.sender_started)):
+            if not started.wait(timeout=self.io_thread_start_timeout):
+                msg = "IO {} thread did not start within {}s".format(name, self.io_thread_start_timeout)
+                self.log(msg)
+                self.fails['dut'].add(msg)
+                raise Exception(msg)
+
     def handle_advanced_reboot_health_check(self):
         self.log("Check that device is still forwarding data plane traffic")
         self.fails['dut'].add(
@@ -1291,13 +1310,16 @@ class ReloadTest(BaseTest):
         self.check_alive()
         self.fails['dut'].clear()
 
-        # wait until sniffer and sender threads have started
-        while not (self.sniff_thr.is_alive() and self.sender_thr.is_alive()):
-            time.sleep(1)
+        io_capture_enabled = self.is_io_capture_enabled()
 
-        self.log("IO sender and sniffer threads have started, wait until completion")
-        self.sniff_thr.join()
-        self.sender_thr.join()
+        if io_capture_enabled:
+            self.wait_for_io_threads_to_start()
+            self.log("IO sender and sniffer threads have started, wait until completion")
+            self.sniff_thr.join()
+            self.sender_thr.join()
+        else:
+            self.log("Reboot type '%s' validates control plane and LAG flaps only; "
+                     "skipping data-plane flow examination" % self.reboot_type)
 
         # Stop watching DUT
         self.watching = False
@@ -1305,14 +1327,15 @@ class ReloadTest(BaseTest):
         # Wait for the Watcher stopped.
         self.watcher_is_stopped.wait(timeout=10)
 
-        examine_start = datetime.datetime.now()
-        self.log("Packet flow examine started %s after the reboot" %
-                 str(examine_start - self.reboot_start))
-        self.examine_flow()
-        self.log("Packet flow examine finished after %s" %
-                 str(datetime.datetime.now() - examine_start))
+        if io_capture_enabled:
+            examine_start = datetime.datetime.now()
+            self.log("Packet flow examine started %s after the reboot" %
+                     str(examine_start - self.reboot_start))
+            self.examine_flow()
+            self.log("Packet flow examine finished after %s" %
+                     str(datetime.datetime.now() - examine_start))
 
-        if self.lost_packets:
+        if io_capture_enabled and self.lost_packets:
             self.no_routing_stop, self.no_routing_start = datetime.datetime.fromtimestamp(
                 self.no_routing_stop), datetime.datetime.fromtimestamp(self.no_routing_start)
             self.log("The longest disruption lasted %.3f seconds. %d packet(s) lost." % (
@@ -1352,7 +1375,7 @@ class ReloadTest(BaseTest):
             self.fails['dut'].add("%s cycle must be less than graceful limit %s seconds" % (
                 self.reboot_type, self.test_params['graceful_limit']))
 
-        if self.total_disrupt_time > self.limit.total_seconds():
+        if self.total_disrupt_time is not None and self.total_disrupt_time > self.limit.total_seconds():
             self.fails['dut'].add("Total downtime period must be less then %s seconds. It was %s"
                                   % (str(self.limit), str(self.total_disrupt_time)))
 
@@ -1941,9 +1964,7 @@ class ReloadTest(BaseTest):
             self.restart_service()
             return
 
-        if not self.kvm_test and\
-                (self.reboot_type == 'fast-reboot' or 'warm-reboot' in
-                 self.reboot_type or 'service-warm-restart' in self.reboot_type):
+        if self.is_io_capture_enabled():
             # Event for the sniff_in_background status.
             self.sniffer_started = threading.Event()
 
@@ -2118,6 +2139,7 @@ class ReloadTest(BaseTest):
         """
         This method sends predefined list of packets with predefined interval.
         """
+        self.sender_started.set()
         if not packets_list:
             packets_list = self.packets_list
         self.sniffer_started.wait(timeout=self.start_sender_delay)
@@ -2181,6 +2203,7 @@ class ReloadTest(BaseTest):
         Once found, all packets are dumped to local pcap file,
         and all packets are saved to self.packets as scapy type(pcap format).
         """
+        self.sniffer_thread_started.set()
         if not wait:
             wait = self.time_to_listen + self.test_params['sniff_time_incr']
         sniffer_start = datetime.datetime.now()
