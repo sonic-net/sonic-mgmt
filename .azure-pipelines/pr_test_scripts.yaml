@@ -280,6 +280,7 @@ t0:
   - ssh/test_ssh_ciphers.py
   - ssh/test_ssh_default_password.py
   - ssh/test_ssh_limit.py
+  - ssh/test_ssh_server_config.py
   - ssh/test_ssh_stress.py
   - stress/test_stress_routes.py
   - sub_port_interfaces/test_show_subinterface.py
@@ -596,6 +597,7 @@ t1-lag:
   - ssh/test_ssh_ciphers.py
   - ssh/test_ssh_default_password.py
   - ssh/test_ssh_limit.py
+  - ssh/test_ssh_server_config.py
   - ssh/test_ssh_stress.py
   - stress/test_stress_routes.py
   - sub_port_interfaces/test_show_subinterface.py
@@ -754,6 +756,7 @@ t1-lag-vpp:
   - ssh/test_ssh_ciphers.py
   - ssh/test_ssh_default_password.py
   - ssh/test_ssh_limit.py
+  - ssh/test_ssh_server_config.py
   - ssh/test_ssh_stress.py
   - srv6/test_srv6_dataplane.py
   - srv6/test_srv6_static_config.py
@@ -917,6 +920,7 @@ t0-vpp:
   - sflow/test_sflow.py
   - sflow/test_sflow_drop_monitor_limit.py
   - span/test_port_mirroring.py
+  - ssh/test_ssh_server_config.py
   - ssh/test_ssh_stress.py
   - srv6/test_srv6_dataplane.py
   - srv6/test_srv6_static_config.py
@@ -1067,6 +1071,7 @@ onboarding_t1_multi_asic:
   - ssh/test_ssh_ciphers.py
   - ssh/test_ssh_default_password.py
   - ssh/test_ssh_limit.py
+  - ssh/test_ssh_server_config.py
   - ssh/test_ssh_stress.py
   - syslog/test_logrotate.py
   - syslog/test_syslog.py
