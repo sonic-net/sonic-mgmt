@@ -231,6 +231,7 @@ class EgressDropProbing(ProbingBase):
             f"  pool_size_cells={pool_size_cells}, cells_per_packet={self.probe_cells_per_packet}, "
             f"pool_size_pkts={pool_size}")
         ProbingObserver.console(f"  precision_target_ratio={self.PRECISION_TARGET_RATIO}")
+        ProbingObserver.console(f"  binary_search_precision_ratio={self.BINARY_SEARCH_PRECISION_RATIO}")
         ProbingObserver.console(f"  enable_precise_detection={self.ENABLE_PRECISE_DETECTION}")
         ProbingObserver.console(f"  executor_env={self.EXECUTOR_ENV}")
         ProbingObserver.console("=" * 80)
@@ -319,7 +320,7 @@ class EgressDropProbing(ProbingBase):
             "threshold_range": ThresholdRangeProbingAlgorithm(
                 executor=threshold_range_executor,
                 observer=threshold_range_observer,
-                precision_target_ratio=self.PRECISION_TARGET_RATIO,
+                precision_target_ratio=self.BINARY_SEARCH_PRECISION_RATIO,
                 verification_attempts=2,
                 enable_precise_detection=self.ENABLE_PRECISE_DETECTION,
                 precise_detection_range_limit=self.PRECISE_DETECTION_RANGE_LIMIT
