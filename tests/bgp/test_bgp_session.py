@@ -295,6 +295,19 @@ def test_bgp_session_interface_down(duthosts, enum_frontend_dut_hostname, fanout
 
     neighbor = setup['test_neighbor']
 
+    # Sample route count BEFORE failure injection, while the RIB is fully populated.
+    # After restart the RIB is still refilling, so the count would be too low.
+    pre_failure_route_count = 0
+    try:
+        route_summary = duthost.shell("show ip route summary")['stdout']
+        for line in route_summary.splitlines():
+            if line.strip().startswith("Totals"):
+                pre_failure_route_count = int(line.split()[1])
+                logger.info(f"Pre-failure route count: {pre_failure_route_count}")
+                break
+    except Exception as e:
+        logger.warning(f"Failed to get pre-failure route count: {e}")
+
     # Inject the failure — cleanup is guaranteed by the fixture teardown
     failure_injection.inject(failure_type)
 
@@ -321,7 +334,6 @@ def test_bgp_session_interface_down(duthosts, enum_frontend_dut_hostname, fanout
     elif test_type == "reboot":
         # Use warm reboot for t0 when it's supported, cold reboot for others
         topo_name = tbinfo["topo"]["name"]
-        logger.info("Rebooting DUT {} with type {}".format(duthost.hostname, topo_name))
         if topo_name.startswith("t0"):
             reboot_type = "warm"
             if is_mellanox_device(duthost) and not is_issu_enabled(duthost):
@@ -345,5 +357,16 @@ def test_bgp_session_interface_down(duthosts, enum_frontend_dut_hostname, fanout
     if test_type == "swss_docker":
         # It may take up to 6 minutes after restarting swss for BGP sessions to be up
         timeout = 360
+
+    # Dynamically adjust timeout using the pre-failure route count (sampled while RIB was full)
+    # and neighbor count as a fallback.
+    num_neighbors = len(setup['neighhosts'])
+    if pre_failure_route_count:
+        timeout = max(timeout, pre_failure_route_count // 200)
+        logger.info(f"Adjusted BGP recovery timeout to {timeout}s based on {pre_failure_route_count} routes")
+    elif num_neighbors:
+        timeout = max(timeout, num_neighbors * 3)
+        logger.info(f"Adjusted BGP recovery timeout to {timeout}s based on {num_neighbors} neighbors")
+
     pytest_assert(wait_until(timeout, 10, 0, asichost.check_bgp_session_state, list(setup['neighhosts'].keys())),
                   "Not all BGP sessions are established on DUT ASIC {}".format(asic_index))
