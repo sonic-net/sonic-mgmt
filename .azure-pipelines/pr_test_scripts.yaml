@@ -937,6 +937,7 @@ t0-vpp:
   - vxlan/test_vnet_vxlan.py
   - vxlan/test_vxlan_decap.py
   - vxlan/test_vxlan_decap_ttl.py
+  - vxlan/test_vxlan_sport_range.py
 
 
 multi-asic-t1-lag:

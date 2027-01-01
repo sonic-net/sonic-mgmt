@@ -18,7 +18,8 @@ pytestmark = [
     pytest.mark.topology('t0'),
     pytest.mark.disable_loganalyzer,
     pytest.mark.device_type('physical'),
-    pytest.mark.asic('cisco-8000'),
+    pytest.mark.device_type('vs'),
+    pytest.mark.asic('cisco-8000', 'vpp'),
 ]
 
 VNET_NAME = "Vnet1"
@@ -92,11 +93,17 @@ def vxlan_setup_with_sport_range(duthost, ptfhost, tbinfo, cfg_facts,
     duthost.shell(f"config vlan member del all {ingress_if} || true")
 
     dut_vtep = get_loopback_ip(cfg_facts)
+    asic_type = duthost.facts.get("asic_type")
+    vxlan_router_mac = VXLAN_ROUTER_MAC
+    if asic_type == "vpp":
+        result = duthost.shell("redis-cli -n 0 hget 'SWITCH_TABLE:switch' vxlan_router_mac")
+        # Use SAIVPP's tunnel-neighbor default if no MAC is configured.
+        vxlan_router_mac = result["stdout"].strip() or "00:00:00:00:00:01"
 
     logger.info(f"Configuring VXLAN switch: port={vxlan_port}, "
                 f"sport base={source_port}, mask={source_port_mask}")
     ecmp_utils.configure_vxlan_switch(
-        duthost, vxlan_port=vxlan_port, dutmac=VXLAN_ROUTER_MAC,
+        duthost, vxlan_port=vxlan_port, dutmac=vxlan_router_mac,
         vxlan_sport=source_port, vxlan_mask=source_port_mask)
 
     switch_table = duthost.shell(
@@ -106,7 +113,7 @@ def vxlan_setup_with_sport_range(duthost, ptfhost, tbinfo, cfg_facts,
     tunnel_entry = {"src_ip": dut_vtep}
     # On cisco-8000, base topology IP-in-IP decap tunnels may already use pipe TTL mode.
     # Set VXLAN decap ttl_mode to pipe so orchagent passes DECAP_TTL_MODE consistently.
-    if duthost.facts.get("asic_type") == "cisco-8000":
+    if asic_type == "cisco-8000":
         tunnel_entry["ttl_mode"] = "pipe"
 
     apply_chunk(duthost,
@@ -150,8 +157,9 @@ def vxlan_setup_with_sport_range(duthost, ptfhost, tbinfo, cfg_facts,
         "dst_ip": PREFIX.split("/")[0],
         "ptf_ingress_port": ptf_port_index,
         "router_mac": duthost.facts["router_mac"],
-        "vxlan_router_mac": VXLAN_ROUTER_MAC,
+        "vxlan_router_mac": vxlan_router_mac,
         "vxlan_port": vxlan_port,
+        "outer_ipv4_df": asic_type != "vpp",
         "vni": VNI,
         "source_port": source_port,
         "source_port_mask": source_port_mask,

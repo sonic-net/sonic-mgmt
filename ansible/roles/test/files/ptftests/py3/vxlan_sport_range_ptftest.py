@@ -36,6 +36,7 @@ class VxlanSportRangeTest(BaseTest):
         self.router_mac = params["router_mac"]
         self.vxlan_router_mac = params.get("vxlan_router_mac", "aa:bb:cc:dd:ee:ff")
         self.vxlan_port = int(params.get("vxlan_port", 4789))
+        self.outer_ipv4_df = params.get("outer_ipv4_df", True)
         self.vni = int(params.get("vni", 10000))
         self.send_port = int(params.get("ptf_ingress_port", 0))
         self.num_flows = int(params.get("num_flows", 1000))
@@ -111,7 +112,7 @@ class VxlanSportRangeTest(BaseTest):
             vxlan_vni=self.vni,
             inner_frame=inner_exp,
         )
-        encap[scapy.IP].flags = 0x2
+        encap[scapy.IP].flags = 0x2 if self.outer_ipv4_df else 0
 
         m = Mask(encap)
         m.set_ignore_extra_bytes()
