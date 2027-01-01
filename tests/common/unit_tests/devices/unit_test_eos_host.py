@@ -49,3 +49,11 @@ def test_failed_probe_is_retried():
             host.is_multiagent()
         assert host.is_multiagent() is True
     assert command.call_count == 2
+
+
+def test_bfd_session_up_diag_none_is_ok():
+    host = make_host()
+    peers = {"vrfs": {"default": {"ipv4Neighbors": {"10.0.0.0": {"peers": {"Ethernet1": {"types": {"normal": {
+        "peerStats": {"10.0.0.1": {"status": "up", "lastDiag": "diagNone"}}}}}}}}}}}
+    with patch.object(host, "run_command_json", return_value=peers):
+        assert host.get_bfd_session("10.0.0.0", "10.0.0.1") == {"status": "up", "diagnostic": "ok"}
