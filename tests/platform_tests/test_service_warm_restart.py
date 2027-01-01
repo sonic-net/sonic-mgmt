@@ -2,7 +2,7 @@ import pytest
 import logging
 
 from tests.common.fixtures.advanced_reboot import get_advanced_reboot       # noqa: F401
-from tests.common.helpers.assertions import pytest_require
+from tests.common.helpers.assertions import pytest_assert, pytest_require
 from tests.common.utilities import skip_release
 from tests.common.platform.device_utils import verify_dut_health_enum_frontend  # noqa: F401
 from tests.common.fixtures.ptfhost_utils import copy_ptftests_directory     # noqa: F401
@@ -43,6 +43,11 @@ def get_ignored_services(request):
     return ignored_services.split(',') if ignored_services else []
 
 
+def get_requested_services(request):
+    services = request.config.getoption("--warm_restart_services")
+    return [service.strip() for service in services.split(',') if service.strip()] if services else []
+
+
 class ServiceMatchRules:
     services_warmboot_unsupported = ['database', 'syncd']
 
@@ -72,6 +77,7 @@ class ServiceMatchRules:
 
 def select_services_to_warmrestart(duthost, request):
     all_services = [feature_data['feature'] for feature_data in duthost.show_and_parse('show feature status')]
+    requested_services = get_requested_services(request)
 
     rules = ServiceMatchRules(duthost, request)
 
@@ -80,12 +86,16 @@ def select_services_to_warmrestart(duthost, request):
         logging.info('skipping test for not running services: {}'.format(not_running_services))
 
     all_checks = [
-        rules.is_built_in,
         rules.is_warmboot_supported,
         rules.is_not_ignored,
         rules.is_running,
         rules.is_feature_enabled
     ]
+    if requested_services:
+        # Explicitly requested services (e.g. bgp) are not limited to built-in packages
+        all_services = [service for service in all_services if service in requested_services]
+    else:
+        all_checks.append(rules.is_built_in)
 
     def passes_all_checks(service):
         return all(rule(service) for rule in all_checks)
@@ -100,7 +110,12 @@ def test_service_warm_restart(request, duthosts, enum_rand_one_per_hwsku_fronten
     duthost = duthosts[enum_rand_one_per_hwsku_frontend_hostname]
 
     candidate_service_list = select_services_to_warmrestart(duthost, request)
+    requested_services = get_requested_services(request)
+    if requested_services:
+        pytest_assert(candidate_service_list, 'None of the requested services {} can be warm restarted'.format(
+            requested_services))
     pytest_require(candidate_service_list, 'Skip service warm restart test because candidate_service_list is empty')
+    logging.info('Services to warm restart: {}'.format(candidate_service_list))
 
     advancedReboot = get_advanced_reboot(rebootType='service-warm-restart',
                                          service_list=candidate_service_list,

@@ -86,6 +86,25 @@ def add_advanced_reboot_args(parser):
     )
 
     parser.addoption(
+        "--warm_restart_services",
+        action="store",
+        type=str,
+        default=None,
+        help="Comma separated services for test_service_warm_restart (e.g. 'bgp'). "
+             "When set, only these services are selected, including non built-in ones",
+    )
+
+    parser.addoption(
+        "--service_warm_restart_dataplane_check",
+        action="store",
+        type=str,
+        choices=["per_packet", "reachability"],
+        default="per_packet",
+        help="Data plane check for service-warm-restart on physical DUTs: per-packet sender/sniffer accounting "
+             "or the reachability watcher used on KVM",
+    )
+
+    parser.addoption(
         "--ready_timeout",
         action="store",
         type=int,
