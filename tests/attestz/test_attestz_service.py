@@ -102,6 +102,8 @@ def _decode_varint(buf, pos):
         result |= (b & 0x7F) << shift
         if not (b & 0x80):
             return result, pos
+    # Byte ten either returns (0/1) or raises above; keep the terminal path explicit.
+    raise ValueError("Protobuf varint exceeds 64 bits")
 
 
 def _encode_tag(field_number, wire_type):
