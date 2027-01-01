@@ -7,7 +7,8 @@
 | 0.1 | 12/02/2026 | Khozema Miyaji | Initial version of test plan |
 | 0.2 | 12/03/2026 | Khozema Miyaji | Review updates: T0 routed port setup, PortChannel subnet, VLAN neighbor MAC and `arp_update`, N4 (invalid IP in the key), address removal on `t1`, N2 expected results, warm-reboot checks |
 | 0.3 | 12/05/2026 | Khozema Miyaji | TC-6.4: explicit warm-reboot loss limit, compare neighbor `ip` and MAC instead of `ASIC_DB` keys. Automation Notes: fixture order for teardown |
-| 0.4 | 12/19/2026 | Khozema Miyaji | N4: behavior on master (since sonic-swss#4469) and 202511; TC-1.8 checks a later key |
+| 0.4 | 12/19/2026 | Khozema Miyaji | N4: behavior on master (since [sonic-swss#4469](https://github.com/sonic-net/sonic-swss/pull/4469)) and 202511; TC-1.8 checks a later key |
+| 0.5 | 12/24/2026 | Khozema Miyaji | Revision history: link the sonic-swss PR in the 0.4 row |
 
 ## Table of Contents
 
