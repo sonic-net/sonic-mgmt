@@ -1778,6 +1778,24 @@ dualtor_mgmt/test_toggle_mux.py:
       - "asic_type in ['vs'] and https://github.com/sonic-net/sonic-mgmt/issues/15958"
 
 #######################################
+#####            dump             #####
+#######################################
+dump/test_dump_state_modules.py:
+  skip:
+    reason: "The cases read the default namespace, which has no ASIC objects on a multi-ASIC DUT. The cases per
+             namespace are not implemented yet."
+    conditions:
+      - "is_multi_asic==True"
+
+dump/test_dump_state_modules.py::test_vlan_member_prefix:
+  xfail:
+    reason: "dump state vlan_member matches a prefix of the member name"
+    conditions_logical_operator: or
+    conditions:
+      - "https://github.com/sonic-net/sonic-utilities/issues/5224"
+      - "release in ['202511', '202605', '202611']"
+
+#######################################
 #####         dut_console         #####
 #######################################
 dut_console:
