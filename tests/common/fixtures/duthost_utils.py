@@ -698,7 +698,7 @@ def frontend_asic_index_with_portchannel(request, duthosts, tbinfo):
         None: For single-ASIC devices
 
     Raises:
-        pytest_require: If no frontend ASIC with external portchannels is found
+        pytest.skip: If no frontend ASIC with external portchannels is found
     """
     # Determine which DUT hostname fixture is being used
     if "enum_rand_one_per_hwsku_frontend_hostname" in request.fixturenames:
@@ -732,7 +732,7 @@ def frontend_asic_index_with_portchannel(request, duthosts, tbinfo):
                         logger.info(f"Selected ASIC {asic_index} with external portchannel: {portchannel_key}")
                         return asic_index
 
-        pt_assert(False, "No frontend ASIC with external portchannels found")
+        pytest.skip("No frontend ASIC with external portchannels found")
     else:
         # For single-ASIC, return None
         return None
