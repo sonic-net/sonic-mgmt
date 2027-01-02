@@ -97,6 +97,7 @@ t0:
   - generic_config_updater/test_bgp_speaker.py
   - generic_config_updater/test_bgpl.py
   - generic_config_updater/test_cacl.py
+  - generic_config_updater/test_checkpoint_rollback_replace_2.py
   - generic_config_updater/test_dhcp_relay.py
   - generic_config_updater/test_dynamic_acl.py
   - generic_config_updater/test_ecn_config_update.py
@@ -443,6 +444,7 @@ t1-lag:
   - generic_config_updater/test_bgp_prefix.py
   - generic_config_updater/test_bgp_sentinel.py
   - generic_config_updater/test_cacl.py
+  - generic_config_updater/test_checkpoint_rollback_replace_2.py
   - generic_config_updater/test_ecn_config_update.py
   - generic_config_updater/test_eth_interface.py
   - generic_config_updater/test_ip_bgp.py
@@ -857,6 +859,7 @@ t0-vpp:
   - generic_config_updater/test_bgp_speaker.py
   - generic_config_updater/test_bgpl.py
   - generic_config_updater/test_cacl.py
+  - generic_config_updater/test_checkpoint_rollback_replace_2.py
   - generic_config_updater/test_dhcp_relay.py
   - generic_config_updater/test_ecn_config_update.py
   - generic_config_updater/test_eth_interface.py
